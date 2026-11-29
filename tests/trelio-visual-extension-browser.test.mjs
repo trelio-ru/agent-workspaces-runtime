@@ -58,7 +58,17 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
           <form action="/check" method="post">
             <label>Account <input name="account" type="text" required></label>
             <button style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button>
-          </form>`);
+          </form><script>
+            // Keep the credential-bearing document present through a delayed
+            // SPA transition. The first guarded observation cannot reveal it.
+            document.querySelector('form').addEventListener('submit', async event => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const response = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)) });
+              const next = new DOMParser().parseFromString(await response.text(), 'text/html');
+              setTimeout(() => document.body.replaceChildren(...next.body.childNodes), 1500);
+            });
+          </script>`);
       });
       listener = ownFixtureHttpServer(server, t.signal); await listener.listen();
       const origin = `https://127.0.0.1:${server.address().port}`;

@@ -4533,6 +4533,11 @@ receipt carries the usual browser observation and that button point. The
 renderer validates this shape privately, including empty value, no visible OTP,
 and a same-form native button. It returns no page text or pixels. This
 continuation is tied to the acknowledged prior click's 60-second window.
+After a masked observation, the click response and a following screenshot
+can each spend up to five seconds checking only this same value-free form.
+Delayed rendering can produce the ordinary password receipt without another
+click. The guard still stops for manual control or a browser dialog. An
+unconfirmed form leaves the previous dispatch receipt and mask in force.
 The existing grant still independently admits the selected Run, secret and
 same committed destination. Only a new field-only `password` grant with
 `input[type="password"]` can use this frame. Its existing one-use follow-up

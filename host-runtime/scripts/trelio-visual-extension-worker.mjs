@@ -1043,6 +1043,24 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     observedFrameId = frameId;
     return { state: 'manual_input_required', reason: 'protected_password_ready', frameId, submitPoint: point };
   }
+  async function waitForProtectedPasswordReceipt() {
+    const submitted = submittedLogin;
+    if (!submitted) return null;
+    const deadline = Math.min(submitted.expiresAt, Date.now() + 5000);
+    // A provider can mount its next form asynchronously in the masked
+    // document. Keep the same acknowledged input, owner and deadline while
+    // rechecking only the private value-free form. Never replay native input,
+    // unmask content or wait past an actual manual/browser-dialog handoff.
+    // Bound native reads independently of the wall clock and renderer timers.
+    for (let probe = 0; probe < 25 && submittedLogin === submitted && Date.now() < deadline
+      && !guardFailed && !manual && !authenticating && !currentDialog(); probe++) {
+      const receipt = await protectedPasswordReceipt();
+      if (receipt) return receipt;
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await pause(Math.min(200, remaining));
+    }
+    return null;
+  }
   async function currentPasswordReceipt(observation) {
     const next = await observePasswordAfterSubmit();
     return next && observation.tabId === next.tabId && observation.generation === next.generation
@@ -1382,7 +1400,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await pause(1000);
       return args.expectedDocumentUrl ? captureText({ expectedDocumentUrl: args.expectedDocumentUrl }, navigationStage) : captureDefault(navigationStage);
     }
-    if (op === 'screenshot') return await protectedPasswordReceipt() ?? capture(navigationStage);
+    if (op === 'screenshot') return await waitForProtectedPasswordReceipt() ?? capture(navigationStage);
     if (op === 'click' && followingSecretClick?.observation.frameId === args.frameId) {
       const binding = followingSecretClick, original = binding.observation;
       // Spend before inspecting the hit or dispatching anything. A lost
@@ -1423,7 +1441,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Report dispatch separately from the provider's unverified result.
       // The original frame remains spent and neither pixels nor text escape
       // the same credential guard, including if the site stays on that page.
-      return await protectedPasswordReceipt() ?? { state: 'manual_input_required', reason: 'protected_submit_dispatched' };
+      return await waitForProtectedPasswordReceipt() ?? { state: 'manual_input_required', reason: 'protected_submit_dispatched' };
     }
     if (['read-text', 'submit', 'request-ready'].includes(op) && config.observationMode !== 'text') throw Error('invalid_input');
     if (op === 'read-text') return captureText(args, navigationStage);
