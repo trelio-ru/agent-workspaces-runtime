@@ -6422,7 +6422,6 @@ test("published workspace handoff fields are typed and scoped to the three savin
   assert.match(published.description, /Copy action\.arguments\. Handoff: checkpoint\/pause\/finish only\./u);
   const fields = published.inputSchema.properties.parameters.properties;
   assert.deepEqual(Object.keys(fields).sort(), ["browserText", "evidence", "filePaths", "nextAction", "questions", "summary"]);
-  assert.equal(fields.browserText.type, "string");
   assert.equal(fields.nextAction.type, "string");
   assert.deepEqual(fields.evidence, { type: "array", items: { type: "string" }, maxItems: 50 });
   for (const operation of ["checkpoint", "pause", "finish"]) {

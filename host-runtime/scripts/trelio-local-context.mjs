@@ -13578,7 +13578,7 @@ export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
 
 export const TRELIO_WORKSPACE_ACTION_TOOL = {
   name: "continue_trelio_workspace_action",
-  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only.",
+  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only. Recover open once; save in place unless semantic conflict.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -13597,7 +13597,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
         filePaths: { type: "array", items: { type: "string" }, maxItems: 1000 },
         questions: { type: "array", items: { type: "string" }, maxItems: 50 },
         nextAction: { type: "string" },
-        browserText: { type: "string" },
+        browserText: {},
       } },
       // Keep tools/list compact; the dispatcher performs the closed-key and
       // exact UUID validation before any registry or child-process access.
@@ -13616,8 +13616,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
 
 export const TRELIO_LOCAL_ACTION_TOOL = {
   name: "continue_trelio_local_action",
-  title: "Continue a Trelio local route",
-  description: "Run one exact server-returned local route. Pass schemaVersion, route and parameters unchanged; a task proposal template adds only its chosen kind.",
+  description: "Copy route unchanged. Proposal templates add kind.",
   _meta: { "trelio/sensitiveInput": true },
   inputSchema: {
     type: "object",
