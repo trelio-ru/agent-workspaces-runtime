@@ -13578,8 +13578,7 @@ export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
 
 export const TRELIO_WORKSPACE_ACTION_TOOL = {
   name: "continue_trelio_workspace_action",
-  description: "Copy action.arguments.",
-  _meta: { "trelio/sensitiveInput": true },
+  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
