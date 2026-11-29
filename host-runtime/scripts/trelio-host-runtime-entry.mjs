@@ -37,7 +37,7 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
   // the forwarded selector closed at both executable boundaries: an old
   // runtime rejects these arguments instead of entering a foreign local host.
   const codexProfile = mode === "mcp" && argumentsAfterMode.length === 2
-    && argumentsAfterMode[0] === "--codex" && ["remote", "local"].includes(argumentsAfterMode[1]);
+    && argumentsAfterMode[0] === "--codex" && ["remote", "local", "unified", "app-compat"].includes(argumentsAfterMode[1]);
   const kimiProfile = mode === "mcp" && argumentsAfterMode.length === 2
     && argumentsAfterMode[0] === "--kimi-work"
     && ["remote", "local"].includes(argumentsAfterMode[1]);

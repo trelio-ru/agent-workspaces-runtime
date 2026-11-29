@@ -15,6 +15,9 @@ export const CODEX_RUNTIME_REMOTE_SERVER = "trelio-runtime";
 export const CODEX_RUNTIME_LOCAL_SERVER = "trelio-runtime-local";
 export const CODEX_RUNTIME_REMOTE_NAMESPACE = "mcp__trelio_runtime";
 export const CODEX_RUNTIME_LOCAL_NAMESPACE = "mcp__trelio_runtime_local";
+export const CODEX_RUNTIME_UNIFIED_PROFILE = "unified";
+export const CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS =
+  "In current Codex both Trelio routes, trelio and trelio-remote-skills, use mcp__trelio_runtime. Call the exact selected tool directly or via Code Mode. Keep the server-selected route, validated seed and required original arguments unchanged. If an older loaded chat exposes the local tool only under mcp__trelio_runtime_local, use that tool there. ";
 export const CODEX_RUNTIME_ROUTING_INSTRUCTIONS =
   "In this Codex plugin, the exact backend route server trelio means mcp__trelio_runtime and trelio-remote-skills means mcp__trelio_runtime_local. Use the exact tool on the available Codex route, direct or Code Mode. Never call a legacy namespace. In Code Mode, forward the server-selected continuation with all required original arguments from the call that produced it. Keep the route and validated seed unchanged. If needed, keep the result and original input in store()/load() between calls. ";
 // The namespaces are deliberately excluded from nested Code Mode dispatch so

@@ -4,7 +4,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
-import { createCodexMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
+import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
   RemoteMcpHostError, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
 import { MacosKeychainHelperError, TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
@@ -24,6 +24,94 @@ const meta = (model, effort, windowId = "window-1") => ({
 });
 const frame = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 const readResult = response => response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
+
+test("unified Codex keeps per-call admission, local continuations and independent App routes", async () => {
+  const nativeUri = "ui://trelio/task-proposals/v14.html"; // also a legacy encrypted URI
+  const encryptedUri = "ui://trelio/task-proposals/local/unified-v1.html";
+  const localMetadata = { ui: { resourceUri: "ui://trelio/task-proposals/v14.html" },
+    "trelio/taskProposalApp": { capabilityToken: "local-grant" } };
+  const remoteTool = (name, meta = {}) => ({ name, inputSchema: { type: "object" }, _meta: meta });
+  const observations = [], remoteCalls = [], localCalls = [], resources = [];
+  const callContext = { clientInfo, origin: "https://fixture.invalid",
+    loadCatalogPermissions: async () => ({ companySkillManagement: false }),
+    readResource: async (_origin, uri) => { resources.push(["local", uri]); return { uri }; },
+    callTool: async (_origin, name, args) => {
+      localCalls.push({ name, args });
+      return { content: [{ type: "text", text: "local receipt" }], _meta: localMetadata };
+    },
+  };
+  const handler = createCodexUnifiedMcpHandler({
+    prepare: async ({ metadata, clientInfo, toolName, input }) => {
+      const { observation } = observeCodexMcpTurn(metadata, clientInfo);
+      observations.push([toolName, observation.modelId, observation.effortLevel]);
+      return { ...input, runtimeSessionProof: { nonce: observation.effortLevel } };
+    },
+    connect: () => ({
+      listTools: async () => [remoteTool("get_task"),
+        remoteTool("get_task_comment_proposal_context"),
+        remoteTool("get_task_proposal_app_state", { ui: { visibility: ["app"] } }),
+        remoteTool("render_task_proposals", { ui: { resourceUri: nativeUri } })],
+      listResources: async () => ({ resources: [{ uri: nativeUri }] }),
+      readResource: async uri => { resources.push(["remote", uri]); return { contents: [{ uri }] }; },
+      call: async (name, args) => {
+        remoteCalls.push({ name, args });
+        return { content: [{ type: "text", text: "native receipt" }], _meta: { private: true } };
+      },
+    }),
+  });
+  const open = await handler(frame("initialize"), callContext);
+  assert.match(open.result.instructions, /both Trelio routes.*mcp__trelio_runtime/u);
+  const listed = await handler(frame("tools/list"), callContext);
+  const names = listed.result.tools.map(tool => tool.name);
+  assert.equal(new Set(names).size, names.length);
+  assert.ok(names.includes("continue_trelio_local_action"));
+  assert.ok(names.includes("get_task_comment_proposal_context"));
+  assert.equal(listed.result.tools.find(tool => tool.name === "trelio_local_get_task_proposal_app_state")._meta.ui.visibility[0], "app");
+  assert.equal(listed.result.tools.find(tool => tool.name === "render_trelio_local_proposal")._meta.ui.resourceUri, encryptedUri);
+  assert.equal(listed.result.tools.find(tool => tool.name === "render_task_proposals")._meta.ui.resourceUri, nativeUri);
+
+  for (const [model, effort] of [["gpt-6-sol", "high"], ["gpt-6-astra", "xhigh"]]) {
+    await handler(frame("tools/call", { name: "get_task", arguments: { runtimeSessionProof: "untrusted" },
+      _meta: meta(model, effort) }), callContext);
+  }
+  await handler(frame("tools/call", { name: "get_task_comment_proposal_context", arguments: {},
+    _meta: meta("gpt-6-sol", "high") }), callContext);
+  assert.deepEqual(observations, [
+    ["mcp__trelio__get_task", "gpt-6-sol", "high"],
+    ["mcp__trelio__get_task", "gpt-6-astra", "xhigh"],
+    ["mcp__trelio__get_task_comment_proposal_context", "gpt-6-sol", "high"],
+  ]);
+  assert.deepEqual(remoteCalls.slice(0, 2).map(item => item.args.runtimeSessionProof.nonce), ["high", "xhigh"]);
+  const args = { capabilityToken: "fixture-encrypted-review-grant" };
+  await handler(frame("tools/call", { name: "get_task_proposal_app_state",
+    arguments: { capabilityToken: "fixture-native-review-grant" } }), callContext);
+  assert.equal(remoteCalls.at(-1).args.capabilityToken, "fixture-native-review-grant");
+  const local = await handler(frame("tools/call", { name: "trelio_local_get_task_proposal_app_state", arguments: args }), callContext);
+  assert.deepEqual(localCalls.at(-1), { name: "get_task_proposal_app_state", args });
+  assert.equal(local.result._meta.ui.resourceUri, encryptedUri);
+  assert.equal(local.result._meta["trelio/taskProposalApp"].capabilityToken, "local-grant");
+  assert.equal(local.result.structuredContent, undefined);
+  assert.equal((await handler(frame("tools/call", { name: "trelio_local_unknown", arguments: args }), callContext)).error.code, -32601);
+  assert.equal(remoteCalls.length, 4, "local App arguments never reach the remote transport");
+
+  const listedResources = await handler(frame("resources/list"), callContext);
+  assert.ok(listedResources.result.resources.some(resource => resource.uri === encryptedUri));
+  assert.ok(listedResources.result.resources.some(resource => resource.uri === nativeUri));
+  for (const uri of [encryptedUri, nativeUri]) await handler(frame("resources/read", { uri }), callContext);
+  assert.deepEqual(resources, [["local", encryptedUri], ["remote", nativeUri]]);
+});
+
+test("the historic App catalogue keeps exact tool names and needs no second permissions lookup", async () => {
+  const context = { codexMcpRuntime: true, codexMcpAppCompatibility: true, clientInfo,
+    loadCatalogPermissions: () => assert.fail("compatibility has no business catalogue") };
+  const initialize = await handleLocalMcpMessage(frame("initialize"), context);
+  assert.equal(initialize.result.instructions, undefined);
+  const catalog = await handleLocalMcpMessage(frame("tools/list"), context);
+  assert.ok(catalog.result.tools.some(tool => tool.name === "get_task_proposal_app_state"));
+  assert.ok(catalog.result.tools.some(tool => tool.name === "codex_connection_app_action"));
+  assert.ok(catalog.result.tools.every(tool => tool._meta.ui.visibility.join() === "app"));
+  assert.ok(!catalog.result.tools.some(tool => tool.name === "continue_trelio_local_action"));
+});
 
 test("catalogue transport failures preserve visible recovery and only closed reasons", async () => {
   const privateMessage = "private-url?token=fixture-secret /private/credential.json";

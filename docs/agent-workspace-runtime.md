@@ -1698,6 +1698,32 @@ primary project. Registry/contact/meeting связи semantic и сами дос
 
 ## Компактные ответы агента
 
+<a id="unified-codex-mcp"></a>
+
+### Единый MCP Codex
+
+`mcp --codex unified` под именем `trelio-runtime` даёт один каталог обычных
+инструментов и совмещает локальные resources с native. Backend по-прежнему
+выбирает маршрут и выдаёт exact continuation. Stdio host направляет его к
+прежнему local handler, а native запросы к прежнему OAuth proxy с теми же
+проверками текущей модели и effort. Действующие `remote` и `local` profiles
+старых плагинов остаются рабочими. Память чата и авторизация не мигрируют.
+
+Зашифрованные предложения используют отдельный URI
+`ui://trelio/task-proposals/local/unified-v1.html` и App-only инструменты
+`trelio_local_*`. Bundle запрашивает совместимый HTML с backend, где
+детям подставляются эти имена. Это сохраняет границу даже у одноимённых
+операций и исторических URI. Неизвестный local App tool отклоняется до
+upstream. Гранты, одобрение, live ACL и CAS проверяются прежними обработчиками.
+
+Codex записывает имя исходного MCP рядом с карточкой и использует его при
+открытии из истории. `trelio-runtime-local` запускает `mcp --codex app-compat`:
+без модельных инструкций и общего каталога, с прежними App resources/actions.
+Манифест скрывает эту регистрацию из direct, deferred и Code Mode. Проверка
+открывает карточку, созданную до обновления, по её исходному имени после reload
+и проверяет новый ход того же чата через единый MCP. Порядок доставки:
+backend с новым HTML, подписанный host runtime, затем плагин.
+
 <a id="codex-catalog-recovery"></a>
 
 Codex main MCP даёт первому `tools/list` 25 секунд внутри окна запуска

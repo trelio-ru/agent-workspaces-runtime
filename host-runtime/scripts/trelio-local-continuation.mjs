@@ -59,7 +59,10 @@ export const collectLocalContinuationArguments = ({ header, rows, hookInput, inp
     || header.id !== hookInput.session_id || hookInput.agent_id
     || typeof hookInput.tool_use_id !== "string" || !uuid.test(input.parameters?.nativeCallRef || "")) return null;
   const useMcpNamespaces = typeof hookInput.codex_mcp_version === "string";
-  const localNamespace = useMcpNamespaces ? CODEX_RUNTIME_LOCAL_NAMESPACE : "mcp__trelio_remote_skills";
+  // Same-turn direct transcript recovery accepts the exact local operation
+  // from either supported native Codex catalogue, with unchanged correlation.
+  const localNamespaces = useMcpNamespaces
+    ? [CODEX_RUNTIME_REMOTE_NAMESPACE, CODEX_RUNTIME_LOCAL_NAMESPACE] : ["mcp__trelio_remote_skills"];
   const remoteNamespace = useMcpNamespaces ? CODEX_RUNTIME_REMOTE_NAMESPACE : "mcp__trelio";
   const calls = new Map();
   let candidate = null;
@@ -79,7 +82,7 @@ export const collectLocalContinuationArguments = ({ header, rows, hookInput, inp
       try { args = JSON.parse(p.arguments); } catch { continue; }
       if (!record(args)) continue;
       if (p.call_id === hookInput.tool_use_id) {
-        const sameCall = p.namespace === localNamespace && p.name === "continue_trelio_local_action"
+        const sameCall = localNamespaces.includes(p.namespace) && p.name === "continue_trelio_local_action"
           && canonical(clean(args)) === canonical(clean(input));
         return sameCall && !duplicates ? candidate : null;
       }

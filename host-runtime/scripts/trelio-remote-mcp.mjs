@@ -53,6 +53,8 @@ import {
   CODEX_ROUTING_PLAN_TOOL_NAME,
   CODEX_RUNTIME_LOCAL_SERVER,
   CODEX_RUNTIME_ROUTING_INSTRUCTIONS,
+  CODEX_RUNTIME_UNIFIED_PROFILE,
+  CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS,
   CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS,
   CodexRoutingConfigError,
   applyCodexTrelioHookRouting,
@@ -268,7 +270,12 @@ const localProposalRouteById = new Map();
 const localProposalAppCapabilityByToken = new Map();
 const localProposalAppActionCapabilityByToken = new Map();
 const localProposalAppSigningKeyPromiseByPath = new Map();
+const CODEX_LOCAL_PROPOSAL_RESOURCE_URI = "ui://trelio/task-proposals/local/unified-v1.html";
+const CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX = "trelio_local_";
 const LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI = new Map([
+  // The unified App uses distinct names for encrypted decisions. Never fall
+  // back to the split App HTML on this URI: its unprefixed calls go upstream.
+  [CODEX_LOCAL_PROPOSAL_RESOURCE_URI, "/api/agent-workspaces/mcp-app-resources/task-proposals-unified-v1"],
   // The v14 UI URI busts the client cache; its HTTP route deliberately stays
   // compatible with old backends, whose HTML simply keeps file downloads.
   [TRELIO_LOCAL_PROPOSAL_RESOURCE_URI, "/api/agent-workspaces/mcp-app-resources/task-proposals-v13"],
@@ -6239,6 +6246,7 @@ const handleToolCallWithoutSkillHints = async (
     codexRoutingApply = applyCodexTrelioHookRouting,
     codexLegacyMcpMigration = null,
     codexMcpRuntime = false,
+    codexMcpUnified = false,
   } = {},
 ) => {
   throwIfAborted(signal);
@@ -6681,6 +6689,7 @@ const handleToolCallWithoutSkillHints = async (
       ...legacy.value,
       codexLegacyMcpMigration,
       codexMcpRuntime,
+      codexMcpUnified,
       workingFolder: folder.value,
       publicService: publicService.value,
       diagnosticTimeouts,
@@ -7279,6 +7288,8 @@ export const handleLocalMcpMessage = async (
     clientCapabilities = null,
     clientInfo = null,
     codexMcpRuntime = false,
+    codexMcpUnified = false,
+    codexMcpAppCompatibility = false,
     browserConnectionId = null,
     runBrowser,
     platform = process.platform,
@@ -7313,7 +7324,9 @@ export const handleLocalMcpMessage = async (
         // Server-wide instructions are intentionally returned by the static
         // local host: this makes skill-first routing visible before Codex
         // decides that a browser or another currently exposed tool is easier.
-        instructions: buildAgentSkillRoutingInstructions(codexLegacyMcpMigration, codexMcpRuntime),
+        ...(!codexMcpAppCompatibility && {
+          instructions: buildAgentSkillRoutingInstructions(codexLegacyMcpMigration, codexMcpRuntime),
+        }),
       },
     };
   }
@@ -7321,10 +7334,26 @@ export const handleLocalMcpMessage = async (
     return { jsonrpc: "2.0", id: message.id, result: {} };
   }
   if (message.method === "tools/list") {
+    if (codexMcpAppCompatibility) {
+      // Compatibility inventory: codex-split-mcp-app-route.
+      // Old Codex cards resolve the exact original server and tool on reopen.
+      // Keep their App operations without a second business catalogue or
+      // another OAuth/permissions lookup at startup.
+      return { jsonrpc: "2.0", id: message.id, result: { tools: LOCAL_TOOLS.filter(isAppOnlyCatalogTool) } };
+    }
     // Enumeration does not start Chromium, read its profile or require Trelio OAuth.
-    const tools = currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
+    const availableTools = currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
       && (clientInfo?.name === "codex-mcp-client" || (!codexMcpRuntime && browserConnectionId))
       ? [...LOCAL_TOOLS, TRELIO_BROWSER_TOOL] : LOCAL_TOOLS;
+    const tools = codexMcpUnified ? availableTools.map(tool => {
+      if (CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
+        return { ...tool, name: CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX + tool.name };
+      }
+      if (tool.name === TRELIO_LOCAL_PROPOSAL_RENDER_TOOL.name) {
+        return { ...tool, _meta: withCodexLocalProposalResource(tool._meta) };
+      }
+      return tool;
+    }) : availableTools;
     try {
       const permissions = await loadCatalogPermissions(origin, { signal });
       return {
@@ -7350,7 +7379,7 @@ export const handleLocalMcpMessage = async (
       result: {
         resources: [{ uri: CODEX_CONNECTION_RESOURCE, name: "trelio-codex-connection", title: "Подключение Codex",
           mimeType: "text/html;profile=mcp-app", _meta: codexConnectionAppResource()._meta }, {
-          uri: TRELIO_LOCAL_PROPOSAL_RESOURCE_URI,
+          uri: codexMcpUnified ? CODEX_LOCAL_PROPOSAL_RESOURCE_URI : TRELIO_LOCAL_PROPOSAL_RESOURCE_URI,
           name: "trelio-local-task-proposals",
           title: "Trelio encrypted task proposals",
           description: "Interactive review cards for locally decrypted Trelio proposals.",
@@ -7419,7 +7448,7 @@ export const handleLocalMcpMessage = async (
             : message.params?.arguments;
           const dispatch = () => callTool(origin, name, args,
             { signal: callSignal, proposalProviderSelectionRecorder, proposalCapabilityConfigDirectory, clientCapabilities, textCompatibility, codexMcpRuntime,
-              requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, ...(codexThreadId ? { codexThreadId } : {}),
+              codexMcpUnified, requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, ...(codexThreadId ? { codexThreadId } : {}),
               ...(nativeCodex && (name === "open_codex_connection_wizard" || name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)
                 ? { codexFolderSetupClient: true } : {}) });
           const isContinuation = name === TRELIO_WORKSPACE_ACTION_TOOL.name || name === TRELIO_LOCAL_ACTION_TOOL.name;
@@ -7489,6 +7518,11 @@ export const handleLocalMcpMessage = async (
       const result = deliverLocalMcpResult(secretAdmission
         ? { ...buildTextResult(secretAdmission), structuredContent: secretAdmission, isError: true }
         : value, textCompatibility, nativeTool);
+      // Keep definitions and result-level App routing in agreement. Preserve
+      // the existing hidden grants and the model-visible receipt byte for byte.
+      if (codexMcpUnified && result?._meta?.ui?.resourceUri === TRELIO_LOCAL_PROPOSAL_RESOURCE_URI) {
+        result._meta = withCodexLocalProposalResource(result._meta);
+      }
       // Provider errors remain opaque. Only the exact native secret adapter
       // may report the compatible admission bucket.
       try { recordDiagnostic?.(message.params?.name, nativeTool === TRELIO_BROWSER_TOOL.name ? undefined : message.params?.arguments,
@@ -9317,10 +9351,13 @@ const codexCatalogFailureResult = (error, isCodex) => ({
 
 const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Trelio checks the model and reasoning effort of the current Codex tool call. The local runtime supplies one-use proof automatically. Never supply runtimeSessionProof or instruction reuse keys. If disconnected or challenged for additional OAuth scopes, call trelio_connect, with reauthorize=true only for a replaced or insufficient grant, and retry the original call once after browser consent. On an admission failure preserve its exact code and reason. Use trelio-diagnostics for missing or invalid observations. Never bypass the check through another connection or direct HTTP. ";
 
-const codexInstructions = upstream => CODEX_RUNTIME_ROUTING_INSTRUCTIONS + CODEX_RUNTIME_POLICY_INSTRUCTIONS
+const codexInstructions = (upstream, unified) =>
+  (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
+  + CODEX_RUNTIME_POLICY_INSTRUCTIONS
   + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "")
     .replace(/Trelio runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
-    .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "");
+    .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "")
+  + (unified ? "\n\n" + AGENT_SKILL_ROUTING_INSTRUCTIONS.replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "") : "");
 
 const readNativeRuntimeAdmissionError = result => {
   if (result?.isError !== true) return null;
@@ -9347,6 +9384,7 @@ export const createCodexMcpHandler = (options = {}) => createDesktopOAuthMcpHand
 export const createDesktopOAuthMcpHandler = (nativeClient, {
   connect = clientCapabilities => createHarnessConnection({ nativeClient, clientCapabilities }),
   prepare = prepareCodexMcpToolArguments,
+  unified = false,
 } = {}) => {
   const isCodex = nativeClient === "codex";
   const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL] : [CODEX_CONNECT_TOOL];
@@ -9356,7 +9394,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const isClaude = nativeClient === "claude-code";
   const authRequired = desktopProfile?.authRequired ?? "TRELIO_CODEX_AUTH_REQUIRED";
   const authFailure = error => [authRequired, "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(error?.code);
-  const instructions = upstream => isCodex ? codexInstructions(upstream)
+  const instructions = upstream => isCodex ? codexInstructions(upstream, unified)
     : "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. "
       + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "");
   let connection;
@@ -9707,12 +9745,91 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   return handler;
 };
 
+// Each public tool and resource has one owner. Merging discovery does not
+// change how proof, App metadata and human decision grants are handled.
+const CODEX_LOCAL_PROPOSAL_APP_TOOLS = new Set(LOCAL_PROPOSAL_APP_TOOLS.map(tool => tool.name));
+const CODEX_LOCAL_TOOL_NAMES = new Set([...LOCAL_TOOLS, TRELIO_BROWSER_TOOL]
+  .map(tool => tool.name).filter(name => !CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(name)));
+// Old encrypted URIs can coincide with former plain App URIs. The old
+// local registration retains its resource reader; only the unique new URI
+// is local on the unified registration, including when opening chat history.
+const CODEX_LOCAL_RESOURCE_URIS = new Set([CODEX_CONNECTION_RESOURCE, CODEX_LOCAL_PROPOSAL_RESOURCE_URI]);
+const withCodexLocalProposalResource = metadata => ({
+  ...metadata,
+  ui: { ...metadata.ui, resourceUri: CODEX_LOCAL_PROPOSAL_RESOURCE_URI },
+  "openai/outputTemplate": CODEX_LOCAL_PROPOSAL_RESOURCE_URI,
+});
+
+export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ...options } = {}) => {
+  const remote = createCodexMcpHandler({ ...options, unified: true });
+  let initialized = false;
+  const handler = async (message, context) => {
+    if (message?.jsonrpc !== "2.0" || message.id === null || message.id === undefined) return remote(message, context);
+    if (message.method === "initialize") {
+      initialized = false;
+      const result = await remote(message, context);
+      initialized = Boolean(result?.result);
+      return result;
+    }
+    // Local setup and App actions must also belong to a client whose native
+    // Codex initialize succeeded. A tool argument cannot establish identity.
+    if (!initialized) return remote(message, context);
+    const localContext = { ...context, codexMcpRuntime: true, codexMcpUnified: true };
+    if (message.method === "tools/call" && typeof message.params?.name === "string") {
+      const { name } = message.params;
+      if (name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX)) {
+        const appTool = name.slice(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX.length);
+        // The prefix reserves a local route, not authority. The original App
+        // handler still verifies its grant or legacy route. Unknown prefixed
+        // calls must never send their arguments to the remote connection.
+        if (!CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(appTool)) return {
+          jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Unknown local Trelio App tool" },
+        };
+        return local({ ...message, params: { ...message.params, name: appTool } }, localContext);
+      }
+      if (CODEX_LOCAL_TOOL_NAMES.has(name)) return local(message, localContext);
+    }
+    if (message.method === "resources/read" && CODEX_LOCAL_RESOURCE_URIS.has(message.params?.uri)) {
+      return local(message, localContext);
+    }
+    const inventory = message.method === "tools/list" ? "tools" : message.method === "resources/list" ? "resources" : null;
+    if (!inventory) return remote(message, context);
+    const [upstream, native] = await Promise.all([remote(message, context), local(message, localContext)]);
+    if (context?.signal?.aborted || !Array.isArray(native?.result?.[inventory])) return upstream;
+    const received = upstream?.result?.[inventory];
+    const remoteItems = Array.isArray(received) ? received : [];
+    const identity = inventory === "tools" ? "name" : "uri";
+    const isLocal = inventory === "tools"
+      ? name => CODEX_LOCAL_TOOL_NAMES.has(name) || name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX)
+      : uri => CODEX_LOCAL_RESOURCE_URIS.has(uri);
+    // Upstream discovery cannot shadow local operations, including tools
+    // hidden by local permissions. The local wizard remains available when the
+    // upstream is disconnected or cannot deliver discovery.
+    return { ...native, result: {
+      ...native.result,
+      ...upstream?.result,
+      [inventory]: [...remoteItems.filter(item => typeof item?.[identity] === "string" && !isLocal(item[identity])),
+        ...native.result[inventory]],
+      ...(native.result._meta || upstream?.result?._meta ? { _meta: {
+        ...upstream?.result?._meta, ...native.result._meta,
+      } } : {}),
+    } };
+  };
+  handler.close = remote.close;
+  handler.hasPendingOAuth = remote.hasPendingOAuth;
+  return handler;
+};
+
 export const runCodexMcpStdioHost = ({ profile, ...options }) => runStdioHost({
   ...options, origin: DEFAULT_ORIGIN, codexMcpRuntime: true, runtimeArguments: ["--codex", profile],
   // This namespace does not own the legacy configuration. An old loaded
   // client may still depend on those registrations during the transition.
   migrateClientConfiguration: async () => null,
-  ...(profile === "remote" ? { handleMessage: createCodexMcpHandler(options) } : {}),
+  ...(profile === CODEX_RUNTIME_UNIFIED_PROFILE ? { handleMessage: createCodexUnifiedMcpHandler(options) }
+    : profile === "remote" ? { handleMessage: createCodexMcpHandler(options) }
+      : profile === "app-compat" ? {
+        handleMessage: (message, context) => handleLocalMcpMessage(message, { ...context, codexMcpAppCompatibility: true }),
+      } : {}),
 });
 
 const runDesktopOAuthStdioHost = nativeClient => runStdioHost({
@@ -9740,7 +9857,7 @@ if (isDirectModuleInvocation(import.meta.url)) {
   // can observe a partially initialized module during direct Node startup.
   const args = process.argv.slice(2);
   const start = args.length === 0 ? runStdioHost
-    : args.length === 2 && args[0] === "--codex" && ["remote", "local"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
+    : args.length === 2 && args[0] === "--codex" && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, "app-compat"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "remote" ? runKimiStdioHost
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost
       : args.length === 2 && args[0] === "--mimo-desktop" && ["remote", "local"].includes(args[1]) ? () => runMimoDesktopStdioHost({ lane: args[1] })

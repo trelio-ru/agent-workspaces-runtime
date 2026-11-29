@@ -47,6 +47,10 @@ test("Codex MCP recovers only its exact renamed continuation in the current call
   const expected = { ...original };
   delete expected.runtimeSessionProof;
   assert.deepEqual(collect({ header: mcpHeader, hookInput: mcpInput, rows: mcpRows }), expected);
+  assert.deepEqual(collect({ header: mcpHeader, hookInput: mcpInput,
+    rows: [...mcpRows.slice(0, 2), call("current", "mcp__trelio_runtime", "continue_trelio_local_action", input)] }), expected);
+  assert.equal(collect({ header: mcpHeader, hookInput: mcpInput,
+    rows: [...mcpRows.slice(0, 2), call("current", "mcp__other", "continue_trelio_local_action", input)] }), null);
   assert.equal(collect({ header: mcpHeader, hookInput: mcpInput }), null);
   assert.equal(collect({ header: mcpHeader, hookInput: { ...mcpInput, tool_use_id: "different-call" }, rows: mcpRows }), null);
 });

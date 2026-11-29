@@ -648,9 +648,8 @@ const buildManagedBindingBlock = ({ company, project }) => {
     "Если в корне осталась служебная `.git` клиента, сохраняй её и корневое исключение `/workspaces/` в `.gitignore`. Не выполняй Git add/commit/push из корня и не добавляй туда remote. Git-операции Trelio выполняются только в локальной папке, которую выдал bridge.",
     "",
     // The managed file outlives a chat and can be refreshed by another client.
-    // Describe both Codex registrations; only a legacy hook call needs direct
-    // dispatch. A shared template also prevents different clients from rewriting it.
-    `Codex с новым MCP: маршруту Trelio \`trelio\` соответствует \`${CODEX_RUNTIME_REMOTE_NAMESPACE}\`, маршруту \`trelio-remote-skills\` – \`${CODEX_RUNTIME_LOCAL_NAMESPACE}\`. `
+    // A shared template prevents different clients from rewriting the file.
+    `Codex: оба маршрута Trelio используют \`${CODEX_RUNTIME_REMOTE_NAMESPACE}\`. В старом чате локальный инструмент может быть доступен только в \`${CODEX_RUNTIME_LOCAL_NAMESPACE}\`; тогда вызови его там. `
       + "Вызывай точный инструмент прямо или через Code Mode. Если одного маршрута не видно, используй другой доступный маршрут текущего хода. "
       + "Отсутствие инструмента проверяй на всех доступных маршрутах до объявления сбоя и перехода к read-only `trelio-diagnostics`. "
       + "В Code Mode передавай серверное продолжение с исходными аргументами без изменений.",

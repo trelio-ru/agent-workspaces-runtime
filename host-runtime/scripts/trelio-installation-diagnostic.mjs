@@ -10,6 +10,7 @@
 
 import {
   CODEX_RUNTIME_LOCAL_NAMESPACE, CODEX_RUNTIME_REMOTE_NAMESPACE, CODEX_RUNTIME_ROUTING_INSTRUCTIONS,
+  CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS,
   CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS, CODEX_TRELIO_DIRECT_TOOL_NAMESPACES,
 } from "./trelio-codex-routing.mjs";
 import { DEEPSEEK_HARNESS_VERSION_RANGE, DEEPSEEK_HARNESS_QUALIFIED_VERSION } from "./trelio-component-versions.mjs";
@@ -186,7 +187,7 @@ const buildCodexMcpRecoveryInspection = (restartRequired, codexMcpRuntime = fals
   },
 });
 
-const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRuntime) => (
+const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRuntime, codexMcpUnified) => (
   clientKind === "codex"
     ? {
         // These are expected client capabilities, not observations made by
@@ -197,12 +198,14 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
           scope: "current_chat_model_tools",
           invocation: codexMcpRuntime ? "direct_or_code_mode" : "direct",
           expectedNamespaces: codexMcpRuntime
-            ? [CODEX_RUNTIME_REMOTE_NAMESPACE, CODEX_RUNTIME_LOCAL_NAMESPACE] : [...CODEX_TRELIO_DIRECT_TOOL_NAMESPACES],
+            ? [CODEX_RUNTIME_REMOTE_NAMESPACE, ...(codexMcpUnified ? [] : [CODEX_RUNTIME_LOCAL_NAMESPACE])]
+            : [...CODEX_TRELIO_DIRECT_TOOL_NAMESPACES],
           nestedInventoryIsComplete: false,
           checks: codexMcpRuntime
             ? ["tool_available_on_current_route", "safe_read_result"]
             : ["direct_tool_schema_present", "safe_direct_read_result"],
-          instructions: codexMcpRuntime ? CODEX_RUNTIME_ROUTING_INSTRUCTIONS : CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS,
+          instructions: codexMcpUnified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS
+            : codexMcpRuntime ? CODEX_RUNTIME_ROUTING_INSTRUCTIONS : CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS,
         },
         ...(!codexMcpRuntime && { hookDispatch: {
           scope: "owning_app_server_and_current_chat",
@@ -493,6 +496,7 @@ export const buildTrelioInstallationDiagnostic = ({
   codexHookSettings = null,
   codexLegacyMcpMigration = null,
   codexMcpRuntime = false,
+  codexMcpUnified = false,
   workingFolder = null,
   publicService = null,
   readTarget = null,
@@ -619,7 +623,7 @@ export const buildTrelioInstallationDiagnostic = ({
             : {}),
         }
       : null,
-    clientInspection: buildClientInspection(clientKind, intent, requiredActions, codexMcpRuntime),
+    clientInspection: buildClientInspection(clientKind, intent, requiredActions, codexMcpRuntime, codexMcpUnified),
     requiredActions,
     warnings,
     ...(intent === "diagnostics" ? {

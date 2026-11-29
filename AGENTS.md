@@ -1782,6 +1782,9 @@ Exact legacy template bytes для распознавания при мигра�
   Команда остаётся привязанной к свежему кадру и существующему аккаунту.
   Для заявленных команд браузерных и API-навыков ввод передаётся через `parameters.skillInput`
   по тому же приватному каналу.
+- [Единый Codex MCP](docs/agent-workspace-runtime.md#unified-codex-mcp) сохраняет
+  native proof и отдельные имена E2EE App actions. Старое имя нужно карточкам
+  из истории, каталог совместимости содержит только App tools.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Legacy hooks и assistant
@@ -1959,6 +1962,10 @@ Exact legacy template bytes для распознавания при мигра�
   продолжай в сохранённом worktree через напечатанный `worktree:bootstrap`, не
   создавая вторую ветку. `--skip-bootstrap` допустим только без локальных
   отчётов, сборок и тестов.
+- Если planner блокирует задачу из-за чистых, уже влитых worktree из
+  штатного списка cleanup, сразу заверши их через `git:finish-worktree` и
+  повтори исходную команду. Отдельное подтверждение для этой уборки не нужно.
+  Worktree с локальными изменениями или невлитой работой сохраняй.
 - Завершённая правка получает commit на русском, затем `npm run git:integrate`.
   Общая очередь linked worktree удерживает место до fresh fetch/rebase, локальных
   проверок diff и guarded main push/read-back. Обычные вливания идут FIFO перед

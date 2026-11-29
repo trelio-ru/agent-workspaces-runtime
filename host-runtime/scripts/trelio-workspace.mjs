@@ -35,7 +35,7 @@ import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, accountScope, c
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
-  CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER,
+  CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
   readCodexPluginEnablement, readCodexAssistantMarketplaceSource,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
@@ -998,17 +998,18 @@ const readObservedRuntimeHookContract = (hooksManifest, eventName) => {
   };
 };
 
-/** A loaded Codex package opts into this route by declaring both exact stdio
- * profiles. A shared Claude manifest or absent descriptor is insufficient. */
+/** The official stdio launcher identifies the loaded Codex profile for
+ * diagnostics. The previous split launcher remains supported. */
 export const usesCodexMcpRuntime = (manifest) => {
-  const servers = manifest?.mcpServers;
-  return [[CODEX_RUNTIME_REMOTE_SERVER, "remote"], [CODEX_RUNTIME_LOCAL_SERVER, "local"]].every(([name, profile]) => {
-    const server = servers?.[name];
+  const matches = (name, profile) => {
+    const server = manifest?.mcpServers?.[name];
     return server?.command === "./scripts/launch-trelio-node" && !server.url
       && JSON.stringify(server.args) === JSON.stringify([
         "./scripts/trelio-host-runtime-loader.mjs", "mcp", "--codex", profile,
       ]);
-  });
+  };
+  return matches(CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE)
+    || (matches(CODEX_RUNTIME_REMOTE_SERVER, "remote") && matches(CODEX_RUNTIME_LOCAL_SERVER, "local"));
 };
 
 /**
