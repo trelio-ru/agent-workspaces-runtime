@@ -376,6 +376,19 @@ test("declared structured skill input uses only the private bridge pipe", async 
     [manifest, [...args, "--input-file", "/tmp/example"], packet], [manifest, args, "text"],
   ]) assert.throws(() => assertSkillInputSupported(candidate, command, value), { code: "SKILL_INPUT_UNSUPPORTED" });
 
+  const apiDeclaration = (schemaVersion, prefix = ["plan"]) => [{ path: "trelio-skill-input.json",
+    bytes: Buffer.from(JSON.stringify({ schemaVersion, commands: [{ prefix, kind: "json" }] })) }];
+  const apiManifest = { files: apiDeclaration(2), entrypoint: { interpreter: "node" },
+    capabilities: ["network", "local-session"] };
+  assert.doesNotThrow(() => assertSkillInputSupported(apiManifest, ["plan"], packet));
+  for (const [candidate, command] of [
+    [{ ...apiManifest, files: apiDeclaration(1) }, ["plan"]],
+    [{ ...apiManifest, capabilities: ["local-session"] }, ["plan"]],
+    [{ ...manifest, files: apiDeclaration(2) }, ["plan"]],
+    [apiManifest, ["apply"]],
+    [apiManifest, ["plan", "--input-stdin"]],
+  ]) assert.throws(() => assertSkillInputSupported(candidate, command, packet), { code: "SKILL_INPUT_UNSUPPORTED" });
+
   const submit = ["browser-controller", "submit", actionRunId, actionSecretId];
   assert.equal(parseBrowserControllerArguments(submit, packet).skillInput, packet);
   assert.equal(parseBrowserControllerArguments([...submit, "--input-file", path.resolve("legacy.json")]).skillInput, undefined);

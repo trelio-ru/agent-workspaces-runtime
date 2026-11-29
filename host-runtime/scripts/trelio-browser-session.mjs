@@ -154,14 +154,22 @@ export async function readSkillInput(stream) {
 export function assertSkillInputSupported(manifest, args, value) {
   const marker = manifest.files.find(file => file.path === SKILL_INPUT_MARKER);
   const unsupported = () => { throw browserTextError('SKILL_INPUT_UNSUPPORTED'); };
-  if (!manifest.browserSession || manifest.entrypoint.interpreter !== 'node'
-    || !manifest.capabilities.includes('browser') || !manifest.capabilities.includes('local-session')
+  if (manifest.entrypoint.interpreter !== 'node' || !manifest.capabilities.includes('local-session')
     || !Buffer.isBuffer(marker?.bytes) || marker.bytes.length > 2048
     || args.some(arg => /^--(?:input-stdin|input-file|inputFile)(?:=|$)/u.test(arg))) unsupported();
   let declaration;
   try { declaration = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(marker.bytes)); } catch { unsupported(); }
-  if (declaration?.schemaVersion !== 1 || !Array.isArray(declaration.commands)
+  if (!declaration || !Array.isArray(declaration.commands)
     || Object.keys(declaration).length !== 2 || declaration.commands.length > 16) unsupported();
+
+  // Existing browser declarations keep their original requirements. An API
+  // provider opts in separately, so a legacy package cannot receive stdin
+  // just because it has local-session or contains a browser declaration.
+  const browser = declaration.schemaVersion === 1 && manifest.browserSession
+    && manifest.capabilities.includes('browser');
+  const localApi = declaration.schemaVersion === 2 && !manifest.browserSession
+    && !manifest.capabilities.includes('browser') && manifest.capabilities.includes('network');
+  if (!browser && !localApi) unsupported();
   const selected = declaration.commands.filter(command => command && Object.keys(command).length === 2
     && command.kind === inputKind(value) && Array.isArray(command.prefix) && command.prefix.length >= 1
     && command.prefix.length <= 4 && command.prefix.every((arg, index) => typeof arg === 'string' && arg === args[index]));
