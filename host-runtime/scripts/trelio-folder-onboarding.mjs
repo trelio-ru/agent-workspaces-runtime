@@ -1528,9 +1528,12 @@ const assertSnapshotUnchanged = async (filesystem, rootPath, relativePath, snaps
 
 const writeAtomicFile = async (filesystem, rootPath, relativePath, fileState) => {
   const targetPath = path.join(rootPath, relativePath);
+  // Plan paths use forward slashes even on Windows. The temporary file
+  // must stay directly in the reviewed root until its exclusive publication.
+  const flatName = relativePath.split(/[\/]/u).join("-");
   const temporaryPath = path.join(
     rootPath,
-    `.${relativePath.replaceAll(path.sep, "-")}.trelio-${process.pid}-${randomUUID()}.tmp`,
+    `.${flatName}.trelio-${process.pid}-${randomUUID()}.tmp`,
   );
   await filesystem.writeFile(temporaryPath, fileState.text, {
     encoding: "utf8",
