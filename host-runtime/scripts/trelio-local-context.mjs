@@ -21,7 +21,7 @@ import { isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError,
 import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnosticCode } from "./trelio-bridge-http-diagnostics.mjs";
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
 import { parseVisualSkillOutput } from "./trelio-visual-result.mjs";
-import { isSkillBrowserText, isSkillBrowserTextCommand, SKILL_BROWSER_TEXT_MAX_LENGTH } from "./trelio-browser-session.mjs";
+import { isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
 import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
   compactCategorizedSearchGuidance, getCategorizedGuidanceLimit, guidanceSearchInput,
@@ -13578,7 +13578,7 @@ export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
 
 export const TRELIO_WORKSPACE_ACTION_TOOL = {
   name: "continue_trelio_workspace_action",
-  description: "Copy action.arguments. Signed skill type-text may use parameters.browserText when the skill declares it. Handoff: checkpoint/pause/finish only. Recover open once; save in place unless semantic conflict.",
+  description: "Copy action.arguments.",
   _meta: { "trelio/sensitiveInput": true },
   inputSchema: {
     type: "object",
@@ -13598,7 +13598,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
         filePaths: { type: "array", items: { type: "string" }, maxItems: 1000 },
         questions: { type: "array", items: { type: "string" }, maxItems: 50 },
         nextAction: { type: "string" },
-        browserText: { type: "string", minLength: 1, maxLength: SKILL_BROWSER_TEXT_MAX_LENGTH },
+        browserText: { type: "string" },
       } },
       // Keep tools/list compact; the dispatcher performs the closed-key and
       // exact UUID validation before any registry or child-process access.
