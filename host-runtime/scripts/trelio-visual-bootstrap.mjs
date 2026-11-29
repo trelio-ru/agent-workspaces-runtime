@@ -1,10 +1,10 @@
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { readFile, copyFile, lstat, mkdtemp, rename, rm, access, mkdir } from 'node:fs/promises';
+import { readFile, copyFile, lstat, mkdtemp, rename, rm, access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { browserCacheHome, resolveNpmInvocation } from './trelio-browser-session.mjs';
+import { browserCacheHome, resolveNpmInvocation, lockedNpmArguments, mirrorNpmLock, npmRegistryUnavailable } from './trelio-browser-session.mjs';
 import { buildAgentSkillRuntimePath, ensurePrivateDirectory } from './trelio-workspace.mjs';
 import { visualStartupDiagnostic, visualStartupFault, visualStartupPhase } from './trelio-visual-result.mjs';
 import { nodeChildEnvironment } from './trelio-local-path.mjs';
@@ -37,12 +37,15 @@ export function visualChildEnvironment(extra = {}) {
   return { ...env, ...extra };
 }
 
-export async function runVisualChild(executable, args, { timeout = 180_000, env = visualChildEnvironment(), cwd, signal, startupStage = 'dependency_install' } = {}) {
+export async function runVisualChild(executable, args, { timeout = 180_000, env = visualChildEnvironment(), cwd, signal, startupStage = 'dependency_install', classifyNpmFailure = false } = {}) {
   signal?.throwIfAborted();
   await new Promise((resolve, reject) => {
     const child = spawn(executable, args, { cwd, env: nodeChildEnvironment(env, executable),
-      shell: false, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore'] });
-    let failed = false;
+      shell: false, windowsHide: true, stdio: ['ignore', 'ignore', classifyNpmFailure ? 'pipe' : 'ignore'] });
+    let failed = false, stderr = '';
+    // Keep only a bounded private npm diagnostic for the fallback decision.
+    // It never enters the error envelope or the worker startup diagnostics.
+    child.stderr?.on('data', chunk => { stderr = (stderr + chunk.toString()).slice(-65536); });
     const error = (exitCode, signalCode, native) => Object.assign(visualStartupFault({
       ...visualStartupDiagnostic(startupStage, undefined, native),
       ...(Number.isSafeInteger(exitCode) ? { exitCode } : {}),
@@ -55,7 +58,15 @@ export async function runVisualChild(executable, args, { timeout = 180_000, env 
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', fail); };
     signal?.addEventListener('abort', fail, { once: true });
     child.once('error', native => { cleanup(); reject(error(undefined, undefined, native)); });
-    child.once('exit', (code, signalCode) => { cleanup(); code === 0 && !failed ? resolve() : reject(error(code, signalCode)); });
+    child.once('close', (code, signalCode) => {
+      cleanup();
+      if (code === 0 && !failed) return resolve();
+      const failure = error(code, signalCode);
+      if (classifyNpmFailure && !failed && npmRegistryUnavailable({status: code, signal: signalCode, stderr})) {
+        failure.registryUnavailable = true;
+      }
+      reject(failure);
+    });
   });
 }
 
@@ -81,7 +92,20 @@ export async function loadVisualDependencies({ root = path.join(browserCacheHome
         await prepareVisualPrivateDirectory(candidate);
         for (const name of ['package.json', 'package-lock.json']) await copyFile(path.join(source, name), path.join(candidate, name));
         const npm = resolveNpmInvocation();
-        await runVisualChild(npm.executable, [npm.npmCliPath, 'ci', '--prefix', candidate, '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: candidate, signal });
+        await writeFile(path.join(candidate, '.trelio-empty.npmrc'), '', {mode: 0o600});
+        const lockPath = path.join(candidate, 'package-lock.json');
+        const argv = [npm.npmCliPath, ...lockedNpmArguments(candidate)];
+        const deadline = performance.now() + 180000;
+        try {
+          await runVisualChild(npm.executable, argv, {cwd: candidate, signal, timeout: 50000, classifyNpmFailure: true});
+        } catch (error) {
+          const remaining = Math.floor(deadline - performance.now());
+          if (!error.registryUnavailable || remaining <= 0 || signal?.aborted) throw error;
+          const lock = await readFile(lockPath, 'utf8');
+          await writeFile(lockPath, JSON.stringify(mirrorNpmLock(JSON.parse(lock))));
+          try { await runVisualChild(npm.executable, argv, {cwd: candidate, signal, timeout: remaining}); }
+          finally { await writeFile(lockPath, lock); }
+        }
         if (!await ready(candidate)) throw new Error('VISUAL_DEPENDENCIES_REQUIRED');
         try { await rename(candidate, root); }
         catch (error) { if (!await ready()) throw error; }

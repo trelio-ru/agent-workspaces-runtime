@@ -414,7 +414,8 @@ test("shared Playwright bootstrap is deterministic and shell-free", () => {
 
     assert.equal(observed.executable, process.execPath);
     assert.equal(observed.argv[0], "/trusted/npm-cli.js");
-    assert.equal(observed.argv.at(-1), `playwright-core@${PLAYWRIGHT_VERSION}`);
+    assert.equal(observed.argv[1], "ci");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8")).packages["node_modules/playwright-core"].version, PLAYWRIGHT_VERSION);
     assert.equal(observed.options.shell, false);
     assert.equal(result.playwrightVersion, PLAYWRIGHT_VERSION);
     const inspected = inspectBrowserRuntime({ root });
@@ -472,6 +473,32 @@ test("shared Playwright bootstrap returns only sanitized failure diagnostics", (
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("the shared browser bootstrap changes only locked tarball URL after an npm registry failure", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "trelio-browser-mirror-"));
+  try {
+    const calls = [];
+    const lockPath = path.join(root, "package-lock.json");
+    const packageKey = "node_modules/playwright-core";
+    const result = bootstrapPlaywright({root, npmInvocation: {executable: process.execPath, npmCliPath: "/trusted/npm-cli.js"},
+      spawn: (_exec, argv, options) => {
+        calls.push({argv, timeout: options.timeout, lock: JSON.parse(fs.readFileSync(lockPath, "utf8"))});
+        if (calls.length === 1) return {status: 1, signal: null,
+          stderr: "npm error code ECONNRESET\nnpm error network request to https://registry.npmjs.org/playwright-core failed\n"};
+        const directory = path.join(root, packageKey);
+        fs.mkdirSync(directory, {recursive: true});
+        fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({version: PLAYWRIGHT_VERSION}));
+        return {status: 0, signal: null, stderr: ""};
+      }});
+    assert.equal(result.playwrightVersion, PLAYWRIGHT_VERSION);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].argv, calls[1].argv);
+    const original = calls[0].lock.packages[packageKey], alternative = calls[1].lock.packages[packageKey];
+    assert.equal(original.integrity, alternative.integrity);
+    assert.match(alternative.resolved, /^https:\/\/trelio\.ru\/media\/dependency-artifacts\/npm\/sha512\//u);
+    assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, "utf8")), calls[0].lock);
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });
 
 test("browser bootstrap diagnostic truncation keeps whole emoji", () => {

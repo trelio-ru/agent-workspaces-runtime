@@ -705,6 +705,57 @@ const sanitizedOutput = (value) => {
   return sliceUtf16CodePoints(sanitized, 0, 2_000);
 };
 
+const vendor = 'https://registry.npmjs.org';
+const mirror = 'https://trelio.ru/media/dependency-artifacts';
+const transportCodes = new Set(['ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENETUNREACH',
+  'ENOTFOUND', 'ETIMEDOUT', 'EHOSTUNREACH', 'E408', 'E429', 'E500', 'E502', 'E503', 'E504']);
+
+export function playwrightNpmFiles() {
+  const pkg = {name: 'trelio-playwright-runtime', version: '1.0.0', private: true,
+    dependencies: {'playwright-core': PLAYWRIGHT_VERSION}};
+  const lock = {name: pkg.name, version: pkg.version, lockfileVersion: 3, requires: true,
+    packages: {'': {name: pkg.name, version: pkg.version, dependencies: pkg.dependencies},
+      'node_modules/playwright-core': {version: PLAYWRIGHT_VERSION,
+        resolved: `${vendor}/playwright-core/-/playwright-core-${PLAYWRIGHT_VERSION}.tgz`,
+        integrity: 'sha512-9bW6zvX/m0lEbgTKJ6YppOKx8H3VOPBMOCFh2irXFOT4BbHgrx5hPjwJYLT40Lu+4qtD36qKc/Hn56StUW57IA==',
+        license: 'Apache-2.0', bin: {'playwright-core': 'cli.js'}, engines: {node: '>=18'}}}};
+  return {packageJson: JSON.stringify(pkg), packageLock: JSON.stringify(lock)};
+}
+
+export function mirrorNpmLock(lock) {
+  if (lock.lockfileVersion !== 3 || !lock.packages?.['']) throw Error('NPM_MIRROR_INVALID_LOCK');
+  const packages = structuredClone(lock.packages);
+  for (const [name, pkg] of Object.entries(packages)) {
+    if (!name) continue;
+    const url = new URL(pkg.resolved);
+    const artifact = url.pathname.split('/').at(-1);
+    const hash = /^sha512-([A-Za-z0-9+/]{86}==)$/u.exec(pkg.integrity)?.[1];
+    if (url.origin !== vendor || url.username || url.password || url.search || url.hash
+      || !/^[a-zA-Z0-9._+-]+\.tgz$/u.test(artifact) || !hash) throw Error('NPM_MIRROR_INVALID_LOCK');
+    const digest = Buffer.from(hash, 'base64');
+    if (digest.toString('base64') !== hash) throw Error('NPM_MIRROR_INVALID_LOCK');
+    // Keep integrity, versions, optional flags and platform predicates intact.
+    // npm ci will fetch only selected tarballs and verify the original SRI.
+    pkg.resolved = `${mirror}/npm/sha512/${digest.toString('hex')}/${encodeURIComponent(artifact)}`;
+  }
+  return {...lock, packages};
+}
+
+export function npmRegistryUnavailable(error) {
+  if (!Number.isInteger(error.status) || error.signal || error.error) return false;
+  const stderr = String(error.stderr ?? '');
+  if (/integrity|certificate|\bE(?:401|403)\b/iu.test(stderr)) return false;
+  const match = /^npm (?:error|ERR!) code (\S+)\s*$/mu.exec(stderr);
+  return transportCodes.has(match?.[1]) && /https:\/\/registry\.npmjs\.org\//u.test(stderr);
+}
+
+export function lockedNpmArguments(root) {
+  return ['ci', '--prefix', root, '--ignore-scripts', '--no-audit', '--no-fund',
+    '--registry', vendor, '--cache', path.join(root, '.npm-cache'), '--userconfig',
+    path.join(root, '.trelio-empty.npmrc'), '--fetch-retries=1', '--fetch-retry-mintimeout=1000',
+    '--fetch-retry-maxtimeout=1000', '--fetch-timeout=20000'];
+}
+
 export const bootstrapPlaywright = ({
   root = browserRuntimeRoot(),
   spawn = spawnSync,
@@ -719,27 +770,34 @@ export const bootstrapPlaywright = ({
       errorCode: safeChildCode(error),
     });
   }
-  const packageFile = path.join(root, "package.json");
-  if (!fs.existsSync(packageFile)) privateJson(packageFile, { private: true, dependencies: {} });
+  const {packageJson, packageLock} = playwrightNpmFiles();
+  privateJson(path.join(root, 'package.json'), JSON.parse(packageJson));
+  const lockPath = path.join(root, 'package-lock.json');
+  const lock = JSON.parse(packageLock);
+  privateJson(lockPath, lock);
+  const npmConfig = path.join(root, '.trelio-empty.npmrc');
+  fs.closeSync(fs.openSync(npmConfig, 'a', 0o600));
   const invocation = npmInvocation || resolveNpmInvocation();
-  const argv = [
-    "install", "--prefix", root, "--ignore-scripts", "--no-audit", "--no-fund",
-    "--save-exact", `playwright-core@${PLAYWRIGHT_VERSION}`,
-  ];
-  let result;
-  try {
-    result = spawn(invocation.executable, [invocation.npmCliPath, ...argv], {
-      cwd: root,
-      env: nodeChildEnvironment(process.env, invocation.executable),
-      encoding: "utf8",
-      shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 120_000,
-      maxBuffer: 256 * 1024,
-      windowsHide: true,
-    });
-  } catch (error) {
-    result = { status: null, signal: null, stdout: "", stderr: "", error };
+  const argv = lockedNpmArguments(root);
+  const deadline = performance.now() + 120000;
+  const attempt = timeout => {
+    try {
+      return spawn(invocation.executable, [invocation.npmCliPath, ...argv], {
+        cwd: root, env: nodeChildEnvironment(process.env, invocation.executable), encoding: 'utf8',
+        shell: false, stdio: ['ignore', 'pipe', 'pipe'], timeout, maxBuffer: 256 * 1024, windowsHide: true,
+      });
+    } catch (error) {
+      return {status: null, signal: null, stdout: '', stderr: '', error};
+    }
+  };
+  let result = attempt(50000);
+  const remaining = Math.floor(deadline - performance.now());
+  if (npmRegistryUnavailable(result) && remaining > 0) {
+    // npm verifies the same locked tarball after switching its download URL.
+    // This retry occurs only after the previous child has definitively exited.
+    privateJson(lockPath, mirrorNpmLock(lock));
+    try { result = attempt(remaining); }
+    finally { privateJson(lockPath, lock); }
   }
   if (result.status !== 0) {
     fail("BROWSER_SESSION_BOOTSTRAP_FAILED", "Cannot install the browser runtime: npm failed.", {

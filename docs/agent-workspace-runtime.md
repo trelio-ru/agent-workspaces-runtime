@@ -1373,6 +1373,13 @@ variables нечувствительны к регистру. Без этих п
 существующие bounds, pinned version/read-back и безопасную диагностику ошибок.
 Отсутствие Playwright в `doctor.runtimeReady` не доказывает отсутствие Node/npm.
 
+Обычный Playwright и visual worker устанавливают подписанные lock-файлы через
+`npm ci`. При терминальном сетевом сбое npm registry повторяется тот же `ci`
+с закреплёнными tarball URL зеркала Trelio. Пакеты сохраняют прежние версии,
+platform selectors и SRI. Обе попытки делят один лимит времени. Ошибки
+сертификата, доступа, целостности и неизвестный исход процесса не открывают
+зеркало. Visual worker сохраняет атомарную публикацию готового кандидата.
+
 `tests/trelio-browser-session.test.mjs` проверяет Windows fixed layouts при
 очищенном PATH, mixed-case variables, native/x86 roots и отказ wrappers/relative
 paths. Windows job дополнительно запускает настоящий отдельный Node.exe с
