@@ -1770,6 +1770,10 @@ Exact legacy template bytes для распознавания при мигра�
   Completion requires the exact native reply receipt; full task material and
   source ACK guards stay independent. See the scheduler discussion contract.
 
+- Подписанный браузерный навык принимает текст через
+  [browserText](docs/visual-browser.md#ввод-текста-в-подписанный-навык). Текст
+  идёт по stdin в ту же допущенную сессию; агент не готовит временный файл.
+  Команда остаётся привязанной к свежему кадру и существующему аккаунту.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Legacy hooks и assistant

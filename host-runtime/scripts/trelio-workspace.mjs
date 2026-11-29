@@ -28,7 +28,8 @@ const reportFinishProgress = (stage, counts = {}) => {
 };
 
 import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHumanInputSetupCommand, readSkillHumanInputSetupCommands, deliverSkillSetupEnvironment, assertAssistantTaskSkillCommand, assistantTaskArtifactFromOutput, matchesHistoricalReplyHeaders } from "./trelio-skill-secret-setup.mjs";
-import { browserControllerEnabled, parseBrowserControllerArguments, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
+import { assertSkillBrowserTextSupported, browserControllerEnabled, parseBrowserControllerArguments,
+  readSkillBrowserText, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
@@ -10095,7 +10096,11 @@ const runMaterializedAgentSkillUnqueued = async ({
         "Не удалось запустить runtime навыка.",
         { operation: "skill_run", causeCode: processDiagnosticCauseCode(error) }));
     });
-    child.once(captureRefusal ? "close" : "exit", (code, signal) => {
+    // A successful exit cannot attest to input delivery when the child closed
+    // its stdin early. Handle EPIPE and await close before interpreting exit.
+    let inputError = null;
+    child.stdin?.on("error", error => { inputError = error; });
+    child.once(captureRefusal || grantedStdin !== null ? "close" : "exit", (code, signal) => {
       clearSupervision();
       const failure = code === 0 ? null : completeRefusal && !deadlineExceeded && !signal
         ? exactRead ? skillExactReadExitError(code, refusal.subarray(0, refusalBytes))
@@ -10113,6 +10118,8 @@ const runMaterializedAgentSkillUnqueued = async ({
         return;
       }
       if (failure) reject(failure);
+      else if (inputError) reject(new ProcessDiagnosticError("TRELIO_SKILL_RUNTIME_START_FAILED",
+        "Runtime навыка не получил данные.", { operation: "skill_run", causeCode: processDiagnosticCauseCode(inputError) }));
       else resolve();
     });
     if (grantedStdin !== null) {
@@ -10491,7 +10498,8 @@ const skillCommand = async (
   origin,
   options,
   positional,
-  { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false, privateSecretSetup = null, humanInputSetup = null, assistantGuidePart } = {},
+  { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false, privateSecretSetup = null,
+    humanInputSetup = null, assistantGuidePart, browserText } = {},
 ) => {
   const skillSubcommand = positional[0];
   if (assistantGuidePart !== undefined && (skillSubcommand !== "run"
@@ -10627,7 +10635,7 @@ const skillCommand = async (
   // recursion cannot repeat because refreshAdmission bypasses this snapshot.
   if (cachedAdmission && !cachedDirectory) {
     return skillCommand(origin, options, positional, {
-      grantedEnvironment, grantedStdin, refreshAdmission: true,
+      grantedEnvironment, grantedStdin, browserText, refreshAdmission: true,
     });
   }
   let runtimeDirectory;
@@ -10646,11 +10654,20 @@ const skillCommand = async (
   }
 
   const providerArguments = positional.slice(1);
+  if (browserText !== undefined) {
+    if (profile || grantedStdin !== null || Object.keys(grantedEnvironment).length
+      || privateSecretSetup || humanInputSetup) throw new Error('SKILL_BROWSER_TEXT_UNSUPPORTED');
+    const manifest = artifactForCache.parsedPackage;
+    const browserArguments = manifest.capabilities.includes(ACCOUNT_CAPABILITY)
+      ? splitAccountArguments(providerArguments).providerArguments : providerArguments;
+    assertSkillBrowserTextSupported(manifest, browserArguments);
+  }
   const guidePaths = artifactForCache.parsedPackage.instructionGuidePaths;
   const guideArguments = guidePaths && artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
     ? splitAccountArguments(providerArguments) : { providerArguments, accountId: null };
   const readsSignedGuide = Boolean(guidePaths && guideArguments.providerArguments[0] === "guides");
   const setupCommand = readSkillSecretSetupCommand(artifactForCache.parsedPackage, providerArguments);
+  if (browserText !== undefined && setupCommand) throw new Error('SKILL_BROWSER_TEXT_UNSUPPORTED');
   // Use the SAME host account selector; a selected account must stay bound on
   // every continuation, including when --local-account precedes the command.
   const controllerCommand = parseBrowserControllerArguments(
@@ -10839,7 +10856,7 @@ const skillCommand = async (
     runtimeArguments,
     executionContext,
     grantedEnvironment,
-    grantedStdin,
+    grantedStdin: browserText ?? grantedStdin,
     ...(assistant ? {captureOutput:true,captureMode:humanInputSetup?'assistant_skill_setup':'assistant_task',timeoutMs:humanInputSetup?600000:180_000} : {}),
     privateSecretSetup: privateSecretSetup ? {fieldKey:privateSecretSetup.fieldKey,environmentVariable:privateSecretSetup.environmentVariable} : null,
     prepareSetupEnvironment: privateSecretSetup ? privateSecretSetup.prepareEnvironment : setupCommand ? () => deliverSkillSetupEnvironment({
@@ -22428,7 +22445,12 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
   } else if (command === "merge") {
     await mergeWorkspaceRun(options);
   } else if (command === "skill") {
-    return skillCommand(origin, options, positional, { assistantGuidePart });
+    const browserText = options["browser-text-stdin"] === true && positional[0] === "run"
+      ? await readSkillBrowserText(process.stdin) : undefined;
+    if (options["browser-text-stdin"] !== undefined && browserText === undefined) {
+      throw new Error("SKILL_BROWSER_TEXT_INVALID");
+    }
+    return skillCommand(origin, options, positional, { assistantGuidePart, browserText });
   } else if (command === "secret") {
     if (positional[0] === "set") {
       await setSecretValue(options, positional);

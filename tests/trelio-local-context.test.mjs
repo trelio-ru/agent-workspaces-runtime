@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { Readable } from "node:stream";
+import { assertSkillBrowserTextSupported, readSkillBrowserText } from "../host-runtime/scripts/trelio-browser-session.mjs";
 import { createWorkspaceTextChunkSearchPlan } from "../host-runtime/scripts/trelio-workspace-text-chunks.mjs";
 
 import {
@@ -291,6 +293,52 @@ test("typed Workspace dispatcher covers every public bridge operation without sh
     assert.equal(invocation.argumentsList.includes("trelio-workspace"), false);
     assert.equal(invocation.argumentsList.some((value) => value.includes("\0")), false);
     assert.equal(invocation.workingDirectory, workingDirectory ?? null);
+  }
+});
+
+test("signed browser input reaches only the same skill's bridge stdin", async () => {
+  const text = "  Поиск 🧾\nвторая строка  ";
+  const command = ["type-text", "--frameId", actionRunId];
+  const parameters = {
+    companyId: actionWorkspaceId, skillId: "example-skill", releaseId: actionReleaseId,
+    arguments: [...command, "--local-account", actionSecretId], browserText: text,
+  };
+  const action = { schemaVersion: 1, operation: "skill_run", parameters };
+  const invocation = buildTrelioWorkspaceActionInvocation(action);
+  assert.equal(invocation.browserText, text);
+  assert.equal(invocation.parameters.browserText, undefined);
+  assert.deepEqual(invocation.argumentsList.slice(-7),
+    ["--browser-text-stdin", "--", ...command, "--local-account", actionSecretId]);
+  let called = false;
+  await handleTrelioWorkspaceActionOperation("https://example.test", action, {
+    runBridge: async (_origin, argv, options) => {
+      called = true;
+      assert.deepEqual(argv, invocation.argumentsList);
+      assert.equal(await readSkillBrowserText(Readable.from([Buffer.from(options.input)])), text);
+      return { stdout: "fixed result" };
+    },
+  });
+  assert.equal(called, true);
+
+  for (const browserText of ["", " ", "\0", "\ud800", "я".repeat(4001)]) {
+    assert.throws(() => buildTrelioWorkspaceActionInvocation({
+      ...action, parameters: { ...parameters, browserText },
+    }), { code: "TRELIO_WORKSPACE_ACTION_INVALID_INPUT" });
+  }
+  for (const args of [["submit"], [...command, "--inputFile", "/tmp/query.json"], ["type-text", "--frameId", "old"]]) {
+    assert.throws(() => buildTrelioWorkspaceActionInvocation({
+      ...action, parameters: { ...parameters, arguments: args },
+    }), { code: "TRELIO_WORKSPACE_ACTION_INVALID_INPUT" });
+  }
+  for (const bytes of [Buffer.from([0xff]), Buffer.alloc(12001, 65)]) {
+    await assert.rejects(readSkillBrowserText(Readable.from([bytes])), { code: "SKILL_BROWSER_TEXT_INVALID" });
+  }
+  const files = [{ path: "trelio-browser-text-input.json", bytes: Buffer.from('{"schemaVersion":1}') }];
+  const manifest = { files, browserSession: {}, entrypoint: { interpreter: "node" },
+    capabilities: ["browser", "local-session"] };
+  assert.doesNotThrow(() => assertSkillBrowserTextSupported(manifest, command));
+  for (const candidate of [{ ...manifest, files: [] }, { ...manifest, capabilities: ["browser"] }]) {
+    assert.throws(() => assertSkillBrowserTextSupported(candidate, command), { code: "SKILL_BROWSER_TEXT_UNSUPPORTED" });
   }
 });
 

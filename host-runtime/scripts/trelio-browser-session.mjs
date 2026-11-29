@@ -62,6 +62,56 @@ const browserControllerPolicy = (() => {
 })();
 export const { browserControllerEnabled, parseBrowserControllerArguments } = browserControllerPolicy;
 
+// Browser text is task content. The typed local action sends it to the bridge
+// and then to the selected signed adapter over bounded stdin, outside argv.
+export const SKILL_BROWSER_TEXT_MAX_LENGTH = 4000;
+const SKILL_BROWSER_TEXT_MAX_BYTES = SKILL_BROWSER_TEXT_MAX_LENGTH * 3;
+const SKILL_BROWSER_TEXT_MARKER = 'trelio-browser-text-input.json';
+
+const browserTextError = code => Object.assign(new Error(code), { code });
+
+export function isSkillBrowserText(text) {
+  return typeof text === 'string' && text.length <= SKILL_BROWSER_TEXT_MAX_LENGTH
+    && !!text.trim() && text.isWellFormed() && !text.includes('\0');
+}
+
+export function isSkillBrowserTextCommand(args) {
+  return args.length === 3 && args[0] === 'type-text' && args[1] === '--frameId'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(args[2]);
+}
+
+export async function readSkillBrowserText(stream) {
+  let size = 0;
+  const chunks = [];
+  try {
+    for await (const chunk of stream) {
+      const bytes = Buffer.from(chunk);
+      size += bytes.length;
+      if (size > SKILL_BROWSER_TEXT_MAX_BYTES) throw browserTextError('SKILL_BROWSER_TEXT_INVALID');
+      chunks.push(bytes);
+    }
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
+    if (!isSkillBrowserText(text)) throw browserTextError('SKILL_BROWSER_TEXT_INVALID');
+    return text;
+  } catch {
+    throw browserTextError('SKILL_BROWSER_TEXT_INVALID');
+  }
+}
+
+// The existing signature, trust/consent, account and browser checks still run.
+// Opt-in is a fixed verified package file. Calls cannot expose stdin to legacy
+// providers, credential commands, or a caller-selected local executable.
+export function assertSkillBrowserTextSupported(manifest, args) {
+  const marker = manifest.files.find(file => file.path === SKILL_BROWSER_TEXT_MARKER);
+  if (!manifest.browserSession || manifest.entrypoint.interpreter !== 'node'
+    || !manifest.capabilities.includes('browser') || !manifest.capabilities.includes('local-session')
+    || !Buffer.isBuffer(marker?.bytes) || marker.bytes.length > 64
+    || marker.bytes.toString('utf8').trim() !== '{"schemaVersion":1}'
+    || !isSkillBrowserTextCommand(args)) {
+    throw browserTextError('SKILL_BROWSER_TEXT_UNSUPPORTED');
+  }
+}
+
 export const BROWSER_SESSION_API_VERSION = 1;
 export const PLAYWRIGHT_VERSION = "1.60.0";
 export const DEFAULT_LEASE_MS = 30 * 60 * 1000;
