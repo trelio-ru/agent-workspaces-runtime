@@ -101,7 +101,10 @@ import {
   GitPrerequisiteError,
   verifyGitRuntime,
 } from "./trelio-git.mjs";
-import { ensureWorkingFolderGitIgnore, readManagedBinding } from "./trelio-folder-onboarding.mjs";
+import {
+  createTrelioMultiToolExtension, ensureWorkingFolderGitIgnore, multiToolScopeMatches, readManagedBinding,
+  readMultiToolExtensionScope, readMultiToolScopeContinuation,
+} from "./trelio-folder-onboarding.mjs";
 import { SecretBrowserFillError } from "./trelio-secret-browser.mjs";
 import {
   assertBrowserFillBindingUnchanged,
@@ -22363,10 +22366,20 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
     }
     process.stdout.write(`${JSON.stringify(await prepareMimoDesktopInstallation(), null, 2)}\n`);
   } else if (command === "multitool") {
-    if (positional.length !== 1 || positional[0] !== "install" || Object.keys(options).length) {
-      throw new Error("Команда multitool поддерживает только install без параметров.");
+    if (positional.length === 1 && positional[0] === "install" && !Object.keys(options).length) {
+      process.stdout.write(`${JSON.stringify(await prepareMultiToolInstallation(), null, 2)}\n`);
+    } else if (positional.length === 1 && positional[0] === "extension"
+      && typeof options.folder === "string" && Object.keys(options).length === 1) {
+      // Serve only this packaged module after the stable loader has selected
+      // and verified the package. The caller cannot request a file or supply
+      // a company; the exact project binding is read locally.
+      const scope = await readMultiToolExtensionScope(options.folder);
+      const source = [multiToolScopeMatches, readMultiToolScopeContinuation, createTrelioMultiToolExtension]
+        .map((definition) => `export ${definition.toString()}\n`).join("");
+      process.stdout.write(`${JSON.stringify({ schemaVersion: 1, scope, source })}\n`);
+    } else {
+      throw new Error("Команда multitool поддерживает install и extension --folder <папка>.");
     }
-    process.stdout.write(`${JSON.stringify(await prepareMultiToolInstallation(), null, 2)}\n`);
   } else if (command === "doctor") {
     await doctor(options);
   } else if (command === "login") {

@@ -2334,7 +2334,12 @@ MiMo uses canonical local tool names in returned routes and wrong-server
 recovery; Kimi's short aliases belong to Kimi only.
 [MultiTool](docs/agent-workspace-runtime.md#мультитул) uses the same signed loader
 and an independent OAuth/bridge namespace. The macOS installer returns one
-config entry. Exact open/inspect routes omit chat cwd; read the returned local
+config entry. Explicit folder setup adds the stable project extension adapter
+after the binding, with CAS and no replacement of unfamiliar files. The adapter
+loads only the selected signed module and exact managed scope. The extension
+uses MultiTool's original MCP and enforces first-read tool ordering in a fresh
+top-level chat. The original native rules read completes its exact encrypted
+hop before delivering authority. Exact open/inspect routes omit chat cwd; read the returned local
 authority through EOF before using the materialized Workspace. The shared folder
 template checks relevant accepted task Workspaces after `get_task` and before
 external sources, using the read-only route unless a write is needed.

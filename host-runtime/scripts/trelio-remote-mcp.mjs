@@ -109,6 +109,7 @@ import {
   prepareTrelioFolderOnboarding,
   prepareTrelioFolderDiagnostic,
   projectFolderGitHistoryBlocker,
+  readMultiToolScopeContinuation,
   TrelioFolderOnboardingError,
 } from "./trelio-folder-onboarding.mjs";
 import {
@@ -9144,6 +9145,15 @@ export const createMultiToolConnection = ({
       // the presentation client label here so a default cannot imply Codex.
       const input = name === "prepare_agent_workspace_run" ? { ...args, clientKind: "multitool" } : args;
       const result = projectDesktopLocalResult(await native.call(name, input, signal), "multitool", { workspaceToolName: workspaceTool.name });
+      if (name === "get_agent_instructions" && typeof args?.companySlug === "string"
+        && !args.forEditing && !args.includeHistory) {
+        const continuation = readMultiToolScopeContinuation(result.structuredContent, args);
+        // A routing envelope is not loaded authority. This single exact read
+        // can complete its selected local hop on the original MCP request,
+        // before MultiTool gives the result back to the model. The local
+        // dispatcher still performs its ordinary scope, ACL and device checks.
+        if (continuation) return projectText(await execute(TRELIO_LOCAL_ACTION_TOOL.name, continuation, signal), name);
+      }
       return projectText(projectPreparation(name, result, workspaceTool.name), name);
     },
   };

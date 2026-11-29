@@ -842,6 +842,48 @@ test("MultiTool enforces the final skill budget for remote and local reads", asy
   }
 });
 
+test("MultiTool completes the exact encrypted rules read on the original MCP call", async () => {
+  const { createMultiToolConnection } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  const scope = { companySlug: "test-company", projectSlug: "test-project" };
+  const continuation = { schemaVersion: 1, route: "action", parameters: {
+    companySlug: scope.companySlug, nativeTool: "get_agent_instructions",
+    arguments: { ...scope, forEditing: false, includeHistory: false },
+  } };
+  const route = { code: "MCP_LOCAL_CONTEXT_REQUIRED", providerSelection: {
+    provider: "local_company_context", server: "trelio-remote-skills", tool: "continue_trelio_local_action",
+    nativeTool: "get_agent_instructions", arguments: continuation,
+  } };
+  const body = { company: { slug: scope.companySlug }, project: { slug: scope.projectSlug },
+    effective: { compiledMarkdown: "# Exact instructions" } };
+  const calls = [];
+  const readSignal = new AbortController().signal;
+  const connection = createMultiToolConnection({
+    native: { call: async (tool, args, signal) => {
+      assert.equal(signal, readSignal);
+      calls.push({ tool, args });
+      return output(route);
+    } },
+    local: async (message, options) => {
+      assert.equal(options.signal, readSignal);
+      calls.push({ tool: message.params.name, args: message.params.arguments });
+      return { result: output(body) };
+    },
+  });
+  const completed = await connection.call("get_agent_instructions", scope, readSignal);
+  assert.deepEqual(JSON.parse(completed.content[0].text), body);
+  assert.deepEqual(calls.splice(0), [
+    { tool: "get_agent_instructions", args: scope },
+    { tool: "continue_trelio_local_action", args: continuation },
+  ]);
+
+  // Scope and editing semantics cannot be changed by a routing descriptor.
+  for (const args of [{ ...scope, projectSlug: undefined }, { ...scope, forEditing: true }]) {
+    const retained = await connection.call("get_agent_instructions", args, readSignal);
+    assert.equal(retained.structuredContent.code, route.code);
+    assert.deepEqual(calls.splice(0), [{ tool: "get_agent_instructions", args }]);
+  }
+});
+
 test("MultiTool sends exact open and inspect envelopes and plans complete local authority reads", async t => {
   const { createMultiToolConnection } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
   const { buildLocalTaskReadToolResult } = await import("../host-runtime/scripts/trelio-task-read-budget.mjs");

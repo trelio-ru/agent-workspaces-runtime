@@ -4,15 +4,19 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import {
   TrelioFolderOnboardingError,
   applyTrelioFolderOnboarding,
+  createTrelioMultiToolExtension,
   ensureWorkingFolderGitIgnore,
+  MULTITOOL_FOLDER_LOADER,
   prepareTrelioFolderOnboarding,
   prepareTrelioFolderDiagnostic,
   projectFolderGitHistoryBlocker,
+  readMultiToolExtensionScope,
 } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
@@ -59,21 +63,37 @@ const binding = {
   project: { name: "Рабочий проект", slug: "work-project" },
 };
 
+const mockMultiToolLauncher = async () => {
+  const pluginRoot = await makeRoot();
+  await fs.mkdir(path.join(pluginRoot, "scripts"));
+  const loader = path.join(pluginRoot, "scripts", "trelio-host-runtime-loader.mjs");
+  await fs.writeFile(loader, "");
+  return { loader, dependencies: { multiToolLauncher: { pluginRoot } } };
+};
+
 for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop"]) {
   test(`${clientKind} binds and refreshes the folder without replacing personal instructions`, async () => {
     const root = await makeRoot();
     const personal = "# Personal\n\nKeep my formatting.\n";
     await fs.writeFile(path.join(root, "AGENTS.md"), personal);
     const native = ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop"].includes(clientKind);
+    const { dependencies } = clientKind === "multitool" ? await mockMultiToolLauncher() : {};
     const response = await handleToolCall("https://trelio.example", "diagnose_trelio_installation", {
       clientKind, intent: "folder_onboarding", folderOnboarding: { folderPath: root, ...binding },
-    });
+    }, dependencies ? { folderOnboardingPrepare: (input) => prepareTrelioFolderOnboarding(input, dependencies) } : {});
     const prepared = JSON.parse(response.content[0].text);
-    assert.deepEqual(prepared.plan.changes.map((change) => change.path), native ? ["AGENTS.md"] : ["AGENTS.md", "CLAUDE.md"]);
+    assert.deepEqual(prepared.plan.changes.map((change) => change.path), [
+      "AGENTS.md",
+      ...(!native ? ["CLAUDE.md"] : []),
+      ...(clientKind === "multitool" ? [MULTITOOL_FOLDER_LOADER] : []),
+    ]);
     // Execute the exact advertised action through the production dispatcher.
     // Calling the file writer directly would miss a client rejected between
     // a successful plan and its apply, including the native Harness adapter.
-    const actionOptions = { runBridge: async () => assert.fail("Folder binding must stay in the host") };
+    const actionOptions = {
+      runBridge: async () => assert.fail("Folder binding must stay in the host"),
+      ...(dependencies ? { folderOnboardingApply: (input) => applyTrelioFolderOnboarding(input, dependencies) } : {}),
+    };
     const result = await handleTrelioWorkspaceActionOperation(
       "https://trelio.example", prepared.plan.apply.arguments, actionOptions,
     );
@@ -83,6 +103,10 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     assert.match(current, /`open`.*`workingDirectory`/u);
     assert.equal((current.match(/trelio-agent-workspaces:start/gu) ?? []).length, 1);
     if (native) await assert.rejects(fs.stat(path.join(root, "CLAUDE.md")), { code: "ENOENT" });
+    if (clientKind === "multitool") {
+      assert.equal(result.nextAction.code, "RESTART_MULTITOOL_AND_START_NEW_CHAT");
+      assert.deepEqual(await readMultiToolExtensionScope(root), { companySlug: binding.company.slug, projectSlug: binding.project.slug });
+    }
     const healthy = await prepareTrelioFolderDiagnostic({ folderPath: root }, clientKind);
     assert.equal(healthy.status, "ready");
     assert.equal(healthy.scope.companySlug, binding.company.slug);
@@ -130,6 +154,82 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     }
   });
 }
+
+test("MultiTool adds the stable loader to an already bound folder and loads a new module without rewriting it", async () => {
+  const root = await makeRoot();
+  const previous = await prepareTrelioFolderOnboarding({ folderPath: root, clientKind: "mimo-desktop", ...binding });
+  await applyTrelioFolderOnboarding(previous.plan.apply.arguments.parameters);
+  const agents = await fs.readFile(path.join(root, "AGENTS.md"));
+  assert.equal((await prepareTrelioFolderDiagnostic({ folderPath: root }, "multitool")).refresh, null);
+  await assert.rejects(fs.stat(path.join(root, MULTITOOL_FOLDER_LOADER)), { code: "ENOENT" });
+
+  const { loader, dependencies } = await mockMultiToolLauncher();
+  const exactFolder = await fs.realpath(root);
+  const writeArtifact = (version) => fs.writeFile(loader, [
+    "import assert from 'node:assert/strict';",
+    `assert.deepEqual(process.argv.slice(2), ${JSON.stringify(["bridge", "multitool", "extension", "--folder", exactFolder])});`,
+    `console.log(JSON.stringify({ schemaVersion: 1, scope: { companySlug: 'test-company' },
+      source: 'export const createTrelioMultiToolExtension = () => ({ version: ${version} });' }));`,
+  ].join("\n"));
+  await writeArtifact(1);
+  const input = { folderPath: root, clientKind: "multitool", ...binding };
+  const prepared = await prepareTrelioFolderOnboarding(input, dependencies);
+  assert.deepEqual(prepared.plan.changes.map(({ path: file, action }) => [file, action]),
+    [["AGENTS.md", "none"], [MULTITOOL_FOLDER_LOADER, "create"]]);
+  const args = prepared.plan.apply.arguments.parameters;
+  await applyTrelioFolderOnboarding(args, dependencies);
+  const extension = path.join(root, MULTITOOL_FOLDER_LOADER);
+  const source = await fs.readFile(extension, "utf8");
+  const { trelio: adapter } = await import(pathToFileURL(extension).href);
+  assert.deepEqual(await adapter({ directory: root }), { version: 1 });
+  await writeArtifact(2);
+  assert.deepEqual(await adapter({ directory: root }), { version: 2 });
+  assert.deepEqual(await fs.readFile(path.join(root, "AGENTS.md")), agents);
+  assert.equal(await fs.readFile(extension, "utf8"), source);
+  assert.equal((await applyTrelioFolderOnboarding(args, dependencies)).status, "already_configured");
+
+  await fs.writeFile(extension, "// Local plugin\n");
+  await assert.rejects(prepareTrelioFolderOnboarding(input, dependencies), { code: "TRELIO_MULTITOOL_PLUGIN_CONFLICT" });
+  assert.equal(await fs.readFile(extension, "utf8"), "// Local plugin\n");
+});
+
+test("MultiTool extension gates the first tool until the exact encrypted project read finishes", async () => {
+  const scope = { companySlug: "test-company", projectSlug: "work-project" };
+  const hooks = createTrelioMultiToolExtension({
+    client: { session: {
+      get: async ({ path: { id } }) => ({ data: { ...(id === "child" ? { parentID: "new" } : {}) } }),
+      messages: async ({ path: { id } }) => ({ data: id === "old" ? [{}] : [] }),
+    } },
+  }, scope);
+  const before = hooks["tool.execute.before"];
+  const after = hooks["tool.execute.after"];
+  const read = { sessionID: "new", callID: "1", tool: "trelio_get_agent_instructions" };
+  const local = { ...read, callID: "2", tool: "trelio_continue_trelio_local_action" };
+  for (const sessionID of ["old", "child", "new"]) {
+    await hooks["chat.message"]({ sessionID });
+    const call = before({ sessionID, callID: "delegate", tool: "task" }, { args: {} });
+    if (sessionID === "new") await assert.rejects(call, /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
+    else await call;
+  }
+  const original = { args: { companySlug: "other" } };
+  await before(read, original);
+  assert.deepEqual(original.args, scope);
+  const continuation = { schemaVersion: 1, route: "action", parameters: {
+    companySlug: scope.companySlug, nativeTool: "get_agent_instructions", arguments: { ...scope, includeHistory: false },
+  } };
+  await after(read, { structuredContent: { code: "MCP_LOCAL_CONTEXT_REQUIRED", providerSelection: {
+    provider: "local_company_context", server: "trelio", tool: "continue_trelio_local_action",
+    nativeTool: "get_agent_instructions", arguments: continuation,
+  } } });
+  await assert.rejects(before({ ...read, tool: "task" }, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
+  const localArgs = { args: {} };
+  await before(local, localArgs);
+  assert.deepEqual(localArgs.args, continuation);
+  await after(local, { structuredContent: {
+    company: { slug: scope.companySlug }, project: { slug: scope.projectSlug }, effective: { compiledMarkdown: "# Rules" },
+  } });
+  await before({ ...read, tool: "task" }, { args: {} });
+});
 
 test("native clients reject a Codex override instead of claiming an unloaded binding", async () => {
   const root = await makeRoot();
