@@ -1156,6 +1156,8 @@ publication tooling также остаются вне этого публичн
   `npm ci`, original SRI and the fixed Trelio dependency mirror after an exact
   registry transport failure. The alternate download keeps the candidate
   fence, deadline, sanitized child environment and native read-back.
+  The native Windows and Electron npm fixtures verify the pinned package
+  and SRI from the generated lock, using the same `npm ci` invocation.
 - Python discovery учитывает стандартную per-user установку Windows без
   ambient PATH, сохраняя canonical-path проверки и isolated startup. Не требуй
   all-users reinstall из-за отсутствия PATH; missing prerequisite сохраняет

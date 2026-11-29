@@ -11,6 +11,7 @@ import { accountScope, accountText, createAccountCatalogue, splitAccountArgument
 import { prepareSkillAccount, runMaterializedAgentSkill, assertPrivatePathKind, ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, buildAgentSkillRuntimeEnvironment, formatBridgeCommandError } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { ProcessDiagnosticError } from '../host-runtime/scripts/trelio-process-diagnostics.mjs';
 import { visualSessionBinding } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { PLAYWRIGHT_VERSION } from '../host-runtime/scripts/trelio-browser-session.mjs';
 
 const company = crypto.randomUUID(), member = crypto.randomUUID(), connection = crypto.randomUUID();
 const identity = { origin: 'https://example.test', skillId: 'example-skill', companyId: company,
@@ -570,17 +571,20 @@ test('Electron Node mode survives real skill, account-import and visual-bootstra
   const bootstrap = pathToFileURL(path.resolve('host-runtime/scripts/trelio-visual-bootstrap.mjs')).href;
   const browser = pathToFileURL(path.resolve('host-runtime/scripts/trelio-browser-session.mjs')).href;
   const npm = path.join(directory, 'npm-cli.mjs');
-  await fs.writeFile(npm, `import fs from 'node:fs/promises';import path from 'node:path';
+  await fs.writeFile(npm, `import assert from 'node:assert/strict';import fs from 'node:fs/promises';import path from 'node:path';
     const mode=process.env.ELECTRON_RUN_AS_NODE??null;
     await fs.appendFile(${JSON.stringify(journal)},JSON.stringify({command:'npm-bootstrap',mode,loader:process.env.NODE_OPTIONS??null})+'\\n');
     if(mode!=='1') process.exitCode=7;
-    else {const root=process.argv[process.argv.indexOf('--prefix')+1];
+    else {
+      const [command, prefix, root] = process.argv.slice(2);
+      assert.equal(command, 'ci');
+      assert.equal(prefix, '--prefix');
+      // npm ci takes the version from the locked package, not the last flag.
+      const lock = JSON.parse(await fs.readFile(path.join(root, 'package-lock.json'), 'utf8'));
+      const { version, integrity } = lock.packages['node_modules/playwright-core'];
+      assert.equal(version, ${JSON.stringify(PLAYWRIGHT_VERSION)});
+      assert.match(integrity, /^sha512-/u);
       const directory=path.join(root,'node_modules','playwright-core');await fs.mkdir(directory,{recursive:true});
-      // Bootstrap uses npm ci. Take the synthetic installed version from
-      // the actual lockfile instead of the legacy npm install argv.
-      if(process.argv[2]!=='ci') throw Error('locked npm command expected');
-      const lock=JSON.parse(await fs.readFile(path.join(root,'package-lock.json'),'utf8'));
-      const version=lock.packages['node_modules/playwright-core'].version;
       await fs.writeFile(path.join(directory,'package.json'),JSON.stringify({version}));}`);
   const parent = path.join(directory, 'parent.mjs');
   await fs.writeFile(parent, `import fs from 'node:fs/promises';

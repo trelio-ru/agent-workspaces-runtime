@@ -695,13 +695,17 @@ test("Windows native bootstrap runs discovered npm-cli.js with the desktop Node 
       const assert = require("node:assert/strict");
       const fs = require("node:fs");
       const path = require("node:path");
-      const argv = process.argv.slice(2);
-      assert.equal(argv[0], "install");
-      assert.equal(argv[1], "--prefix");
-      assert.equal(argv.at(-1), "playwright-core@${PLAYWRIGHT_VERSION}");
-      const directory = path.join(argv[2], "node_modules", "playwright-core");
+      const [command, prefix, root] = process.argv.slice(2);
+      assert.equal(command, "ci");
+      assert.equal(prefix, "--prefix");
+      // Check the same lock npm would consume even when the prefix has spaces.
+      const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
+      const { version, integrity } = lock.packages["node_modules/playwright-core"];
+      assert.equal(version, "${PLAYWRIGHT_VERSION}");
+      assert.match(integrity, /^sha512-/u);
+      const directory = path.join(root, "node_modules", "playwright-core");
       fs.mkdirSync(directory, { recursive: true });
-      fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({ version: "${PLAYWRIGHT_VERSION}" }));
+      fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({ version }));
       fs.writeFileSync(path.join(directory, "index.js"), "module.exports = {};");
     `);
     const invocation = resolveNpmInvocation({
