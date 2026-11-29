@@ -65,6 +65,7 @@ import {
   rebuildHydratedLocalActionTaskDocuments,
   resolveMirrorPaths,
   resolveLocalProposalPreparation,
+  runLocalProcess,
   searchCompanyContextMirror,
   searchAgentSecretsFromMirror,
   searchWorkspaceFilesFromMirror,
@@ -340,6 +341,24 @@ test("signed browser input reaches only the same skill's bridge stdin", async ()
   for (const candidate of [{ ...manifest, files: [] }, { ...manifest, capabilities: ["browser"] }]) {
     assert.throws(() => assertSkillBrowserTextSupported(candidate, command), { code: "SKILL_BROWSER_TEXT_UNSUPPORTED" });
   }
+});
+
+test("the local MCP process delivers EOF with and without a browser text payload", async () => {
+  const reader = new URL("../host-runtime/scripts/trelio-browser-session.mjs", import.meta.url).href;
+  const args = ["--input-type=module", "-e", `
+    import { readSkillBrowserText } from ${JSON.stringify(reader)};
+    try {
+      process.stdout.write(await readSkillBrowserText(process.stdin));
+    } catch (error) {
+      process.stderr.write(error.code);
+      process.exitCode = 1;
+    }
+  `];
+  await assert.rejects(runLocalProcess(process.execPath, args, { signal: AbortSignal.timeout(5000) }),
+    error => error.code === 1 && error.stderr === "SKILL_BROWSER_TEXT_INVALID");
+  const input = "  Рабочий запрос 🧾\n";
+  const result = await runLocalProcess(process.execPath, args, { input, signal: AbortSignal.timeout(5000) });
+  assert.equal(result.stdout, input);
 });
 
 test("declared structured skill input uses only the private bridge pipe", async () => {
@@ -6469,13 +6488,16 @@ test("exact document raw scope uses resolved UUID while hydrated aliases retain 
 
 
 test("published workspace handoff fields are typed and scoped to the three saving operations", async () => {
-  const { handleLocalMcpMessage } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  const { createMultiToolConnection, handleLocalMcpMessage } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
   const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   const published = response.result.tools.find(tool => tool.name === TRELIO_WORKSPACE_ACTION_TOOL.name);
   assert.match(published.description, /Copy action\.arguments\. Handoff: checkpoint\/pause\/finish only\./u);
+  const multiTool = createMultiToolConnection({ native: { listTools: async () => [] } });
+  assert.deepEqual(await multiTool.listTools(undefined, { toolNames: [published.name] }), [published]);
   const fields = published.inputSchema.properties.parameters.properties;
   assert.deepEqual(Object.keys(fields).sort(), ["browserText", "evidence", "filePaths", "nextAction", "questions", "skillInput", "summary"]);
   assert.equal(fields.nextAction.type, "string");
+  assert.equal(fields.browserText.type, "string");
   assert.deepEqual(fields.evidence, { type: "array", items: { type: "string" } });
   assert.throws(() => buildTrelioWorkspaceActionInvocation({
     schemaVersion: 1, operation: "finish", workingDirectory: actionWorkingDirectory,

@@ -10529,7 +10529,7 @@ const normalizeGitHead = (value, fieldName) => {
   return head;
 };
 
-const runLocalProcess = async (executable, argumentsList, { cwd, signal, input, onProgress, env } = {}) => {
+export const runLocalProcess = async (executable, argumentsList, { cwd, signal, input, onProgress, env } = {}) => {
   // Resolve the invocation signal here as well as at HTTP dispatch: a late
   // filesystem continuation must not spawn a writer after its MCP timeout.
   signal = trelioCallSignal(signal);
@@ -10543,12 +10543,11 @@ const runLocalProcess = async (executable, argumentsList, { cwd, signal, input, 
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
   });
-  // Checkpoint content crosses only this invocation's stdin pipe. Never put
-  // native JSON in argv, environment, a temporary file or the process output.
-  if (input !== undefined) {
-    pending.child.stdin.on("error", () => {}); // Early child exit is reported by the process result.
-    pending.child.stdin.end(input);
-  }
+  // This MCP child is non-interactive. Close stdin even when input is absent,
+  // so a provider that reads to EOF can report missing input without a timeout.
+  // Supplied content stays in this pipe and never enters argv or the environment.
+  pending.child.stdin.on("error", () => {}); // Early exit is reported by the process result.
+  pending.child.stdin.end(input);
   return pending;
 };
 
@@ -13610,7 +13609,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
         filePaths: { type: "array", items: { type: "string" }, maxItems: 1000 },
         questions: { type: "array", items: { type: "string" }, maxItems: 50 },
         nextAction: { type: "string" },
-        browserText: {},
+        browserText: { type: "string" },
         // The signed command supplies the concrete type. The dispatcher
         // validates the object-or-text envelope before any child starts.
         skillInput: {},

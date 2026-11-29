@@ -126,7 +126,8 @@ export const PLUGIN_CONTEXT_TOKEN_LIMITS = Object.freeze({
   localMcpInstructions: 650,
   modelVisibleLocalToolSchemas: 3_500 + 160 + 768 + 92 + 312,
   clientPrefixedLocalToolSchemas: 13_000 + 160 + 650 + 768 + 650 + 92 + 650 + 942,
-  clientPrefixedTaskRunLocalToolSchemas: 750 + 82,
+  // The explicit browserText string type adds three tokens to this one tool.
+  clientPrefixedTaskRunLocalToolSchemas: 750 + 82 + 3,
   representativeLocalProposalResult: 1_650,
   representativeLocalAttachmentResult: 200,
   representativeReusedInstructionResult: 520,

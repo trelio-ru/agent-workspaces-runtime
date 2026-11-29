@@ -1879,6 +1879,8 @@ Exact legacy template bytes для распознавания при мигра�
 - Описание Workspace action ограничивает handoff поля операциями
   checkpoint/pause/finish. Для open и status сохраняй exact action.arguments
   и проверяй опубликованный tools/list вместе с dispatcher.
+  `browserText` остаётся строкой в общем каталоге. Неинтерактивный MCP
+  завершает stdin дочернего процесса и при отсутствии данных.
 - Standalone encrypted rules read через `context/native_read` использует native
   settings handler и верхний hook proof, сохраняя history/editing и native
   envelope. Этот exact переход не допускает context mutations или guessed
