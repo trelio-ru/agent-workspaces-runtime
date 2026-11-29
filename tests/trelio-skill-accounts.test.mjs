@@ -576,7 +576,11 @@ test('Electron Node mode survives real skill, account-import and visual-bootstra
     if(mode!=='1') process.exitCode=7;
     else {const root=process.argv[process.argv.indexOf('--prefix')+1];
       const directory=path.join(root,'node_modules','playwright-core');await fs.mkdir(directory,{recursive:true});
-      const version=process.argv.at(-1).slice('playwright-core@'.length);
+      // Bootstrap uses npm ci. Take the synthetic installed version from
+      // the actual lockfile instead of the legacy npm install argv.
+      if(process.argv[2]!=='ci') throw Error('locked npm command expected');
+      const lock=JSON.parse(await fs.readFile(path.join(root,'package-lock.json'),'utf8'));
+      const version=lock.packages['node_modules/playwright-core'].version;
       await fs.writeFile(path.join(directory,'package.json'),JSON.stringify({version}));}`);
   const parent = path.join(directory, 'parent.mjs');
   await fs.writeFile(parent, `import fs from 'node:fs/promises';
