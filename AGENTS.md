@@ -769,8 +769,10 @@ publication tooling также остаются вне этого публичн
   signed opt-in и SAME admitted skill/account path. Terminal stdin не является
   межходовым протоколом; новый канал не подключается к старому denied terminal.
   Unknown result читается по прежнему request ID без replay. Сохраняй историю
-  до закрытия сессии без лимита числа команд. Host не исполняет caller source
-  и не меняет provider auth/mutation authority.
+  до закрытия сессии без лимита числа команд. События рабочей Page добавляет
+  общий controller по opt-in caller после проверки кабинета; параметры файла
+  и URL остаются у provider. Host не исполняет caller source и не меняет
+  provider auth/mutation authority.
 - Локальные формы и private skills используют общий [renderer](docs/local-forms.md):
   декларативные поля/QR/status, без собственной HTML/CSS-копии и secret prefill.
   Protected input новых company/private Secret использует тот же loopback и writer;

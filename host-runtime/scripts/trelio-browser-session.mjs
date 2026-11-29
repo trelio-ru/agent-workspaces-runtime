@@ -1657,6 +1657,67 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
     }
   }
 
+  // The caller admits a working Page after its own origin/auth checks. Only
+  // that Page and popups it opens are observed. The controller never connects
+  // to a browser, reads URLs or saves files on the caller's behalf.
+  function createBrowserPageObserver(publish) {
+    const pages = new Map();
+    let root, nextPageId = 0, nextDownloadId = 0, stopped = false;
+
+    function track(page, pageId) {
+      const popup = child => {
+        if (stopped || pages.has(child)) return;
+        const childId = ++nextPageId;
+        // Overflow is already reported by the shared feed. Don't grow the
+        // listener set for popups the observer can't report.
+        if (publish({ type: 'page_opened', pageId: childId, openerPageId: pageId })) track(child, childId);
+      };
+      const download = file => {
+        const downloadId = ++nextDownloadId;
+        if (!publish({ type: 'download_started', pageId, downloadId })) return;
+        const finish = status => {
+          if (!stopped) publish({ type: 'download_finished', pageId, downloadId, status });
+        };
+        // Playwright waits for the transfer here. Error strings, filenames and
+        // local paths are private. A completed transfer is not a verified save.
+        void Promise.resolve().then(() => file.failure()).then(
+          failure => finish(failure === null ? 'completed' : 'failed'),
+          () => finish('failed'),
+        );
+      };
+      const close = () => {
+        detach();
+        publish({ type: 'page_closed', pageId });
+      };
+      const detach = () => {
+        page.off('popup', popup);
+        page.off('download', download);
+        page.off('close', close);
+        pages.delete(page);
+      };
+      page.on('popup', popup);
+      page.on('download', download);
+      page.on('close', close);
+      pages.set(page, detach);
+    }
+
+    return {
+      observe(page) {
+        if (stopped || !page || page.isClosed() || (root && root !== page)) return false;
+        if (!root) {
+          track(page, ++nextPageId);
+          root = page;
+        }
+        return true;
+      },
+      close() {
+        stopped = true;
+        for (const detach of pages.values()) detach();
+        root = undefined;
+      },
+    };
+  }
+
   async function openController(descriptor, { handle, onClose }) {
     if (!exact(descriptor, ['apiVersion', 'sessionId', 'ownerFile', 'deadlineAt', 'moduleUrl'])
       || descriptor.apiVersion !== 1 || descriptor.moduleUrl !== import.meta.url
@@ -1677,7 +1738,7 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
     let queue = Promise.resolve(), stopping = false, sequence = 0, eventBytes = 0, eventOverflow = false;
     let resolveClosed;
     const closed = new Promise(resolve => { resolveClosed = resolve; });
-    const publish = value => {
+    const appendEvent = (value, browser = false) => {
       if (!alive()) return false;
       // Reporting must not reject an otherwise verified auth promise. Retain an
       // explicit observation gap rather than crash the caller or rewrite proof.
@@ -1685,16 +1746,22 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
       try { event = boundedJson(value, 4096); } catch { eventOverflow = true; return false; }
       const bytes = Buffer.byteLength(JSON.stringify(event));
       if (events.length >= 64 || eventBytes + bytes > 262_144) { eventOverflow = true; return false; }
-      events.push({ sequence: ++sequence, value: event }); eventBytes += bytes;
+      events.push({ sequence: ++sequence, value: event, browser }); eventBytes += bytes;
       return true;
     };
-    const snapshot = since => {
-      const result = { state: 'ready', deadlineAt: original.deadlineAt, events: [], eventOverflow, sequence, nextSequence: since };
-      for (const event of events) {
-        if (event.sequence <= since) continue;
-        const candidate = { ...result, events: [...result.events, event], nextSequence: event.sequence };
+    const publish = value => appendEvent(value);
+    const observer = createBrowserPageObserver(value => appendEvent(value, true));
+    const withEvents = (base, since, browserOnly = false) => {
+      const result = { ...base, events: [], eventOverflow, sequence, nextSequence: since };
+      // Poll must still deliver a valid command result at the existing size
+      // boundary. Status can deliver observations independently of that result.
+      if (!fitsDelivery(result)) return base;
+      for (const { sequence, value, browser } of events) {
+        if (sequence <= since || (browserOnly && !browser)) continue;
+        const entry = { sequence, value };
+        const candidate = { ...result, events: [...result.events, entry], nextSequence: sequence };
         if (!fitsDelivery(candidate)) break;
-        result.events.push(event); result.nextSequence = event.sequence;
+        result.events.push(entry); result.nextSequence = sequence;
       }
       return result;
     };
@@ -1703,6 +1770,7 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
     const close = async (preserveResponse = false) => {
       if (stopping) return closed;
       stopping = true; clearTimeout(timer);
+      observer.close();
       // Stop input first, then attempt ALL caller-owned cleanup through its one
       // callback. A hung handler does not block expiry cleanup. No saved PID is
       // ever killed. Native credential guards retain their independent deadline.
@@ -1743,7 +1811,10 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
         const input = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
         if (!alive()) throw new Error();
         if (exact(input, ['operation', 'since']) && input.operation === 'status' && Number.isSafeInteger(input.since) && input.since >= 0) {
-          reply(snapshot(input.since)); return;
+          reply(withEvents({
+            state: 'ready', deadlineAt: original.deadlineAt, browserEventsSupported: true,
+          }, input.since));
+          return;
         }
         if (exact(input, ['operation']) && input.operation === 'close') {
           const result = await close(true);
@@ -1753,7 +1824,11 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
         if (!validUuid(input.requestId)) throw new Error();
         if (exact(input, ['operation', 'requestId']) && input.operation === 'poll') {
           const attempt = attempts.get(input.requestId);
-          reply(attempt ? { state: attempt.state, ...(attempt.state === 'completed' ? { result: attempt.result } : {}) } : { state: 'unknown_request' }); return;
+          if (!attempt) { reply({ state: 'unknown_request' }); return; }
+          const result = { state: attempt.state, ...(attempt.state === 'completed' ? { result: attempt.result } : {}) };
+          const terminal = attempt.state === 'completed' || attempt.state === 'outcome_unknown';
+          reply(terminal && attempt.browserSince !== undefined ? withEvents(result, attempt.browserSince, true) : result);
+          return;
         }
         if (!exact(input, ['operation', 'requestId', 'command']) || input.operation !== 'submit') throw new Error();
         const command = boundedJson(input.command, MAX_INPUT - 1024), hash = digest(command);
@@ -1766,8 +1841,19 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
         queue = queue.then(async () => {
           if (!alive()) { attempt.state = 'expired'; return; }
           attempt.state = 'running';
+          const before = sequence;
+          const observeBrowserPage = page => {
+            if (!alive() || attempt.state !== 'running') return false;
+            try {
+              if (!observer.observe(page)) return false;
+              // Events are observations since dispatch, not proof that this
+              // command caused them. Late events remain available in status.
+              attempt.browserSince = before;
+              return true;
+            } catch { return false; }
+          };
           try {
-            attempt.result = boundedJson((await handle(command)) ?? null, MAX_RESULT);
+            attempt.result = boundedJson((await handle(command, { observeBrowserPage })) ?? null, MAX_RESULT);
             deliverable({ state: 'completed', result: attempt.result }); attempt.state = 'completed';
           }
           catch { attempt.state = 'outcome_unknown'; }

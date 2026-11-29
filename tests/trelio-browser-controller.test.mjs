@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import http from 'node:http';
 // Private helper module roots are computed at import time. Isolate HOME BEFORE
 // importing them, not merely before a later file write/native request.
@@ -181,6 +181,86 @@ test('the same browser controller accepts more than 128 commands and preserves t
     assert.equal((await submit(firstId, 'different')).state, 'request_conflict');
     assert.deepEqual(await settled(env, descriptor.sessionId, firstId), { state: 'completed', result: { count: 1 } });
     assert.equal(effects, 129);
+  } finally {
+    assert.deepEqual(await controller.close(), { state: 'closed' });
+  }
+});
+
+test('working Page events travel in command poll and later status without replay or browser data', async () => {
+  class Page extends EventEmitter { isClosed() { return false; } }
+
+  const root = new Page(), popup = new Page(), unrelated = new Page();
+  const finished = Promise.withResolvers();
+  const env = environment(), descriptor = await prepareBrowserController({ environment: env });
+  const call = (operation, args) => runBrowserControllerCommand({ environment: env,
+    command: { operation, sessionId: descriptor.sessionId, ...args } });
+  let clickCount = 0;
+  const controller = await openBrowserController(descriptor, {
+    async handle({ action }, browser) {
+      if (action === 'authorize') {
+        root.emit('popup', unrelated);
+        return { state: 'authorized' };
+      }
+
+      assert.equal(browser.observeBrowserPage(root), true);
+      assert.equal(browser.observeBrowserPage(root), true, 'one listener set per Page');
+      assert.equal(browser.observeBrowserPage(unrelated), false, 'the command cannot switch the observed root');
+      if (action === 'uncertain') {
+        root.emit('download', { failure: async () => 'private failure detail' });
+        throw new Error('the caller lost the click reply');
+      }
+
+      clickCount++;
+      controller.publish({ phase: 'provider_event' });
+      unrelated.emit('download', { failure: () => assert.fail('must not touch an unrelated file') });
+      root.emit('popup', popup);
+      popup.emit('download', {
+        suggestedFilename: () => assert.fail('filenames do not belong in the feed'),
+        url: () => assert.fail('URLs do not belong in the feed'),
+        failure: () => finished.promise,
+      });
+      return { state: 'clicked' };
+    },
+    onClose: async () => assert.equal(root.listenerCount('download'), 0),
+  });
+  try {
+    const command = action => ({ requestId: randomUUID(), skillInput: { action } });
+    assert.equal((await call('status')).browserEventsSupported, true, 'advertise before the first click');
+    const auth = command('authorize');
+    await call('submit', auth);
+    assert.deepEqual(await settled(env, descriptor.sessionId, auth.requestId), {
+      state: 'completed', result: { state: 'authorized' },
+    });
+    const click = command('click');
+    await call('submit', click);
+    const initial = await settled(env, descriptor.sessionId, click.requestId);
+    assert.deepEqual(initial.result, { state: 'clicked' });
+    assert.deepEqual(initial.events, [
+      { sequence: 2, value: { type: 'page_opened', pageId: 2, openerPageId: 1 } },
+      { sequence: 3, value: { type: 'download_started', pageId: 2, downloadId: 1 } },
+    ]);
+    assert.equal(initial.nextSequence, 3);
+    assert.equal((await call('submit', click)).state, 'completed');
+
+    finished.resolve(null);
+    await finished.promise;
+    popup.emit('close');
+    const late = await call('status', { afterSequence: initial.nextSequence });
+    assert.equal(popup.listenerCount('download'), 0);
+    assert.deepEqual(late.events.map(event => event.value), [
+      { type: 'page_closed', pageId: 2 },
+      { type: 'download_finished', pageId: 2, downloadId: 1, status: 'completed' },
+    ]);
+    assert.equal(clickCount, 1);
+
+    const uncertain = command('uncertain');
+    await call('submit', uncertain);
+    const outcome = await settled(env, descriptor.sessionId, uncertain.requestId);
+    assert.equal(outcome.state, 'outcome_unknown');
+    assert.deepEqual(outcome.events.map(event => event.value), [
+      { type: 'download_started', pageId: 1, downloadId: 2 },
+      { type: 'download_finished', pageId: 1, downloadId: 2, status: 'failed' },
+    ]);
   } finally {
     assert.deepEqual(await controller.close(), { state: 'closed' });
   }
