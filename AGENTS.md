@@ -398,6 +398,9 @@ publication tooling также остаются вне этого публичн
   Producer/consumer share one closed failure-code predicate; bare auth codes
   never acquire setup provenance. Invalid pipes expose fixed UTF-8/JSON/frame
   stages only, no output or retry grant. Test actual entry-to-entry refusal frames.
+  Scoped HTTP failures reuse the local dispatcher's stage inventory and the
+  bridge's emitted status buckets so browser, source and Workspace refusals
+  retain their exact safe code through the signed pipe.
   Owned preparation deadline errors use the SAME private-session Error/Signal
   identity, never public code/elapsed-clock inference; foreign lookalikes stay hard.
   Company-read acceptance composes serial MCP, actual request processes, native

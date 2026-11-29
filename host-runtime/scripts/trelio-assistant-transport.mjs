@@ -19,10 +19,26 @@ import { assistantSourceProcessingReferences, assistantConversationKeyMatches, a
   assistantRetiredOutcomeCompletion, ASSISTANT_TASK_MCP_READ_TOOLS } from './trelio-assistant-inbox.mjs';
 import { splitAccountArguments } from './trelio-skill-accounts.mjs';
 import { canonicalJson } from './trelio-company-encryption.mjs';
+import { bridgeHttpDiagnosticCode, isBridgeHttpFailureBucket } from './trelio-bridge-http-diagnostics.mjs';
 
 // The existing assistant native MCP wire ceiling also bounds final hydrated
 // intake delivery. Skill/task-specific paging budgets remain independent.
 const ASSISTANT_MCP_RESULT_MAX_BYTES=512*1024;
+
+const localFailureCodes=Object.freeze({workspace_arguments:'ASSISTANT_MCP_LOCAL_WORKSPACE_ARGUMENTS_FAILED',
+  source_unsubscribe:'ASSISTANT_MCP_LOCAL_SOURCE_UNSUBSCRIBE_FAILED',source_read:'ASSISTANT_MCP_LOCAL_SOURCE_READ_FAILED',source_reply:'ASSISTANT_MCP_LOCAL_SOURCE_REPLY_FAILED',
+  company_read:'ASSISTANT_MCP_LOCAL_COMPANY_READ_FAILED',task_read:'ASSISTANT_MCP_LOCAL_TASK_READ_FAILED',
+  skill_read:'ASSISTANT_MCP_LOCAL_SKILL_READ_FAILED',company_file:'ASSISTANT_MCP_LOCAL_COMPANY_FILE_FAILED',
+  attachment_read:'ASSISTANT_MCP_LOCAL_ATTACHMENT_READ_FAILED',browser:'ASSISTANT_MCP_LOCAL_BROWSER_FAILED',
+  workspace_files:'ASSISTANT_MCP_LOCAL_WORKSPACE_FILES_FAILED'});
+const localHttpFailurePrefix = stage => `ASSISTANT_MCP_LOCAL_${stage.toUpperCase()}_`;
+const scopedHttpFailurePrefixes = ['ASSISTANT_COMPANY_CONTEXT_', ...Object.keys(localFailureCodes).map(localHttpFailurePrefix)];
+
+// Keep the private pipe's accepted stages in sync with the local dispatcher.
+// A numeric status is admissible only inside an existing host diagnostic
+// bucket. This is reporting evidence and does not authorize setup or replay.
+export const isAssistantScopedHttpFailureCode = code => scopedHttpFailurePrefixes.some(prefix =>
+  code.startsWith(prefix) && isBridgeHttpFailureBucket(code.slice(prefix.length)));
 
 export class AssistantTransportError extends Error {
   constructor(code, status = null) { super(code); this.code = code; this.status = status; }
@@ -4210,12 +4226,6 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
   // native MCP endpoint. Preserve only the same reviewed recovery-code grammar
   // used by Workspace arguments; unknown local failures retain a fixed stage,
   // never their message, path, cause, response or retry authority.
-  const localFailureCodes=Object.freeze({workspace_arguments:'ASSISTANT_MCP_LOCAL_WORKSPACE_ARGUMENTS_FAILED',
-    source_unsubscribe:'ASSISTANT_MCP_LOCAL_SOURCE_UNSUBSCRIBE_FAILED',source_read:'ASSISTANT_MCP_LOCAL_SOURCE_READ_FAILED',source_reply:'ASSISTANT_MCP_LOCAL_SOURCE_REPLY_FAILED',
-    company_read:'ASSISTANT_MCP_LOCAL_COMPANY_READ_FAILED',task_read:'ASSISTANT_MCP_LOCAL_TASK_READ_FAILED',
-    skill_read:'ASSISTANT_MCP_LOCAL_SKILL_READ_FAILED',company_file:'ASSISTANT_MCP_LOCAL_COMPANY_FILE_FAILED',
-    attachment_read:'ASSISTANT_MCP_LOCAL_ATTACHMENT_READ_FAILED',browser:'ASSISTANT_MCP_LOCAL_BROWSER_FAILED',
-    workspace_files:'ASSISTANT_MCP_LOCAL_WORKSPACE_FILES_FAILED'});
   const localOperation=async(stage,action,nativeSendErrors)=>{
     try{return await action();}catch(error){
       // The arguments adapter invokes the SAME native send. Only that exact
@@ -4228,8 +4238,7 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
         // Genuine shared HTTP failures retain the SAME closed diagnostic
         // vocabulary. A provider's status-shaped Error is not native evidence;
         // prose/payload, raw status objects and auth recovery never cross.
-        const {bridgeHttpDiagnosticCode}=await import('./trelio-bridge-http-diagnostics.mjs');
-        throw new AssistantTransportError(`ASSISTANT_MCP_LOCAL_${stage.toUpperCase()}_${bridgeHttpDiagnosticCode(error.statusCode,error.code)}`);
+        throw new AssistantTransportError(localHttpFailurePrefix(stage)+bridgeHttpDiagnosticCode(error.statusCode,error.code));
       }
       const readRefusal=['company_read','company_file'].includes(stage)
         ?assistantCompanyContextReadRefusalCode(error):null;

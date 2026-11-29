@@ -25,7 +25,7 @@ import { validateAssistantWorkspaceCheckpoint, validateAssistantIntermediateDraf
   validateAssistantLocalDraftFiles } from './trelio-assistant-inbox.mjs';
 import { workspaceParallelDirectory, workspaceRecoveryDirectory } from './trelio-workspace-directory.mjs';
 import { isAssistantMaterialTargetRefusal, assistantSkillCatalogueDirectory, loadAssistantDeviceCredential, hydrateAssistantEncryptedSkill,
-  readAssistantEncryptedSnapshotBundle, projectAssistantSourceAccounts, assistantMaxChatUrl } from './trelio-assistant-transport.mjs';
+  readAssistantEncryptedSnapshotBundle, projectAssistantSourceAccounts, assistantMaxChatUrl, isAssistantScopedHttpFailureCode } from './trelio-assistant-transport.mjs';
 import { parseAccountCommand, SkillAccountError, SkillAccountCommandError } from './trelio-skill-accounts.mjs';
 import { parseVisualSkillOutput, visualMcpResult, visualStatus, VISUAL_RESULT_KIND } from './trelio-visual-result.mjs';
 import { readSkillSecretSetupCommand, deliverSkillSetupEnvironment } from './trelio-skill-secret-setup.mjs';
@@ -541,7 +541,7 @@ const assistantFailureCode = code => typeof code==='string' && (assistantHealthF
   || ASSISTANT_SOURCE_MONITOR_ERROR_CODES.includes(code)
   // Numeric tails are limited to the SAME reviewed HTTP buckets, never an
   // arbitrary server/provider code containing digits or a serialized status.
-  || /^ASSISTANT_(?:COMPANY_CONTEXT|MCP_LOCAL_(?:WORKSPACE_ARGUMENTS|SOURCE_READ|SOURCE_REPLY|COMPANY_READ|TASK_READ|SKILL_READ|COMPANY_FILE|ATTACHMENT_READ))_TRELIO_BACKEND_HTTP_(?:400|401|403|404|409|429|5XX|OTHER)$/u.test(code)
+  || isAssistantScopedHttpFailureCode(code)
   || /^(?:REMOTE_MCP_|ASSISTANT_|DIGITAL_ASSISTANTS_|TRELIO_|LOCAL_WORKSPACE_|RUN_|LEASE_|STALE_)[A-Z_]{1,100}$/u.test(code));
 const safeError = error => assistantFailureCode(error?.code) ? error.code : 'ASSISTANT_SETUP_UNAVAILABLE';
 

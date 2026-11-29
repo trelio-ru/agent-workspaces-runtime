@@ -4,17 +4,23 @@ import { projectDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 // UNKNOWN is the collector fallback, not a meaningful backend cause. Keep the
 // previous in-process behavior: a literal UNKNOWN still uses the HTTP bucket.
 const knownCodes = new Set(contract.errorCodes.filter(code => code !== "UNKNOWN"));
-const exactStatuses = new Set([400, 401, 403, 404, 409, 429]);
+const exactStatusBuckets = new Map([400, 401, 403, 404, 409, 429]
+  .map(status => [status, `TRELIO_BACKEND_HTTP_${status}`]));
+const serverFailureBucket = "TRELIO_BACKEND_HTTP_5XX";
+const otherFailureBucket = "TRELIO_BACKEND_HTTP_OTHER";
+const httpFailureBuckets = new Set([...exactStatusBuckets.values(), serverFailureBucket, otherFailureBucket]);
 const isHttpFailure = status => Number.isInteger(status) && status >= 400 && status <= 599;
+
+// The signed pipe accepts exactly the fallback buckets this projector emits.
+export const isBridgeHttpFailureBucket = code => httpFailureBuckets.has(code);
 
 // Both execution paths use one reviewed projection. A backend can put private
 // text even in a code-shaped field, so only the existing catalog is eligible;
 // an unknown domain code falls back to a fixed HTTP bucket, never its message.
 export const bridgeHttpDiagnosticCode = (status, backendCode) =>
   knownCodes.has(backendCode) ? backendCode
-    : exactStatuses.has(status) ? "TRELIO_BACKEND_HTTP_" + status
-    : isHttpFailure(status) && status >= 500 ? "TRELIO_BACKEND_HTTP_5XX"
-    : "TRELIO_BACKEND_HTTP_OTHER";
+    : (exactStatusBuckets.get(status)
+      ?? (isHttpFailure(status) && status >= 500 ? serverFailureBucket : otherFailureBucket));
 
 // Admission has several independent clocks: proof, runtime, bridge and source
 // grant. Preserve only the backend's closed diagnosis, never the session/proof
