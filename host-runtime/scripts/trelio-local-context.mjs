@@ -13606,7 +13606,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
       // per-operation validation before any private I/O.
       parameters: { type: "object", properties: {
         summary: { type: "string" },
-        evidence: { type: "array", items: { type: "string" }, maxItems: 50 },
+        evidence: { type: "array", items: { type: "string" } },
         filePaths: { type: "array", items: { type: "string" }, maxItems: 1000 },
         questions: { type: "array", items: { type: "string" }, maxItems: 50 },
         nextAction: { type: "string" },

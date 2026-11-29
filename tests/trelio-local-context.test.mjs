@@ -6463,7 +6463,11 @@ test("published workspace handoff fields are typed and scoped to the three savin
   const fields = published.inputSchema.properties.parameters.properties;
   assert.deepEqual(Object.keys(fields).sort(), ["browserText", "evidence", "filePaths", "nextAction", "questions", "skillInput", "summary"]);
   assert.equal(fields.nextAction.type, "string");
-  assert.deepEqual(fields.evidence, { type: "array", items: { type: "string" }, maxItems: 50 });
+  assert.deepEqual(fields.evidence, { type: "array", items: { type: "string" } });
+  assert.throws(() => buildTrelioWorkspaceActionInvocation({
+    schemaVersion: 1, operation: "finish", workingDirectory: actionWorkingDirectory,
+    parameters: { evidence: Array(51).fill("one item") },
+  }), { code: "TRELIO_WORKSPACE_ACTION_INVALID_INPUT" });
   for (const operation of ["checkpoint", "pause", "finish"]) {
     const parameters = { summary: "Result", evidence: ["Verified"], nextAction: "Review", ...(operation === "checkpoint" ? { type: "draft" } : {}) };
     assert.doesNotThrow(() => buildTrelioWorkspaceActionInvocation({ schemaVersion: 1, operation, parameters, workingDirectory: actionWorkingDirectory }));
