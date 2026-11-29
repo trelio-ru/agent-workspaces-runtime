@@ -28,6 +28,7 @@ $PSModuleAutoLoadingPreference = 'None'
 Microsoft.PowerShell.Core\\Import-Module -Name ([IO.Path]::Combine($PSHOME, 'Modules', 'Microsoft.PowerShell.Utility', 'Microsoft.PowerShell.Utility.psd1'))
 Add-Type -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -47,10 +48,31 @@ public static class TrelioForegroundObserver {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WinEvent callback, uint pid, uint tid, uint flags);
     [DllImport("user32.dll")] private static extern bool PeekMessage(out Message msg, IntPtr hwnd, uint min, uint max, uint remove);
+    private static string Classify(uint pid) {
+        if (pid == 0) return "no_window";
+        try {
+            using (var process = Process.GetProcessById((int)pid)) {
+                // A foreground event can outlive its process. Report only
+                // fixed classes, never a program name, window title or path.
+                switch (process.ProcessName.ToLowerInvariant()) {
+                    case "chrome":
+                    case "chromium":
+                        return "chromium";
+                    case "explorer":
+                    case "shellexperiencehost":
+                        return "desktop_shell";
+                    case "trelio-private-process": return "launch_helper";
+                    default: return "other";
+                }
+            }
+        } catch (ArgumentException) { return "unavailable"; }
+          catch (InvalidOperationException) { return "unavailable"; }
+          catch (System.ComponentModel.Win32Exception) { return "unavailable"; }
+    }
     private static void Report(IntPtr hwnd) {
         uint pid = 0;
         if (hwnd != IntPtr.Zero) GetWindowThreadProcessId(hwnd, out pid);
-        Console.WriteLine(pid);
+        Console.WriteLine("{0}:{1}", pid, Classify(pid));
         Console.Out.Flush();
     }
     public static void Run() {
@@ -86,16 +108,26 @@ export async function observeVisualForeground(signal) {
   const stop = () => { if (child.exitCode === null && child.signalCode === null) child.kill(); };
   signal.addEventListener('abort', stop, { once: true });
   const lines = createInterface({ input: child.stdout });
-  let baseline, changes = 0;
+  let baseline, baselineActor, changes = 0;
+  const changedActors = new Set();
   const closed = new Promise(resolve => child.once('close', resolve));
   const started = new Promise((resolve, reject) => {
     child.once('error', reject);
     child.once('close', () => reject(new Error('Native foreground observer exited')));
     lines.on('line', line => {
-      if (!/^\d+$/u.test(line)) return;
-      const pid = Number(line);
-      if (baseline === undefined) { baseline = pid; resolve(); }
-      else if (pid !== baseline) changes++;
+      const event = windows
+        ? /^(\d+):(no_window|chromium|desktop_shell|launch_helper|other|unavailable)$/u.exec(line)
+        : /^(\d+)$/u.exec(line);
+      if (!event) return;
+      const pid = Number(event[1]);
+      if (baseline === undefined) {
+        baseline = pid;
+        baselineActor = event[2];
+        resolve();
+      } else if (pid !== baseline) {
+        changes++;
+        if (event[2]) changedActors.add(event[2]);
+      }
     });
   });
   try { await started; }
@@ -103,7 +135,11 @@ export async function observeVisualForeground(signal) {
   return {
     assertUnchanged(message) {
       assert.equal(child.exitCode === null && child.signalCode === null, true, 'native foreground observer is still running');
-      assert.equal(changes, 0, message);
+      // Every activation away from the initial PID still fails. The closed
+      // categories explain which process took focus without ignoring desktop noise.
+      assert.equal(changes, 0, windows && changes
+        ? `${message} (initial=${baselineActor}, activated=${[...changedActors].sort().join(',')})`
+        : message);
     },
     async close() { stop(); await closed; signal.removeEventListener('abort', stop); },
   };
