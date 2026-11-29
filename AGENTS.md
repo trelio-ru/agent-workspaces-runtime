@@ -1774,6 +1774,8 @@ Exact legacy template bytes для распознавания при мигра�
   [browserText](docs/visual-browser.md#ввод-текста-в-подписанный-навык). Текст
   идёт по stdin в ту же допущенную сессию; агент не готовит временный файл.
   Команда остаётся привязанной к свежему кадру и существующему аккаунту.
+  Для заявленных команд формы и сценарии передаются через `parameters.skillInput`
+  по тому же приватному каналу.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Legacy hooks и assistant

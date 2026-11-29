@@ -10,7 +10,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { Readable } from "node:stream";
-import { assertSkillBrowserTextSupported, readSkillBrowserText } from "../host-runtime/scripts/trelio-browser-session.mjs";
+import { assertSkillBrowserTextSupported, assertSkillInputSupported, parseBrowserControllerArguments, readSkillBrowserText, readSkillInput } from "../host-runtime/scripts/trelio-browser-session.mjs";
 import { createWorkspaceTextChunkSearchPlan } from "../host-runtime/scripts/trelio-workspace-text-chunks.mjs";
 
 import {
@@ -340,6 +340,46 @@ test("signed browser input reaches only the same skill's bridge stdin", async ()
   for (const candidate of [{ ...manifest, files: [] }, { ...manifest, capabilities: ["browser"] }]) {
     assert.throws(() => assertSkillBrowserTextSupported(candidate, command), { code: "SKILL_BROWSER_TEXT_UNSUPPORTED" });
   }
+});
+
+test("declared structured skill input uses only the private bridge pipe", async () => {
+  const packet = { action: "fill", ref: "2:3", text: "Строка 🧾\nс пробелом " };
+  const args = ["page", "--session", actionRunId];
+  const parameters = { companyId: actionWorkspaceId, skillId: "example-skill",
+    releaseId: actionReleaseId, arguments: args, skillInput: packet };
+  const action = { schemaVersion: 1, operation: "skill_run", parameters };
+  const invocation = buildTrelioWorkspaceActionInvocation(action);
+  assert.equal(invocation.parameters.skillInput, undefined);
+  assert.deepEqual(invocation.argumentsList.slice(-5), ["--skill-input-stdin", "--", ...args]);
+  let delivered = false;
+  await handleTrelioWorkspaceActionOperation("https://example.test", action, {
+    runBridge: async (_origin, argv, options) => {
+      assert.deepEqual(argv, invocation.argumentsList);
+      assert.deepEqual(await readSkillInput(Readable.from([Buffer.from(options.input)])), packet);
+      delivered = true;
+      return { stdout: "fixed result" };
+    },
+  });
+  assert.equal(delivered, true);
+  for (const invalid of [{ skillInput: [] }, { browserText: "conflict" }, { skillInput: "x".repeat(131072) }]) {
+    assert.throws(() => buildTrelioWorkspaceActionInvocation({ ...action, parameters: { ...parameters, ...invalid } }),
+      { code: "TRELIO_WORKSPACE_ACTION_INVALID_INPUT" });
+  }
+  await assert.rejects(readSkillInput(Readable.from([Buffer.from([0xff])])), { code: "SKILL_INPUT_INVALID" });
+
+  const manifest = { files: [{ path: "trelio-skill-input.json",
+    bytes: Buffer.from(JSON.stringify({ schemaVersion: 1, commands: [{ prefix: ["page"], kind: "json" }] })) }],
+    browserSession: {}, entrypoint: { interpreter: "node" }, capabilities: ["browser", "local-session"] };
+  assert.doesNotThrow(() => assertSkillInputSupported(manifest, args, packet));
+  for (const [candidate, command, value] of [
+    [{ ...manifest, files: [] }, args, packet], [manifest, ["unrelated"], packet],
+    [manifest, [...args, "--input-file", "/tmp/example"], packet], [manifest, args, "text"],
+  ]) assert.throws(() => assertSkillInputSupported(candidate, command, value), { code: "SKILL_INPUT_UNSUPPORTED" });
+
+  const submit = ["browser-controller", "submit", actionRunId, actionSecretId];
+  assert.equal(parseBrowserControllerArguments(submit, packet).skillInput, packet);
+  assert.equal(parseBrowserControllerArguments([...submit, "--input-file", path.resolve("legacy.json")]).skillInput, undefined);
+  assert.throws(() => parseBrowserControllerArguments(submit), { code: "BROWSER_CONTROLLER_ARGUMENTS_INVALID" });
 });
 
 test("typed checkpoint actions require canonical array fields", () => {
@@ -6421,7 +6461,7 @@ test("published workspace handoff fields are typed and scoped to the three savin
   const published = response.result.tools.find(tool => tool.name === TRELIO_WORKSPACE_ACTION_TOOL.name);
   assert.match(published.description, /Copy action\.arguments\. Handoff: checkpoint\/pause\/finish only\./u);
   const fields = published.inputSchema.properties.parameters.properties;
-  assert.deepEqual(Object.keys(fields).sort(), ["browserText", "evidence", "filePaths", "nextAction", "questions", "summary"]);
+  assert.deepEqual(Object.keys(fields).sort(), ["browserText", "evidence", "filePaths", "nextAction", "questions", "skillInput", "summary"]);
   assert.equal(fields.nextAction.type, "string");
   assert.deepEqual(fields.evidence, { type: "array", items: { type: "string" }, maxItems: 50 });
   for (const operation of ["checkpoint", "pause", "finish"]) {

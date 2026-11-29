@@ -28,8 +28,8 @@ const reportFinishProgress = (stage, counts = {}) => {
 };
 
 import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHumanInputSetupCommand, readSkillHumanInputSetupCommands, deliverSkillSetupEnvironment, assertAssistantTaskSkillCommand, assistantTaskArtifactFromOutput, matchesHistoricalReplyHeaders } from "./trelio-skill-secret-setup.mjs";
-import { assertSkillBrowserTextSupported, browserControllerEnabled, parseBrowserControllerArguments,
-  readSkillBrowserText, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
+import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserControllerEnabled, parseBrowserControllerArguments,
+  readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
@@ -10499,9 +10499,14 @@ const skillCommand = async (
   options,
   positional,
   { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false, privateSecretSetup = null,
-    humanInputSetup = null, assistantGuidePart, browserText } = {},
+    humanInputSetup = null, assistantGuidePart, browserText, skillInput } = {},
 ) => {
   const skillSubcommand = positional[0];
+  // This flag is added only after verifying the signed command opt-in.
+  // A caller must not be able to reinterpret protected checkout stdin as input.
+  if (skillSubcommand === "run" && positional.slice(1).some(arg => /^--input-stdin(?:=|$)/u.test(arg))) {
+    throw Object.assign(new Error("SKILL_INPUT_UNSUPPORTED"), { code: "SKILL_INPUT_UNSUPPORTED" });
+  }
   if (assistantGuidePart !== undefined && (skillSubcommand !== "run"
     || currentWorkspaceExecutionProfile()?.kind !== "digital_assistant")) {
     throw Object.assign(new Error("ASSISTANT_SKILL_GUIDE_INPUT_INVALID"), { code: "ASSISTANT_SKILL_GUIDE_INPUT_INVALID" });
@@ -10635,7 +10640,7 @@ const skillCommand = async (
   // recursion cannot repeat because refreshAdmission bypasses this snapshot.
   if (cachedAdmission && !cachedDirectory) {
     return skillCommand(origin, options, positional, {
-      grantedEnvironment, grantedStdin, browserText, refreshAdmission: true,
+      grantedEnvironment, grantedStdin, browserText, skillInput, refreshAdmission: true,
     });
   }
   let runtimeDirectory;
@@ -10654,25 +10659,30 @@ const skillCommand = async (
   }
 
   const providerArguments = positional.slice(1);
-  if (browserText !== undefined) {
+  const modelInput = browserText !== undefined || skillInput !== undefined;
+  if (modelInput) {
     if (profile || grantedStdin !== null || Object.keys(grantedEnvironment).length
-      || privateSecretSetup || humanInputSetup) throw new Error('SKILL_BROWSER_TEXT_UNSUPPORTED');
+      || privateSecretSetup || humanInputSetup) {
+      const code = browserText !== undefined ? 'SKILL_BROWSER_TEXT_UNSUPPORTED' : 'SKILL_INPUT_UNSUPPORTED';
+      throw Object.assign(new Error(code), { code });
+    }
     const manifest = artifactForCache.parsedPackage;
     const browserArguments = manifest.capabilities.includes(ACCOUNT_CAPABILITY)
       ? splitAccountArguments(providerArguments).providerArguments : providerArguments;
-    assertSkillBrowserTextSupported(manifest, browserArguments);
+    if (browserText !== undefined) assertSkillBrowserTextSupported(manifest, browserArguments);
+    else assertSkillInputSupported(manifest, browserArguments, skillInput);
   }
   const guidePaths = artifactForCache.parsedPackage.instructionGuidePaths;
   const guideArguments = guidePaths && artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
     ? splitAccountArguments(providerArguments) : { providerArguments, accountId: null };
   const readsSignedGuide = Boolean(guidePaths && guideArguments.providerArguments[0] === "guides");
   const setupCommand = readSkillSecretSetupCommand(artifactForCache.parsedPackage, providerArguments);
-  if (browserText !== undefined && setupCommand) throw new Error('SKILL_BROWSER_TEXT_UNSUPPORTED');
+  if (modelInput && setupCommand) throw new Error('SKILL_INPUT_UNSUPPORTED');
   // Use the SAME host account selector; a selected account must stay bound on
   // every continuation, including when --local-account precedes the command.
   const controllerCommand = parseBrowserControllerArguments(
     artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
-      ? splitAccountArguments(positional.slice(1)).providerArguments : positional.slice(1));
+      ? splitAccountArguments(positional.slice(1)).providerArguments : positional.slice(1), skillInput);
   if (controllerCommand && (assistant || !browserControllerEnabled(artifactForCache.parsedPackage)
     || Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw Object.assign(new Error('BROWSER_CONTROLLER_COMMAND_DENIED'), { code: 'BROWSER_CONTROLLER_COMMAND_DENIED' });
@@ -10853,10 +10863,10 @@ const skillCommand = async (
   const executed = await runMaterializedAgentSkill({
     artifact: artifactForCache,
     runtimeDirectory,
-    runtimeArguments,
+    runtimeArguments: skillInput === undefined ? runtimeArguments : [...runtimeArguments, "--input-stdin"],
     executionContext,
     grantedEnvironment,
-    grantedStdin: browserText ?? grantedStdin,
+    grantedStdin: browserText ?? (skillInput === undefined ? grantedStdin : JSON.stringify(skillInput)),
     ...(assistant ? {captureOutput:true,captureMode:humanInputSetup?'assistant_skill_setup':'assistant_task',timeoutMs:humanInputSetup?600000:180_000} : {}),
     privateSecretSetup: privateSecretSetup ? {fieldKey:privateSecretSetup.fieldKey,environmentVariable:privateSecretSetup.environmentVariable} : null,
     prepareSetupEnvironment: privateSecretSetup ? privateSecretSetup.prepareEnvironment : setupCommand ? () => deliverSkillSetupEnvironment({
@@ -22445,12 +22455,15 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
   } else if (command === "merge") {
     await mergeWorkspaceRun(options);
   } else if (command === "skill") {
-    const browserText = options["browser-text-stdin"] === true && positional[0] === "run"
-      ? await readSkillBrowserText(process.stdin) : undefined;
-    if (options["browser-text-stdin"] !== undefined && browserText === undefined) {
-      throw new Error("SKILL_BROWSER_TEXT_INVALID");
+    const browserPipe = options["browser-text-stdin"];
+    const skillPipe = options["skill-input-stdin"];
+    if (browserPipe !== undefined || skillPipe !== undefined) {
+      if (positional[0] !== "run" || !(browserPipe === true && skillPipe === undefined
+        || skillPipe === true && browserPipe === undefined)) throw new Error("SKILL_INPUT_INVALID");
     }
-    return skillCommand(origin, options, positional, { assistantGuidePart, browserText });
+    const browserText = browserPipe === true ? await readSkillBrowserText(process.stdin) : undefined;
+    const skillInput = skillPipe === true ? await readSkillInput(process.stdin) : undefined;
+    return skillCommand(origin, options, positional, { assistantGuidePart, browserText, skillInput });
   } else if (command === "secret") {
     if (positional[0] === "set") {
       await setSecretValue(options, positional);

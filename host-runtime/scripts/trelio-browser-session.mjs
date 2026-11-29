@@ -43,7 +43,7 @@ const browserControllerPolicy = (() => {
     return true;
   }
 
-  function parseBrowserControllerArguments(args) {
+  function parseBrowserControllerArguments(args, skillInput = undefined) {
     if (args[0] !== 'browser-controller') return null;
     const [_, operation, sessionId, requestId, option, inputFile] = args;
     const afterSequence = operation === 'status' && args.length === 5 && requestId === '--after-sequence'
@@ -52,10 +52,12 @@ const browserControllerPolicy = (() => {
       || !(['status', 'close'].includes(operation) && args.length === 3
         || operation === 'status' && afterSequence !== null
         || operation === 'poll' && args.length === 4 && validUuid(requestId)
-        || operation === 'submit' && args.length === 6 && validUuid(requestId) && option === '--input-file'
-          && typeof inputFile === 'string' && path.isAbsolute(inputFile)))
+        || operation === 'submit' && validUuid(requestId)
+          && (args.length === 4 && skillInput !== undefined
+            || args.length === 6 && skillInput === undefined && option === '--input-file'
+              && typeof inputFile === 'string' && path.isAbsolute(inputFile))))
       fail('BROWSER_CONTROLLER_ARGUMENTS_INVALID');
-    return { operation, sessionId, requestId, inputFile, afterSequence };
+    return { operation, sessionId, requestId, inputFile, afterSequence, ...(skillInput === undefined ? {} : { skillInput }) };
   }
 
   return { browserControllerEnabled, parseBrowserControllerArguments };
@@ -110,6 +112,60 @@ export function assertSkillBrowserTextSupported(manifest, args) {
     || !isSkillBrowserTextCommand(args)) {
     throw browserTextError('SKILL_BROWSER_TEXT_UNSUPPORTED');
   }
+}
+
+const SKILL_INPUT_MAX_BYTES = 128 * 1024;
+const SKILL_INPUT_MARKER = 'trelio-skill-input.json';
+const inputKind = value => typeof value === 'string' ? 'text'
+  : value !== null && typeof value === 'object' && !Array.isArray(value) ? 'json' : null;
+
+export function encodeSkillInput(value) {
+  if (!inputKind(value) || typeof value === 'string' && (!value.trim() || !value.isWellFormed() || value.includes('\0'))) {
+    throw browserTextError('SKILL_INPUT_INVALID');
+  }
+  let wire;
+  try { wire = JSON.stringify(value); } catch { throw browserTextError('SKILL_INPUT_INVALID'); }
+  if (!wire || Buffer.byteLength(wire, 'utf8') > SKILL_INPUT_MAX_BYTES) {
+    throw browserTextError('SKILL_INPUT_INVALID');
+  }
+  return wire;
+}
+
+// This is the same bounded UTF-8 envelope on both private pipes. No argv,
+// environment, durable intermediate file or temp directory carries its bytes.
+export async function readSkillInput(stream) {
+  let size = 0;
+  const chunks = [];
+  try {
+    for await (const chunk of stream) {
+      const bytes = Buffer.from(chunk);
+      size += bytes.length;
+      if (size > SKILL_INPUT_MAX_BYTES) throw browserTextError('SKILL_INPUT_INVALID');
+      chunks.push(bytes);
+    }
+    const value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    encodeSkillInput(value);
+    return value;
+  } catch {
+    throw browserTextError('SKILL_INPUT_INVALID');
+  }
+}
+
+export function assertSkillInputSupported(manifest, args, value) {
+  const marker = manifest.files.find(file => file.path === SKILL_INPUT_MARKER);
+  const unsupported = () => { throw browserTextError('SKILL_INPUT_UNSUPPORTED'); };
+  if (!manifest.browserSession || manifest.entrypoint.interpreter !== 'node'
+    || !manifest.capabilities.includes('browser') || !manifest.capabilities.includes('local-session')
+    || !Buffer.isBuffer(marker?.bytes) || marker.bytes.length > 2048
+    || args.some(arg => /^--(?:input-stdin|input-file|inputFile)(?:=|$)/u.test(arg))) unsupported();
+  let declaration;
+  try { declaration = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(marker.bytes)); } catch { unsupported(); }
+  if (declaration?.schemaVersion !== 1 || !Array.isArray(declaration.commands)
+    || Object.keys(declaration).length !== 2 || declaration.commands.length > 16) unsupported();
+  const selected = declaration.commands.filter(command => command && Object.keys(command).length === 2
+    && command.kind === inputKind(value) && Array.isArray(command.prefix) && command.prefix.length >= 1
+    && command.prefix.length <= 4 && command.prefix.every((arg, index) => typeof arg === 'string' && arg === args[index]));
+  if (selected.length !== 1) unsupported();
 }
 
 export const BROWSER_SESSION_API_VERSION = 1;
@@ -1739,9 +1795,17 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
     if (command.operation === 'poll') input.requestId = command.requestId;
     if (command.operation === 'submit') {
       try {
-        await assertAncestors(command.inputFile);
-        await assertPrivatePathKind(command.inputFile, 'file');
-        input = { ...input, requestId: command.requestId, command: await readPrivateJsonFile(command.inputFile, { maximumBytes: MAX_INPUT - 1024, fatalUtf8: true }) };
+        let packet = command.skillInput;
+        if (packet === undefined) {
+          await assertAncestors(command.inputFile);
+          await assertPrivatePathKind(command.inputFile, 'file');
+          packet = await readPrivateJsonFile(command.inputFile, { maximumBytes: MAX_INPUT - 1024, fatalUtf8: true });
+        } else if (Buffer.byteLength(JSON.stringify(packet), 'utf8') > MAX_INPUT - 1024) {
+          fail('BROWSER_CONTROLLER_ARGUMENTS_INVALID');
+        }
+        // Both routes continue through the same request ID, capability and
+        // idempotency checks in the detached worker.
+        input = { ...input, requestId: command.requestId, command: packet };
       } catch (error) { privateFailure(error); }
     }
     // The deadline is original, including controller preparation and caller

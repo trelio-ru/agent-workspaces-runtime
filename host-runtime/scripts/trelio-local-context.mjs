@@ -21,7 +21,7 @@ import { isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError,
 import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnosticCode } from "./trelio-bridge-http-diagnostics.mjs";
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
 import { parseVisualSkillOutput } from "./trelio-visual-result.mjs";
-import { isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
+import { encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
 import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
   compactCategorizedSearchGuidance, getCategorizedGuidanceLimit, guidanceSearchInput,
@@ -11003,6 +11003,7 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
     { required: requiredWorkingDirectory },
   );
   let argumentsList;
+  let encodedSkillInput;
 
   if (operation === TRELIO_FOLDER_ONBOARDING_OPERATION) {
     return buildFolderOnboardingActionInvocation(parameters);
@@ -11185,6 +11186,7 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
       "runtimeSessionId",
       "arguments",
       "browserText",
+      "skillInput",
     ]));
     argumentsList = [
       "skill",
@@ -11215,6 +11217,16 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
     const command = normalizeWorkspaceActionStringArray(parameters.arguments, "parameters.arguments", {
       allowEmptyValues: true,
     });
+    if (Object.hasOwn(parameters, "skillInput")) {
+      try {
+        if (Object.hasOwn(parameters, "browserText") || !command.length) throw new Error("Conflicting input.");
+        encodedSkillInput = encodeSkillInput(parameters.skillInput);
+      } catch {
+        throw workspaceInputError("skillInput must be one bounded JSON object or text for a declared skill command.",
+          "parameters.skillInput");
+      }
+      argumentsList.push("--skill-input-stdin");
+    }
     if (Object.hasOwn(parameters, "browserText")) {
       if (!isSkillBrowserText(parameters.browserText)
         || !isSkillBrowserTextCommand(splitAccountArguments(command).providerArguments)) {
@@ -11228,8 +11240,8 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
     assertWorkspaceActionKeys(parameters, new Set(["grantId", "companySlug", "fieldKey", "environmentVariable", "skill"]));
     // A dedicated plan composes the EXISTING reserved secret-exec -> signed
     // skill-run handoff. It cannot choose another executable or raw shell.
-    if (parameters.skill && Object.hasOwn(parameters.skill, "browserText")) {
-      throw workspaceInputError("browserText is unavailable for a Secret checkout.", "parameters.browserText");
+    if (parameters.skill && (Object.hasOwn(parameters.skill, "browserText") || Object.hasOwn(parameters.skill, "skillInput"))) {
+      throw workspaceInputError("Model-provided skill input is unavailable for a Secret checkout.", "parameters.skill");
     }
     const skill = buildTrelioWorkspaceActionInvocation({ schemaVersion: 1, operation: "skill_run", parameters: parameters.skill });
     argumentsList = ["secret", "exec", "--grant", normalizeWorkspaceActionUuid(parameters.grantId, "parameters.grantId"),
@@ -11303,12 +11315,13 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
   }
 
   // Keep request content out of normalized metadata echoed in recovery calls.
-  const { browserText, ...actionParameters } = parameters;
+  const { browserText, skillInput: _skillInput, ...actionParameters } = parameters;
   return {
     operation,
     parameters: actionParameters,
     actionParameters,
     ...(browserText === undefined ? {} : { browserText }),
+    ...(encodedSkillInput === undefined ? {} : { encodedSkillInput }),
     argumentsList,
     runIdentity,
     workingDirectory,
@@ -11870,7 +11883,7 @@ const executeTrelioWorkspaceActionOperation = async (
     const bridgeArguments = openInput
       ? [...invocation.argumentsList, "--codex-navigation-input"]
       : invocation.argumentsList;
-    const input = invocation.browserText ?? (invocation.parameters.nativeInput
+    const input = invocation.browserText ?? invocation.encodedSkillInput ?? (invocation.parameters.nativeInput
       ? JSON.stringify(invocation.parameters.nativeInput) : openInput);
     const result = await runBridge(origin, bridgeArguments, {
       ...(workingDirectory ? { cwd: workingDirectory } : {}),
@@ -13598,6 +13611,9 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
         questions: { type: "array", items: { type: "string" }, maxItems: 50 },
         nextAction: { type: "string" },
         browserText: {},
+        // The signed command supplies the concrete type. The dispatcher
+        // validates the object-or-text envelope before any child starts.
+        skillInput: {},
       } },
       // Keep tools/list compact; the dispatcher performs the closed-key and
       // exact UUID validation before any registry or child-process access.
