@@ -504,6 +504,16 @@ export function readMultiToolScopeContinuation(payload, scope) {
 
 export const MULTITOOL_SKILL_RECEIPT_FIELD = "_trelioMultiToolSkillCall";
 export const MULTITOOL_SKILL_RECEIPT_TTL_MS = 120_000;
+export const MULTITOOL_SKILL_RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+export function isMultiToolBoundSkillAction(input) {
+  if (input?.schemaVersion !== 1) return false;
+  if (input.operation === "skill_run" || input.operation === "secret_skill_run") return true;
+  // An existing exact checkout can invoke the same logical signed executor.
+  // Other Secret-granted executables never receive the chat owner.
+  return input.operation === "secret_exec" && input.parameters?.executable === "trelio-workspace"
+    && input.parameters.arguments?.[0] === "skill" && input.parameters.arguments[1] === "run";
+}
 
 export function multiToolSkillCallDigest(receipt, input) {
   // MultiTool's native wrapper and the MCP SDK can reorder object keys.
@@ -546,7 +556,7 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder) {
     'import path from "node:path";',
     `const MULTITOOL_SKILL_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_SKILL_RECEIPT_FIELD)};`,
     `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
-    ...[multiToolScopeMatches, readMultiToolScopeContinuation, multiToolSkillCallDigest,
+    ...[multiToolScopeMatches, readMultiToolScopeContinuation, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
       issueMultiToolSkillCallReceipt, createTrelioMultiToolExtension].map(definition => definition.toString()),
     `export { createSignedExtension as createTrelioMultiToolExtension };`,
     `function createSignedExtension(context, scope) {
@@ -627,7 +637,7 @@ export function createTrelioMultiToolExtension({ client }, scope, attestSkillCal
       const args = tool === "trelio_continue_trelio_workspace_action" ? output.args
         : tool === "trelio_trelio_call_tool" && output.args?.name === "continue_trelio_workspace_action"
           ? output.args.arguments : null;
-      if (args?.schemaVersion === 1 && args.operation === "skill_run") {
+      if (isMultiToolBoundSkillAction(args)) {
         // This native lifecycle hook sees the actual chat, even when several
         // calls share one MCP process. Overwrite any model-supplied metadata.
         delete args[MULTITOOL_SKILL_RECEIPT_FIELD];

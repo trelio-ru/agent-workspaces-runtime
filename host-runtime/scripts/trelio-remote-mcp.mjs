@@ -113,6 +113,7 @@ import {
   prepareTrelioFolderDiagnostic,
   projectFolderGitHistoryBlocker,
   readMultiToolScopeContinuation,
+  isMultiToolBoundSkillAction,
   MULTITOOL_SKILL_RECEIPT_FIELD,
   TrelioFolderOnboardingError,
 } from "./trelio-folder-onboarding.mjs";
@@ -9172,7 +9173,7 @@ export const createMultiToolConnection = ({
       if (Object.hasOwn(args, MULTITOOL_SKILL_RECEIPT_FIELD)) {
         const { [MULTITOOL_SKILL_RECEIPT_FIELD]: receipt, ...input } = args;
         args = input;
-        if (name === workspaceTool.name && args?.schemaVersion === 1 && args.operation === "skill_run") {
+        if (name === workspaceTool.name && isMultiToolBoundSkillAction(args)) {
           multiToolSkillOwner = await consumeSkillReceipt(receipt, args);
           if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
         }

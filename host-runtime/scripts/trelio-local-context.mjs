@@ -11895,7 +11895,10 @@ const executeTrelioWorkspaceActionOperation = async (
       signal,
       ...(onProgress ? { onProgress } : {}),
       ...(input !== undefined ? { input } : {}),
-      ...(invocation.operation === "skill_run" && multiToolSkillOwner ? { multiToolSkillOwner } : {}),
+      // The transport already bound this owner to the exact signed call.
+      // This also preserves dedicated Secret checkout without putting the
+      // checkout, its value or the browser owner into a model argument.
+      ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
     });
     if (heartbeatManager && invocation.operation === "open") {
       const workspaceDirectory = await resolveOpenedWorkspaceDirectory(result.stdout);

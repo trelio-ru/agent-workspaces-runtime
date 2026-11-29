@@ -259,7 +259,12 @@ test("MultiTool's packaged hook binds direct and discovery skill calls to the na
           runBridge: async (_origin, argv, { input: stdin, multiToolSkillOwner }) => {
             assert.ok(!argv.join(" ").includes(input.parameters.browserText));
             assert.ok(!argv.join(" ").includes(multiToolSkillOwner));
-            assert.equal(stdin, input.parameters.browserText);
+            if (argv[0] === "secret") {
+              assert.deepEqual(argv.slice(0, 2), ["secret", "exec"]);
+              assert.equal(stdin, undefined);
+            } else {
+              assert.equal(stdin, input.parameters.browserText);
+            }
             owners.push(multiToolSkillOwner);
             return { stdout: "{}\n", stderr: "" };
           },
@@ -272,8 +277,8 @@ test("MultiTool's packaged hook binds direct and discovery skill calls to the na
     consumeSkillReceipt: (receipt, args) => consumeMultiToolSkillCallReceipt(receipt, args, { directory }),
     local,
   }) });
-  const attest = async (sessionID, discovery = false) => {
-    const payload = { ...structuredClone(input), [MULTITOOL_SKILL_RECEIPT_FIELD]: "model guess" };
+  const attest = async (sessionID, discovery = false, supplied = input) => {
+    const payload = { ...structuredClone(supplied), [MULTITOOL_SKILL_RECEIPT_FIELD]: "model guess" };
     const method = discovery ? "trelio_call_tool" : action;
     const args = discovery ? { name: action, arguments: payload } : payload;
     await before({ tool: "trelio_" + method, sessionID, callID: "fixture" }, { args });
@@ -292,9 +297,16 @@ test("MultiTool's packaged hook binds direct and discovery skill calls to the na
   assert.equal(duplicate.find(value => value.isError).structuredContent.code, "TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
   assert.notEqual((await call(b)).isError, true);
   assert.notEqual((await call(await attest("ses_alpha", true))).isError, true);
+  const { browserText: discarded, ...skill } = input.parameters;
+  const secret = await call(await attest("ses_beta", false, {
+    schemaVersion: 1, operation: "secret_skill_run", workingDirectory: directory,
+    parameters: { grantId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", skill },
+  }));
+  assert.notEqual(secret.isError, true, JSON.stringify(secret));
   assert.match(owners[0], /^[a-f0-9]{64}$/u);
   assert.notEqual(owners[0], owners[1]);
   assert.equal(owners[0], owners[2]);
+  assert.equal(owners[1], owners[3]);
   const expired = await attest("ses_alpha");
   await fs.writeFile(path.join(directory, expired.receipt), JSON.stringify({
     ...JSON.parse(await fs.readFile(path.join(directory, expired.receipt), "utf8")),
