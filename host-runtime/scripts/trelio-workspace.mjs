@@ -103,8 +103,8 @@ import {
   verifyGitRuntime,
 } from "./trelio-git.mjs";
 import {
-  createTrelioMultiToolExtension, ensureWorkingFolderGitIgnore, multiToolScopeMatches, readManagedBinding,
-  readMultiToolExtensionScope, readMultiToolScopeContinuation,
+  buildMultiToolExtensionSource, ensureWorkingFolderGitIgnore, readManagedBinding,
+  readMultiToolExtensionScope, multiToolSkillCallDigest, MULTITOOL_SKILL_RECEIPT_TTL_MS,
 } from "./trelio-folder-onboarding.mjs";
 import { SecretBrowserFillError } from "./trelio-secret-browser.mjs";
 import {
@@ -407,6 +407,33 @@ const LEGACY_HOME_CONFIG_DIRECTORY = path.join(
   "workspace-bridge",
 );
 const CONFIG_DIRECTORY = resolveWorkspaceBridgeConfigDirectory();
+const multiToolSkillReceiptDirectory = () => path.join(resolveWorkspaceBridgeConfigDirectory({
+  environment: { ...process.env, TRELIO_WORKSPACE_CLIENT_PROFILE: "multitool" },
+}), "skill-call-receipts");
+
+export async function consumeMultiToolSkillCallReceipt(receipt, input, { directory = multiToolSkillReceiptDirectory() } = {}) {
+  if (typeof receipt !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(receipt)) return null;
+  const file = path.join(directory, receipt);
+  const claim = file + ".claim";
+  let claiming = false;
+  try {
+    await assertPrivatePathKind(directory, "directory");
+    // Claim before reading. Concurrent unlinks can both succeed on APFS,
+    // so deletion alone cannot establish a one-use handoff.
+    await fs.mkdir(claim, { mode: 0o700 });
+    claiming = true;
+    const { owner, digest, issuedAt } = await readPrivateJsonFile(file, { maximumBytes: 512 });
+    const age = Date.now() - issuedAt;
+    if (!Number.isSafeInteger(issuedAt) || age < 0 || age >= MULTITOOL_SKILL_RECEIPT_TTL_MS
+      || !/^[a-f0-9]{64}$/u.test(owner ?? "") || digest !== multiToolSkillCallDigest(receipt, input)) return null;
+    await fs.unlink(file);
+    return owner;
+  } catch {
+    return null;
+  } finally {
+    if (claiming) await fs.rmdir(claim).catch(() => {});
+  }
+}
 const CREDENTIAL_FILE = path.join(CONFIG_DIRECTORY, "credentials.json");
 const PAIRING_FILE = path.join(CONFIG_DIRECTORY, "pairings.json");
 const LEGACY_HOME_CREDENTIAL_FILE = path.join(LEGACY_HOME_CONFIG_DIRECTORY, "credentials.json");
@@ -9510,6 +9537,7 @@ export const buildAgentSkillRuntimeEnvironment = ({
     TRELIO_SKILL_CONNECTION_ID: _staleConnectionId,
     TRELIO_SKILL_CONNECTION_CONFIG_JSON: _staleConnectionConfig,
     TRELIO_SKILL_RUNTIME_SESSION_ID: _staleSkillSession,
+    TRELIO_SKILL_BROWSER_CHAT_OWNER: _staleBrowserChatOwner,
     TRELIO_BROWSER_CONTROLLER_ENABLED: _staleBrowserController,
     TRELIO_BROWSER_CONTROLLER_ORIGIN: _staleBrowserControllerOrigin,
     TRELIO_BROWSER_SESSION_MODULE_URL: _staleBrowserSessionModuleUrl,
@@ -9615,6 +9643,8 @@ export const buildAgentSkillRuntimeEnvironment = ({
       ? { TRELIO_EXECUTION_SESSION_MODULE_URL: BROWSER_SESSION_MODULE_URL } : {}),
     ...(executionContext.runtimeSessionId
       ? { TRELIO_SKILL_RUNTIME_SESSION_ID: executionContext.runtimeSessionId } : {}),
+    ...(executionContext.browserChatOwner
+      ? { TRELIO_SKILL_BROWSER_CHAT_OWNER: executionContext.browserChatOwner } : {}),
     ...(browserControllerEnabled(artifact.parsedPackage)
       ? { TRELIO_BROWSER_CONTROLLER_ENABLED: '1',
           TRELIO_BROWSER_CONTROLLER_ORIGIN: executionContext.origin || DEFAULT_ORIGIN } : {}),
@@ -10500,7 +10530,7 @@ const skillCommand = async (
   options,
   positional,
   { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false, privateSecretSetup = null,
-    humanInputSetup = null, assistantGuidePart, browserText, skillInput } = {},
+    humanInputSetup = null, assistantGuidePart, browserText, skillInput, multiToolSkillOwner } = {},
 ) => {
   const skillSubcommand = positional[0];
   // This flag is added only after verifying the signed command opt-in.
@@ -10641,7 +10671,7 @@ const skillCommand = async (
   // recursion cannot repeat because refreshAdmission bypasses this snapshot.
   if (cachedAdmission && !cachedDirectory) {
     return skillCommand(origin, options, positional, {
-      grantedEnvironment, grantedStdin, browserText, skillInput, refreshAdmission: true,
+      grantedEnvironment, grantedStdin, browserText, skillInput, multiToolSkillOwner, refreshAdmission: true,
     });
   }
   let runtimeDirectory;
@@ -10725,7 +10755,7 @@ const skillCommand = async (
   // Signed setup always refreshes company config and admission, including a
   // verified package cache hit. The value endpoint repeats every live gate.
   if (setupCommand && cachedAdmission) {
-    return skillCommand(origin, options, positional, { refreshAdmission: true });
+    return skillCommand(origin, options, positional, { multiToolSkillOwner, refreshAdmission: true });
   }
   if (!assistant && !cachedAdmission) {
     await saveRuntimeSkillAdmission(admissionKey, token, admissionResolution, admissionCheckedAt);
@@ -10738,6 +10768,10 @@ const skillCommand = async (
     // neither current nor authoritative. The private hook binding carries only
     // the exact session/thread identity and preserves that session's deadline.
     runtimeSessionId,
+    // This local owner is solely for browser state. Backend admission, its
+    // cache key and device consent keep the real runtimeSessionId above.
+    ...(multiToolSkillOwner && (artifactForCache.parsedPackage.browserSession || controllerCommand)
+      ? { browserChatOwner: multiToolSkillOwner } : {}),
     codexThreadId: assistant ? await profile.resolveSkillRuntimeChat({ companyId, runtimeSessionId })
       : nativeCodexBridge()?.threadId ?? (runtimeSessionId ? await readRuntimeChatBinding({
         configDirectory: resolveWorkspaceBridgeConfigDirectory(), origin, runtimeSessionId, readPrivateJsonFile,
@@ -10844,6 +10878,10 @@ const skillCommand = async (
     executionContext.account = accountResult.account;
     executionContext.visualGuestProfile = accountResult.visualGuestProfile === true;
     runtimeArguments = accountResult.runtimeArguments;
+  }
+  if (WORKSPACE_CLIENT_PROFILE === "multitool" && (artifactForCache.parsedPackage.browserSession || controllerCommand)
+    && !executionContext.browserChatOwner && !["commands", "help", "--help", "-h"].includes(runtimeArguments[0])) {
+    throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED: Откройте чат в привязанной папке MultiTool и перезапустите приложение, чтобы загрузить расширение Trelio.");
   }
   if (controllerCommand) {
     const { runBrowserControllerCommand } = await import('./trelio-browser-session.mjs');
@@ -22402,8 +22440,9 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
       // and verified the package. The caller cannot request a file or supply
       // a company; the exact project binding is read locally.
       const scope = await readMultiToolExtensionScope(options.folder);
-      const source = [multiToolScopeMatches, readMultiToolScopeContinuation, createTrelioMultiToolExtension]
-        .map((definition) => `export ${definition.toString()}\n`).join("");
+      const receiptDirectory = multiToolSkillReceiptDirectory();
+      await ensurePrivateDirectory(receiptDirectory);
+      const source = buildMultiToolExtensionSource(receiptDirectory, await fs.realpath(options.folder));
       process.stdout.write(`${JSON.stringify({ schemaVersion: 1, scope, source })}\n`);
     } else {
       throw new Error("Команда multitool поддерживает install и extension --folder <папка>.");
@@ -22464,7 +22503,8 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
     }
     const browserText = browserPipe === true ? await readSkillBrowserText(process.stdin) : undefined;
     const skillInput = skillPipe === true ? await readSkillInput(process.stdin) : undefined;
-    return skillCommand(origin, options, positional, { assistantGuidePart, browserText, skillInput });
+    const multiToolSkillOwner = WORKSPACE_CLIENT_PROFILE === "multitool" ? process.env.TRELIO_MULTITOOL_SKILL_OWNER : undefined;
+    return skillCommand(origin, options, positional, { assistantGuidePart, browserText, skillInput, multiToolSkillOwner });
   } else if (command === "secret") {
     if (positional[0] === "set") {
       await setSecretValue(options, positional);

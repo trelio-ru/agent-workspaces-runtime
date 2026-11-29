@@ -865,7 +865,11 @@ for (const repetition of [1, 2, 3]) test(`native browser workers of two chats ke
     TRELIO_SKILL_MEMBER_ID: randomUUID(), TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({
       apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 150000 }),
     TRELIO_BROWSER_SESSION_STARTED_AT: String(started), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(started + 150000) };
-  const owners = [0, 1].map(() => ({ ...base, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() }));
+  // Exercise both attested session ownership and the MultiTool-only path
+  // through real workers, with no additional browser startup per matrix.
+  const owners = [0, 1].map(() => repetition === 2
+    ? { ...base, TRELIO_SKILL_BROWSER_CHAT_OWNER: createHash('sha256').update(randomUUID()).digest('hex') }
+    : { ...base, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() });
   const call = (index, operation, args = {}) => runVisualSession({ origins: [origin], operation, args,
     env: owners[index], fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } });
   const binding = visualSessionBinding(owners[0]);

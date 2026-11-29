@@ -81,6 +81,7 @@ import {
   BridgeTransportError,
   MacosKeychainHelperError,
   TrelioApiError,
+  consumeMultiToolSkillCallReceipt,
   diagnoseLocalPrerequisites,
   ensureBridgeCompatibility,
   ensureCompanyEncryptionContext,
@@ -112,6 +113,7 @@ import {
   prepareTrelioFolderDiagnostic,
   projectFolderGitHistoryBlocker,
   readMultiToolScopeContinuation,
+  MULTITOOL_SKILL_RECEIPT_FIELD,
   TrelioFolderOnboardingError,
 } from "./trelio-folder-onboarding.mjs";
 import {
@@ -6228,6 +6230,7 @@ const handleToolCallWithoutSkillHints = async (
     localActionOperation = handleTrelioLocalActionOperation,
     localWorkspaceOperation = handleTrelioLocalWorkspaceOperation,
     workspaceActionOperation = handleTrelioWorkspaceActionOperation,
+    multiToolSkillOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
     confirmHarnessBrowser = null,
@@ -6554,7 +6557,7 @@ const handleToolCallWithoutSkillHints = async (
     return buildWorkspaceActionResult(await workspaceActionOperation(
       origin,
       rawArguments,
-      { signal, ...(codexThreadId ? { codexThreadId } : {}) },
+      { signal, ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}) },
     ));
   }
   if (name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME) {
@@ -7299,6 +7302,7 @@ export const handleLocalMcpMessage = async (
     confirmHarnessBrowser = null,
     codexLegacyMcpMigration = null,
     runtimeUpgradeRecovery = null,
+    multiToolSkillOwner = null,
     loadCatalogPermissions = loadLocalMcpCatalogPermissions,
     recordDiagnostic = null,
     signal,
@@ -7449,6 +7453,7 @@ export const handleLocalMcpMessage = async (
           const dispatch = () => callTool(origin, name, args,
             { signal: callSignal, proposalProviderSelectionRecorder, proposalCapabilityConfigDirectory, clientCapabilities, textCompatibility, codexMcpRuntime,
               codexMcpUnified, requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, ...(codexThreadId ? { codexThreadId } : {}),
+              ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
               ...(nativeCodex && (name === "open_codex_connection_wizard" || name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)
                 ? { codexFolderSetupClient: true } : {}) });
           const isContinuation = name === TRELIO_WORKSPACE_ACTION_TOOL.name || name === TRELIO_LOCAL_ACTION_TOOL.name;
@@ -8907,7 +8912,9 @@ export const createKimiMcpHandler = ({
       const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{2,127}$/u.test(error.code) ? error.code : errorPrefix + "_CONNECTION_FAILED";
       if (message.method !== "tools/call") return { jsonrpc: "2.0", id: message.id,
         error: { code: -32000, message: code, data: { code } } };
-      const reason = error instanceof RemoteMcpOAuthError
+      const reason = code === "TRELIO_MULTITOOL_CHAT_BINDING_INVALID"
+        ? "Привязка вызова к чату истекла или недействительна. Проверьте, что расширение Trelio загружено в этой папке MultiTool. Не повторяйте действие с неизвестным исходом."
+        : error instanceof RemoteMcpOAuthError
         || (error instanceof TrelioCallTimeoutError && error.timeoutMs === TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS)
         ? error.message : code === authRequired
         ? "Вызовите trelio_connect и продолжите исходный запрос после входа в этом чате."
@@ -9095,6 +9102,7 @@ export const createMultiToolConnection = ({
   workspaceTool = TRELIO_WORKSPACE_ACTION_TOOL,
   resolveOpenedDirectory = resolveOpenedWorkspaceDirectory,
   readOpenedRunIdentity = readOpenedWorkspaceRunIdentity,
+  consumeSkillReceipt = consumeMultiToolSkillCallReceipt,
 } = {}) => {
   const localTools = [workspaceTool, TRELIO_LOCAL_ACTION_TOOL,
     LOCAL_TOOLS.find(tool => tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)];
@@ -9105,9 +9113,9 @@ export const createMultiToolConnection = ({
       properties: Object.fromEntries(fields.map(field => [field, { type: "string", format: "uuid" }])) },
   }));
 
-  const execute = async (name, args, signal) => {
+  const execute = async (name, args, signal, multiToolSkillOwner = null) => {
     const response = await local({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name, arguments: args } }, { origin, signal,
+      params: { name, arguments: args } }, { origin, signal, multiToolSkillOwner,
       textCompatibility: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.parameters?.nativeTool === "get_agent_skill" });
     if (!response?.result) throw multiToolUnavailable();
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
@@ -9160,6 +9168,15 @@ export const createMultiToolConnection = ({
         .filter(tool => !toolNames || toolNames.includes(tool.name));
     },
     async call(name, args, signal) {
+      let multiToolSkillOwner = null;
+      if (Object.hasOwn(args, MULTITOOL_SKILL_RECEIPT_FIELD)) {
+        const { [MULTITOOL_SKILL_RECEIPT_FIELD]: receipt, ...input } = args;
+        args = input;
+        if (name === workspaceTool.name && args?.schemaVersion === 1 && args.operation === "skill_run") {
+          multiToolSkillOwner = await consumeSkillReceipt(receipt, args);
+          if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
+        }
+      }
       const operation = Object.keys(multiToolRoutes).find(key => multiToolRoutes[key].name === name);
       if (operation) {
         if (!exactKeys(args, multiToolRoutes[operation].fields)) throw multiToolUnavailable();
@@ -9167,7 +9184,7 @@ export const createMultiToolConnection = ({
         return projectText(await withAuthorityPlan(result, operation, args));
       }
       if (localNames.has(name)) {
-        const result = await execute(name, args, signal);
+        const result = await execute(name, args, signal, multiToolSkillOwner);
         // Some recoveries carry an explicit directory in a server-issued
         // envelope. Preserve that exact action and return the same EOF plan.
         if (name === workspaceTool.name && Object.hasOwn(multiToolRoutes, args?.operation)) {

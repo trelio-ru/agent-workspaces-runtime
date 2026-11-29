@@ -10601,12 +10601,17 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
   options.signal?.throwIfAborted();
   await assertWorkspaceBridgeFilesAvailable();
   try {
+    const { TRELIO_MULTITOOL_SKILL_OWNER: _previous, ...environment } = nativeCodexBridge()
+      ? nativeCodexBridgeChildEnvironment() : process.env;
+    // A local MCP server handles several chats. Pass only this invocation's
+    // consumed owner, never an inherited value or model argument.
     return await runLocalProcess(
       process.execPath,
       buildWorkspaceBridgeProcessArguments(origin, argumentsList),
       {
         ...options,
-        ...(nativeCodexBridge() ? { env: nativeCodexBridgeChildEnvironment() } : {}),
+        env: options.multiToolSkillOwner
+          ? { ...environment, TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner } : environment,
         // A plugin update can unlink the long-lived MCP host's cwd while the
         // loaded module and its exact installed path remain usable. Give every
         // bridge child an explicit cwd instead of inheriting that stale inode.
@@ -11834,6 +11839,7 @@ const executeTrelioWorkspaceActionOperation = async (
     resolveRunRootDirectory = resolveRegisteredWorkspaceRootDirectory,
     selectOpenRecovery,
     codexThreadId = null,
+    multiToolSkillOwner = null,
     managedBrowserFill = false,
   } = {},
 ) => {
@@ -11889,6 +11895,7 @@ const executeTrelioWorkspaceActionOperation = async (
       signal,
       ...(onProgress ? { onProgress } : {}),
       ...(input !== undefined ? { input } : {}),
+      ...(invocation.operation === "skill_run" && multiToolSkillOwner ? { multiToolSkillOwner } : {}),
     });
     if (heartbeatManager && invocation.operation === "open") {
       const workspaceDirectory = await resolveOpenedWorkspaceDirectory(result.stdout);

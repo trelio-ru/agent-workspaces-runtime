@@ -143,7 +143,10 @@ Host передаёт точный module URL всем signed `local-session` pa
 подменяться Secret checkout. Доступность source не доказывает публикацию API;
 зависимый package обязан иметь minimumHostVersion первого опубликованного host.
 
-`browserExecutionOwner` принимает только observed `TRELIO_SKILL_RUNTIME_SESSION_ID`.
+`browserExecutionOwner` принимает observed `TRELIO_SKILL_RUNTIME_SESSION_ID`
+или `TRELIO_SKILL_BROWSER_CHAT_OWNER` из проверенного локального вызова
+MultiTool. Вторая переменная задаёт только владельца браузерного состояния.
+Она не заменяет backend runtime session и не участвует в admission.
 Название/cwd чата, account UUID и ambient `CODEX_THREAD_ID` не заменяют владельца.
 `browserExecutionDirectory(accountDirectory)` отделяет lease/control/status,
 browser profile и cleanup каждого владельца от account vault/key/AAD.

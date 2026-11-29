@@ -212,6 +212,13 @@ export function skillResourcePolicy(parsedPackage, arguments_ = []) {
  * hook-free caller has no observed chat identity and retains the explicit
  * provider-session protocol instead of borrowing an unrelated chat's owner. */
 export function browserExecutionOwner(environment = process.env) {
+  const chat = environment.TRELIO_SKILL_BROWSER_CHAT_OWNER;
+  if (chat !== undefined) {
+    if (typeof chat !== 'string' || !/^[0-9a-f]{64}$/u.test(chat)) {
+      fail('BROWSER_SESSION_OWNER_INVALID', 'The observed chat owner is invalid.');
+    }
+    return createHash('sha256').update(`trelio/browser-execution/multitool/v1/${chat}`).digest('hex');
+  }
   const session = environment.TRELIO_SKILL_RUNTIME_SESSION_ID;
   if (session === undefined || session === '') return null;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -1584,6 +1591,9 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
       companyId: env.TRELIO_SKILL_COMPANY_ID, memberId: env.TRELIO_SKILL_MEMBER_ID,
       projectId: env.TRELIO_SKILL_PROJECT_ID || null, skillId: env.TRELIO_SKILL_ID,
       releaseId: env.TRELIO_SKILL_RELEASE_ID, runtimeSessionId: env.TRELIO_SKILL_RUNTIME_SESSION_ID || null,
+      // Keep a controller generation in the same chat as the underlying
+      // browser. Legacy controller bindings retain their original digest.
+      ...(env.TRELIO_SKILL_BROWSER_CHAT_OWNER ? { chatOwner: browserExecutionOwner(env) } : {}),
       accountId: account?.id ?? null, companyBinding: account?.companyBinding ?? null,
     };
     if (env.TRELIO_BROWSER_CONTROLLER_ENABLED !== '1' || !/^[a-z][a-z0-9-]{0,79}$/u.test(binding.skillId || '')

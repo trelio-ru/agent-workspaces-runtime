@@ -2370,6 +2370,9 @@ hop before delivering authority. Exact open/inspect routes omit chat cwd; read t
 authority through EOF before using the materialized Workspace. The shared folder
 template checks relevant accepted task Workspaces after `get_task` and before
 external sources, using the read-only route unless a write is needed.
+MultiTool's signed extension observes the native chat on each skill call.
+The local MCP consumes a one-use receipt for the exact call. This separates
+live browser state while preserving account authentication and admission.
 Keep both fixed client IDs in the shared OAuth inventory and test each native
 adapter through the real callback and token exchange.
 Its bootstrap uses the SAME loader's bounded MCP update/startup path; both entry

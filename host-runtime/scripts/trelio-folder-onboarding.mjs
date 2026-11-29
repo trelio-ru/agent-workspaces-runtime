@@ -502,9 +502,61 @@ export function readMultiToolScopeContinuation(payload, scope) {
   return structuredClone(input);
 }
 
-// The bridge serializes this factory together with its two scope helpers.
-// The verified ESM module needs no imports or external reads.
-export function createTrelioMultiToolExtension({ client }, scope) {
+export const MULTITOOL_SKILL_RECEIPT_FIELD = "_trelioMultiToolSkillCall";
+export const MULTITOOL_SKILL_RECEIPT_TTL_MS = 120_000;
+
+export function multiToolSkillCallDigest(receipt, input) {
+  // MultiTool's native wrapper and the MCP SDK can reorder object keys.
+  // Sort keys at every level while retaining the order of provider argv.
+  const canonical = JSON.stringify(input, (_key, value) =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value);
+  return createHash("sha256").update(receipt).update("\0").update(canonical).digest("hex");
+}
+
+async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args) {
+  if (typeof sessionID !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionID)) {
+    throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED");
+  }
+  // The signed loader creates this private directory. Recheck before writing
+  // so another user's path or a symlink cannot receive a live receipt.
+  const stat = await fs.lstat(directory);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700) {
+    throw new Error("TRELIO_MULTITOOL_CHAT_STORAGE_UNSAFE");
+  }
+  const receipt = randomUUID();
+  const file = path.join(directory, receipt);
+  const owner = createHash("sha256").update(JSON.stringify(["multitool", folder, sessionID])).digest("hex");
+  await fs.writeFile(file, JSON.stringify({ owner, digest: multiToolSkillCallDigest(receipt, args), issuedAt: Date.now() }),
+    { flag: "wx", mode: 0o600 });
+  // A blocked/cancelled native call might never reach the MCP host. Normal
+  // calls consume their receipt immediately, and this timer retains no input.
+  setTimeout(() => { void fs.rm(file, { force: true }).catch(() => {}); }, MULTITOOL_SKILL_RECEIPT_TTL_MS).unref();
+  return receipt;
+}
+
+export function buildMultiToolExtensionSource(receiptDirectory, folder) {
+  // Keep the installed adapter immutable. Both ends of the per-call protocol
+  // ship in the same signed release, and only the bundled loader selects the
+  // directory; no chat or folder file can redirect this write.
+  return [
+    'import { createHash, randomUUID } from "node:crypto";',
+    'import fs from "node:fs/promises";',
+    'import path from "node:path";',
+    `const MULTITOOL_SKILL_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_SKILL_RECEIPT_FIELD)};`,
+    `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
+    ...[multiToolScopeMatches, readMultiToolScopeContinuation, multiToolSkillCallDigest,
+      issueMultiToolSkillCallReceipt, createTrelioMultiToolExtension].map(definition => definition.toString()),
+    `export { createSignedExtension as createTrelioMultiToolExtension };`,
+    `function createSignedExtension(context, scope) {
+      return createTrelioMultiToolExtension(context, scope,
+        (sessionID, args) => issueMultiToolSkillCallReceipt(${JSON.stringify(receiptDirectory)}, ${JSON.stringify(folder)}, sessionID, args));
+    }`,
+  ].join("\n");
+}
+
+export function createTrelioMultiToolExtension({ client }, scope, attestSkillCall) {
   const READ = "trelio_get_agent_instructions";
   const CONTINUE = "trelio_continue_trelio_local_action";
 
@@ -561,15 +613,26 @@ export function createTrelioMultiToolExtension({ client }, scope) {
     },
     "tool.execute.before": async ({ tool, sessionID, callID }, output) => {
       const state = sessions.get(sessionID);
-      if (!state) return;
-      if (state.failure || tool !== state.tool || state.callID) {
-        throw new Error(state.failure ?? "TRELIO_MULTITOOL_SCOPE_READ_REQUIRED");
+      if (state) {
+        if (state.failure || tool !== state.tool || state.callID) {
+          throw new Error(state.failure ?? "TRELIO_MULTITOOL_SCOPE_READ_REQUIRED");
+        }
+        // Never let a model guess the scope or reformulate the local
+        // continuation. Keep the original native MCP request and approval flow.
+        for (const key of Object.keys(output.args)) delete output.args[key];
+        Object.assign(output.args, structuredClone(state.args));
+        state.callID = callID;
+        return;
       }
-      // Never let a model guess the scope or reformulate the local
-      // continuation. Keep the original native MCP request and approval flow.
-      for (const key of Object.keys(output.args)) delete output.args[key];
-      Object.assign(output.args, structuredClone(state.args));
-      state.callID = callID;
+      const args = tool === "trelio_continue_trelio_workspace_action" ? output.args
+        : tool === "trelio_trelio_call_tool" && output.args?.name === "continue_trelio_workspace_action"
+          ? output.args.arguments : null;
+      if (args?.schemaVersion === 1 && args.operation === "skill_run") {
+        // This native lifecycle hook sees the actual chat, even when several
+        // calls share one MCP process. Overwrite any model-supplied metadata.
+        delete args[MULTITOOL_SKILL_RECEIPT_FIELD];
+        args[MULTITOOL_SKILL_RECEIPT_FIELD] = await attestSkillCall(sessionID, args);
+      }
     },
     "tool.execute.after": async ({ tool, sessionID, callID }, result) => {
       const state = sessions.get(sessionID);

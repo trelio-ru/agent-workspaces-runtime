@@ -10,16 +10,22 @@ import { promisify } from "node:util";
 import {
   TrelioFolderOnboardingError,
   applyTrelioFolderOnboarding,
+  buildMultiToolExtensionSource,
   createTrelioMultiToolExtension,
   ensureWorkingFolderGitIgnore,
   MULTITOOL_FOLDER_LOADER,
+  MULTITOOL_SKILL_RECEIPT_FIELD,
+  MULTITOOL_SKILL_RECEIPT_TTL_MS,
   prepareTrelioFolderOnboarding,
   prepareTrelioFolderDiagnostic,
   projectFolderGitHistoryBlocker,
   readMultiToolExtensionScope,
 } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
-import { handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { createKimiLocalMcpHandler, createKimiMcpHandler, createMultiToolConnection,
+  handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { browserExecutionDirectory } from "../host-runtime/scripts/trelio-browser-session.mjs";
 
 const execFileAsync = promisify(execFile);
 const temporaryRoots = new Set();
@@ -229,6 +235,84 @@ test("MultiTool extension gates the first tool until the exact encrypted project
     company: { slug: scope.companySlug }, project: { slug: scope.projectSlug }, effective: { compiledMarkdown: "# Rules" },
   } });
   await before({ ...read, tool: "task" }, { args: {} });
+});
+
+test("MultiTool's packaged hook binds direct and discovery skill calls to the native chat", { skip: process.platform === "win32" }, async () => {
+  const directory = await makeRoot();
+  const source = buildMultiToolExtensionSource(directory, "/fixture/multitool");
+  const url = "data:text/javascript;base64," + Buffer.from(source, "utf8").toString("base64");
+  const { createTrelioMultiToolExtension: factory } = await import(url);
+  const before = factory({}, { companySlug: "fixture" })["tool.execute.before"];
+  const action = "continue_trelio_workspace_action";
+  const input = {
+    schemaVersion: 1, operation: "skill_run", parameters: {
+      companyId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", releaseId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      skillId: "synthetic-browser", arguments: ["type-text", "--frameId", "cccccccc-cccc-4ccc-8ccc-cccccccccccc"],
+      browserText: "private query only in stdin",
+    },
+  };
+  const owners = [];
+  const local = createKimiLocalMcpHandler({ kimiRoutes: false, localMessage: (message, options) =>
+    handleLocalMcpMessage(message, { ...options, callTool: (origin, name, args, callOptions) =>
+      handleToolCall(origin, name, args, { ...callOptions, workspaceActionOperation: (bridgeOrigin, raw, bridgeOptions) =>
+        handleTrelioWorkspaceActionOperation(bridgeOrigin, raw, { ...bridgeOptions,
+          runBridge: async (_origin, argv, { input: stdin, multiToolSkillOwner }) => {
+            assert.ok(!argv.join(" ").includes(input.parameters.browserText));
+            assert.ok(!argv.join(" ").includes(multiToolSkillOwner));
+            assert.equal(stdin, input.parameters.browserText);
+            owners.push(multiToolSkillOwner);
+            return { stdout: "{}\n", stderr: "" };
+          },
+        }),
+      }),
+    }),
+  });
+  const handler = createKimiMcpHandler({ multiTool: true, connection: createMultiToolConnection({
+    native: { listTools: async () => [], call() { assert.fail("forwarded to backend"); } },
+    consumeSkillReceipt: (receipt, args) => consumeMultiToolSkillCallReceipt(receipt, args, { directory }),
+    local,
+  }) });
+  const attest = async (sessionID, discovery = false) => {
+    const payload = { ...structuredClone(input), [MULTITOOL_SKILL_RECEIPT_FIELD]: "model guess" };
+    const method = discovery ? "trelio_call_tool" : action;
+    const args = discovery ? { name: action, arguments: payload } : payload;
+    await before({ tool: "trelio_" + method, sessionID, callID: "fixture" }, { args });
+    return { method, args, payload, receipt: payload[MULTITOOL_SKILL_RECEIPT_FIELD] };
+  };
+  const call = async ({ method, args }) => (await handler({ jsonrpc: "2.0", method: "tools/call", id: 1,
+    params: { name: method, arguments: args } })).result;
+  const [a, b] = await Promise.all([attest("ses_alpha"), attest("ses_beta", true)]);
+  const serialized = await fs.readFile(path.join(directory, a.receipt), "utf8");
+  assert.doesNotMatch(serialized, /private query|ses_alpha|fixture\/multitool/u);
+  const forged = structuredClone(a);
+  forged.args.parameters.browserText += " changed";
+  assert.equal((await call(forged)).structuredContent.code, "TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
+  const duplicate = await Promise.all([call(a), call(a)]);
+  assert.equal(duplicate.filter(value => value.isError !== true).length, 1, JSON.stringify(duplicate));
+  assert.equal(duplicate.find(value => value.isError).structuredContent.code, "TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
+  assert.notEqual((await call(b)).isError, true);
+  assert.notEqual((await call(await attest("ses_alpha", true))).isError, true);
+  assert.match(owners[0], /^[a-f0-9]{64}$/u);
+  assert.notEqual(owners[0], owners[1]);
+  assert.equal(owners[0], owners[2]);
+  const expired = await attest("ses_alpha");
+  await fs.writeFile(path.join(directory, expired.receipt), JSON.stringify({
+    ...JSON.parse(await fs.readFile(path.join(directory, expired.receipt), "utf8")),
+    issuedAt: Date.now() - MULTITOOL_SKILL_RECEIPT_TTL_MS,
+  }));
+  assert.equal((await call(expired)).structuredContent.code, "TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
+  const account = path.join(directory, "account");
+  const profiles = owners.map(browserChatOwner => {
+    const environment = buildAgentSkillRuntimeEnvironment({
+      artifact: { skillId: "synthetic-browser", runtimeVersion: "1.0.0", parsedPackage: { capabilities: [] } },
+      executionContext: { browserChatOwner, releaseId: input.parameters.releaseId, companyId: input.parameters.companyId },
+      runtimeDirectory: directory,
+    });
+    assert.equal(environment.TRELIO_SKILL_RUNTIME_SESSION_ID, undefined);
+    return browserExecutionDirectory(account, environment);
+  });
+  assert.notEqual(profiles[0], profiles[1]);
+  assert.equal(profiles[0], profiles[2]);
 });
 
 test("native clients reject a Codex override instead of claiming an unloaded binding", async () => {
