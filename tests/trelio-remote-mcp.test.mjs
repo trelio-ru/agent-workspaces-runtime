@@ -924,6 +924,78 @@ const oauthWriteConfig = {
   credentialHelp: null,
 };
 
+const selectiveWriteConfig = {
+  ...oauthWriteConfig,
+  schemaVersion: 5,
+  toolPolicy: {
+    ...oauthWriteConfig.toolPolicy,
+    mode: "exact_with_selective_confirmation",
+    writeTools: ["publish_order", "update_order"],
+  },
+};
+
+test("Remote MCP v5 defaults to no per-call review and validates the exact write subset", () => {
+  const config = validateRemoteMcpPublicationConfig(selectiveWriteConfig);
+  assert.deepEqual(config.toolPolicy.confirmationTools, []);
+  assert.equal(remoteMcpPublicationMinimumHostVersion(config), "3.37.0");
+  assert.deepEqual(validateRemoteMcpPublicationConfig(config), config);
+  for (const confirmationTools of [["get_order"], ["unknown"], ["update_order", "update_order"], null, "publish_order"]) {
+    assert.throws(() => validateRemoteMcpPublicationConfig({
+      ...selectiveWriteConfig, toolPolicy: { ...selectiveWriteConfig.toolPolicy, confirmationTools },
+    }), { code: "REMOTE_MCP_INVALID_TOOL_POLICY" });
+  }
+  const staticConfig = validateRemoteMcpPublicationConfig({
+    ...selectiveWriteConfig,
+    authentication: { ...selectiveWriteConfig.authentication, clientRegistration: "static", clientId: "public-client" },
+  });
+  assert.equal(buildRemoteMcpRequestHeaders({ config: staticConfig })["user-agent"], "node");
+  assert.notEqual(fingerprintRemoteMcpConfig(config), fingerprintRemoteMcpConfig(staticConfig));
+});
+
+test("Remote MCP v5 presents only marked writes and retains the managed owner fence", async () => {
+  const config = validateRemoteMcpPublicationConfig({
+    ...selectiveWriteConfig, toolPolicy: { ...selectiveWriteConfig.toolPolicy, confirmationTools: ["publish_order"] },
+  });
+  const resolved = {
+    releaseId,
+    skill: { title: "Synthetic orders" },
+    localIdentity: { companyId, projectId: null, memberId, skillId: "synthetic-orders" },
+    remoteMcp: { config, configFingerprint: fingerprintRemoteMcpConfig(config) },
+  };
+  const tools = [
+    { name: "get_order", annotations: { readOnlyHint: true, destructiveHint: false } },
+    { name: "update_order", annotations: { readOnlyHint: false, destructiveHint: false } },
+    { name: "publish_order", annotations: { readOnlyHint: false, destructiveHint: false } },
+  ];
+  const events = [];
+  const httpRequest = async ({ payload }) => {
+    if (payload?.method === "notifications/initialized") return { sessionId: null, message: null };
+    if (payload?.method === "tools/call") events.push(`call:${payload.params.name}`);
+    const result = payload.method === "initialize" ? { protocolVersion: config.protocolVersion }
+      : payload.method === "tools/list" ? { tools } : { content: [] };
+    return { sessionId: null, message: { jsonrpc: "2.0", id: payload.id, result } };
+  };
+  const options = {
+    loadCredential: async () => "synthetic-token",
+    httpRequest,
+    confirmWrite: async (_resolved, name) => { events.push(`review:${name}`); },
+    refreshDeclaration: async () => { events.push("resolve"); return resolved; },
+  };
+  const doctor = await doctorWithCredential(resolved, "synthetic-token", { httpRequest });
+  assert.deepEqual(doctor.tools.filter((tool) => tool.requiresSeparateHumanConfirmation)
+    .map((tool) => tool.name), ["publish_order"]);
+
+  await callRemoteTool("https://trelio.ru", resolved, "update_order", {}, options);
+  await callRemoteTool("https://trelio.ru", resolved, "publish_order", {}, options);
+  await callRemoteTool("https://trelio.ru", resolved, "update_order", {}, {
+    ...options,
+    confirmWrite: async () => {},
+    beforeWrite: async (_resolved, name) => { events.push(`owner:${name}`); },
+  });
+  assert.deepEqual(events, ["call:update_order", "review:publish_order", "resolve", "call:publish_order",
+    "resolve", "owner:update_order", "call:update_order"]);
+});
+
 test("Remote MCP OAuth/write declaration keeps exact read and write roles", () => {
   const config = validateRemoteMcpPublicationConfig(oauthWriteConfig);
   const resolved = validateResolvedRemoteMcp({

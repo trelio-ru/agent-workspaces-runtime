@@ -239,7 +239,9 @@ read-only allowlist, schema v2 `all_read_only` для credential-free provider-�
 либо schema v3 `exact_with_confirmed_writes` с OAuth PKCE/DCR и точными
 непересекающимися read/write lists. Schema v2 требует host `>=1.13.3`, v3 –
 `>=3.1.0`. Schema v4 требует host `>=3.36.0`, зарегистрированный
-публичный `clientId` и exact read-only allowlist. Обе OAuth-схемы используют same-origin
+публичный `clientId` и exact read-only allowlist. Schema v5 требует host
+`>=3.37.0` и поддерживает OAuth с динамической регистрацией либо фиксированным
+публичным клиентом. OAuth-схемы используют same-origin
 OAuth metadata/endpoints и локальный
 loopback callback; токены остаются в системном защищённом хранилище и не
 попадают в Trelio либо model context.
@@ -262,6 +264,13 @@ Bundled `trelio-remote-skills` host:
 - для v4 требует все имена из `allowedTools` в live каталоге и применяет
   read-only проверки v1 к этому набору. Другие инструменты остаются вне
   callable списка, даже если их видит редактор;
+- для v5 проверяет тот же exact live read/write список и annotations, что для
+  v3. `toolPolicy.mode=exact_with_selective_confirmation` задаёт
+  `confirmationTools`, подмножество `writeTools`. У опущенного поля и
+  `[]` один fingerprint. При личном OAuth отдельный клик нужен только
+  указанным командам. Остальные записи выполняются один раз после свежей
+  проверки допуска и каталога. Для управляемого фонового ассистента действуют
+  его отдельные полномочия владельца для каждой записи;
 - никогда не отправляет write headers;
 - завершает JSON-RPC по первому matching SSE event и применяет абсолютный
   deadline, не продлеваемый heartbeat.
@@ -270,6 +279,12 @@ Descriptions, schemas и tool results внешнего MCP считаются un
 не могут расширить полномочия или ослабить выбранную policy. Dynamic policy
 запрещена для PAT-backed provider-ов, чтобы будущий tool не расширял доступ к
 личным данным без нового fingerprint и reconnect.
+
+Для нового приватного навыка или новой версии передай v5 как
+`remoteMcpConfig` в защищённый plan/apply или авторский черновик. В зашифрованной
+компании тот же валидатор проверяет конфигурацию до шифрования на устройстве.
+В список входят имена опубликованных инструментов, выбор пользователя при
+OAuth и согласование самой публикации навыка остаются самостоятельными шагами.
 
 Doctor выдаёт назначения/annotations допустимых tools и ignored policy
 mismatches без всех input schemas. Перед вызовом выбранного tool агент читает

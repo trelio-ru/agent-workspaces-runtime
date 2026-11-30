@@ -2097,6 +2097,9 @@ Exact legacy template bytes для распознавания при мигра�
   Remote MCP v4 binds a registered public OAuth client ID to the same issuer,
   resource and protected PKCE flow. A reviewed read-only allowlist remains the
   entire callable set even when the provider account exposes writes.
+  Remote MCP v5 keeps exact read/write roles and selects interactive reviews
+  with immutable `confirmationTools`. Omission is equivalent to an empty list.
+  Unreviewed writes resolve live once and never skip managed owner receipts.
   See [Remote MCP](docs/agent-skills-and-secrets.md#remote-mcp).
   OAuth refresh joins only the SAME canonical vault-account/declaration promise
   and native cross-process transaction, including company/skill/device namespace;
