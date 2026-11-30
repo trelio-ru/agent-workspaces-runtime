@@ -66,7 +66,7 @@ import {
 } from "./trelio-host-runtime-recovery.mjs";
 import { TRELIO_PRE_TOOL_USE_MATCHER, inspectTrelioHookToolRouting } from "./trelio-hook-tool-identity.mjs";
 import { diagnoseWindowsHookStartup } from "./trelio-hook-startup-diagnostic.mjs";
-import { constants as fsConstants, createReadStream, createWriteStream, watch as watchDirectory } from "node:fs";
+import { constants as fsConstants, createReadStream, createWriteStream, realpath, watch as watchDirectory } from "node:fs";
 import fs from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import http from "node:http";
@@ -1482,11 +1482,15 @@ const doctorCodexStandalone = async (options) => {
   }
   const shellDigest = path.basename(LOADED_CODEX_PLUGIN_DIRECTORY);
   const installedShell = path.join(codexStandaloneShells(CONFIG_DIRECTORY), shellDigest);
-  // Node resolves shell links, while config.toml contains the installer's
-  // original path spelling. Qualify the loaded shell physically and compare
-  // the configured arguments using the same spelling that install wrote.
-  if (!/^[0-9a-f]{64}$/u.test(shellDigest)
-    || await fs.realpath(installedShell).catch(() => null) !== LOADED_CODEX_PLUGIN_DIRECTORY) {
+  // Match the loader's native realpath semantics on both sides. A Windows
+  // junction or a short directory name can give the same directory different
+  // spellings. Keep the installer's original spelling for the TOML comparison.
+  const nativeRealpath = promisify(realpath.native);
+  const [expectedShell, loadedShell] = /^[0-9a-f]{64}$/u.test(shellDigest)
+    ? await Promise.all([nativeRealpath(installedShell), nativeRealpath(LOADED_CODEX_PLUGIN_DIRECTORY)])
+      .catch(() => [])
+    : [];
+  if (!sameLocalPath(expectedShell, loadedShell)) {
     throw new Error("TRELIO_CODEX_STANDALONE_LAUNCHER_REQUIRED: используйте команду диагностики из вывода bridge codex install.");
   }
   const configuration = await diagnoseCodexStandaloneMcp({

@@ -1807,7 +1807,8 @@ Exact legacy template bytes для распознавания при мигра�
   истории под прежним именем. Инструкции выдаёт MCP. Переход по явному
   install сохраняет чужой config и не меняет hook trust/admission.
   При сбое старта используйте `diagnosticCommand` из установщика. Terminal doctor
-  сверяет настройки того же профиля локально через signed loader.
+  сверяет настройки того же профиля локально через signed loader. На Windows
+  привязка загрузчика использует native realpath обеих сторон, включая junction.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Legacy hooks и assistant
