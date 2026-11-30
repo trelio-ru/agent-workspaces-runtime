@@ -4838,3 +4838,11 @@ Bridge не дублирует их текст в MCP. Ошибка плана �
 с Run под его действующим lease. Ни координаты навигации, ни lease не
 добавляются в результат MCP. Недоступность этой функции не прерывает работу
 с уже открытым Run. Навигация не даёт runtime admission и не запускает OAuth.
+
+До первого Run локальный метод `diagnose_trelio_installation` с
+`clientKind=multitool`, `intent=onboarding` и
+`folderOnboarding={companySlug,projectSlug?,folderPath,confirmBrowser:true}`
+проверяет точную managed папку с загрузчиком. Он использует обычный device
+pairing и подтверждает регистрацию папки через read-back до открытия
+страницы привязки браузера. При отмене или истечении подтверждения
+`folderRegistered=true` сохраняет результат первого шага.

@@ -804,6 +804,49 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
   }
 };
 
+/** A manually selected MultiTool project has already gone through the signed
+ * folder plan. Register it before opening the browser so cancellation never
+ * sends the user back through the folder picker. No Run is required. */
+export const confirmMultiToolBrowser = async (origin, { companySlug, projectSlug, folderPath }, dependencies = {}) => {
+  if (!safeFolderPath(folderPath) || !folderPath.startsWith("/")
+    || (projectSlug !== undefined && (typeof projectSlug !== "string" || projectSlug.length > 120
+      || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(projectSlug)))) {
+    throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
+  }
+  const { bridge, filesystem } = await wizardDependencies(dependencies);
+  const selected = await filesystem.realpath(folderPath).catch(() => null);
+  const folder = selected && await (dependencies.inspect ?? inspectCodexLaunchFolder)(selected, { bridge, filesystem });
+  if (folder?.state !== "bound" || folder.folderPath !== selected
+    || folder.company.slug !== companySlug || (projectSlug && folder.project?.slug !== projectSlug)) {
+    throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
+  }
+  const { MULTITOOL_FOLDER_LOADER } = await import("./trelio-folder-onboarding.mjs");
+  const loader = await filesystem.lstat(path.join(selected, MULTITOOL_FOLDER_LOADER)).catch(() => null);
+  if (!loader?.isFile() || loader.isSymbolicLink()) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
+
+  let folderRegistered = false;
+  const confirm = dependencies.confirmBrowser ?? confirmDesktopBrowser;
+  try {
+    const result = await confirm(origin, { companySlug, provider: "multitool" }, {
+      ...dependencies,
+      // A first-time setup may already have OAuth and still need ordinary
+      // device pairing. Use its existing approval flow, never a second OAuth.
+      bridge: { ...bridge, loadToken: (service, options) => bridge.requireToken(service, { ...options, onStatus: () => {} }) },
+      prepareFolder: async ({ token, signal }) => {
+        const receipt = await (dependencies.register ?? registerAndVerifyCodexLaunchFolder)({
+          origin, token, folder, provider: "multitool", signal,
+        }, { ...dependencies, bridge });
+        if (receipt?.verified !== true) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
+        folderRegistered = true;
+      },
+    });
+    return { ...result, folderRegistered };
+  } catch (error) {
+    if (!folderRegistered || error?.code !== "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED") throw error;
+    return { connected: false, folderRegistered: true, code: error.code };
+  }
+};
+
 // MCP can hand a resource to Codex without learning whether the host mounted
 // it. Keep the chat continuation in the ordinary result so a client that drops
 // App metadata can still complete the same setup on a user-selected folder.

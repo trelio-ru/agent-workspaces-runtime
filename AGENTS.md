@@ -2379,6 +2379,8 @@ On a native Run open it separately observes the top-level session and its exact
 project directory. Use the private one-use receipt, the existing encrypted
 launch-folder registration, and the opened Run lease. This optional navigation
 step never replaces admission, starts OAuth, or returns a locator through MCP.
+First-time browser confirmation registers the exact managed MultiTool folder
+before showing approval, using the ordinary pairing and read-back route.
 Keep both fixed client IDs in the shared OAuth inventory and test each native
 adapter through the real callback and token exchange.
 Its bootstrap uses the SAME loader's bounded MCP update/startup path; both entry
