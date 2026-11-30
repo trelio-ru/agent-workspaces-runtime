@@ -36,7 +36,7 @@ import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
   CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
-  configureCodexStandaloneMcp, resolveCodexConfigPath,
+  configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
   readCodexPluginEnablement, readCodexAssistantMarketplaceSource,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
@@ -1475,7 +1475,44 @@ export const diagnoseLocalPrerequisites = async (options = {}) => {
   };
 };
 
+const doctorCodexStandalone = async (options) => {
+  const codexHome = options["codex-home"];
+  if (codexHome !== undefined && (typeof codexHome !== "string" || !path.isAbsolute(codexHome))) {
+    throw new Error("Для doctor --codex-home нужен абсолютный путь к профилю Codex.");
+  }
+  const shellDigest = path.basename(LOADED_CODEX_PLUGIN_DIRECTORY);
+  const installedShell = path.join(codexStandaloneShells(CONFIG_DIRECTORY), shellDigest);
+  // Node resolves shell links, while config.toml contains the installer's
+  // original path spelling. Qualify the loaded shell physically and compare
+  // the configured arguments using the same spelling that install wrote.
+  if (!/^[0-9a-f]{64}$/u.test(shellDigest)
+    || await fs.realpath(installedShell).catch(() => null) !== LOADED_CODEX_PLUGIN_DIRECTORY) {
+    throw new Error("TRELIO_CODEX_STANDALONE_LAUNCHER_REQUIRED: используйте команду диагностики из вывода bridge codex install.");
+  }
+  const configuration = await diagnoseCodexStandaloneMcp({
+    configPath: codexHome ? path.join(codexHome, "config.toml") : resolveCodexConfigPath(),
+    nodePath: process.execPath,
+    loaderPath: path.join(installedShell, "scripts", CODEX_STANDALONE_SHELL_FILES[0]),
+  });
+  // The stable loader verified the package before entering bridge mode.
+  // This report uses only local evidence and is available without MCP stdio.
+  const report = { schemaVersion: 1, clientKind: "codex", status: configuration.status,
+    node: { version: process.version }, hostRuntime: { loadedVersion: HOST_RUNTIME_VERSION }, configuration };
+  if (options.json === true) {
+    process.stdout.write(`${JSON.stringify(report)}\n`);
+  } else {
+    if (configuration.issue) throw new Error(`${configuration.issue.code}: ${configuration.issue.message}`);
+    process.stdout.write(`Codex: регистрации Trelio в ${configuration.path} совпадают с настройкой установщика.\n`
+      + `Node.js ${report.node.version}, подписанный host runtime v${report.hostRuntime.loadedVersion}.\n`);
+  }
+  return report;
+};
+
 const doctor = async (options) => {
+  if (options.client === "codex") return doctorCodexStandalone(options);
+  if (options.client !== undefined || options["codex-home"] !== undefined) {
+    throw new Error("Используйте doctor --client codex [--codex-home PATH] [--json].");
+  }
   const report = await diagnoseLocalPrerequisites({
     origin: options.origin || DEFAULT_ORIGIN,
     includeHookStartup: true,
@@ -22026,6 +22063,17 @@ const CODEX_STANDALONE_SHELL_FILES = [
   "trelio-mcp-startup-budget.mjs",
 ];
 
+const codexStandaloneDiagnosticCommand = ({ configPath, nodePath, loaderPath }) => {
+  const args = [loaderPath, "bridge", "doctor", "--client", "codex", "--codex-home", path.dirname(configPath), "--json"];
+  // JSON retains exact argv for programs. Quote the copyable line for the
+  // default terminal family so spaces and shell metacharacters stay literal.
+  const quote = process.platform === "win32"
+    ? value => "'" + value.replaceAll("'", "''") + "'"
+    : value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const prefix = process.platform === "win32" ? "& " : "";
+  return { command: nodePath, args, shellCommand: prefix + [nodePath, ...args].map(quote).join(" ") };
+};
+
 const verifyCodexStandaloneMigration = async () => {
   const inventory = await readCodexPluginUpdateInventory();
   if (inventory.state !== "installed") return false;
@@ -22087,9 +22135,9 @@ export const installCodexStandaloneMcp = async ({
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  return configureCodexStandaloneMcp({
-    configPath, nodePath, loaderPath: path.join(targetScripts, CODEX_STANDALONE_SHELL_FILES[0]), migratePlugin, verifyMigration,
-  });
+  const launcher = { configPath, nodePath, loaderPath: path.join(targetScripts, CODEX_STANDALONE_SHELL_FILES[0]) };
+  const installed = await configureCodexStandaloneMcp({ ...launcher, migratePlugin, verifyMigration });
+  return { ...installed, diagnosticCommand: codexStandaloneDiagnosticCommand(launcher) };
 };
 
 /** MultiTool uses a local stdio command in its MCP configuration.
@@ -22238,6 +22286,7 @@ const printHelp = () => {
   );
   process.stdout.write("Команды:\n");
   process.stdout.write("  trelio-workspace doctor [--json] [--origin URL]\n");
+  process.stdout.write("  trelio-workspace doctor --client codex [--codex-home PATH] [--json]\n");
   process.stdout.write("  trelio-workspace codex install [--migrate-plugin]\n");
   process.stdout.write("  trelio-workspace deepseek install\n");
   process.stdout.write("  trelio-workspace kimi install\n");

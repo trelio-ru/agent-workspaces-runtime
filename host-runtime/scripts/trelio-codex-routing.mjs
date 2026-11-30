@@ -1035,11 +1035,10 @@ const matchesStandaloneSetting = (statement, equalsIndex, expected) => {
   return typeof expected === "string" ? decodeComparableTomlString(value) === expected : value === String(expected);
 };
 
-export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false }) => {
+const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath }) => {
   const servers = standaloneCodexServers({ nodePath, loaderPath });
   const seen = new Map();
   const statements = scanTomlStatements(source);
-  const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const pluginTarget = ["plugins", CODEX_WORKSPACES_PLUGIN_ID, "enabled"];
   let tablePath = [];
   let pluginAssignment = null;
@@ -1062,7 +1061,10 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
         && matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field])) {
         seen.get(name).add(field);
       } else {
-        failUnsupported("Одноимённый MCP-сервер Codex использует другую настройку. Сохраните его и разрешите конфликт.");
+        // Only names and fields from the expected settings may enter diagnostics.
+        // A foreign command, its arguments and its environment stay private.
+        const setting = Object.hasOwn(expected, field) ? `${name}.${field}` : name;
+        failUnsupported(`Настройка MCP ${setting} отличается от установленной Trelio. Сохраните её и разрешите конфликт.`);
       }
     } else if ((!isTable || arrayTable) && keyPathEquals(key ?? [], ["mcp_servers"])) {
       failUnsupported("Секция mcp_servers задана inline. Для безопасного подключения нужны отдельные таблицы.");
@@ -1082,12 +1084,41 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
 
   for (const [name, fields] of seen) {
     if (fields.size !== Object.keys(servers.get(name)).length) {
-      failUnsupported("Неполная регистрация Trelio MCP Codex. Сохраните её и разрешите конфликт.");
+      failUnsupported(`Неполная регистрация MCP ${name}. Сохраните её и разрешите конфликт.`);
     }
   }
+  return { servers, seen, pluginAssignment };
+};
+
+const CODEX_PLUGIN_MIGRATION_MESSAGE =
+  "Плагин Trelio включён. Для перехода в той же конфигурации используйте codex install --migrate-plugin.";
+
+export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderPath }) => {
+  // Use the installer's exact compatibility checks, with no plan or write.
+  // This examines the saved profile even if Codex cannot launch either server.
+  try {
+    const state = await readCodexConfig(configPath);
+    const { servers, seen, pluginAssignment } = inspectCodexStandaloneConfig(state.source, { nodePath, loaderPath });
+    const missingServers = [...servers.keys()].filter(name => !seen.has(name));
+    const issue = pluginAssignment?.value === "true"
+      ? { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", message: CODEX_PLUGIN_MIGRATION_MESSAGE }
+      : missingServers.length > 0
+        ? { code: "TRELIO_CODEX_MCP_REGISTRATION_MISSING",
+          message: `Добавьте отсутствующие регистрации через bridge codex install: ${missingServers.join(", ")}.` }
+        : null;
+    return { path: configPath, status: issue ? "action_required" : "configured", missingServers, issue };
+  } catch (error) {
+    if (!(error instanceof CodexRoutingConfigError)) throw error;
+    return { path: configPath, status: "action_required",
+      issue: { code: error.code, message: error.message.slice(error.code.length + 2) } };
+  }
+};
+
+export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false }) => {
+  const { servers, seen, pluginAssignment } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath });
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
   if (pluginAssignment?.value === "true" && !migratePlugin) {
-    throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED",
-      "Плагин Trelio включён. Для перехода в той же конфигурации используйте codex install --migrate-plugin.");
+    throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", CODEX_PLUGIN_MIGRATION_MESSAGE);
   }
 
   // Migrate both registrations and disable only the exact public plugin in one

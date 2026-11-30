@@ -33,7 +33,7 @@ const runProcess = (program, args, environment, input) => new Promise((resolve, 
   child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
 });
 
-test("signed package reaches the real hook through the complete configured shell chain", async (t) => {
+test("signed package reaches the real hook and the standalone Codex doctor through the stable loader", async (t) => {
   const temporaryHome = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-signed-hook-"));
   t.after(() => fs.rm(temporaryHome, { recursive: true, force: true }));
   const launcherPluginDirectory = path.join(temporaryHome, "plugin-alias");
@@ -91,7 +91,7 @@ test("signed package reaches the real hook through the complete configured shell
   }
 
   for (const [index, shell] of shells.entries()) {
-    await t.test(shell.name, async () => {
+    await t.test(shell.name, async (shellTest) => {
       const physicalHome = path.join(temporaryHome, `physical-${index}`);
       const home = path.join(temporaryHome, `home-${index}`);
       await fs.mkdir(physicalHome);
@@ -137,6 +137,45 @@ test("signed package reaches the real hook through the complete configured shell
       const config = resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: home });
       const pointerPath = path.join(config, "host-runtimes/current.json");
       const pointerBefore = await fs.readFile(pointerPath, "utf8");
+      if (index === 0) {
+        await shellTest.test("the install receipt diagnoses a broken MCP command", async () => {
+          const codexHome = path.join(home, "doctor's profile");
+          const standalone = await runProcess(process.execPath, [
+            path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "codex", "install",
+          ], { ...environment, CODEX_HOME: codexHome });
+          assert.equal(standalone.code, 0, standalone.stderr);
+          const { configurationPath, diagnosticCommand } = JSON.parse(standalone.stdout);
+          assert.equal(configurationPath, path.join(codexHome, "config.toml"));
+          const diagnose = () => runProcess(diagnosticCommand.command, diagnosticCommand.args, environment);
+          const healthy = await diagnose();
+          assert.equal(healthy.code, 0, healthy.stderr);
+          const healthyReport = JSON.parse(healthy.stdout);
+          assert.equal(healthyReport.configuration.path, configurationPath);
+          assert.equal(healthyReport.configuration.status, "configured");
+          assert.equal(healthyReport.hostRuntime.loadedVersion, "0.0.0");
+
+          // Break the model-facing registration while leaving the signed
+          // terminal launcher and the historical App registration installed.
+          const healthyConfig = await fs.readFile(configurationPath, "utf8");
+          const missingCommand = path.join(home, "private-fixture-command-does-not-exist");
+          const brokenConfig = healthyConfig.replace(`command = ${JSON.stringify(diagnosticCommand.command)}`,
+            `command = ${JSON.stringify(missingCommand)}`);
+          assert.notEqual(brokenConfig, healthyConfig);
+          await fs.writeFile(configurationPath, brokenConfig);
+          assert.equal(spawnSync(missingCommand, [diagnosticCommand.args[0], "mcp", "--codex", "unified"]).error?.code, "ENOENT");
+          const terminal = process.platform === "win32"
+            ? [windowsPowerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", diagnosticCommand.shellCommand]]
+            : ["/bin/sh", ["-c", diagnosticCommand.shellCommand]];
+          const broken = await runProcess(...terminal, environment);
+          assert.equal(broken.code, 0, broken.stderr);
+          assert.doesNotMatch(broken.stdout, /private-fixture-command/u);
+          const report = JSON.parse(broken.stdout);
+          assert.equal(report.status, "action_required");
+          assert.equal(report.configuration.issue.code, "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED");
+          assert.match(report.configuration.issue.message, /trelio-runtime\.command/u);
+          assert.equal(await fs.readFile(configurationPath, "utf8"), brokenConfig);
+        });
+      }
       const nativeRelative = `scripts/native-private-process/bin/${process.arch}/trelio-private-process.exe`;
       if (process.platform === "win32") {
         // File APIs can read a long installed path even when CreateProcess
