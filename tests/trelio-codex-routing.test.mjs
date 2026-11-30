@@ -10,6 +10,8 @@ import {
   applyCodexTrelioHookRouting,
   buildCodexLegacyMcpRemovalPatch,
   buildCodexRoutingConfigPatch,
+  buildCodexStandaloneMcpPatch,
+  configureCodexStandaloneMcp,
   inspectCodexTrelioHookSettings,
   readCodexPluginEnablement,
   readCodexAssistantMarketplaceSource,
@@ -19,6 +21,59 @@ import {
   removeCodexLegacyTrelioMcpRegistration,
   resolveCodexConfigPath,
 } from "../host-runtime/scripts/trelio-codex-routing.mjs";
+
+const standalonePaths = { nodePath: path.resolve("fixture/Node 22/node.exe"),
+  loaderPath: path.resolve("fixture/Трелио/trelio-host-runtime-loader.mjs") };
+const legacyMainPlugin = '[plugins."trelio-agent-workspaces@trelio-plugins"]';
+const legacyHookPlugin = '[plugins."trelio-agent-workspaces-hooks@trelio-plugins"]';
+
+test("standalone config retains the original MCP App names and excludes the history alias from every model surface", () => {
+  const config = [
+    'model_reasoning_effort = "xhigh"',
+    '[mcp_servers.other]', 'command = "keep-this"',
+    legacyMainPlugin, 'enabled = true # original grant stays',
+    legacyHookPlugin, 'enabled = true', "",
+  ].join("\r\n");
+  assert.throws(() => buildCodexStandaloneMcpPatch(config, standalonePaths),
+    { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED" });
+  const patch = buildCodexStandaloneMcpPatch(config, { ...standalonePaths, migratePlugin: true });
+  assert.equal(patch.migratedPlugin, true);
+  assert.ok(patch.nextSource.startsWith(config.replace("true # original", "false # original")));
+  assert.match(patch.nextSource, /\[mcp_servers\.trelio-runtime\]\r\n[\s\S]*"mcp","--codex","unified"/u);
+  assert.match(patch.nextSource, /\[mcp_servers\.trelio-runtime-local\]\r\n[\s\S]*"mcp","--codex","app-compat"[\s\S]*omit_tools_from = \["direct","deferred","code_mode"\]/u);
+  assert.deepEqual(buildCodexStandaloneMcpPatch(patch.nextSource, standalonePaths),
+    { nextSource: patch.nextSource, migratedPlugin: false });
+  const formatted = patch.nextSource.replace('["direct","deferred","code_mode"]', '[ "direct", "deferred", "code_mode" ]');
+  assert.equal(buildCodexStandaloneMcpPatch(formatted, standalonePaths).nextSource, formatted);
+  const fresh = buildCodexStandaloneMcpPatch("", standalonePaths);
+  assert.doesNotMatch(fresh.nextSource, /plugins|token|runtimeSessionProof/u);
+});
+
+test("standalone installer leaves unknown MCP or plugin configuration intact", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-codex-mcp-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = path.join(root, "config.toml");
+  for (const source of [
+    '[mcp_servers."trelio-runtime"]\ncommand = "foreign"\n',
+    'mcp_servers = { trelio-runtime = { command = "foreign" } }\n',
+    '[mcp_servers]\n"trelio-runtime-local".command = "foreign"\n',
+    '[mcp_servers.trelio-runtime-local.env]\nEXTRA = "foreign"\n',
+    `${legacyMainPlugin}\nenabled = true\nenabled = false\n`,
+  ]) {
+    await writeFile(configPath, source);
+    await assert.rejects(configureCodexStandaloneMcp({ ...standalonePaths, configPath, migratePlugin: true }),
+      { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+    assert.equal(await readFile(configPath, "utf8"), source);
+  }
+
+  const unrelated = '\ufeff# leave unrelated settings byte-for-byte\r\nmodel_reasoning_effort = "high"\r\n';
+  await writeFile(configPath, unrelated);
+  assert.equal((await configureCodexStandaloneMcp({ ...standalonePaths, configPath })).restartRequired, true);
+  const written = await readFile(configPath, "utf8");
+  assert.ok(written.startsWith(unrelated));
+  assert.equal((await configureCodexStandaloneMcp({ ...standalonePaths, configPath })).restartRequired, false);
+  assert.equal(await readFile(configPath, "utf8"), written);
+});
 
 const hookStateKey = (event) => `trelio-agent-workspaces@trelio-plugins:hooks/hooks.json:${event}:0:0`;
 

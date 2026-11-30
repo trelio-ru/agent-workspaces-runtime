@@ -724,7 +724,7 @@ test("an active AGENTS.override.md requires an explicit target decision", async 
   const managedBlock = prepared.plan.preview.managedBlock;
   const runtimeRule = managedBlock.match(/^Codex: .+$/mu)?.[0] ?? "";
   assert.match(runtimeRule, /оба маршрута Trelio.*mcp__trelio_runtime.*В старом чате.*mcp__trelio_runtime_local/u);
-  assert.match(runtimeRule, /прямо или через Code Mode.*на всех доступных маршрутах.*trelio-diagnostics/u);
+  assert.match(runtimeRule, /прямо или через Code Mode.*на всех доступных маршрутах.*diagnose_trelio_installation/u);
   assert.match(managedBlock, /^Прежний Codex с hooks: .*mcp__trelio.*mcp__trelio_remote_skills.*только напрямую/mu);
   assert.doesNotMatch(managedBlock, /Нет direct schema – сразу read-only trelio-diagnostics/u);
 });

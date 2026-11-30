@@ -996,6 +996,151 @@ const writeCodexConfigAtomically = async ({
   }
 };
 
+const CODEX_WORKSPACES_PLUGIN_ID = "trelio-agent-workspaces@trelio-plugins";
+const CODEX_STANDALONE_ENV_VARS = Object.freeze([
+  "CODEX_MCP_NODE_PATH", "CODEX_BROWSER_USE_NODE_PATH", "CODEX_ELECTRON_RESOURCES_PATH", "CODEX_CLI_PATH",
+  "CODEX_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "PATH",
+]);
+
+const standaloneCodexServers = ({ nodePath, loaderPath }) => {
+  const server = (profile, omitToolsFrom) => ({
+    command: nodePath,
+    args: [loaderPath, "mcp", "--codex", profile],
+    env_vars: CODEX_STANDALONE_ENV_VARS,
+    omit_tools_from: omitToolsFrom,
+    tool_timeout_sec: 660,
+    startup_timeout_sec: 60,
+  });
+  return new Map([
+    [CODEX_RUNTIME_REMOTE_SERVER, server(CODEX_RUNTIME_UNIFIED_PROFILE, ["deferred"])],
+    // A saved App addresses its original registration. Omit all three model
+    // surfaces, while retaining native App resource/read and action dispatch.
+    [CODEX_RUNTIME_LOCAL_SERVER, server("app-compat", ["direct", "deferred", "code_mode"])],
+  ]);
+};
+
+const matchesStandaloneSetting = (statement, equalsIndex, expected) => {
+  if (Array.isArray(expected)) {
+    // Native Codex can reformat arrays when saving other settings. Compare
+    // parsed strings, preserving the user's original bytes on a no-op.
+    try {
+      const { values } = parseStringArray(statement, equalsIndex);
+      return keyPathEquals(values.map(({ comparable }) => comparable), expected);
+    } catch (error) {
+      if (!(error instanceof CodexRoutingConfigError)) throw error;
+      return false;
+    }
+  }
+  const value = stripTrailingTomlComment(statement).slice(equalsIndex + 1).trim();
+  return typeof expected === "string" ? decodeComparableTomlString(value) === expected : value === String(expected);
+};
+
+export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false }) => {
+  const servers = standaloneCodexServers({ nodePath, loaderPath });
+  const seen = new Map();
+  const statements = scanTomlStatements(source);
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const pluginTarget = ["plugins", CODEX_WORKSPACES_PLUGIN_ID, "enabled"];
+  let tablePath = [];
+  let pluginAssignment = null;
+  for (const statement of statements) {
+    const code = stripTrailingTomlComment(statement.text).trim();
+    const isTable = code.startsWith("[") && code.endsWith("]");
+    const arrayTable = isTable && code.startsWith("[[");
+    const assignment = isTable ? null : readAssignment(statement.text);
+    if (isTable) {
+      tablePath = arrayTable ? parseTomlKeyPath(code.slice(2, -2)) : parseTablePath(statement.text);
+    }
+    const key = isTable ? tablePath : assignment && tablePath ? [...tablePath, ...assignment.keyPath] : null;
+    if (keyPathStartsWith(key, ["mcp_servers"]) && servers.has(key[1])) {
+      const [, name, field] = key;
+      const expected = servers.get(name);
+      if (isTable && !arrayTable && key.length === 2 && !seen.has(name)) {
+        seen.set(name, new Set());
+      } else if (!isTable && key.length === 3 && tablePath.length === 2 && seen.has(name)
+        && Object.hasOwn(expected, field) && !seen.get(name).has(field)
+        && matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field])) {
+        seen.get(name).add(field);
+      } else {
+        failUnsupported("Одноимённый MCP-сервер Codex использует другую настройку. Сохраните его и разрешите конфликт.");
+      }
+    } else if ((!isTable || arrayTable) && keyPathEquals(key ?? [], ["mcp_servers"])) {
+      failUnsupported("Секция mcp_servers задана inline. Для безопасного подключения нужны отдельные таблицы.");
+    }
+    if (!key || !keyPathStartsWith(pluginTarget, key)) continue;
+    if (isTable) {
+      if (arrayTable) failUnsupported("Неподдерживаемая форма настроек Trelio plugin.");
+      continue;
+    }
+    const value = stripTrailingTomlComment(statement.text).slice(assignment.equalsIndex + 1).trim();
+    if (!keyPathEquals(key, pluginTarget) || pluginAssignment || !["true", "false"].includes(value)) {
+      failUnsupported("Настройка Trelio plugin enabled должна быть единственным boolean.");
+    }
+    const offset = statement.text.indexOf(value, assignment.equalsIndex + 1);
+    pluginAssignment = { offset: statement.start + offset, value };
+  }
+
+  for (const [name, fields] of seen) {
+    if (fields.size !== Object.keys(servers.get(name)).length) {
+      failUnsupported("Неполная регистрация Trelio MCP Codex. Сохраните её и разрешите конфликт.");
+    }
+  }
+  if (pluginAssignment?.value === "true" && !migratePlugin) {
+    throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED",
+      "Плагин Trelio включён. Для перехода в той же конфигурации используйте codex install --migrate-plugin.");
+  }
+
+  // Migrate both registrations and disable only the exact public plugin in one
+  // config replacement. OAuth, hooks, other plugins and all history stay in the
+  // same user profile. A fresh installation never creates a plugin setting.
+  const migratedPlugin = pluginAssignment?.value === "true";
+  let nextSource = source;
+  if (migratedPlugin) {
+    const { offset } = pluginAssignment;
+    nextSource = source.slice(0, offset) + "false" + source.slice(offset + 4);
+  }
+  for (const [name, settings] of servers) {
+    if (seen.has(name)) continue;
+    if (nextSource && !nextSource.endsWith("\n")) nextSource += newline;
+    if (nextSource && !nextSource.endsWith(newline.repeat(2))) nextSource += newline;
+    nextSource += [
+      `[mcp_servers.${name}]`,
+      ...Object.entries(settings).map(([key, value]) => `${key} = ${JSON.stringify(value)}`),
+      "",
+    ].join(newline);
+  }
+  return { nextSource, migratedPlugin };
+};
+
+export const configureCodexStandaloneMcp = async ({
+  nodePath, loaderPath, migratePlugin = false, verifyMigration,
+  configPath = resolveCodexConfigPath(), filesystem = fs,
+}) => {
+  if (![nodePath, loaderPath].every(value => typeof value === "string" && path.isAbsolute(value)
+    && !/[\u0000-\u001f\u007f]/u.test(value))) {
+    throw new CodexRoutingConfigError("TRELIO_CODEX_LAUNCHER_PATH_REQUIRED",
+      "Для MCP Codex нужны абсолютные пути к Node.js и загрузчику.");
+  }
+  const state = await readCodexConfig(configPath, filesystem);
+  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin });
+  // Opt-in alone does not establish that older App calls used these names.
+  // Qualify the loaded plugin before replacing the exact config snapshot.
+  if (patch.migratedPlugin && await verifyMigration?.() !== true) {
+    throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_UNVERIFIED",
+      "Не подтверждён прежний native MCP-профиль. Сохраните действующее подключение.");
+  }
+  const changed = state.source !== patch.nextSource;
+  if (changed) await writeCodexConfigAtomically({ filesystem, prepared: {
+    configPath,
+    state,
+    currentSha256: sha256(state.bytes),
+    nextBytes: Buffer.from((state.bom ? "\ufeff" : "") + patch.nextSource, "utf8"),
+  } });
+  return { configurationPath: configPath, serverName: CODEX_RUNTIME_REMOTE_SERVER,
+    compatibilityServerName: CODEX_RUNTIME_LOCAL_SERVER,
+    changed, migratedPlugin: patch.migratedPlugin, restartRequired: changed };
+};
+
 const prepareCodexLegacyMcpRemoval = async ({
   configPath,
   filesystem,

@@ -1790,9 +1790,11 @@ Exact legacy template bytes для распознавания при мигра�
   Команда остаётся привязанной к свежему кадру и существующему аккаунту.
   Для заявленных команд браузерных и API-навыков ввод передаётся через `parameters.skillInput`
   по тому же приватному каналу.
-- [Единый Codex MCP](docs/agent-workspace-runtime.md#unified-codex-mcp) сохраняет
-  native proof и отдельные имена E2EE App actions. Старое имя нужно карточкам
-  из истории, каталог совместимости содержит только App tools.
+- [Прямой MCP Codex](docs/agent-workspace-runtime.md#codex-standalone-mcp)
+  использует оригинальный signed loader и тот же профиль OAuth. Только
+  `trelio-runtime` виден модели. `trelio-runtime-local` обслуживает App из
+  истории под прежним именем. Инструкции выдаёт MCP. Переход по явному
+  install сохраняет чужой config и не меняет hook trust/admission.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Legacy hooks и assistant

@@ -445,7 +445,7 @@ const buildLocalRequiredActions = (local) => {
         ? "Компонент Trelio Agent Workspaces Hooks отключён. Сохраните решение пользователя; включение и одобрение выполняются им в настройках Codex. Не переустанавливайте основной плагин и не переносите trust."
         : "Не подтверждены exact версия или файлы Trelio Agent Workspaces Hooks. Сохраните status и проверьте компонент штатным менеджером Codex; не копируйте trust, не перезаписывайте изменённые файлы и не повторяйте установку вслепую.",
   });
-  if (local.plugin?.status !== "ready"
+  if (!["ready", "not_applicable"].includes(local.plugin?.status)
     && (!component || local.plugin.issues?.some(code => code !== "CODEX_HOOK_COMPONENT_REQUIRED"))) actions.push(buildPluginAction(local));
   return actions;
 };

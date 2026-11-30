@@ -36,6 +36,7 @@ import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
   CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
+  configureCodexStandaloneMcp, resolveCodexConfigPath,
   readCodexPluginEnablement, readCodexAssistantMarketplaceSource,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
@@ -1063,6 +1064,8 @@ export const usesCodexMcpRuntime = (manifest) => {
     || (matches(CODEX_RUNTIME_REMOTE_SERVER, "remote") && matches(CODEX_RUNTIME_LOCAL_SERVER, "local"));
 };
 
+const codexStandaloneShells = configDirectory => path.join(configDirectory, "native-clients", "codex", "shells");
+
 /**
  * Inspect only the exact bundle that loaded this bridge. Cache scanning could
  * accidentally diagnose another installed version and recreate the stale-task
@@ -1075,6 +1078,14 @@ export const inspectBundledPlugin = async ({
   environment = process.env,
   inspectHumanHooks = inspectHumanCodexHookComponent,
 } = {}) => {
+  if (clientKind === "codex"
+    && path.dirname(pluginDirectory) === codexStandaloneShells(CONFIG_DIRECTORY)
+    && /^[0-9a-f]{64}$/u.test(path.basename(pluginDirectory))) {
+    // The signed loader already established the component versions. This
+    // observation only controls setup advice, never admission or App grants.
+    return { status: "not_applicable", loadedVersion: null,
+      hooks: { status: "not_applicable", runtimeAdmission: "codex_mcp" }, issues: [] };
+  }
   if (clientKind === "antigravity") {
     // Antigravity auto-discovers root manifests. Its schema has no version;
     // the installer records shell version separately and materializes absolute
@@ -22008,6 +22019,79 @@ export const installKimiWorkBundle = async ({ pluginRoot = process.env.TRELIO_PL
   };
 };
 
+const CODEX_STANDALONE_SHELL_FILES = [
+  "trelio-host-runtime-loader.mjs",
+  "trelio-host-runtime-shell.mjs",
+  "trelio-host-runtime-download.mjs",
+  "trelio-mcp-startup-budget.mjs",
+];
+
+const verifyCodexStandaloneMigration = async () => {
+  const inventory = await readCodexPluginUpdateInventory();
+  if (inventory.state !== "installed") return false;
+  const { value } = await readDiagnosticJsonFile(path.join(inventory.installedPath, ".codex-plugin", "plugin.json"));
+  // A pre-native plugin can have different history namespaces and depends on
+  // trusted hooks. Its enablement flag is not authority to migrate those Apps.
+  return usesCodexMcpRuntime(value);
+};
+
+/** Install only the stable trust root from the official shell that loaded this
+ * signed command. Codex starts the same loader on every launch, so it still
+ * verifies the current package and uses its original version policy. No
+ * Marketplace manifest, hook, skill, OAuth file or transcript crosses over.
+ */
+export const installCodexStandaloneMcp = async ({
+  shellRoot = process.env.TRELIO_PLUGIN_ROOT,
+  configDirectory = resolveWorkspaceBridgeConfigDirectory(),
+  configPath = resolveCodexConfigPath(),
+  nodePath = process.execPath,
+  migratePlugin = false,
+  verifyMigration = verifyCodexStandaloneMigration,
+} = {}) => {
+  if (!shellRoot || !path.isAbsolute(shellRoot)) throw new Error("TRELIO_CODEX_SHELL_REQUIRED");
+  const scripts = path.join(await fs.realpath(shellRoot), "scripts");
+  const files = await Promise.all(CODEX_STANDALONE_SHELL_FILES.map(async name => {
+    const source = path.join(scripts, name);
+    const info = await fs.lstat(source);
+    if (!info.isFile() || info.size > 256 * 1024) throw new Error("TRELIO_CODEX_SHELL_INVALID");
+    return [name, await fs.readFile(source)];
+  }));
+  const digest = crypto.createHash("sha256")
+    .update(JSON.stringify(files.map(([name, bytes]) => [name, bytes.toString("base64")])))
+    .digest("hex");
+  const root = codexStandaloneShells(configDirectory);
+  await ensurePrivateDirectory(root);
+  const directory = path.join(root, digest);
+  const targetScripts = path.join(directory, "scripts");
+
+  // Every file is published without replacement. An interrupted first install
+  // can retry its own exact bytes, and config never points to a partial bundle.
+  await ensurePrivateDirectory(directory);
+  await ensurePrivateDirectory(targetScripts);
+  const stage = await fs.mkdtemp(path.join(root, ".stage-"));
+  try {
+    await assertPrivatePathKind(stage, "directory");
+    for (const [name, bytes] of files) {
+      const temporary = path.join(stage, name);
+      const target = path.join(targetScripts, name);
+      await fs.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+      await assertPrivatePathKind(temporary, "file");
+      try {
+        await fs.link(temporary, target);
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        await assertPrivatePathKind(target, "file");
+        if (!bytes.equals(await fs.readFile(target))) throw new Error("TRELIO_CODEX_SHELL_CHANGED");
+      }
+    }
+  } finally {
+    await fs.rm(stage, { recursive: true, force: true });
+  }
+  return configureCodexStandaloneMcp({
+    configPath, nodePath, loaderPath: path.join(targetScripts, CODEX_STANDALONE_SHELL_FILES[0]), migratePlugin, verifyMigration,
+  });
+};
+
 /** MultiTool uses a local stdio command in its macOS MCP configuration.
  * Stage an immutable signed-loader bootstrap and return the one entry for the
  * client to import. Existing MCP and app settings stay in the client's hands.
@@ -22121,6 +22205,7 @@ const printHelp = () => {
   );
   process.stdout.write("Команды:\n");
   process.stdout.write("  trelio-workspace doctor [--json] [--origin URL]\n");
+  process.stdout.write("  trelio-workspace codex install [--migrate-plugin]\n");
   process.stdout.write("  trelio-workspace deepseek install\n");
   process.stdout.write("  trelio-workspace kimi install\n");
   process.stdout.write("  trelio-workspace mimo install\n");
@@ -22459,7 +22544,15 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
   const { command, options, positional } = parseArguments(rawArguments);
   const origin = normalizeOrigin(options.origin || DEFAULT_ORIGIN);
 
-  if (command === "deepseek") {
+  if (command === "codex") {
+    const exactInstall = rawArguments.length === 2 || rawArguments.length === 3 && rawArguments[2] === "--migrate-plugin";
+    if (rawArguments[1] !== "install" || !exactInstall) {
+      throw new Error("Команда codex поддерживает только install [--migrate-plugin].");
+    }
+    process.stdout.write(`${JSON.stringify(await installCodexStandaloneMcp({
+      migratePlugin: rawArguments[2] === "--migrate-plugin",
+    }), null, 2)}\n`);
+  } else if (command === "deepseek") {
     if (positional.length !== 1 || positional[0] !== "install" || Object.keys(options).length) {
       throw new Error("Команда deepseek поддерживает только install без параметров.");
     }

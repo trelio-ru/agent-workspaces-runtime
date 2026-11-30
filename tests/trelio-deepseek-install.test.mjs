@@ -4,9 +4,48 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { installDeepseekBundle } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { installCodexStandaloneMcp, installDeepseekBundle } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { pluginDirectory } from "./test-layout.mjs";
 import { DEEPSEEK_HARNESS_VERSION_RANGE, DEEPSEEK_HARNESS_QUALIFIED_VERSION } from "../host-runtime/scripts/trelio-component-versions.mjs";
+
+test("Codex installs only a persistent signed-runtime launcher and preserves history and OAuth files", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-codex-install-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const codexHome = path.join(directory, "Codex profile");
+  await fs.mkdir(codexHome);
+  const configPath = path.join(codexHome, "config.toml");
+  const legacy = '[plugins."trelio-agent-workspaces@trelio-plugins"]\nenabled = true\n';
+  await fs.writeFile(configPath, legacy);
+  for (const fixture of ["auth.json", "history.jsonl"]) {
+    await fs.writeFile(path.join(codexHome, fixture), "opaque fixture\n", { mode: 0o600 });
+  }
+  const options = { shellRoot: pluginDirectory, configDirectory: directory, configPath };
+  await assert.rejects(installCodexStandaloneMcp(options), { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED" });
+  await assert.rejects(installCodexStandaloneMcp({ ...options, migratePlugin: true, verifyMigration: async () => false }),
+    { code: "TRELIO_CODEX_PLUGIN_MIGRATION_UNVERIFIED" });
+  assert.equal(await fs.readFile(configPath, "utf8"), legacy);
+  const installed = await installCodexStandaloneMcp({ ...options, migratePlugin: true, verifyMigration: async () => true });
+  assert.equal(installed.migratedPlugin, true);
+  assert.equal(installed.restartRequired, true);
+  const shells = path.join(directory, "native-clients", "codex", "shells");
+  const [digest] = await fs.readdir(shells);
+  const shell = path.join(shells, digest);
+  assert.deepEqual(await fs.readdir(shell), ["scripts"]);
+  const scripts = path.join(shell, "scripts");
+  assert.equal((await fs.readdir(scripts)).length, 4);
+  const loaderName = "trelio-host-runtime-loader.mjs";
+  assert.deepEqual(await fs.readFile(path.join(scripts, loaderName)),
+    await fs.readFile(path.join(pluginDirectory, "scripts", loaderName)));
+  const configured = await fs.readFile(configPath, "utf8");
+  assert.ok(configured.includes(JSON.stringify(path.join(scripts, loaderName))));
+  assert.equal((await installCodexStandaloneMcp(options)).changed, false);
+  for (const fixture of ["auth.json", "history.jsonl"]) {
+    assert.equal(await fs.readFile(path.join(codexHome, fixture), "utf8"), "opaque fixture\n");
+  }
+  await fs.appendFile(path.join(scripts, loaderName), "// user edit\n");
+  await assert.rejects(installCodexStandaloneMcp(options), /TRELIO_CODEX_SHELL_CHANGED/u);
+  assert.equal(await fs.readFile(configPath, "utf8"), configured);
+});
 
 test("native bundle is immutable, uses signed selection and never edits a Harness profile", async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-dsh-install-"));

@@ -25,6 +25,44 @@ const meta = (model, effort, windowId = "window-1") => ({
 const frame = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 const readResult = response => response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
 
+test("standalone unified Codex uses the same live grant as the split remote connection", async () => {
+  const profiles = [], authorized = [];
+  const vault = {
+    read: async (origin, config) => {
+      profiles.push({ origin, fingerprint: config.remoteMcp.configFingerprint });
+      return { accessToken: "existing-fixture-grant", expiresAt: Date.now() + 60_000 };
+    },
+    write: () => assert.fail("switching registrations must not replace the grant"),
+  };
+  const connect = () => createHarnessConnection({ nativeClient: "codex", vault,
+    httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
+    connectOAuth: () => assert.fail("switching registrations must not start browser OAuth"),
+    httpRequest: async ({ payload, credential }) => {
+      assert.equal(credential, "existing-fixture-grant");
+      if (payload.method === "tools/call") authorized.push(payload.params.name);
+      const result = payload.method === "initialize" ? { protocolVersion: "2025-03-26" }
+        : payload.method === "tools/list" ? { tools: [{ name: "list_companies" }] }
+          : { content: [{ type: "text", text: "existing grant accepted" }] };
+      return { sessionId: "fixture", message: { jsonrpc: "2.0", id: payload.id, result } };
+    },
+  });
+  const context = { clientInfo };
+  const handlers = [createCodexMcpHandler({ connect }),
+    createCodexUnifiedMcpHandler({ connect, local: async () => null })];
+  for (const handler of handlers) {
+    try {
+      assert.ok((await handler(frame("initialize"), context)).result);
+      const result = await handler(frame("tools/call", { name: "list_companies", arguments: {} }), context);
+      assert.equal(result.result.content[0].text, "existing grant accepted");
+    } finally { await handler.close(); }
+  }
+  assert.deepEqual(authorized, ["list_companies", "list_companies"]);
+  assert.ok(profiles.length >= 2);
+  assert.equal(new Set(profiles.map(profile => JSON.stringify(profile))).size, 1);
+  assert.equal(profiles[0].origin, "https://trelio.ru");
+  assert.match(profiles[0].fingerprint, /^[0-9a-f]{64}$/u);
+});
+
 test("unified Codex keeps per-call admission, local continuations and independent App routes", async () => {
   const nativeUri = "ui://trelio/task-proposals/v14.html"; // also a legacy encrypted URI
   const encryptedUri = "ui://trelio/task-proposals/local/unified-v1.html";
@@ -61,6 +99,10 @@ test("unified Codex keeps per-call admission, local continuations and independen
   });
   const open = await handler(frame("initialize"), callContext);
   assert.match(open.result.instructions, /both Trelio routes.*mcp__trelio_runtime/u);
+  assert.match(open.result.instructions, /compare new facts, decisions and deliverables with accepted context/iu);
+  assert.match(open.result.instructions, /diagnose_trelio_installation with intent=folder_onboarding/u);
+  assert.match(open.result.instructions, /get_company_private_agent_skill_authoring_contract/u);
+  assert.doesNotMatch(open.result.instructions, /workspace-context-review\.md|trelio-diagnostics|external-services\.md/u);
   assert.match(open.result.instructions, /returns only snippets, open the same URL with use_trelio_browser when available and permitted by skill routing/u);
   const listed = await handler(frame("tools/list"), callContext);
   const names = listed.result.tools.map(tool => tool.name);
@@ -921,7 +963,7 @@ test("new Codex diagnostics offer a real MCP read without probing anonymous HTTP
     localPrerequisiteDiagnosis: async ({ includeHookStartup }) => {
       assert.equal(includeHookStartup, false);
       return { status: "ready", node: { status: "ready" }, git: { status: "ready" },
-        plugin: { status: "ready", hooks: { status: "not_applicable" } }, connection: { status: "ready" } };
+        plugin: { status: "not_applicable", hooks: { status: "not_applicable" } }, connection: { status: "ready" } };
     },
     codexHookSettingsRead: () => assert.fail("new route does not inspect trust"),
     codexRoutingPlan: () => assert.fail("new route does not plan legacy config edits"),

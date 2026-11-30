@@ -4800,10 +4800,13 @@ const codexRuntimeAdmissionPayload = (payload, missingObservation = false) => {
     code: missingObservation ? "TRELIO_RUNTIME_OBSERVATION_REQUIRED" : CODEX_RUNTIME_ADMISSION_CODE,
     ...admission,
     message: missingObservation
-      ? "Codex не передал наблюдение текущего хода. Проверьте текущий маршрут через trelio-diagnostics."
-      : "Trelio отклонил допуск рантайма. Проверьте текущий маршрут через trelio-diagnostics.",
+      ? "Codex не передал наблюдение текущего хода. Проверьте текущий маршрут через diagnose_trelio_installation."
+      : "Trelio отклонил допуск рантайма. Проверьте текущий маршрут через diagnose_trelio_installation.",
     protectedWorkBlocked: true,
-    recovery: { diagnosticSkill: "trelio-diagnostics" },
+    recovery: { diagnosticSkill: "trelio-diagnostics",
+      nextCall: { toolName: "diagnose_trelio_installation", arguments: { clientKind: "codex", intent: "diagnostics" } },
+      instruction: "Добавьте фактически выбранную папку в folderOnboarding.folderPath и следуйте liveVerification.",
+    },
   };
 };
 
@@ -9419,15 +9422,36 @@ const codexCatalogFailureResult = (error, isCodex) => ({
     : "Повторите только чтение каталога через trelio_retry_catalog. Сетевой сбой не требует нового входа или переустановки. Исходное рабочее действие автоматически не повторяется.",
 });
 
-const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Trelio checks the model and reasoning effort of the current Codex tool call. The local runtime supplies one-use proof automatically. Never supply runtimeSessionProof or instruction reuse keys. If disconnected or challenged for additional OAuth scopes, call trelio_connect, with reauthorize=true only for a replaced or insufficient grant, and retry the original call once after browser consent. On an admission failure preserve its exact code and reason. Use trelio-diagnostics for missing or invalid observations. Never bypass the check through another connection or direct HTTP. ";
+const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Trelio checks the model and reasoning effort of the current Codex tool call. The local runtime supplies one-use proof automatically. Never supply runtimeSessionProof or instruction reuse keys. If disconnected or challenged for additional OAuth scopes, call trelio_connect, with reauthorize=true only for a replaced or insufficient grant, and retry the original call once after browser consent. On an admission failure preserve its exact code and reason. For missing or invalid observations call diagnose_trelio_installation with clientKind=codex, intent=diagnostics and the client-selected folder in folderOnboarding.folderPath. Follow its liveVerification. Never bypass the check through another connection or direct HTTP. ";
 
-const codexInstructions = (upstream, unified) =>
-  (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
-  + CODEX_RUNTIME_POLICY_INSTRUCTIONS
-  + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "")
-    .replace(/Trelio runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
-    .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "")
-  + (unified ? "\n\n" + AGENT_SKILL_ROUTING_INSTRUCTIONS.replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "") : "");
+// Codex receives these workflows even when no Marketplace skill directory is
+// installed. Effective rules, tool-specific approvals and the bridge remain
+// authoritative. Inline only the missing workflow, never another tool schema.
+const CODEX_CONTEXT_REVIEW = "Before final after substantive Trelio work, including external research without a Run, use exact effective or pinned rules. Compare new facts, decisions and deliverables with accepted context under its own ACL. Respect manual/capture/maintain. If there is authorized new context, choose the exact readable destination and finish its Run through verified acceptance; inspect the accepted result before claiming it saved. Report a real blocker if the destination or authorization cannot be established. No empty Runs or audit files. Pure setup and maintainer work do not require a business Run.";
+const CODEX_SETUP_GUIDANCE = "For folder setup use diagnose_trelio_installation with intent=folder_onboarding and the exact selected persistent folder; review and execute the returned plan, then intent=onboarding for registration and browser confirmation. Alternatively execute prepare_codex_connection's wizard action and its presentation check; if the App did not present, continue in this chat. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
+
+const codexInstructions = (upstream, unified) => {
+  const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
+    + CODEX_RUNTIME_POLICY_INSTRUCTIONS
+    + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "")
+      .replace(/Trelio runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
+      .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "");
+  if (!unified) return instructions;
+
+  // Backend versions already in production may still point to the bundled
+  // reference. Substitute its current workflow on this transport only.
+  const reviewReference = "trelio-workspace-worker/references/workspace-context-review.md";
+  const remoteInstructions = instructions
+    .replace(`Before final Trelio reply, including research without Run, follow ${reviewReference} under exact rules. `, "")
+    .replace(/Before the final response after Trelio work, including external search without a Run, follow trelio-workspace-worker\/references\/workspace-context-review\.md:[^.]+\. /u, "")
+    .replaceAll(reviewReference, "the context review in these MCP instructions")
+    .replaceAll("trelio-diagnostics", "diagnose_trelio_installation");
+  const localInstructions = AGENT_SKILL_ROUTING_INSTRUCTIONS
+    .replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
+    .replace(`Перед итогом работы/внешнего поиска без Run выполни ${reviewReference} по effective rules.\n\n`, "")
+    .replace(" See the selected skill and external-services.md.", " Follow the selected skill's exact signed instructions and declared route.");
+  return [remoteInstructions, CODEX_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
+};
 
 const readNativeRuntimeAdmissionError = result => {
   if (result?.isError !== true) return null;
