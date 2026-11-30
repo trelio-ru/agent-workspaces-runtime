@@ -805,6 +805,16 @@ test('additive diagnostic kinds negotiate independently with old detail-v1 serve
     assert.equal(delivered.id,value.id); assert.equal(delivered.outcomes[0].count,1);
     assert.deepEqual(delivered.outcomes[0].details,kinds?.includes('process') ? value.outcomes[0].details : undefined);
     assert.equal(JSON.stringify(value),frozen); assert.equal(isDiagnosticObservation(delivered),true);
+    const action = buildDiagnosticObservation("continue_trelio_local_action", { route: "action" }, "REMOTE_MCP_TRELIO_TIMEOUT");
+    action.outcomes[0].details = [{ kind: "timeout", stage: "http_body", reason: "call_deadline", count: 1 }];
+    const originalAction = JSON.stringify(action);
+    await transport("https://fixture.invalid", [action]);
+    assert.equal(delivered.id, action.id);
+    assert.equal(delivered.outcomes[0].count, 1);
+    assert.deepEqual(delivered.outcomes[0].details, kinds?.includes("timeout") ? action.outcomes[0].details : undefined);
+    assert.equal(JSON.stringify(action), originalAction);
+    assert.equal(isDiagnosticObservation(delivered), true);
+    assert.equal(isDiagnosticObservation({ ...action, operation: "context" }), false);
   }
 });
 

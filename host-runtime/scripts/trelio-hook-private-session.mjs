@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { ProcessDiagnosticError, processDiagnosticCauseCode } from "./trelio-process-diagnostics.mjs";
+import { rememberDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 
 const hookScope = new AsyncLocalStorage();
 const stageScope = new AsyncLocalStorage();
@@ -71,7 +72,7 @@ export const withRuntimeHookStage = (stage, operation) => {
   return stageScope.run(stage, async () => {
     assertRuntimeHookBudget();
     let result;
-    try { result = await operation(); }
+    try { result = await (stage === "bridge_credentials" ? withTrelioCallPhase("bridge", operation) : operation()); }
     catch (error) {
       // HTTP aborts otherwise lose the stage and look like a generic hook
       // failure. Preserve the helper's already closed phase diagnostic, while
@@ -392,6 +393,46 @@ export const withRuntimeHookPrivateSession = (timeoutMilliseconds, operation) =>
 
 export const TRELIO_CALL_BUDGET_MS = 60_000;
 const calls = new AsyncLocalStorage();
+const callPhases = new AsyncLocalStorage();
+
+const expireElapsedCall = (scope, now = performance.now()) => {
+  if (!scope) return;
+  // An inner budget does not extend the enclosing monotonic clock. If the
+  // event loop has not run the timers yet, expire outer deadlines first so
+  // the child's forwarded signal keeps the original timeout/cancellation.
+  if (scope.parent) expireElapsedCall(scope.parent, now);
+  if (scope.active && now >= scope.deadline) scope.expire();
+};
+
+const snapshotTimeoutPhase = trace => {
+  const stages = new Set([...trace].filter(span => !span.children).map(span => span.stage));
+  return stages.size > 1 ? "concurrent" : stages.values().next().value ?? "local";
+};
+
+export const withTrelioCallPhase = (stage, operation) => {
+  const scope = calls.getStore();
+  if (!scope?.trace) return operation();
+  expireElapsedCall(scope);
+  scope.signal.throwIfAborted();
+  const outer = callPhases.getStore();
+  const parent = outer?.trace === scope.trace && scope.trace.has(outer) ? outer : null;
+  const span = { trace: scope.trace, stage, children: 0 };
+  span.trace.add(span);
+  if (parent) parent.children++;
+  return callPhases.run(span, async () => {
+    try { return await operation(); }
+    finally {
+      // Snapshot before discarding this phase, including if synchronous work
+      // consumed the remaining budget before the timer could be delivered.
+      expireElapsedCall(scope);
+      span.trace.delete(span);
+      if (parent) parent.children--;
+    }
+  });
+};
+
+export const withHttpTimeoutEvidence = (error, stage) => calls.getStore()?.trace
+  ? rememberDiagnosticDetail(error, { kind: "timeout", stage, reason: "http_deadline" }) : error;
 
 /** A deadline is a local observation, never evidence that a remote write failed.
  * Keep the frame content-free and explicitly refuse automatic mutation replay.
@@ -428,7 +469,7 @@ export const trelioCallSignal = (signal) => {
   const scope = calls.getStore();
   // Synchronous crypto/filesystem work can delay the timer's event-loop turn.
   // Recheck the monotonic clock before dispatch, not just the abort flag.
-  if (scope?.active && performance.now() >= scope.deadline) scope.expire();
+  if (scope) expireElapsedCall(scope);
   const inherited = scope?.signal;
   return inherited && signal && inherited !== signal ? AbortSignal.any([inherited, signal]) : inherited ?? signal;
 };
@@ -440,15 +481,26 @@ export const trelioCallSignal = (signal) => {
  */
 export const withTrelioCallBudget = async (operation, {
   signal, timeoutMs = TRELIO_CALL_BUDGET_MS, timeoutError = () => new TrelioCallTimeoutError(),
+  trackTimeoutPhase = false,
 } = {}) => {
+  const parentScope = calls.getStore();
   const parent = trelioCallSignal(signal);
   parent?.throwIfAborted();
   const controller = new AbortController();
-  const scope = { signal: controller.signal, deadline: performance.now() + timeoutMs, active: true,
-    expire: () => controller.abort(timeoutError()) };
+  const trace = parentScope?.trace ?? (trackTimeoutPhase ? new Set() : null);
+  const scope = { signal: controller.signal, deadline: performance.now() + timeoutMs, active: true, parent: parentScope, trace,
+    expire: () => {
+      if (controller.signal.aborted) return;
+      const error = timeoutError();
+      if (trace) rememberDiagnosticDetail(error, { kind: "timeout", stage: snapshotTimeoutPhase(trace), reason: "call_deadline" });
+      controller.abort(error);
+    } };
   const forward = () => controller.abort(parent.reason);
   parent?.addEventListener("abort", forward, { once: true });
-  const timer = setTimeout(scope.expire, timeoutMs);
+  const timer = setTimeout(() => {
+    if (parentScope) expireElapsedCall(parentScope);
+    scope.expire();
+  }, timeoutMs);
   let onAbort;
   const aborted = new Promise((_, reject) => {
     onAbort = () => reject(controller.signal.reason);
@@ -458,10 +510,11 @@ export const withTrelioCallBudget = async (operation, {
     const result = await calls.run(scope, () => Promise.race([
       Promise.resolve().then(() => { controller.signal.throwIfAborted(); return operation(controller.signal); }), aborted,
     ]));
-    if (performance.now() >= scope.deadline) scope.expire();
+    expireElapsedCall(scope);
     controller.signal.throwIfAborted();
     return result;
   } catch (error) {
+    expireElapsedCall(scope);
     if (controller.signal.aborted) throw controller.signal.reason;
     throw error;
   } finally {

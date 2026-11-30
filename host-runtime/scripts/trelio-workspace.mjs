@@ -149,6 +149,7 @@ import {
 import {
   assertRuntimeHookBudget, scopedPrivateAclWorker, createPrivateAclWorker, withPrivateProcessSession, windowsPrivateWorkerOptions,
   TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, trelioCallSignal, waitWithinTrelioCall, withTrelioCallBudget,
+  withHttpTimeoutEvidence, withTrelioCallPhase,
 } from "./trelio-hook-private-session.mjs";
 
 /** Internal HTTP/auth composition, never a role or permission flag from the
@@ -1733,6 +1734,21 @@ export const formatBridgeCommandError = (error, command = "") => {
     + "Автоматически повторять запрос не нужно. Пополните баланс и повторите исходную команду.";
 };
 
+const bridgeResponseDeadlines = new WeakMap();
+const bridgeAbortReason = (signal, deadline, stage) => deadline.aborted && signal.reason === deadline.reason
+  ? withHttpTimeoutEvidence(new TrelioCallTimeoutError(), stage) : signal.reason;
+
+export const readBridgeResponseBody = (response, consume) => withTrelioCallPhase("http_body", async () => {
+  try { return await consume(); }
+  catch (error) {
+    // fetch resolves at headers. Body readers can reject with a generic
+    // AbortError, so recover the exact originating clock from this response.
+    const deadline = bridgeResponseDeadlines.get(response);
+    if (deadline?.signal.aborted) throw bridgeAbortReason(deadline.signal, deadline.request, "http_body");
+    throw error;
+  }
+});
+
 export const request = async (origin, token, pathname, options = {}) => {
   const { diagnosticPhase = "api_request", maximumErrorResponseBytes, ...fetchOptions } = options;
   // Keep the signal on the Response too: fetch resolves at headers, whereas
@@ -1750,29 +1766,29 @@ export const request = async (origin, token, pathname, options = {}) => {
   // Preserve it as well; neither a profile nor a caller may extend this HTTP.
   const requestSignal = prepared.options?.signal
     ? AbortSignal.any([fetchOptions.signal, prepared.options.signal]) : fetchOptions.signal;
-  requestSignal.throwIfAborted();
-
   let response;
   try {
-    response = await fetch(prepared.url, { ...fetchOptions, ...prepared.options, signal: requestSignal, headers: prepared.headers });
+    // An async profile preparation may return after the enclosing clock
+    // expired but before its timer got a turn. Recheck before dispatch.
+    trelioCallSignal()?.throwIfAborted();
+    requestSignal.throwIfAborted();
+    response = await withTrelioCallPhase("http_headers", () =>
+      fetch(prepared.url, { ...fetchOptions, ...prepared.options, signal: requestSignal, headers: prepared.headers }));
   } catch (error) {
     // Caller cancellation and our deadline are distinct from a network fault;
     // neither permits a transport retry or replacement of local credentials.
-    if (requestSignal.aborted) {
-      if (callerSignal?.aborted) throw callerSignal.reason;
-      if (requestDeadline.aborted) throw new TrelioCallTimeoutError();
-      throw requestSignal.reason;
-    }
+    if (requestSignal.aborted) throw bridgeAbortReason(requestSignal, requestDeadline, "http_headers");
     if (error?.name === "AbortError") throw error;
     throw new BridgeTransportError(diagnosticPhase, error);
   }
+  bridgeResponseDeadlines.set(response, { signal: requestSignal, request: requestDeadline });
 
   if (!response.ok) {
     // Advisory bounded readers must bound failures too; a proxy's error body
     // cannot allocate arbitrary memory under a short lifecycle-hook deadline.
     const responseText = maximumErrorResponseBytes
       ? (await readBoundedResponseBuffer(response, maximumErrorResponseBytes, "HTTP error")).toString("utf8")
-      : await response.text();
+      : await readBridgeResponseBody(response, () => response.text());
     let message = responseText;
     let code = null;
     let errorPayload = null;
@@ -1906,11 +1922,11 @@ export const resolveBridgeDataPlaneRouting = async ({
   return resolveBridgeDataPlaneRoutingResponse({ origin, companySlug, routing });
 };
 
-export const readBoundedResponseBuffer = async (
+export const readBoundedResponseBuffer = (
   response,
   maximumBytes,
   label = "HTTP response",
-) => {
+) => readBridgeResponseBody(response, async () => {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
     throw new Error(`${label} превышает допустимый размер ${maximumBytes} байт.`);
@@ -1931,7 +1947,7 @@ export const readBoundedResponseBuffer = async (
     chunks.push(chunk);
   }
   return Buffer.concat(chunks, totalBytes);
-};
+});
 
 const wait = waitWithinTrelioCall;
 // A transport interruption returns immediately, without a cooldown sleep or
@@ -1986,7 +2002,7 @@ export const withRateLimitRetry = async (operation, {
       );
       const previousStage = finishProgressStage;
       reportFinishProgress("retry_wait", { retryAfterMs: delayMilliseconds });
-      await waitForRetry(delayMilliseconds);
+      await withTrelioCallPhase("rate_limit_wait", () => waitForRetry(delayMilliseconds));
       signal.throwIfAborted();
       reportFinishProgress(previousStage);
     }
@@ -13448,7 +13464,8 @@ export const readJsonResponse = async (response) => {
   // The same Run engine parses all JSON. A dedicated encrypted profile may
   // unwrap ONLY its server-selected bounded ciphertext snapshot in process;
   // human/plain parsing and all downstream hydration algorithms stay shared.
-  return profile?.readWorkspaceJsonResponse ? profile.readWorkspaceJsonResponse(response) : response.json();
+  return readBridgeResponseBody(response, () =>
+    profile?.readWorkspaceJsonResponse ? profile.readWorkspaceJsonResponse(response) : response.json());
 };
 
 export class BridgePluginUpgradeRequiredError extends Error {

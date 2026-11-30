@@ -9,6 +9,7 @@ const detailKeys = {
   http: ["kind", "stage", "reason", "count"],
   process: ["kind", "stage", "reason", "count"],
   browser: ["kind", "stage", "reason", "count"],
+  timeout: ["kind", "stage", "reason", "count"],
   generation: ["kind", "stage", "reason", "count"],
   input: ["kind", "stage", "reason", "key", "expectedType", "actualType", "count"],
   delivery: ["kind", "stage", "reason", "httpStatus", "count"],
@@ -79,13 +80,18 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
       : detail.kind === "http" ? code === "TRELIO_BACKEND_HTTP_400"
       : detail.kind === "process" ? vocabulary.processCodes.includes(code)
       : detail.kind === "browser" ? vocabulary.browserCodes.includes(code)
+      : detail.kind === "timeout" ? code === "REMOTE_MCP_TRELIO_TIMEOUT"
+        && (detail.reason === "call_deadline" || ["http_headers", "http_body"].includes(detail.stage))
       : detail.kind === "input" && code === "TRELIO_WORKSPACE_INPUT_" + detail.reason
     : detail.kind === "delivery" ? ["delivery_timeout", "delivery_transport", "delivery_rejected", "credential_unavailable"].includes(loss)
       : detail.kind === "journal" && ["journal_full", "journal_invalid", "journal_expired"].includes(loss));
 };
+const timeoutEvidenceMatchesRoute = sample => sample.boundary === "mcp"
+  && sample.tool === "continue_trelio_local_action" && sample.operation === "action";
 export const addDiagnosticDetail = (row, raw, sample) => {
   const detail = projectDiagnosticDetail(raw);
   if (!detail || !diagnosticDetailsMatch({ count: detail.count, details: [detail] }, row.code, row.reason)) return;
+  if (detail.kind === "timeout" && !timeoutEvidenceMatchesRoute(sample)) return;
   detail.count = Math.min(detail.count, row.count - (row.details ?? []).reduce((sum, item) => sum + item.count, 0));
   if (detail.count <= 0) return;
   const previous = row.details?.find(item => detailKey(item) === detailKey(detail));
@@ -129,7 +135,8 @@ export const isDiagnosticObservation = sample => {
   for (const row of sample.outcomes) {
     if (!row || Object.keys(row).some(key => !["code", "field", "count", "details"].includes(key)) || !Object.hasOwn(row, "code") || !Object.hasOwn(row, "field")
       || observationCode(row.code) !== row.code || !contract.validationFields.includes(row.field)
-      || !Number.isInteger(row.count) || row.count < 1 || row.count > 1000 || !diagnosticDetailsMatch(row, row.code)) return false;
+      || !Number.isInteger(row.count) || row.count < 1 || row.count > 1000 || !diagnosticDetailsMatch(row, row.code)
+      || row.details?.some(detail => detail.kind === "timeout" && !timeoutEvidenceMatchesRoute(sample))) return false;
     const key = row.code + ":" + row.field;
     if (pairs.has(key)) return false;
     pairs.add(key);

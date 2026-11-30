@@ -647,6 +647,7 @@ publication tooling также остаются вне этого публичн
   Пакетное чтение файлов только для объявленной v2 projection парного human bridge.
   Opaque IDs, exact accepted head, полный batch digest/AAD/size до кэша; ACL и
   protocol/crypto ошибки не переходят на одиночные чтения.
+  Вложенные вызовы учитывают внешний дедлайн, action пишет закрытую фазу.
   Human/provider lifetimes и зарегистрированный finish сохраняют отдельные
   границы: [контракт](docs/agent-workspace-runtime.md#call-time-budget).
   Best-effort retention после lifecycle ограничен пятью секундами и не блокирует

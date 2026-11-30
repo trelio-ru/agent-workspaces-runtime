@@ -115,7 +115,9 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           target.count += row.count;
           if (!prior) outcomes.set(key, target);
           if (selected.details && code === row.code) for (const detail of row.details ?? [])
-            if (selected.detailKinds.has(detail.kind)) addDiagnosticDetail(target, detail, { outcomes: [...outcomes.values()], losses: [] });
+            if (selected.detailKinds.has(detail.kind)) addDiagnosticDetail(target, detail, {
+              boundary: sample.boundary, tool, operation: sample.operation, outcomes: [...outcomes.values()], losses: [],
+            });
         }
         const losses = new Map();
         for (const row of sample.losses) {

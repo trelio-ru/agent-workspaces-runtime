@@ -7517,7 +7517,8 @@ export const handleLocalMcpMessage = async (
         timeoutError: () => new RemoteMcpHostError("SECRET_BROWSER_CALL_TIMEOUT",
           "Защищённое заполнение не вернуло результат за 120 секунд. Проверьте исходную попытку и состояние входа перед новой подстановкой.",
           { timeoutMs: BROWSER_FILL_CALL_BUDGET_MS, automaticRetry: false }),
-      } : { timeoutMs: toolCallBudgetMs };
+      } : { timeoutMs: toolCallBudgetMs,
+        trackTimeoutPhase: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.route === "action" };
       const value = await (ownsLifetime ? execute(signal)
         : withTrelioCallBudget(execute, { signal, ...budget }));
       if (delegated) return null;

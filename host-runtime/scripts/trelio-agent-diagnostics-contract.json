@@ -1234,7 +1234,20 @@
       "journal",
       "http",
       "process",
-      "browser"
+      "browser",
+      "timeout"
+    ],
+    "timeoutStages": [
+      "local",
+      "bridge",
+      "http_headers",
+      "http_body",
+      "rate_limit_wait",
+      "concurrent"
+    ],
+    "timeoutReasons": [
+      "call_deadline",
+      "http_deadline"
     ],
     "httpStages": [
       "proposal_schema",

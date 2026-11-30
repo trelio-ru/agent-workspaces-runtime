@@ -4,7 +4,7 @@ import { MCP_UNFILED_CONTEXT_RESPONSE_TOOLS } from "./trelio-unfiled-response-po
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
 import { createWorkspaceFinishOperations, createCompanySearchOperations, runWorkspaceFinishProcess } from "./trelio-workspace-finish-progress.mjs";
 import { nativeCodexBridge, nativeCodexBridgeChildEnvironment } from "./trelio-runtime-chat-binding.mjs";
-import { trelioCallSignal, parseTrelioCallTimeout, withPrivateProcessSession } from "./trelio-hook-private-session.mjs";
+import { trelioCallSignal, parseTrelioCallTimeout, withPrivateProcessSession, withTrelioCallPhase } from "./trelio-hook-private-session.mjs";
 import {
   MIRROR_SCHEMA_VERSION, pruneMirrorSchema, withCompanyMirrorRetentionLock as withMirrorRetentionLock,
   withMirrorRetentionLock as withLegacyMirrorRetentionLock, withCompanyMirrorWriterLock,
@@ -94,6 +94,7 @@ import {
   normalizeOrigin,
   parseWorkspaceObjectPointer,
   readEncryptedWorkspaceSearchDocuments,
+  readBridgeResponseBody,
   readPrivateJsonFile,
   readJsonResponse as readJson,
   readExistingBridgeSessionToken,
@@ -3531,7 +3532,7 @@ const readBoundedLocalActionDownload = async (url, signal) => {
       "Encrypted attachment delivery must use HTTPS.",
     );
   }
-  const response = await fetch(parsed, { signal, redirect: "error" });
+  const response = await withTrelioCallPhase("http_headers", () => fetch(parsed, { signal, redirect: "error" }));
   if (!response.ok) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_DOWNLOAD_FAILED",
@@ -3545,7 +3546,7 @@ const readBoundedLocalActionDownload = async (url, signal) => {
       "Encrypted attachment exceeds the local MCP download limit.",
     );
   }
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = Buffer.from(await readBridgeResponseBody(response, () => response.arrayBuffer()));
   if (bytes.byteLength > LOCAL_ACTION_MAX_RESPONSE_BYTES) {
     bytes.fill(0);
     throw new TrelioLocalContextError(
@@ -3652,10 +3653,12 @@ const resolveLocalCompanyProvider = async ({
   }
   // Detached read preparation cannot initiate pairing or migrate credentials.
   // Missing/replaced local identity is a refusal, never a second setup flow.
-  const token = existingOnly ? await readExistingBridgeSessionToken(origin, { signal })
-    : await requireToken(origin, { onStatus: () => undefined, signal });
-  if (!token) throw new TrelioLocalContextError("BRIDGE_SESSION_REQUIRED", "Требуется действующее подключение локального bridge.");
-  const compatibility = await ensureBridgeCompatibility(origin, token, { signal });
+  const { token, compatibility } = await withTrelioCallPhase("bridge", async () => {
+    const token = existingOnly ? await readExistingBridgeSessionToken(origin, { signal })
+      : await requireToken(origin, { onStatus: () => undefined, signal });
+    if (!token) throw new TrelioLocalContextError("BRIDGE_SESSION_REQUIRED", "Требуется действующее подключение локального bridge.");
+    return { token, compatibility: await ensureBridgeCompatibility(origin, token, { signal }) };
+  });
   const routing = requirePlain || (compatibility?.encryptedDataPlane?.enabled === true
     && compatibility.encryptedDataPlane.routingVersion === 1)
     ? await resolveBridgeDataPlaneRouting({ origin, token, companySlug, signal })
@@ -7994,7 +7997,7 @@ const resolveEncryptedProposalFiles = async ({
   const expectedCiphertextSha256 = String(
     manifestResponse.headers.get("x-trelio-ciphertext-sha256") || "",
   ).toLowerCase();
-  const encryptedManifest = Buffer.from(await manifestResponse.arrayBuffer());
+  const encryptedManifest = Buffer.from(await readBridgeResponseBody(manifestResponse, () => manifestResponse.arrayBuffer()));
   let openedManifest = null;
 
   try {

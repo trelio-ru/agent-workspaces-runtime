@@ -68,8 +68,9 @@ import {
   connectRemoteMcpOAuth,
   refreshRemoteMcpOAuth,
 } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
-import { BridgeTransportError, TrelioApiError, request, withRateLimitRetry } from "../host-runtime/scripts/trelio-workspace.mjs";
-import { TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, parseTrelioCallTimeout, withTrelioCallBudget } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
+import { BridgeTransportError, TrelioApiError, readJsonResponse, request, withRateLimitRetry, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, parseTrelioCallTimeout, withTrelioCallBudget, withTrelioCallPhase } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
+import { readDiagnosticDetail } from "../host-runtime/scripts/trelio-diagnostic-observation.mjs";
 
 test("timeout child projection retains only the fixed diagnosis and refuses unconfirmed frames", () => {
   const frame = "Ошибка: " + JSON.stringify({ ...new TrelioCallTimeoutError().toJSON(), message: "PRIVATE_CANARY" });
@@ -154,17 +155,68 @@ test("one MCP deadline aborts stalled HTTP headers, stalled bodies and trickling
     try {
       const origin = `http://127.0.0.1:${server.address().port}`;
       const response = await handleLocalMcpMessageProduction({ jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name: "continue_trelio_local_action", arguments: {} } }, {
+        params: { name: "continue_trelio_local_action", arguments: { route: "action" } } }, {
         toolCallBudgetMs: 500,
-        callTool: async () => (await request(origin, null, "/write", { method: "POST", body: "synthetic" })).text(),
-        recordDiagnostic: (_tool, _args, code) => diagnoses.push(code),
+        callTool: async () => readJsonResponse(await request(origin, null, "/write", { method: "POST", body: "synthetic" })),
+        recordDiagnostic: (_tool, _args, code, { evidence }) => diagnoses.push({ code, evidence }),
       });
       assert.equal(response.result.isError, true, phase);
       assert.match(JSON.stringify(response.result), /TRELIO_CALL_TIMEOUT/u, phase);
-      assert.deepEqual(diagnoses, ["REMOTE_MCP_TRELIO_TIMEOUT"]);
+      assert.deepEqual(diagnoses, [{ code: "REMOTE_MCP_TRELIO_TIMEOUT", evidence: {
+        kind: "timeout", stage: phase === "headers" ? "http_headers" : "http_body", reason: "call_deadline", count: 1,
+      } }]);
       assert.equal(attempts, 1, "an unknown POST outcome never grants replay");
     } finally { await closeTestServer(server); }
   }
+});
+
+test("action timeout distinguishes real bridge credential wait, local work and parallel waits", async () => {
+  const stalled = () => new Promise(() => {});
+  const action = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "continue_trelio_local_action",
+    arguments: { schemaVersion: 1, route: "action", parameters: { companySlug: "demo", nativeTool: "get_agent_instructions", arguments: {} } } } };
+  const run = async (stage, callTool) => {
+    const observed = [];
+    const reply = await handleLocalMcpMessageProduction(action, { origin: "https://fixture.invalid", toolCallBudgetMs: 100,
+      ...(callTool ? { callTool } : {}),
+      recordDiagnostic: (_tool, _args, code, options) => observed.push([code, options.evidence]),
+    });
+    const result = reply.result.structuredContent ?? JSON.parse(reply.result.content[0].text);
+    assert.equal(result.code, "TRELIO_CALL_TIMEOUT", stage);
+    assert.equal(result.details.automaticRetry, false);
+    assert.deepEqual(observed, [["REMOTE_MCP_TRELIO_TIMEOUT", { kind: "timeout", stage, reason: "call_deadline", count: 1 }]]);
+  };
+  await Promise.all([
+    run("local", stalled),
+    withWorkspaceExecutionProfile({ requireToken: stalled, prepareRequest: () => assert.fail("credential wait dispatched HTTP"),
+      resolveCompanyContextMirrorDirectory: () => os.tmpdir() },
+      () => run("bridge")),
+    run("concurrent", () => Promise.all([
+      withTrelioCallPhase("bridge", stalled), withTrelioCallPhase("http_headers", stalled),
+    ])),
+  ]);
+});
+
+test("request-only deadline maps a stalled body back to the typed HTTP timeout", async t => {
+  const timeout = AbortSignal.timeout;
+  const requestDeadline = new AbortController();
+  t.mock.method(AbortSignal, "timeout", ms => ms === TRELIO_CALL_BUDGET_MS ? requestDeadline.signal : timeout(ms));
+  const server = await listenOnLoopback((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.flushHeaders();
+  });
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    await assert.rejects(withTrelioCallBudget(async () => {
+      const response = await request(origin, null, "/synthetic");
+      const reading = readJsonResponse(response);
+      requestDeadline.abort(new DOMException("Expired test HTTP deadline", "TimeoutError"));
+      return reading;
+    }, { timeoutMs: 2_000, trackTimeoutPhase: true }), error => {
+      assert.ok(error instanceof TrelioCallTimeoutError);
+      assert.deepEqual(readDiagnosticDetail(error), { kind: "timeout", stage: "http_body", reason: "http_deadline", count: 1 });
+      return true;
+    });
+  } finally { await closeTestServer(server); }
 });
 
 test("rate-limit waits consume the original budget and cannot launch a late retry", async () => {
@@ -172,7 +224,11 @@ test("rate-limit waits consume the original budget and cannot launch a late retr
   await assert.rejects(withTrelioCallBudget(() => withRateLimitRetry(async () => {
     attempts++;
     throw new TrelioApiError(429, "synthetic guard rejection", 1000);
-  }, { report: () => {} }), { timeoutMs: 40 }), TrelioCallTimeoutError);
+  }, { report: () => {} }), { timeoutMs: 40, trackTimeoutPhase: true }), error => {
+    assert.ok(error instanceof TrelioCallTimeoutError);
+    assert.deepEqual(readDiagnosticDetail(error), { kind: "timeout", stage: "rate_limit_wait", reason: "call_deadline", count: 1 });
+    return true;
+  });
   await new Promise(resolve => setTimeout(resolve, 60));
   assert.equal(attempts, 1);
 });
@@ -203,6 +259,30 @@ test("synchronous preparation cannot dispatch HTTP after consuming the absolute 
     }, { timeoutMs: 5 }), TrelioCallTimeoutError);
     assert.equal(attempts, 0);
   } finally { await closeTestServer(server); }
+});
+
+test("nested bridge budget cannot dispatch after synchronous work exhausts the enclosing call", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("{}"));
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  await assert.rejects(withTrelioCallBudget(() => withTrelioCallBudget(async () => {
+    now = 1_500; // The monotonic deadline has passed, but the timer hasn't run.
+    return request("https://fixture.invalid", null, "/synthetic", { method: "POST" });
+  }), { timeoutMs: 1_000 }), TrelioCallTimeoutError);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  now = 0;
+  const profile = {
+    requireToken: () => assert.fail("fixture must use the supplied token"),
+    prepareRequest: async () => {
+      now = 1_500;
+      return { url: new URL("https://fixture.invalid/synthetic"), headers: {}, options: {} };
+    },
+  };
+  await assert.rejects(withWorkspaceExecutionProfile(profile, () =>
+    withTrelioCallBudget(() => request("https://fixture.invalid", null, "/synthetic", { method: "POST" }),
+      { timeoutMs: 1_000 })), TrelioCallTimeoutError);
+  assert.equal(fetch.mock.callCount(), 0, "a late profile preparation also must not dispatch");
 });
 
 test("caller cancellation stays distinct and explicit human connection retains its own lifetime", async () => {
