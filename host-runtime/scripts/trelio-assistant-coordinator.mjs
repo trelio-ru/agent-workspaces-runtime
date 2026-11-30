@@ -2389,6 +2389,50 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     }
     return null;
   };
+  const settleEmptyReconciliation = async signal => {
+    if(!passHost||typeof native.withWriter!=='function'||typeof verifyReadOnlyPrelude!=='function'
+      ||typeof client.settleEmptyReconciliation!=='function')return null;
+    for(const {job,original,successor} of inbox.pendingEmptyReconciliations()){
+      signal.throwIfAborted();lease();
+      const {scope,taskId,deliveryId}=job;
+      const plan=findSchedule(scope,taskId);
+      if(blockedCompanies.has(scope.companyId)||plan?.state!=='active'||plan.threadId!==original.threadId
+        ||!Number.isSafeInteger(plan.nextRunAt)||plan.nextRunAt>now())continue;
+      const selection={original,successor};
+      try{
+        if(!await authorize({scope,taskId},signal)||await passHost.readActivePass()!==null)continue;
+        const observed=await native.readDelivery(original.threadId,deliveryId,{signal,emptyReconciliation:selection});
+        if(observed?.state!=='empty_reconciliation'||!await verifyReadOnlyPrelude(successor,observed.material,signal))continue;
+        const {material}=observed, review={...material,dueAt:plan.nextRunAt};
+        const cwd=await workspaceForTask(scopeFor(scope,taskId));
+        const result=await native.withWriter(original.threadId,cwd,async ownedSignal=>{
+          lease();ownedSignal.throwIfAborted();
+          // Repeat the checkout observation after the native writer matches
+          // both turns. Read an existing receipt before every mutation so
+          // a lost reply can settle the journal without another operation.
+          const current=findSchedule(scope,taskId);
+          if(current?.state!=='active'||current.threadId!==original.threadId||current.nextRunAt!==review.dueAt
+            ||!await verifyReadOnlyPrelude(successor,material,ownedSignal))return null;
+          let receipt=await client.settleEmptyReconciliation(original,successor,review,true,ownedSignal);
+          if(receipt?.state==='pending'){
+            lease();ownedSignal.throwIfAborted();
+            receipt=await client.settleEmptyReconciliation(original,successor,review,false,ownedSignal);
+          }
+          return receipt;
+        },{signal,emptyReconciliation:{selection,material}});
+        if(result?.state!=='empty_chain_settled')continue;
+        lease();signal.throwIfAborted();
+        inbox.recordEmptyReconciliationSettlement(original,successor,result.receiptId);
+        return {state:'retired_settled',kind:'task'};
+      }catch(error){
+        signal.throwIfAborted();
+        if(errorCode(error)==='ASSISTANT_INBOX_CONFLICT')throw error;
+        // A missing witness or unavailable writer belongs to this task. Its
+        // original fences survive and other tasks retain their own dispatch.
+      }
+    }
+    return null;
+  };
   const reconcileRetiredTask = async signal => {
     if(!passHost||typeof native.readWriterReleased!=='function'||typeof client.readTaskRecoveryContext!=='function')return null;
     for(const candidate of inbox.pendingReconciliationTasks()){
@@ -3332,7 +3376,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(job) return perform(job,signal);
         if(job===null) break;
       }
-      return await takeRetiredAnswer(signal)??await resolveRetiredAcceptedTask(signal)??await reconcileRetiredTask(signal)??inspectRetiredTask(signal);
+      return await takeRetiredAnswer(signal)??await settleEmptyReconciliation(signal)??await resolveRetiredAcceptedTask(signal)
+        ??await reconcileRetiredTask(signal)??inspectRetiredTask(signal);
     })();
     try { return await active; } catch(error) { throw safeError(error); } finally { active=null; }
   };

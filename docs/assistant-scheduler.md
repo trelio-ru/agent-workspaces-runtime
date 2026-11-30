@@ -150,6 +150,30 @@ The old external action stays fenced. If a third writer stops, its own
 verified retirement releases the device while each prior outcome remains on
 the affected task.
 
+The private native history reader can distinguish an interrupted reconciliation
+that only read the task and opened its exact, independently selected Run. It
+matches the scheduled reconciliation prompt, task authority pages and same Run
+open handle. A failed authority-page read requires a complete result for the
+same request. The signed local account catalogue can complete while the Run is
+opening. Provider commands, any Workspace save and an unverified native item
+refuse this observation. The reader returns only the native turn and Run
+locators and base head. Separate local Git and backend checks must establish
+whether there is any material or external effect to recover.
+
+When both the original due pass and its first restricted successor are
+interrupted, inspect the entire latest native history through the original
+turn. Both retired passes must be device-released and carry no inbox events.
+The originally accepted task checkout of the successor must still be clean.
+The worker repeats the same history and Git checks under the exclusive native
+writer and reads the device-only settlement before requesting it. The backend
+checks both retirement receipts, the unadvanced due slot, the exact expired
+empty Run and the absence of material or effect receipts. Its single immutable
+receipt clears just those two task holds in one local journal transaction.
+After a lost response the worker reads that same receipt. The next ordinary
+scheduled pass can start on the existing due slot. Only its business outcome
+can advance the schedule. Neither interrupted turn, Run, owner question nor
+external message is retried or completed by the settlement.
+
 ### Pre-native reservation recovery
 
 An expired reservation remains review-only unless the SAME trusted coordinator

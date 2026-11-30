@@ -15,7 +15,8 @@ import { assistantSourceProcessingReferences, assistantConversationKeyMatches, a
   validateAssistantWorkspaceCheckpoint, validateAssistantIntermediateDraft, validateAssistantRetainedFinishLocators, validateAssistantTechnicalPrelude,
   validateAssistantLocalDraftBasis, validateAssistantLocalDraft, validateAssistantRecoveredOutcomeEvidence,
   validateAssistantRecoveredOutcomePlan, validateAssistantRecoveredOutcomeSchedule,
-  validateAssistantTaskWriterRetirement, validateAssistantRetiredOutcomeEvidence, validateAssistantRetiredOwnerReview, validateAssistantScheduledReview,
+  validateAssistantTaskWriterRetirement, validateAssistantRetiredOutcomeEvidence, validateAssistantRetiredOwnerReview,
+  validateAssistantScheduledReview, validateAssistantEmptyReconciliation,
   assistantRetiredOutcomeCompletion, ASSISTANT_TASK_MCP_READ_TOOLS } from './trelio-assistant-inbox.mjs';
 import { splitAccountArguments } from './trelio-skill-accounts.mjs';
 import { canonicalJson } from './trelio-company-encryption.mjs';
@@ -3357,6 +3358,36 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
         ||Object.entries(expected).some(([key,field])=>value.receipt[key]!==field)||value.receipt.receiptId===receiptId)
         fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       return {state:expected.state,receiptId:id(value.receipt.receiptId)};
+    },
+    async settleEmptyReconciliation(original,successor,review,observe,signal){
+      const {schemaVersion:_version,state:_state,receiptId,assistantId:owner,deviceId:device,...scope}=
+        validateAssistantTaskWriterRetirement(original);
+      const restricted=validateAssistantTaskWriterRetirement(successor);
+      if(owner!==assistantId||device!==deviceId||typeof observe!=='boolean'
+        ||['assistantId','deviceId','taskId','companyId','bindingId','bindingRevision','threadId'].some(key=>original[key]!==restricted[key])
+        ||['receiptId','deliveryId','passId'].some(key=>original[key]===restricted[key]))fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+      review=validateAssistantEmptyReconciliation(review);
+      const proof={writerRetirementReceiptId:receiptId,reconciliationRetirementReceiptId:restricted.receiptId,review};
+      let value;
+      try{
+        value=await call('passWriterRetirement',{...scope,action:observe?'read_empty_chain':'settle_empty_chain',
+          clientRequestId:receiptId,...proof},signal);
+      }catch(error){
+        // A pre-upgrade backend or one whose facts differ from local
+        // history cannot grant this settlement. Only a read handles that
+        // as unavailable. Mutations use the immutable request key.
+        if(observe&&error instanceof AssistantTransportError&&[400,409].includes(error.status))return null;
+        throw error;
+      }
+      if(value?.schemaVersion===1&&observe&&value.state==='pending'
+        &&Object.keys(value).sort().join(',')==='schemaVersion,state')return {state:'pending'};
+      const expected={...scope,schemaVersion:1,state:'empty_chain_settled',assistantId,deviceId,...proof};
+      if(value?.schemaVersion!==1||value.state!==expected.state||!object(value.receipt)
+        ||Object.keys(value).sort().join(',')!=='receipt,schemaVersion,state')fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+      const {receiptId:committed,...returned}=value.receipt;
+      if(committed===receiptId||committed===restricted.receiptId||canonicalJson(returned)!==canonicalJson(expected))
+        fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+      return {state:expected.state,receiptId:id(committed)};
     },
     async readTaskRetiredOutcomeEvidence(retirement,witness,signal){
       const receipt=validateAssistantTaskWriterRetirement(retirement);

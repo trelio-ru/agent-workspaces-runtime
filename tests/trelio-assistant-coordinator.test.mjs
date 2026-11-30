@@ -5230,6 +5230,83 @@ test(`one scoped owner-answer refusal permits another independently verified ans
   await f.coordinator.close();
 });
 
+test('one verified empty scheduled chain releases its existing due slot after lost settlement response',async t=>{
+  const f=fixture(t),{client,native,passHost}=f.options;
+  f.authority.workMode='task';
+  await f.coordinator.pollOnce();
+  await f.coordinator.workOnce();
+  const plan=f.coordinator.status()[0];
+  f.advance(plan.nextRunAt-f.options.now());f.failNative(true);
+  await assert.rejects(f.coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
+  const inbox=createAssistantInbox({database:f.database,now:f.options.now});
+  const retire=async pass=>{
+    f.advance(21*60_000);
+    const {retiredReconcile:_link,...scope}=pass;
+    const receipt={...scope,state:'retired',receiptId:randomUUID(),leaseRevision:0};
+    inbox.recordRetiredTaskWriter(pass,receipt);
+    inbox.releaseRetiredTaskWriter(pass.deliveryId,receipt);await passHost.releasePass(receipt);
+    return receipt;
+  };
+  const active=f.activePass(),original=await retire(active);
+  f.passes.get(active.deliveryId).state='closed';
+  const child=inbox.claimReconciliation(original.deliveryId,original.receiptId);
+  const restricted={...active,deliveryId:child.deliveryId,passId:randomUUID(),
+    retiredReconcile:inbox.readReconciliation(child.deliveryId).retiredReconcile};
+  await passHost.activatePass(restricted);
+  inbox.prepareTaskPass(child.deliveryId);inbox.startDelivery(child.deliveryId);inbox.markDeliveryUncertain(child.deliveryId);
+  const successor=await retire(restricted);
+  assert.equal(inbox.pendingEmptyReconciliations().length,1);
+  assert.deepEqual(inbox.retiredTaskIds(),[f.taskId]);
+  const material={rootTurnId:randomUUID(),reconciliationTurnId:randomUUID(),workspaceId:randomUUID(),
+    runId:randomUUID(),baseHead:'a'.repeat(40)};
+  const selection={original,successor};
+  const starts=f.counts().starts,settlementId=randomUUID();
+  let owned=false,changed=true,committed=false,readBacks=0,writes=0;
+  const read=native.readDelivery;
+  native.readDelivery=(thread,id,options)=>{
+    if(!options.emptyReconciliation)return read(thread,id,options);
+    assert.equal(thread,plan.threadId);assert.equal(id,original.deliveryId);
+    assert.deepEqual(options.emptyReconciliation,selection);
+    return {state:'empty_reconciliation',material};
+  };
+  native.withWriter=async(thread,cwd,callback,options)=>{
+    assert.equal(thread,plan.threadId);assert.equal(cwd,process.cwd());
+    assert.deepEqual(options.emptyReconciliation,{selection,material});
+    owned=true;
+    try{return await callback(options.signal);}finally{owned=false;}
+  };
+  client.settleEmptyReconciliation=async(first,second,review,observe)=>{
+    assert.deepEqual({original:first,successor:second},selection);
+    assert.deepEqual(review,{...material,dueAt:plan.nextRunAt});assert.equal(owned,true);
+    if(observe){readBacks++;return committed?{state:'empty_chain_settled',receiptId:settlementId}:{state:'pending'};}
+    writes++;committed=true;
+    throw Object.assign(new Error('response lost after server commit'),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE'});
+  };
+  f.options.verifyReadOnlyPrelude=async(receipt,witness)=>{
+    assert.deepEqual(receipt,successor);assert.deepEqual(witness,material);
+    return !owned||!changed;
+  };
+  await f.coordinator.close();f.failNative(false);
+  let coordinator=createAssistantCoordinator(f.options);
+  await coordinator.workOnce();
+  assert.equal(readBacks,0);assert.equal(writes,0);assert.equal(f.counts().starts,starts);
+  changed=false;
+  await coordinator.workOnce();
+  assert.equal(readBacks,1);assert.equal(writes,1);assert.equal(f.counts().starts,starts);
+  assert.deepEqual(inbox.retiredTaskIds(),[f.taskId]);
+  await coordinator.close();
+  coordinator=createAssistantCoordinator(f.options);
+  assert.deepEqual(await coordinator.workOnce(),{state:'retired_settled',kind:'task'});
+  assert.equal(readBacks,2);assert.equal(writes,1);
+  assert.deepEqual(inbox.retiredTaskIds(),[]);
+  assert.equal(coordinator.status()[0].nextRunAt,plan.nextRunAt);
+  for(const old of [original,successor])assert.equal(inbox.readDelivery(old.deliveryId).state,'uncertain');
+  assert.equal((await coordinator.workOnce()).state,'completed');
+  assert.equal(f.counts().starts,starts+1);
+  assert.ok(coordinator.status()[0].nextRunAt>f.options.now());
+  await coordinator.close();
+});
+
 for(const ending of ['confirmed','interrupted','completed_pending','budget'])
 test(`a completed restricted pass resumes on its own marker after rereading the protected slot (${ending})`,async t=>{
   const f=fixture(t);

@@ -60,6 +60,15 @@ const sha256=value=>{
   if(typeof value!=='string'||!/^[a-f0-9]{64}$/u.test(value))inputError();
   return value;
 };
+// The backend independently checks the exact two native retirement receipts.
+// The witness contains only turn and Run locators, the base and the due slot.
+export const validateAssistantEmptyReconciliation=value=>{
+  object(value,['rootTurnId','reconciliationTurnId','workspaceId','runId','baseHead','dueAt']);
+  const {rootTurnId,reconciliationTurnId,workspaceId,runId,baseHead,dueAt}=value;
+  if(rootTurnId===reconciliationTurnId)inputError();
+  return {rootTurnId:uuid(rootTurnId),reconciliationTurnId:uuid(reconciliationTurnId),
+    workspaceId:uuid(workspaceId),runId:uuid(runId),baseHead:workspaceObjectId(baseHead),dueAt:integer(dueAt,1,Number.MAX_SAFE_INTEGER)};
+};
 // The server certifies the anchor; only the signed host observes dirty bytes.
 // An absent portable checkpoint pins the original base, never local metadata.
 export const validateAssistantLocalDraftBasis=value=>{
@@ -2945,6 +2954,56 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           AND NOT ${establishedAnswer} AND NOT EXISTS(SELECT 1 FROM assistant_reconciliation_deliveries h WHERE h.delivery_id=d.delivery_id)
         ORDER BY d.expires_at,w.delivery_id`).map(row=>this.readDelivery(row.delivery_id));
     },
+    pendingEmptyReconciliations(id=null){
+      // Take only the first scheduled successor with both writers released
+      // and no original provider events. Keep both historical deliveries and
+      // let the native and backend verifiers independently check the evidence.
+      return all(`SELECT h.original_id,h.delivery_id FROM assistant_reconciliation_deliveries h
+        JOIN assistant_inbox_deliveries d ON d.delivery_id=h.original_id
+        JOIN assistant_inbox_deliveries s ON s.delivery_id=h.delivery_id
+        JOIN assistant_retired_task_writers w ON w.delivery_id=d.delivery_id
+        JOIN assistant_retired_task_writers sw ON sw.delivery_id=s.delivery_id
+        WHERE (? IS NULL OR h.original_id=?) AND h.previous_receipt_id=''
+          AND h.notification_id IS NULL AND h.scheduled_material_json IS NULL
+          AND d.kind='task' AND s.kind='task' AND d.scheduled=1 AND s.scheduled=1
+          AND d.native_started=1 AND s.native_started=1 AND d.state='uncertain' AND s.state='uncertain'
+          AND d.external_receipt IS NULL AND s.external_receipt IS NULL
+          AND w.released=1 AND sw.released=1 AND w.outcome_marker IS NULL AND sw.outcome_marker IS NULL
+          AND w.read_only_settlement_receipt_id IS NULL AND sw.read_only_settlement_receipt_id IS NULL
+          AND d.source_key=s.source_key AND d.task_id=s.task_id
+          AND NOT EXISTS(SELECT 1 FROM assistant_inbox_delivery_events e WHERE e.delivery_id IN(d.delivery_id,s.delivery_id))
+          AND NOT EXISTS(SELECT 1 FROM assistant_reconciliation_deliveries other
+            WHERE (other.original_id=d.delivery_id OR other.original_id=s.delivery_id OR other.delivery_id=d.delivery_id)
+              AND other.delivery_id<>s.delivery_id)
+        ORDER BY s.expires_at,s.delivery_id LIMIT 16`,id,id).map(row=>{
+        const job=this.readDelivery(row.original_id);
+        const original=this.readRetiredTaskWriter(row.original_id).receipt;
+        const successor=this.readRetiredTaskWriter(row.delivery_id).receipt;
+        if(original.threadId!==successor.threadId
+          ||original.bindingId!==successor.bindingId||original.bindingRevision!==successor.bindingRevision
+          ||original.passId===successor.passId)fail('ASSISTANT_INBOX_CONFLICT');
+        return {job,original,successor};
+      });
+    },
+    recordEmptyReconciliationSettlement(original,successor,receiptId){
+      return transaction(()=>{
+        receiptId=uuid(receiptId);
+        const writers=[original,successor].map(receipt=>{
+          const writer=readRetiredWriter(delivery(receipt.deliveryId));
+          if(!writer?.released||!isDeepStrictEqual(writer.receipt,receipt))fail('ASSISTANT_INBOX_CONFLICT');
+          return get('SELECT read_only_settlement_receipt_id AS id FROM assistant_retired_task_writers WHERE delivery_id=?',receipt.deliveryId);
+        });
+        if(writers.every(writer=>writer.id===receiptId))return;
+        if(writers.some(writer=>writer.id!==null)||hasActiveDelivery()
+          ||!this.pendingEmptyReconciliations(original.deliveryId).some(row=>row.successor.receiptId===successor.receiptId))
+          fail('ASSISTANT_INBOX_CONFLICT');
+        // A single durable native receipt closes only the two technical
+        // holds. Leave both deliveries uncertain and keep the due slot.
+        run('UPDATE assistant_retired_task_writers SET read_only_settlement_receipt_id=? WHERE delivery_id IN(?,?)',
+          receiptId,original.deliveryId,successor.deliveryId);
+        run('UPDATE assistant_inbox_meta SET version=39 WHERE version<39');
+      });
+    },
     reconciliationWake(id){
       const row=delivery(id);
       // Owner answers originate in the native task notifier. Reading a
@@ -3071,6 +3130,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       return all(`SELECT w.delivery_id FROM assistant_retired_task_writers w
         JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
         WHERE w.released=1 AND w.inspection_started=0 AND w.outcome_marker IS NULL AND d.state='uncertain'
+          AND w.read_only_settlement_receipt_id IS NULL
           AND NOT EXISTS (SELECT 1 FROM assistant_retired_answer_deliveries h WHERE h.original_id=d.delivery_id)
         ORDER BY d.expires_at,w.delivery_id LIMIT 16`)
         .map(row=>this.readDelivery(row.delivery_id));

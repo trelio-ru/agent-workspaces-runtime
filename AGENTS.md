@@ -225,6 +225,12 @@ publication tooling также остаются вне этого публичн
   native preparation. Match the original pass, task and accepted head in the
   complete history, then recheck under the existing writer. A file's text
   grants no authority and no write, Run or provider action qualifies.
+  The separate interrupted reconciliation history reader can observe its
+  proved Run opening. It reuses the same exact task reads, matches the original
+  open handle and accepts only local account catalogue commands. Recheck both
+  original turns and clean Git under the exclusive native writer. The exact
+  backend receipt clears only the two retired holds atomically in the existing
+  journal. It does not change the due slot or either business outcome.
 - Interrupted task draft settlement is a one-use continuation of the SAME
   pass, only after its exact lease expires and the full latest native history
   proves an existing canonical Run and settled local-only draft edits. The

@@ -1244,7 +1244,7 @@ const exactDraftPass=(value,expected)=>value&&Object.getPrototypeOf(value)===Obj
  * reads. A root must match the signed scheduler prompt, with no parent to vouch
  * for its invocation. The owning App Server repeats the full native read
  * before renewal. Neither witness is a business receipt. */
-export const assistantInterruptedTaskRead=(turn,deliveryId,{taskPass,assistantId,parentTurnId,initialScheduled}={})=>{
+const interruptedScopedTaskRead=(turn,deliveryId,{taskPass,assistantId,parentTurnId,initialScheduled}={},reconciliation=false)=>{
   if(![deliveryId,turn?.id,assistantId].every(value=>UUID.test(value??''))
     ||(initialScheduled===true?parentTurnId!==undefined
       :initialScheduled!==undefined||!UUID.test(parentTurnId??''))
@@ -1258,7 +1258,8 @@ export const assistantInterruptedTaskRead=(turn,deliveryId,{taskPass,assistantId
   if(marker!==assistantDeliveryMarker(deliveryId)||!scopeLine?.startsWith('TRELIO_ASSISTANT_SCOPE '))return false;
   if(initialScheduled===true){
     const context=assistantWorkStateContext({assistantId,companyId:taskPass.companyId,taskId:taskPass.taskId,scheduled:true});
-    if(!matchesTaskStartPrompt(input[0].text,deliveryId,context))return false;
+    if(reconciliation?input[0].text!==assistantReconciliationPrompt(deliveryId,context)
+      :!matchesTaskStartPrompt(input[0].text,deliveryId,context))return false;
   }else if(!continuationLine?.startsWith(`This is ONE automatic recovery continuation after terminal turn ${parentTurnId}, with invocation marker ${deliveryId}. `))
     return false;
   let scope;
@@ -1372,6 +1373,9 @@ export const assistantInterruptedTaskRead=(turn,deliveryId,{taskPass,assistantId
   }
   return taskReads===1&&(initialScheduled!==true||catalogue===null||nextPage===null);
 };
+
+export const assistantInterruptedTaskRead=(turn,deliveryId,witness)=>
+  interruptedScopedTaskRead(turn,deliveryId,witness);
 
 const plainRecord=value=>value&&Object.getPrototypeOf(value)===Object.prototype;
 const onlyKeys=(value,keys)=>plainRecord(value)&&Object.keys(value).every(key=>keys.includes(key));
@@ -1556,11 +1560,7 @@ const interruptedReadOnlyGuidePrelude=(turn,deliveryId,{taskPass,assistantId}={}
       continue;
     }
     if(!run)return null;
-    const completesOpen=value.operation==='open'&&Array.isArray(value.authorityReads)
-      &&value.authorityReads.length===ASSISTANT_PINNED_AUTHORITY_FILES.length
-      &&value.authorityReads.every((call,index)=>call?.tool==='use_assistant_workspace_files'
-        &&sameDraftRun(call.arguments?.runIdentity,run)&&call.arguments.command?.action==='read'
-        &&call.arguments.command.source==='authority'&&call.arguments.command.path===ASSISTANT_PINNED_AUTHORITY_FILES[index]);
+    const completesOpen=observedWorkspaceOpen(value,run);
     if(operation==='open'){
       if(!positive||opened||openHandle||!sameDraftRun(parameters,run))return null;
       if(completesOpen)opened=true;
@@ -2064,6 +2064,11 @@ const observedWorkspacePollHandle=(value,operation,run)=>{
   const operationId=value.operationId??value.nextCall?.arguments?.parameters?.finishOperationId;
   return exactWorkspacePoll({...value,operationId},operation,run)?operationId:null;
 };
+const observedWorkspaceOpen=(value,run)=>value.operation==='open'&&Array.isArray(value.authorityReads)
+  &&value.authorityReads.length===ASSISTANT_PINNED_AUTHORITY_FILES.length
+  &&value.authorityReads.every((call,index)=>call?.tool==='use_assistant_workspace_files'
+    &&sameDraftRun(call.arguments?.runIdentity,run)&&call.arguments.command?.action==='read'
+    &&call.arguments.command.source==='authority'&&call.arguments.command.path===ASSISTANT_PINNED_AUTHORITY_FILES[index]);
 // A completed native compaction changes model context only. Keep checking
 // every retained tool item in the full turn. A missing completion or a new
 // item shape cannot hide an in-flight native call.
@@ -2497,6 +2502,100 @@ const recoveredOutcomeSkillRead=(args,result,pass)=>{
   return historicalTaskSkillRead(p,result,pass,{terminal:true});
 };
 
+/** Classify the complete interrupted restricted turn before attempting retired
+ * settlement. Opening a Run is allowed here only for the independently selected
+ * empty Run. The caller must still inspect its actual Git tree and native Run
+ * state while holding the thread writer. This witness cannot settle an effect
+ * or reopen either historical pass on its own. */
+export const assistantInterruptedReconciliationRead=(turn,deliveryId,{taskPass,assistantId,run}={})=>{
+  if(!exactDraftPass(taskPass,taskPass)||turn?.status!=='interrupted'||turn.error!=null
+    ||!Array.isArray(turn.items)||turn.items.length>128)return null;
+  const items=turn.items.filter(item=>!completedTaskContextCompaction(item));
+  const [original,...calls]=items;
+  const preparations=calls.filter(item=>item?.type==='mcpToolCall'&&item.tool==='prepare_assistant_workspace_run');
+  if(preparations.length!==1)return null;
+  const preparedRun=preparations[0].result?.structuredContent;
+  const locator={workspaceId:preparedRun?.workspace?.id,runId:preparedRun?.run?.id,baseHead:preparedRun?.run?.baseHead};
+  if(!UUID.test(locator.workspaceId??'')||!UUID.test(locator.runId??'')||!acceptedWorkspaceHead(locator.baseHead)
+    ||run!==undefined&&!isDeepStrictEqual(locator,run))return null;
+  // The tool response supplies a candidate locator. All arguments and
+  // responses still have to match, and the caller verifies the exact Run
+  // locally and with the backend before any settlement.
+  run=locator;
+  const passReads=new Set(['get_task','get_task_instruction_page','get_assistant_status','get_assistant_operation_contract',
+    'get_task_sections','prepare_assistant_workspace_read','get_agent_workspace_file']);
+  const prelude=[original];
+  const runLocator={workspaceId:run.workspaceId,runId:run.runId};
+  let selectedWorkspace=false,prepared=false,opened=false,openHandle=null,refusedPage=null;
+  for(const item of calls){
+    if(['reasoning','agentMessage','sleep'].includes(item?.type))continue;
+    const args=item?.arguments,value=item?.result?.structuredContent;
+    if(item?.type!=='mcpToolCall'||item.server!=='trelio-assistant'||item.error!=null||!plainRecord(args))return null;
+    const success=item.status==='completed'&&item.result&&item.result.isError!==true&&!Object.hasOwn(value??{},'code');
+    const closedCode=code=>item.status==='failed'&&plainRecord(value)&&Object.keys(value).length===1&&value.code===code;
+    if(item.tool==='get_task_instruction_page'&&nativeTaskReadProof(args,taskPass)){
+      const {runtimeSessionProof:_proof,...request}=args;
+      // The failed transport carried only this page read. The successful
+      // result from the identical request still has to pass authority checks.
+      if(refusedPage!==null){
+        if(!success||!isDeepStrictEqual(request,refusedPage))return null;
+        refusedPage=null;
+      }else if(closedCode('TRELIO_BRIDGE_TRANSPORT_FAILED')){
+        refusedPage=request;
+        continue;
+      }
+    }else if(refusedPage!==null)return null;
+    if(item.tool==='get_assistant_status'&&closedCode('ASSISTANT_CAPABILITY_UNAVAILABLE')
+      &&onlyKeys(args,['view'])&&args.view==='company_context')continue;
+    if(!success)return null;
+    if(passReads.has(item.tool)){
+      if(item.tool==='prepare_assistant_workspace_read'){
+        if(selectedWorkspace||prepared||value?.workspace?.id!==run.workspaceId||value.workspace.acceptedHead!==run.baseHead)return null;
+        selectedWorkspace=true;
+      }
+      prelude.push(item);
+      continue;
+    }
+    if(!nativeTaskReadProof(args,taskPass))return null;
+    if(['get_trelio_tool_contract','get_agent_skill'].includes(item.tool)&&plainRecord(value))continue;
+    if(item.tool==='prepare_assistant_workspace_run'){
+      if(!selectedWorkspace||prepared||!onlyKeys(args,['runtimeSessionProof','taskPass','clientRequestId'])
+        ||!UUID.test(args.clientRequestId??'')||value?.prepared!==true||value.workspace?.scopeType!=='task'
+        ||value.workspace.id!==run.workspaceId||value.workspace.companyId!==taskPass.companyId
+        ||value.workspace.taskId!==taskPass.taskId||value.run?.id!==run.runId||value.run.baseHead!==run.baseHead)return null;
+      prepared=true;
+      continue;
+    }
+    if(item.tool!=='continue_assistant_workspace_action'||args.schemaVersion!==1
+      ||!onlyKeys(args,['schemaVersion','operation','parameters','runIdentity','runtimeSessionProof','taskPass'])
+      ||!plainRecord(args.parameters)||!plainRecord(value))return null;
+    if(args.operation==='inspect'&&selectedWorkspace&&!prepared&&args.runIdentity===undefined
+      &&onlyKeys(args.parameters,['workspaceId'])&&args.parameters.workspaceId===run.workspaceId&&value.operation==='inspect')continue;
+    if(!prepared)return null;
+    const completeOpen=observedWorkspaceOpen(value,runLocator);
+    if(args.operation==='open'&&args.runIdentity===undefined&&!opened&&!openHandle&&sameDraftRun(args.parameters,runLocator)){
+      if(completeOpen)opened=true;
+      else if(!(openHandle=observedWorkspacePollHandle(value,'open',runLocator)))return null;
+    }else if(args.operation==='status'&&sameDraftRun(args.runIdentity,runLocator)){
+      if(!opened&&openHandle&&onlyKeys(args.parameters,['finishOperationId'])&&args.parameters.finishOperationId===openHandle){
+        if(completeOpen&&value.state==='completed'&&value.operationId===openHandle)opened=true;
+        else if(observedWorkspacePollHandle(value,'open',runLocator)!==openHandle)return null;
+      }else if(!opened||Object.keys(args.parameters).length||value.operation!=='status')return null;
+    }else if(args.operation==='skill_run'&&(opened||openHandle)&&args.runIdentity===undefined
+      &&Object.hasOwn(value,'taskSkillRead')&&!Object.hasOwn(value,'taskSkillArtifact')){
+      // Only the local account catalogue is needed by this recovery path.
+      // It can complete independently while the selected Run is still opening.
+      // A signed read receipt does not classify an arbitrary provider command.
+      let command;
+      try{command=parseAccountCommand(args.parameters.arguments);}catch{return null;}
+      if(command?.operation!=='list'||recoveredOutcomeSkillRead(args,value,taskPass)!==true)return null;
+    }else return null;
+  }
+  if(!opened||refusedPage!==null||!interruptedScopedTaskRead({...turn,items:prelude},deliveryId,
+    {taskPass,assistantId,initialScheduled:true},true))return null;
+  return {turnId:turn.id,...runLocator,baseHead:run.baseHead};
+};
+
 /** Compatibility observation for a scheduled turn that had already saved
  * and read back its accepted material when the writer was stopped. Native
  * effect validation is per operation, independent of the order or count of
@@ -2642,6 +2741,56 @@ const readOriginalRetiredTurn=async(request,threadId,
     original=older;
   }
   return {original,failed};
+};
+
+// Inspect the whole latest prefix through the first original turn. Only
+// the two exact scheduled deliveries and their scoped retirement reads
+// may appear there. An unrelated or incomplete native turn fails closed.
+const readEmptyReconciliation=async(request,threadId,{original,successor}={})=>{
+  const passes=[successor,original];
+  if(passes.some(pass=>!pass||pass.threadId!==threadId||!UUID.test(pass.receiptId??'')
+    ||!UUID.test(pass.deliveryId??'')||!UUID.test(pass.assistantId??''))
+    ||['assistantId','deviceId','taskId','companyId','bindingId','bindingRevision'].some(key=>original[key]!==successor[key])
+    ||new Set([...passes.map(pass=>pass.deliveryId),...passes.map(pass=>pass.receiptId)]).size!==4
+    ||original.passId===successor.passId)return null;
+  const taskPass=pass=>({companyId:pass.companyId,taskId:pass.taskId,passId:pass.passId});
+  const markers=passes.flatMap(pass=>[pass.deliveryId,pass.receiptId]).map(assistantDeliveryMarker);
+  const seen=new Set(),turnIds=new Set();
+  let cursor,material;
+  for(let page=0;page<4;page++){
+    const response=await request('thread/turns/list',{threadId,limit:1,sortDirection:'desc',itemsView:'full',...(cursor?{cursor}:{})});
+    if(!Array.isArray(response?.data)||response.data.length!==1)return null;
+    const [turn]=response.data;
+    if(!UUID.test(turn?.id??'')||turnIds.has(turn.id)||!Array.isArray(turn.items)||turn.items.length>128)return null;
+    turnIds.add(turn.id);
+    const items=turn.items.filter(item=>!completedTaskContextCompaction(item));
+    const [root,...calls]=items;
+    const text=root?.content?.[0]?.text;
+    const index=typeof text==='string'?markers.indexOf(text.split('\n',1)[0]):-1;
+    if(root?.type!=='userMessage'||root.content?.length!==1||root.content[0]?.type!=='text'
+      ||index<0||seen.has(index)||calls.some(item=>item.type==='userMessage'))return null;
+    seen.add(index);
+    const pass=passes[Math.floor(index/2)];
+    if(index%2===1){
+      if(!['completed','interrupted'].includes(turn.status)||turn.error!=null
+        ||calls.some(item=>!['agentMessage','reasoning','sleep'].includes(item.type)
+          &&(item.type!=='mcpToolCall'||item.server!=='trelio-assistant'||item.status!=='completed'
+            ||item.error!=null||!item.result||item.result.isError===true||!plainRecord(item.arguments)
+            ||!nativeTaskReadProof(item.arguments,taskPass(pass))
+            ||!ASSISTANT_RETIRED_TASK_READ_TOOLS.includes(item.tool))))return null;
+    }else if(index===0){
+      material=assistantInterruptedReconciliationRead(turn,pass.deliveryId,{taskPass:taskPass(pass),assistantId:pass.assistantId});
+      if(!material)return null;
+    }else{
+      if(!material||!assistantInterruptedTaskRead({...turn,items},pass.deliveryId,
+        {taskPass:taskPass(pass),assistantId:pass.assistantId,initialScheduled:true}))return null;
+      const {turnId:reconciliationTurnId,...run}=material;
+      return {rootTurnId:turn.id,reconciliationTurnId,...run};
+    }
+    if(typeof response.nextCursor!=='string'||!response.nextCursor||response.nextCursor===cursor||response.nextCursor.length>1024)return null;
+    cursor=response.nextCursor;
+  }
+  return null;
 };
 
 // Only the history from the newest turn through the checkpoint's exact source
@@ -3390,6 +3539,11 @@ export const readAssistantCodexDelivery = (threadId, deliveryId, options = {}) =
       return readRetiredOwnerQuestion(request,threadId,deliveryId,options.retiredOwnerQuestion);
     if(options.retiredAcceptedOutcome!==undefined)
       return readRetiredAcceptedOutcome(request,threadId,deliveryId,options.retiredAcceptedOutcome);
+    if(options.emptyReconciliation!==undefined){
+      const material=options.emptyReconciliation?.original?.deliveryId===deliveryId
+        &&await readEmptyReconciliation(request,threadId,options.emptyReconciliation);
+      return material?{state:'empty_reconciliation',material}:{state:'uncertain'};
+    }
     if(options.committedTaskOutcome!==undefined)
       return readCommittedTaskOutcome(_thread,request,marker,options.committedTaskOutcome);
     if(options.unreadOwnerPreflight!==undefined){
@@ -4070,12 +4224,18 @@ export const withAssistantCodexWriter = async (threadId,cwd,action,options={}) =
         ||!await findReservedTurn(request,threadId,id(deliveryId),{turnId:id(turnId),status}))
         fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
     }
+    if(options.emptyReconciliation){
+      const {selection,material}=options.emptyReconciliation;
+      if(!plainRecord(material)||!isDeepStrictEqual(await readEmptyReconciliation(request,threadId,selection),material))
+        fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
+      await requireEmptyThreadQueue(request,threadId);
+    }
     writerSignal.throwIfAborted();
     const value=await action(writerSignal);
     writerSignal.throwIfAborted();
     // A GUI can enqueue while the owner receipt is being read. Its inputs
     // must not be hidden by releasing the slot on the earlier empty page.
-    if(observed)await requireEmptyThreadQueue(request,threadId);
+    if(observed||options.emptyReconciliation)await requireEmptyThreadQueue(request,threadId);
     return value;
   },{...options,signal,readTimeoutMs:15_000,nativeCwd:actual,controlledExecution:true,desktopOperation:true,
     spawnProcess:(...args)=>{

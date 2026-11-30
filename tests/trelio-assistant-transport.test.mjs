@@ -1545,6 +1545,38 @@ test('carried answer uses writer retirement with exact coordinates, including on
   assert.equal(calls,5);
 });
 
+test('empty reconciliation verifies both retirement receipts on the fixed device route',async()=>{
+  const origin='https://assistant.test',assistantId=randomUUID(),deviceId=randomUUID(),store=memoryStore();
+  await store.put({origin,kind:'device',id:assistantId},{assistantId,deviceId,credential:`tda_${'s'.repeat(43)}`,expiresAt:1});
+  const scope={companyId:randomUUID(),taskId:randomUUID(),passId:randomUUID(),bindingId:randomUUID(),
+    deliveryId:randomUUID(),threadId:randomUUID(),bindingRevision:4,leaseRevision:3};
+  const original={...scope,schemaVersion:1,state:'retired',receiptId:randomUUID(),assistantId,deviceId};
+  const successor={...original,passId:randomUUID(),deliveryId:randomUUID(),receiptId:randomUUID(),leaseRevision:0};
+  const review={rootTurnId:randomUUID(),reconciliationTurnId:randomUUID(),
+    workspaceId:randomUUID(),runId:randomUUID(),baseHead:'a'.repeat(40),dueAt:Date.now()};
+  const proof={writerRetirementReceiptId:original.receiptId,reconciliationRetirementReceiptId:successor.receiptId,review};
+  const receiptId=randomUUID(),result={schemaVersion:1,state:'empty_chain_settled',
+    receipt:{...original,...proof,state:'empty_chain_settled',receiptId}};
+  let action='read_empty_chain',status=200,value={schemaVersion:1,state:'pending'},calls=0;
+  const client=createAssistantDeviceClient({origin,assistantId,deviceId,store,http:createAssistantHttp({origin,fetchImpl:async(url,options)=>{
+    calls++;
+    assert.equal(url,origin+'/api/digital-assistants/runtime/task-pass/writer-retirement');
+    assert.deepEqual(JSON.parse(options.body),{...scope,action,clientRequestId:original.receiptId,...proof});
+    return Response.json(value,{status});
+  }})});
+  const settle=observe=>client.settleEmptyReconciliation(original,successor,review,observe);
+  assert.deepEqual(await settle(true),{state:'pending'});
+  status=409;value={};
+  assert.equal(await settle(true),null);
+  action='settle_empty_chain';status=200;value=result;
+  assert.deepEqual(await settle(false),{state:'empty_chain_settled',receiptId});
+  action='read_empty_chain';value={...result,receipt:{...result.receipt,review:{...review,dueAt:review.dueAt+1}}};
+  await assert.rejects(settle(true),{code:'ASSISTANT_TRANSPORT_INVALID_RESPONSE'});
+  await assert.rejects(client.settleEmptyReconciliation(original,{...successor,deviceId:randomUUID()},review,false),
+    {code:'ASSISTANT_TRANSPORT_INVALID_INPUT'});
+  assert.equal(calls,4);
+});
+
 test('recovery context selects the original expired or retired pass without inferring an outcome',async()=>{
   const origin='https://assistant.test',assistantId=randomUUID(),deviceId=randomUUID(),store=memoryStore();
   await store.put({origin,kind:'device',id:assistantId},{assistantId,deviceId,credential:`tda_${'s'.repeat(43)}`,expiresAt:1});

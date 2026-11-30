@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { assistantCodexExecutionArguments, assistantCodexExecutionOverrides, assistantInterruptedAcceptedWorkspace, assistantInterruptedPendingWorkspaceFinish, assistantInterruptedRetainedHandoff, assistantInterruptedNamedWorkspaceFinish, assistantAcceptedNamedArchive, assistantInterruptedWorkspaceDraft, assistantInterruptedTaskRead, assistantInterruptedTechnicalPrelude, verifyAssistantPowerShellReadExecutable, assistantReadOnlyPreparationFailure, assistantDeliveryMarker, assistantFreshPrompt, assistantNativePrompt, assistantWorkStateContext, assistantExecutionConfiguration, readAssistantCodexExecutionAvailability,readAssistantCodexExecutionAvailabilitySet, readAssistantCodexHookReadiness, readAssistantCodexPluginReadiness, readAssistantCodexDelivery, readAssistantUnmaterializedTriage, readAssistantRejectedTriageIgnore, readAssistantCodexOwnerReply, runAssistantCodexPass as runNativePass, provisionAssistantCodexChat } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
+import { assistantInterruptedReconciliationRead, assistantReconciliationPrompt } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
 import { ASSISTANT_WORKSPACE_ACCEPTED_TOOLS, ASSISTANT_WORKSPACE_DRAFT_TOOLS,
   ASSISTANT_NAMED_ARCHIVE_RECOVERY_TOOLS, assistantRetiredOutcomeCompletion } from '../host-runtime/scripts/trelio-assistant-inbox.mjs';
 import { assistantInterruptedTaskCheckpoint, matchesAssistantPortableFinishTurn, assistantInterruptedLocalDraft,
@@ -3683,6 +3684,117 @@ test('interrupted scoped reads require the same task, native file selection and 
   ]){
     const invalid=structuredClone(turn);change(invalid.items);
     assert.equal(assistantInterruptedTaskRead(invalid,terminalMarkerId,witness),false);
+  }
+});
+
+test('interrupted scheduled reconciliation proves only reads and the exact empty Run open',async()=>{
+  const {turn,taskPass,terminalMarkerId}=interruptedTaskReadHistory();
+  appendInterruptedScopedReads(turn);
+  const assistantId=taskContext.assistantId;
+  const scope=assistantWorkStateContext({...taskContext,scheduled:true});
+  turn.items[0].content[0].text=assistantReconciliationPrompt(terminalMarkerId,scope);
+  const {id:workspaceId,acceptedHead:baseHead}=turn.items.at(-2).result.structuredContent.workspace;
+  const runLocator={workspaceId,runId:randomUUID()};
+  const run={...runLocator,baseHead};
+  const proof=turn.items[2].arguments.runtimeSessionProof;
+  const page=turn.items[3];
+  // Reporting a request failure does not certify the page. Only the exact
+  // completed retry supplies its catalogue and matching output boundary.
+  turn.items.splice(3,0,{...structuredClone(page),status:'failed',
+    result:{isError:false,structuredContent:{code:'TRELIO_BRIDGE_TRANSPORT_FAILED'}}});
+  turn.items.unshift({type:'contextCompaction',id:randomUUID(),startedAtMs:100,completedAtMs:101});
+  const call=(tool,args,value)=>({type:'mcpToolCall',server:'trelio-assistant',tool,status:'completed',
+    arguments:{...args,taskPass,runtimeSessionProof:proof},result:{structuredContent:value}});
+  const action=(operation,args,value)=>call('continue_assistant_workspace_action',
+    {schemaVersion:1,operation,...args},value);
+  const handle=randomUUID();
+  const pending={schemaVersion:1,operation:'open',state:'running',operationId:handle,nextCall:{
+    tool:'continue_assistant_workspace_action',arguments:{schemaVersion:1,operation:'status',
+      parameters:{finishOperationId:handle},runIdentity:runLocator},
+  }};
+  const completed={schemaVersion:1,operation:'open',state:'completed',operationId:handle,
+    authorityReads:['agent-instructions.md','user-profile.md'].map(path=>({
+      tool:'use_assistant_workspace_files',arguments:{runIdentity:runLocator,command:{source:'authority',action:'read',path}},
+    }))};
+  const accountParameters={companyId:taskPass.companyId,releaseId:randomUUID(),
+    runtimeSessionId:randomUUID(),skillId:'telegram-mtproto',arguments:['account','list']};
+  const stdout='{"ok":true,"accounts":[],"revision":0}';
+  const taskSkillRead=bindAssistantTaskSkillRead({schemaVersion:1,releaseId:accountParameters.releaseId,
+    packageSha256:'c'.repeat(64),outputSha256:createHash('sha256').update(stdout).digest('hex')},
+  {scope:taskPass,parameters:accountParameters,stdout});
+  turn.items.push(
+    action('inspect',{parameters:{workspaceId}},{schemaVersion:1,operation:'inspect'}),
+    {type:'mcpToolCall',server:'trelio-assistant',tool:'get_assistant_status',status:'failed',
+      arguments:{view:'company_context'},result:{isError:false,structuredContent:{code:'ASSISTANT_CAPABILITY_UNAVAILABLE'}}},
+    call('get_agent_skill',{skillId:'telegram-mtproto'},{schemaVersion:2}),
+    call('prepare_assistant_workspace_run',{clientRequestId:randomUUID()},{prepared:true,
+      workspace:{id:workspaceId,scopeType:'task',companyId:taskPass.companyId,taskId:taskPass.taskId},
+      run:{id:run.runId,baseHead}}),
+    action('open',{parameters:runLocator},pending),
+    action('status',{parameters:{finishOperationId:handle},runIdentity:runLocator},pending),
+    action('skill_run',{parameters:accountParameters},{schemaVersion:1,operation:'skill_run',stdout,taskSkillRead}),
+    action('status',{parameters:{finishOperationId:handle},runIdentity:runLocator},completed),
+  );
+  const classify=value=>assistantInterruptedReconciliationRead(value,terminalMarkerId,{taskPass,assistantId,run});
+  assert.deepEqual(classify(turn),{turnId:turn.id,...run});
+  const root=interruptedTaskReadHistory();
+  appendInterruptedScopedReads(root.turn);
+  root.turn.items[0].content[0].text=assistantNativePrompt(root.terminalMarkerId,scope,{});
+  const threadId=randomUUID(),cwd=await fs.realpath(process.cwd());
+  const binding={threadId,assistantId,deviceId:randomUUID(),bindingId:randomUUID(),bindingRevision:1};
+  const selection={original:{...binding,...root.taskPass,deliveryId:root.terminalMarkerId,receiptId:randomUUID()},
+    successor:{...binding,...taskPass,deliveryId:terminalMarkerId,receiptId:randomUUID()}};
+  const material={rootTurnId:root.turn.id,reconciliationTurnId:turn.id,...run};
+  const inspection={id:randomUUID(),status:'interrupted',items:[{type:'userMessage',
+    content:[{type:'text',text:assistantDeliveryMarker(selection.original.receiptId)+'\ninspection'}]}]};
+  const pages=(request,items)=>{
+    const pos=Number(request.params.cursor??0);
+    assert.equal(request.params.itemsView,'full');
+    return {result:{data:items.slice(pos,pos+1),nextCursor:pos+1<items.length?String(pos+1):null}};
+  };
+  const read=items=>readAssistantCodexDelivery(threadId,selection.original.deliveryId,{
+    executable:process.execPath,environment:{},emptyReconciliation:selection,
+    spawnProcess:nativeRpc(request=>request.method==='thread/read'
+      ?{result:{thread:{id:threadId,cwd}}}:pages(request,items)),
+  });
+  assert.deepEqual(await read([turn,root.turn]),{state:'empty_reconciliation',material});
+  assert.deepEqual(await read([turn,inspection,root.turn]),{state:'empty_reconciliation',material});
+  assert.equal((await read([inspection,root.turn])).state,'uncertain');
+  assert.equal((await read([{...inspection,items:[...inspection.items,{type:'commandExecution'}]},turn,root.turn])).state,'uncertain');
+  for(const changed of [false,true]){
+    let acquired=false,calls=0;
+    const rpc=nativeRpc(request=>{
+      if(request.method==='thread/read')return {result:{thread:{id:threadId,cwd,status:{type:'notLoaded'},canAcceptDirectInput:null}}};
+      if(request.method==='thread/resume'){acquired=true;return {result:{thread:{id:threadId}}};}
+      if(request.method==='thread/queue/list')return {result:{data:[],nextCursor:null}};
+      assert.equal(acquired,true);
+      return pages(request,[turn,changed?{...root.turn,id:randomUUID()}:root.turn]);
+    });
+    const operation=withAssistantCodexWriter(threadId,cwd,async()=>++calls,{executable:process.execPath,environment:{},
+      emptyReconciliation:{selection,material},spawnProcess:(...args)=>{
+        const child=rpc(...args),kill=child.kill.bind(child);
+        child.kill=(...params)=>{kill(...params);queueMicrotask(()=>child.emit('close',null,'SIGKILL'));};
+        return child;
+      }});
+    if(changed)await assert.rejects(operation,{code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
+    else assert.equal(await operation,1);
+    assert.equal(calls,changed?0:1);
+  }
+  for(const change of [
+    items=>{delete items[0].completedAtMs;},
+    items=>{items[1].content[0].text=assistantFreshPrompt(terminalMarkerId,scope);},
+    items=>{items[4].arguments.pageIndex=1;},
+    items=>{items[4].result.structuredContent.code='TRELIO_WORKSPACE_ACTION_FAILED';},
+    items=>{items.at(-5).result.structuredContent.run.baseHead='d'.repeat(40);},
+    items=>{items.at(-3).arguments.parameters.finishOperationId=randomUUID();},
+    items=>{items.at(-1).result.structuredContent.authorityReads[1].arguments.runIdentity.runId=randomUUID();},
+    items=>{delete items.at(-2).result.structuredContent.taskSkillRead;},
+    items=>{items.at(-2).arguments.parameters.arguments=['send','--confirm'];},
+    items=>{items.at(-1).arguments.operation='checkpoint';},
+    items=>{items.push({type:'commandExecution'});},
+  ]){
+    const invalid=structuredClone(turn);change(invalid.items);
+    assert.equal(classify(invalid),null);
   }
 });
 
