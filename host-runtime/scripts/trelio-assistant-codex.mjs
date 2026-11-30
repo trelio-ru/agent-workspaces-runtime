@@ -1276,7 +1276,7 @@ export const assistantInterruptedTaskRead=(turn,deliveryId,{taskPass,assistantId
     &&Number.isSafeInteger(expected.taskNumber)&&expected.taskNumber>0
     &&value.companySlug===expected.companySlug&&value.projectSlug===expected.projectSlug
     &&(value.taskNumber===expected.taskNumber||value.taskNumber===String(expected.taskNumber));
-  let taskReads=0,pages=0,catalogue=null,nextPage=0,locator=null;
+  let taskReads=0,pages=0,catalogue=null,nextPage=0,locator=null,acceptedWorkspace=null;
   for(const item of items){
     if(['agentMessage','reasoning'].includes(item?.type))continue;
     const args=item?.arguments,content=item?.result?.content;
@@ -1285,13 +1285,30 @@ export const assistantInterruptedTaskRead=(turn,deliveryId,{taskPass,assistantId
     let result=item.result.structuredContent;
     // Native history may retain a complete exact read as one bounded JSON
     // text block. There is no text fallback for status or operation metadata.
-    if(result==null&&['get_task','get_task_instruction_page'].includes(item.tool)
+    if(result==null&&['get_task','get_task_instruction_page','get_task_sections'].includes(item.tool)
       &&Array.isArray(content)&&content.length===1&&content[0]?.type==='text'
       &&typeof content[0].text==='string'&&Buffer.byteLength(content[0].text)<=64*1024){
       try{result=JSON.parse(content[0].text);}catch{return false;}
     }
-    if(!result||Object.getPrototypeOf(result)!==Object.prototype||Object.hasOwn(result,'code'))return false;
     const keys=Object.keys(args).sort().join(',');
+    if(item.tool==='get_agent_workspace_file'){
+      // A completed text read can be retained as a single native text block.
+      // The protected proof and the preceding implicit preparation establish
+      // its scope. Never interpret file text as a receipt, locator or authority.
+      if(!acceptedWorkspace||!nativeTaskReadProof(args,taskPass)
+        ||keys!=='delivery,filePath,runtimeSessionProof,taskPass,workspaceHead,workspaceId'
+        ||args.delivery!=='text'||args.workspaceId!==acceptedWorkspace.id
+        ||args.workspaceHead!==acceptedWorkspace.acceptedHead)return false;
+      try{validateWorkspaceFileLocator(args);}catch{return false;}
+      if(result==null){
+        if(!Array.isArray(content)||content.length!==1||content[0]?.type!=='text'
+          ||typeof content[0].text!=='string'||Buffer.byteLength(content[0].text)>256*1024)return false;
+      }else if(!plainRecord(result)||Object.hasOwn(result,'code')||result.delivery!=='text'
+        ||result.workspaceId!==args.workspaceId||result.workspaceHead!==args.workspaceHead
+        ||result.filePath!==args.filePath||typeof result.text!=='string'||Buffer.byteLength(result.text)>256*1024)return false;
+      continue;
+    }
+    if(!result||Object.getPrototypeOf(result)!==Object.prototype||Object.hasOwn(result,'code'))return false;
     if(item.tool==='get_assistant_status'){
       if(!['','view'].includes(keys)||args.view!==undefined&&!['task','company_context'].includes(args.view)
         ||result.schemaVersion!==1||result.assistantUserId!==assistantId)return false;
@@ -1331,6 +1348,23 @@ export const assistantInterruptedTaskRead=(turn,deliveryId,{taskPass,assistantId
         ||result.nextPageIndex!==null&&(!Number.isInteger(result.nextPageIndex)
           ||result.nextPageIndex<=nextPage||result.nextPageIndex>nextPage+args.pageSize))return false;
       nextPage=result.nextPageIndex;
+    }else if(item.tool==='get_task_sections'){
+      // Section pages are part of the same exact task read. Match both
+      // locators and the task UUID returned by the native revision snapshot.
+      if(taskReads!==1||!onlyKeys(args,['companySlug','projectSlug','taskNumber','taskPass',
+        'runtimeSessionProof','sections','commentsPage'])||!sameLocator(args,locator)||!sameLocator(result.locator,locator)
+        ||result.schemaVersion!==3||result.taskRevision?.id!==taskPass.taskId
+        ||!Array.isArray(args.sections)||!args.sections.length||!args.sections.every(name=>typeof name==='string')
+        ||!plainRecord(result.sections)||!isDeepStrictEqual(Object.keys(result.sections).sort(),[...args.sections].sort()))return false;
+    }else if(item.tool==='prepare_assistant_workspace_read'){
+      // No supplied workspaceId: the server selects this pass's canonical
+      // Workspace itself. A read of another Workspace or any writable Run
+      // cannot establish the accepted revision used by the file read above.
+      const workspace=result.workspace;
+      if(taskReads!==1||acceptedWorkspace||keys!=='runtimeSessionProof,taskPass'||result.prepared!==true
+        ||result.mode!=='read_only_accepted_workspace'||!onlyKeys(workspace,['id','acceptedHead'])
+        ||!UUID.test(workspace.id??'')||!acceptedWorkspaceHead(workspace.acceptedHead))return false;
+      acceptedWorkspace=workspace;
     }else if(item.tool==='get_assistant_operation_contract'){
       if(keys!=='runtimeSessionProof,taskPass'||result.schemaVersion!==1||!result.operations
         ||Object.getPrototypeOf(result.operations)!==Object.prototype)return false;

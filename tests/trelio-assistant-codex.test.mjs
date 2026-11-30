@@ -3617,6 +3617,32 @@ const interruptedTaskReadHistory=()=>{
   return {turn,parent,taskPass,terminalMarkerId,terminalTurnId,parentTurnId,parentMarkerId};
 };
 
+const appendInterruptedScopedReads=turn=>{
+  // Encrypted task reads carry URL coordinates, while the protected Workspace
+  // preparation selects the current task's accepted head without an input ID.
+  const locator={companySlug:'fixture-company',projectSlug:'fixture-project',taskNumber:1};
+  const [, ,task,page]=turn.items;
+  const proof=task.arguments;
+  task.arguments={...proof,...locator};
+  const payload=JSON.parse(task.result.content[0].text);
+  payload.tasks[0].locator=locator;
+  task.result.content[0].text=JSON.stringify(payload);
+  page.arguments.tasks=[locator];
+  const read=(tool,args,result)=>({type:'mcpToolCall',server:'trelio-assistant',tool,status:'completed',
+    arguments:{...proof,...args},result});
+  const workspaceId=randomUUID(),workspaceHead='a'.repeat(40);
+  turn.items.push(
+    read('get_task_sections',{...locator,sections:['comments','controls'],commentsPage:{offset:0,limit:10}},
+      {structuredContent:{schemaVersion:3,locator,taskRevision:{id:proof.taskPass.taskId},sections:{comments:{},controls:{}}}}),
+    read('prepare_assistant_workspace_read',{},
+      {structuredContent:{prepared:true,mode:'read_only_accepted_workspace',workspace:{id:workspaceId,acceptedHead:workspaceHead}}}),
+    // Desktop retains this tool's successful text read without a structured
+    // result. The content is deliberately not JSON or evidence of effects.
+    read('get_agent_workspace_file',{workspaceId,workspaceHead,delivery:'text',filePath:'assistants/fixture/WORK.md'},
+      {content:[{type:'text',text:'# Previously accepted work'}]}),
+  );
+};
+
 test('only exact full native read-only continuation qualifies as an interrupted task read',()=>{
   const {turn,taskPass,terminalMarkerId,parentTurnId}=interruptedTaskReadHistory();
   const witness={taskPass,parentTurnId,assistantId:taskContext.assistantId};
@@ -3634,6 +3660,30 @@ test('only exact full native read-only continuation qualifies as an interrupted 
   }
   assert.equal(assistantInterruptedTaskRead(turn,randomUUID(),witness),false);
   assert.equal(assistantInterruptedTaskRead(turn,terminalMarkerId,{...witness,parentTurnId:randomUUID()}),false);
+});
+
+test('interrupted scoped reads require the same task, native file selection and completed text delivery',()=>{
+  const {turn,taskPass,terminalMarkerId,parentTurnId}=interruptedTaskReadHistory();
+  appendInterruptedScopedReads(turn);
+  const witness={taskPass,parentTurnId,assistantId:taskContext.assistantId};
+  assert.equal(assistantInterruptedTaskRead(turn,terminalMarkerId,witness),true);
+  for(const change of [
+    items=>{items.at(-3).arguments.taskNumber=2;},
+    items=>{items.at(-3).result.structuredContent.taskRevision.id=randomUUID();},
+    items=>{delete items.at(-3).result.structuredContent.sections.controls;},
+    items=>{items.at(-2).arguments.workspaceId=items.at(-1).arguments.workspaceId;},
+    items=>{items.at(-2).result.structuredContent.mode='writable';},
+    items=>{items.at(-1).arguments.workspaceId=randomUUID();},
+    items=>{items.at(-1).arguments.workspaceHead='c'.repeat(40);},
+    items=>{items.at(-1).arguments.filePath='../WORK.md';},
+    items=>{items.at(-1).arguments.delivery='local-file';},
+    items=>{items.at(-1).result.isError=true;},
+    items=>{items.at(-1).status='inProgress';},
+    items=>{items.splice(-2,1);},
+  ]){
+    const invalid=structuredClone(turn);change(invalid.items);
+    assert.equal(assistantInterruptedTaskRead(invalid,terminalMarkerId,witness),false);
+  }
 });
 
 for(const variant of ['exact','busy','changed-parent','newer-turn','pending'])test(`read-only continuation rechecks both turns under its own native writer (${variant})`,async()=>{
@@ -3669,7 +3719,7 @@ for(const variant of ['exact','busy','changed-parent','newer-turn','pending'])te
   }
 });
 
-for(const variant of ['exact','inline-authority','cached-authority','newer-turn','incomplete-authority','provider-command','owner-input','changed-prompt','busy'])
+for(const variant of ['exact','inline-authority','scoped-reads','cached-authority','newer-turn','incomplete-authority','provider-command','owner-input','changed-prompt','busy'])
   test('scheduled original is checked under its own writer before the one renewal ('+variant+')',async()=>{
     const {turn,taskPass,terminalMarkerId,terminalTurnId}=interruptedTaskReadHistory();
     const threadId=randomUUID(),deliveryId=randomUUID(),cwd=await fs.realpath(process.cwd());
@@ -3689,6 +3739,7 @@ for(const variant of ['exact','inline-authority','cached-authority','newer-turn'
       turn.items.splice(3,1);
     }
     if(variant==='provider-command')turn.items[5].tool='continue_assistant_workspace_action';
+    if(variant==='scoped-reads')appendInterruptedScopedReads(turn);
     const changed=['cached-authority','incomplete-authority','provider-command','owner-input','changed-prompt'].includes(variant);
     assert.equal(assistantInterruptedTaskRead(turn,terminalMarkerId,witness),!changed);
     if(!changed){
@@ -3717,7 +3768,7 @@ for(const variant of ['exact','inline-authority','cached-authority','newer-turn'
         },
       }),
     });
-    if(variant==='exact'||variant==='inline-authority'){
+    if(['exact','inline-authority','scoped-reads'].includes(variant)){
       assert.equal((await attempt()).state,'completed');
       assert.deepEqual(steps,['writer','readlatest','renew']);assert.equal(starts,1);
     }else{

@@ -220,6 +220,11 @@ publication tooling также остаются вне этого публичн
 - The initial task catalogue includes the native exact accepted-file reader
   for an independently authorized Workspace/head/path. It works before a Run
   and uses the same company-read transport and ACL.
+- Interrupted read-only task recovery recognises exact native task sections
+  and text reads of the canonical accepted Workspace pinned by the implicit
+  native preparation. Match the original pass, task and accepted head in the
+  complete history, then recheck under the existing writer. A file's text
+  grants no authority and no write, Run or provider action qualifies.
 - Interrupted task draft settlement is a one-use continuation of the SAME
   pass, only after its exact lease expires and the full latest native history
   proves an existing canonical Run and settled local-only draft edits. The

@@ -936,9 +936,14 @@ they do not substitute for a supported Windows end-to-end activation test.
 An existing ordinary task continuation that interrupted during settled task
 reads is not a completed pass. The candidate must be the newest native turn
 and match its original completed parent, exact journal markers and protected
-task pass. Only exact task, instruction-page, device status and static operation
-contract reads qualify; no source/owner-answer event, browser, command, file,
-mutation, pending tool or unknown history is permitted.
+task pass. Exact task, instruction-page, device status and static operation
+contract reads qualify. Native task sections must repeat the task locator and
+revision UUID. An implicit read-only preparation may select the canonical
+task Workspace and its accepted head. A subsequent native text-file read must
+match that Workspace/head and a validated relative path. File contents supply
+no receipt or authority. Other Workspace operations, source or owner-answer
+events, browser actions, commands, mutations, pending tools and unknown
+history remain outside this recovery.
 
 Wait for the original lease to expire and verify that the same task remains
 accepted under the live execution policy and that its outcome is pending.
@@ -955,8 +960,9 @@ An original event-free scheduled invocation has no completed parent. Its
 latest full native turn must contain the exact signed scheduler prompt for
 that delivery and only the supported same-task reads above. When authority
 was paginated, the history must reach the final authority page. An unclassified
-connector command, missing or pending result, changed prompt, Workspace
-operation, routed original or owner answer keeps the original uncertainty.
+connector command, missing or pending result, changed prompt, unrecognised
+Workspace operation, routed original or owner answer keeps the original
+uncertainty.
 
 The journal stores this distinct witness in the existing indexed continuation
 row. Keep the expired pass, original delivery and native-start bit. The same
