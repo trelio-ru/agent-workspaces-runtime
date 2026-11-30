@@ -69,6 +69,19 @@ inventories can fail as a single GitHub response. Every job still has to
 belong to the exact successful attempt, and truncated or duplicate inventories
 fail verification.
 
+A CI adapter waits inside its existing ticket only for an explicit pending
+observation. The shared `waitForCi` helper in `./hosted-ci` has one time budget.
+Repository-specific local gates can use it after observing a live owner of the
+same resource. Lock ownership, cleanup and recovery remain with the resource
+adapter. A missing or unknown owner does not authorize takeover.
+
+An active hosted preparation treats an HTTP 502, 503 or 504 on a GitHub
+metadata GET as pending. The next read checks the exact workflow and attempt
+again, including all job pages. Other HTTP errors, invalid data and a failed
+check still stop the ticket. Reads never replay a dispatch, PR creation or
+transport. Exhausting the original time budget leaves the candidate available
+for inspection.
+
 `npm run git:integrate -- --status` reads retained tickets.
 `npm run git:integrate -- --status TICKET` returns one JSON observation, including
 a retained terminal result. `waiting`, `running` and `verified` are active states;

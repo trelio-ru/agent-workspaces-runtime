@@ -7,7 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {queue, assertPush, recover, status} from './git-coordinator.mjs';
-import {validateJobs, verifyHosted} from './git-hosted-ci.mjs';
+import {validateJobs, verifyHosted, waitForCi} from './git-hosted-ci.mjs';
 import {integrationLaunchResult} from './git-background.mjs';
 
 const source = fileURLToPath(new URL('.', import.meta.url));
@@ -498,6 +498,16 @@ test('hosted gate rejects missing/skipped required jobs, stale attempts and self
   assert.throws(() => validateJobs(run, [{total_count: 2, jobs: [job]}], ['Native Windows']));
 });
 
+test('CI waiting accepts only an explicit pending observation and stops at its original deadline', async () => {
+  const options = {timeoutMs: 500, pollMs: 1, timeoutMessage: 'CI resource is still busy'};
+  let calls = 0;
+  await waitForCi({...options, observe: () => ++calls === 1 ? 'pending' : 'ready'});
+  assert.equal(calls, 2);
+  await assert.rejects(waitForCi({...options, timeoutMs: 0, observe: () => 'pending'}), /still busy/);
+  await assert.rejects(waitForCi({...options, observe: () => { throw Error('Unverified owner'); }}), /Unverified owner/);
+  await assert.rejects(waitForCi({...options, observe: () => undefined}), /Unexpected CI observation/);
+});
+
 test('already integrated release skips empty PR creation but still requires latest exact hosted proof', async t => {
   const f = fixture(t), cwd = f.main, sha = command(cwd, 'rev-parse', 'HEAD');
   // Only GitHub is synthetic. Real Git metadata identifies the exact integrated
@@ -520,6 +530,13 @@ else if (endpoint.includes('/jobs?')) {
   const params = new URLSearchParams(endpoint.split('?')[1]);
   if (params.get('per_page') !== '25') process.exit(92);
   const page = Number(params.get('page'));
+  if (page === 2 && ['temporary-jobs', 'denied-jobs'].includes(s.mode)) {
+    const temporary = s.mode === 'temporary-jobs';
+    fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify({mode: 'success'}));
+    process.stdout.write('HTTP/2.0 ' + (temporary ? '502 Bad Gateway' : '403 Forbidden') + '\\r\\n\\r\\n{}');
+    process.exitCode = 1;
+    return;
+  }
   // The required job comes on the second page. A partial inventory must not
   // substitute for the complete exact attempt, even if the workflow is green.
   const jobs = Array.from({length: 26}, (_, index) => ({id: 9 + index, run_id: 5,
@@ -530,14 +547,15 @@ else if (endpoint.includes('/jobs?')) {
 }
 else if (endpoint.endsWith('/actions/runs/5')) result = run;
 else process.exit(91);
-process.stdout.write(JSON.stringify(result));
+process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
 `, {mode: 0o700});
   const originalPath = process.env.PATH;
   process.env.PATH = bin + path.delimiter + originalPath;
   try {
-    let validated = 0;
-    const verify = () => verifyHosted(cwd, sha, [{file: 'check.yml', jobs: ['Required']}],
-      {prepare: true, timeoutMs: 0, validate: () => { validated++; }});
+    let validated = 0, dispatched = 0;
+    const verify = (timeoutMs = 0) => verifyHosted(cwd, sha, [{file: 'check.yml', jobs: ['Required']}],
+      {prepare: true, timeoutMs, pollMs: 1, validate: () => { validated++; },
+        dispatch: () => { dispatched++; }});
     fs.writeFileSync(state, JSON.stringify({mode: 'success'}));
     await verify();
     assert.equal(validated, 1, 'repository-specific receipt validation is still mandatory');
@@ -548,6 +566,13 @@ process.stdout.write(JSON.stringify(result));
     fs.writeFileSync(state, JSON.stringify({mode: 'truncated-jobs'}));
     await assert.rejects(verify(), /Truncated hosted pagination/);
     assert.equal(validated, 1, 'main equality cannot substitute for successful evidence');
+    fs.writeFileSync(state, JSON.stringify({mode: 'temporary-jobs'}));
+    await verify(5000);
+    assert.equal(validated, 2, 'a retry reads the entire exact attempt before validation');
+    fs.writeFileSync(state, JSON.stringify({mode: 'denied-jobs'}));
+    await assert.rejects(verify(5000), /Incomplete GitHub CI metadata/);
+    assert.equal(validated, 2, 'access denial cannot become a successful retry');
+    assert.equal(dispatched, 1, 'only the confirmed empty inventory can dispatch');
   } finally { process.env.PATH = originalPath; }
 });
 

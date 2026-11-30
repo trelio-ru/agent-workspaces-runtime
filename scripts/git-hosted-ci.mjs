@@ -9,7 +9,44 @@ import {spawnSync} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {read, policy} from './git-coordinator.mjs';
 
-export const api = (cwd, endpoint) => JSON.parse(read('gh', ['api', endpoint], cwd));
+/** A CI adapter can wait on confirmed contention or a pending read without
+ * giving up its ticket. Rejection means failure and is never retried here.
+ * Keep one monotonic budget even when the observed owner or run changes.
+ */
+export async function waitForCi({observe, timeoutMs, pollMs, onPending = () => {}, timeoutMessage}) {
+  const deadline = performance.now() + timeoutMs;
+  let first = true;
+  for (;;) {
+    if (!first && performance.now() >= deadline) throw Error(timeoutMessage);
+    first = false;
+    const state = await observe();
+    if (state === 'ready') return;
+    if (state !== 'pending') throw Error('Unexpected CI observation');
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw Error(timeoutMessage);
+    onPending();
+    await delay(Math.min(pollMs, remaining));
+  }
+}
+
+class TemporaryHostedRead extends Error {}
+
+export function api(cwd, endpoint) {
+  // Classify the actual HTTP status line, never a server-supplied error body
+  // or generic gh error text. Only idempotent metadata GETs use this path.
+  const result = spawnSync('gh', ['api', endpoint, '--include'], {
+    cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 120_000,
+  });
+  const status = /^HTTP\/\S+ (\d{3})(?: [^\r\n]*)?\r?\n/u.exec(result.stdout ?? '')?.[1];
+  if (!result.error && result.status === 1 && ['502', '503', '504'].includes(status)) {
+    throw new TemporaryHostedRead('GitHub CI metadata is temporarily unavailable');
+  }
+  const separator = /\r?\n\r?\n/u.exec(result.stdout ?? '');
+  if (result.error || result.status !== 0 || result.stderr || status !== '200' || !separator) {
+    throw Error('Incomplete GitHub CI metadata');
+  }
+  return JSON.parse(result.stdout.slice(separator.index + separator[0].length));
+}
 export function validateJobs(run, pages, names) {
   const jobs = pages.flatMap(page => page.jobs);
   if (!pages.length || pages.some(page => !Array.isArray(page.jobs) || page.total_count !== jobs.length)
@@ -30,7 +67,7 @@ export function validateJobs(run, pages, names) {
   }
   return jobs;
 }
-async function pages(cwd, endpoint, key) {
+function pages(readApi, cwd, endpoint, key) {
   // Job inventories contain full step arrays. Large workflow matrices can
   // trigger GitHub 502 responses for pages of 100 even after a successful run.
   // Read smaller job pages and retain the original 2,000-entry safety bound.
@@ -38,7 +75,8 @@ async function pages(cwd, endpoint, key) {
   const maximumPageCount = 2_000 / pageSize;
   const result = [];
   for (let page = 1; page <= maximumPageCount; page++) {
-    const value = api(cwd, `${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=${pageSize}&page=${page}`);
+    const value = readApi(cwd, `${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=${pageSize}&page=${page}`);
+    if (value === undefined) return undefined;
     if (!Array.isArray(value[key]) || !Number.isSafeInteger(value.total_count)) throw Error('Incomplete hosted pagination');
     result.push(value);
     if (result.flatMap(item => item[key]).length === value.total_count) return result;
@@ -60,21 +98,30 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
   // creation step for the exact freshly fetched main SHA; the mandatory run,
   // attempt, jobs and repository-specific proof below are still verified in
   // full. Equality is not CI evidence and never admits a missing/failed gate.
-  if (prepare && event === 'pull_request' && sha !== read('git', ['rev-parse', 'refs/remotes/origin/main'], cwd)) {
-    const pulls = api(cwd, `repos/${repo}/pulls?head=${encodeURIComponent(repo.split('/')[0] + ':' + branch)}&base=main&state=open&per_page=100`);
-    if (!Array.isArray(pulls) || pulls.length > 1) throw Error('Ambiguous pull-request inventory');
-    if (!pulls.length) {
-      const result = spawnSync('gh', ['pr', 'create', '--repo', repo, '--base', 'main', '--head', branch,
-        '--title', read('git', ['log', '-1', '--format=%s'], cwd), '--body', 'Изменение проходит общую очередь интеграции и проверки exact SHA.'], {cwd, stdio: 'inherit'});
-      if (result.error || result.status !== 0) throw Error('Could not create exact source PR');
+  let checkPull = prepare && event === 'pull_request' && sha !== read('git', ['rev-parse', 'refs/remotes/origin/main'], cwd);
+  const dispatched = new Set();
+  function readApi(...args) {
+    try { return api(...args); } catch (error) {
+      if (!(error instanceof TemporaryHostedRead) || !prepare) throw error;
+      return undefined;
     }
   }
-  const deadline = Date.now() + timeoutMs;
-  const dispatched = new Set();
-  for (;;) {
+  async function observe() {
+    if (checkPull) {
+      const pulls = readApi(cwd, `repos/${repo}/pulls?head=${encodeURIComponent(repo.split('/')[0] + ':' + branch)}&base=main&state=open&per_page=100`);
+      if (pulls === undefined) return 'pending';
+      if (!Array.isArray(pulls) || pulls.length > 1) throw Error('Ambiguous pull-request inventory');
+      if (!pulls.length) {
+        const result = spawnSync('gh', ['pr', 'create', '--repo', repo, '--base', 'main', '--head', branch,
+          '--title', read('git', ['log', '-1', '--format=%s'], cwd), '--body', 'Изменение проходит общую очередь интеграции и проверки exact SHA.'], {cwd, stdio: 'inherit'});
+        if (result.error || result.status !== 0) throw Error('Could not create exact source PR');
+      }
+      checkPull = false;
+    }
     let pending = false;
     for (const requirement of requirements) {
-      const all = await pages(cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}`, 'workflow_runs');
+      const all = pages(readApi, cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}`, 'workflow_runs');
+      if (all === undefined) return 'pending';
       const matching = all.flatMap(page => page.workflow_runs).filter(run => run.head_sha === sha && run.event === event)
         .sort((a, b) => b.id - a.id);
       if (!matching.length && prepare && dispatch && !dispatched.has(requirement.file)) {
@@ -84,20 +131,23 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
         dispatched.add(requirement.file);
       }
       if (!matching.length || matching[0].status !== 'completed') { pending = true; continue; }
-      const run = api(cwd, `repos/${repo}/actions/runs/${matching[0].id}`);
+      const run = readApi(cwd, `repos/${repo}/actions/runs/${matching[0].id}`);
+      if (run === undefined) return 'pending';
       if (run.repository?.full_name !== repo || run.head_sha !== sha || run.event !== event
         || run.path !== `.github/workflows/${requirement.file}` || run.conclusion !== 'success' || run.status !== 'completed') throw Error(`Exact PR gate failed: ${requirement.file}`);
-      const jobsPages = await pages(cwd, `repos/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
+      const jobsPages = pages(readApi, cwd, `repos/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
+      if (jobsPages === undefined) return 'pending';
       validateJobs(run, jobsPages, requirement.jobs);
       await validate?.({run, jobsPages, requirement});
-      const current = api(cwd, `repos/${repo}/actions/runs/${run.id}`);
+      const current = readApi(cwd, `repos/${repo}/actions/runs/${run.id}`);
+      if (current === undefined) return 'pending';
       if (current.run_attempt !== run.run_attempt || current.status !== 'completed' || current.conclusion !== 'success') throw Error('Hosted attempt changed while verifying');
     }
-    if (!pending) return;
-    if (!prepare || Date.now() >= deadline) throw Error('Exact hosted PR gate is incomplete; source retained');
-    console.log(`Waiting for exact hosted PR gate: ${sha}`);
-    await delay(pollMs);
+    return pending ? 'pending' : 'ready';
   }
+  await waitForCi({observe, timeoutMs: prepare ? timeoutMs : 0, pollMs,
+    onPending: () => console.log(`Waiting for exact hosted PR gate: ${sha}`),
+    timeoutMessage: 'Exact hosted PR gate is incomplete; source retained'});
 }
 
 /** Runtime policy stays in its canonical repository, outside this package.
