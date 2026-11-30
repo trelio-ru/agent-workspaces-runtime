@@ -1209,9 +1209,21 @@ test("native Codex calls record one outcome through the real reporter, including
   const reporter = createAgentDiagnosticReporter({ origin: "https://fixture.invalid", journal: null, delayMs: 60000,
     send: async (_origin, samples) => { batches.push(...structuredClone(samples)); } });
   const native = { content: [], structuredContent: { code: "ACCESS_DENIED", message: "PRIVATE_NATIVE" }, isError: true };
+  const local = { content: [], structuredContent: { code: "MCP_LOCAL_CONTEXT_REQUIRED", providerSelection: {
+    automatic: true, provider: "local_company_context", server: "trelio-remote-skills",
+    tool: "continue_trelio_local_action", nativeTool: "get_task",
+  } } };
+  const textOnly = { content: [{ type: "text", text: "PRIVATE_INPUT" }], isError: true,
+    _meta: { "trelio/diagnosticCode": "INVALID_INPUT", "private/method": "PRIVATE_META" } };
+  const untrustedMeta = { ...textOnly, _meta: { "trelio/diagnosticCode": "PRIVATE_UNREVIEWED_CODE" } };
+  const invalidRoute = { ...local, structuredContent: { ...local.structuredContent,
+    providerSelection: { ...local.structuredContent.providerSelection, nativeTool: "another_tool" } } };
+  const names = ["get_task", "search", "get_task_review_context", "get_task_instruction_page", "get_agent_instructions", "get_agent_skill"];
+  const nativeResponses = { get_task: local, search: native, get_task_instruction_page: textOnly,
+    get_agent_instructions: untrustedMeta, get_agent_skill: invalidRoute };
   const handler = createCodexMcpHandler({ connect: () => ({
-    listTools: async () => ["get_task", "search", "get_task_review_context"].map(name => ({ name })),
-    call: async (name) => { dispatched.push(name); return name === "search" ? native : { content: [] }; },
+    listTools: async () => names.map(name => ({ name })),
+    call: async name => { dispatched.push(name); return nativeResponses[name]; },
   }), prepare: async ({ input, toolName }) => {
     if (toolName.endsWith("get_task_review_context")) throw new TrelioApiError(403, "PRIVATE_ERROR", null, "ACCESS_DENIED");
     return input;
@@ -1219,21 +1231,25 @@ test("native Codex calls record one outcome through the real reporter, including
   const options = { clientInfo, recordDiagnostic: reporter.record };
   try {
     await handler(frame("initialize"), options); await handler(frame("tools/list"), options);
-    const results = await Promise.all(["get_task", "search", "get_task_review_context"].map(name => handler(frame("tools/call", {
+    const results = await Promise.all(names.map(name => handler(frame("tools/call", {
       name, arguments: { companySlug: "PRIVATE_SCOPE" }, _meta: meta("gpt-6.1-sol", "high"),
     }), options)));
+    assert.equal(results[0].result, local);
     assert.equal(results[1].result, native);
-    assert.deepEqual(dispatched.sort(), ["get_task", "search"]);
+    assert.equal(results[3].result, textOnly);
+    assert.deepEqual(dispatched.sort(), Object.keys(nativeResponses).sort());
     await reporter.flush();
     assert.deepEqual(batches.map(sample => [sample.tool, sample.outcomes[0].code, sample.outcomes[0].count]).sort(), [
-      ["get_task", "OK", 1], ["get_task_review_context", "ACCESS_DENIED", 1], ["search", "ACCESS_DENIED", 1],
+      ["get_agent_instructions", "MCP_TOOL_ERROR", 1], ["get_agent_skill", "OK", 1],
+      ["get_task", "ROUTED", 1], ["get_task_instruction_page", "INVALID_INPUT", 1],
+      ["get_task_review_context", "ACCESS_DENIED", 1], ["search", "ACCESS_DENIED", 1],
     ]);
     assert.doesNotMatch(JSON.stringify(batches), /PRIVATE/);
     // Telemetry failures are isolated from the native result and do not retry it.
     assert.equal((await handler(frame("tools/call", { name: "search", arguments: {} }), {
       clientInfo, recordDiagnostic: () => { throw Error("collector down"); },
     })).result, native);
-    assert.equal(dispatched.length, 3);
+    assert.equal(dispatched.length, 6);
   } finally { reporter.close(); }
 });
 

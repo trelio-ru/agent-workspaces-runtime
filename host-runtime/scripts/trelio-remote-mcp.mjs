@@ -24,7 +24,7 @@ import { withPrivateProcessSession, TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutErro
 import { BROWSER_FILL_CALL_BUDGET_MS } from "./trelio-secret-browser-native.mjs";
 import { RuntimeProofPreparationError } from "./trelio-runtime-proof-preparation.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_MINIMUM_HOST_VERSION, appendSkillConnectionHints } from "./trelio-skill-accounts.mjs";
-import { bridgeHttpDiagnosticCode, projectRuntimeAdmissionFailure } from "./trelio-bridge-http-diagnostics.mjs";
+import { bridgeHttpDiagnosticCode, nativeMcpDiagnosticCode, projectRuntimeAdmissionFailure } from "./trelio-bridge-http-diagnostics.mjs";
 import { LOCAL_PROPOSAL_FILES } from "./trelio-proposal-local-files.mjs";
 import { visualMcpResult } from './trelio-visual-result.mjs';
 import {
@@ -9531,7 +9531,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
     const observeStartupStage = startupStage ? name => {
       if (codexStartupStages.has(name)) startupStage = name;
     } : undefined;
-    let failureCode;
+    let diagnosticCode;
     let diagnosticName = message.params?.name;
     let diagnosticArguments = message.params?.arguments;
     const reply = result => {
@@ -9542,7 +9542,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       // Native structured codes are projected through the closed catalogue by
       // the reporter; never inspect human text, App payload or provider output.
       if (message.method === "tools/call") {
-        let code = result?.isError === true ? failureCode ?? result.structuredContent?.code ?? "MCP_TOOL_ERROR" : "OK";
+        let code = diagnosticCode ?? (result?.isError === true ? result.structuredContent?.code ?? "MCP_TOOL_ERROR" : "OK");
         if (["MCP_LOCAL_CONTEXT_REQUIRED", "MCP_LOCAL_BRIDGE_REQUIRED"].includes(code)) code = "ROUTED";
         // Let the reporter project unsupported codes AND retain its existing
         // unknown_code loss signal. Pre-projecting to UNKNOWN here would hide
@@ -9738,6 +9738,10 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           }
         }
         const result = await connection.call(name, args, callSignal, isCodex ? undefined : requestClient);
+        // Observe the native envelope before client adaptation. This records
+        // handoffs without dispatching them and retains reviewed text-only
+        // codes without interpreting the tool's visible content.
+        diagnosticCode = nativeMcpDiagnosticCode(result, name);
         if (!isCodex) return result;
         const admission = readNativeRuntimeAdmissionError(result);
         const missingObservation = !args.runtimeSessionProof && admission?.reason === "missing";
@@ -9746,7 +9750,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         if (missingObservation && pairingRequired) throw pairingRequired;
         // Diagnostics aggregate the same wire code across client versions.
         // Only the model-facing error is projected for the new route.
-        if (!missingObservation) failureCode = LEGACY_RUNTIME_ADMISSION_CODE;
+        diagnosticCode = LEGACY_RUNTIME_ADMISSION_CODE;
         // Match upstream's omitted structured error when a success-only
         // output schema would otherwise make the client reject this result.
         return { ...buildTextResult(details),
@@ -9759,7 +9763,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       // removes structuredContent to honor an upstream success-only schema.
       // The reporter still projects this code through its closed vocabulary;
       // neither text parsing nor a second observation is needed.
-      failureCode = error instanceof TrelioApiError ? bridgeHttpDiagnosticCode(error.statusCode, error.code)
+      diagnosticCode = error instanceof TrelioApiError ? bridgeHttpDiagnosticCode(error.statusCode, error.code)
         : error instanceof TrelioCallTimeoutError ? "REMOTE_MCP_TRELIO_TIMEOUT" : safeErrorPayload(error).code;
       if (message.method === "tools/call" && error instanceof CodexCatalogUnavailableError) {
         const result = buildTextResult(codexCatalogFailureResult(error, isCodex));

@@ -22,6 +22,26 @@ export const bridgeHttpDiagnosticCode = (status, backendCode) =>
     : (exactStatusBuckets.get(status)
       ?? (isHttpFailure(status) && status >= 500 ? serverFailureBucket : otherFailureBucket));
 
+// Only called on a result from the authenticated native Trelio connection.
+// A successful local continuation is a routing outcome. Check the canonical
+// descriptor so a route-shaped domain value cannot enter this bucket.
+export const nativeMcpDiagnosticCode = (result, nativeTool) => {
+  const code = result?.structuredContent?.code;
+  const route = result?.structuredContent?.providerSelection;
+  if (route?.automatic === true && route.nativeTool === nativeTool && route.server === "trelio-remote-skills"
+    && (code === "MCP_LOCAL_CONTEXT_REQUIRED" && route.provider === "local_company_context"
+        && route.tool === "continue_trelio_local_action"
+      || code === "MCP_LOCAL_BRIDGE_REQUIRED" && route.provider === "local_agent_workspace_bridge"
+        && ["continue_trelio_local_action", "continue_trelio_workspace_action"].includes(route.tool))) {
+    return "ROUTED";
+  }
+  if (result?.isError !== true) return "OK";
+  const metadataCode = result._meta?.["trelio/diagnosticCode"];
+  // Older servers omit this field. Never guess from prose or forward an
+  // arbitrary metadata value. Structured codes keep their normal negotiation.
+  return code ?? (knownCodes.has(metadataCode) ? metadataCode : "MCP_TOOL_ERROR");
+};
+
 // Admission has several independent clocks: proof, runtime, bridge and source
 // grant. Preserve only the backend's closed diagnosis, never the session/proof
 // envelope. Keeping the projector shared also makes child and in-process errors

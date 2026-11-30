@@ -2964,6 +2964,13 @@ unknown. Raw fields/values/prose не попадают в telemetry; mutation re
 
 ### Закрытые runtime diagnostic details v1
 
+Native MCP telemetry учитывает server-selected local continuation как
+ROUTED, включая успешный envelope. Для text-only отказа из authenticated
+Trelio connection она принимает закрытый код из
+`_meta["trelio/diagnosticCode"]`. Со старым сервером без marker сохраняется
+MCP_TOOL_ERROR. Model text, provider output и App payload не разбираются.
+Код и descriptor для telemetry не меняют решение о выполнении или повторе.
+
 Канонический словарь `trelio-agent-diagnostics-contract.json.detailEvidence`
 синхронизируется с backend `agent-diagnostics/contract.json`. При capability
 `detailEvidenceVersion=1` optional row `details` содержат исходные четыре

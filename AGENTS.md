@@ -1944,6 +1944,8 @@ Exact legacy template bytes для распознавания при мигра�
 - Additive diagnostic kinds are negotiated independently from detailEvidenceVersion;
   preserve frozen UUID/counters and never derive retry authority from evidence.
   Codex wizard capability diagnostics come from its typed local guard.
+  Native MCP counts successful local continuations as ROUTED and reads the
+  closed diagnostic marker from authenticated text-only backend refusals.
   See [closed diagnostics](docs/agent-workspace-runtime.md#closed-runtime-diagnostic-details).
 
 - [Signed skill resolve](docs/agent-workspace-runtime.md#signed-skill-resolution)
