@@ -4,7 +4,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { installCodexStandaloneMcp, installDeepseekBundle } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { installCodexStandaloneMcp, installDeepseekBundle, readCodexPluginUpdateInventory,
+  verifyCodexStandaloneMigration } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { pluginDirectory } from "./test-layout.mjs";
 import { DEEPSEEK_HARNESS_VERSION_RANGE, DEEPSEEK_HARNESS_QUALIFIED_VERSION } from "../host-runtime/scripts/trelio-component-versions.mjs";
 
@@ -45,6 +46,44 @@ test("Codex installs only a persistent signed-runtime launcher and preserves his
   await fs.appendFile(path.join(scripts, loaderName), "// user edit\n");
   await assert.rejects(installCodexStandaloneMcp(options), /TRELIO_CODEX_SHELL_CHANGED/u);
   assert.equal(await fs.readFile(configPath, "utf8"), configured);
+});
+
+test("Codex migration qualifies the official bundled marketplace without changing updater acceptance", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-codex-marketplace-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const marketplace = "trelio-plugins", name = "trelio-agent-workspaces";
+  const root = path.join(directory, "marketplace");
+  const codexHome = path.join(directory, "codex");
+  const manifest = JSON.parse(await fs.readFile(path.join(pluginDirectory, ".codex-plugin/plugin.json"), "utf8"));
+  const installedManifest = path.join(codexHome, "plugins/cache", marketplace, name, manifest.version, ".codex-plugin/plugin.json");
+  await fs.mkdir(path.dirname(installedManifest), { recursive: true });
+  await fs.writeFile(installedManifest, JSON.stringify(manifest));
+  const marketplaceManifest = path.join(root, ".agents/plugins/marketplace.json");
+  await fs.mkdir(path.dirname(marketplaceManifest), { recursive: true });
+  const setPath = bundledPath => fs.writeFile(marketplaceManifest, JSON.stringify({ name: marketplace,
+    plugins: [{ name, source: { source: "local", path: bundledPath } }] }));
+  await setPath("./plugins/trelio-agent-workspaces");
+  const official = { sourceType: "git", source: "https://github.com/trelio-ru/agent-workspaces.git" };
+  let marketplaceSource = official;
+  const execFileCommand = async (_command, args) => {
+    if (args[1] === "marketplace" && args[2] === "list") {
+      return { stdout: JSON.stringify({ marketplaces: [{ name: marketplace, root, marketplaceSource }] }) };
+    }
+    assert.deepEqual(args, ["plugin", "list", "--marketplace", marketplace, "--json"]);
+    return { stdout: JSON.stringify({ installed: [{ pluginId: `${name}@${marketplace}`,
+      version: manifest.version, installed: true, enabled: true }] }) };
+  };
+  const options = { environment: { CODEX_HOME: codexHome }, execFileCommand };
+  assert.equal(await verifyCodexStandaloneMigration(options), true);
+  await assert.rejects(readCodexPluginUpdateInventory(options), /Invalid immutable plugin source/u);
+  await setPath("./foreign-plugin");
+  await assert.rejects(verifyCodexStandaloneMigration(options), /Invalid immutable plugin source/u);
+  await setPath("./plugins/trelio-agent-workspaces");
+  marketplaceSource = { sourceType: "local", source: root };
+  await assert.rejects(verifyCodexStandaloneMigration(options), /официального Git marketplace/u);
+  marketplaceSource = official;
+  await fs.writeFile(installedManifest, JSON.stringify({ ...manifest, mcpServers: {} }));
+  assert.equal(await verifyCodexStandaloneMigration(options), false);
 });
 
 test("native bundle is immutable, uses signed selection and never edits a Harness profile", async t => {

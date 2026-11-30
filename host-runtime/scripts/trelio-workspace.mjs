@@ -4248,9 +4248,12 @@ export const readAssistantPluginLatestVersion=async({signal,fetchResponse=fetch}
  * enumerate cache versions or accept a model-selected Git URL/ref/path. */
 export const readCodexPluginUpdateInventory = async ({profile = "human",
   execFileCommand = execFileAsync, environment = process.env, filesystem = fs,
-  receipt = null, retentionDirectory,allowMissingMarketplace=false} = {}) => {
+  receipt = null, retentionDirectory,allowMissingMarketplace=false, standaloneMigration = false} = {}) => {
   const selected = codexRetentionProfile(profile);
   if(typeof allowMissingMarketplace!=='boolean'||allowMissingMarketplace&&profile!=='assistant')throw new Error('Invalid native absence selection.');
+  if (typeof standaloneMigration !== "boolean" || standaloneMigration && profile !== "human") {
+    throw new Error("Invalid standalone Codex migration profile.");
+  }
   try{await assertOfficialCodexMarketplace({execFileCommand, environment, profile});}
   catch(error){
     // Only a COMPLETE native empty catalogue and the owner's explicit enabled
@@ -4269,7 +4272,19 @@ export const readCodexPluginUpdateInventory = async ({profile = "human",
   if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > 256 * 1024)
     throw new Error("Unsafe marketplace manifest.");
   const manifest = JSON.parse(await filesystem.readFile(manifestPath, "utf8"));
-  const sourceVersion=codexMarketplaceSourceVersion(manifest,profile);
+  const entries = standaloneMigration && manifest?.name === selected.marketplace && Array.isArray(manifest.plugins)
+    ? manifest.plugins.filter(row => row?.name === selected.name) : null;
+  const source = entries?.length === 1 ? entries[0].source : null;
+  const marketplaceSource = matches[0].marketplaceSource;
+  // The official Git marketplace now bundles the human plugin inside its own
+  // checkout. Migration only qualifies the already installed copy, so there is
+  // no plugin distribution ref to resolve. The updater still requires its
+  // immutable ref; a local marketplace or a different relative path is refused.
+  const bundledForMigration = marketplaceSource?.sourceType === "git"
+    && marketplaceSource.source === selected.repository
+    && source?.source === "local" && source.path === "./plugins/trelio-agent-workspaces"
+    && Object.keys(source).sort().join(",") === "path,source";
+  const sourceVersion = bundledForMigration ? null : codexMarketplaceSourceVersion(manifest, profile);
   const hookProfile = profile === "humanHooks" || profile === "assistantHooks";
   const listing = await runCodexJsonCommand(["plugin", "list", "--marketplace", selected.marketplace, "--json"], {execFileCommand, environment});
   if (!Array.isArray(listing.installed)) throw new Error("Invalid plugin inventory.");
@@ -22074,8 +22089,8 @@ const codexStandaloneDiagnosticCommand = ({ configPath, nodePath, loaderPath }) 
   return { command: nodePath, args, shellCommand: prefix + [nodePath, ...args].map(quote).join(" ") };
 };
 
-const verifyCodexStandaloneMigration = async () => {
-  const inventory = await readCodexPluginUpdateInventory();
+export const verifyCodexStandaloneMigration = async ({ environment, execFileCommand } = {}) => {
+  const inventory = await readCodexPluginUpdateInventory({ environment, execFileCommand, standaloneMigration: true });
   if (inventory.state !== "installed") return false;
   const { value } = await readDiagnosticJsonFile(path.join(inventory.installedPath, ".codex-plugin", "plugin.json"));
   // A pre-native plugin can have different history namespaces and depends on

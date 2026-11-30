@@ -1839,6 +1839,8 @@ Exact legacy template bytes для распознавания при мигра�
   [Контракт](docs/agent-workspace-runtime.md#codex-catalog-recovery).
 - Plugin shell и host runtime имеют независимые release histories и versions.
   Изменение runtime само по себе не требует plugin release.
+  Переход на standalone MCP принимает bundled main entry только из официального
+  Git marketplace и сверяет уже установленный native профиль.
 - Встроенный OAuth/MCP к фиксированному `https://trelio.ru` использует ответ
   системного DNS, включая VPN Fake IP, и проверяет TLS для исходного hostname.
   Remote MCP из декларации навыка сохраняет проверку публичных адресов.
