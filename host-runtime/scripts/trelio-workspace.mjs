@@ -105,7 +105,8 @@ import {
 } from "./trelio-git.mjs";
 import {
   buildMultiToolExtensionSource, ensureWorkingFolderGitIgnore, readManagedBinding,
-  readMultiToolExtensionScope, multiToolSkillCallDigest, MULTITOOL_SKILL_RECEIPT_ID, MULTITOOL_SKILL_RECEIPT_TTL_MS,
+  readMultiToolExtensionScope, isMultiToolProjectDirectory, multiToolSkillCallDigest,
+  MULTITOOL_SKILL_RECEIPT_ID, MULTITOOL_SKILL_RECEIPT_TTL_MS,
 } from "./trelio-folder-onboarding.mjs";
 import { SecretBrowserFillError } from "./trelio-secret-browser.mjs";
 import {
@@ -432,8 +433,7 @@ export async function consumeMultiToolSkillCallReceipt(receipt, input, {
       || !/^[a-f0-9]{64}$/u.test(owner ?? "") || digest !== multiToolSkillCallDigest(receipt, input)
       || chatOpen !== Boolean(chat)) return null;
     if (chatOpen && (!/^ses_[A-Za-z0-9]{1,87}$/u.test(chat.sessionId ?? "")
-      || typeof chat.directory !== "string" || !chat.directory.startsWith("/") || chat.directory.length > 4096
-      || /[\u0000-\u001f\u007f]/u.test(chat.directory) || !chat.scope?.companySlug)) return null;
+      || !isMultiToolProjectDirectory(chat.directory) || !chat.scope?.companySlug)) return null;
     await fs.unlink(file);
     return chatOpen ? chat : owner;
   } catch {
@@ -22092,7 +22092,7 @@ export const installCodexStandaloneMcp = async ({
   });
 };
 
-/** MultiTool uses a local stdio command in its macOS MCP configuration.
+/** MultiTool uses a local stdio command in its MCP configuration.
  * Stage an immutable signed-loader bootstrap and return the one entry for the
  * client to import. Existing MCP and app settings stay in the client's hands.
  */
@@ -22100,10 +22100,11 @@ export const prepareMultiToolInstallation = async ({
   pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = resolveWorkspaceBridgeConfigDirectory(),
   homeDirectory = os.homedir(),
+  environment = process.env,
   nodePath = process.execPath,
   platform = process.platform,
 } = {}) => {
-  if (platform !== "darwin") throw new Error("TRELIO_MULTITOOL_MACOS_REQUIRED");
+  if (platform !== "darwin" && platform !== "win32") throw new Error("TRELIO_MULTITOOL_PLATFORM_UNSUPPORTED");
   if (!pluginRoot || ![pluginRoot, nodePath, homeDirectory].every(value => (
     typeof value === "string" && path.isAbsolute(value) && !value.includes("\0")
   ))) throw new Error("TRELIO_MULTITOOL_PLUGIN_ROOT_REQUIRED");
@@ -22131,9 +22132,22 @@ export const prepareMultiToolInstallation = async ({
   await fs.writeFile(bootstrap, source, { flag: "wx", mode: 0o600 });
   await assertPrivatePathKind(bootstrap, "file");
 
+  // MultiTool normally uses the user's .config even on Windows. The desktop
+  // app uses its LocalAppData config root after a recorded relocation, and
+  // an explicit XDG_CONFIG_HOME takes precedence over that marker.
+  const xdgConfigHome = environment.XDG_CONFIG_HOME;
+  let configurationRoot = path.join(homeDirectory, ".config");
+  if (xdgConfigHome && path.isAbsolute(xdgConfigHome)) {
+    configurationRoot = xdgConfigHome;
+  } else if (platform === "win32") {
+    const localAppData = environment.LOCALAPPDATA || path.join(homeDirectory, "AppData", "Local");
+    const relocated = path.join(localAppData, "gigatool", "config");
+    const marker = await fs.stat(path.join(relocated, ".moved-from-home.json")).catch(() => null);
+    if (marker) configurationRoot = relocated;
+  }
   return {
     bundleDirectory,
-    configurationPath: path.join(homeDirectory, ".config", "gigatool", "opencode.json"),
+    configurationPath: path.join(configurationRoot, "gigatool", "opencode.json"),
     serverName: "trelio",
     mcpServer: { type: "local", command: [nodePath, bootstrap], enabled: true },
     installedInMultiTool: false,
@@ -22148,10 +22162,11 @@ export const prepareMimoDesktopInstallation = async ({
   pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = resolveWorkspaceBridgeConfigDirectory(),
   homeDirectory = os.homedir(),
+  environment = process.env,
   nodePath = process.execPath,
   platform = process.platform,
 } = {}) => {
-  if (platform !== "darwin") throw new Error("TRELIO_MIMO_MACOS_REQUIRED");
+  if (platform !== "darwin" && platform !== "win32") throw new Error("TRELIO_MIMO_PLATFORM_UNSUPPORTED");
   if (![pluginRoot, homeDirectory, nodePath].every(value => (
     typeof value === "string" && path.isAbsolute(value) && !value.includes("\0")
   ))) throw new Error("TRELIO_MIMO_PLUGIN_ROOT_REQUIRED");
@@ -22183,17 +22198,35 @@ export const prepareMimoDesktopInstallation = async ({
   try {
     const staged = path.join(staging, "bootstrap.mjs");
     await fs.writeFile(staged, source, { flag: "wx", mode: 0o600 });
+    // On Windows a hard link retains the source file's ACL. Prepare it
+    // before publication so a concurrent installer never sees a loose ACL.
+    await assertPrivatePathKind(staged, "file");
     try { await fs.link(staged, bootstrap); }
-    catch (error) { if (error.code !== "EEXIST") throw error; }
-    await assertPrivatePathKind(bootstrap, "file");
+    catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      await assertPrivatePathKind(bootstrap, "file");
+    }
     if (await fs.readFile(bootstrap, "utf8") !== source) throw new Error("TRELIO_MIMO_BUNDLE_CHANGED");
   } finally {
     await fs.rm(staging, { recursive: true, force: true });
   }
   const server = lane => ({ type: "local", command: [nodePath, bootstrap, lane], enabled: true, timeout: 360_000 });
+  const { MIMOCODE_HOME: mimoHome, XDG_CONFIG_HOME: xdgConfigHome } = environment;
+  // Match the desktop config menu's search order. In particular, adding a
+  // fresh JSONC file must not shadow the user's already active JSON settings.
+  const configurationRoot = mimoHome && path.isAbsolute(mimoHome) ? path.join(mimoHome, "config")
+    : path.join(xdgConfigHome && path.isAbsolute(xdgConfigHome) ? xdgConfigHome : path.join(homeDirectory, ".config"), "mimocode");
+  const configurationFiles = ["mimocode.jsonc", "mimocode.json", "config.json"].map(name => path.join(configurationRoot, name));
+  let configurationPath = configurationFiles[0];
+  for (const candidate of configurationFiles) {
+    if ((await fs.stat(candidate).catch(() => null))?.isFile()) {
+      configurationPath = candidate;
+      break;
+    }
+  }
   return {
     bundleDirectory,
-    configurationPath: path.join(homeDirectory, ".config", "mimocode", "mimocode.jsonc"),
+    configurationPath,
     mcpServers: { trelio: server("remote"), "trelio-remote-skills": server("local") },
     installedInMimoDesktop: false,
   };
@@ -22579,7 +22612,7 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
       const receiptDirectory = multiToolSkillReceiptDirectory();
       await ensurePrivateDirectory(receiptDirectory);
       await pruneMultiToolSkillCallReceipts(receiptDirectory).catch(() => {});
-      const source = buildMultiToolExtensionSource(receiptDirectory, await fs.realpath(options.folder));
+      const source = buildMultiToolExtensionSource(await fs.realpath(receiptDirectory), await fs.realpath(options.folder));
       process.stdout.write(`${JSON.stringify({ schemaVersion: 1, scope, source })}\n`);
     } else {
       throw new Error("Команда multitool поддерживает install и extension --folder <папка>.");

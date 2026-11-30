@@ -526,14 +526,25 @@ export function multiToolSkillCallDigest(receipt, input) {
   return createHash("sha256").update(receipt).update("\0").update(canonical).digest("hex");
 }
 
+export function isMultiToolProjectDirectory(value, platform = process.platform) {
+  // Match the native launch-folder API. A Windows client must supply a drive
+  // letter so '/folder' cannot silently resolve against the current drive.
+  return typeof value === "string" && value.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(value)
+    && (platform === "win32" ? /^[A-Za-z]:[\\/].+/u : /^\/.+/u).test(value);
+}
+
 async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, chat) {
   if (typeof sessionID !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionID)) {
     throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED");
   }
-  // The signed loader creates this private directory. Recheck before writing
-  // so another user's path or a symlink cannot receive a live receipt.
+  // The signed loader supplies a canonical directory with owner-only access.
+  // On Windows newly created files inherit its DACL. The extension cannot
+  // use POSIX uid/mode there, so recheck the pinned path before creating a
+  // receipt. The MCP consumer revalidates the private directory and file.
   const stat = await fs.lstat(directory);
-  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700) {
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform === "win32"
+    ? await fs.realpath(directory) !== directory
+    : stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o700)) {
     throw new Error("TRELIO_MULTITOOL_CHAT_STORAGE_UNSAFE");
   }
   const receipt = randomUUID();
@@ -552,8 +563,7 @@ async function attestMultiToolChatOpen(directory, folder, session, sessionID, sc
   // The desktop SDK owns both values; neither the model nor the Run checkout
   // chooses a directory to open in the user's browser.
   if (session?.id !== sessionID || session.parentID || !/^ses_[A-Za-z0-9]{1,87}$/u.test(sessionID)
-    || typeof session.directory !== "string" || !session.directory.startsWith("/") || session.directory.length > 4096
-    || /[\u0000-\u001f\u007f]/u.test(session.directory) || await fs.realpath(session.directory) !== folder) return null;
+    || !isMultiToolProjectDirectory(session.directory) || await fs.realpath(session.directory) !== folder) return null;
   return issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, {
     sessionId: sessionID, directory: session.directory, scope,
   });
@@ -571,7 +581,7 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder) {
     `const MULTITOOL_CHAT_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_CHAT_RECEIPT_FIELD)};`,
     `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
     ...[multiToolScopeMatches, readMultiToolScopeContinuation, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
-      issueMultiToolSkillCallReceipt, attestMultiToolChatOpen, createTrelioMultiToolExtension].map(definition => definition.toString()),
+      isMultiToolProjectDirectory, issueMultiToolSkillCallReceipt, attestMultiToolChatOpen, createTrelioMultiToolExtension].map(definition => definition.toString()),
     `export { createSignedExtension as createTrelioMultiToolExtension };`,
     `function createSignedExtension(context, scope) {
       return createTrelioMultiToolExtension(context, scope,

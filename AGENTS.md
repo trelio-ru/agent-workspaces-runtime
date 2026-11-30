@@ -2382,9 +2382,11 @@ only. Keep complete authority and local continuations in text delivery.
 MiMo uses canonical local tool names in returned routes and wrong-server
 recovery; Kimi's short aliases belong to Kimi only.
 [MultiTool](docs/agent-workspace-runtime.md#мультитул) uses the same signed loader
-and an independent OAuth/bridge namespace. The macOS installer returns one
-config entry. Explicit folder setup adds the stable project extension adapter
-after the binding, with CAS and no replacement of unfamiliar files. The adapter
+and an independent OAuth/bridge namespace. The Windows/macOS installer
+returns one config entry. MiMo returns two entries on the same platforms.
+Windows bootstraps and MultiTool receipt storage use the existing private ACL
+path, and native launch folders require a drive-qualified absolute path.
+Explicit folder setup adds the stable project extension adapter after the binding, with CAS and no replacement of unfamiliar files. The adapter
 loads only the selected signed module and exact managed scope. The extension
 uses MultiTool's original MCP and enforces first-read tool ordering in a fresh
 top-level chat. The original native rules read completes its exact encrypted

@@ -25,7 +25,7 @@ import {
 import { handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createKimiLocalMcpHandler, createKimiMcpHandler, createMultiToolConnection,
   handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt, ensurePrivateDirectory } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { browserExecutionDirectory } from "../host-runtime/scripts/trelio-browser-session.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -174,7 +174,12 @@ test("MultiTool adds the stable loader to an already bound folder and loads a ne
   const exactFolder = await fs.realpath(root);
   const writeArtifact = (version) => fs.writeFile(loader, [
     "import assert from 'node:assert/strict';",
-    `assert.deepEqual(process.argv.slice(2), ${JSON.stringify(["bridge", "multitool", "extension", "--folder", exactFolder])});`,
+    "import { realpath } from 'node:fs/promises';",
+    `assert.deepEqual(process.argv.slice(2, 6), ${JSON.stringify(["bridge", "multitool", "extension", "--folder"])});`,
+    // Windows can put a short 8.3 profile path in TEMP. The signed entry
+    // resolves both spellings to the same folder before reading its binding.
+    `assert.equal(await realpath(process.argv[6]), ${JSON.stringify(exactFolder)});`,
+    "assert.equal(process.argv.length, 7);",
     `console.log(JSON.stringify({ schemaVersion: 1, scope: { companySlug: 'test-company' },
       source: 'export const createTrelioMultiToolExtension = () => ({ version: ${version} });' }));`,
   ].join("\n"));
@@ -238,10 +243,9 @@ test("MultiTool extension gates the first tool until the exact encrypted project
   await before({ ...read, tool: "task" }, { args: {} });
 });
 
-test("MultiTool takes the exact native session and directory through a private, one-use Run-open receipt", {
-  skip: process.platform === "win32",
-}, async () => {
-  const receiptDirectory = await makeRoot();
+test("MultiTool takes the exact native session and directory through a private, one-use Run-open receipt", async () => {
+  const receiptDirectory = await fs.realpath(await makeRoot());
+  await ensurePrivateDirectory(receiptDirectory);
   const directory = await fs.realpath(await makeRoot());
   const materialized = await makeRoot();
   const workspaceDirectory = path.join(materialized, "workspace");
@@ -300,9 +304,11 @@ test("MultiTool takes the exact native session and directory through a private, 
   assert.equal(navigation.length, 1);
 });
 
-test("MultiTool's packaged hook binds direct and discovery skill calls to the native chat", { skip: process.platform === "win32" }, async () => {
-  const directory = await makeRoot();
-  const source = buildMultiToolExtensionSource(directory, "/fixture/multitool");
+test("MultiTool's packaged hook binds direct and discovery skill calls to the native chat", async () => {
+  const directory = await fs.realpath(await makeRoot());
+  await ensurePrivateDirectory(directory);
+  const folder = path.join(directory, "private projects", "multitool");
+  const source = buildMultiToolExtensionSource(directory, folder);
   const url = "data:text/javascript;base64," + Buffer.from(source, "utf8").toString("base64");
   const { createTrelioMultiToolExtension: factory } = await import(url);
   const before = factory({}, { companySlug: "fixture" })["tool.execute.before"];
@@ -351,7 +357,7 @@ test("MultiTool's packaged hook binds direct and discovery skill calls to the na
     params: { name: method, arguments: args } })).result;
   const [a, b] = await Promise.all([attest("ses_alpha"), attest("ses_beta", true)]);
   const serialized = await fs.readFile(path.join(directory, a.receipt), "utf8");
-  assert.doesNotMatch(serialized, /private query|ses_alpha|fixture\/multitool/u);
+  assert.doesNotMatch(serialized, /private query|ses_alpha|private projects/u);
   const forged = structuredClone(a);
   forged.args.parameters.browserText += " changed";
   assert.equal((await call(forged)).structuredContent.code, "TRELIO_MULTITOOL_CHAT_BINDING_INVALID");

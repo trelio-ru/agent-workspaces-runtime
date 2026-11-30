@@ -30,9 +30,7 @@ import {ASSISTANT_WORKSPACE_DRAFT_TOOLS} from '../host-runtime/scripts/trelio-as
 const id = "11111111-1111-4111-8111-111111111111";
 const snapshot = { conversationId: id, title: "Старое название", expectedStateHash: "a".repeat(64) };
 
-test("MultiTool registers the exact managed project before the browser step and retains it after expiry", {
-  skip: process.platform === "win32",
-}, async t => {
+test("MultiTool registers the exact managed project before the browser step and retains it after expiry", async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "multitool-first-setup-")));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, ".gigatool", "plugins"), { recursive: true });
@@ -60,6 +58,9 @@ test("MultiTool registers the exact managed project before the browser step and 
     },
   };
   const origin = "https://trelio.ru";
+  const foreignPath = process.platform === "win32" ? "/same-drive/relative" : "C:\\Work\\Project";
+  await assert.rejects(confirmMultiToolBrowser(origin, { ...args, folderPath: foreignPath }, dependencies),
+    { code: "DESKTOP_BROWSER_CONFIRMATION_INVALID" });
   await assert.rejects(confirmMultiToolBrowser(origin, { ...args, projectSlug: "wrong" }, dependencies),
     { code: "DESKTOP_BROWSER_FOLDER_UNAVAILABLE" });
   assert.deepEqual(events, []);

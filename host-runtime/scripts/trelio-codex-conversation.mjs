@@ -616,7 +616,7 @@ const safeConnectionName = value => typeof value === "string" && value.trim().le
 
 // Windows accepts "/folder" as drive-relative in path.resolve. A project
 // reported by another environment must never turn into a path on our drive.
-const safeCodexProjectPath = value => safeFolderPath(value)
+const safeDesktopProjectPath = value => safeFolderPath(value)
   && (process.platform !== "win32" || /^[A-Za-z]:[\\/]/u.test(value));
 
 const safeCodexProjectId = value => typeof value === "string" && value.length > 0
@@ -624,20 +624,20 @@ const safeCodexProjectId = value => typeof value === "string" && value.length > 
 
 const projectFolderEntry = project => {
   if (!safeCodexProjectId(project?.id) || !Array.isArray(project.roots) || project.roots.length === 0
-    || !project.roots.every(root => safeCodexProjectPath(root?.path))) return null;
+    || !project.roots.every(root => safeDesktopProjectPath(root?.path))) return null;
   const folderPaths = project.roots.map(root => path.resolve(root.path));
   return { projectId: project.id, folderPaths,
     name: safeConnectionName(project.name) ? project.name.trim() : path.basename(folderPaths[0]) };
 };
 
 const codexThreadProjectSelection = ({ projectId, cwd, ephemeral, environments }) => {
-  if (!safeCodexProjectId(projectId) || ephemeral !== false || !safeCodexProjectPath(cwd)) return null;
+  if (!safeCodexProjectId(projectId) || ephemeral !== false || !safeDesktopProjectPath(cwd)) return null;
   // A cold read may omit environments. When the server exposes a current
   // environment, refuse remote, multiple or internally inconsistent results.
   if (environments != null) {
     if (!Array.isArray(environments) || environments.length !== 1) return null;
     const [environment] = environments;
-    if (environment?.environmentId !== "local" || !safeCodexProjectPath(environment.cwd)
+    if (environment?.environmentId !== "local" || !safeDesktopProjectPath(environment.cwd)
       || path.relative(cwd, environment.cwd) !== "") return null;
   }
   return { projectId, cwd };
@@ -645,7 +645,7 @@ const codexThreadProjectSelection = ({ projectId, cwd, ephemeral, environments }
 
 const selectCodexProjectFolder = (project, { projectId, cwd }) => {
   const roots = project?.roots;
-  if (project?.id !== projectId || !Array.isArray(roots) || !roots.every(root => safeCodexProjectPath(root?.path))) return null;
+  if (project?.id !== projectId || !Array.isArray(roots) || !roots.every(root => safeDesktopProjectPath(root?.path))) return null;
   // Root order is display metadata. The verified chat location must identify a
   // single root. Prefer an exact root match over any enclosing multi-root entry.
   const exact = roots.filter(root => path.relative(root.path, cwd) === "");
@@ -808,7 +808,7 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
  * folder plan. Register it before opening the browser so cancellation never
  * sends the user back through the folder picker. No Run is required. */
 export const confirmMultiToolBrowser = async (origin, { companySlug, projectSlug, folderPath }, dependencies = {}) => {
-  if (!safeFolderPath(folderPath) || !folderPath.startsWith("/")
+  if (!safeDesktopProjectPath(folderPath)
     || (projectSlug !== undefined && (typeof projectSlug !== "string" || projectSlug.length > 120
       || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(projectSlug)))) {
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");

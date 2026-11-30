@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallation, workspaceBridgeCredentialAccount } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallation, prepareMultiToolInstallation, workspaceBridgeCredentialAccount } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createHarnessConnection, createDesktopOAuthMcpHandler, createKimiMcpHandler, createKimiLocalMcpHandler, remoteMcpHttpRequest, runKimiStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { connectRemoteMcpOAuth } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
 import { remoteMcpOAuthSessionAccount } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
@@ -257,21 +257,25 @@ for (const { nativeClient, clientId } of [
   });
 }
 
-test("MiMo installer generates both JSONC entries and starts each through the signed runtime entry", async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-mimo-entry-"));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+const writeLocalRuntimeLoaderFixture = async (directory, entry = new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url)) => {
   const root = path.join(directory, "Trelio plugin");
   await fs.mkdir(path.join(root, ".claude-plugin"), { recursive: true });
   await fs.mkdir(path.join(root, "scripts"));
   await fs.writeFile(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "trelio-agent-workspaces" }));
-  const entry = new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url).href;
   // Only signature/download selection is stubbed. The generated command and
-  // both real stdio executables run on this process boundary.
+  // real stdio executable run across the process boundary.
   await fs.writeFile(path.join(root, "scripts", "trelio-host-runtime-loader.mjs"),
-    'import { runHostRuntime } from ' + JSON.stringify(entry) + '; export const runHostRuntimeLoader = runHostRuntime;');
-  const options = { pluginRoot: root, homeDirectory: directory,
+    'import { runHostRuntime } from ' + JSON.stringify(entry.href) + '; export const runHostRuntimeLoader = runHostRuntime;');
+  return root;
+};
+
+test("MiMo installer generates both JSONC entries and starts each through the signed runtime entry", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-mimo-entry-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const root = await writeLocalRuntimeLoaderFixture(directory);
+  const options = { pluginRoot: root, homeDirectory: directory, environment: {},
     configDirectory: path.join(directory, "bridge"),
-    platform: "darwin" };
+    platform: process.platform === "linux" ? "darwin" : process.platform };
   const [result, repeated] = await Promise.all([prepareMimoDesktopInstallation(options), prepareMimoDesktopInstallation(options)]);
   assert.deepEqual(result, repeated);
   assert.equal(result.installedInMimoDesktop, false);
@@ -306,11 +310,19 @@ test("MiMo installer generates both JSONC entries and starts each through the si
   }
   assert.notEqual(workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }),
     workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work" }));
+  const mimoHome = path.join(directory, "MiMo profile");
+  const existingConfig = path.join(mimoHome, "config", "mimocode.json");
+  await fs.mkdir(path.dirname(existingConfig), { recursive: true });
+  await fs.writeFile(existingConfig, "{}\n");
+  const windows = await prepareMimoDesktopInstallation({ ...options, platform: "win32",
+    environment: { MIMOCODE_HOME: mimoHome, XDG_CONFIG_HOME: path.join(directory, "other") } });
+  assert.equal(windows.configurationPath, existingConfig);
+  assert.equal(await fs.readFile(existingConfig, "utf8"), "{}\n");
   const bootstrap = result.mcpServers.trelio.command[1];
   await fs.appendFile(bootstrap, "// user change");
   await assert.rejects(prepareMimoDesktopInstallation(options), /TRELIO_MIMO_BUNDLE_CHANGED/u);
   assert.match(await fs.readFile(bootstrap, "utf8"), /user change$/u);
-  await assert.rejects(prepareMimoDesktopInstallation({ ...options, platform: "win32" }), /TRELIO_MIMO_MACOS_REQUIRED/u);
+  await assert.rejects(prepareMimoDesktopInstallation({ ...options, platform: "linux" }), /TRELIO_MIMO_PLATFORM_UNSUPPORTED/u);
   await assert.rejects(fs.stat(env.CODEX_HOME), { code: "ENOENT" });
 });
 
@@ -979,7 +991,6 @@ test("MultiTool sends exact open and inspect envelopes and plans complete local 
 });
 
 test("MultiTool installer prepares an exact signed-loader launch without modifying client configuration", async t => {
-  const { prepareMultiToolInstallation } = await import("../host-runtime/scripts/trelio-workspace.mjs");
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-multitool-install-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const homeDirectory = path.join(directory, "home");
@@ -988,10 +999,12 @@ test("MultiTool installer prepares an exact signed-loader launch without modifyi
   const existing = '{"mcp":{"other":{"type":"remote","url":"https://example.test/mcp"}}}';
   await fs.writeFile(configurationPath, existing);
 
-  const options = { pluginRoot: pluginDirectory, configDirectory: directory, homeDirectory };
-  await assert.rejects(prepareMultiToolInstallation({ ...options, platform: "linux" }), /TRELIO_MULTITOOL_MACOS_REQUIRED/u);
-  const first = await prepareMultiToolInstallation({ ...options, platform: "darwin" });
-  const second = await prepareMultiToolInstallation({ ...options, platform: "darwin" });
+  const localAppData = path.join(homeDirectory, "AppData", "Local");
+  const options = { pluginRoot: pluginDirectory, configDirectory: directory, homeDirectory,
+    environment: { LOCALAPPDATA: localAppData }, platform: process.platform === "linux" ? "darwin" : process.platform };
+  await assert.rejects(prepareMultiToolInstallation({ ...options, platform: "linux" }), /TRELIO_MULTITOOL_PLATFORM_UNSUPPORTED/u);
+  const first = await prepareMultiToolInstallation(options);
+  const second = await prepareMultiToolInstallation(options);
   assert.equal(first.installedInMultiTool, false);
   assert.equal(first.serverName, "trelio");
   assert.equal(first.configurationPath, configurationPath);
@@ -1004,6 +1017,17 @@ test("MultiTool installer prepares an exact signed-loader launch without modifyi
   assert.match(bootstrap, /runHostRuntimeLoader.*\['mcp','--multitool'\]/u);
   assert.match(bootstrap, /TRELIO_WORKSPACE_CLIENT_PROFILE = 'multitool'/u);
   assert.doesNotMatch(bootstrap, /127\.0\.0\.1:4187|preview|runtimeSessionProof/u);
+
+  const moved = path.join(localAppData, "gigatool", "config");
+  await fs.mkdir(moved, { recursive: true });
+  await fs.writeFile(path.join(moved, ".moved-from-home.json"), "{}");
+  const windows = { ...options, platform: "win32" };
+  assert.equal((await prepareMultiToolInstallation(windows)).configurationPath,
+    path.join(moved, "gigatool", "opencode.json"));
+  const custom = path.join(homeDirectory, "Custom config");
+  assert.equal((await prepareMultiToolInstallation({ ...windows,
+    environment: { ...options.environment, XDG_CONFIG_HOME: custom } })).configurationPath,
+    path.join(custom, "gigatool", "opencode.json"));
 });
 
 test("signed MultiTool stdio startup checks its own namespace before exposing OAuth", async t => {
@@ -1018,7 +1042,14 @@ test("signed MultiTool stdio startup checks its own namespace before exposing OA
   const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n";
   const launch = (args, launchEnv = env) => spawnSync(process.execPath,
     [fileURLToPath(entry), "mcp", ...args], { env: launchEnv, input, encoding: "utf8", timeout: 8000 });
-  const started = launch(["--multitool"]);
+  const pluginRoot = await writeLocalRuntimeLoaderFixture(directory, entry);
+  const installation = await prepareMultiToolInstallation({ pluginRoot, homeDirectory: directory,
+    configDirectory: path.join(directory, "bridge"), environment: env,
+    platform: process.platform === "linux" ? "darwin" : process.platform });
+  const [node, ...args] = installation.mcpServer.command;
+  const startupEnv = { ...env };
+  delete startupEnv.TRELIO_WORKSPACE_CLIENT_PROFILE;
+  const started = spawnSync(node, args, { env: startupEnv, input, encoding: "utf8", timeout: 20_000 });
   assert.equal(started.status, 0, started.stderr);
   assert.equal(JSON.parse(started.stdout).result.serverInfo.name, "trelio-multitool");
   const foreign = launch(["--multitool"], { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work" });
