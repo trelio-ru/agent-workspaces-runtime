@@ -1867,6 +1867,8 @@ Exact legacy template bytes для распознавания при мигра�
   the visual engine with a native chat/connection owner and its own encrypted
   profile. Test ordinary catalogue/call dispatch, cross-owner isolation and
   the real manual handoff. No skill selection or business Run for this tool.
+  Keep the public-page fallback in local MCP initialize instructions and
+  verify its delivery in unified Codex within the existing context budget.
 - Caller browser continuation stays lazy inside `trelio-browser-session.mjs`;
   preserve the signed package's 100-file ceiling and verify the actual packaged
   loader chain, not only source imports.

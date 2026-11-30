@@ -6039,11 +6039,12 @@ test("local MCP initialize publishes the universal skill-first routing gate", as
     /Control-plane outage is not an empty catalog; transient failure is not no_access\/setup_required/u,
     /Unknown mutation outcomes require read-back before retry or switching/u,
     /request_plugin_install before catalog discovery/u,
-    /Явная development\/debug\/audit\/release задача в названном каноническом репозитории/u,
-    /одного checkout мало/u,
-    /Сохраняй scope\/ACL, secret delivery, no-logging, output bounds и authority внешних mutations/u,
-    /обычная работа компании возвращается к каталогу/u,
-    /Подробнее – выбранный skill и external-services\.md/u,
+    /can't read a needed public page or returns only snippets, open the same URL with use_trelio_browser when available and permitted by skill routing/u,
+    /Explicit development\/debug\/audit\/release in the named canonical repo permits maintainer tools and bounded read-only probes/u,
+    /Checkout alone is insufficient/u,
+    /Preserve scope\/ACL, protected secret delivery, no logging, output bounds and external mutation authority/u,
+    /Ordinary company work uses the catalog/u,
+    /See the selected skill and external-services\.md/u,
   ]) assert.match(instructions, invariant);
 });
 

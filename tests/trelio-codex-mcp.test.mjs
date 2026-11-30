@@ -61,9 +61,11 @@ test("unified Codex keeps per-call admission, local continuations and independen
   });
   const open = await handler(frame("initialize"), callContext);
   assert.match(open.result.instructions, /both Trelio routes.*mcp__trelio_runtime/u);
+  assert.match(open.result.instructions, /returns only snippets, open the same URL with use_trelio_browser when available and permitted by skill routing/u);
   const listed = await handler(frame("tools/list"), callContext);
   const names = listed.result.tools.map(tool => tool.name);
   assert.equal(new Set(names).size, names.length);
+  assert.ok(names.includes("use_trelio_browser"));
   assert.ok(names.includes("continue_trelio_local_action"));
   assert.ok(names.includes("get_task_comment_proposal_context"));
   assert.equal(listed.result.tools.find(tool => tool.name === "trelio_local_get_task_proposal_app_state")._meta.ui.visibility[0], "app");
