@@ -5339,6 +5339,13 @@ test('private generation composes native sealed preflight, SAME protected key/pa
 test('stable native intake metadata survives cached task chats while execution keeps the active pass view',async()=>{
  const origin='https://view.test',assistantId=randomUUID(),deviceId=randomUUID(),store=memoryStore(),credential=`tda_${'v'.repeat(43)}`;
  await store.put({origin,kind:'device',id:assistantId},{assistantId,deviceId,credential,expiresAt:1});
+ const route={decision:'route_existing',taskId:randomUUID(),clientRequestId:randomUUID()};
+ const resolverSchema={type:'object',required:['decision','clientRequestId','intakePass','runtimeSessionProof'],additionalProperties:false,
+   properties:{decision:{type:'string',enum:['route_existing','reply_owner']},taskId:{type:'string',format:'uuid'},
+     clientRequestId:{type:'string',format:'uuid'},intakePass:{},runtimeSessionProof:{},
+     routes:{type:'array',items:{type:'object'},minItems:1},ignoredEventIds:{type:'array',items:{type:'string'}},
+     unsubscribeEventIds:{type:'array',items:{type:'string'}}}};
+ const batchFields=['routes','ignoredEventIds','unsubscribeEventIds'];
  let active={kind:'source_intake'},calls=0;const views=[];
  const client=createAssistantMcpClient({origin,assistantId,deviceId,store,readActivePass:async()=>active,httpRequest:async input=>{
   views.push(input.config.headers['x-trelio-assistant-capability-profile']??'task');
@@ -5347,16 +5354,28 @@ test('stable native intake metadata survives cached task chats while execution k
   if(input.payload.method==='initialize')return response({protocolVersion:'2025-06-18'});
   if(input.payload.method==='tools/list')return response({tools:(input.config.headers['x-trelio-assistant-capability-profile']==='source_intake'
    ?['get_assistant_status','get_assistant_intake_context','resolve_assistant_intake']:['get_assistant_status','get_task'])
-    .map(name=>({name,description:'Native bounded view',inputSchema:{type:'object',properties:{intakePass:{},runtimeSessionProof:{}}}}))});
+    .map(name=>({name,description:'Native bounded view',inputSchema:name==='resolve_assistant_intake'?resolverSchema
+      :{type:'object',properties:{intakePass:{},runtimeSessionProof:{}}}}))});
+  assert.deepEqual(input.payload.params.arguments,route,'the live native call receives the unchanged single-task decision');
   calls++;return response({content:[],structuredContent:{}});
  }});
  const expected=['get_assistant_status','get_task','get_assistant_intake_context','resolve_assistant_intake'];
- assert.deepEqual((await client.listTools()).map(tool=>tool.name),expected);
+ const resolverProperties=tools=>tools.find(tool=>tool.name==='resolve_assistant_intake').inputSchema.properties;
+ const ownerCatalogue=await client.listTools();
+ assert.deepEqual(ownerCatalogue.map(tool=>tool.name),expected);
  assert.deepEqual([...new Set(views)],['company_context','source_intake']);
+ assert.deepEqual(Object.keys(resolverProperties(ownerCatalogue)),['decision','taskId','clientRequestId']);
+ assert.deepEqual(resolverProperties(ownerCatalogue).taskId,resolverSchema.properties.taskId);
  await assert.rejects(client.callTool('create_task',{}),/CAPABILITY_UNAVAILABLE/);assert.equal(calls,0);
- await client.callTool('resolve_assistant_intake',{});assert.equal(calls,1);
- active={kind:'task'};views.length=0;assert.deepEqual((await client.listTools()).map(tool=>tool.name),expected);
- assert.deepEqual([...new Set(views)],['task','source_intake','company_context']);await assert.rejects(client.callTool('resolve_assistant_intake',{}),/CAPABILITY_UNAVAILABLE/);
+ await client.callTool('resolve_assistant_intake',route);assert.equal(calls,1);
+ active={kind:'source_intake',intakeKind:'route_existing'};
+ const triageCatalogue=await client.listTools();
+ assert.ok(batchFields.every(field=>Object.hasOwn(resolverProperties(triageCatalogue),field)));
+ active=null;views.length=0;
+ const cachedCatalogue=await client.listTools();assert.deepEqual(cachedCatalogue.map(tool=>tool.name),expected);
+ assert.ok(batchFields.every(field=>Object.hasOwn(resolverProperties(cachedCatalogue),field)));
+ assert.deepEqual([...new Set(views)],['task','source_intake','company_context']);
+ active={kind:'task'};await assert.rejects(client.callTool('resolve_assistant_intake',{}),/CAPABILITY_UNAVAILABLE/);
 });
 
 

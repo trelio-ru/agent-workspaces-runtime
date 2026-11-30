@@ -357,7 +357,11 @@ publication tooling также остаются вне этого публичн
   fenced while an authenticated owner answer can progress. Recheck the account before
   disclosing output and confirm only the new canonical Run.
   [Contract](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
-- Cached Desktop discovery retains two native intake definitions before pass activation; execution stays pass-narrowed, and both native/model catalogues keep the existing bound without truncation. See the scheduler intake contract.
+- Cached Desktop discovery retains two native intake definitions before pass
+  activation. During an owner pass its model view hides triage-only resolver
+  fields from the native schema. Triage, pre-activation discovery and live
+  native validation keep the original fields and bounds. See the inbox and
+  scheduler intake contracts.
 - Outgoing self-check: optional native intake metadata in task/owner intake.
   Only empty arguments reach HTTP. Send authority stays with the selected
   action. [Contract](docs/assistant-scheduler.md#managed-browser-routing-and-cleanup).

@@ -862,8 +862,12 @@ Missing/ambiguous provider evidence stays fenced; the original is not resent.
 Reply receipt alone does not borrow the task-material processing/ACK path.
 
 A direct owner command about existing tasks first reads those sources, then
-selects `route_existing` with one already accepted `taskId`. The backend repeats
-BOTH task ACL/source scope and commits one structural `routed` receipt/route.
+selects `route_existing` with one already accepted `taskId`. The owned
+catalogue omits `routes`, `ignoredEventIds` and `unsubscribeEventIds` from the
+native resolver schema presented during that owner pass. Initial cached
+discovery and triage keep the ordinary schema. Native validation still uses
+the original schema and decision guard. The backend repeats BOTH task
+ACL/source scope and commits one structural `routed` receipt/route.
 On read-back the owner command identifies its sole original by `eventId`.
 Its single route in `routes` must match that original, the target task and the
 original conversation. The current response includes the same single `route`;

@@ -4313,6 +4313,8 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
       // This is metadata from the SAME device/native endpoint, not a schema
       // copy, a task grant, another connector or a second business executor.
       const deadline=AbortSignal.timeout(timeoutMs),bounded=signal?AbortSignal.any([signal,deadline]):deadline;
+      const active=typeof readActivePass==='function'?await readActivePass():null;
+      const ownerIntake=active?.kind==='source_intake'&&active.intakeKind!=='route_existing';
       const catalogue=(allowed,profile,optional=false,additional=[])=>perform(async({protocol,config,credential,session,request,signal})=>{
         const tools=await protocol.listRemoteTools(config,credential,session,request,{signal}),seen=new Set();
         const selected=tools.filter(tool=>(allowed.includes(tool?.name)||additional.includes(tool?.name))
@@ -4321,7 +4323,16 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
           &&(!['download_attachment','download_registry_document','download_knowledge_base_attachment'].includes(tool.name)||typeof materializeAttachment==='function')).map(tool=>{
           if(seen.has(tool.name)||typeof tool.description!=='string'||tool.description.length>4096||!object(tool.inputSchema)||tool.inputSchema.type!=='object')fail('ASSISTANT_MCP_INVALID_RESPONSE');
           seen.add(tool.name);
-          return {name:tool.name,description:tool.description,inputSchema:assistantModelInputSchema(tool.inputSchema),
+          // One native resolver serves both roles. During an owner command the
+          // server accepts only taskId for routing and rejects triage-only fields,
+          // even when a batch happens to contain just that one task. Hide those
+          // fields from the model using the protected pass already driving the
+          // catalogue. Keep the full schema before activation for cached chats,
+          // and leave live validation, ACL and the submitted arguments untouched.
+          const projection=ownerIntake&&tool.name==='resolve_assistant_intake'
+            ?{omittedRootFields:[...ASSISTANT_MCP_ADMISSION_FIELDS,'routes','ignoredEventIds','unsubscribeEventIds']}
+            :undefined;
+          return {name:tool.name,description:tool.description,inputSchema:assistantModelInputSchema(tool.inputSchema,projection),
             annotations:{readOnlyHint:tool.name==='get_assistant_intake_context'||ASSISTANT_MCP_READ_TOOLS.includes(tool.name),
               destructiveHint:tool.annotations?.destructiveHint===true,idempotentHint:tool.annotations?.idempotentHint===true,openWorldHint:false}};
         });
@@ -4337,9 +4348,7 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
       // there, instead of bolting a second handpicked search subset onto the
       // task catalogue. The full catalogues are each within the same limit.
       // Intake discovery itself grants no company, object or write authority.
-      const active=typeof readActivePass==='function'?await readActivePass():null;
-      const profile=active?.kind==='source_intake'&&active.intakeKind!=='route_existing'
-        ?'company_context':presentationProfile;
+      const profile=ownerIntake?'company_context':presentationProfile;
       const normal=await catalogue(await selectedTools(true,profile),profile);
       // The two original intake methods remain an indivisible legacy pair.
       // Use the same small native view for optional shared definitions,
