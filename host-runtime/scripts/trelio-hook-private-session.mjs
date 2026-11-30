@@ -9,7 +9,6 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { ProcessDiagnosticError, processDiagnosticCauseCode } from "./trelio-process-diagnostics.mjs";
-import { rememberDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 
 const hookScope = new AsyncLocalStorage();
 const stageScope = new AsyncLocalStorage();
@@ -394,6 +393,17 @@ export const withRuntimeHookPrivateSession = (timeoutMilliseconds, operation) =>
 export const TRELIO_CALL_BUDGET_MS = 60_000;
 const calls = new AsyncLocalStorage();
 const callPhases = new AsyncLocalStorage();
+// The installed private-process selector loads this module without the
+// telemetry collector or its catalog. Keep timeout evidence on the original
+// Error in process; the MCP observer projects it at the reporting boundary.
+const timeoutEvidence = new WeakMap();
+const rememberTimeoutPhase = (error, stage, reason) => {
+  if (error instanceof TrelioCallTimeoutError) {
+    timeoutEvidence.set(error, Object.freeze({ kind: "timeout", stage, reason, count: 1 }));
+  }
+  return error;
+};
+export const readTrelioTimeoutEvidence = error => timeoutEvidence.get(error);
 
 const expireElapsedCall = (scope, now = performance.now()) => {
   if (!scope) return;
@@ -432,7 +442,7 @@ export const withTrelioCallPhase = (stage, operation) => {
 };
 
 export const withHttpTimeoutEvidence = (error, stage) => calls.getStore()?.trace
-  ? rememberDiagnosticDetail(error, { kind: "timeout", stage, reason: "http_deadline" }) : error;
+  ? rememberTimeoutPhase(error, stage, "http_deadline") : error;
 
 /** A deadline is a local observation, never evidence that a remote write failed.
  * Keep the frame content-free and explicitly refuse automatic mutation replay.
@@ -492,7 +502,7 @@ export const withTrelioCallBudget = async (operation, {
     expire: () => {
       if (controller.signal.aborted) return;
       const error = timeoutError();
-      if (trace) rememberDiagnosticDetail(error, { kind: "timeout", stage: snapshotTimeoutPhase(trace), reason: "call_deadline" });
+      if (trace) rememberTimeoutPhase(error, snapshotTimeoutPhase(trace), "call_deadline");
       controller.abort(error);
     } };
   const forward = () => controller.abort(parent.reason);

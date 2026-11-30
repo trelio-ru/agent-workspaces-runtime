@@ -69,8 +69,8 @@ import {
   refreshRemoteMcpOAuth,
 } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
 import { BridgeTransportError, TrelioApiError, readJsonResponse, request, withRateLimitRetry, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
-import { TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, parseTrelioCallTimeout, withTrelioCallBudget, withTrelioCallPhase } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
-import { readDiagnosticDetail } from "../host-runtime/scripts/trelio-diagnostic-observation.mjs";
+import { TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, parseTrelioCallTimeout, readTrelioTimeoutEvidence,
+  withTrelioCallBudget, withTrelioCallPhase } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
 
 test("timeout child projection retains only the fixed diagnosis and refuses unconfirmed frames", () => {
   const frame = "Ошибка: " + JSON.stringify({ ...new TrelioCallTimeoutError().toJSON(), message: "PRIVATE_CANARY" });
@@ -213,7 +213,7 @@ test("request-only deadline maps a stalled body back to the typed HTTP timeout",
       return reading;
     }, { timeoutMs: 2_000, trackTimeoutPhase: true }), error => {
       assert.ok(error instanceof TrelioCallTimeoutError);
-      assert.deepEqual(readDiagnosticDetail(error), { kind: "timeout", stage: "http_body", reason: "http_deadline", count: 1 });
+      assert.deepEqual(readTrelioTimeoutEvidence(error), { kind: "timeout", stage: "http_body", reason: "http_deadline", count: 1 });
       return true;
     });
   } finally { await closeTestServer(server); }
@@ -226,7 +226,7 @@ test("rate-limit waits consume the original budget and cannot launch a late retr
     throw new TrelioApiError(429, "synthetic guard rejection", 1000);
   }, { report: () => {} }), { timeoutMs: 40, trackTimeoutPhase: true }), error => {
     assert.ok(error instanceof TrelioCallTimeoutError);
-    assert.deepEqual(readDiagnosticDetail(error), { kind: "timeout", stage: "rate_limit_wait", reason: "call_deadline", count: 1 });
+    assert.deepEqual(readTrelioTimeoutEvidence(error), { kind: "timeout", stage: "rate_limit_wait", reason: "call_deadline", count: 1 });
     return true;
   });
   await new Promise(resolve => setTimeout(resolve, 60));

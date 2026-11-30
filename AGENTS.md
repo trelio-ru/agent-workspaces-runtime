@@ -648,6 +648,7 @@ publication tooling также остаются вне этого публичн
   Opaque IDs, exact accepted head, полный batch digest/AAD/size до кэша; ACL и
   protocol/crypto ошибки не переходят на одиночные чтения.
   Вложенные вызовы учитывают внешний дедлайн, action пишет закрытую фазу.
+  Изолированный private-process selector не загружает сборщик диагностики.
   Human/provider lifetimes и зарегистрированный finish сохраняют отдельные
   границы: [контракт](docs/agent-workspace-runtime.md#call-time-budget).
   Best-effort retention после lifecycle ограничен пятью секундами и не блокирует

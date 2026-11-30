@@ -20,7 +20,8 @@ import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { cleanNativeRuntimeToolArguments, prepareCodexMcpToolArguments, prepareNativeRuntimeToolArguments } from "./trelio-runtime-session.mjs";
 import { recoverSelectedContinuation, validateLocalContinuationArguments } from "./trelio-local-continuation.mjs";
-import { withPrivateProcessSession, TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, withTrelioCallBudget } from "./trelio-hook-private-session.mjs";
+import { withPrivateProcessSession, TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, withTrelioCallBudget,
+  readTrelioTimeoutEvidence } from "./trelio-hook-private-session.mjs";
 import { BROWSER_FILL_CALL_BUDGET_MS } from "./trelio-secret-browser-native.mjs";
 import { RuntimeProofPreparationError } from "./trelio-runtime-proof-preparation.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_MINIMUM_HOST_VERSION, appendSkillConnectionHints } from "./trelio-skill-accounts.mjs";
@@ -7582,7 +7583,8 @@ export const handleLocalMcpMessage = async (
         recordDiagnostic?.(message.params?.name,
           message.params?.name === TRELIO_BROWSER_TOOL.name ? undefined : message.params?.arguments, diagnosticCode,
           { field: effectiveError instanceof TrelioLocalContextError ? effectiveError.diagnosticField : undefined,
-            evidence: effectiveError instanceof ProcessDiagnosticError ? processDiagnosticEvidence(effectiveError.details) : readDiagnosticDetail(effectiveError) });
+            evidence: effectiveError instanceof ProcessDiagnosticError ? processDiagnosticEvidence(effectiveError.details)
+              : readTrelioTimeoutEvidence(effectiveError) ?? readDiagnosticDetail(effectiveError) });
       } catch { /* Telemetry must preserve the original result. */ }
       const isProposalCardError = errorPayload.code.startsWith("LOCAL_CONTEXT_PROPOSAL_");
       return {
