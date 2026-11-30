@@ -12862,7 +12862,7 @@ export const resolveOpenedWorkspaceDirectory = async (stdout) => {
   );
 };
 
-export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expectedOrigin) => {
+export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expectedOrigin, { includeNavigationLease = false } = {}) => {
   const metadata = await readPrivateJsonFile(
     path.join(path.dirname(workspaceDirectory), ".trelio-run.json"),
   );
@@ -12892,6 +12892,9 @@ export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expecte
   return {
     workspaceId: metadata.workspaceId,
     runId: metadata.runId,
+    ...(includeNavigationLease && UUID_PATTERN.test(metadata.leaseId ?? "") && Number.isSafeInteger(metadata.fencingToken)
+      && metadata.company?.slug ? { navigationLease: { company: metadata.company, leaseId: metadata.leaseId,
+        fencingToken: metadata.fencingToken } } : {}),
     ...(metadata.agentInstructionsSnapshot?.skillConnections ? { skillConnections: metadata.agentInstructionsSnapshot.skillConnections } : {}),
     ...(["accepted", "cancelled"].includes(metadata.terminalStatus)
       ? { terminalStatus: metadata.terminalStatus } : {}),

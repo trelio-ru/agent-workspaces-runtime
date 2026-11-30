@@ -14,6 +14,7 @@ import {
   createTrelioMultiToolExtension,
   ensureWorkingFolderGitIgnore,
   MULTITOOL_FOLDER_LOADER,
+  MULTITOOL_CHAT_RECEIPT_FIELD,
   MULTITOOL_SKILL_RECEIPT_FIELD,
   MULTITOOL_SKILL_RECEIPT_TTL_MS,
   prepareTrelioFolderOnboarding,
@@ -235,6 +236,68 @@ test("MultiTool extension gates the first tool until the exact encrypted project
     company: { slug: scope.companySlug }, project: { slug: scope.projectSlug }, effective: { compiledMarkdown: "# Rules" },
   } });
   await before({ ...read, tool: "task" }, { args: {} });
+});
+
+test("MultiTool takes the exact native session and directory through a private, one-use Run-open receipt", {
+  skip: process.platform === "win32",
+}, async () => {
+  const receiptDirectory = await makeRoot();
+  const directory = await fs.realpath(await makeRoot());
+  const materialized = await makeRoot();
+  const workspaceDirectory = path.join(materialized, "workspace");
+  const context = path.join(materialized, "context");
+  await fs.mkdir(context);
+  await Promise.all(["agent-instructions.md", "user-profile.md"].map(file =>
+    fs.writeFile(path.join(context, file), "Pinned authority\n")));
+  const source = buildMultiToolExtensionSource(receiptDirectory, directory);
+  const { createTrelioMultiToolExtension: factory } =
+    await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
+  const scope = { companySlug: "fixture", projectSlug: "project" };
+  const sessionID = "ses_NativeFixture";
+  let session = { id: sessionID, directory };
+  const hook = factory({ client: { session: { get: async ({ path }) => {
+    assert.equal(path.id, sessionID);
+    return { data: session };
+  } } } }, scope)["tool.execute.before"];
+
+  const openArgs = {
+    workspaceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    runId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  };
+  const navigation = [];
+  const connection = createMultiToolConnection({
+    local: async ({ params }) => {
+      assert.equal(params.arguments.operation, "open");
+      assert.deepEqual(params.arguments.parameters, openArgs);
+      return { result: { content: [{ type: "text", text: JSON.stringify({
+        schemaVersion: 1, operation: "open", stdout: "trusted bridge result",
+      }) }] } };
+    },
+    resolveOpenedDirectory: async () => workspaceDirectory,
+    readOpenedRunIdentity: async () => openArgs,
+    consumeChatReceipt: (receipt, args) =>
+      consumeMultiToolSkillCallReceipt(receipt, args, { directory: receiptDirectory, chatOpen: true }),
+    linkOpenedChat: async (_origin, opened, chat) => { navigation.push({ opened, chat }); },
+  });
+
+  const observedArgs = { ...openArgs, [MULTITOOL_CHAT_RECEIPT_FIELD]: "model guess" };
+  await hook({ tool: "trelio_trelio_workspace_open", sessionID, callID: "open" }, { args: observedArgs });
+  assert.notEqual(observedArgs[MULTITOOL_CHAT_RECEIPT_FIELD], "model guess");
+  const opened = await connection.call("trelio_workspace_open", observedArgs);
+  assert.equal(opened.structuredContent.authorityReadPlan.state, "ready");
+  assert.deepEqual(navigation, [{ opened: openArgs, chat: { sessionId: sessionID, directory, scope } }]);
+  assert.ok(!JSON.stringify(opened).includes(sessionID));
+
+  await connection.call("trelio_workspace_open", observedArgs);
+  assert.equal(navigation.length, 1, "A replay must not provide a second navigation identity");
+
+  session = { ...session, parentID: "ses_Parent" };
+  const childArgs = { ...openArgs, [MULTITOOL_CHAT_RECEIPT_FIELD]: "model guess" };
+  await hook({ tool: "trelio_trelio_call_tool", sessionID, callID: "child" },
+    { args: { name: "trelio_workspace_open", arguments: childArgs } });
+  assert.ok(!Object.hasOwn(childArgs, MULTITOOL_CHAT_RECEIPT_FIELD));
+  await connection.call("trelio_workspace_open", childArgs);
+  assert.equal(navigation.length, 1);
 });
 
 test("MultiTool's packaged hook binds direct and discovery skill calls to the native chat", { skip: process.platform === "win32" }, async () => {

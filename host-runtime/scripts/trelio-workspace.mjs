@@ -411,7 +411,9 @@ const multiToolSkillReceiptDirectory = () => path.join(resolveWorkspaceBridgeCon
   environment: { ...process.env, TRELIO_WORKSPACE_CLIENT_PROFILE: "multitool" },
 }), "skill-call-receipts");
 
-export async function consumeMultiToolSkillCallReceipt(receipt, input, { directory = multiToolSkillReceiptDirectory() } = {}) {
+export async function consumeMultiToolSkillCallReceipt(receipt, input, {
+  directory = multiToolSkillReceiptDirectory(), chatOpen = false,
+} = {}) {
   if (typeof receipt !== "string" || !MULTITOOL_SKILL_RECEIPT_ID.test(receipt)) return null;
   const file = path.join(directory, receipt);
   const claim = file + ".claim";
@@ -422,12 +424,16 @@ export async function consumeMultiToolSkillCallReceipt(receipt, input, { directo
     // so deletion alone cannot establish a one-use handoff.
     await fs.mkdir(claim, { mode: 0o700 });
     claiming = true;
-    const { owner, digest, issuedAt } = await readPrivateJsonFile(file, { maximumBytes: 512 });
+    const { owner, digest, issuedAt, chat } = await readPrivateJsonFile(file, { maximumBytes: chatOpen ? 8192 : 512 });
     const age = Date.now() - issuedAt;
     if (!Number.isSafeInteger(issuedAt) || age < 0 || age >= MULTITOOL_SKILL_RECEIPT_TTL_MS
-      || !/^[a-f0-9]{64}$/u.test(owner ?? "") || digest !== multiToolSkillCallDigest(receipt, input)) return null;
+      || !/^[a-f0-9]{64}$/u.test(owner ?? "") || digest !== multiToolSkillCallDigest(receipt, input)
+      || chatOpen !== Boolean(chat)) return null;
+    if (chatOpen && (!/^ses_[A-Za-z0-9]{1,87}$/u.test(chat.sessionId ?? "")
+      || typeof chat.directory !== "string" || !chat.directory.startsWith("/") || chat.directory.length > 4096
+      || /[\u0000-\u001f\u007f]/u.test(chat.directory) || !chat.scope?.companySlug)) return null;
     await fs.unlink(file);
-    return owner;
+    return chatOpen ? chat : owner;
   } catch {
     return null;
   } finally {

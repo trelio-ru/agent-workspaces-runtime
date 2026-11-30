@@ -2375,6 +2375,10 @@ external sources, using the read-only route unless a write is needed.
 MultiTool's signed extension observes the native chat on each skill call.
 The local MCP consumes a one-use receipt for the exact call. This separates
 live browser state while preserving account authentication and admission.
+On a native Run open it separately observes the top-level session and its exact
+project directory. Use the private one-use receipt, the existing encrypted
+launch-folder registration, and the opened Run lease. This optional navigation
+step never replaces admission, starts OAuth, or returns a locator through MCP.
 Keep both fixed client IDs in the shared OAuth inventory and test each native
 adapter through the real callback and token exchange.
 Its bootstrap uses the SAME loader's bounded MCP update/startup path; both entry

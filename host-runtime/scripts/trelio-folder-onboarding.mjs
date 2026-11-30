@@ -503,6 +503,7 @@ export function readMultiToolScopeContinuation(payload, scope) {
 }
 
 export const MULTITOOL_SKILL_RECEIPT_FIELD = "_trelioMultiToolSkillCall";
+export const MULTITOOL_CHAT_RECEIPT_FIELD = "_trelioMultiToolChatOpen";
 export const MULTITOOL_SKILL_RECEIPT_TTL_MS = 120_000;
 export const MULTITOOL_SKILL_RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -525,7 +526,7 @@ export function multiToolSkillCallDigest(receipt, input) {
   return createHash("sha256").update(receipt).update("\0").update(canonical).digest("hex");
 }
 
-async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args) {
+async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, chat) {
   if (typeof sessionID !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/u.test(sessionID)) {
     throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED");
   }
@@ -538,12 +539,24 @@ async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args
   const receipt = randomUUID();
   const file = path.join(directory, receipt);
   const owner = createHash("sha256").update(JSON.stringify(["multitool", folder, sessionID])).digest("hex");
-  await fs.writeFile(file, JSON.stringify({ owner, digest: multiToolSkillCallDigest(receipt, args), issuedAt: Date.now() }),
+  await fs.writeFile(file, JSON.stringify({ owner, ...(chat ? { chat } : {}),
+    digest: multiToolSkillCallDigest(receipt, args), issuedAt: Date.now() }),
     { flag: "wx", mode: 0o600 });
   // A blocked/cancelled native call might never reach the MCP host. Normal
   // calls consume their receipt immediately, and this timer retains no input.
   setTimeout(() => { void fs.rm(file, { force: true }).catch(() => {}); }, MULTITOOL_SKILL_RECEIPT_TTL_MS).unref();
   return receipt;
+}
+
+async function attestMultiToolChatOpen(directory, folder, session, sessionID, scope, args) {
+  // The desktop SDK owns both values; neither the model nor the Run checkout
+  // chooses a directory to open in the user's browser.
+  if (session?.id !== sessionID || session.parentID || !/^ses_[A-Za-z0-9]{1,87}$/u.test(sessionID)
+    || typeof session.directory !== "string" || !session.directory.startsWith("/") || session.directory.length > 4096
+    || /[\u0000-\u001f\u007f]/u.test(session.directory) || await fs.realpath(session.directory) !== folder) return null;
+  return issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, {
+    sessionId: sessionID, directory: session.directory, scope,
+  });
 }
 
 export function buildMultiToolExtensionSource(receiptDirectory, folder) {
@@ -555,18 +568,20 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder) {
     'import fs from "node:fs/promises";',
     'import path from "node:path";',
     `const MULTITOOL_SKILL_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_SKILL_RECEIPT_FIELD)};`,
+    `const MULTITOOL_CHAT_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_CHAT_RECEIPT_FIELD)};`,
     `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
     ...[multiToolScopeMatches, readMultiToolScopeContinuation, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
-      issueMultiToolSkillCallReceipt, createTrelioMultiToolExtension].map(definition => definition.toString()),
+      issueMultiToolSkillCallReceipt, attestMultiToolChatOpen, createTrelioMultiToolExtension].map(definition => definition.toString()),
     `export { createSignedExtension as createTrelioMultiToolExtension };`,
     `function createSignedExtension(context, scope) {
       return createTrelioMultiToolExtension(context, scope,
-        (sessionID, args) => issueMultiToolSkillCallReceipt(${JSON.stringify(receiptDirectory)}, ${JSON.stringify(folder)}, sessionID, args));
+        (sessionID, args) => issueMultiToolSkillCallReceipt(${JSON.stringify(receiptDirectory)}, ${JSON.stringify(folder)}, sessionID, args),
+        (session, sessionID, args) => attestMultiToolChatOpen(${JSON.stringify(receiptDirectory)}, ${JSON.stringify(folder)}, session, sessionID, scope, args));
     }`,
   ].join("\n");
 }
 
-export function createTrelioMultiToolExtension({ client }, scope, attestSkillCall) {
+export function createTrelioMultiToolExtension({ client }, scope, attestSkillCall, attestChatOpen) {
   const READ = "trelio_get_agent_instructions";
   const CONTINUE = "trelio_continue_trelio_local_action";
 
@@ -634,10 +649,21 @@ export function createTrelioMultiToolExtension({ client }, scope, attestSkillCal
         state.callID = callID;
         return;
       }
-      const args = tool === "trelio_continue_trelio_workspace_action" ? output.args
-        : tool === "trelio_trelio_call_tool" && output.args?.name === "continue_trelio_workspace_action"
-          ? output.args.arguments : null;
-      if (isMultiToolBoundSkillAction(args)) {
+      const method = tool === "trelio_trelio_call_tool" ? output.args?.name : tool.replace(/^trelio_/u, "");
+      const args = tool === "trelio_trelio_call_tool" ? output.args?.arguments : output.args;
+      if ((method === "trelio_workspace_open" || method === "workspace_open"
+        || (method === "continue_trelio_workspace_action" && args?.operation === "open"))
+        && args && typeof args === "object") {
+        delete args[MULTITOOL_CHAT_RECEIPT_FIELD];
+        if (attestChatOpen) {
+          try {
+            const { data: session } = await client.session.get({ path: { id: sessionID } });
+            const receipt = await attestChatOpen(session, sessionID, args);
+            if (receipt) args[MULTITOOL_CHAT_RECEIPT_FIELD] = receipt;
+          } catch { /* Unavailable navigation never blocks an ordinary Run open. */ }
+        }
+      }
+      if (method === "continue_trelio_workspace_action" && isMultiToolBoundSkillAction(args)) {
         // This native lifecycle hook sees the actual chat, even when several
         // calls share one MCP process. Overwrite any model-supplied metadata.
         delete args[MULTITOOL_SKILL_RECEIPT_FIELD];

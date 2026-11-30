@@ -15,7 +15,7 @@ import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-s
  * bytes stay in a private local file and are sent only to the exact validated
  * HTTPS endpoint. Remote content is always returned as untrusted tool data.
  */
-import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser } from "./trelio-codex-conversation.mjs";
+import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
 import crypto from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { cleanNativeRuntimeToolArguments, prepareCodexMcpToolArguments, prepareNativeRuntimeToolArguments } from "./trelio-runtime-session.mjs";
@@ -115,6 +115,7 @@ import {
   readMultiToolScopeContinuation,
   isMultiToolBoundSkillAction,
   MULTITOOL_SKILL_RECEIPT_FIELD,
+  MULTITOOL_CHAT_RECEIPT_FIELD,
   TrelioFolderOnboardingError,
 } from "./trelio-folder-onboarding.mjs";
 import {
@@ -9096,6 +9097,27 @@ const describeAuthorityFile = async (contextDirectory, name) => {
   }
 };
 
+async function linkMultiToolOpenedChat(origin, identity, chat, signal) {
+  const lease = identity.navigationLease;
+  if (!lease || chat.scope.companySlug !== lease.company.slug) return;
+  // Use the existing folder catalog, including its encrypted payload route.
+  // This optional navigation step cannot start OAuth or change the Run.
+  const token = await loadToken(origin, { signal });
+  if (!token?.startsWith("twb_")) return;
+  const folder = {
+    folderPath: chat.directory, company: lease.company,
+    ...(chat.scope.projectSlug ? { project: { slug: chat.scope.projectSlug } } : {}),
+  };
+  const registration = await registerAndVerifyCodexLaunchFolder({
+    origin, token, folder, signal, provider: "multitool", readBack: false,
+  });
+  await request(origin, token, `/api/agent-workspaces/runs/${identity.runId}/multitool-conversation`, {
+    method: "PUT", headers: { "content-type": "application/json" }, signal,
+    body: JSON.stringify({ folderId: registration.id, sessionId: chat.sessionId,
+      leaseId: lease.leaseId, fencingToken: lease.fencingToken }),
+  });
+}
+
 export const createMultiToolConnection = ({
   native = createHarnessConnection({ nativeClient: "multitool" }),
   local = createKimiLocalMcpHandler({ kimiRoutes: false }),
@@ -9104,6 +9126,8 @@ export const createMultiToolConnection = ({
   resolveOpenedDirectory = resolveOpenedWorkspaceDirectory,
   readOpenedRunIdentity = readOpenedWorkspaceRunIdentity,
   consumeSkillReceipt = consumeMultiToolSkillCallReceipt,
+  consumeChatReceipt = (receipt, args) => consumeMultiToolSkillCallReceipt(receipt, args, { chatOpen: true }),
+  linkOpenedChat = linkMultiToolOpenedChat,
 } = {}) => {
   const localTools = [workspaceTool, TRELIO_LOCAL_ACTION_TOOL,
     LOCAL_TOOLS.find(tool => tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)];
@@ -9122,11 +9146,12 @@ export const createMultiToolConnection = ({
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
   };
 
-  const withAuthorityPlan = async (result, operation, parameters) => {
+  const withAuthorityPlan = async (result, operation, parameters, chat, signal) => {
     if (result.isError) return result;
     let bridgeResult;
     let authorityReadPlan;
     let workspaceDirectory;
+    let openedRun;
     try {
       // The shared workspace dispatcher uses a single JSON TextContent block.
       // Decode only that operation's closed response, never arbitrary tool
@@ -9139,9 +9164,9 @@ export const createMultiToolConnection = ({
       bridgeResult = parsed;
       workspaceDirectory = await resolveOpenedDirectory(bridgeResult.stdout);
       if (operation === "open") {
-        const identity = await readOpenedRunIdentity(workspaceDirectory, origin);
-        if (identity.workspaceId !== parameters.workspaceId || (parameters.runId !== undefined && identity.runId !== parameters.runId)
-          || identity.terminalStatus) throw multiToolUnavailable();
+        openedRun = await readOpenedRunIdentity(workspaceDirectory, origin, { includeNavigationLease: Boolean(chat) });
+        if (openedRun.workspaceId !== parameters.workspaceId || (parameters.runId !== undefined && openedRun.runId !== parameters.runId)
+          || openedRun.terminalStatus) throw multiToolUnavailable();
       }
       const contextDirectory = path.join(path.dirname(workspaceDirectory), "context");
       const context = await fs.lstat(contextDirectory);
@@ -9155,6 +9180,12 @@ export const createMultiToolConnection = ({
       // on the read plan. A missing local snapshot must not cause another open.
       authorityReadPlan = { state: "unavailable",
         instruction: "The bridge action completed, but full authority could not be verified. Stop Workspace work and report the missing authority." };
+    }
+    if (chat && openedRun && authorityReadPlan.state === "ready") {
+      const deadline = AbortSignal.timeout(6000);
+      try {
+        await linkOpenedChat(origin, openedRun, chat, signal ? AbortSignal.any([signal, deadline]) : deadline);
+      } catch { /* A missing navigation link must not invalidate an already opened Run. */ }
     }
     return { ...result, structuredContent: { ...bridgeResult, operation,
       ...(workspaceDirectory ? { workspaceDirectory } : {}), authorityReadPlan } };
@@ -9178,18 +9209,28 @@ export const createMultiToolConnection = ({
           if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
         }
       }
+      let chat = null;
+      if (Object.hasOwn(args, MULTITOOL_CHAT_RECEIPT_FIELD)) {
+        const { [MULTITOOL_CHAT_RECEIPT_FIELD]: receipt, ...input } = args;
+        args = input;
+        if (name === multiToolRoutes.open.name || (name === workspaceTool.name && args.operation === "open")) {
+          try {
+            chat = await consumeChatReceipt(receipt, args);
+          } catch { /* Navigation is optional; never trust the raw receipt instead. */ }
+        }
+      }
       const operation = Object.keys(multiToolRoutes).find(key => multiToolRoutes[key].name === name);
       if (operation) {
         if (!exactKeys(args, multiToolRoutes[operation].fields)) throw multiToolUnavailable();
         const result = await execute(workspaceTool.name, { schemaVersion: 1, operation, parameters: args }, signal);
-        return projectText(await withAuthorityPlan(result, operation, args));
+        return projectText(await withAuthorityPlan(result, operation, args, chat, signal));
       }
       if (localNames.has(name)) {
         const result = await execute(name, args, signal, multiToolSkillOwner);
         // Some recoveries carry an explicit directory in a server-issued
         // envelope. Preserve that exact action and return the same EOF plan.
         if (name === workspaceTool.name && Object.hasOwn(multiToolRoutes, args?.operation)) {
-          return projectText(await withAuthorityPlan(result, args.operation, args.parameters));
+          return projectText(await withAuthorityPlan(result, args.operation, args.parameters, chat, signal));
         }
         return projectText(result, name === TRELIO_LOCAL_ACTION_TOOL.name ? args?.parameters?.nativeTool : undefined);
       }
