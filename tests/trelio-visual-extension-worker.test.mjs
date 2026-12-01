@@ -1015,7 +1015,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
 
 test('one file-menu click routes only a fresh native GET and never queries a paused main frame', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
-  let socket, nativeEvent, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
+  let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
   const cdn = 'https://files.download.test/export?sig=PRIVATE_REDIRECT_ID';
   const direct = 'https://files.direct.test/fixture.svg?sig=PRIVATE_FILE_ID';
@@ -1127,19 +1127,48 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
           if (message.kind === 'arm_attachment_click') return { ready: true };
           return { text: 'synthetic', controls: [], nextOffset: null, scanLimited: false };
         } },
-    }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } } };
+    }, WebSocket: class {
+      static OPEN = 1;
+      constructor() { socket = this; this.readyState = 1; }
+      send(value) {
+        const message = JSON.parse(value);
+        sent.push(message);
+        receiveResult?.(message);
+      }
+    } };
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text',
     attachmentDownloads: true, attachmentRedirectDomains: ['download.test'],
     attachmentFilePolicy: { origins: ['https://files.direct.test'] }, deadlineAt: Date.now() + 10_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
+  const waitForWorkerMessage = async (label, matches, startCommand) => {
+    const existing = sent.find(matches);
+    if (existing) return existing;
+    let timer;
+    try {
+      // The digest runs outside the event loop. An arbitrary number of
+      // immediate turns can finish before the worker's exact result arrives.
+      return await new Promise((resolve, reject) => {
+        receiveResult = message => { if (matches(message)) resolve(message); };
+        timer = setTimeout(() => reject(Error('synthetic_command_timeout: ' + label)), 2_000);
+        startCommand?.();
+      });
+    } finally {
+      clearTimeout(timer);
+      receiveResult = undefined;
+    }
+  };
   const dispatch = async (operation, args = {}) => {
-    const id = String(++sequence); socket.onmessage({ data: JSON.stringify({ id, operation, args }) });
-    for (let i = 0; i < 40; i++) { await tick(); const result = sent.find(value => value.kind === 'result' && value.id === id); if (result) return result.result; }
-    throw Error('synthetic_command_timeout');
+    const id = String(++sequence);
+    const message = await waitForWorkerMessage(operation, value => value.kind === 'result' && value.id === id,
+      () => socket.onmessage({ data: JSON.stringify({ id, operation, args }) }));
+    return message.result;
   };
   await dispatch('restore-session-auth', { cookies: [], replace: false });
+  // Restoring cookies acknowledges its command before the worker publishes
+  // its independent readiness signal for ordinary browser commands.
+  await waitForWorkerMessage('bootstrap', message => message.kind === 'hello');
   for (const [next, reason] of [['main', null], ['iframe', null], ['post', 'attachment_link_required'],
     ['foreign', 'attachment_link_required'], ['navigate', 'stale_frame'], ['cdn', null],
     ['cdn-file-scope', null], ['cdn-html', 'attachment_unsupported'], ['cdn-foreign', 'navigation_blocked']]) {

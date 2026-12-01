@@ -2275,6 +2275,9 @@ Exact legacy template bytes для распознавания при мигра�
   only an exact observed-frame binding and one native continuation point.
   A masked transition gets a bounded private re-observation of the same form.
   Delayed same-document rendering never repeats the click or exposes pixels.
+  The synthetic download fixture waits for worker readiness and exact command
+  results under a real deadline. Background hashing can outlive immediate
+  event-loop turns.
   After an acknowledged password click, a blocked screenshot may add only its
   closed visible-field diagnostic. Keep the same HTTPS tab/document, original
   clock, content mask, and read-only result. A code field grants no factor,
