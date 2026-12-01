@@ -28,7 +28,7 @@ const reportFinishProgress = (stage, counts = {}) => {
 };
 
 import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHumanInputSetupCommand, readSkillHumanInputSetupCommands, deliverSkillSetupEnvironment, assertAssistantTaskSkillCommand, assistantTaskArtifactFromOutput, matchesHistoricalReplyHeaders,
-  readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments } from "./trelio-skill-secret-setup.mjs";
+  readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments, decodeAgentSecretFileValue } from "./trelio-skill-secret-setup.mjs";
 import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserControllerEnabled, parseBrowserControllerArguments,
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
@@ -11065,10 +11065,12 @@ const skillCommand = async (
           },
           openValues: resolveCheckoutSecretValues,
         });
-        deliveryDirectory = path.join(os.tmpdir(), `trelio-secret-account-${crypto.randomUUID()}`);
+        deliveryDirectory = path.join(await fs.realpath(os.tmpdir()), `trelio-secret-account-${crypto.randomUUID()}`);
         await ensurePrivateDirectory(deliveryDirectory);
         const file = path.join(deliveryDirectory, "value.json");
-        await writePrivateJsonFile(file, values);
+        const declaredFiles = artifactForCache.parsedPackage.secretAccountProfile.fileFields ?? [];
+        await writePrivateJsonFile(file, await materializeAgentSecretFiles(deliveryDirectory, values,
+          declaredFiles.filter(key => Object.hasOwn(values, key))));
         return { TRELIO_AGENT_SECRET_ACCOUNT_FILE: file };
       });
     } finally {
@@ -20004,6 +20006,27 @@ const submitWithMergeRecovery = async (options, checkpointHead, retainedTaskHand
   }
 };
 
+const writeAgentSecretFile = async (target, bytes) => {
+  try {
+    await fs.writeFile(target, bytes, { flag: "wx", mode: 0o600 });
+    if (process.platform !== "win32") await fs.chmod(target, 0o600);
+    await assertPrivatePathKind(target, "file");
+  } finally {
+    bytes.fill(0);
+  }
+};
+
+const materializeAgentSecretFiles = async (directory, values, fileKeys) => {
+  const bundle = { ...values };
+  for (const [index, key] of fileKeys.entries()) {
+    const { name, bytes } = decodeAgentSecretFileValue(values[key]);
+    const filePath = path.join(directory, `file-${index + 1}`);
+    await writeAgentSecretFile(filePath, bytes);
+    bundle[key] = { name, path: filePath };
+  }
+  return bundle;
+};
+
 const spawnSecretCommand = async ({
   commandArguments,
   deliveryMode,
@@ -20011,6 +20034,7 @@ const spawnSecretCommand = async ({
   environmentVariables,
   secretValue,
   secretValues,
+  fileKeys = [],
   multiToolSkillOwner,
 }) => {
   const [logicalExecutable, ...logicalArgs] = commandArguments;
@@ -20052,11 +20076,25 @@ const spawnSecretCommand = async ({
     childStdin = "pipe";
     grantedStdin = secretValue;
   } else if (deliveryMode === "file") {
-    temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-secret-"));
-    await fs.chmod(temporaryDirectory, 0o700);
+    temporaryDirectory = path.join(await fs.realpath(os.tmpdir()), `trelio-secret-${crypto.randomUUID()}`);
     const secretFilePath = path.join(temporaryDirectory, "value");
-    await fs.writeFile(secretFilePath, secretValue, { mode: 0o600 });
-    await fs.chmod(secretFilePath, 0o600);
+    try {
+      // The parent ACL must already be private before writing any file on
+      // Windows. On POSIX this preserves the existing 0700 / 0600 contract.
+      await ensurePrivateDirectory(temporaryDirectory);
+      if (fileKeys.length === 1 && Object.keys(secretValues).length === 1) {
+        const { bytes } = decodeAgentSecretFileValue(secretValues[fileKeys[0]]);
+        await writeAgentSecretFile(secretFilePath, bytes);
+      } else if (fileKeys.length) {
+        const bundle = await materializeAgentSecretFiles(temporaryDirectory, secretValues, fileKeys);
+        await writePrivateJsonFile(secretFilePath, bundle);
+      } else {
+        await writeAgentSecretFile(secretFilePath, Buffer.from(secretValue, "utf8"));
+      }
+    } catch (error) {
+      await fs.rm(temporaryDirectory, { recursive: true, force: true });
+      throw error;
+    }
     // Фиксированное имя не содержит название секрета и позволяет инструменту
     // прочитать файл без подстановки plaintext в argv или shell history.
     childEnvironment.TRELIO_SECRET_FILE = secretFilePath;
@@ -20155,6 +20193,7 @@ const AGENT_SECRET_FIELD_TYPES = new Set([
   "key",
   "certificate",
   "totp",
+  "file",
 ]);
 
 const normalizeAgentSecretBridgeFields = (rawFields) => {
@@ -20798,7 +20837,7 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
   // передаётся MCP.
   const response = await request(workspaceOrigin, token, `/api/agent-secrets/checkout-grants/${grantId}/consume`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", "x-trelio-agent-secret-file": "v1" },
     // runId берётся только из materialized `.trelio-run.json`. Backend сверяет
     // его с grant и повторно проверяет активную lease в atomic consume.
     body: JSON.stringify({ runId: metadata.runId }),
@@ -20814,6 +20853,12 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
   }
 
   const secretValues = await resolveCheckoutSecretValues(payload, companyEncryption);
+  const fileKeys = payload.fileKeys ?? [];
+  if (!Array.isArray(fileKeys) || new Set(fileKeys).size !== fileKeys.length
+    || fileKeys.some(key => !Object.hasOwn(secretValues, key))
+    || (fileKeys.length && payload.deliveryMode !== "file")) {
+    throw new Error("Trelio вернул некорректный транспорт файла Agent Secret.");
+  }
   const secretValue = typeof payload.value === "string"
     ? payload.value
     : payload.fieldKeys?.length === 1 && typeof secretValues[payload.fieldKeys[0]] === "string"
@@ -20830,6 +20875,7 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
     environmentVariables: payload.environmentVariables,
     secretValue,
     secretValues,
+    fileKeys,
     multiToolSkillOwner,
   });
 });

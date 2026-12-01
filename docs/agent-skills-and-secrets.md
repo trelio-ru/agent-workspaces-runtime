@@ -521,6 +521,15 @@ Plugin не кеширует value и не повышает policy, возвра
 
 ## Agent Secrets
 
+При файловом checkout обычный single-field вызов получает байты через
+`TRELIO_SECRET_FILE`. Mixed-field вызов получает приватный JSON с
+`{name,path}` на файловых ключах. В signed account delivery этот же JSON
+доступен через `TRELIO_AGENT_SECRET_ACCOUNT_FILE`. Пакет перечисляет
+файловые ключи в подписанном `trelio-account-secret-files.json`, а host
+сверяет их с ответом Trelio и удаляет файлы после процесса. В consume
+обычного Run host объявляет `x-trelio-agent-secret-file: v1`.
+
+
 Agent Secret – контейнер именованных полей: одна карточка может содержать
 `username`, `password`, `totp` и другие связанные значения. Режим хранения
 пользователь больше не выбирает: он однозначно следует состоянию компании.

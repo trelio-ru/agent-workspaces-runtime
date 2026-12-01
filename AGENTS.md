@@ -2519,3 +2519,6 @@ same runtime contract. Cover actual skill/import/bootstrap child processes.
   arbitrary settled actions are never re-executed or called effect-free; old
   cancellation/lease/read/ACK stays immutable. See the prepared-output section
   in `docs/assistant-scheduler.md`; backend capability precedes runtime activation.
+
+Файловая выдача Agent Secrets использует приватный каталог вызова по
+[контракту](docs/agent-skills-and-secrets.md#agent-secrets).

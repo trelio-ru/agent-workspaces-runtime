@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  assertSkillSecretAccountUse, readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments,
+  assertSkillSecretAccountUse, decodeAgentSecretFileValue, readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments,
 } from "../host-runtime/scripts/trelio-skill-secret-setup.mjs";
 
 const secretId = "9ac6cad7-68a5-4dbf-8812-5d4ce4185fd4";
@@ -92,4 +92,25 @@ test("the signed account uses the selected encrypted transport and opens only it
     ...deps, fetchCheckout: async (...args) => ({ ...await deps.fetchCheckout(...args), storageMode: "trelio" }),
   }), { code: "SKILL_SECRET_ACCOUNT_UNAVAILABLE" });
   assert.equal(fetches, 2, "A mismatched response is never retried against the public origin");
+});
+
+test("signed file fields decode bytes and cannot fall back to textual account fields", () => {
+  const descriptor = { path: "trelio-account-secret.json", bytes: Buffer.from(JSON.stringify(profile)) };
+  const declared = (fields) => readSkillSecretAccountProfile([
+    descriptor, { path: "trelio-account-secret-files.json", bytes: Buffer.from(JSON.stringify(fields)) },
+  ]);
+  assert.deepEqual(declared(["password"]), { ...profile, fileFields: ["password"] });
+  assert.throws(() => declared(["undeclared"]), { code: "SKILL_SECRET_ACCOUNT_PROFILE_INVALID" });
+
+  const content = Buffer.from([0x00, 0x80, 0xff]);
+  const wire = JSON.stringify({name: "fixture.p12", base64: content.toString("base64")});
+  assert.deepEqual(decodeAgentSecretFileValue(wire), {name: "fixture.p12", bytes: content});
+  assert.throws(() => decodeAgentSecretFileValue(JSON.stringify({name: "../fixture.p12", base64: "AAAA"})));
+
+  const selector = { secretId, command: "doctor" };
+  const checkout = { companyId, secretId, fieldKeys: profile.fields, deliveryMode: "file" };
+  const trust = { level: "platform_verified", artifactLevel: "platform_verified", requiresDeviceConsent: false };
+  const input = { profile: declared(["password"]), selector, checkout, trust, companyId };
+  assert.throws(() => assertSkillSecretAccountUse(input), { code: "SKILL_SECRET_ACCOUNT_UNAVAILABLE" });
+  assert.doesNotThrow(() => assertSkillSecretAccountUse({ ...input, checkout: { ...checkout, fileKeys: ["password"] } }));
 });

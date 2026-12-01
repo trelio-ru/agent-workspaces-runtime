@@ -543,11 +543,15 @@ const invalidAccount = (code = 'SKILL_SECRET_ACCOUNT_UNAVAILABLE') =>
 // it can consume. A capability on its own does not authorize credential use.
 export function readSkillSecretAccountProfile(files) {
   const file = files.find(item => item.path === 'trelio-account-secret.json');
-  if (!file) return null;
-  if (file.bytes.length > 4096) throw invalidAccount('SKILL_SECRET_ACCOUNT_PROFILE_INVALID');
-  let profile;
-  try { profile = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(file.bytes)); }
-  catch { throw invalidAccount('SKILL_SECRET_ACCOUNT_PROFILE_INVALID'); }
+  const extension = files.find(item => item.path === 'trelio-account-secret-files.json');
+  if (!file && !extension) return null;
+  const readJson = (source) => {
+    try {
+      if (!source || source.bytes.length > 4096) throw new Error();
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(source.bytes));
+    } catch { throw invalidAccount('SKILL_SECRET_ACCOUNT_PROFILE_INVALID'); }
+  };
+  const profile = readJson(file);
   const unique = (list, pattern) => Array.isArray(list) && list.length > 0 && list.length <= 16
     && list.every(value => typeof value === 'string' && pattern.test(value))
     && new Set(list).size === list.length;
@@ -560,7 +564,12 @@ export function readSkillSecretAccountProfile(files) {
     || !unique(profile.commands, COMMAND) || !profile.commands.includes('doctor')) {
     throw invalidAccount('SKILL_SECRET_ACCOUNT_PROFILE_INVALID');
   }
-  return profile;
+  if (!extension) return profile;
+  const fileFields = readJson(extension);
+  if (!unique(fileFields, FIELD_KEY) || fileFields.some(key => (
+    !profile.fields.includes(key) && !profile.optionalFields?.includes(key)
+  ))) throw invalidAccount('SKILL_SECRET_ACCOUNT_PROFILE_INVALID');
+  return { ...profile, fileFields };
 }
 
 export function splitSkillSecretAccountArguments(args) {
@@ -586,6 +595,28 @@ export function assertSkillSecretAccountUse({ profile, selector, checkout, trust
     || !profile.fields.every(key => checkout.fieldKeys.includes(key))
     || checkout.fieldKeys.some(key => !profile.fields.includes(key) && !profile.optionalFields?.includes(key))) {
     throw invalidAccount();
+  }
+  const fileKeys = checkout.fieldKeys.filter(key => profile.fileFields?.includes(key));
+  const deliveredFileKeys = checkout.fileKeys ?? [];
+  if (!Array.isArray(deliveredFileKeys) || deliveredFileKeys.length !== fileKeys.length
+    || fileKeys.some(key => !deliveredFileKeys.includes(key))) throw invalidAccount();
+}
+
+// Parse the value only inside the protected host. Names are metadata for the
+// consumer: they are never used as paths in the temporary delivery directory.
+export function decodeAgentSecretFileValue(value) {
+  try {
+    if (typeof value !== 'string' || value.length > 702_000) throw new Error();
+    const { name, base64, ...extra } = JSON.parse(value);
+    if (Object.keys(extra).length || typeof name !== 'string' || !name || name.length > 255
+      || /[\\/\u0000-\u001f\u007f]/u.test(name) || name === '.' || name === '..'
+      || typeof base64 !== 'string' || !base64.length) throw new Error();
+    const bytes = Buffer.from(base64, 'base64');
+    if (!bytes.length || bytes.length > 512 * 1024 || bytes.toString('base64') !== base64) throw new Error();
+    return { name, bytes };
+  } catch {
+    // Don't retain the source value as the cause or include it in diagnostics.
+    throw invalidAccount('AGENT_SECRET_FILE_INVALID');
   }
 }
 
@@ -616,10 +647,11 @@ export async function readSkillSecretAccountValues({
     || checkout.storageMode !== (protection ? "company_e2ee" : "trelio")) throw invalidAccount();
   assertSkillSecretAccountUse({ profile, selector, checkout, trust, companyId });
 
+  const fileKeys = checkout.fileKeys ?? [];
   const values = await openValues(checkout, protection);
   const keys = Object.keys(values);
   if (keys.length !== checkout.fieldKeys.length || keys.some(key => !checkout.fieldKeys.includes(key))
-    || Object.values(values).some(value => typeof value !== "string" || !value.trim()
-      || Buffer.byteLength(value, "utf8") > 4096 || value.includes("\0"))) throw invalidAccount();
+    || Object.entries(values).some(([key, value]) => typeof value !== "string" || !value.trim()
+      || (!fileKeys.includes(key) && (Buffer.byteLength(value, "utf8") > 4096 || value.includes("\0"))))) throw invalidAccount();
   return values;
 }
