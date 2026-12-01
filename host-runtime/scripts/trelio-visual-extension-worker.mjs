@@ -65,7 +65,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   let socket, frame, pendingLink, manual = config.manual === true, tail = Promise.resolve();
   let authenticating = false;
-  let protectedSecretTab, followingSecretClick, submittedLogin;
+  let protectedSecretTab, followingSecretClick, submittedLogin, submittedPassword;
   const secretDocumentMasks = new Map();
   function maskSecretDocument(tabId, loaderId) {
     const mask = secretDocumentMasks.get(tabId) ?? { loaders: new Set(), closed: false };
@@ -242,6 +242,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     secretDocumentMasks.delete(tabId);
     if (protectedSecretTab?.tabId === tabId) protectedSecretTab = undefined;
     if (followingSecretClick?.tabId === tabId) followingSecretClick = undefined;
+    if (submittedPassword?.tabId === tabId) submittedPassword = undefined;
     if (info.isWindowClosing) windowClosing(info.windowId, true);
   });
   // Numeric main-document evidence only: no request/response headers or body,
@@ -293,6 +294,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationGenerations.delete(source.tabId);
     rootFrames.delete(source.tabId);
     dialogs.delete(source.tabId); dialogGuards.delete(source.tabId); notifyDialogs();
+    if (submittedPassword?.tabId === source.tabId) submittedPassword = undefined;
     if (frame?.tabId === source.tabId) frame = undefined;
     if (pendingAttachment?.tabId === source.tabId) pendingAttachment.reject(Error('operation_failed'));
     if (pendingAudio?.tabId === source.tabId) pendingAudio.reject(Error('operation_failed'));
@@ -1005,6 +1007,30 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function captureDefault(navigationStage) {
     return currentDialog() ? captureDialog() : config.observationMode === 'text' ? captureText({}, navigationStage) : capture(navigationStage);
   }
+  async function observeBlockedPasswordOutcome() {
+    const submitted = submittedPassword;
+    const available = () => submitted && submittedPassword === submitted
+      && Date.now() < submitted.expiresAt && !guardFailed && !manual && !authenticating && !currentDialog()
+      && !documentFailures.has(submitted.tabId) && !httpFailures.has(submitted.tabId);
+    if (!available()) return null;
+
+    // Bind both reads to the live top document in the original tab. The
+    // isolated probe returns a closed form shape while the mask stays active.
+    const tab = await selected(), generation = navigationGeneration(tab.id);
+    if (tab.id !== submitted.tabId || !attached.has(tab.id) || new URL(tab.url).origin !== submitted.origin) return null;
+    const before = (await command(tab.id, 'Page.getFrameTree')).frameTree?.frame;
+    const url = committedBrowserFrameUrl(before);
+    if (!before?.id || !before.loaderId || before.mimeType !== 'text/html' || url !== new URL(tab.url).href
+      || !available() || navigationGeneration(tab.id) !== generation) return null;
+    const observed = await chrome.tabs.sendMessage(tab.id, { kind: 'protected-password-outcome' }, { frameId: 0 });
+    if (!['password_form_visible', 'verification_code_visible'].includes(observed)) return null;
+    const after = (await command(tab.id, 'Page.getFrameTree')).frameTree?.frame;
+    const liveTab = await selected();
+    return available() && liveTab.id === tab.id && attached.has(tab.id) && navigationGeneration(tab.id) === generation
+      && after?.id === before.id && after.loaderId === before.loaderId
+      && committedBrowserFrameUrl(after) === url && new URL(liveTab.url).href === url ? observed : null;
+  }
+
   async function observePasswordAfterSubmit() {
     const previous = submittedLogin;
     const now = Date.now();
@@ -1389,6 +1415,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (op === 'navigate') {
       const url = allowedNavigation(args.url);
       submittedLogin = undefined;
+      submittedPassword = undefined;
       frame = undefined;
       navigationStage?.('navigate_tab');
       await tabCleanup;
@@ -1407,7 +1434,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await pause(1000);
       return args.expectedDocumentUrl ? captureText({ expectedDocumentUrl: args.expectedDocumentUrl }, navigationStage) : captureDefault(navigationStage);
     }
-    if (op === 'screenshot') return await waitForProtectedPasswordReceipt() ?? capture(navigationStage);
+    if (op === 'screenshot') {
+      const password = await waitForProtectedPasswordReceipt();
+      if (password) return password;
+      try {
+        return await capture(navigationStage);
+      } catch (error) {
+        if (error.message !== 'manual_control_active') throw error;
+        const authenticationDiagnostic = await observeBlockedPasswordOutcome().catch(() => null);
+        if (!authenticationDiagnostic) throw error;
+        return { state: 'error', reason: 'manual_control_active', authenticationDiagnostic };
+      }
+    }
     if (op === 'click' && followingSecretClick?.observation.frameId === args.frameId) {
       const binding = followingSecretClick, original = binding.observation;
       // Spend before inspecting the hit or dispatching anything. A lost
@@ -1436,8 +1474,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
       assertInputCurrent(original);
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
-      if (!original.passwordPoint) submittedLogin = { tabId: tab.id, origin: new URL(binding.url).origin,
+      const submitted = { tabId: tab.id, origin: new URL(binding.url).origin,
         expiresAt: Math.min(config.deadlineAt, Date.now() + 60_000) };
+      if (original.passwordPoint) submittedPassword = submitted;
+      else submittedLogin = submitted;
       await pause(500);
       try {
         const observation = await captureDefault(navigationStage);
@@ -1697,7 +1737,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Reconnect only the transport. Never resend a previous action or infer
     // its outcome from a missing reply after worker/browser disconnect.
     socket.onclose = () => {
-      frame = undefined; followingSecretClick = undefined; protectedSecretTab = undefined;
+      frame = undefined; followingSecretClick = undefined; protectedSecretTab = undefined; submittedPassword = undefined;
       if (!stopping) setTimeout(connect, 1000);
     };
   }

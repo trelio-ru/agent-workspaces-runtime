@@ -9,7 +9,7 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { visualFrame, parseVisualSkillOutput, visualStatus, validateVisualResult, normalizeBrowserVisualResult,
+import { visualFrame, parseVisualSkillOutput, visualStatus, validateVisualResult, validateVisualCommandResult, visualMcpResult, normalizeBrowserVisualResult,
   visualStartupDiagnostic, visualStartupPhase, visualStartupReason } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { visualSessionBinding, createVisualControlServer, runVisualSession } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { prepareVisualPrivateDirectory, runVisualChild, visualChildEnvironment, loadVisualDependencies,
@@ -37,6 +37,21 @@ test('document refusal exposes only closed browser evidence', () => {
     { stage: 'renderer_focus', httpStatus: 200 }, { stage: 'PRIVATE_STAGE' },
   ]) assert.throws(() => visualStatus('error', 'document_blocked', { documentDiagnostic: payload }), /VISUAL_RESULT_INVALID/);
   assert.throws(() => visualStatus('ready', 'none', { documentDiagnostic: evidence }), /VISUAL_RESULT_INVALID/);
+});
+
+test('password outcome evidence stays a screenshot-only refusal without a frame or page content', () => {
+  const sessionId = randomUUID();
+  const evidence = visualStatus('error', 'manual_control_active', { sessionId, authenticationDiagnostic: 'verification_code_visible' });
+  assert.equal(validateVisualCommandResult(evidence, 'screenshot', {}), evidence);
+  assert.throws(() => validateVisualCommandResult(evidence, 'click', {}), /VISUAL_RESULT_INVALID/);
+  const projected = visualMcpResult(evidence);
+  assert.equal(projected.isError, true);
+  assert.equal(projected.content.length, 1);
+  assert.deepEqual(JSON.parse(projected.content[0].text), {
+    state: 'error', reason: 'manual_control_active', sessionId, authenticationDiagnostic: 'verification_code_visible',
+  });
+  for (const extra of [{ frameId: randomUUID() }, { authenticationDiagnostic: 'site text' }, { sessionId: undefined }, { reason: 'operation_failed' }])
+    assert.throws(() => validateVisualResult({ ...evidence, ...extra }), /VISUAL_RESULT_INVALID/);
 });
 
 test('closed startup diagnostics cross actual worker HTTP and typed MCP unchanged without raw output fallback', async () => {

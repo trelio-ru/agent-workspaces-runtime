@@ -4560,8 +4560,8 @@ and checkout keep their original limits. The worker checks the original tab,
 document and button again and spends this continuation before input. It returns
 the next independently guarded observation when the browser navigates. A
 successful fill or click still needs an independent authentication read-back.
-Password/OTP screens continue to use their separate observation guard. When that guard refuses
-after the browser has acknowledged the one native click, the reply reports
+Password/OTP screens use their separate observation guard. If the guard
+refuses after the browser acknowledged the native click, the reply reports
 `protected_submit_dispatched` with no pixels or page content. This records
 only the input dispatch. It does not report sign-in success or authorize
 another click. An independent read may observe a later non-sensitive page.
@@ -4593,6 +4593,15 @@ same committed destination. Only a new field-only `password` grant with
 `input[type="password"]` can use this frame. Its existing one-use follow-up
 click is restricted to the reported point. An actual signed-in page must
 still be verified separately.
+
+For 60 seconds after the acknowledged password click, a blocked screenshot
+may report `authenticationDiagnostic=password_form_visible` or
+`authenticationDiagnostic=verification_code_visible`. The worker checks the
+same owned tab, committed HTTPS origin and stable top document around the
+value-free probe. The result remains `manual_control_active` and carries no
+form content, account, selector, frame or input permission. A visible field
+establishes neither password rejection nor the method for receiving a code.
+Ambiguous forms and changed or unverified documents keep the plain refusal.
 
 Genuine pre-consume adapter refusals retain a closed reason through the
 assistant Workspace process and facade. This receipt only classifies that

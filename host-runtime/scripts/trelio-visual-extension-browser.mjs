@@ -1261,7 +1261,11 @@ export class ExtensionVisualBrowser {
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' ? 'read-text' : 'screenshot';
       const value = await this.#send(wireOperation, args);
+      if (value.authenticationDiagnostic !== undefined
+        && (operation !== 'screenshot' || !this.#assistantBrowserSecrets || value.state !== 'error'
+          || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,reason,state')) throw fault('invalid_input');
       if (value.state === 'error') return visualStatus('error', value.reason, { sessionId: this.sessionId,
+        ...(value.authenticationDiagnostic !== undefined ? { authenticationDiagnostic: value.authenticationDiagnostic } : {}),
         ...(operation === 'download-attachment' && value.reason === 'navigation_blocked' && value.attachmentDiagnostic
           ? { attachmentDiagnostic: validateVisualAttachmentDiagnostic(value.attachmentDiagnostic) } : {}),
         ...(operation === 'download-audio' && value.reason === 'attachment_unsupported' && value.audioDiagnostic

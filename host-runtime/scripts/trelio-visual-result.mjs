@@ -205,7 +205,7 @@ function validatePng(bytes, discardBrowserColorProfile = false) {
 }
 
 function validateResult(value, discardBrowserColorProfile) {
-  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
   if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
     || !uuid.test(value.sessionId) || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();
   if (value.reason === 'protected_password_ready') {
@@ -216,6 +216,10 @@ function validateResult(value, discardBrowserColorProfile) {
     return value;
   }
   if (value.submitPoint !== undefined) fail();
+  if (value.authenticationDiagnostic !== undefined && (value.state !== 'error' || value.reason !== 'manual_control_active'
+    || !uuid.test(value.sessionId ?? '')
+    || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,kind,reason,sessionId,state'
+    || !['password_form_visible', 'verification_code_visible'].includes(value.authenticationDiagnostic))) fail();
   if (value.attachmentDiagnostic !== undefined) {
     if (value.state !== 'error' || value.reason !== 'navigation_blocked') fail();
     validateVisualAttachmentDiagnostic(value.attachmentDiagnostic);
@@ -255,6 +259,7 @@ function validateResult(value, discardBrowserColorProfile) {
 // The authenticated worker and its requesting skill may exchange the original
 // CSV in memory. The public MCP validator never accepts this private envelope.
 export function validateVisualCommandResult(value, operation, args) {
+  if (value?.authenticationDiagnostic !== undefined && operation !== 'screenshot') fail();
   const inline = operation === 'download-attachment' && args?.inlineMimeType === 'text/csv';
   if (value?.kind !== INLINE_TEXT_KIND) {
     if (inline && value?.kind === BROWSER_FILE_KIND) fail();

@@ -16,7 +16,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000 } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -25,7 +25,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
   const open = (type = nextType, message = 'Send the reviewed message?', extra = {}) => nativeEvent({ tabId: 1 }, 'Page.javascriptDialogOpening',
     { type, message, url: currentUrl, ...extra });
-  const context = { URL, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID },
+  const context = { URL, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID, subtle: webcrypto.subtle },
     // Real event-loop yields, without the unrelated post-input animation wait.
     setTimeout(fn) { return setTimeout(fn, 0); }, clearTimeout,
     OffscreenCanvas: class {
@@ -109,6 +109,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
         async update(_id, input) { assert.equal(policy.length, 1, 'notification policy precedes provider navigation'); tabUpdates.push(JSON.parse(JSON.stringify(input))); if(input.url)navigation.push(input.url);currentUrl = input.url || currentUrl; return { id: 1, url: currentUrl, status: 'complete' }; },
         async sendMessage(_id, message, target) {
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
+          if (message.kind.startsWith('protected-password-')) return protectedFormProbe?.(message.kind);
           if (message.kind === 'arm_link_click') await armLink?.();
           if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
           if (message.kind === 'read_rendered_text' && (await textObservation?.(message)) === true)
@@ -272,6 +273,56 @@ for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-d
     }
     assert.equal((await worker.dispatch('click', input)).reason, 'stale_frame');
     assert.equal(worker.counts().clicks, ['confirmed', 'next-password-form'].includes(mode) ? 1 : 0);
+    assert.equal(worker.sent.some(item => JSON.stringify(item).includes('fixture-value')), false);
+  });
+}
+
+for (const scenario of ['password_form_visible', 'verification_code_visible', 'changed_document', 'unrecognized_value']) {
+  test('a masked password submission reports only a stable known form shape: ' + scenario, async () => {
+    let worker;
+    const protectedPage = () => worker?.counts().clicks > 0;
+    worker = await dialogWorker({
+      assistantBrowserSecrets: true, credentialCheck: protectedPage, textObservation: protectedPage,
+      protectedFormProbe(kind) {
+        if (kind === 'protected-password-form' && worker.counts().clicks === 1) return { x: 25, y: 30 };
+        if (kind === 'protected-password-outcome' && worker.counts().clicks === 2) {
+          if (scenario === 'changed_document') {
+            worker.frameEvent('Page.navigatedWithinDocument', { frameId: 'main' });
+            return 'verification_code_visible';
+          }
+          return scenario;
+        }
+        return null;
+      },
+    });
+    const targetUrl = 'https://example.test/';
+    const fill = async (target, key) => {
+      const handle = randomUUID();
+      assert.equal((await worker.dispatch('secret-browser-bind', { handle, expiry: Date.now() + 8000, ...target })).state, 'bound');
+      assert.equal((await worker.dispatch('secret-browser-native', {
+        handle, method: 'Runtime.evaluate', params: {
+          contextId: 9, returnByValue: true, expression: 'globalThis.__trelioSecretBrowserApply(' + JSON.stringify({ [key]: 'fixture-value' }) + ')',
+        },
+      })).state, 'accepted');
+      assert.equal((await worker.dispatch('secret-browser-release', { handle, allowFollowingClick: true })).state, 'released');
+    };
+    const initial = await worker.dispatch('read-text');
+    await fill({ targetUrl }, 'username');
+    const password = await worker.dispatch('click', { frameId: initial.frameId, x: 20, y: 25 });
+    assert.equal(password.reason, 'protected_password_ready');
+    await fill({ frameId: password.frameId, targetOrigin: new URL(targetUrl).origin,
+      targetUrlSha256: createHash('sha256').update(targetUrl).digest('hex') }, 'password');
+    const input = { frameId: password.frameId, ...password.submitPoint };
+    assert.deepEqual(await worker.dispatch('click', input), {
+      state: 'manual_input_required', reason: 'protected_submit_dispatched',
+    });
+
+    const expected = { state: 'error', reason: 'manual_control_active' };
+    if (['password_form_visible', 'verification_code_visible'].includes(scenario)) expected.authenticationDiagnostic = scenario;
+    assert.deepEqual(await worker.dispatch('screenshot'), expected);
+    assert.equal((await worker.dispatch('read-text')).reason, 'manual_control_active');
+    assert.equal((await worker.dispatch('click', input)).reason, 'stale_frame');
+    assert.equal(worker.counts().clicks, 2);
     assert.equal(worker.sent.some(item => JSON.stringify(item).includes('fixture-value')), false);
   });
 }

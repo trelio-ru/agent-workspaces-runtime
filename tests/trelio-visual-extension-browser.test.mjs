@@ -20,7 +20,8 @@ import { syntheticDocx } from './fixtures/visual-docx.mjs';
 import { observeVisualForeground } from './fixtures/visual-foreground.mjs';
 import vm from 'node:vm';
 
-test('native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks',
+for (const afterPassword of ['signed-in', 'verification-code']) test(
+  'native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks: ' + afterPassword,
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-secret-')));
     const keyFile = path.join(directory, 'fixture.key'), certFile = path.join(directory, 'fixture.pem');
@@ -62,7 +63,11 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
             const fields = new URLSearchParams(body);
             received.push(fields.get('password') === passwordValue && fields.get('hidden-copy') === 'untouched'
               && fields.get('intent') === 'continue');
-            response.end('<!doctype html><title>Fixture</title><p>VERIFIED AUTHENTICATED DOCUMENT</p>');
+            response.end(afterPassword === 'signed-in'
+              ? '<!doctype html><title>Fixture</title><p>VERIFIED AUTHENTICATED DOCUMENT</p>'
+              : `<!doctype html><title>Private fixture</title><p>${passwordValue}</p>
+                <div hidden><input type="password" value="hidden-private-value"></div>
+                <input type="text" autocomplete="one-time-code" value="123456">`);
           });
           return;
         }
@@ -245,8 +250,19 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
       await request({ operation: 'release', handle: passwordHandle }).then(response => response.json());
       assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
       const signedIn = await browser.call('click', passwordClick);
-      assert.equal(signedIn.state, 'ready', signedIn.reason);
-      assert.match(signedIn.text, /VERIFIED AUTHENTICATED DOCUMENT/u);
+      if (afterPassword === 'signed-in') {
+        assert.equal(signedIn.state, 'ready', signedIn.reason);
+        assert.match(signedIn.text, /VERIFIED AUTHENTICATED DOCUMENT/u);
+      } else {
+        assert.equal(signedIn.reason, 'protected_submit_dispatched');
+        const blocked = await browser.call('screenshot');
+        assert.deepEqual(blocked, { kind: 'trelio.visual-browser/v1', state: 'error',
+          reason: 'manual_control_active', sessionId: view.sessionId, authenticationDiagnostic: 'verification_code_visible' });
+        const outcome = visualMcpResult(blocked);
+        assert.equal(outcome.content.length, 1);
+        assert.doesNotMatch(outcome.content[0].text, /fixture-password|hidden-private-value|123456|Private fixture/u);
+        assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+      }
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
     } finally {

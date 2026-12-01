@@ -1120,6 +1120,18 @@ export function installVisualAuthentication(definition, manualCompletion, select
         respond(success ? { state: 'success', documentId } : { state: 'unknown' }); return;
       }
       if (message?.kind === 'authentication-guard') { respond({ blocked: sensitive() || Boolean(definition?.steps.some(step => challenge(step))) }); return; }
+      if (message?.kind === 'protected-password-outcome') {
+        // Report only a standard visible field's type. A visible password
+        // does not establish rejection. A code field does not identify its
+        // factor. Neither field values nor the site's explanation are read.
+        const passwords = document.querySelectorAll('input[type="password"]');
+        const codes = document.querySelectorAll('input[autocomplete="one-time-code" i]');
+        if (passwords.length + codes.length > 64) { respond(null); return; }
+        const visiblePasswords = [...passwords].filter(visible).length;
+        const visibleCodes = [...codes].filter(visible).length;
+        if (visiblePasswords + visibleCodes !== 1) { respond(null); return; }
+        respond(visiblePasswords === 1 ? 'password_form_visible' : 'verification_code_visible'); return;
+      }
       if (message?.kind === 'protected-password-form') {
         // The extension asks only after the original protected submit. Keep
         // the account label, field value and arbitrary site content inside
