@@ -702,6 +702,40 @@ test('manual completion accepts only bounded signed exact-origin conditions befo
   }
 });
 
+test('the isolated post-submit probe distinguishes absent fields from unavailable controls', () => {
+  let listen;
+  const top = {}; top.top = top;
+  class Control {
+    closest() { return null; }
+    getBoundingClientRect() { return { left: 10, top: 20, right: 50, bottom: 40, width: 40, height: 20 }; }
+  }
+  const inputs = [], buttons = [];
+  const scope = {
+    window: top, HTMLElement: Control, HTMLInputElement: Control, HTMLButtonElement: Control,
+    innerWidth: 100, innerHeight: 100, crypto: { randomUUID },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    document: {
+      querySelectorAll: selector => selector === 'input[type="password"]' ? inputs
+        : selector === 'button,input[type="submit"]' ? buttons : [],
+      elementFromPoint: () => null,
+    },
+    chrome: { runtime: { id: 'fixture', onMessage: { addListener(fn) { listen = fn; } } } },
+  };
+  vm.runInNewContext(`(${installVisualAuthentication.toString()})(null)`, scope);
+  const probe = () => {
+    let result;
+    listen({ kind: 'protected-password-form' }, { id: 'fixture' }, value => { result = value; });
+    return JSON.parse(JSON.stringify(result));
+  };
+  assert.deepEqual(probe(), { stage: 'password_field_absent' });
+  inputs.push(Object.assign(new Control(), { value: 'PRIVATE', form: null }));
+  assert.deepEqual(probe(), { stage: 'password_field_unavailable' });
+  inputs[0].value = '';
+  assert.deepEqual(probe(), { stage: 'submit_unavailable' });
+  buttons.push(Object.assign(new Control(), { type: 'button', innerText: 'Continue', form: null }));
+  assert.deepEqual(probe(), { stage: 'submit_not_hittable' });
+});
+
 test('manual completion isolated probe returns only scalar evidence and refuses loading, challenges, duplicates and other pages', () => {
   const origin = 'https://app.example.test'; let listener;
   class Element {

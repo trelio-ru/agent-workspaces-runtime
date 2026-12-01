@@ -1010,29 +1010,35 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const now = Date.now();
     if (!previous || now >= previous.expiresAt || manual || authenticating || currentDialog()) return null;
     const tab = await selected();
-    if (tab.id !== previous.tabId || new URL(tab.url).origin !== previous.origin || secretDocumentMasks.get(tab.id)?.closed
-      || documentFailures.has(tab.id) || httpFailures.has(tab.id)) return null;
+    if (tab.id !== previous.tabId || new URL(tab.url).origin !== previous.origin) return { stage: 'target_changed' };
+    if (secretDocumentMasks.get(tab.id)?.closed || documentFailures.has(tab.id)
+      || httpFailures.has(tab.id)) return { stage: 'document_unavailable' };
     const generation = navigationGeneration(tab.id);
     const { frameTree } = await command(tab.id, 'Page.getFrameTree');
     const document = frameTree?.frame;
     const url = committedBrowserFrameUrl(document);
     if (!document?.id || !document.loaderId || document.mimeType !== 'text/html'
-      || url !== new URL(tab.url).href) return null;
+      || url !== new URL(tab.url).href) return { stage: 'document_unavailable' };
     const point = await chrome.tabs.sendMessage(tab.id, { kind: 'protected-password-form' }, { frameId: 0 });
-    if (!point || Object.keys(point).sort().join(',') !== 'x,y'
-      || ![point.x, point.y].every(value => Number.isInteger(value) && value >= 0 && value <= 8192)) return null;
     const after = (await command(tab.id, 'Page.getFrameTree')).frameTree?.frame;
     if (previous !== submittedLogin || generation !== navigationGeneration(tab.id)
       || committedBrowserFrameUrl(after) !== url || after?.id !== document.id || after.loaderId !== document.loaderId
       || guardFailed || Date.now() >= previous.expiresAt || manual || authenticating || currentDialog()
       || documentFailures.has(tab.id) || httpFailures.has(tab.id)) return null;
+    // Both positive and negative renderer results are useful only on the
+    // same committed document. Reduce the refusal before it leaves the
+    // worker and preserve the original one-use submit acknowledgement.
+    if (!point || Object.keys(point).sort().join(',') !== 'x,y'
+      || ![point.x, point.y].every(value => Number.isInteger(value) && value >= 0 && value <= 8192)) {
+      const stage = point && Object.keys(point).join(',') === 'stage'
+        && ['password_field_absent', 'password_field_unavailable', 'additional_factor_visible',
+          'submit_unavailable', 'submit_not_hittable'].includes(point.stage)
+        ? point.stage : 'observation_unavailable';
+      return { stage };
+    }
     return { tabId: tab.id, generation, mainFrameId: document.id, loaderId: document.loaderId, url, point };
   }
-  async function protectedPasswordReceipt() {
-    // An optional probe can fail after a known click. Keep its original
-    // dispatch receipt and leave the credential screen masked.
-    const next = await observePasswordAfterSubmit().catch(() => null);
-    if (!next) return null;
+  function protectedPasswordReceipt(next) {
     const frameId = crypto.randomUUID();
     // This frame has no pixels and cannot authorize general input. Reuse the
     // existing Secret observation binding with a fixed password check, then
@@ -1045,25 +1051,27 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   async function waitForProtectedPasswordReceipt() {
     const submitted = submittedLogin;
-    if (!submitted) return null;
+    if (!submitted) return {};
     const deadline = Math.min(submitted.expiresAt, Date.now() + 5000);
     // A provider can mount its next form asynchronously in the masked
     // document. Keep the same acknowledged input, owner and deadline while
     // rechecking only the private value-free form. Never replay native input,
     // unmask content or wait past an actual manual/browser-dialog handoff.
     // Bound native reads independently of the wall clock and renderer timers.
+    let stage;
     for (let probe = 0; probe < 25 && submittedLogin === submitted && Date.now() < deadline
       && !guardFailed && !manual && !authenticating && !currentDialog(); probe++) {
-      const receipt = await protectedPasswordReceipt();
-      if (receipt) return receipt;
+      const next = await observePasswordAfterSubmit().catch(() => ({ stage: 'observation_unavailable' }));
+      if (next?.point) return { receipt: protectedPasswordReceipt(next) };
+      stage = next?.stage ?? 'observation_unavailable';
       const remaining = deadline - Date.now();
       if (remaining > 0) await pause(Math.min(200, remaining));
     }
-    return null;
+    return { stage };
   }
   async function currentPasswordReceipt(observation) {
     const next = await observePasswordAfterSubmit();
-    return next && observation.tabId === next.tabId && observation.generation === next.generation
+    return next?.point && observation.tabId === next.tabId && observation.generation === next.generation
       && observation.mainFrameId === next.mainFrameId && observation.loaderId === next.loaderId
       && observation.url === next.url && observation.passwordPoint.x === next.point.x
       && observation.passwordPoint.y === next.point.y;
@@ -1400,7 +1408,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await pause(1000);
       return args.expectedDocumentUrl ? captureText({ expectedDocumentUrl: args.expectedDocumentUrl }, navigationStage) : captureDefault(navigationStage);
     }
-    if (op === 'screenshot') return await waitForProtectedPasswordReceipt() ?? capture(navigationStage);
+    if (op === 'screenshot') return (await waitForProtectedPasswordReceipt()).receipt ?? capture(navigationStage);
     if (op === 'click' && followingSecretClick?.observation.frameId === args.frameId) {
       const binding = followingSecretClick, original = binding.observation;
       // Spend before inspecting the hit or dispatching anything. A lost
@@ -1441,7 +1449,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Report dispatch separately from the provider's unverified result.
       // The original frame remains spent and neither pixels nor text escape
       // the same credential guard, including if the site stays on that page.
-      return await waitForProtectedPasswordReceipt() ?? { state: 'manual_input_required', reason: 'protected_submit_dispatched' };
+      const { receipt, stage } = await waitForProtectedPasswordReceipt();
+      return receipt ?? { state: 'manual_input_required', reason: 'protected_submit_dispatched',
+        ...(stage ? { protectedContinuation: stage } : {}) };
     }
     if (['read-text', 'submit', 'request-ready'].includes(op) && config.observationMode !== 'text') throw Error('invalid_input');
     if (op === 'read-text') return captureText(args, navigationStage);

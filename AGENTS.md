@@ -848,6 +848,8 @@ publication tooling также остаются вне этого публичн
   A protected follow-up password observation selects one visible empty field,
   even with hidden template inputs. Its private writer rechecks those same
   conditions. General Secret selectors retain exact DOM uniqueness.
+  An acknowledged protected click may report one closed continuation stage on
+  the same receipt. It retains the mask and never permits a new input.
   Missing API support is a runtime capability gap, not a ban on automatic login.
   Signed setup guidance uses `trelio.protected-browser-auth-setup/v1` and the
   common local-form renderer. Static paragraphs/approved-origin links never

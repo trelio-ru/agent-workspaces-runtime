@@ -32,6 +32,11 @@ for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
 for (const reason of ['protected_submit_dispatched', 'protected_password_ready']) reasons.add(reason);
+const protectedContinuationStages = new Set([
+  'target_changed', 'document_unavailable', 'observation_unavailable',
+  'password_field_absent', 'password_field_unavailable', 'additional_factor_visible',
+  'submit_unavailable', 'submit_not_hittable',
+]);
 const fail = () => { const error = new Error('VISUAL_RESULT_INVALID'); error.code = 'VISUAL_RESULT_INVALID'; throw error; };
 
 /** Audio refusal evidence is deliberately content-free. A closed stage and
@@ -204,9 +209,18 @@ function validatePng(bytes, discardBrowserColorProfile = false) {
 }
 
 function validateResult(value, discardBrowserColorProfile) {
-  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
-  if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
-    || !uuid.test(value.sessionId) || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();
+  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'protectedContinuation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  const hasContinuation = Object.hasOwn(value, 'protectedContinuation');
+  if (value.reason === 'protected_submit_dispatched') {
+    // A masked post-submit refusal carries only a closed stage. Keep the
+    // original receipt shape compatible with workers that omit this field.
+    const keys = hasContinuation ? 'kind,protectedContinuation,reason,sessionId,state' : 'kind,reason,sessionId,state';
+    if (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '')
+      || Object.keys(value).sort().join(',') !== keys
+      || hasContinuation && !protectedContinuationStages.has(value.protectedContinuation)) fail();
+    return value;
+  }
+  if (hasContinuation) fail();
   if (value.reason === 'protected_password_ready') {
     if (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '') || !uuid.test(value.frameId ?? '')
       || Object.keys(value).sort().join(',') !== 'frameId,kind,reason,sessionId,state,submitPoint'

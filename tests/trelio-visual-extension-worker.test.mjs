@@ -110,7 +110,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
         async sendMessage(_id, message, target) {
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
           if (message.kind === 'arm_link_click') await armLink?.();
-          if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
+          if (authenticationMessage && (message.kind.startsWith('authentication-') || message.kind === 'protected-password-form'))
+            return authenticationMessage(message, target);
           if (message.kind === 'read_rendered_text' && (await textObservation?.(message)) === true)
             return { error: 'manual_control_active' };
           return { title: 'Site', text: 'Original site result', controls: [], nextOffset: null, scanLimited: false };
@@ -237,12 +238,16 @@ test('only a signed same-origin child picker on the exact top editor can receive
   }
 });
 
-for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-document-navigation', 'release-only']) {
+for (const mode of ['confirmed', 'next-password-form', 'malformed-observation', 'changed-button', 'same-document-navigation', 'release-only']) {
   test('managed field-only fill masks the page and admits one original submit click only when proven: ' + mode, async () => {
     let worker;
-    const protectedNextForm = () => mode === 'next-password-form' && worker?.counts().clicks === 1;
+    const maskedNextForm = ['next-password-form', 'malformed-observation'].includes(mode);
+    const protectedNextForm = () => maskedNextForm && worker?.counts().clicks === 1;
     worker = await dialogWorker({ assistantBrowserSecrets: true, secretHit: mode !== 'changed-button',
-      credentialCheck: protectedNextForm, textObservation: protectedNextForm });
+      credentialCheck: protectedNextForm, textObservation: protectedNextForm,
+      authenticationMessage: () => mode === 'malformed-observation'
+        ? { stage: 'submit_unavailable', text: 'fixture-value' }
+        : { stage: 'submit_unavailable' } });
     const original = await worker.dispatch('read-text');
     const handle = randomUUID(), targetUrl = 'https://example.test/';
     assert.equal((await worker.dispatch('secret-browser-bind', { handle, targetUrl, expiry: Date.now() + 9000 })).state, 'bound');
@@ -259,9 +264,10 @@ for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-d
     if (mode === 'same-document-navigation') worker.frameEvent('Page.navigatedWithinDocument', { frameId: 'main' });
     const input = { frameId: original.frameId, x: 20, y: 20 };
     const click = await worker.dispatch('click', input);
-    assert.equal(click.state, mode === 'confirmed' ? 'ready' : mode === 'next-password-form' ? 'manual_input_required' : 'error');
-    if (mode === 'next-password-form') {
-      assert.deepEqual(click, { state: 'manual_input_required', reason: 'protected_submit_dispatched' });
+    assert.equal(click.state, mode === 'confirmed' ? 'ready' : maskedNextForm ? 'manual_input_required' : 'error');
+    if (maskedNextForm) {
+      assert.deepEqual(click, { state: 'manual_input_required', reason: 'protected_submit_dispatched',
+        protectedContinuation: mode === 'next-password-form' ? 'submit_unavailable' : 'observation_unavailable' });
       assert.equal((await worker.dispatch('read-text')).reason, 'manual_control_active');
       assert.equal((await worker.dispatch('screenshot')).reason, 'manual_control_active');
     }
@@ -271,7 +277,7 @@ for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-d
       assert.equal((await worker.dispatch('read-text')).reason, 'manual_control_active', 'back/forward restore cannot expose a credential');
     }
     assert.equal((await worker.dispatch('click', input)).reason, 'stale_frame');
-    assert.equal(worker.counts().clicks, ['confirmed', 'next-password-form'].includes(mode) ? 1 : 0);
+    assert.equal(worker.counts().clicks, mode === 'confirmed' || maskedNextForm ? 1 : 0);
     assert.equal(worker.sent.some(item => JSON.stringify(item).includes('fixture-value')), false);
   });
 }

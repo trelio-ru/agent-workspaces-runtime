@@ -1114,32 +1114,39 @@ export function installVisualAuthentication(definition, manualCompletion = null)
         // this isolated document. A native password field and its singular
         // continuation are the only controls this receipt can identify.
         const passwordFields = document.querySelectorAll('input[type="password"]');
-        if (passwordFields.length > 64) { respond(null); return; }
+        if (passwordFields.length > 64) { respond({ stage: 'password_field_unavailable' }); return; }
         // A framework may retain hidden fields from earlier views. Only the
         // single visible field can earn the existing password observation.
         const visibleFields = [...passwordFields].filter(visible);
         const password = visibleFields.length === 1 ? visibleFields[0] : null;
-        const ready = password instanceof HTMLInputElement && !password.disabled && !password.readOnly
-          && !password.value && password.autocomplete !== 'new-password'
-          && ![...document.querySelectorAll('input[autocomplete="one-time-code" i]')].some(visible);
-        if (!ready) { respond(null); return; }
+        // The negative answer also stays value-free. The caller needs to
+        // distinguish a missing password step from a present field whose
+        // continuation cannot be bound. Neither result grants browser input.
+        if ([...document.querySelectorAll('input[autocomplete="one-time-code" i]')].some(visible)) {
+          respond({ stage: 'additional_factor_visible' }); return;
+        }
+        if (visibleFields.length === 0) { respond({ stage: 'password_field_absent' }); return; }
+        if (!(password instanceof HTMLInputElement) || password.disabled || password.readOnly
+          || password.value || password.autocomplete === 'new-password') {
+          respond({ stage: 'password_field_unavailable' }); return;
+        }
         const buttons = [...document.querySelectorAll('button,input[type="submit"]')];
-        if (buttons.length > 64) { respond(null); return; }
+        if (buttons.length > 64) { respond({ stage: 'submit_unavailable' }); return; }
         const next = buttons.filter(button => visible(button) && !button.disabled && button.form === password.form
           && (button.form && button.type === 'submit' || button instanceof HTMLButtonElement && button.type !== 'reset'
             && /^(next|continue|sign in|далее|продолжить|войти)$/iu.test(button.innerText.trim())));
-        if (next.length !== 1) { respond(null); return; }
+        if (next.length !== 1) { respond({ stage: 'submit_unavailable' }); return; }
         const button = next[0];
         if (button.form) {
           const action = new URL(button.getAttribute('formaction') || button.form.action, location.href);
           const target = button.formTarget || button.form.target || '_self';
-          if (action.origin !== location.origin || target !== '_self') { respond(null); return; }
+          if (action.origin !== location.origin || target !== '_self') { respond({ stage: 'submit_unavailable' }); return; }
         }
         const rect = button.getBoundingClientRect();
         const x = Math.floor((Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2);
         const y = Math.floor((Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2);
         const hit = document.elementFromPoint(x, y);
-        respond(hit && button.contains(hit) ? { x, y } : null);
+        respond(hit && button.contains(hit) ? { x, y } : { stage: 'submit_not_hittable' });
         return;
       }
       if (!definition) return;

@@ -1270,9 +1270,13 @@ export class ExtensionVisualBrowser {
         ...(value.reason === 'http_document_failure' ? { httpStatus: value.httpStatus, origin: value.origin } : {}) });
       if (value.reason === 'protected_submit_dispatched') {
         // Acknowledging the click leaves ordinary later observations available.
+        // The MCP validator admits only a closed stage on this exact receipt.
+        const hasContinuation = Object.hasOwn(value, 'protectedContinuation');
         if (operation !== 'click' || !this.#assistantBrowserSecrets || value.state !== 'manual_input_required'
-          || Object.keys(value).sort().join(',') !== 'reason,state') throw fault('invalid_input');
-        return visualStatus(value.state, value.reason, { sessionId: this.sessionId });
+          || Object.keys(value).sort().join(',') !== (hasContinuation ? 'protectedContinuation,reason,state' : 'reason,state'))
+          throw fault('invalid_input');
+        return visualStatus(value.state, value.reason, { sessionId: this.sessionId,
+          ...(hasContinuation ? { protectedContinuation: value.protectedContinuation } : {}) });
       }
       if (value.reason === 'protected_password_ready') {
         if (!['click', 'screenshot'].includes(operation) || !this.#assistantBrowserSecrets || value.state !== 'manual_input_required'

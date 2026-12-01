@@ -4557,6 +4557,12 @@ after the browser has acknowledged the one native click, the reply reports
 `protected_submit_dispatched` with no pixels or page content. This records
 only the input dispatch. It does not report sign-in success or authorize
 another click. An independent read may observe a later non-sensitive page.
+The same click receipt may carry one closed `protectedContinuation` stage
+distinguishing target or document changes, an unavailable observation, a
+missing or unavailable password field, a visible additional factor, and an
+unavailable or unreachable submit control. A renderer stage requires the
+same committed document and is limited to the known vocabulary. It carries
+no provider text, value, URL, frame handle or permission to replay input.
 When the same owned tab and HTTPS origin instead show a unique empty password
 box and a unique native continuation, the closed `protected_password_ready`
 receipt carries the usual browser observation and that button point. The
@@ -4565,8 +4571,8 @@ and a same-form native button. Hidden copies of the password input may remain
 mounted. Only the sole visible input can be observed, and the isolated writer
 rechecks its visibility and empty value before filling. A second visible
 password input or a new-password form does not qualify. The receipt returns no
-page text or pixels. This
-continuation is tied to the acknowledged prior click's 60-second window.
+page text or pixels. This continuation is tied to the acknowledged prior
+click's 60-second window.
 After a masked observation, the click response and a following screenshot
 can each spend up to five seconds checking only this same value-free form.
 Delayed rendering can produce the ordinary password receipt without another

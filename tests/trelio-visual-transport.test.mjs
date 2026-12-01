@@ -21,6 +21,21 @@ import { ProcessDiagnosticError } from '../host-runtime/scripts/trelio-process-d
 import { BrowserSessionError, resolveNpmInvocation } from '../host-runtime/scripts/trelio-browser-session.mjs';
 import { nodeChildEnvironment } from '../host-runtime/scripts/trelio-local-path.mjs';
 
+test('a protected submit acknowledgement can carry only its closed continuation refusal', () => {
+  const sessionId = randomUUID();
+  const legacy = visualStatus('manual_input_required', 'protected_submit_dispatched', { sessionId });
+  const current = { ...legacy, protectedContinuation: 'submit_unavailable' };
+  assert.deepEqual(parseVisualSkillOutput(JSON.stringify(legacy)), legacy);
+  assert.deepEqual(parseVisualSkillOutput(JSON.stringify(current)), current);
+  for (const patch of [
+    { reason: 'manual_control_active' }, { protectedContinuation: 'PRIVATE FORM TEXT' },
+    { protectedContinuation: { stage: 'password_field_absent' } }, { frameId: randomUUID() },
+    { submitPoint: { x: 1, y: 1 } }, { origin: 'https://example.test' },
+  ]) {
+    assert.throws(() => validateVisualResult({ ...current, ...patch }), { code: 'VISUAL_RESULT_INVALID' });
+  }
+});
+
 test('document refusal exposes only closed browser evidence', () => {
   const evidence = { stage: 'response_rejected', frame: 'unresolved', httpStatus: 304 };
   const original = visualStatus('error', 'document_blocked', { documentDiagnostic: evidence });
