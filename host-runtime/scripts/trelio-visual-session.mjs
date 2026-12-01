@@ -435,12 +435,13 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication = false, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, signal }) {
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
   // policy from an older signed caller remains a choice for that caller.
   const externalNavigation = requestedExternalNavigation === undefined ? true : requestedExternalNavigation;
-  if (typeof profileAuthentication !== 'boolean' || profileAuthentication && !externalNavigation) return visualStatus('error', 'invalid_input');
+  if (requestedProfileAuthentication !== undefined
+    && (typeof requestedProfileAuthentication !== 'boolean' || requestedProfileAuthentication && !externalNavigation)) return visualStatus('error', 'invalid_input');
   if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || !semanticControls && operation === 'read-text'
     && ['controlQuery', 'controlOffset'].some(key => Object.hasOwn(args || {}, key))) return visualStatus('error', 'invalid_input');
   // Validate the signed comparison policy before identity/storage/browser I/O.
@@ -479,6 +480,13 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   const binding = standaloneScope
     ? { scope: standaloneScope, bindingHash: hash(['standalone-browser/v1', standaloneScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS }
     : visualSessionBinding(env);
+  // The first-party assistant already follows web redirects in a separate
+  // profile for this device, company and site. Its session-only SSO cookies
+  // need the same private overlay as the native profile archive on shutdown.
+  // This default adds no allowed origin for protected credential delivery.
+  const assistantProfile = binding.skillId === 'assistant-browser' && Boolean(binding.executionOwner)
+    && externalNavigation && presentation === 'hidden' && !authentication;
+  const profileAuthentication = requestedProfileAuthentication ?? assistantProfile;
   if (typeof assistantBrowserSecrets !== 'boolean'
     || assistantBrowserSecrets && (binding.skillId !== 'assistant-browser' || !binding.executionOwner
     || presentation !== 'hidden' || requestedExternalNavigation !== true || authentication))
@@ -548,7 +556,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       // setting must let an already-running owner finish under its own policy.
       const navigationChanged = requestedExternalNavigation !== undefined
         && (owner.externalNavigation === true) !== externalNavigation;
-      if ((navigationChanged || (owner.profileAuthentication === true) !== profileAuthentication || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
+      // Apply the assistant default on the next launch. A genuine live owner
+      // keeps the overlay it started with, and explicit choices stay pinned.
+      const profileAuthenticationChanged = (!assistantProfile || requestedProfileAuthentication !== undefined)
+        && (owner.profileAuthentication === true) !== profileAuthentication;
+      if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !['status', 'wait', 'close', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
       if (owner.deadlineAt <= Date.now()) return visualStatus('error', 'lease_expired');

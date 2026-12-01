@@ -1056,6 +1056,9 @@ publication tooling также остаются вне этого публичн
   Cookie overlay по умолчанию сохраняет exact scopes. Signed profileAuthentication
   вместе с externalNavigation сохраняет все auth cookies изолированного профиля
   без списка SSO; protected credential delivery сохраняет exact scopes.
+  Новый штатный скрытый профиль цифрового ассистента использует этот же
+  overlay для своей сессии входа. Живой браузер сохраняет прежний режим
+  до обычного закрытия. Проверь native reopen с отдельным хостом входа.
 - Входящие вложения – отдельный signed `attachmentDownloads` opt-in в
   [visual contract](docs/visual-browser.md#входящие-вложения). Только координаты
   fresh frame: локальный href/one-click popup router, browser-owned authenticated

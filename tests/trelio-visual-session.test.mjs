@@ -189,6 +189,18 @@ test('presentation validation precedes identity/storage and an old worker cannot
   assert.equal((await withCompletion(completion)).state, 'closed');
   assert.equal((await invoke('close', 'hidden')).state, 'closed', 'cleanup does not require widening the pinned policy');
 
+  const assistantEnv = { ...env, TRELIO_SKILL_ID: 'assistant-browser', TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() };
+  const assistant = visualSessionBinding(assistantEnv);
+  const assistantActive = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', assistant.scope), assistantEnv), 'active');
+  await fs.mkdir(assistantActive, { recursive: true, mode: 0o700 });
+  const assistantOwner = path.join(assistantActive, 'owner.json');
+  await writePrivateJsonFile(assistantOwner, { ...legacy, scope: assistant.scope, bindingHash: assistant.bindingHash,
+    executionOwner: assistant.executionOwner, externalNavigation: true, presentation: 'hidden', profileAuthentication: false });
+  const navigateAssistant = options => runVisualSession({ origins: [origin], externalNavigation: true, presentation: 'hidden',
+    operation: 'navigate', args: { url: origin }, env: assistantEnv, fixture: { directory }, ...options });
+  assert.equal((await navigateAssistant({})).state, 'closed', 'a pre-update browser still receives the existing command');
+  assert.equal((await readVisualOwner(assistantOwner)).profileAuthentication, false);
+  assert.equal((await navigateAssistant({ profileAuthentication: true })).reason, 'observation_mode_mismatch', 'explicit changes remain fenced');
 });
 
 test('idle closes once despite status polling, preserves in-flight work and rejects late input', async () => {
@@ -640,6 +652,63 @@ test('standalone browser opens a real page, hands off manual input and isolates 
   assert.equal((await call('ready')).state, 'saved_unverified');
   assert.equal((await call('navigate', { url: origin + '/restored' })).state, 'ready');
   assert.equal(restoredCookie, 'browser_fixture=kept');
+});
+
+test('a new assistant browser keeps the identity host session across a native restart', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'assistant-sso-')));
+  const checked = [];
+  const server = http.createServer((request, response) => {
+    if (request.url === '/login') response.setHeader('Set-Cookie', 'fixture_sso=local-only; Path=/; HttpOnly; SameSite=Strict');
+    if (request.url === '/check') checked.push(request.headers.cookie?.split('; ').includes('fixture_sso=local-only') === true);
+    response.setHeader('Content-Type', 'text/html');
+    response.end('<!doctype html><h1>Synthetic sign-in</h1>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  await listener.listen();
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const identityOrigin = `http://localhost:${server.address().port}`;
+  const now = Date.now();
+  const env = {
+    TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'assistant-browser',
+    TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }),
+    TRELIO_SKILL_COMPANY_ID: randomUUID(), TRELIO_SKILL_MEMBER_ID: randomUUID(),
+    TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID(),
+    TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({ apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 120000 }),
+    TRELIO_BROWSER_SESSION_STARTED_AT: String(now), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(now + 120000),
+  };
+  const binding = visualSessionBinding(env);
+  const active = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), env), 'active');
+  const call = (operation, args = {}) => runVisualSession({ origins: [origin], externalNavigation: true, presentation: 'hidden',
+    assistantBrowserSecrets: true, operation, args, env, fixture: { directory } });
+  const close = async () => {
+    await call('close');
+    for (let attempt = 0; attempt < 160; attempt++) {
+      if (!await fs.lstat(active).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('Assistant SSO fixture did not release its own worker');
+  };
+  t.after(async () => {
+    try { await close(); }
+    finally { await listener.stop(); }
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  });
+  const start = async url => {
+    assert.equal((await call('navigate', { url })).state, 'preparing');
+    assert.equal((await call('wait')).state, 'ready');
+    const owner = await readVisualOwner(path.join(active, 'owner.json'));
+    // macOS may independently persist the same session through Chromium's
+    // native archive. Prove the private overlay is selected on every platform.
+    assert.equal(owner.profileAuthentication, true);
+  };
+  await start(identityOrigin + '/login');
+  assert.equal((await call('navigate', { url: identityOrigin + '/check' })).state, 'ready');
+  assert.deepEqual(checked, [true]);
+  await close();
+  await start(identityOrigin + '/check');
+  assert.deepEqual(checked, [true, true]);
 });
 
 test('detached worker keeps its original lease and encrypted storage across short calls', { skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000 }, async t => {
