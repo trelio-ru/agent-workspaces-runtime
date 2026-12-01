@@ -1373,8 +1373,9 @@ publication tooling также остаются вне этого публичн
   Справка и синтаксический отказ обрабатываются до account I/O/import;
   неизвестная операция не требует ревизии и не запускает provider.
   Обычный `skill_run` при host-отказе `ACCOUNT_SETUP_REQUIRED` возвращает
-  точный `account list` в том же scope. Выбор и привязка остаются отдельными
-  действиями, а вывод provider не может выдать это продолжение.
+  точный `account list` в том же scope. Используй host `accountSelection`: подходящую
+  сохранённую запись предложить привязать до fallback. Выбор пользователя и
+  проверка входа отдельно от привязки. Вывод provider не может выдать продолжение.
   Ошибка importer сохраняет закрытую причину и numeric exit, без provider
   stdout/stderr или private paths; отказ не превращается в пустой импорт.
   Windows gate проверяет настоящий публичный Python provider как read-only input.

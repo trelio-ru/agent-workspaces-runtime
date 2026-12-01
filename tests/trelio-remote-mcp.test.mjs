@@ -494,6 +494,8 @@ test("local MCP offers account discovery only for the bridge's own setup refusal
   assert.equal(result.isError, true);
   const error = JSON.parse(result.content[0].text);
   assert.equal(error.code, "ACCOUNT_SETUP_REQUIRED");
+  assert.match(error.message, /До выбора другого источника выполните nextCall/u);
+  assert.match(error.message, /предложите привязать её или продолжить без навыка/u);
   assert.deepEqual(error.details, {
     nextCall: { server: "trelio-remote-skills", tool, arguments: nextArgs },
   });
@@ -6139,19 +6141,18 @@ test("local MCP initialize publishes the universal skill-first routing gate", as
     /reload после new session, compaction, expiry, route\/blocker\/release change/u,
     /Missing tool ≠ missing guidance/u,
     /runtimeExecution\.localAction or Remote MCP tools with exact identity\/release/u,
-    /Honor formal integrationRouting and its reasons/u,
+    /Honor integrationRouting reasons/u,
     /never infer priority from IDs\/order/u,
-    /Malformed declared routing blocks that route; absent routing does not forbid alternatives/u,
+    /Malformed routing blocks that route/u,
     /Assignments, connections and sessions stay independent/u,
-    /Follow oauthSetup\.nextCall before fallback/u,
-    /On setup_required\/no_access\/needs_reconnect\/unsupported or a bounded technical failure, briefly explain the blocker/u,
-    /automatically find\/load an available compatible skill and continue the authorized task/u,
-    /do not ask merely to choose a provider/u,
-    /Preserve explicit service\/account choice, ACL, authorized recipients\/costs and independent mutation approval/u,
-    /ask only for missing authority/u,
-    /Compatible personal connectors require searched skills \(legacy guidance\), hasMore=false, no usable match/u,
-    /Control-plane outage is not an empty catalog; transient failure is not no_access\/setup_required/u,
-    /Unknown mutation outcomes require read-back before retry or switching/u,
+    /Follow safe setup continuations \(oauthSetup\.nextCall, account list\) before fallback/u,
+    /accountSelection: offer to bind a suitable saved unbound account or continue without the skill/u,
+    /Bind the exact user choice and verify provider readiness/u,
+    /Auto-use compatible alternatives only for a verified blocker with no pending setup decision/u,
+    /within explicit service\/account choice, ACL, recipients\/costs and mutation authority/u,
+    /Personal connectors require searched skills \(legacy guidance\), hasMore=false, no usable match/u,
+    /Outages\/timeouts prove neither absence nor no_access\/setup_required/u,
+    /Verify unknown writes before retry or switching/u,
     /request_plugin_install before catalog discovery/u,
     /can't read a needed public page or returns only snippets, open the same URL with use_trelio_browser when available and permitted by skill routing/u,
     /Explicit development\/debug\/audit\/release in the named canonical repo permits maintainer tools and bounded read-only probes/u,
@@ -6463,7 +6464,7 @@ test("platform routing allows a named fallback when no relevant skill exists", a
     type: "fallback",
     reason: "no_relevant_skill",
   });
-  assert.match(instructions, /Compatible personal connectors require searched skills \(legacy guidance\), hasMore=false, no usable match/u);
+  assert.match(instructions, /Personal connectors require searched skills \(legacy guidance\), hasMore=false, no usable match/u);
   assert.match(instructions, /Exact reads\/Run без поиска/u);
 });
 
@@ -6485,10 +6486,9 @@ test("a denied skill stays blocked while guidance permits a compatible authorize
     type: "blocked",
     reason: "no_access",
   });
-  assert.match(instructions, /briefly explain the blocker/u);
-  assert.match(instructions, /automatically find\/load an available compatible skill/u);
-  assert.match(instructions, /ask only for missing authority/u);
-  assert.doesNotMatch(instructions, /требует явного выбора пользователя после объяснения/u);
+  assert.match(instructions, /State blockers and next steps/u);
+  assert.match(instructions, /Auto-use compatible alternatives only for a verified blocker with no pending setup decision/u);
+  assert.match(instructions, /within explicit service\/account choice, ACL, recipients\/costs and mutation authority/u);
 });
 
 test("stdio host emits only newline-delimited JSON-RPC frames", async (t) => {

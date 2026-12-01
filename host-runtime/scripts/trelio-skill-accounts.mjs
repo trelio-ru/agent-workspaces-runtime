@@ -34,6 +34,26 @@ export class SkillAccountError extends Error {
 // their own recovery and may never be mistaken for a rejected provider call.
 export class SkillAccountSelectionError extends SkillAccountError {}
 
+// Use the same implicit selector for the inventory and the working command.
+// A sole device account without a binding must never become an implicit choice.
+const implicitAccountId = ({ defaultAccountId, accountIds }) =>
+  defaultAccountId || (accountIds.length === 1 ? accountIds[0] : null);
+
+function describeAccountSelection(binding, accountCount, allowUnboundGuest) {
+  const accountId = implicitAccountId(binding);
+  if (accountId) return { state: 'bound', accountId };
+  if (binding.accountIds.length) return { state: 'choose_bound' };
+  if (allowUnboundGuest) return { state: 'guest_available' };
+  if (accountCount) return {
+    state: 'binding_available',
+    instruction: 'Offer to bind a saved account in this company or continue without the skill. Apply only the exact user choice using this list revision. Verify provider access after binding.',
+  };
+  return {
+    state: 'setup_required',
+    instruction: 'Offer the skill’s supported account setup or continue without the skill. Open protected setup with user authority.',
+  };
+}
+
 const ACCOUNT_COMMANDS = {
   list: 'account list',
   create: 'account create --name NAME [--id UUID] [--comment TEXT] --expected-revision N',
@@ -386,13 +406,20 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       return { state: current.defaultAccountId || count === 1 ? 'account_saved' : 'selection_required',
         accountCount: count, selection: current.defaultAccountId ? 'default' : count === 1 ? 'single' : 'required' };
     },
-    async list({ existingOnly = false } = {}) {
+    async list({ existingOnly = false, includeSelection = false, allowUnboundGuest = false } = {}) {
       if (!existingOnly) await io.ensureDirectory(root);
       const state = existingOnly ? await readExisting() ?? emptyState() : await read();
       const current = binding(state);
-      return { revision: state.revision, accounts: state.accounts.map(({ id, name, comment }) => ({
+      // Project from the same protected revision as the account rows. This
+      // describes local selection only and never inspects credentials or login.
+      const accounts = state.accounts.map(({ id, name, comment }) => ({
         id, name, comment, bound: current.accountIds.includes(id), default: current.defaultAccountId === id,
-      })) };
+      }));
+      return {
+        revision: state.revision,
+        ...(includeSelection ? { accountSelection: describeAccountSelection(current, accounts.length, allowUnboundGuest) } : {}),
+        accounts,
+      };
     },
     async remove({ id, expectedRevision, confirmed, allCompanies = false, cleanup }) {
       requireThat(confirmed === true && typeof cleanup === 'function', 'ACCOUNT_REMOVAL_CONFIRMATION_REQUIRED');
@@ -507,7 +534,7 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       // account storage or running an import when the binding is missing.
       if (!existingOnly) await io.ensureDirectory(root);
       const state = existingOnly ? await readExisting() ?? emptyState() : await read(), current = binding(state);
-      const selected = id || current.defaultAccountId || (current.accountIds.length === 1 ? current.accountIds[0] : null);
+      const selected = id || implicitAccountId(current);
       // An opted-in browser can run without a binding. An explicit account
       // selection or ambiguity among bound accounts still gets its usual error.
       if (allowUnboundGuest && !selected && current.accountIds.length === 0) return null;

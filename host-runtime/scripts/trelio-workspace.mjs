@@ -11282,8 +11282,14 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
     && profile.interactiveLocal !== true && command?.operation === 'list';
   if (!taskInventory && !profile?.retiredReconcile)
     await catalogue.importOnce(assistant ? async () => [] : () => discover({ artifact, runtimeDirectory, executionContext }));
+  const allowUnboundGuest = !profile && !executionContext.companyConnection
+    && supportsSkillVisualGuestProfile(artifact);
   if (command?.operation === 'list') {
-    const listed = await catalogue.list({ existingOnly: taskInventory });
+    // Managed identities retain their bound-only view and native setup route.
+    // The ordinary device inventory describes choices, never authority to bind.
+    const listed = await catalogue.list({
+      existingOnly: taskInventory, includeSelection: !assistant, allowUnboundGuest,
+    });
     const accounts = assistant ? listed.accounts.filter(account => account.bound) : listed.accounts;
     // A scoped native Telegram source can identify an account even when the
     // locally installed entries share a display name. Keep the real list
@@ -11318,8 +11324,6 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
     const listed=await catalogue.list();
     output({ ok: true, ...result, ...listed, ...(assistant?{accounts:listed.accounts.filter(account=>account.bound)}:{}) }); return { handled: true };
   }
-  const allowUnboundGuest = !profile && !executionContext.companyConnection
-    && supportsSkillVisualGuestProfile(artifact);
   const account = await catalogue.select(parsed.accountId, { allowUnboundGuest, existingOnly:Boolean(profile?.retiredReconcile) });
   return { handled: false, account, runtimeArguments: parsed.providerArguments,
     ...(profile?.retiredReconcile ? { verifyLocalAccount: async () => {

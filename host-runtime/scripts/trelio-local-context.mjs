@@ -11999,7 +11999,7 @@ const executeTrelioWorkspaceActionOperation = async (
       // the follow-up only lists accounts and never replays the failed action.
       const accountError = new TrelioLocalContextError(
         accountSelectionFailure,
-        "Не выбран доступный локальный аккаунт навыка. Выполните nextCall и проверьте записи. Используйте выбранный пользователем, default или единственный привязанный аккаунт. При неоднозначности уточните выбор. Bind/create требуют полномочий пользователя и revision из свежего списка. Проверяйте вход через навык.",
+        "Не выбран доступный локальный аккаунт навыка. До выбора другого источника выполните nextCall и следуйте accountSelection. Если есть подходящая запись с bound=false, предложите привязать её или продолжить без навыка. Bind/create требуют решения пользователя и revision из свежего списка. Проверяйте вход через навык.",
         {
           nextCall: {
             server: "trelio-remote-skills",

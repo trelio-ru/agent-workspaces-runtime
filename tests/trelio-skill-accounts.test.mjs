@@ -275,6 +275,29 @@ test('host dispatch lists before setup, binds explicitly and removes only its ac
   await prepareSkillAccount({ ...other, runtimeArguments: ['accounts'] });
   assert.equal(outputs.at(-1).accounts[0].bound, false);
   await assert.rejects(prepareSkillAccount({ ...other, runtimeArguments: ['doctor', '--local-account', id] }), { code: 'ACCOUNT_NOT_BOUND' });
+  assert.equal(outputs.at(-1).accountSelection.state, 'binding_available');
+
+  await prepareSkillAccount({ ...base, runtimeArguments: ['account', 'list'] });
+  const bound = outputs.at(-1);
+  assert.deepEqual(bound.accountSelection, { state: 'bound', accountId: id });
+  await prepareSkillAccount({ ...base, runtimeArguments: ['account', 'create', '--name', 'Second bound account',
+    '--expected-revision', String(bound.revision)] });
+  const secondId = outputs.at(-1).id;
+  // Bind does not change the default. Start in the other company and bind
+  // both saved accounts to exercise its real multiple-choice state.
+  for (const accountId of [id, secondId]) {
+    await prepareSkillAccount({ ...other, runtimeArguments: ['account', 'bind', '--id', accountId,
+      '--expected-revision', String(outputs.at(-1).revision)] });
+  }
+  await prepareSkillAccount({ ...other, runtimeArguments: ['account', 'list'] });
+  assert.equal(outputs.at(-1).accountSelection.state, 'choose_bound');
+  await assert.rejects(prepareSkillAccount({ ...other, runtimeArguments: ['doctor'] }), { code: 'ACCOUNT_SELECTION_REQUIRED' });
+
+  await prepareSkillAccount({ ...other, runtimeArguments: ['account', 'default', '--id', secondId,
+    '--expected-revision', String(outputs.at(-1).revision)] });
+  await prepareSkillAccount({ ...other, runtimeArguments: ['account', 'list'] });
+  assert.deepEqual(outputs.at(-1).accountSelection, { state: 'bound', accountId: secondId });
+  assert.equal((await prepareSkillAccount({ ...other, runtimeArguments: ['doctor'] })).account.id, secondId);
 });
 
 test('signed guest browser opens with an empty binding and preserves the normal account selector', async t => {
@@ -294,6 +317,9 @@ test('signed guest browser opens with an empty binding and preserves the normal 
     artifact, runtimeDirectory: directory, executionContext: { ...current, ...result }, inheritedEnvironment: guestMarker,
   });
   assert.equal(environment({}).TRELIO_SKILL_VISUAL_GUEST_PROFILE, undefined);
+  let list;
+  await prepareSkillAccount({ ...base, runtimeArguments: ['account', 'list'], output: value => { list = value; } });
+  assert.deepEqual(list.accountSelection, { state: 'guest_available' });
   const guest = await prepareSkillAccount(base);
   assert.deepEqual(guest, { handled: false, account: null, visualGuestProfile: true, runtimeArguments });
   assert.deepEqual((await make().list()).accounts, []);

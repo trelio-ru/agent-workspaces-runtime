@@ -10455,6 +10455,7 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   assert.equal(await stat(providerMarker).catch(() => null), null);
 
   const initial = JSON.parse((await runSkill(sourceCompanyId, "account", "list")).stdout);
+  assert.equal(initial.accountSelection.state, "setup_required");
   assert.ok(await stat(providerMarker));
   const saved = JSON.parse((await runSkill(sourceCompanyId, "account", "create", "--name", "Fixture",
     "--expected-revision", String(initial.revision))).stdout);
@@ -10464,9 +10465,17 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   });
   const list = JSON.parse((await runSkill(companyId, "account", "list")).stdout);
   assert.deepEqual(list.accounts, [{ id: saved.id, name: "Fixture", comment: "", bound: false, default: false }]);
+  assert.equal(list.accountSelection.state, "binding_available");
+  assert.match(list.accountSelection.instruction, / bind a saved account in this company or continue without the skill/u);
+  assert.ok(!JSON.stringify(list).includes(sourceCompanyId), "shared catalogue does not expose source companies");
   await assert.rejects(runSkill(companyId, "account", "default", "--id", saved.id,
     "--expected-revision", String(list.revision)), { code: 1, stderr: "Ошибка: ACCOUNT_NOT_BOUND\n", stdout: "" });
   await runSkill(companyId, "account", "bind", "--id", saved.id, "--expected-revision", String(list.revision));
+  for (const target of [companyId, sourceCompanyId]) {
+    const current = JSON.parse((await runSkill(target, "account", "list")).stdout);
+    assert.deepEqual(current.accountSelection, { state: "bound", accountId: saved.id });
+    assert.equal(current.accounts[0].bound, true);
+  }
   await assert.rejects(runSkill(companyId, "write"), (error) => {
     assert.equal(error.code, 1);
     assert.match(error.stderr, /^Ошибка: ACCOUNT_SETUP_REQUIRED\n/u);
