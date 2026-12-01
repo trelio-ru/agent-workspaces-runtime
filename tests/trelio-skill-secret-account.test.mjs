@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertSkillSecretAccountUse, readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments,
-} from "../host-runtime/scripts/trelio-skill-secret-account.mjs";
+} from "../host-runtime/scripts/trelio-skill-secret-setup.mjs";
 
 const secretId = "9ac6cad7-68a5-4dbf-8812-5d4ce4185fd4";
 const companyId = "48a2c39f-b728-4d08-9c2a-0b75378dba8c";
