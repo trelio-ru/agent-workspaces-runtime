@@ -3,6 +3,7 @@
  * A pending/new failed attempt never falls back to an older successful run.
  */
 import fs from 'node:fs';
+import {isIP} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
@@ -31,14 +32,27 @@ export async function waitForCi({observe, timeoutMs, pollMs, onPending = () => {
 
 class TemporaryHostedRead extends Error {}
 
+function isGitHubDialTimeout(endpoint, result) {
+  // gh reports this exact Go transport error before it receives any HTTP
+  // response. Keep it tied to our own GitHub GET URL and socket address.
+  // Arbitrary error prose, partial HTTP responses and other exits stay closed.
+  if (result.error || result.status !== 1 || result.stdout || !endpoint.startsWith('repos/')) return false;
+  const prefix = `Get ${JSON.stringify('https://api.github.com/' + endpoint)}: dial tcp `;
+  const stderr = result.stderr?.trimEnd() ?? '';
+  if (!stderr.startsWith(prefix)) return false;
+  const socket = /^(?:\[([a-f0-9:.]+)\]|([0-9.]+)):443: i\/o timeout$/iu.exec(stderr.slice(prefix.length));
+  return Boolean(socket && isIP(socket[1] ?? socket[2]));
+}
+
 export function api(cwd, endpoint) {
-  // Classify the actual HTTP status line, never a server-supplied error body
-  // or generic gh error text. Only idempotent metadata GETs use this path.
+  // Only metadata GETs use this path. HTTP retries require a real status line
+  // and transport retries require the exact pre-response dial diagnostic.
   const result = spawnSync('gh', ['api', endpoint, '--include'], {
     cwd, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 120_000,
   });
   const status = /^HTTP\/\S+ (\d{3})(?: [^\r\n]*)?\r?\n/u.exec(result.stdout ?? '')?.[1];
-  if (!result.error && result.status === 1 && ['502', '503', '504'].includes(status)) {
+  if ((!result.error && result.status === 1 && ['502', '503', '504'].includes(status))
+    || isGitHubDialTimeout(endpoint, result)) {
     throw new TemporaryHostedRead('GitHub CI metadata is temporarily unavailable');
   }
   const separator = /\r?\n\r?\n/u.exec(result.stdout ?? '');

@@ -537,6 +537,14 @@ else if (endpoint.includes('/jobs?')) {
     process.exitCode = 1;
     return;
   }
+  if (page === 2 && ['dial-timeout', 'other-dial-timeout', 'partial-dial-timeout'].includes(s.mode)) {
+    fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify({mode: 'success'}));
+    const url = 'https://api.github.com/' + (s.mode === 'other-dial-timeout' ? 'repos/other/runtime' : endpoint);
+    if (s.mode === 'partial-dial-timeout') process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n{');
+    process.stderr.write('Get ' + JSON.stringify(url) + ': dial tcp 192.0.2.3:443: i/o timeout\\n');
+    process.exitCode = 1;
+    return;
+  }
   // The required job comes on the second page. A partial inventory must not
   // substitute for the complete exact attempt, even if the workflow is green.
   const jobs = Array.from({length: 26}, (_, index) => ({id: 9 + index, run_id: 5,
@@ -572,6 +580,14 @@ process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
     fs.writeFileSync(state, JSON.stringify({mode: 'denied-jobs'}));
     await assert.rejects(verify(5000), /Incomplete GitHub CI metadata/);
     assert.equal(validated, 2, 'access denial cannot become a successful retry');
+    fs.writeFileSync(state, JSON.stringify({mode: 'dial-timeout'}));
+    await verify(5000);
+    assert.equal(validated, 3, 'a socket timeout still requires complete evidence');
+    for (const mode of ['other-dial-timeout', 'partial-dial-timeout']) {
+      fs.writeFileSync(state, JSON.stringify({mode}));
+      await assert.rejects(verify(5000), /Incomplete GitHub CI metadata/);
+    }
+    assert.equal(validated, 3, 'unrelated errors and partial responses stay closed');
     assert.equal(dispatched, 1, 'only the confirmed empty inventory can dispatch');
   } finally { process.env.PATH = originalPath; }
 });

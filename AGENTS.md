@@ -2038,8 +2038,9 @@ Exact legacy template bytes для распознавания при мигра�
   Правила версии, восстановления и общего maintainer dependency –
   [контракт координации](docs/git-coordination.md).
   GitHub jobs читаются страницами по 25, с проверкой полного exact attempt.
-  Временная занятость CI сохраняет тикет только по подтверждённому наблюдению;
-  общий wait и разрешённые GitHub GET retries описаны в контракте координации.
+  Временная занятость CI и TCP dial timeout точного GitHub GET до HTTP-ответа
+  сохраняют тикет в исходном бюджете. Повтор снова проверяет полный exact
+  attempt. Допустимые наблюдения описаны в контракте координации.
   В Codex обычная задача: `npm run git:integrate -- --finish-worktree`.
   В macOS Codex launcher до worker сохраняет сопровождение исходного чата через
   общий maintainer LaunchAgent. После durable admission и chatFollowUp укажи
