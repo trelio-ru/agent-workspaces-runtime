@@ -367,6 +367,8 @@ publication tooling также остаются вне этого публичн
   Bind a stopped ordinary answer's file evidence to the exact latest native
   checkpoint and complete replacement chain. The due successor uses the same
   restricted profile and rechecks the source under the owned writer.
+  Keep its managed website observation same-origin on the saved profile and
+  without browser input or Secret fill.
   Prepare its own Run without any historical Run ID, then open and read its pinned authority before copying. A same-pass continuation reuses its destination Run when present.
   Open this successor in its deterministic parallel checkout, including beside an expired source. Keep the original checkout and its registry entry.
   SQLite v34 records one start marker before dispatch and settles the same

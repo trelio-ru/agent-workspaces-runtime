@@ -61,6 +61,10 @@ export const ASSISTANT_RECONCILE_TASK_TOOLS = Object.freeze([
   ...ASSISTANT_RETIRED_TASK_TOOLS, 'get_assistant_status', 'get_assistant_operation_contract', 'get_agent_skill',
   'prepare_assistant_workspace_read', 'get_assistant_owner_question', 'complete_assistant_pass',
 ]);
+export const ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS = Object.freeze([
+  ...ASSISTANT_RECONCILE_TASK_TOOLS, 'use_assistant_browser',
+]);
+export const ASSISTANT_BROWSER_READ_OPERATIONS = Object.freeze(['navigate','screenshot','status','close','scroll']);
 export const validateAssistantRetiredReconcile=value=>{
   if(!exactObject(value,['passId','writerRetirementReceiptId','expectedLeaseRevision'])
     || !uuid.test(value.passId??'') || !uuid.test(value.writerRetirementReceiptId??'')
@@ -79,7 +83,11 @@ export const validateAssistantScheduledLink=(value,reconciliation)=>{
 };
 export const sameAssistantScheduledLink=(left,right)=>left?.dueAt===right?.dueAt
   &&left?.writerRetirementReceiptId===right?.writerRetirementReceiptId;
-export const assertAssistantReconcileTool=(name,args)=>{
+export const assertAssistantReconcileTool=(name,args,scheduled=false)=>{
+  // The due successor may inspect the existing browser profile. Model input
+  // cannot spend a protected form, click or provider command in this mode.
+  // The materializer repeats the restriction against the live native grant.
+  if(scheduled&&name==='use_assistant_browser'&&ASSISTANT_BROWSER_READ_OPERATIONS.includes(args.command?.operation))return;
   if(!ASSISTANT_RECONCILE_TASK_TOOLS.includes(name)
     ||name==='get_assistant_status'&&args.view!==undefined&&args.view!=='task'
     ||['prepare_assistant_workspace_read','prepare_assistant_workspace_run'].includes(name)&&
@@ -202,7 +210,7 @@ export const createAssistantTaskHook=({identity,client,store,readActivePass,lock
         ? {hookSpecificOutput:{hookEventName:'SessionStart',additionalContext:TRELIO_COMPACTION_RECOVERY_CONTEXT}} : {};
       if(event.hook_event_name!=='PreToolUse' || !/^[a-z][a-z0-9_]{0,159}$/u.test(toolName??'')) fail('ASSISTANT_HOOK_INVALID_INPUT');
       if(!event.tool_input || Object.getPrototypeOf(event.tool_input)!==Object.prototype) fail('ASSISTANT_HOOK_INVALID_INPUT');
-      if(pass.retiredReconcile)assertAssistantReconcileTool(toolName,event.tool_input);
+      if(pass.retiredReconcile)assertAssistantReconcileTool(toolName,event.tool_input,Boolean(pass.retiredScheduled));
       if(pass.retiredPass) {
         assertAssistantRetiredPassTool(pass.retiredPass,toolName,event.tool_input);
         if(record?.ended||record?.state&&Date.parse(record.state.expiresAt)<=now()) fail('ASSISTANT_PASS_REVIEW_REQUIRED');

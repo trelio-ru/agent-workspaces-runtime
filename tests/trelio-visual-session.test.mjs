@@ -654,14 +654,21 @@ test('standalone browser opens a real page, hands off manual input and isolates 
   assert.equal(restoredCookie, 'browser_fixture=kept');
 });
 
-test('a new assistant browser keeps the identity host session across a native restart', {
+test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120_000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'assistant-sso-')));
   const checked = [];
   const server = http.createServer((request, response) => {
+    if (request.url === '/redirect') {
+      response.writeHead(302, { Location: identityOrigin + '/check' });
+      response.end();
+      return;
+    }
     if (request.url === '/login') response.setHeader('Set-Cookie', 'fixture_sso=local-only; Path=/; HttpOnly; SameSite=Strict');
     if (request.url === '/check') checked.push(request.headers.cookie?.split('; ').includes('fixture_sso=local-only') === true);
+    if (request.url === '/restricted') response.setHeader('Set-Cookie', 'fixture_source=local-only; Path=/; HttpOnly; SameSite=Strict');
+    if (request.url === '/source') checked.push(request.headers.cookie?.split('; ').includes('fixture_source=local-only') === true);
     response.setHeader('Content-Type', 'text/html');
     response.end('<!doctype html><h1>Synthetic sign-in</h1>');
   });
@@ -680,8 +687,9 @@ test('a new assistant browser keeps the identity host session across a native re
   };
   const binding = visualSessionBinding(env);
   const active = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), env), 'active');
-  const call = (operation, args = {}) => runVisualSession({ origins: [origin], externalNavigation: true, presentation: 'hidden',
-    assistantBrowserSecrets: true, operation, args, env, fixture: { directory } });
+  let restricted = false;
+  const call = (operation, args = {}) => runVisualSession({ origins: [origin], externalNavigation: !restricted, presentation: 'hidden',
+    assistantBrowserSecrets: !restricted, operation, args, env, fixture: { directory } });
   const close = async () => {
     await call('close');
     for (let attempt = 0; attempt < 160; attempt++) {
@@ -697,7 +705,8 @@ test('a new assistant browser keeps the identity host session across a native re
   });
   const start = async url => {
     assert.equal((await call('navigate', { url })).state, 'preparing');
-    assert.equal((await call('wait')).state, 'ready');
+    const observed = await call('wait');
+    assert.equal(observed.state, 'ready', JSON.stringify({ reason: observed.reason, diagnostic: observed.diagnostic }));
     const owner = await readVisualOwner(path.join(active, 'owner.json'));
     // macOS may independently persist the same session through Chromium's
     // native archive. Prove the private overlay is selected on every platform.
@@ -705,10 +714,20 @@ test('a new assistant browser keeps the identity host session across a native re
   };
   await start(identityOrigin + '/login');
   assert.equal((await call('navigate', { url: identityOrigin + '/check' })).state, 'ready');
+  assert.equal((await call('navigate', { url: origin + '/restricted' })).state, 'ready');
   assert.deepEqual(checked, [true]);
   await close();
-  await start(identityOrigin + '/check');
+  restricted = true;
+  assert.equal((await call('navigate', { url: identityOrigin + '/check' })).reason, 'navigation_blocked');
+  await start(origin + '/source');
   assert.deepEqual(checked, [true, true]);
+  const redirected = await call('navigate', { url: origin + '/redirect' });
+  assert.equal(redirected.state, 'error');
+  assert.deepEqual(checked, [true, true], 'a same-origin request cannot redirect the restricted browser to an identity host');
+  await close();
+  restricted = false;
+  await start(identityOrigin + '/check');
+  assert.deepEqual(checked, [true, true, true]);
 });
 
 test('detached worker keeps its original lease and encrypted storage across short calls', { skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000 }, async t => {

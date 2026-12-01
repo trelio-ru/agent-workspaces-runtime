@@ -9,7 +9,7 @@ import { createAssistantInbox, readAssistantScheduledSource, readAssistantWorksp
 import { createAssistantCoordinator } from '../host-runtime/scripts/trelio-assistant-coordinator.mjs';
 import { assistantTaskStorageDirectory, createAssistantDeviceClient, createAssistantHttp, createAssistantOutgoingConversationObserver } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownedRpc } from './fixtures/assistant-native-rpc.mjs';
-import { ASSISTANT_RECONCILE_TASK_TOOLS } from '../host-runtime/scripts/trelio-assistant-hook.mjs';
+import { ASSISTANT_RECONCILE_TASK_TOOLS, ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS } from '../host-runtime/scripts/trelio-assistant-hook.mjs';
 import { assistantInterruptedAcceptedWorkspace, assistantDeliveryMarker, assistantFreshPrompt, assistantWorkStateContext,
   runAssistantTurn, runAssistantCodexPass } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
 import { createAssistantRuntimeHost } from '../host-runtime/scripts/trelio-assistant-entry.mjs';
@@ -5898,7 +5898,7 @@ test(`the due calendar after a stopped owner answer uses its frozen file and lea
       readExecutionAvailability:async()=>true,readHookReadiness:async()=>{},readWorkflow:async()=>'Installed task workflow',
       spawnProcess:ownedRpc({threadId:input.threadId,cwd:input.cwd,onInput:()=>starts++,
         executionPolicy:(request,reply)=>{
-          if(request.method==='mcpServerStatus/list')reply.result.data[0].tools=Object.fromEntries(ASSISTANT_RECONCILE_TASK_TOOLS.map(name=>[name,{name}]));
+          if(request.method==='mcpServerStatus/list')reply.result.data[0].tools=Object.fromEntries(ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS.map(name=>[name,{name}]));
           return reply;
         }})});
     if(ownReceipt)assert.throws(()=>readAssistantScheduledSource(f.database,f.activePass()));

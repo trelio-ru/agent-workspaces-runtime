@@ -229,13 +229,16 @@ test('managed browser binds owner input to negotiated native admission and keeps
  const {materializeAssistantBrowser}=await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
  const {visualStatus}=await import('../host-runtime/scripts/trelio-visual-result.mjs');
  const identity={origin:'https://assistant.test',assistantId:randomUUID(),deviceId:randomUUID()};
- let pass={schemaVersion:1,...identity,companyId:randomUUID(),taskId:randomUUID(),passId:randomUUID(),deliveryId:randomUUID(),threadId:randomUUID(),bindingId:randomUUID(),bindingRevision:0};delete pass.origin;
+ const ordinary={schemaVersion:1,assistantId:identity.assistantId,deviceId:identity.deviceId,companyId:randomUUID(),taskId:randomUUID(),
+  passId:randomUUID(),deliveryId:randomUUID(),threadId:randomUUID(),bindingId:randomUUID(),bindingRevision:0};
+ let pass=ordinary;
  const runtimeSessionId=randomUUID(),memberId=randomUUID(),store=memoryStore(),clock=Date.now();let ran=0,selected,monotonicClock=1000;
  const host={readActivePass:async()=>structuredClone(pass)};
  const save=()=>store.put({origin:identity.origin,kind:'runtime',id:pass.passId},{passId:pass.passId,threadId:pass.threadId,state:{runtimeSessionId,expiresAt:new Date(clock+3600000).toISOString()}});
  await save();
  const grant=()=>({schemaVersion:1,kind:'assistant_browser',companyId:pass.companyId,memberId,scopeId:pass.passId,runtimeSessionId,
-  assistantUserId:identity.assistantId,deviceId:identity.deviceId,readOnly:pass.kind==='source_intake',expiresAt:new Date(clock+5000).toISOString()});
+  assistantUserId:identity.assistantId,deviceId:identity.deviceId,readOnly:pass.kind==='source_intake'||Boolean(pass.retiredScheduled),
+  expiresAt:new Date(clock+5000).toISOString()});
  const invoke=(command,patch={},local={})=>materializeAssistantBrowser({identity,host,store,now:()=>clock,
   admissionStartedAt:monotonicClock,monotonic:()=>monotonicClock,
   result:{structuredContent:{...grant(),...patch}},arguments:{siteOrigin:'https://example.test',command,runtimeSessionProof:{runtimeSessionId}},
@@ -277,6 +280,23 @@ test('managed browser binds owner input to negotiated native admission and keeps
  assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,originalAccount,'same assistant/company/site can reuse its saved login across own passes');
  pass={...pass,companyId:randomUUID()};await save();await invoke({operation:'screenshot',args:{}});
  assert.notEqual(selected.env.TRELIO_SKILL_ACCOUNT_JSON,originalAccount,'company contexts never share a generic saved browser profile');
+
+ const writerRetirementReceiptId=randomUUID();
+ pass={...ordinary,passId:randomUUID(),deliveryId:randomUUID(),
+  retiredReconcile:{passId:ordinary.passId,writerRetirementReceiptId,expectedLeaseRevision:0}};
+ await save();
+ await assert.rejects(invoke({operation:'screenshot',args:{}}),/ADMISSION_CHANGED/);
+ pass={...pass,retiredScheduled:{writerRetirementReceiptId,dueAt:clock-60000}};
+ await invoke({operation:'navigate',args:{url:'https://example.test/article'}});
+ assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,originalAccount);
+ assert.equal(selected.externalNavigation,false);
+ assert.equal(selected.assistantBrowserSecrets,undefined);
+ await invoke({operation:'screenshot',args:{}});
+ for(const command of ownerCommands)await assert.rejects(invoke(command),/READ_ONLY/);
+ await assert.rejects(invoke({operation:'screenshot',args:{}},{readOnly:false}),/ADMISSION_CHANGED/);
+ await assert.rejects(invoke({operation:'screenshot',args:{}},{ownerInputAllowed:true},{ownerInputVersion:1}),/ADMISSION_CHANGED/);
+ await assert.rejects(invoke({operation:'navigate',args:{url:'https://elsewhere.test/'} }),/ADMISSION_CHANGED/);
+ assert.equal(ran,9,'only same-origin read commands reached the worker');
 });
 
 test('prepared reply device wire is structural, closed and never retries an unknown outcome',async()=>{

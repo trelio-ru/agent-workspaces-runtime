@@ -146,6 +146,12 @@ compares the accepted and checkpoint Git blobs and the destination bytes under
 the new Run's lock. The first pass records its actual result in its own Run.
 Later due periods use their own last accepted WORK. The same signed read-only
 skill rules used by other reconciliation passes apply to new source intervals.
+For a site without a matching skill, this scheduled pass can also observe
+its existing managed profile. The native receipt and the signed local worker
+allow same-origin navigation, screenshots, scroll, status and close. Restoring
+the protected profile keeps its session cookies, including the identity host's
+cookies, while the browser stays within the requested origin. Browser input
+and Secret fill require ordinary task authority.
 The old external action stays fenced. If a third writer stops, its own
 verified retirement releases the device while each prior outcome remains on
 the affected task.

@@ -480,12 +480,12 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   const binding = standaloneScope
     ? { scope: standaloneScope, bindingHash: hash(['standalone-browser/v1', standaloneScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS }
     : visualSessionBinding(env);
-  // The first-party assistant already follows web redirects in a separate
-  // profile for this device, company and site. Its session-only SSO cookies
-  // need the same private overlay as the native profile archive on shutdown.
-  // This default adds no allowed origin for protected credential delivery.
+  // The first-party assistant uses a separate profile for this device, company
+  // and site. A read-only recovery can narrow navigation while restoring the
+  // same encrypted SSO cookie snapshot. Using the origin-filtered cookie
+  // parser here would reject even the site's existing parent-domain cookies.
   const assistantProfile = binding.skillId === 'assistant-browser' && Boolean(binding.executionOwner)
-    && externalNavigation && presentation === 'hidden' && !authentication;
+    && presentation === 'hidden' && !authentication && !manualCompletion;
   const profileAuthentication = requestedProfileAuthentication ?? assistantProfile;
   if (typeof assistantBrowserSecrets !== 'boolean'
     || assistantBrowserSecrets && (binding.skillId !== 'assistant-browser' || !binding.executionOwner

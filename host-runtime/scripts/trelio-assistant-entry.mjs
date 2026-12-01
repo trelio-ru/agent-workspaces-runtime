@@ -1001,7 +1001,7 @@ export const materializeProductionAssistantCompanyFile = async ({identity,result
  */
 export const materializeAssistantBrowser = async ({identity,host,store,result,arguments:args,signal,
   admissionStartedAt,ownerInputVersion,run,now=Date.now,monotonic=()=>performance.now()}) => {
-  const {validateAssistantActivePass}=await import('./trelio-assistant-hook.mjs');
+  const {validateAssistantActivePass,ASSISTANT_BROWSER_READ_OPERATIONS}=await import('./trelio-assistant-hook.mjs');
   const {assistantVisualBrowserAccountId,observeAssistantManagedVisualTarget,runVisualSession}=await import('./trelio-visual-session.mjs');
   const {DEFAULT_LEASE_MS}=await import('./trelio-browser-session.mjs');
   const pass=validateAssistantActivePass(await host.readActivePass(),identity),grant=result.structuredContent;
@@ -1014,13 +1014,16 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   const admissionIsFresh=()=>{const elapsed=monotonic()-admissionStartedAt;
     return Number.isFinite(admissionStartedAt)&&Number.isFinite(elapsed)&&elapsed>=0&&elapsed<5000;};
   const ownerInputAllowed=pass.kind==='source_intake'&&ownerInputVersion===1&&grant?.ownerInputAllowed===true;
+  const scheduledRead=Boolean(pass.retiredScheduled);
+  const readOnly=pass.kind==='source_intake'||scheduledRead;
   const grantKeys=['assistantUserId','companyId','deviceId','expiresAt','kind','memberId','readOnly','runtimeSessionId','schemaVersion','scopeId'];
   if(ownerInputAllowed)grantKeys.push('ownerInputAllowed');
   if(!grant||Object.keys(grant).sort().join(',')!==grantKeys.sort().join(',')
     ||grant.schemaVersion!==1||grant.kind!=='assistant_browser'||grant.assistantUserId!==identity.assistantId
     ||grant.deviceId!==identity.deviceId||grant.companyId!==pass.companyId||grant.scopeId!==pass.passId
     ||!uuid.test(grant.memberId??'')||!uuid.test(grant.runtimeSessionId??'')
-    ||grant.runtimeSessionId!==args.runtimeSessionProof?.runtimeSessionId||grant.readOnly!==(pass.kind==='source_intake')
+    ||grant.runtimeSessionId!==args.runtimeSessionProof?.runtimeSessionId||grant.readOnly!==readOnly
+    ||pass.retiredReconcile&&!scheduledRead
     ||!Number.isFinite(Date.parse(grant.expiresAt))||!admissionIsFresh()||pass.intakeKind==='route_existing')failBrowser();
   if(Object.keys(args).some(key=>!['siteOrigin','command','taskPass','intakePass','runtimeSessionProof'].includes(key))
     ||!args.command||Object.keys(args.command).sort().join(',')!=='args,operation')failBrowser();
@@ -1030,13 +1033,15 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     ||JSON.stringify(await host.readActivePass())!==JSON.stringify(pass)
     ||!admissionIsFresh())failBrowser();
   const {operation,args:input}=args.command;
-  if(!['navigate','screenshot','status','close','scroll','click','type-text','key'].includes(operation)
-    ||grant.readOnly&&!ownerInputAllowed&&!['navigate','screenshot','status','close','scroll'].includes(operation))
+  if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(operation)&&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
     throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
   let site;
   try {site=new URL(args.siteOrigin);
     if(site.origin!==args.siteOrigin||site.protocol!=='https:'||site.username||site.password)failBrowser();
-    if(operation==='navigate'){const target=new URL(input.url);if(target.protocol!=='https:'||target.username||target.password)failBrowser();}
+    if(operation==='navigate'){
+      const target=new URL(input.url);
+      if(target.protocol!=='https:'||target.username||target.password||scheduledRead&&target.origin!==site.origin)failBrowser();
+    }
   }catch{failBrowser();}
   signal?.throwIfAborted();
   // This fixed namespace is an internal browser storage realm, NOT a fake
@@ -1058,7 +1063,7 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   // policy, never a model flag or a fallback from another live presentation.
   // A verified owner's browser input and task-only protected Secret fill
   // are independently admitted. Only a task pass binds Secret observations.
-  const visual=await (run??runVisualSession)({origins:[site.origin],externalNavigation:true,presentation:'hidden',
+  const visual=await (run??runVisualSession)({origins:[site.origin],externalNavigation:!scheduledRead,presentation:'hidden',
     ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),operation,args:input,env:environment});
   const viewed=visualMcpResult(visual);
   if(!grant.readOnly&&(visual.state==='ready'||visual.reason==='protected_password_ready')&&visual.sessionId&&visual.frameId){
@@ -3287,7 +3292,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       const draft=await readDraftRecovery(client.identity,host);
       if(draft?.retiredReconcile){
         const {assertAssistantReconcileTool}=await import('./trelio-assistant-hook.mjs');
-        assertAssistantReconcileTool(request.name,request.arguments);
+        assertAssistantReconcileTool(request.name,request.arguments,Boolean(draft.retiredScheduled));
         if(draft.workspaceId)await assertWorkspaceDraftRecoveryCall(request,draft);
       }else if(draft?.retiredPass){
         const {assertAssistantRetiredPassTool}=await import('./trelio-assistant-hook.mjs');

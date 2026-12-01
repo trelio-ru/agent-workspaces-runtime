@@ -16,7 +16,7 @@ import { ASSISTANT_WORKSPACE_DRAFT_TOOLS, ASSISTANT_WORKSPACE_ACCEPTED_TOOLS, AS
   validateAssistantWorkspaceCheckpoint, validateAssistantIntermediateDraft, validateAssistantRecoveredOutcomeEvidence,
   assistantWorkspaceCheckpointLocator, assistantRecoveredOutcomeCompletion,
   validateAssistantRetiredOutcomeEvidence, assistantRetiredOutcomeCompletion } from './trelio-assistant-inbox.mjs';
-import { ASSISTANT_RECONCILE_TASK_TOOLS, validateAssistantRetiredReconcile, ASSISTANT_RETIRED_TASK_READ_TOOLS, ASSISTANT_RETIRED_TASK_TOOLS, ASSISTANT_RETIRED_OUTCOME_TOOLS, validateAssistantRetiredPass } from './trelio-assistant-hook.mjs';
+import { ASSISTANT_RECONCILE_TASK_TOOLS, ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS, validateAssistantRetiredReconcile, ASSISTANT_RETIRED_TASK_READ_TOOLS, ASSISTANT_RETIRED_TASK_TOOLS, ASSISTANT_RETIRED_OUTCOME_TOOLS, validateAssistantRetiredPass } from './trelio-assistant-hook.mjs';
 import { ASSISTANT_PINNED_AUTHORITY_FILES, parseAssistantRunFileCommand, validateWorkspaceFileLocator } from './trelio-workspace-files.mjs';
 import { readAssistantHookComponentRequirement, verifyAssistantHookComponentIntegrity, assistantSkillGuideSelection, isAssistantSkillGuidePage, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
 import { parseAccountCommand, splitAccountArguments } from './trelio-skill-accounts.mjs';
@@ -57,11 +57,12 @@ export const assistantCodexExecutionArguments = () => ['app-server','--listen','
  * disabled; the sole permitted server must come from the verified assistant
  * plugin. A user server with the same name must never impersonate that plugin.
  * No config file, enabled setting or native hook trust is changed on disk. */
-const workspaceRecoveryTools=mode=>mode==='retired_reconcile'?ASSISTANT_RECONCILE_TASK_TOOLS:mode==='retired_draft'?ASSISTANT_RETIRED_TASK_TOOLS:mode==='retired_read'?ASSISTANT_RETIRED_TASK_READ_TOOLS
+const workspaceRecoveryTools=mode=>mode==='retired_calendar'?ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS
+  :mode==='retired_reconcile'?ASSISTANT_RECONCILE_TASK_TOOLS:mode==='retired_draft'?ASSISTANT_RETIRED_TASK_TOOLS:mode==='retired_read'?ASSISTANT_RETIRED_TASK_READ_TOOLS
   :mode==='retired_outcome'?ASSISTANT_RETIRED_OUTCOME_TOOLS
   :mode==='recovered_outcome'?ASSISTANT_RECOVERED_OUTCOME_TOOLS:mode==='accepted'?ASSISTANT_WORKSPACE_ACCEPTED_TOOLS
   :mode==='named_archive'?ASSISTANT_NAMED_ARCHIVE_RECOVERY_TOOLS:ASSISTANT_WORKSPACE_DRAFT_TOOLS;
-const workspaceRecoveryModeFor=options=>options.retiredReconcile?'retired_reconcile':options.retiredPass?options.retiredPass.outcome?'retired_outcome':options.retiredPass.run?'retired_draft':'retired_read'
+const workspaceRecoveryModeFor=options=>options.retiredReconcile?(options.scheduledMaterial?'retired_calendar':'retired_reconcile'):options.retiredPass?options.retiredPass.outcome?'retired_outcome':options.retiredPass.run?'retired_draft':'retired_read'
   :options.workspaceDraftRecovery?.workspaceDraft?.recoveredOutcome!==undefined?'recovered_outcome'
   :options.workspaceDraftRecovery?.workspaceDraft?.namedArchive===true
   ||options.workspaceDraftRecovery?.workspaceDraft?.portableFinish!==undefined
@@ -149,7 +150,7 @@ const readAssistantExecutionServer = async (request,threadId,workspaceDraftRecov
   // positive readiness; verify required tools after the live connection.
   if([null,'notStarted','starting'].includes(server.runtimeStatus))return false;
   if(server.runtimeStatus!=='connected'
-    ||(['retired_draft','retired_read','retired_outcome','retired_reconcile'].includes(workspaceDraftRecovery)?workspaceRecoveryTools(workspaceDraftRecovery)
+    ||(['retired_draft','retired_read','retired_outcome','retired_reconcile','retired_calendar'].includes(workspaceDraftRecovery)?workspaceRecoveryTools(workspaceDraftRecovery)
       :workspaceDraftRecovery==='recovered_outcome'?ASSISTANT_RECOVERED_OUTCOME_TOOLS
       :workspaceDraftRecovery==='accepted'?['get_assistant_status','complete_assistant_pass']:
       workspaceDraftRecovery?['get_assistant_status','prepare_assistant_workspace_run','continue_assistant_workspace_action',
@@ -4358,7 +4359,7 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
   if(reconcile&&(options.retiredAnswerCheck||intakeContext!==undefined||!scope.scheduled||scope.workMode==='discussion'||scope.ownerQuestionIds?.length>1
     ||scope.sourceReferences||!options.startState))fail('ASSISTANT_CODEX_INVALID_INPUT');
   const text=reconcile?assistantReconciliationPrompt(deliveryId,scope,undefined,options.scheduledMaterial):assistantFreshPrompt(deliveryId,scope);
-  const confinement=reconcile?'retired_reconcile':false;
+  const confinement=reconcile?workspaceRecoveryModeFor(options):false;
   let admissionError;
   let observedFresh=false;
   let completed;
@@ -4587,7 +4588,7 @@ const calendarReconciliationInstructions=(material,continuation)=>{
   return [
     phase,
     material==='carry'?carry.join(' '):'Read the current accepted WORK and follow the ordinary scheduled noChange rules.',
-    'Keep the previous unverified external action on hold. In this new scheduled slot, read the latest task and canonical material, then check the new source interval through verified read-only skill commands on the existing linked account. Do not replay the old invocation. Arbitrary browser actions, account setup, sending and marking sources are unavailable.',
+    'Keep the previous unverified external action on hold. Read the latest task and canonical material, then check the new interval with verified read-only skills or observe an existing managed website profile using read-only browser commands. Reuse its signed-in account; stop on an unexpected account or expired login. Browser input, protected form submission, account setup, sending and marking sources are unavailable. Do not replay the old invocation.',
     'After verifying the accepted result, use complete_assistant_pass to confirm the actual goal state and the existing cadence.',
   ];
 };
