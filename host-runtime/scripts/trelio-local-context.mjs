@@ -106,7 +106,7 @@ import {
   resolveCompanyContextMirrorDirectory,
   resolveRegisteredWorkspaceRootDirectory,
   sanitizeAgentSkillInheritedEnvironment,
-  runAutomaticLocalCleanup,
+  scheduleAutomaticLocalCleanup,
   runGit,
   writeAndDecryptCompanyWorkspaceBundle,
   writePrivateJsonFile,
@@ -13486,13 +13486,9 @@ export const handleTrelioLocalWorkspaceOperation = async (
       signal,
     });
 
-    // Cancellation уже подтверждена backend. Best-effort cleanup может убрать
-    // другие просроченные persistent roots, но его недоступность не меняет
-    // успешный semantic result cancel_run и будет повторена после cooldown.
-    await runAutomaticLocalCleanup({
-      origin,
-      token: provider.token,
-    }).catch(() => undefined);
+    // Cancellation is already confirmed; return its receipt independently of
+    // local retention. The worker resolves its own existing owner session.
+    scheduleAutomaticLocalCleanup(origin);
     // Cancellation authority snapshots and handoff history are useful to the
     // trusted local bridge while preparing the request, but after a successful
     // mutation the model needs only the exact resulting status and fence.

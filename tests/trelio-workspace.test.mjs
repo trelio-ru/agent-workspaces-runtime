@@ -2984,7 +2984,7 @@ test("bridge open repairs the ignore rule in the bound Codex folder despite exis
   timeout: 15_000,
 }, () => verifyOpenWithLazyParentContext({ codexGit: true }));
 
-test("open completes after an unrelated retention read stalls, without another claim", {
+test("open and heartbeat complete while background retention is still stalled", {
   timeout: 30_000,
 }, async (t) => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-open-retention-"));
@@ -3003,6 +3003,8 @@ test("open completes after an unrelated retention read stalls, without another c
     userProfileSnapshotJson: { compiledMarkdown: "# Pinned profile\n" } };
   let claims = 0;
   let stalledReads = 0;
+  let markStalled;
+  const cleanupStalled = new Promise((resolve) => { markStalled = resolve; });
   let heartbeats = 0;
   let serverError;
   const sockets = new Set();
@@ -3017,11 +3019,12 @@ test("open completes after an unrelated retention read stalls, without another c
         response.end(JSON.stringify({ suite: "trelio-e2ee-v1", state: "plain", company: testCompany })); return;
       }
       if (request.url === `/api/agent-workspaces/workspaces/${otherWorkspaceId}`) {
-        // The request actually reached the unrelated cleanup read. Never finish
-        // its body; the production retention budget must abort it, not replay
-        // the successfully materialised Run or wait for the outer CLI timeout.
+        // Keep this response open until after the foreground heartbeat. A
+        // timed-out inline cleanup cannot pass this assertion by returning fast.
         stalledReads++;
-        response.write("{\"runs\":["); return;
+        response.write("{\"runs\":[");
+        markStalled(response);
+        return;
       }
       if (request.url === `/api/agent-workspaces/workspaces/${workspaceId}`) {
         response.end(JSON.stringify({ workspace: { id: workspaceId, acceptedHead: exported.head },
@@ -3061,17 +3064,31 @@ test("open completes after an unrelated retention read stalls, without another c
   const opened = await execFileAsync(process.execPath, [bridgePath, "open", "--origin", origin,
     "--workspace", workspaceId, "--run", runId], executionOptions);
   const directory = opened.stdout.trim();
+  const blockedResponse = await cleanupStalled;
   assert.equal(opened.stderr, "");
   assert.equal(claims, 1);
   assert.equal(stalledReads, 1, "the real retention HTTP body must have stalled");
   assert.equal(await readFile(path.join(directory, "WORKSPACE_CONTEXT.md"), "utf8"),
     "# Opened before optional retention\n");
   assert.equal(await readFile(path.join(otherRoot, ".trelio-run.json"), "utf8"), originalMetadata);
-  assert.equal(await pathExists(path.join(configDirectory, "automatic-cleanup.json")), false,
-    "an aborted retention pass must not publish its daily success marker");
+  assert.equal(blockedResponse.destroyed, false, "open already returned with retention still waiting");
   await execFileAsync(process.execPath, [bridgePath, "heartbeat"], { ...executionOptions, cwd: directory });
   assert.equal(heartbeats, 1, "the opened lease is usable without another open or plugin toggle");
   assert.equal(claims, 1);
+  assert.equal(blockedResponse.destroyed, false, "heartbeat did not wait for retention either");
+  blockedResponse.destroy();
+
+  const cleanupStatePath = path.join(configDirectory, "automatic-cleanup.json");
+  const cleanupLockPath = path.join(configDirectory, "workspace-open-locks", "automatic-cleanup.lock");
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (await pathExists(cleanupStatePath) && !(await pathExists(cleanupLockPath))) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(await pathExists(cleanupLockPath), false, "the detached fixture finished before teardown");
+  const state = JSON.parse(await readFile(cleanupStatePath, "utf8"));
+  assert.equal(state.lastSuccessfulAtByOrigin[origin], undefined,
+    "a failed Workspace read cannot publish the daily success marker");
+  assert.ok(state.progressByOrigin[origin].retryAfter > Date.now());
   assert.ifError(serverError);
 });
 
@@ -5320,10 +5337,10 @@ test("context fetch downloads one exact path, reuses verified cache and rejects 
 test("clean lists exact reclaimable roots and never removes active, unknown or dirty Runs", {
   // The expanded fixture prepares 24 real Git checkouts (hosted Windows
   // already needs about eight seconds before its first plan), then executes
-  // dry-run and a locked revalidation/deletion. Budget setup independently;
-  // both CLI invocations remain individually bounded below. No production
+  // dry-run, a resumed worker and a locked manual revalidation/deletion. Budget
+  // setup independently from the individually bounded invocations. No production
   // deadline, assertion, cleanup guard or mutation is retried by this fixture.
-  timeout: 45_000,
+  timeout: 60_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-clean-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -5373,6 +5390,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
   let serverError = null;
   let concurrentOverviewRequests = 0;
   let maximumConcurrentOverviewRequests = 0;
+  const readWorkspaceIds = new Set();
 
   const createLocalRunRoot = async (
     origin,
@@ -5493,6 +5511,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
         /^\/api\/agent-workspaces\/workspaces\/([0-9a-f-]+)$/iu,
       );
       if (workspaceMatch) {
+        readWorkspaceIds.add(workspaceMatch[1]);
         concurrentOverviewRequests += 1;
         maximumConcurrentOverviewRequests = Math.max(
           maximumConcurrentOverviewRequests,
@@ -5715,6 +5734,29 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
       false,
       "a confirmed missing path is pruned from the registry even during dry-run",
     );
+
+    // Simulate the durable cursor left by a previous worker. The next worker
+    // still uses the real Git, registry, exact server status and lock guards.
+    const cleanupStatePath = path.join(configDirectory, "automatic-cleanup.json");
+    const cursor = workspaceIdByRunId.get(dirtyRunId);
+    await writePrivateJsonFile(cleanupStatePath, {
+      schemaVersion: 1,
+      progressByOrigin: { [origin]: { afterWorkspaceId: cursor, incomplete: false } },
+    });
+    readWorkspaceIds.clear();
+    await execFileAsync(process.execPath, [bridgePath, "automatic-cleanup-worker", origin], {
+      cwd: temporaryDirectory, env: childEnvironment, timeout: 25_000,
+    });
+    assert.equal(readWorkspaceIds.has(workspaceIdByRunId.get(acceptedRunId)), false);
+    assert.equal(readWorkspaceIds.has(cursor), false);
+    assert.equal(await pathExists(acceptedRoot), true, "the worker resumes after the saved cursor");
+    assert.equal(await pathExists(expiredSiblingRoot), false, "later eligible roots are reclaimed");
+    for (const root of [...recoveryRoots, retainedOnlyRoot]) {
+      assert.equal(await pathExists(root), false, "recovery cleanup revalidates the same roots under lock");
+    }
+    const cleanupState = JSON.parse(await readFile(cleanupStatePath, "utf8"));
+    assert.ok(cleanupState.lastSuccessfulAtByOrigin[origin], "daily completion requires a full sweep");
+    assert.equal(cleanupState.progressByOrigin[origin], undefined);
 
     const cleaned = await execFileAsync(
       process.execPath,

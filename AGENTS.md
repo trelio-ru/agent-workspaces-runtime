@@ -673,7 +673,7 @@ publication tooling также остаются вне этого публичн
   Изолированный private-process selector не загружает сборщик диагностики.
   Human/provider lifetimes и зарегистрированный finish сохраняют отдельные
   границы: [контракт](docs/agent-workspace-runtime.md#call-time-budget).
-  Best-effort retention после lifecycle ограничен пятью секундами и не блокирует
+  Best-effort retention запускается отдельным процессом и не блокирует
   успешный open; late cleanup не начинает deletion/publication после отмены.
   Prepared exact open может восстановить собственный stopped renewer в той же
   папке, сохраняя hard fencing/terminal refusals; см. Agent Run и cleanup там же.
@@ -1292,6 +1292,9 @@ publication tooling также остаются вне этого публичн
   unknown/ACL/crypto/stale ошибки не разрешают fallback или пропуск Workspace.
 - Сохраняй чужие изменения и отделяй scope текущей задачи.
 - Recovery и parallel roots имеют собственные 3 дня retention; sibling Runs не продлевают срок.
+  Lifecycle лишь запускает фоновый процесс. Он сохраняет курсор проверенных
+  папок после порции и заново проверяет кандидатов под open-lock перед удалением.
+  Тайм-аут порции не задерживает открытие, продление аренды или результат записи.
   Последовательный Run переиспользует checkout; prepared независимый Run получает
   отдельный materialized root без takeover; legacy container сохраняет migration guards.
   Stale publication сохраняет portable source и

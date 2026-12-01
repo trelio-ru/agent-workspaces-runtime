@@ -15654,11 +15654,9 @@ const openWorkspace = async (origin, options, retainedAssistantFinish, localMate
     () => openWorkspaceLocked(origin, options, workspaceId, retainedAssistantFinish, localMaterializationSignal, assertAssistantMaterializationCurrent),
   );
 
-  // Автоочистка запускается только после публикации metadata нового/claimed
-  // Run. Поэтому текущий persistent root уже non-terminal и не может попасть
-  // в кандидаты, даже если перед open он был старше retention-порога.
-  const token = await requireToken(origin);
-  await runAutomaticLocalCleanup({ origin, token }).catch(() => undefined);
+  // Schedule only after the new Run is visible to the retention guards. The
+  // open child can now exit and the MCP host can register its heartbeat.
+  scheduleAutomaticLocalCleanup(origin);
 };
 
 const validateWorkspaceReadSnapshot = (rawSnapshot, workspaceId) => {
@@ -18439,8 +18437,8 @@ const finish = async (options, { retainedAssistantHandoff = false, retainedTaskH
         await submitWithMergeRecovery(retainedTaskHandoff ? checkpointOptions : options, checkpointHead, retainedTaskHandoff);
       }
       reportFinishProgress("cleanup");
-      // Cleanup cannot turn confirmed acceptance into a failed save.
-      await runAutomaticLocalCleanupForCurrentRun().catch(() => undefined);
+      // The accepted receipt must not wait for retention or another token read.
+      scheduleAutomaticLocalCleanup(current.origin || DEFAULT_ORIGIN);
       reportFinishProgress("accepted");
     } finally {
       finishProgressStage = null;
@@ -21136,6 +21134,17 @@ const discoverDefaultRunRoots = async () => {
   return roots;
 };
 
+const readLocalCleanupRoot = async (rootDirectory) => {
+  const rootStat = await fs.lstat(rootDirectory);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
+  const metadata = await readOptionalRunMetadata(rootDirectory);
+  if (!metadata
+    || !UUID_PATTERN.test(String(metadata.workspaceId || ""))
+    || !UUID_PATTERN.test(String(metadata.runId || ""))
+    || !sameLocalPath(metadata.workspaceDirectory || "", path.join(rootDirectory, "workspace"))) return null;
+  return { rootDirectory, metadata };
+};
+
 const discoverRegisteredRunRoots = async () => {
   const registeredRoots = await readRunRegistry({ includeRetained: true });
   const registeredRootSet = new Set(registeredRoots.map((item) => path.resolve(item)));
@@ -21148,20 +21157,8 @@ const discoverRegisteredRunRoots = async () => {
 
   for (const rootDirectory of roots) {
     try {
-      const [rootStat, metadata] = await Promise.all([
-        fs.lstat(rootDirectory),
-        fs.readFile(path.join(rootDirectory, ".trelio-run.json"), "utf8").then(JSON.parse),
-      ]);
-
-      if (
-        rootStat.isDirectory()
-        && !rootStat.isSymbolicLink()
-        && UUID_PATTERN.test(String(metadata.workspaceId || ""))
-        && UUID_PATTERN.test(String(metadata.runId || ""))
-        && sameLocalPath(metadata.workspaceDirectory || "", path.join(rootDirectory, "workspace"))
-      ) {
-        discovered.push({ rootDirectory, metadata });
-      }
+      const root = await readLocalCleanupRoot(rootDirectory);
+      if (root) discovered.push(root);
     } catch (error) {
       if (error.code === "ENOENT" && registeredRootSet.has(rootDirectory)) {
         missingRegisteredRoots.add(rootDirectory);
@@ -21267,12 +21264,17 @@ const readRunStatusMap = async ({ origin, token, roots }) => {
     }
     // Overview is bounded for UI. Old local roots can outlive that window, and
     // an expired Run needs its exact checkpoint state before any deletion.
+    const attemptedExactRuns = new Set();
     for (const root of roots.filter((item) => (
       item.metadata.workspaceId === workspaceId
       && normalizeOrigin(item.metadata.origin || DEFAULT_ORIGIN) === origin
     ))) {
       const runId = root.metadata.runId;
-      if (statusByRunId.has(runId) && statusByRunId.get(runId).status !== "expired") continue;
+      if (attemptedExactRuns.has(runId)
+        || (statusByRunId.has(runId) && statusByRunId.get(runId).status !== "expired")) continue;
+      // Several legacy/recovery roots can refer to one expired Run. They may
+      // reuse this read within a plan, never the new read inside the open lock.
+      attemptedExactRuns.add(runId);
       let snapshot;
       try {
         snapshot = await readJsonResponse(await request(
@@ -21674,9 +21676,10 @@ const planWorkspaceCleanup = async ({
   origin,
   token,
   settings,
+  scopeRoots = null,
   ignoredOpenLockWorkspaceIds = new Set(),
 }) => {
-  const roots = await discoverRegisteredRunRoots();
+  const roots = scopeRoots ?? await discoverRegisteredRunRoots();
   const {
     statusByRunId,
     exactSnapshotByRunId,
@@ -21793,13 +21796,17 @@ const planWorkspaceCleanup = async ({
   return { roots, candidates, skippedRoots };
 };
 
-const cleanLocalRuns = async ({ origin, token, dryRun, automatic = false }) => {
+const cleanLocalRuns = async ({
+  origin, token, dryRun, automatic = false, scopeRoots = null, cacheOnly = false,
+}) => {
   const settings = await readLocalSettings();
   trelioCallSignal()?.throwIfAborted();
   let cleanupPlan;
 
   try {
-    cleanupPlan = await planWorkspaceCleanup({ origin, token, settings });
+    cleanupPlan = cacheOnly
+      ? { roots: await discoverRegisteredRunRoots(), candidates: [], skippedRoots: [] }
+      : await planWorkspaceCleanup({ origin, token, settings, scopeRoots });
   } catch (error) {
     if (automatic) {
       // Backend недоступен или статус не доказан — автоматическая очистка
@@ -21809,15 +21816,13 @@ const cleanLocalRuns = async ({ origin, token, dryRun, automatic = false }) => {
     throw error;
   }
 
-  const registeredRoots = new Set((await readRunRegistry({ includeRetained: true })).map((item) => path.resolve(item)));
   trelioCallSignal()?.throwIfAborted();
-  const cacheCandidates = await planObjectCachePrune({
-    roots: cleanupPlan.roots,
-    settings,
+  // A slice cannot prove that objects referenced by other Workspaces are
+  // unused. The worker prunes caches separately using the full local inventory.
+  const cacheCandidates = scopeRoots ? [] : await planObjectCachePrune({
+    roots: cleanupPlan.roots, settings,
   });
-  const skillRuntimeCacheCandidates = await planSkillRuntimeCachePrune({
-    settings,
-  });
+  const skillRuntimeCacheCandidates = scopeRoots ? [] : await planSkillRuntimeCachePrune({ settings });
   trelioCallSignal()?.throwIfAborted();
   const reclaimableBytes = [
     ...cleanupPlan.candidates,
@@ -21860,6 +21865,9 @@ const cleanLocalRuns = async ({ origin, token, dryRun, automatic = false }) => {
   }
 
   const workspaceLocks = new Map();
+  const registeredRoots = new Set(cleanupPlan.candidates.length
+    ? (await readRunRegistry({ includeRetained: true })).map((item) => path.resolve(item))
+    : []);
   const initiallyPlannedRoots = new Set(
     cleanupPlan.candidates.map((item) => path.resolve(item.rootDirectory)),
   );
@@ -21882,28 +21890,44 @@ const cleanLocalRuns = async ({ origin, token, dryRun, automatic = false }) => {
       }
     }
 
-    let refreshedCleanupPlan;
-
-    try {
-      refreshedCleanupPlan = await planWorkspaceCleanup({
-        origin,
-        token,
-        settings,
-        // Собственные locks этой cleanup-транзакции не делают root active;
-        // locks другого процесса по-прежнему исключают его из fresh plan.
-        ignoredOpenLockWorkspaceIds: new Set(workspaceLocks.keys()),
-      });
-    } catch (error) {
-      if (automatic) {
-        return { skipped: true, reason: error instanceof Error ? error.message : String(error) };
+    if (workspaceLocks.size) {
+      try {
+        let freshRoots = null;
+        if (scopeRoots) {
+          // Read the same locations again under the open lock. An old registry
+          // entry or a path now belonging to another Run cannot be deleted.
+          const currentRegistry = new Set((await readRunRegistry({ includeRetained: true })).map(
+            (directory) => path.resolve(directory),
+          ));
+          freshRoots = (await Promise.all(scopeRoots.map(async (previous) => {
+            if (!workspaceLocks.has(previous.metadata.workspaceId)
+              || (!currentRegistry.has(previous.rootDirectory)
+                && !isLocalPathInside(LEGACY_DEFAULT_WORKSPACES_DIRECTORY, previous.rootDirectory))) return null;
+            const current = await readLocalCleanupRoot(previous.rootDirectory).catch(() => null);
+            return current?.metadata.workspaceId === previous.metadata.workspaceId
+              && current.metadata.runId === previous.metadata.runId ? current : null;
+          }))).filter(Boolean);
+        }
+        const refreshedCleanupPlan = await planWorkspaceCleanup({
+          origin,
+          token,
+          settings,
+          scopeRoots: freshRoots,
+          // Собственные locks не делают root active; foreign locks остаются
+          // самостоятельным ограничением в предварительном и свежем плане.
+          ignoredOpenLockWorkspaceIds: new Set(workspaceLocks.keys()),
+        });
+        deletionCandidates = refreshedCleanupPlan.candidates.filter((candidate) => (
+          initiallyPlannedRoots.has(path.resolve(candidate.rootDirectory))
+          && workspaceLocks.has(candidate.metadata.workspaceId)
+        ));
+      } catch (error) {
+        if (automatic) {
+          return { skipped: true, reason: error instanceof Error ? error.message : String(error) };
+        }
+        throw error;
       }
-      throw error;
     }
-
-    deletionCandidates = refreshedCleanupPlan.candidates.filter((candidate) => (
-      initiallyPlannedRoots.has(path.resolve(candidate.rootDirectory))
-      && workspaceLocks.has(candidate.metadata.workspaceId)
-    ));
 
     for (const candidate of deletionCandidates) {
       trelioCallSignal()?.throwIfAborted();
@@ -21944,14 +21968,16 @@ const cleanLocalRuns = async ({ origin, token, dryRun, automatic = false }) => {
   const deletedRootSet = new Set(
     deletionCandidates.map((item) => path.resolve(item.rootDirectory)),
   );
-  await withRunRegistryLock(async () => {
-    const state = await readRunRegistryState();
-    trelioCallSignal()?.throwIfAborted();
-    await writeRunRegistry(
-      state.roots.filter((item) => !deletedRootSet.has(path.resolve(item))),
-      state.retainedRoots.filter((item) => !deletedRootSet.has(path.resolve(item))),
-    );
-  });
+  if (deletedRootSet.size) {
+    await withRunRegistryLock(async () => {
+      const state = await readRunRegistryState();
+      trelioCallSignal()?.throwIfAborted();
+      await writeRunRegistry(
+        state.roots.filter((item) => !deletedRootSet.has(path.resolve(item))),
+        state.retainedRoots.filter((item) => !deletedRootSet.has(path.resolve(item))),
+      );
+    });
+  }
 
   if (!automatic) {
     process.stdout.write("Очистка завершена.\n");
@@ -21966,68 +21992,134 @@ const cleanLocalRuns = async ({ origin, token, dryRun, automatic = false }) => {
 };
 
 const AUTOMATIC_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const AUTOMATIC_CLEANUP_BUDGET_MS = 5_000;
+const AUTOMATIC_CLEANUP_SLICE_MS = 15_000;
+const AUTOMATIC_CLEANUP_WORKER_MS = 120_000;
+const AUTOMATIC_CLEANUP_RETRY_MS = 15 * 60 * 1000;
 
-export const runAutomaticLocalCleanup = ({ origin, token }) => withTrelioCallBudget(async () => {
-  // Retention spans every registered Workspace, including unrelated companies.
-  // It must not consume the whole foreground minute AFTER open has claimed the
-  // Run and printed its directory: execFile waits for exit, so that previously
-  // left a fresh lease on disk and an old CLAIM_FAILED in the MCP renewer.
-  // Use the same abort/HTTP engine under a shorter, non-sliding budget. A late
-  // local continuation checks that signal before deletion/registry publication;
-  // timeout never earns the daily success marker or a retry of the Run action.
-  let state = {};
-
+export const scheduleAutomaticLocalCleanup = (origin) => {
+  // Scoped execution cannot hand its short-lived authority to an independent
+  // worker or silently fall back to another credential in the human store.
   try {
-    state = await readPrivateJsonFile(AUTOMATIC_CLEANUP_STATE_FILE, {
-      maximumBytes: 64 * 1024,
+    if (currentWorkspaceExecutionProfile() || nativeCodexBridge()) return;
+    const environment = {
+      ...sanitizeAgentSkillInheritedEnvironment(),
+      ...workspaceBridgeClientEnvironment(),
+      ...(process.env.TRELIO_WORKSPACE_DISABLE_KEYCHAIN === "1"
+        ? { TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1" } : {}),
+    };
+    // Both unref and closed stdio are necessary: execFile must be able to
+    // resolve as soon as the foreground bridge exits, before the next heartbeat.
+    // Only the signed module and the normalized origin cross the process boundary.
+    const worker = spawn(process.execPath, [
+      BRIDGE_ENTRYPOINT_PATH, "automatic-cleanup-worker", normalizeOrigin(origin),
+    ], {
+      cwd: path.dirname(BRIDGE_ENTRYPOINT_PATH),
+      detached: true,
+      env: nodeChildEnvironment(environment),
+      stdio: "ignore",
+      windowsHide: true,
     });
+    worker.on("error", () => {});
+    worker.unref();
   } catch {
-    // Повреждённый owner-private marker не расширяет право на удаление: сам
-    // cleanup всё равно заново доказывает terminal status, Git и locks.
-    state = {};
+    // Optional maintenance must not change a successful lifecycle response.
+  }
+};
+
+const runAutomaticLocalCleanup = async (origin) => {
+  let lock;
+  try {
+    // A reserved non-UUID lock name cannot conflict with a Workspace. One
+    // worker per client registry also serializes writes for different origins.
+    // Serialize stale-lock reclamation with other worker starters. Registry
+    // readers and writers are free to continue once the separate lock is held.
+    lock = await withRunRegistryLock(() => acquireWorkspaceOpenLock("automatic-cleanup"));
+  } catch (error) {
+    if (error.code === "TRELIO_WORKSPACE_OPEN_LOCKED") return;
+    throw error;
   }
 
-  const normalizedOrigin = normalizeOrigin(origin);
-  const lastSuccessfulAt = Date.parse(String(state.lastSuccessfulAtByOrigin?.[normalizedOrigin] || ""));
+  const withSliceBudget = (action) => withTrelioCallBudget(action, { timeoutMs: AUTOMATIC_CLEANUP_SLICE_MS });
+  try {
+    const state = await readPrivateJsonFile(AUTOMATIC_CLEANUP_STATE_FILE, {
+      maximumBytes: 64 * 1024,
+    }).catch(() => ({}));
+    const completed = { ...state.lastSuccessfulAtByOrigin };
+    const progress = { ...state.progressByOrigin };
+    const resume = progress[origin];
+    if (Date.now() - Date.parse(completed[origin] || "") < AUTOMATIC_CLEANUP_INTERVAL_MS
+      || Date.now() < (resume?.retryAfter || 0)) return;
 
-  if (
-    Number.isFinite(lastSuccessfulAt)
-    && Date.now() - lastSuccessfulAt < AUTOMATIC_CLEANUP_INTERVAL_MS
-  ) {
-    return { skipped: true, reason: "automatic_cleanup_interval_active" };
-  }
+    // Background work may reuse an existing session, but cannot pair, migrate
+    // credentials, prompt for login or publish a runtime update.
+    const token = await withSliceBudget(async (signal) => (
+      await readExistingBridgeSessionToken(origin, { signal }) || await loadLegacyOAuthToken(origin)
+    ));
+    if (!token) return;
+    const deadline = performance.now() + AUTOMATIC_CLEANUP_WORKER_MS;
+    const roots = await withSliceBudget(() => discoverRegisteredRunRoots());
+    const rootsByWorkspace = new Map();
+    for (const root of roots) {
+      let rootOrigin;
+      try {
+        rootOrigin = normalizeOrigin(root.metadata.origin || DEFAULT_ORIGIN);
+      } catch {
+        // A damaged record remains on disk without blocking unrelated work.
+        continue;
+      }
+      if (rootOrigin !== origin) continue;
+      const workspaceId = root.metadata.workspaceId.toLowerCase();
+      const workspaceRoots = rootsByWorkspace.get(workspaceId) ?? [];
+      workspaceRoots.push(root);
+      rootsByWorkspace.set(workspaceId, workspaceRoots);
+    }
 
-  const result = await cleanLocalRuns({
-    origin: normalizedOrigin,
-    token,
-    dryRun: false,
-    automatic: true,
-  });
-
-  // Backend outage и любое недоказанное состояние остаются no-op без marker:
-  // следующий подходящий запуск сможет безопасно повторить проверку.
-  if (!result.skipped) {
-    trelioCallSignal()?.throwIfAborted();
-    await writePrivateJsonFile(AUTOMATIC_CLEANUP_STATE_FILE, {
-      schemaVersion: 1,
-      lastSuccessfulAtByOrigin: {
-        ...(state.lastSuccessfulAtByOrigin && typeof state.lastSuccessfulAtByOrigin === "object"
-          ? state.lastSuccessfulAtByOrigin
-          : {}),
-        [normalizedOrigin]: new Date().toISOString(),
-      },
+    const cursor = UUID_PATTERN.test(resume?.afterWorkspaceId || "") ? resume.afterWorkspaceId : "";
+    const remaining = [...rootsByWorkspace.keys()].sort().filter((workspaceId) => workspaceId > cursor);
+    let incomplete = Boolean(cursor && resume.incomplete === true);
+    const saveState = () => writePrivateJsonFile(AUTOMATIC_CLEANUP_STATE_FILE, {
+      schemaVersion: 1, lastSuccessfulAtByOrigin: completed, progressByOrigin: progress,
     });
+
+    for (let index = 0; index < remaining.length; index += RUN_STATUS_READ_CONCURRENCY) {
+      if (performance.now() >= deadline) return;
+      const batch = remaining.slice(index, index + RUN_STATUS_READ_CONCURRENCY);
+      // Each workspace has its own deadlines and locks. An unavailable workspace
+      // is revisited in the next sweep without starving the rest of this one.
+      const results = await Promise.allSettled(batch.map((workspaceId) => withSliceBudget(() => cleanLocalRuns({
+        origin, token, dryRun: false, automatic: true, scopeRoots: rootsByWorkspace.get(workspaceId),
+      }))));
+      const failures = results.filter((result) => result.status === "rejected" || result.value.skipped).length;
+      incomplete ||= failures > 0;
+      progress[origin] = { afterWorkspaceId: batch.at(-1), incomplete };
+      // Avoid repeatedly hitting an unavailable backend. Resume with the
+      // following batch; failed Workspaces are eligible again next sweep.
+      if (failures === batch.length) progress[origin].retryAfter = Date.now() + AUTOMATIC_CLEANUP_RETRY_MS;
+      await saveState();
+      if (failures === batch.length) return;
+    }
+
+    // Cache eligibility requires a full, fresh inventory, even though no more
+    // server status reads are needed for the completed Workspace sweep.
+    if (!incomplete && performance.now() < deadline) {
+      const cache = await withSliceBudget(() => cleanLocalRuns({
+        origin, token, dryRun: false, automatic: true, cacheOnly: true,
+      })).catch(() => ({ skipped: true }));
+      incomplete = Boolean(cache.skipped);
+    } else if (!incomplete) {
+      return;
+    }
+
+    if (incomplete) {
+      progress[origin] = { retryAfter: Date.now() + AUTOMATIC_CLEANUP_RETRY_MS };
+    } else {
+      completed[origin] = new Date().toISOString();
+      delete progress[origin];
+    }
+    await saveState();
+  } finally {
+    await releaseWorkspaceOpenLock(lock);
   }
-
-  return result;
-}, { timeoutMs: AUTOMATIC_CLEANUP_BUDGET_MS });
-
-const runAutomaticLocalCleanupForCurrentRun = async () => {
-  const { metadata } = await findRunMetadata();
-  const origin = normalizeOrigin(metadata.origin || DEFAULT_ORIGIN);
-  const token = await requireToken(origin);
-  return runAutomaticLocalCleanup({ origin, token });
 };
 
 /** Build a small immutable native bundle around the existing signed loader.
@@ -22853,7 +22945,12 @@ const runEntrypoint = async () => {
   }, { readPrivateJsonFile }));
 };
 
-if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "local-form-render") {
+if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "automatic-cleanup-worker") {
+  if (process.argv.length === 4) {
+    withPrivateProcessSession(() => runAutomaticLocalCleanup(normalizeOrigin(process.argv[3])))
+      .catch(() => { process.exitCode = 1; });
+  }
+} else if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "local-form-render") {
   // Process-only protocol for non-JS skills. The parent must capture stdout in
   // a private pipe and serve it to the human, never forward it to MCP/logs.
   // No arguments, executable source, filesystem path or custom HTML is accepted.
