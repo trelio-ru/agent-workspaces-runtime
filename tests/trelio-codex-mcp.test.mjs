@@ -25,6 +25,154 @@ const meta = (model, effort, windowId = "window-1") => ({
 const frame = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 const readResult = response => response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
 
+const retryFixtureTask = {
+  name: "get_task", inputSchema: { type: "object" },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+const retryFixtureResult = (payload, sessionId, result) => ({
+  sessionId, message: { jsonrpc: "2.0", id: payload.id, result },
+});
+const retryFixtureTimeout = () => Object.assign(new Error("private socket detail"), { code: "ETIMEDOUT" });
+const standaloneRetryFixture = (httpRequest, prepare) => createCodexUnifiedMcpHandler({
+  local: async () => null,
+  prepare,
+  connect: (clientCapabilities, recovery) => createHarnessConnection({
+    nativeClient: "codex", clientCapabilities, ...recovery,
+    httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
+    vault: {
+      read: async () => ({ accessToken: "fixture-grant", expiresAt: Date.now() + 60_000 }),
+      write: () => assert.fail("timeout recovery must preserve existing OAuth"),
+    },
+    connectOAuth: () => assert.fail("timeout recovery must not start OAuth"),
+    httpRequest,
+  }),
+});
+
+test("standalone catalogue and exact read recover together from a stuck initialized notification", { timeout: 4_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const entered = Promise.withResolvers();
+  const lateNotification = Promise.withResolvers();
+  const dispatched = [];
+  let generation = 0;
+  const handler = standaloneRetryFixture(async ({ payload, sessionId }, { signal }) => {
+    dispatched.push([payload.method, sessionId]);
+    if (payload.method === "initialize") {
+      assert.equal(sessionId, undefined);
+      return retryFixtureResult(payload, `session-${++generation}`, { protocolVersion: "2025-03-26" });
+    }
+    if (payload.method === "notifications/initialized") {
+      if (sessionId === "session-1") throw retryFixtureTimeout(); // Best-effort bootstrap.
+      if (sessionId === "session-2") {
+        entered.resolve(signal);
+        return lateNotification.promise; // A stuck dependency can ignore abort.
+      }
+      return retryFixtureResult(payload, sessionId, {});
+    }
+    assert.equal(sessionId, "session-3", "no catalogue or task traffic uses the incomplete sessions");
+    const result = payload.method === "tools/list" ? { tools: [retryFixtureTask] }
+      : { content: [{ type: "text", text: "task loaded" }] };
+    return retryFixtureResult(payload, sessionId, result);
+  }, async ({ input }) => input);
+  t.after(() => handler.close());
+  const context = { clientInfo };
+  await handler(frame("initialize"), context);
+  const catalogue = handler(frame("tools/list"), context);
+  const stalled = await entered.promise;
+  const read = handler(frame("tools/call", { name: "trelio_read", arguments: { name: "get_task", arguments: {} } }), context);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(generation, 2, "both readers join the unfinished session");
+  assert.equal(stalled.aborted, false);
+  t.mock.timers.tick(6_000);
+  assert.equal(stalled.aborted, true);
+  assert.equal(stalled.reason.code, "REMOTE_MCP_TIMEOUT");
+  // Let both readers schedule their abortable backoff before advancing it.
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(200);
+  const [inventory, task] = await Promise.all([catalogue, read]);
+  assert.ok(inventory.result.tools.some(tool => tool.name === "get_task"));
+  assert.equal(task.result.content[0].text, "task loaded");
+  assert.equal(generation, 3, "concurrent retries share one new negotiation");
+  assert.equal(dispatched.filter(([method]) => method === "tools/call").length, 1);
+  lateNotification.resolve(retryFixtureResult({}, "session-2", {}));
+  const afterLate = await handler(frame("tools/list"), context);
+  assert.ok(afterLate.result.tools.some(tool => tool.name === "get_task"));
+  assert.equal(generation, 3, "late notification cannot replace the live session");
+});
+
+test("standalone native reads use at most three sessions and refresh proof on each attempt", { timeout: 5_000 }, async t => {
+  const writeTool = { name: "update_task_title", inputSchema: { type: "object" }, annotations: { readOnlyHint: false } };
+  const input = { companySlug: "fixture", projectSlug: "tasks", taskNumber: 7 };
+  const calls = [], exactReads = [];
+  let generation = 0, proofs = 0, alwaysTimeout = false;
+  const handler = standaloneRetryFixture(async ({ payload, sessionId }) => {
+    if (payload.method === "initialize") {
+      return retryFixtureResult(payload, `session-${++generation}`, { protocolVersion: "2025-03-26" });
+    }
+    if (payload.method === "notifications/initialized") return retryFixtureResult(payload, sessionId, {});
+    if (payload.method === "tools/list") {
+      const selected = payload.params?._meta?.["trelio/toolNames"];
+      if (selected) exactReads.push([sessionId, selected]);
+      return retryFixtureResult(payload, sessionId, { tools: selected ? [retryFixtureTask] : [retryFixtureTask, writeTool] });
+    }
+    calls.push([sessionId, payload.params]);
+    if (alwaysTimeout || generation < 3) throw retryFixtureTimeout();
+    return retryFixtureResult(payload, sessionId, { content: [{ type: "text", text: "task loaded" }] });
+  }, async ({ input: args }) => ({ ...args, runtimeSessionProof: `proof-${++proofs}` }));
+  t.after(() => handler.close());
+  const context = { clientInfo };
+  const call = (name, args) => handler(frame("tools/call", { name, arguments: args }), context);
+  await handler(frame("initialize"), context);
+  await handler(frame("tools/list"), context);
+  assert.equal((await call("get_task", input)).result.content[0].text, "task loaded");
+  assert.deepEqual(calls, [1, 2, 3].map(n => [`session-${n}`, {
+    name: "get_task", arguments: { ...input, runtimeSessionProof: `proof-${n}` },
+  }]));
+  assert.deepEqual(exactReads, [["session-2", ["get_task"]], ["session-3", ["get_task"]]]);
+
+  alwaysTimeout = true;
+  const exhausted = await call("trelio_read", { name: "get_task", arguments: input });
+  assert.equal(exhausted.result.isError, true);
+  assert.equal(readResult(exhausted).code, "ETIMEDOUT");
+  assert.doesNotMatch(JSON.stringify(exhausted), /private socket detail/);
+  assert.deepEqual(calls.slice(3).map(([id]) => id), ["session-3", "session-4", "session-5"]);
+  const write = await call("update_task_title", { ...input, title: "fixture" });
+  assert.equal(write.result.isError, true);
+  assert.equal(readResult(write).code, "ETIMEDOUT");
+  assert.deepEqual(calls.slice(6).map(([id, call]) => [id, call.name]), [["session-6", "update_task_title"]]);
+});
+
+test("cancelling one standalone reader leaves the shared handshake available to its live waiter", { timeout: 3_000 }, async t => {
+  const entered = Promise.withResolvers(), complete = Promise.withResolvers();
+  let generation = 0;
+  const handler = standaloneRetryFixture(async ({ payload, sessionId }, { signal }) => {
+    if (payload.method === "initialize") {
+      return retryFixtureResult(payload, `session-${++generation}`, { protocolVersion: "2025-03-26" });
+    }
+    if (payload.method === "notifications/initialized") {
+      if (sessionId === "session-1") throw retryFixtureTimeout();
+      entered.resolve(signal);
+      return complete.promise;
+    }
+    assert.equal(sessionId, "session-2");
+    const result = payload.method === "tools/list" ? { tools: [retryFixtureTask] }
+      : { content: [{ type: "text", text: "task loaded" }] };
+    return retryFixtureResult(payload, sessionId, result);
+  }, async ({ input }) => input);
+  t.after(() => handler.close());
+  await handler(frame("initialize"), { clientInfo });
+  const owner = new AbortController();
+  const cancelledCatalogue = handler(frame("tools/list"), { clientInfo, signal: owner.signal });
+  const handshakeSignal = await entered.promise;
+  const read = handler(frame("tools/call", { name: "trelio_read", arguments: { name: "get_task", arguments: {} } }), { clientInfo });
+  await new Promise(resolve => setImmediate(resolve));
+  owner.abort(new Error("cancelled fixture request"));
+  assert.ok((await cancelledCatalogue).error);
+  assert.equal(handshakeSignal.aborted, false, "owner cancellation cannot cancel the other reader");
+  complete.resolve(retryFixtureResult({}, "session-2", {}));
+  assert.equal((await read).result.content[0].text, "task loaded");
+  assert.equal(generation, 2, "cancellation does not trigger a retry");
+});
+
 test("standalone unified Codex uses the same live grant as the split remote connection", async () => {
   const profiles = [], authorized = [];
   const vault = {

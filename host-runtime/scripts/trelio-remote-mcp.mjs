@@ -46,6 +46,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { isDirectModuleInvocation } from "./trelio-local-path.mjs";
 import { compactLocalMcpResult, compactLocalNativeMcpResult, compactRemoteDoctorPayload, deliverLocalMcpResult, resolveLocalMcpTextCompatibility } from "./trelio-mcp-results.mjs";
@@ -478,6 +479,30 @@ export class RemoteMcpHostError extends Error {
   }
 }
 
+// Only the fixed Trelio HTTP transport and its handshake deadline may mark a
+// timeout retryable. A timeout-shaped tool result, local admission failure or
+// parent cancellation grants no replay authority.
+class CodexMcpTransportTimeout extends RemoteMcpHostError {
+  constructor(code = "REMOTE_MCP_TIMEOUT") {
+    super(code, "Истекло время ожидания сетевого соединения с Trelio.");
+  }
+}
+
+const CODEX_MCP_HANDSHAKE_TIMEOUT_MS = 6_000;
+const CODEX_MCP_READ_BACKOFF_MS = [200, 400];
+
+const retryCodexMcpRead = async (operation, signal) => {
+  for (let attempt = 0; ; attempt++) {
+    throwIfAborted(signal);
+    try { return await operation(attempt); }
+    catch (error) {
+      throwIfAborted(signal);
+      if (!(error instanceof CodexMcpTransportTimeout) || attempt >= CODEX_MCP_READ_BACKOFF_MS.length) throw error;
+      await delay(CODEX_MCP_READ_BACKOFF_MS[attempt], undefined, { signal });
+    }
+  }
+};
+
 // Distinguish a missing local binding from other errors that share the legacy
 // reconnect code. For example, an uncertain refresh must not start first-use OAuth.
 const MISSING_REMOTE_OAUTH_BINDING_MESSAGE = "Для Remote MCP нужно персональное OAuth-подключение на этом устройстве.";
@@ -505,7 +530,8 @@ const throwIfAborted = (signal) => {
 };
 
 /**
- * Links a caller cancellation signal with an absolute operation deadline.
+ * Links a caller cancellation signal with an optional absolute operation
+ * deadline. A waiter on a shared operation may race only its own signal.
  *
  * Promise.race is intentional even though fetch and the Remote MCP transport
  * also receive the linked signal. It guarantees that the stdio request can
@@ -521,7 +547,7 @@ const runWithAbortDeadline = async ({
   const controller = new AbortController();
   const forwardAbort = () => controller.abort(normalizeAbortReason(signal));
   signal?.addEventListener("abort", forwardAbort, { once: true });
-  const deadline = setTimeout(() => {
+  const deadline = timeoutMs === undefined ? undefined : setTimeout(() => {
     controller.abort(timeoutError());
   }, timeoutMs);
   let rejectOnAbort;
@@ -8291,14 +8317,15 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
 
   /** Fixed-origin OAuth and MCP transport. Dependency injection is source-test
    * only; no model-facing field selects a URL, bearer, executable or auth store.
-   * Only a proven pre-dispatch session rejection permits one new handshake and
-   * request attempt. Ambiguous failures never replay a business call; a rejected
-   * grant still requires the explicit connect action, never automatic login.
+   * A proven pre-dispatch session rejection can renew the session. In unified
+   * Codex, a network timeout also retires its exact session so the read-only
+   * dispatcher can start fresh. The transport never replays an ambiguous write
+   * or opens OAuth to recover from a timeout.
    */
   const createHarnessConnection = ({
     httpRequest = remoteMcpHttpRequest, httpJson = oauthHttpJson,
     connectOAuth = connectRemoteMcpOAuth, vault, nativeClient = "deepseek-harness", clientCapabilities = {},
-    observeAccounts = observeSkillAccount,
+    observeAccounts = observeSkillAccount, standaloneReadRecovery = false,
   } = {}) => {
     const desktopProfile = getDesktopOAuthProfile(nativeClient);
     if (!desktopProfile && !["deepseek-harness", "kimi-work", "mimo-desktop", "multitool", "codex"].includes(nativeClient)) {
@@ -8360,13 +8387,22 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     // transport defaults to a shorter limit, which would cut off native calls
     // before their Trelio budget expires. Forward the enclosing signal so
     // catalogue reads and session recovery still consume the original budget.
-    const requestTrelioMcp = (request, signal, onCatalogPhase, onServerRequest) =>
-      httpRequest(request, { signal,
-        resolveEndpoint: resolveFixedTrelioEndpoint,
-        timeoutMs: nativeTrelioToolBudget(request.payload.method === "tools/call" ? request.payload.params?.name : undefined).timeoutMs
-          ?? TRELIO_CALL_BUDGET_MS,
-        ...(request.payload.method === "tools/list" ? { acceptCatalogGzip: true, onCatalogPhase } : {}),
-        ...(onServerRequest ? { onServerRequest } : {}) });
+    const requestTrelioMcp = async (request, signal, onCatalogPhase, onServerRequest) => {
+      try {
+        return await httpRequest(request, { signal,
+          resolveEndpoint: resolveFixedTrelioEndpoint,
+          timeoutMs: nativeTrelioToolBudget(request.payload.method === "tools/call" ? request.payload.params?.name : undefined).timeoutMs
+            ?? TRELIO_CALL_BUDGET_MS,
+          ...(request.payload.method === "tools/list" ? { acceptCatalogGzip: true, onCatalogPhase } : {}),
+          ...(onServerRequest ? { onServerRequest } : {}) });
+      } catch (error) {
+        if (standaloneReadRecovery && !signal?.aborted && error instanceof Error
+          && (error.code === "ETIMEDOUT" || (error instanceof RemoteMcpHostError && error.code === "REMOTE_MCP_TIMEOUT"))) {
+          throw new CodexMcpTransportTimeout(error.code);
+        }
+        throw error;
+      }
+    };
     const rpcOnce = async (method, params, signal, token, targetSession = session, onStage, requestClient) => {
       throwIfAborted(signal);
       const accessToken = token ?? await credential(signal, onStage);
@@ -8412,10 +8448,19 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     };
     const sessionMissing = error => error instanceof RemoteMcpHostError && error.code === "REMOTE_MCP_SESSION_NOT_FOUND";
     const rpc = async (method, params, signal, onStage, requestClient) => {
+      const send = async targetSession => {
+        try { return await rpcOnce(method, params, signal, undefined, targetSession, onStage, requestClient); }
+        catch (error) {
+          // A timeout from an older request must not clear a fresh connection
+          // that another call has already established.
+          if (error instanceof CodexMcpTransportTimeout && session === targetSession) session = null;
+          throw error;
+        }
+      };
       // Join a recovery already started between call()/catalogue setup and
       // dispatch instead of emitting a headerless request during that window.
       const rejectedSession = await initialize(signal, onStage);
-      try { return await rpcOnce(method, params, signal, undefined, rejectedSession, onStage, requestClient); }
+      try { return await send(rejectedSession); }
       catch (error) {
         if (!rejectedSession?.sessionId || !sessionMissing(error)) throw error;
         // Parallel requests may report the old rejection after another request
@@ -8424,7 +8469,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         if (session === rejectedSession) session = null;
         throwIfAborted(signal);
         const recoveredSession = await initialize(signal, onStage);
-        try { return await rpcOnce(method, params, signal, undefined, recoveredSession, onStage, requestClient); }
+        try { return await send(recoveredSession); }
         catch (retryError) {
           // One recovery per invocation. A second explicit rejection leaves the
           // next invocation free to negotiate, without looping or changing OAuth.
@@ -8433,14 +8478,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         }
       }
     };
-    const initialize = async (signal, onStage) => {
-      if (session) return session;
-      if (initializing) {
-        onStage?.("session_init_wait");
-        return initializing;
-      }
-      initializing = (async () => {
-        const token = await credential(signal, onStage);
+    const openSession = async (callerSignal, transportSignal, onStage) => {
+      // The vault read stays in its caller's private process scope. Only the
+      // remote handshake has an independent lifetime shared by its waiters.
+      const token = await credential(callerSignal, onStage);
+      const handshake = async signal => {
         onStage?.("mcp_initialize");
         const { response, result } = await rpcOnce("initialize", { protocolVersion: PROTOCOL, capabilities: clientCapabilities,
           clientInfo: { name: `trelio-${nativeClient}`, version: getHostRuntimeVersion() } }, signal, token, null);
@@ -8449,10 +8491,43 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         onStage?.("mcp_initialized");
         await requestTrelioMcp({ config: config(), credential: token, sessionId: next.sessionId,
           payload: { jsonrpc: "2.0", method: "notifications/initialized" } }, signal);
-        session = next;
-        return session;
-      })();
-      try { return await initializing; } finally { initializing = null; }
+        return next;
+      };
+      const next = standaloneReadRecovery ? await runWithAbortDeadline({
+        signal: transportSignal, timeoutMs: CODEX_MCP_HANDSHAKE_TIMEOUT_MS,
+        timeoutError: () => new CodexMcpTransportTimeout(), operation: handshake,
+      }) : await handshake(transportSignal);
+      throwIfAborted(transportSignal);
+      session = next;
+      return next;
+    };
+    const initialize = async (signal, onStage) => {
+      throwIfAborted(signal);
+      if (session) return session;
+      let opening = initializing;
+      if (opening) {
+        onStage?.("session_init_wait");
+      } else {
+        const controller = standaloneReadRecovery ? new AbortController() : null;
+        opening = { controller, waiters: 0 };
+        initializing = opening;
+        opening.promise = openSession(signal, controller?.signal ?? signal, onStage).finally(() => {
+          if (initializing === opening) initializing = null;
+        });
+      }
+      if (!opening.controller) return opening.promise;
+      opening.waiters++;
+      try {
+        return await runWithAbortDeadline({ signal, operation: () => opening.promise });
+      } finally {
+        // Leaving one request (including the short startup probe) cannot
+        // abort the shared handshake while another live request awaits it.
+        // Retire an orphan immediately so a late reply cannot publish it.
+        if (--opening.waiters === 0 && initializing === opening) {
+          initializing = null;
+          opening.controller.abort(createCancellationError());
+        }
+      }
     };
     const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
       const target = await withOAuthTimeoutStage("metadata", () => readMetadata(signal));
@@ -9352,6 +9427,12 @@ const CODEX_RECOVERY_READ_TOOL = {
 const isAppOnlyCatalogTool = tool => tool?._meta?.ui?.visibility?.length > 0
   && tool._meta.ui.visibility.every(value => value === "app");
 
+// Trust only the native Trelio catalogue, never the name or model arguments.
+// App and open-world reads have independent interaction/effect boundaries.
+const isRetryableCodexReadTool = tool => tool?.annotations?.readOnlyHint === true
+  && tool.annotations.destructiveHint !== true && tool.annotations.openWorldHint === false
+  && !isAppOnlyCatalogTool(tool) && !tool._meta?.ui?.resourceUri;
+
 /** Only reviewed transport failures qualify for a recoverable bootstrap list.
  * In particular, a malformed catalogue, blocked endpoint, vault failure or
  * caller cancellation must not be relabelled as a temporary network outage.
@@ -9519,11 +9600,13 @@ export const createCodexMcpHandler = (options = {}) => createDesktopOAuthMcpHand
 // Preserve direct tool names, resource URIs, MCP Apps and backend guards
 // across the transport change. No wrapper can confer another tool's proof.
 export const createDesktopOAuthMcpHandler = (nativeClient, {
-  connect = clientCapabilities => createHarnessConnection({ nativeClient, clientCapabilities }),
+  connect = (clientCapabilities, { standaloneReadRecovery }) =>
+    createHarnessConnection({ nativeClient, clientCapabilities, standaloneReadRecovery }),
   prepare = prepareCodexMcpToolArguments,
   unified = false,
 } = {}) => {
   const isCodex = nativeClient === "codex";
+  const standaloneReadRecovery = isCodex && unified;
   const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL] : [CODEX_CONNECT_TOOL];
   const reservedToolNames = new Set([...stableTools.map(tool => tool.name), CODEX_RETRY_CATALOG_TOOL.name]);
   const desktopProfile = getDesktopOAuthProfile(nativeClient);
@@ -9558,7 +9641,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       const tools = await runWithAbortDeadline({ signal, timeoutMs,
         timeoutError: () => new RemoteMcpHostError("TRELIO_CODEX_CATALOG_TIMEOUT", "Catalog read deadline."),
         operation: async catalogSignal => {
-          const tools = await connection.listTools(catalogSignal, { onStage });
+          const read = () => connection.listTools(catalogSignal, { onStage });
+          const tools = await (standaloneReadRecovery ? retryCodexMcpRead(read, catalogSignal) : read());
           // Even an uncooperative late reader cannot resurrect cached tools
           // after timeout. Each failed refresh discards the old dispatch map;
           // an older concurrent read cannot overwrite a newer observation.
@@ -9639,7 +9723,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             ? { extensions: { [MCP_APP_CLIENT_EXTENSION]: clientCapabilities.extensions[MCP_APP_CLIENT_EXTENSION] } } : {}),
           ...(!isCodex && typeof requestClient === "function" && supportsFormElicitation(clientCapabilities)
             ? { elicitation: { form: {} } } : {}),
-        });
+        }, { standaloneReadRecovery });
         // Leave most of the startup window to the signed loader and catalog.
         // An unavailable instruction bootstrap cannot hide the login tool.
         const bootstrapSignal = AbortSignal.any([AbortSignal.timeout(3_000), ...(signal ? [signal] : [])]);
@@ -9677,11 +9761,19 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         }
       }
       if (message.method === "resources/list") {
-        try { return reply(await connection.listResources(signal, observeStartupStage)); }
+        try {
+          const read = readSignal => connection.listResources(readSignal, observeStartupStage);
+          return reply(await (standaloneReadRecovery ? withTrelioCallBudget(
+            readSignal => retryCodexMcpRead(() => read(readSignal), readSignal), { signal },
+          ) : read(signal)));
+        }
         catch (error) { if (authFailure(error)) return reply({ resources: [] }); throw error; }
       }
       if (message.method === "resources/read" && typeof message.params?.uri === "string") {
-        return reply(await connection.readResource(message.params.uri, signal));
+        const read = readSignal => connection.readResource(message.params.uri, readSignal);
+        return reply(await (standaloneReadRecovery ? withTrelioCallBudget(
+          readSignal => retryCodexMcpRead(() => read(readSignal), readSignal), { signal },
+        ) : read(signal)));
       }
       if (message.method !== "tools/call") return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } };
 
@@ -9736,25 +9828,29 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           diagnosticArguments = raw;
         }
       }
-      const result = await withTrelioCallBudget(callSignal => withPrivateProcessSession(async () => {
-        let tool;
-        if (recoveryRead) {
-          // A fresh exact catalogue lookup uses the original authenticated
-          // connection. It neither fills nor trusts the full dispatch map.
+      const execute = async (callSignal, listedTool, attempt = 0) => {
+        let tool = listedTool;
+        if (recoveryRead || attempt > 0) {
+          // The stable reader and retries on a new session need the live exact
+          // definition. A stale catalogue cannot certify a replay as read-only.
           let definitions;
           try {
             definitions = await connection.listTools(callSignal, { toolNames: [name] });
           } catch (error) {
             throwIfAborted(callSignal);
             const failure = codexCatalogTransportFailure(error);
-            if (failure) throw new RemoteMcpHostError(failure.reason, failure.message);
+            if (failure && !(error instanceof CodexMcpTransportTimeout)) {
+              throw new RemoteMcpHostError(failure.reason, failure.message);
+            }
             throw error;
           }
           throwIfAborted(callSignal);
           const matches = definitions.filter(candidate => candidate.name === name);
           tool = matches.length === 1 ? matches[0] : null;
-          if (!tool || tool.inputSchema?.type !== "object" || tool.annotations?.readOnlyHint !== true
-            || tool.annotations?.destructiveHint !== false || isAppOnlyCatalogTool(tool)) {
+          const eligible = recoveryRead && attempt === 0
+            ? tool?.annotations?.readOnlyHint === true && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool)
+            : isRetryableCodexReadTool(tool);
+          if (!eligible || tool.inputSchema?.type !== "object") {
             throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Чтение недоступно в актуальном каталоге Trelio.");
           }
           if (schemaOnly) {
@@ -9766,11 +9862,9 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             return buildTextResult({ tool: { name, inputSchema: schema },
               instruction: "Вызовите trelio_read с тем же name и arguments по этой схеме. Для server-selected local continuation передайте исходные аргументы вложенного чтения." });
           }
-        } else {
-          if (!toolsByName) await catalog(callSignal);
-          tool = toolsByName?.get(name);
-          if (!tool) throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Инструмент недоступен в каталоге Trelio.");
         }
+        // Repeat admission with the original input on every attempt. The
+        // previous request may already have consumed its signed one-use proof.
         // Both read paths share native runtime proof, backend validation and
         // encrypted routing. App-only calls remain on their own direct path.
         const appOnly = isAppOnlyCatalogTool(tool);
@@ -9828,6 +9922,16 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // output schema would otherwise make the client reject this result.
         return { ...buildTextResult(details),
           ...(result.structuredContent ? { structuredContent: details } : {}), isError: true };
+      };
+      const result = await withTrelioCallBudget(callSignal => withPrivateProcessSession(async () => {
+        if (!recoveryRead && !toolsByName) await catalog(callSignal);
+        const listedTool = recoveryRead ? null : toolsByName?.get(name);
+        if (!recoveryRead && !listedTool) {
+          throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Инструмент недоступен в каталоге Trelio.");
+        }
+        const run = attempt => execute(callSignal, listedTool, attempt);
+        return standaloneReadRecovery && (recoveryRead || isRetryableCodexReadTool(listedTool))
+          ? retryCodexMcpRead(run, callSignal) : run();
       }, callSignal), { signal, ...nativeTrelioToolBudget(schemaOnly ? undefined : name) });
       return result === null ? null : reply(result);
     } catch (error) {
