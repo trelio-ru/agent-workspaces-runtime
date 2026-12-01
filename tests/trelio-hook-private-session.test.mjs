@@ -7,12 +7,26 @@ import test from "node:test";
 import {
   assertRuntimeHookBudget, buildPrivateAclWorkerScript, createPrivateAclWorker, privateProcessOptions,
   runtimeHookSignal, scopedPrivateAclWorker, withRuntimeHookPrivateSession, withRuntimeHookStage, withPrivateProcessSession,
-  windowsPrivateWorkerOptions, TrelioCallTimeoutError, withTrelioCallBudget,
+  windowsPrivateWorkerOptions, TrelioCallTimeoutError, withTrelioCallBudget, withSafeTransportRetries,
 } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
 import {
   hardenWindowsPrivatePath, resolveWindowsPowerShellExecutable, WINDOWS_PRIVATE_ACL_SCRIPT,
   protectWindowsBridgeSessionToken, unprotectWindowsBridgeSessionToken, buildWindowsBridgeDpapiInvocation,
 } from "../host-runtime/scripts/trelio-workspace.mjs";
+
+test("safe transport retries use the original budget and preserve cancellation during backoff", async () => {
+  const controller = new AbortController();
+  const cancelled = new Error("cancelled fixture");
+  let attempts = 0;
+  const pending = withTrelioCallBudget(signal => withSafeTransportRetries(async () => {
+    attempts++;
+    throw new Error("transient fixture");
+  }, { signal, isRetryable: () => true }), { signal: controller.signal });
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort(cancelled);
+  await assert.rejects(pending, error => error === cancelled);
+  assert.equal(attempts, 1);
+});
 
 // This child only implements the value-free IPC protocol. It never starts
 // PowerShell or reads a credential, and works on every supported CI platform.

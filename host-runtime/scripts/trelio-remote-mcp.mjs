@@ -21,7 +21,8 @@ import { isDeepStrictEqual } from "node:util";
 import { cleanNativeRuntimeToolArguments, prepareCodexMcpToolArguments, prepareNativeRuntimeToolArguments } from "./trelio-runtime-session.mjs";
 import { recoverSelectedContinuation, validateLocalContinuationArguments } from "./trelio-local-continuation.mjs";
 import { withPrivateProcessSession, TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, withTrelioCallBudget,
-  readTrelioTimeoutEvidence } from "./trelio-hook-private-session.mjs";
+  readTrelioTimeoutEvidence, isTransientConnectionCode, isTransientGatewayStatus,
+  withSafeTransportRetries } from "./trelio-hook-private-session.mjs";
 import { BROWSER_FILL_CALL_BUDGET_MS } from "./trelio-secret-browser-native.mjs";
 import { RuntimeProofPreparationError } from "./trelio-runtime-proof-preparation.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_MINIMUM_HOST_VERSION, appendSkillConnectionHints } from "./trelio-skill-accounts.mjs";
@@ -46,7 +47,6 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { StringDecoder } from "node:string_decoder";
-import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { isDirectModuleInvocation } from "./trelio-local-path.mjs";
 import { compactLocalMcpResult, compactLocalNativeMcpResult, compactRemoteDoctorPayload, deliverLocalMcpResult, resolveLocalMcpTextCompatibility } from "./trelio-mcp-results.mjs";
@@ -125,6 +125,7 @@ import {
   TRELIO_NATIVE_OAUTH_CLIENT_IDS,
   connectRemoteMcpOAuth,
   oauthHttpJson,
+  readRemoteMcpOAuthMetadata,
   withOAuthTimeoutStage,
   REMOTE_MCP_NODE_USER_AGENT,
   refreshRemoteMcpOAuth,
@@ -479,29 +480,24 @@ export class RemoteMcpHostError extends Error {
   }
 }
 
+// Preserve the existing public error envelope. Only this transport can attest
+// a transient HTTP gateway response, independently of its message or body.
+const transientRemoteHttpFailures = new WeakSet();
+
 // Only the fixed Trelio HTTP transport and its handshake deadline may mark a
-// timeout retryable. A timeout-shaped tool result, local admission failure or
+// failure retryable. A timeout-shaped tool result, local admission failure or
 // parent cancellation grants no replay authority.
-class CodexMcpTransportTimeout extends RemoteMcpHostError {
-  constructor(code = "REMOTE_MCP_TIMEOUT") {
-    super(code, "Истекло время ожидания сетевого соединения с Trelio.");
+class CodexMcpTransientTransportError extends RemoteMcpHostError {
+  constructor(code = "REMOTE_MCP_TIMEOUT", message = "Истекло время ожидания сетевого соединения с Trelio.") {
+    super(code, message);
   }
 }
 
 const CODEX_MCP_HANDSHAKE_TIMEOUT_MS = 6_000;
-const CODEX_MCP_READ_BACKOFF_MS = [200, 400];
-
-const retryCodexMcpRead = async (operation, signal) => {
-  for (let attempt = 0; ; attempt++) {
-    throwIfAborted(signal);
-    try { return await operation(attempt); }
-    catch (error) {
-      throwIfAborted(signal);
-      if (!(error instanceof CodexMcpTransportTimeout) || attempt >= CODEX_MCP_READ_BACKOFF_MS.length) throw error;
-      await delay(CODEX_MCP_READ_BACKOFF_MS[attempt], undefined, { signal });
-    }
-  }
-};
+const retryCodexMcpRead = (operation, signal) => withSafeTransportRetries(
+  (_signal, attempt) => operation(attempt),
+  { signal, isRetryable: error => error instanceof CodexMcpTransientTransportError },
+);
 
 // Distinguish a missing local binding from other errors that share the legacy
 // reconnect code. For example, an uncertain refresh must not start first-use OAuth.
@@ -1803,6 +1799,7 @@ export const remoteMcpHttpRequest = ({
                 ? "Remote MCP отказал в доступе к операции или scope."
                 : `Remote MCP завершил запрос с HTTP ${statusCode}.`,
           );
+          if (isTransientGatewayStatus(statusCode)) transientRemoteHttpFailures.add(httpError);
           // Only this complete, bounded JSON-RPC rejection proves that the
           // server rejected a retired session BEFORE dispatching any tool.
           // A proxy's 404, a tool error or an interrupted response is not that
@@ -1987,7 +1984,7 @@ export const createRemoteSession = async (
   config,
   credential,
   httpRequest = remoteMcpHttpRequest,
-  { signal } = {},
+  { signal, onSessionId } = {},
 ) => {
   throwIfAborted(signal);
   let requestId = 1;
@@ -2018,6 +2015,8 @@ export const createRemoteSession = async (
   }
 
   const sessionId = initializeResponse.sessionId || null;
+  throwIfAborted(signal);
+  onSessionId?.(sessionId);
   await httpRequest({
     config,
     credential,
@@ -2252,6 +2251,56 @@ export const selectRemoteToolsForPolicy = (config, tools) => {
   return { tools: selectedTools, ignoredTools, writeTools: [] };
 };
 
+const isTransientMcpTransportError = error =>
+  (error instanceof RemoteMcpHostError && ["REMOTE_MCP_TIMEOUT", "REMOTE_MCP_CONNECTION_CLOSED"].includes(error.code))
+  || transientRemoteHttpFailures.has(error)
+  || (error instanceof Error && isTransientConnectionCode(error.code));
+
+// Each attempt owns its own session and validated, complete inventory. A
+// callback may close the retry boundary before a one-use grant or an effect
+// that the provider could already have executed. Cleanup never replays it or
+// consumes the time reserved for a fresh discovery attempt.
+const withRemoteToolInventory = (config, credential, httpRequest, signal, use) =>
+  withTrelioCallBudget(budget => {
+    let mayRetry = true;
+    return withSafeTransportRetries(async attemptSignal => {
+      let sessionId;
+      try {
+        const { session, selection } = await withTrelioCallBudget(async prepareSignal => {
+          const session = await createRemoteSession(config, credential, httpRequest, {
+            signal: prepareSignal, onSessionId: id => { sessionId = id; },
+          });
+          const tools = await listRemoteTools(config, credential, session, httpRequest, { signal: prepareSignal });
+          return { session, selection: selectRemoteToolsForPolicy(config, tools) };
+        }, { signal: attemptSignal, timeoutMs: 18_000,
+          timeoutError: () => new RemoteMcpHostError("REMOTE_MCP_TIMEOUT", "Remote MCP не ответил при открытии сессии или чтении каталога."),
+        });
+        return await use({
+          session, selection, signal: attemptSignal, preventReplay: () => { mayRetry = false; },
+        });
+      } finally {
+        if (sessionId && !attemptSignal.aborted) {
+          await withTrelioCallBudget(closeSignal =>
+            closeRemoteSession(config, credential, sessionId, httpRequest, { signal: closeSignal }),
+          { signal: attemptSignal, timeoutMs: 1_000 }).catch(() => undefined);
+        }
+      }
+    }, { signal: budget, isRetryable: error => mayRetry && isTransientMcpTransportError(error) });
+  }, { signal });
+
+const isPublishedRemoteRead = (config, toolName) => isOAuthWriteSchemaVersion(config.schemaVersion)
+  ? config.toolPolicy.readTools.includes(toolName)
+  : config.schemaVersion !== REMOTE_MCP_CONFIG_SCHEMA_VERSION && config.allowedTools.includes(toolName);
+
+const dispatchRemoteTool = async ({ config, credential, session, httpRequest, toolName, args, signal }) =>
+  assertJsonRpcResult(await httpRequest({
+    config, credential, sessionId: session.sessionId,
+    payload: {
+      jsonrpc: "2.0", id: session.nextRequestId(), method: "tools/call",
+      params: { name: toolName, arguments: args },
+    },
+  }, { signal }), `tools/call ${toolName}`);
+
 export const doctorWithCredential = async (
   resolved,
   credential,
@@ -2260,60 +2309,32 @@ export const doctorWithCredential = async (
     signal,
   } = {},
 ) => {
-  throwIfAborted(signal);
   const config = resolved.remoteMcp.config;
-  const session = await createRemoteSession(
-    config,
-    credential,
-    httpRequest,
-    { signal },
-  );
-
-  try {
-    const selection = selectRemoteToolsForPolicy(
-      config,
-      await listRemoteTools(
-        config,
-        credential,
-        session,
-        httpRequest,
-        { signal },
-      ),
-    );
-    return {
-      ok: true,
-      protocolVersion: config.protocolVersion,
-      endpoint: config.endpoint,
-      configFingerprint: resolved.remoteMcp.configFingerprint,
-      toolPolicy: isOAuthWriteSchemaVersion(config.schemaVersion)
-        ? config.toolPolicy.mode
-        : config.schemaVersion === REMOTE_MCP_CONFIG_SCHEMA_VERSION
-          ? "all_read_only"
-          : "exact",
-      tools: selection.tools.map((tool) => ({
-        name: tool.name,
-        description: typeof tool.description === "string" ? tool.description : "",
-        inputSchema: tool.inputSchema && typeof tool.inputSchema === "object"
-          ? tool.inputSchema
-          : { type: "object" },
-        annotations: tool.annotations && typeof tool.annotations === "object"
-          ? tool.annotations
-          : {},
-        ...(selection.writeTools.includes(tool.name) && remoteWriteRequiresConfirmation(config, tool.name)
-          ? { requiresSeparateHumanConfirmation: true }
-          : {}),
-      })),
-      ignoredTools: selection.ignoredTools,
-    };
-  } finally {
-    await closeRemoteSession(
-      config,
-      credential,
-      session.sessionId,
-      httpRequest,
-      { signal },
-    );
-  }
+  return withRemoteToolInventory(config, credential, httpRequest, signal, ({ selection }) => ({
+    ok: true,
+    protocolVersion: config.protocolVersion,
+    endpoint: config.endpoint,
+    configFingerprint: resolved.remoteMcp.configFingerprint,
+    toolPolicy: isOAuthWriteSchemaVersion(config.schemaVersion)
+      ? config.toolPolicy.mode
+      : config.schemaVersion === REMOTE_MCP_CONFIG_SCHEMA_VERSION
+        ? "all_read_only"
+        : "exact",
+    tools: selection.tools.map((tool) => ({
+      name: tool.name,
+      description: typeof tool.description === "string" ? tool.description : "",
+      inputSchema: tool.inputSchema && typeof tool.inputSchema === "object"
+        ? tool.inputSchema
+        : { type: "object" },
+      annotations: tool.annotations && typeof tool.annotations === "object"
+        ? tool.annotations
+        : {},
+      ...(selection.writeTools.includes(tool.name) && remoteWriteRequiresConfirmation(config, tool.name)
+        ? { requiresSeparateHumanConfirmation: true }
+        : {}),
+    })),
+    ignoredTools: selection.ignoredTools,
+  }));
 };
 
 const doctorRemoteMcp = async (origin, resolved, { signal, loadCredential = loadPersonalCredential } = {}) => (
@@ -2343,61 +2364,27 @@ export const callRemoteTool = async (
   // Serialize once before the review UI opens. The same value is shown to the
   // user and later sent to the provider even if a caller mutates its object.
   const frozenArgumentsText = JSON.stringify(toolArguments);
-  const frozenArguments = JSON.parse(frozenArgumentsText);
   const credential = await loadCredential(origin, resolved, { signal });
-  const session = await createRemoteSession(
-    config,
-    credential,
-    httpRequest,
-    { signal },
-  );
-
-  try {
-    const selection = selectRemoteToolsForPolicy(
-      config,
-      await listRemoteTools(
-        config,
-        credential,
-        session,
-        httpRequest,
-        { signal },
-      ),
-    );
-    if (!selection.tools.some((tool) => tool.name === toolName)) {
-      throw new RemoteMcpHostError(
-        "REMOTE_MCP_TOOL_NOT_ALLOWED",
-        `Remote MCP tool ${toolName} не разрешён текущей policy.`,
-      );
-    }
-    const isWrite = selection.writeTools.includes(toolName);
-    // Managed writes retain their independent owner receipt. Interactive v5
-    // writes outside the review list use this already validated session once.
-    if (!isWrite || (!beforeWrite && !remoteWriteRequiresConfirmation(config, toolName))) {
-      const response = await httpRequest({
-        config,
-        credential,
-        sessionId: session.sessionId,
-        payload: {
-          jsonrpc: "2.0",
-          id: session.nextRequestId(),
-          method: "tools/call",
-          params: {
-            name: toolName,
-            arguments: frozenArguments,
-          },
-        },
-      }, { signal });
-      return assertJsonRpcResult(response, `tools/call ${toolName}`);
-    }
-  } finally {
-    await closeRemoteSession(
-      config,
-      credential,
-      session.sessionId,
-      httpRequest,
-      { signal },
-    );
-  }
+  const first = await withRemoteToolInventory(config, credential, httpRequest, signal,
+    async ({ session, selection, signal, preventReplay }) => {
+      if (!selection.tools.some((tool) => tool.name === toolName)) {
+        throw new RemoteMcpHostError(
+          "REMOTE_MCP_TOOL_NOT_ALLOWED",
+          `Remote MCP tool ${toolName} не разрешён текущей policy.`,
+        );
+      }
+      const isWrite = selection.writeTools.includes(toolName);
+      // Managed writes retain their independent owner receipt. Interactive v5
+      // writes outside the review list use this already validated session once.
+      if (isWrite && (beforeWrite || remoteWriteRequiresConfirmation(config, toolName))) return { review: true };
+      // Dynamic legacy declarations rely only on provider annotations; they
+      // can rediscover a catalogue, but cannot replay a provider call.
+      if (isWrite || !isPublishedRemoteRead(config, toolName)) preventReplay();
+      return { result: await dispatchRemoteTool({
+        config, credential, session, httpRequest, toolName, args: JSON.parse(frozenArgumentsText), signal,
+      }) };
+    });
+  if (!first.review) return first.result;
 
   // Close preview before the authorization profile's independent review.
   // Human clients use the same local click; managed clients defer one-use
@@ -2424,40 +2411,23 @@ export const callRemoteTool = async (
     "Декларация Remote MCP изменилась после подтверждения. Проверьте действие заново.",
   );
   const freshCredential = await loadCredential(origin, fresh, { signal });
-  const freshSession = await createRemoteSession(
-    fresh.remoteMcp.config, freshCredential, httpRequest, { signal },
-  );
-  try {
-    const selection = selectRemoteToolsForPolicy(
-      fresh.remoteMcp.config,
-      await listRemoteTools(fresh.remoteMcp.config, freshCredential,
-        freshSession, httpRequest, { signal }),
-    );
-    if (!selection.writeTools.includes(toolName)) throw new RemoteMcpHostError(
-      "REMOTE_MCP_TOOL_NOT_ALLOWED",
-      "Remote MCP tool перестал быть разрешённым изменением после подтверждения.",
-    );
-    // Profiles may replace the LOCAL click with a native sealed owner decision,
-    // never with a model boolean/free text. Consume that exact one-use receipt
-    // only after fresh declaration AND provider-tool checks, immediately before
-    // the sole external invocation. A lost receipt stops without retry.
-    if (beforeWrite) await beforeWrite(fresh, toolName, JSON.parse(frozenArgumentsText), { signal });
-    const response = await httpRequest({
-      config: fresh.remoteMcp.config,
-      credential: freshCredential,
-      sessionId: freshSession.sessionId,
-      payload: {
-        jsonrpc: "2.0",
-        id: freshSession.nextRequestId(),
-        method: "tools/call",
-        params: { name: toolName, arguments: frozenArguments },
-      },
-    }, { signal });
-    return assertJsonRpcResult(response, `tools/call ${toolName}`);
-  } finally {
-    await closeRemoteSession(fresh.remoteMcp.config, freshCredential,
-      freshSession.sessionId, httpRequest, { signal });
-  }
+  return withRemoteToolInventory(fresh.remoteMcp.config, freshCredential, httpRequest, signal,
+    async ({ session, selection, signal, preventReplay }) => {
+      if (!selection.writeTools.includes(toolName)) throw new RemoteMcpHostError(
+        "REMOTE_MCP_TOOL_NOT_ALLOWED",
+        "Remote MCP tool перестал быть разрешённым изменением после подтверждения.",
+      );
+      // Profiles may replace the LOCAL click with a native sealed owner decision,
+      // never with a model boolean/free text. Consume that exact one-use receipt
+      // only after fresh declaration AND provider-tool checks, immediately before
+      // the sole external invocation. A lost receipt stops without retry.
+      preventReplay();
+      if (beforeWrite) await beforeWrite(fresh, toolName, JSON.parse(frozenArgumentsText), { signal });
+      return dispatchRemoteTool({
+        config: fresh.remoteMcp.config, credential: freshCredential, session,
+        httpRequest, toolName, args: JSON.parse(frozenArgumentsText), signal,
+      });
+    });
 };
 
 
@@ -8351,8 +8321,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     const config = () => configuration ??= { schemaVersion: 3, endpoint: RESOURCE, protocolVersion: PROTOCOL,
       headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: { type: "oauth2_pkce", scopes: [] } };
     const readMetadata = async signal => {
-      const response = await httpJson(`${ORIGIN}/.well-known/oauth-authorization-server`, { signal },
-        { resolveEndpoint: resolveFixedTrelioEndpoint });
+      const response = await readRemoteMcpOAuthMetadata(`${ORIGIN}/.well-known/oauth-authorization-server`, {
+        httpJson, signal, resolveEndpoint: resolveFixedTrelioEndpoint,
+      });
       const scopes = response.body?.scopes_supported;
       if (response.body?.issuer !== ORIGIN || !Array.isArray(scopes) || !scopes.length || scopes.length > 128
           || scopes.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) {
@@ -8396,9 +8367,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           ...(request.payload.method === "tools/list" ? { acceptCatalogGzip: true, onCatalogPhase } : {}),
           ...(onServerRequest ? { onServerRequest } : {}) });
       } catch (error) {
-        if (standaloneReadRecovery && !signal?.aborted && error instanceof Error
-          && (error.code === "ETIMEDOUT" || (error instanceof RemoteMcpHostError && error.code === "REMOTE_MCP_TIMEOUT"))) {
-          throw new CodexMcpTransportTimeout(error.code);
+        if (standaloneReadRecovery && !signal?.aborted && isTransientMcpTransportError(error)) {
+          const failure = codexCatalogTransportFailure(error);
+          throw new CodexMcpTransientTransportError(error.code, failure?.message ?? "Временный сетевой сбой соединения с Trelio.");
         }
         throw error;
       }
@@ -8451,9 +8422,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       const send = async targetSession => {
         try { return await rpcOnce(method, params, signal, undefined, targetSession, onStage, requestClient); }
         catch (error) {
-          // A timeout from an older request must not clear a fresh connection
+          // A failure from an older request must not clear a fresh connection
           // that another call has already established.
-          if (error instanceof CodexMcpTransportTimeout && session === targetSession) session = null;
+          if (error instanceof CodexMcpTransientTransportError && session === targetSession) session = null;
           throw error;
         }
       };
@@ -8495,7 +8466,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       };
       const next = standaloneReadRecovery ? await runWithAbortDeadline({
         signal: transportSignal, timeoutMs: CODEX_MCP_HANDSHAKE_TIMEOUT_MS,
-        timeoutError: () => new CodexMcpTransportTimeout(), operation: handshake,
+        timeoutError: () => new CodexMcpTransientTransportError(), operation: handshake,
       }) : await handshake(transportSignal);
       throwIfAborted(transportSignal);
       session = next;
@@ -9440,6 +9411,7 @@ const isRetryableCodexReadTool = tool => tool?.annotations?.readOnlyHint === tru
  * code and our own explanation, never its message, cause, stack or details. */
 const codexCatalogTransportFailure = error => {
   const code = error?.code;
+  if (error instanceof CodexMcpTransientTransportError) return { reason: code, message: error.message };
   if (error instanceof RemoteMcpHostError) {
     if (["TRELIO_CODEX_CATALOG_TIMEOUT", "REMOTE_MCP_TIMEOUT"].includes(code)) {
       return { reason: code, message: "Истекло время ожидания каталога инструментов Trelio." };
@@ -9840,7 +9812,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           } catch (error) {
             throwIfAborted(callSignal);
             const failure = codexCatalogTransportFailure(error);
-            if (failure && !(error instanceof CodexMcpTransportTimeout)) {
+            if (failure && !(error instanceof CodexMcpTransientTransportError)) {
               throw new RemoteMcpHostError(failure.reason, failure.message);
             }
             throw error;

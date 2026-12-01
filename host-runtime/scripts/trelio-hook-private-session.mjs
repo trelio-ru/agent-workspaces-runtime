@@ -546,3 +546,34 @@ export const waitWithinTrelioCall = async (milliseconds) => {
   await delay(milliseconds, undefined, { signal });
   signal?.throwIfAborted();
 };
+
+// DNS absence, TLS validation and arbitrary error prose are not evidence of
+// a transient connection failure. Each transport applies this list only to
+// its own socket/DNS errors.
+const TRANSIENT_CONNECTION_CODES = new Set([
+  "EAI_AGAIN", "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "ESOCKETTIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+]);
+export const isTransientConnectionCode = code => TRANSIENT_CONNECTION_CODES.has(code);
+export const isTransientGatewayStatus = status => status === 502 || status === 503 || status === 504;
+
+/** Callers own replay authority and the outer operation deadline. This helper
+ * only governs attempts and delay; it never renews a caller's budget, treats
+ * cancellation as an attempt failure or infers safety from the HTTP method. */
+export const withSafeTransportRetries = async (operation, { signal, isRetryable }) => {
+  const budget = trelioCallSignal(signal);
+  const checkDeadline = () => trelioCallSignal(budget)?.throwIfAborted();
+  for (let attempt = 0; ; attempt++) {
+    checkDeadline();
+    try {
+      const result = await operation(budget, attempt);
+      checkDeadline();
+      return result;
+    } catch (error) {
+      checkDeadline();
+      if (attempt === 2 || !isRetryable(error)) throw error;
+      try { await delay(200 * (attempt + 1), undefined, { signal: budget }); }
+      catch (waitError) { checkDeadline(); throw waitError; }
+    }
+  }
+};

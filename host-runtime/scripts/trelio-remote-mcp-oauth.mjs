@@ -9,10 +9,13 @@ import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { getDesktopOAuthProfile } from "./trelio-component-versions.mjs";
+import { isTransientConnectionCode, isTransientGatewayStatus,
+  withSafeTransportRetries, withTrelioCallBudget } from "./trelio-hook-private-session.mjs";
 import { openBrowser, browserOpenDiagnostics, renderLocalFormMessage, LOCAL_FORM_CSP } from "./trelio-workspace.mjs";
 
 const MAX_OAUTH_RESPONSE_BYTES = 256 * 1024;
 const OAUTH_TIMEOUT_MS = 20_000;
+const OAUTH_METADATA_ATTEMPT_MS = 6_000;
 const CALLBACK_TIMEOUT_MS = 10 * 60 * 1_000;
 // Identify the Node HTTP client as Node, just as Node's own fetch does.
 // Static-client providers can require a User-Agent on their public OAuth
@@ -43,6 +46,10 @@ export class RemoteMcpOAuthError extends Error {
 }
 
 const fail = (code, message) => new RemoteMcpOAuthError(code, message);
+// Keep retry evidence local to this transport. A typed HTTP/connection error
+// keeps its old public code and cannot turn a TLS or authorization refusal
+// into a retry based on its text.
+const transientOAuthResponses = new WeakSet();
 const OAUTH_TIMEOUT_MESSAGES = Object.freeze({
   metadata: "Не удалось вовремя получить настройки входа. Страница входа ещё не открывалась.",
   client_registration: "Сервер авторизации не подтвердил подготовку входа вовремя. Страница входа ещё не открывалась.",
@@ -132,9 +139,10 @@ export const oauthHttpJson = async (
       signal?.removeEventListener("abort", onAbort);
       if (error) {
         outgoing?.destroy();
-        reject(error instanceof RemoteMcpOAuthError
-          ? error
-          : fail("REMOTE_MCP_OAUTH_NETWORK_ERROR", "OAuth server недоступен."));
+        const failure = error instanceof RemoteMcpOAuthError
+          ? error : fail("REMOTE_MCP_OAUTH_NETWORK_ERROR", "OAuth server недоступен.");
+        if (isTransientConnectionCode(error.code)) transientOAuthResponses.add(failure);
+        reject(failure);
       } else resolve(result);
     };
     const onAbort = () => finish(fail("REMOTE_MCP_OAUTH_CANCELLED", "OAuth-подключение отменено."));
@@ -185,12 +193,14 @@ export const oauthHttpJson = async (
           return;
         }
         if (statusCode < 200 || statusCode >= 300) {
-          finish(fail(
+          const failure = fail(
             statusCode === 400 || statusCode === 401 || statusCode === 403
               ? "REMOTE_MCP_OAUTH_REJECTED"
               : "REMOTE_MCP_OAUTH_HTTP_ERROR",
             `OAuth server завершил запрос с HTTP ${statusCode}.`,
-          ));
+          );
+          if (isTransientGatewayStatus(statusCode)) transientOAuthResponses.add(failure);
+          finish(failure);
           return;
         }
         try { finish(null, { statusCode, body: readJson(responseBody) }); }
@@ -202,12 +212,27 @@ export const oauthHttpJson = async (
   });
 };
 
+// This entry point sends only the pinned metadata GET. Registration, token
+// exchange/refresh and the browser callback continue through their own paths.
+export const readRemoteMcpOAuthMetadata = (url, { httpJson = oauthHttpJson, signal, ...transport }) => {
+  const timeout = () => fail("REMOTE_MCP_OAUTH_TIMEOUT", "OAuth server не ответил вовремя.");
+  return withTrelioCallBudget(budget => withSafeTransportRetries(
+    attemptBudget => withTrelioCallBudget(
+      attemptSignal => httpJson(url, { signal: attemptSignal }, transport),
+      { signal: attemptBudget, timeoutMs: OAUTH_METADATA_ATTEMPT_MS, timeoutError: timeout },
+    ), {
+      signal: budget,
+      isRetryable: error => (error instanceof RemoteMcpOAuthError && error.code === "REMOTE_MCP_OAUTH_TIMEOUT")
+        || transientOAuthResponses.has(error) || (error instanceof Error && isTransientConnectionCode(error.code)),
+    },
+  ), { signal, timeoutMs: OAUTH_TIMEOUT_MS, timeoutError: timeout });
+};
+
 export const discoverRemoteMcpOAuth = async (config, options) => {
-  const httpJson = options.httpJson || oauthHttpJson;
   const origin = baseOrigin(config.endpoint);
   const usesStaticClient = config.authentication?.clientRegistration === "static";
   const metadataUrl = `${origin}/.well-known/oauth-authorization-server`;
-  const metadata = await httpJson(metadataUrl, { signal: options.signal }, {
+  const metadata = await readRemoteMcpOAuthMetadata(metadataUrl, {
     ...options,
     identifyNodeClient: usesStaticClient,
   });

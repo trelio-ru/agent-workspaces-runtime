@@ -152,6 +152,7 @@ import {
 import {
   assertRuntimeHookBudget, scopedPrivateAclWorker, createPrivateAclWorker, withPrivateProcessSession, windowsPrivateWorkerOptions,
   TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, trelioCallSignal, waitWithinTrelioCall, withTrelioCallBudget,
+  isTransientConnectionCode, isTransientGatewayStatus, withSafeTransportRetries,
   withHttpTimeoutEvidence, withTrelioCallPhase,
 } from "./trelio-hook-private-session.mjs";
 
@@ -1690,6 +1691,29 @@ export class BridgeTransportError extends Error {
     };
   }
 }
+
+// Only exact reads and the exact idempotent audit receipt opt in. Keep this
+// above the logical operation, including body consumption; a fetch headers
+// result alone is not a successful attempt.
+export const withSafeBridgeTransport = (operation, { signal, receipt = false } = {}) => (
+  withTrelioCallBudget(budget => withSafeTransportRetries(operation, {
+    signal: budget,
+    isRetryable: error => (error instanceof BridgeTransportError && isTransientConnectionCode(error.causeCode))
+      || (error instanceof TypeError && isTransientConnectionCode(bridgeTransportCauseCode(error)))
+      || (error instanceof TrelioApiError
+        && (receipt ? error.statusCode === 500 || isTransientGatewayStatus(error.statusCode)
+          : !error.code && isTransientGatewayStatus(error.statusCode))),
+  }), { signal })
+);
+
+// A stalled exact JSON exchange must leave time for a fresh attempt. Bound
+// the network exchange rather than the whole snapshot's local hydration.
+export const requestExactBridgeJson = (origin, token, pathname, { signal, consume = readJsonResponse, ...options } = {}) =>
+  withTrelioCallBudget(async attemptSignal =>
+    consume(await request(origin, token, pathname, { ...options, signal: attemptSignal })), {
+    signal, timeoutMs: 18_000,
+    timeoutError: () => new BridgeTransportError("api_request", { code: "ETIMEDOUT" }),
+  });
 
 export const COMPANY_STORAGE_BALANCE_REQUIRED_CODE = "COMPANY_STORAGE_BALANCE_REQUIRED";
 const RUN_LEASE_RECOVERY_CODES = new Set([
@@ -20880,14 +20904,8 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
   });
 });
 
-const isRetryableBrowserOutcomeError = (error) => (
-  error instanceof TypeError
-  || (error instanceof TrelioApiError && error.statusCode >= 500)
-);
-
-// Outcome endpoint идемпотентен для того же результата. Поэтому после
-// транспортного сбоя безопасно сделать три bounded retry, не повторяя ни
-// checkout, ни саму подстановку значения.
+// The endpoint accepts the same outcome idempotently for the exact grant.
+// Freeze the body once; this boundary never includes checkout or browser fill.
 const reportSecretBrowserFillOutcome = async ({
   origin,
   token,
@@ -20896,32 +20914,13 @@ const reportSecretBrowserFillOutcome = async ({
   outcome,
   reasonCode,
 }) => {
-  let lastError;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const response = await request(
-        origin,
-        token,
-        `/api/agent-secrets/checkout-grants/${grantId}/browser-fill-outcome`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            runId,
-            outcome,
-            ...(reasonCode ? { reasonCode } : {}),
-          }),
-        },
-      );
-      await response.json();
-      return;
-    } catch (error) {
-      lastError = error;
-      if (!isRetryableBrowserOutcomeError(error) || attempt === 3) throw error;
-      await wait(250 * attempt);
-    }
-  }
-  throw lastError;
+  const body = JSON.stringify({ runId, outcome, ...(reasonCode ? { reasonCode } : {}) });
+  return withSafeBridgeTransport(signal => requestExactBridgeJson(
+    origin, token, `/api/agent-secrets/checkout-grants/${grantId}/browser-fill-outcome`, {
+      method: "POST", headers: { "content-type": "application/json" }, body, signal,
+      consume: response => readBridgeResponseBody(response, () => response.json()),
+    },
+  ), { receipt: true });
 };
 
 // The boundary owner supplies a fixed stage. Unknown errors retain "unknown";
@@ -21091,7 +21090,7 @@ const executeSecretBrowserFill = async (options, positional) => {
       // endpoint. В таком случае нельзя записывать противоречивый outcome.
       if (localResult && !outcomeReported) {
         throw rememberDiagnosticDetail(new Error(
-          "Browser fill завершился локально, но безопасный audit outcome не удалось подтвердить после трёх попыток. Не повторяйте операцию автоматически.",
+          "Browser fill завершился локально, но безопасный audit outcome подтвердить не удалось. Не повторяйте операцию автоматически.",
           { cause: error },
         ), { kind: "browser", stage: "outcome", reason: "unknown" });
       }
@@ -21114,7 +21113,7 @@ const executeSecretBrowserFill = async (options, positional) => {
       }
       if (outcomeError) {
         throw rememberDiagnosticDetail(new Error(
-          "Browser fill завершился ошибкой, а безопасный audit outcome не удалось подтвердить после трёх попыток.",
+          "Browser fill завершился ошибкой, а безопасный audit outcome подтвердить не удалось.",
           { cause: new AggregateError([error, outcomeError]) },
         ), { kind: "browser", stage: "outcome", reason: "unknown" });
       }

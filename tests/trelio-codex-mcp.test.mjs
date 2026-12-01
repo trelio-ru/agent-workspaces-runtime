@@ -124,6 +124,9 @@ test("standalone native reads use at most three sessions and refresh proof on ea
       return retryFixtureResult(payload, sessionId, { tools: selected ? [task] : [retryFixtureTask, writeTool] });
     }
     calls.push([sessionId, payload.params]);
+    if (!alwaysTimeout && generation === 2) {
+      throw Object.assign(new Error("private socket reset"), { code: "ECONNRESET" });
+    }
     if (alwaysTimeout || generation < 3) throw retryFixtureTimeout();
     return retryFixtureResult(payload, sessionId, { content: [{ type: "text", text: "task loaded" }] });
   }, async ({ input: args }) => ({ ...args, runtimeSessionProof: `proof-${++proofs}` }));

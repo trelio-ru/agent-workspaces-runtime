@@ -3107,6 +3107,47 @@ test("Remote MCP doctor reports the current live read-only selection", async () 
   }]);
 });
 
+test("Remote MCP renews its session after a lost handshake and repeats only published reads", async () => {
+  const toolName = remoteKnowledgeConfig.allowedTools[0];
+  const calls = [], closed = [];
+  let generation = 0, legacy = false;
+  const lost = () => Object.assign(new Error("synthetic transport loss"), { code: "ETIMEDOUT" });
+  const httpRequest = async ({ payload, sessionId, method }) => {
+    if (method === "DELETE") { closed.push(sessionId); return { message: null }; }
+    let result;
+    switch (payload.method) {
+      case "initialize":
+        sessionId = `session-${++generation}`;
+        result = { protocolVersion: "2025-03-26" };
+        break;
+      case "notifications/initialized":
+        if (generation === 1 && !legacy) throw lost();
+        return { sessionId, message: null };
+      case "tools/list":
+        result = { tools: legacy ? [strictReadOnlyTool(toolName)] : remoteKnowledgeTools };
+        break;
+      case "tools/call":
+        calls.push([sessionId, payload.params]);
+        if (generation === 2 || legacy) throw lost();
+        result = { content: [{ type: "text", text: "read complete" }] };
+        break;
+      default: assert.fail("unexpected provider operation");
+    }
+    return { sessionId, message: { jsonrpc: "2.0", id: payload.id, result } };
+  };
+  const args = { id: "fixture" };
+  const options = { httpRequest, loadCredential: async () => null };
+  const read = resolved => callRemoteTool("https://trelio.ru", resolved, toolName, args, options);
+  assert.equal((await read(resolvedRemoteKnowledge)).content[0].text, "read complete");
+  assert.equal(generation, 3);
+  assert.deepEqual(calls, ["session-2", "session-3"].map(id => [id, { name: toolName, arguments: args }]));
+  assert.deepEqual(closed, ["session-1", "session-2", "session-3"]);
+  legacy = true;
+  await assert.rejects(read(resolvedLiveReadOnly), { code: "ETIMEDOUT" });
+  assert.equal(generation, 4, "legacy provider annotation does not authorize another tool call");
+  assert.equal(calls.length, 3);
+});
+
 test("SSRF guard allows public IPv4 and rejects private or mismatched IPv4 answers", async () => {
   const safe = await resolveSafeRemoteMcpEndpoint(
     "https://knowledge.example.com/mcp",
@@ -6665,7 +6706,7 @@ test('shared Remote MCP engine consumes native write fence only after both live 
       return {sessionId:null,message:result?{jsonrpc:'2.0',id:payload.id,result}:null};
     }};
   await assert.rejects(callRemoteTool('https://trelio.ru',resolved,'update_order',{id:'synthetic'},{...options,
-    beforeWrite:async()=>{events.push('consume');throw new Error('uncertain native receipt');}}),/uncertain native receipt/u);
+    beforeWrite:async()=>{events.push('consume');throw Object.assign(new Error('uncertain native receipt'),{code:'ETIMEDOUT'});}}),/uncertain native receipt/u);
   assert.equal(events.filter(event=>event==='tools/list').length,2);
   assert.equal(events.filter(event=>event==='consume').length,1);
   assert.equal(events.includes('tools/call'),false);

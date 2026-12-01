@@ -8084,6 +8084,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
   let consumeCount = 0;
   let serverError = null;
   const outcomes = [];
+  const outcomeAttempts = new Map();
   const encryptionRequestPlanes = [];
   const consumedGrantIds = new Set();
   const contextGrantIds = new Set();
@@ -8248,13 +8249,23 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
       ));
       if (request.method === "POST" && outcomeGrant) {
         assert.equal(consumedGrantIds.has(outcomeGrant.id), true);
-        const outcome = JSON.parse((await readRequestBody(request)).toString("utf8"));
+        const body = (await readRequestBody(request)).toString("utf8");
+        const outcome = JSON.parse(body);
         assert.deepEqual(outcome, {
           runId,
           outcome: outcomeGrant.outcome,
           ...(outcomeGrant.outcome === "failed" ? { reasonCode: "field_not_found" } : {}),
         });
-        outcomes.push({ grantId: outcomeGrant.id, ...outcome });
+        const attempts = outcomeAttempts.get(outcomeGrant.id) ?? [];
+        if (attempts.length) assert.equal(body, attempts[0], "only the exact committed receipt is replayed");
+        else outcomes.push({ grantId: outcomeGrant.id, ...outcome });
+        attempts.push(body);
+        outcomeAttempts.set(outcomeGrant.id, attempts);
+        if (outcomeGrant.outcome === "succeeded" && attempts.length < 3) {
+          // Commit the receipt once, then lose the network response twice.
+          response.destroy();
+          return;
+        }
         response.end(JSON.stringify({ status: "recorded" }));
         return;
       }
@@ -8476,6 +8487,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
     assert.equal(consumeCount, 4);
     assert.equal(contextGrantIds.size, 3);
     assert.equal(outcomes.length, 3);
+    assert.deepEqual([...outcomeAttempts.values()].map(attempts => attempts.length).sort(), [1, 1, 3]);
     assert.ok(encryptionRequestPlanes.length >= 10, "each operation must still open its company scope");
     assert.ifError(serverError);
   } finally {

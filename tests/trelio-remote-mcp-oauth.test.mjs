@@ -218,6 +218,24 @@ test("OAuth timeout after the browser confirmation identifies token exchange wit
   await assertListenerClosed(callback);
 });
 
+test("only the pinned OAuth metadata GET is retried and stops after three attempts", async () => {
+  const requests = [];
+  let failAlways = false;
+  const options = { httpJson: async (url, request) => {
+    requests.push([url, request.method ?? "GET"]);
+    if (failAlways || requests.length < 3) {
+      throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_TIMEOUT", "Synthetic network timeout");
+    }
+    return createOAuthTransport()(url, request);
+  } };
+  const expected = [`${issuer}/.well-known/oauth-authorization-server`, "GET"];
+  assert.equal((await discoverRemoteMcpOAuth(callbackConfig, options)).issuer, issuer);
+  assert.deepEqual(requests.splice(0), [expected, expected, expected]);
+  failAlways = true;
+  await assert.rejects(discoverRemoteMcpOAuth(callbackConfig, options), { code: "REMOTE_MCP_OAUTH_TIMEOUT" });
+  assert.deepEqual(requests, [expected, expected, expected]);
+});
+
 for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness", "mimo-desktop",
   "claude-code", "cursor", "antigravity"]) {
   test(`${nativeClient}: manual fallback survives the tool result and resumes the exact OAuth attempt`, async t => {

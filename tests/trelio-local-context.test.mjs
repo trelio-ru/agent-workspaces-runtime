@@ -188,6 +188,7 @@ import {
 } from "../host-runtime/scripts/trelio-company-encryption.mjs";
 import {
   TrelioApiError,
+  BridgeTransportError,
   resolveCompanyContextMutationMarkerPath,
 } from "../host-runtime/scripts/trelio-workspace.mjs";
 
@@ -5801,6 +5802,7 @@ test("fresh task core and instruction pages never depend on a company search gen
       requests++;
       assert.equal(pathname, "/api/agent-workspaces/company-context/acme/tasks/read");
       assert.deepEqual(body, { tasks: [{ projectSlug, taskNumber: 17 }] });
+      if (requests < 3) throw new BridgeTransportError("api_request", { code: "ETIMEDOUT" });
       // No manifest, search corpus or accepted-file cache exists. Even when
       // unrelated work changes, only this task and its live rules are read.
       return { ...fixture, generation: undefined, serverGeneration: undefined };
@@ -5810,6 +5812,7 @@ test("fresh task core and instruction pages never depend on a company search gen
   assert.equal(usesFreshExactTaskRead("get_task", { ...target, projectSlug: "protected-alias" }), false);
   assert.equal(usesFreshExactTaskRead("create_task", target), false);
   const core = await read("get_task", target);
+  assert.equal(requests, 3);
   assert.equal(core.tasks[0].task.title, fixture.tasks[0].payload.task.title);
   assert.equal(core.effectiveInstructions.status, "incomplete");
   assert.equal(core.unfiledQueue.count, 1);
@@ -6266,6 +6269,33 @@ test("every exact domain read uses one selected object and a final authority rev
   }
   assert.equal(exactContextDocumentReadLocator("get_registry", { registrySlug: "old-name" }), null);
   assert.equal(exactContextDocumentReadLocator("get_registry", { registrySlug: `e-${id}`, projectSlug: "old-project" }), null);
+});
+
+test("exact encrypted document restarts its whole snapshot only when the final read loses transport", async () => {
+  const id = crypto.randomUUID(), companySlug = "acme", input = { companySlug, contactId: id };
+  const snapshot = { ...mirror, schemaVersion: 2, revisionToken: "d".repeat(64),
+    contextDocuments: [{ id, type: "contact", revisionToken: "c".repeat(64), projectId: null, projectSlug: null,
+      payload: { contact: { id, displayName: "Selected", kind: "person" } } }],
+  };
+  const requests = [];
+  let hydrations = 0, revoked = false;
+  const read = () => readFreshExactContextDocument({ companySlug, nativeTool: "get_contact", input,
+    selection: exactContextDocumentReadLocator("get_contact", input),
+    provider: { companyEncryption: { runtime: { company: mirror.company } } },
+    hydrate: async value => { hydrations++; return structuredClone(value); },
+    requestJson: async pathname => {
+      requests.push(new URL(pathname, "https://synthetic.invalid").searchParams.get("expectedContextRevision"));
+      if (revoked) throw new TrelioApiError(403, "Denied");
+      if (requests.length === 2) throw new BridgeTransportError("api_request", { code: "ECONNRESET" });
+      return snapshot;
+    },
+  });
+  assert.equal((await read()).document.id, id);
+  assert.deepEqual(requests.splice(0), [null, snapshot.revisionToken, null, snapshot.revisionToken]);
+  assert.equal(hydrations, 2);
+  revoked = true;
+  await assert.rejects(read(), { statusCode: 403 });
+  assert.deepEqual(requests, [null]);
 });
 
 test("canonical domain fetches hydrate the same selected source and preserve company registry scope", async t => {

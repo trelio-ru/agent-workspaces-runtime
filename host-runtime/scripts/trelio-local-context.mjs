@@ -95,10 +95,12 @@ import {
   parseWorkspaceObjectPointer,
   readEncryptedWorkspaceSearchDocuments,
   readBridgeResponseBody,
+  withSafeBridgeTransport,
   readPrivateJsonFile,
   readJsonResponse as readJson,
   readExistingBridgeSessionToken,
   request,
+  requestExactBridgeJson,
   requireToken,
   resolveBridgeDataPlaneRouting,
   resolveWorkspaceBridgeConfigDirectory,
@@ -6009,7 +6011,11 @@ const getTaskSectionsFromMirror = (mirror, rawInput) => {
   };
 };
 
-export const getTaskSectionsFromProvider = async ({
+export const getTaskSectionsFromProvider = options => withSafeBridgeTransport(
+  signal => readTaskSectionsAttempt({ ...options, signal }), { signal: options.signal },
+);
+
+const readTaskSectionsAttempt = async ({
   origin,
   token,
   companyEncryption,
@@ -6017,9 +6023,9 @@ export const getTaskSectionsFromProvider = async ({
   rawInput,
   signal,
   fresh = false,
-  requestJson = async (pathname, body) => readJson(await request(origin, token, pathname, {
+  requestJson = (pathname, body) => requestExactBridgeJson(origin, token, pathname, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal,
-  })),
+  }),
   hydrate = value => hydrateAgentCompanyEncryptedJson({ value, origin, token, companyEncryption, signal }),
 }) => {
   const record = fresh ? { projectSlug: rawInput.projectSlug, number: Number(rawInput.taskNumber) }
@@ -9192,9 +9198,15 @@ export const exactContextDocumentReadLocator = (nativeTool, input) => {
   return { ...locator, documentId: id };
 };
 
-export const readFreshExactContextDocument = async ({
+// Restart the whole ephemeral snapshot after a transport failure so no
+// hydrated data or final revision proof is borrowed from a failed attempt.
+export const readFreshExactContextDocument = options => withSafeBridgeTransport(
+  signal => readExactContextDocumentAttempt({ ...options, signal }), { signal: options.signal },
+);
+
+const readExactContextDocumentAttempt = async ({
   companySlug, nativeTool, input, selection, provider, signal, unfiledQueue,
-  requestJson = async pathname => readJson(await request(provider.requestOrigin, provider.token, pathname, { signal })),
+  requestJson = pathname => requestExactBridgeJson(provider.requestOrigin, provider.token, pathname, { signal }),
   hydrate = value => hydrateAgentCompanyEncryptedJson({ value, origin: provider.requestOrigin,
     token: provider.token, companyEncryption: provider.companyEncryption, signal }),
 }) => {
@@ -9243,9 +9255,13 @@ export const readFreshExactContextDocument = async ({
  * and revocation during local hydration. Failures never fall back to cached
  * company data or return partially opened files.
  */
-export const readFreshExactWorkspaceContext = async ({
+export const readFreshExactWorkspaceContext = options => withSafeBridgeTransport(
+  signal => readExactWorkspaceContextAttempt({ ...options, signal }), { signal: options.signal },
+);
+
+const readExactWorkspaceContextAttempt = async ({
   origin, companySlug, workspaceId, nativeTool = "fetch", input, provider, signal, unfiledQueue,
-  requestJson = async pathname => readJson(await request(provider.requestOrigin, provider.token, pathname, { signal })),
+  requestJson = pathname => requestExactBridgeJson(provider.requestOrigin, provider.token, pathname, { signal }),
   hydrate = value => hydrateAgentCompanyEncryptedJson({ value, origin: provider.requestOrigin,
     token: provider.token, companyEncryption: provider.companyEncryption, signal }),
   readDocuments = workspace => readEncryptedWorkspaceSearchDocuments({ origin: provider.requestOrigin,
@@ -9295,11 +9311,15 @@ export const readFreshExactWorkspaceContext = async ({
 /** A scoped, ephemeral projection is intentionally never published as a search
  * generation. Live task ACL and instruction revisions are checked on every
  * page; another task's comments cannot invalidate this task's authority. */
-export const readFreshExactTaskContext = async ({ origin, companySlug, nativeTool, input, provider, signal, unfiledQueue,
+export const readFreshExactTaskContext = options => withSafeBridgeTransport(
+  signal => readExactTaskContextAttempt({ ...options, signal }), { signal: options.signal },
+);
+
+const readExactTaskContextAttempt = async ({ origin, companySlug, nativeTool, input, provider, signal, unfiledQueue,
   contextRead,
-  requestJson = async (pathname, body) => readJson(await request(provider.requestOrigin, provider.token, pathname, {
+  requestJson = (pathname, body) => requestExactBridgeJson(provider.requestOrigin, provider.token, pathname, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal,
-  })),
+  }),
   hydrate = value => hydrateAgentCompanyEncryptedJson({ value, origin: provider.requestOrigin,
     token: provider.token, companyEncryption: provider.companyEncryption, signal }),
 }) => {
