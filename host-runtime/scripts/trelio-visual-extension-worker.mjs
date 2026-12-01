@@ -1189,9 +1189,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (Object.keys(args).sort().join(',') !== 'allowFollowingClick,handle'
           || typeof args.allowFollowingClick !== 'boolean' || protectedSecretTab?.handle !== args.handle)
           throw Error('invalid_input');
-        if (args.allowFollowingClick && protectedSecretTab.fieldOnlySucceeded && Date.now() < protectedSecretTab.expiry
-          && !manual && !authenticating && !currentDialog() && Date.now() < config.deadlineAt)
+        const releasedAt = Date.now();
+        if (args.allowFollowingClick && protectedSecretTab.fieldOnlySucceeded && releasedAt < protectedSecretTab.expiry
+          && !manual && !authenticating && !currentDialog() && releasedAt < config.deadlineAt) {
+          // Preparing and delivering the protected fields can use up the
+          // capture's clock. This is a new, one-use input permission earned by
+          // the confirmed fill. The original observation and checkout limits
+          // still apply to their own operations.
+          protectedSecretTab.followingClickExpiresAt = Math.min(config.deadlineAt, releasedAt + 60_000);
           followingSecretClick = protectedSecretTab;
+        }
         protectedSecretTab = undefined;
         return { state: 'released' };
       }
@@ -1409,7 +1416,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const tab = await selected();
       const { frameTree } = await command(tab.id, 'Page.getFrameTree');
       assertInputCurrent(original);
-      if (tab.id !== original.tabId || Date.now() - original.at > 60_000
+      if (tab.id !== original.tabId || Date.now() >= binding.followingClickExpiresAt
         || documentFailures.has(tab.id) || httpFailures.has(tab.id) || currentDialog()
         || frameTree?.frame?.id !== binding.frameId || frameTree?.frame?.loaderId !== binding.loaderId
         || committedBrowserFrameUrl(frameTree.frame) !== binding.url || !isSecretDocumentMasked(tab.id, binding.loaderId)
@@ -1423,7 +1430,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         expression: `globalThis.__trelioSecretBrowserCheckFollowingClick?.(${x},${y})`,
       });
       assertInputCurrent(original);
-      if (hit?.result?.value !== true || currentDialog()) throw Error('stale_frame');
+      if (hit?.result?.value !== true || currentDialog() || Date.now() >= binding.followingClickExpiresAt)
+        throw Error('stale_frame');
       frame = undefined; observedFrameId = undefined;
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
       assertInputCurrent(original);

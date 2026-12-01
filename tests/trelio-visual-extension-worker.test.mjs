@@ -16,7 +16,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000 } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -25,7 +25,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
   const open = (type = nextType, message = 'Send the reviewed message?', extra = {}) => nativeEvent({ tabId: 1 }, 'Page.javascriptDialogOpening',
     { type, message, url: currentUrl, ...extra });
-  const context = { URL, Date, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID },
+  const context = { URL, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID },
     // Real event-loop yields, without the unrelated post-input animation wait.
     setTimeout(fn) { return setTimeout(fn, 0); }, clearTimeout,
     OffscreenCanvas: class {
@@ -125,7 +125,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
-    ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: Date.now() + 10_000 }, context);
+    ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
   const dispatch = async (operation, args = {}) => {
@@ -273,6 +273,39 @@ for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-d
     assert.equal((await worker.dispatch('click', input)).reason, 'stale_frame');
     assert.equal(worker.counts().clicks, ['confirmed', 'next-password-form'].includes(mode) ? 1 : 0);
     assert.equal(worker.sent.some(item => JSON.stringify(item).includes('fixture-value')), false);
+  });
+}
+
+for (const [elapsedAfterRelease, admitted] of [[10_000, true], [60_001, false]]) {
+  test('a managed submit uses the confirmed field-only release clock: ' + elapsedAfterRelease, async () => {
+    let now = Date.now();
+    const clock = class extends Date { static now() { return now; } };
+    const worker = await dialogWorker({ assistantBrowserSecrets: true, clock, leaseMs: 150_000 });
+    const original = await worker.dispatch('read-text');
+    const handle = randomUUID();
+
+    // The prepare and fill calls can together spend nearly the entire original
+    // observation budget even though the same document is verified throughout.
+    now += 30_000;
+    assert.equal((await worker.dispatch('secret-browser-bind', {
+      handle, targetUrl: 'https://example.test/', expiry: now + 38_000,
+    })).state, 'bound');
+    now += 25_000;
+    assert.equal((await worker.dispatch('secret-browser-native', {
+      handle, method: 'Runtime.evaluate', params: {
+        contextId: 9, returnByValue: true, expression: 'globalThis.__trelioSecretBrowserApply({"login":"fixture-value"})',
+      },
+    })).state, 'accepted');
+    assert.equal((await worker.dispatch('secret-browser-release', { handle, allowFollowingClick: true })).state, 'released');
+
+    now += elapsedAfterRelease;
+    const input = { frameId: original.frameId, x: 20, y: 20 };
+    assert.equal((await worker.dispatch('read-text')).reason, 'manual_control_active');
+    const result = await worker.dispatch('click', input);
+    assert.equal(result.state, admitted ? 'ready' : 'error');
+    if (!admitted) assert.equal(result.reason, 'stale_frame');
+    assert.equal(worker.counts().clicks, admitted ? 1 : 0);
+    assert.equal((await worker.dispatch('click', input)).reason, 'stale_frame');
   });
 }
 

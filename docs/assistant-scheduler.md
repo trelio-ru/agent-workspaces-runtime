@@ -4554,11 +4554,13 @@ The worker masks the document before any setter can receive values. A lost
 response and same-document navigation retain that mask for text, image and
 native dialog observations. With a positive field-only result, a single
 explicit click may use the previous frame and the originally observed live
-native button. The worker checks the original tab, document and button again
-and spends this continuation before input. It returns the next independently
-guarded observation when the browser navigates. A successful fill or click
-still needs an independent authentication read-back. Password/OTP screens
-continue to use their separate observation guard. When that guard refuses
+native button. Its 60-second input window starts when the worker successfully
+releases the field-only fill and cannot outlive the browser lease. The capture
+and checkout keep their original limits. The worker checks the original tab,
+document and button again and spends this continuation before input. It returns
+the next independently guarded observation when the browser navigates. A
+successful fill or click still needs an independent authentication read-back.
+Password/OTP screens continue to use their separate observation guard. When that guard refuses
 after the browser has acknowledged the one native click, the reply reports
 `protected_submit_dispatched` with no pixels or page content. This records
 only the input dispatch. It does not report sign-in success or authorize

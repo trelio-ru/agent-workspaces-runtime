@@ -2255,6 +2255,9 @@ Exact legacy template bytes для распознавания при мигра�
   method. Mask both text/images and dialogs before the setter, including
   lost outcomes and same-document navigation. A successful field-only fill
   may use one explicit click from the old frame on a bound native button.
+  Its 60-second input window starts at confirmed private release, is bounded
+  by the browser lease, and retains the original tab/document/button checks.
+  Capture and checkout deadlines remain independent.
   Acknowledged submit and a protected next observation are distinct. A closed
   dispatch receipt retains the mask and spent input, with no sign-in verdict.
   After the acknowledged protected submit, an empty password step may expose
