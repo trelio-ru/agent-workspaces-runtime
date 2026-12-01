@@ -184,6 +184,10 @@ test('a carried answer releases the fence only after the whole original and insp
   const read = { type: 'mcpToolCall', server: 'trelio-assistant', tool: 'get_task', status: 'completed',
     arguments: { taskPass: scope.taskPass }, result: { structuredContent: { tasks: [] } } };
   const inspection = { status: 'completed', items: [{ type: 'userMessage' }, read] };
+  // Passive history can be much longer than the old per-turn item ceiling.
+  // The rejection cases below still find actions after that history.
+  original.items.splice(1, 0, ...Array.from({ length: 520 }, () => ({ type: 'reasoning' })));
+  inspection.items.splice(1, 0, ...Array.from({ length: 135 }, () => ({ type: 'reasoning' })));
   assert.deepEqual(assistantCarriedAnswerReadOnly({ original, inspection }, deliveryId, scope), expected);
   for (const alter of [
     ({original}) => { original.items.pop(); },
@@ -193,7 +197,7 @@ test('a carried answer releases the fence only after the whole original and insp
     ({original}) => { original.items.push({ type: 'commandExecution' }); },
     ({original}) => { original.items.push({ ...read, tool: 'complete_assistant_pass' }); },
     ({inspection}) => { inspection.items.push({ ...read, tool: 'prepare_assistant_workspace_run' }); },
-    ({inspection}) => { inspection.items[1].arguments.taskPass.passId = randomUUID(); },
+    ({inspection}) => { inspection.items.at(-1).arguments.taskPass.passId = randomUUID(); },
   ]){
     const candidate=structuredClone({original,inspection});
     alter(candidate);
@@ -209,6 +213,7 @@ test('carried answer history ends at the exact checkpoint source', async () => {
     { type: 'mcpToolCall', server: 'trelio-assistant', tool: 'get_task', status: 'completed',
       arguments: { taskPass: scope.taskPass }, result: { structuredContent: { tasks: [] } } },
   ] };
+  inspection.items.splice(1, 0, ...Array.from({ length: 135 }, () => ({ type: 'reasoning' })));
   const unrelated = () => ({ id: randomUUID(), status: 'completed', items: [] });
   const gap = Array.from({ length: 5 }, unrelated);
   const older = Array.from({ length: 70 }, unrelated);

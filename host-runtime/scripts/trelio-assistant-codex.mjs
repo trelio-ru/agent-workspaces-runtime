@@ -328,6 +328,9 @@ const context = async options => {
 /** SAME bounded App Server transport for native reads and the closed Desktop
  * handoff below. Only an owned reader/bootstrap child is stopped on cleanup;
  * the GUI writer is never resumed, interrupted or killed by this process.
+ * Response and frame byte limits bound native history. Evidence readers inspect
+ * every retained item and constrain the actual actions regardless of how many
+ * notes or reasoning items surround them.
  * Prompts remain in private stdin, never argv, logs or a transcript cache. */
 const readNative = async (threadId, project, options = {}) => {
   if (threadId !== null) threadId = id(threadId);
@@ -703,7 +706,7 @@ export const readAssistantCodexExecutionAvailabilitySet = async (configurations,
  * proof of rejection/retry. Summary pages contain user messages without reading
  * arbitrary local rollout files or loading full tool output/transcript bodies. */
 const toolFreeReady=(turn,prompt,{allowReasoning=false}={})=>{
-  if(turn?.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<2||turn.items.length>32)return false;
+  if(turn?.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<2)return false;
   const [request,...remainder]=turn.items,response=remainder.pop();
   // Codex can retain reasoning between the exact empty request and READY.
   // For the selected technical provision that is model output only. Any tool, intermediate
@@ -782,7 +785,7 @@ const generationReplyFailure=async(turn,{deliveryId,intakePass,environment,signa
     ||!Number.isSafeInteger(witness.sourceRevision)||witness.sourceRevision<0
     ||!UUID.test(deliveryId??'')||!intakePass||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
     ||Object.values(intakePass).some(value=>!UUID.test(value??''))||!UUID.test(turn?.id??'')
-    ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<4||turn.items.length>512
+    ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<4
     ||turn.items[0]?.type!=='userMessage')return false;
   const code='ASSISTANT_COMPANY_CONTEXT_LOCAL_CONTEXT_GENERATION_CHANGED';
   let users=0,contexts=0,searches=0,failures=0,resolved=false,commands=0,business=null;
@@ -847,7 +850,7 @@ const generationReplyFailure=async(turn,{deliveryId,intakePass,environment,signa
 const readonlyOwnerReplyHistory=async(turn,{deliveryId,intakePass,environment,signal,verifyShell,settledReply})=>{
   if(!UUID.test(deliveryId??'')||!intakePass||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
     ||Object.values(intakePass).some(value=>!UUID.test(value??''))||!UUID.test(turn?.id??'')
-    ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<3||turn.items.length>512
+    ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<3
     ||turn.items[0]?.type!=='userMessage')return false;
   const readTools=new Set(['search','fetch','get_task','get_task_sections','get_task_instruction_page','get_trelio_tool_contract']);
   const code='ASSISTANT_INTAKE_CHANGED';let users=0,contexts=0,calls=0,commands=0,resolved=false;
@@ -907,7 +910,7 @@ const cancelledSourceReadFailure=async(turn,{deliveryId,intakePass,environment,s
  if(!UUID.test(deliveryId??'')||!intakePass||Object.getPrototypeOf(intakePass)!==Object.prototype
    ||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
    ||Object.values(intakePass).some(value=>!UUID.test(value??''))||!UUID.test(turn?.id??'')
-   ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<4||turn.items.length>512
+   ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<4
    ||turn.items[0]?.type!=='userMessage')return false;
  const failed=(item,code)=>item.status==='failed'&&item.result&&item.result.isError!==false
    &&(item.result.structuredContent===undefined||item.result.structuredContent?.code===code)
@@ -976,7 +979,7 @@ const cancelledContextReadFailure=async(turn,{deliveryId,intakePass,environment,
  if(!UUID.test(deliveryId??'')||!intakePass||Object.getPrototypeOf(intakePass)!==Object.prototype
    ||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
    ||Object.values(intakePass).some(value=>!UUID.test(value??''))||!UUID.test(turn?.id??'')
-   ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<6||turn.items.length>512
+   ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)||turn.items.length<6
    ||turn.items[0]?.type!=='userMessage')return false;
  const failed=(item,code)=>item.status==='failed'&&item.result&&item.result.isError!==false
    &&(item.result.structuredContent===undefined||item.result.structuredContent?.code===code)
@@ -1142,7 +1145,7 @@ export const assistantReadOnlyPreparationFailure=async(turn,{deliveryId,intakePa
   if(!UUID.test(deliveryId??'')||!intakePass||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
     ||Object.values(intakePass).some(value=>!UUID.test(value??''))||!UUID.test(turn?.id??'')
     ||!['completed','failed'].includes(turn.status)||turn.error!=null||!Array.isArray(turn.items)
-    ||turn.items.length<3||turn.items.length>512||turn.items[0]?.type!=='userMessage')return false;
+    ||turn.items.length<3||turn.items[0]?.type!=='userMessage')return false;
   // The ordinary marker validation remains mandatory for BOTH certificates.
   if(correction&&turn.items[0].content?.length===1&&turn.items[0].content[0]?.type==='text'
     &&typeof turn.items[0].content[0].text==='string'
@@ -1199,7 +1202,7 @@ export const assistantReadOnlyPreparationFailure=async(turn,{deliveryId,intakePa
 // replies all retain the older-question refusal. Nothing here repeats a call.
 export const assistantSettledOwnerTaskCreation=(turn,witness)=>{
   if(!UUID.test(turn?.id??'')||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)
-    ||turn.items.length<3||turn.items.length>512||turn.items[0]?.type!=='userMessage')return false;
+    ||turn.items.length<3||turn.items[0]?.type!=='userMessage')return false;
   let user=0,contexts=0,resolved=false,projectId=null;
   for(const item of turn.items){
     if(item.type==='userMessage'){
@@ -1250,7 +1253,7 @@ const interruptedScopedTaskRead=(turn,deliveryId,{taskPass,assistantId,parentTur
     ||(initialScheduled===true?parentTurnId!==undefined
       :initialScheduled!==undefined||!UUID.test(parentTurnId??''))
     ||!exactDraftPass(taskPass,taskPass)||turn.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length<2||turn.items.length>64)return false;
+    ||!Array.isArray(turn.items)||turn.items.length<2)return false;
   const [original,...items]=turn.items;
   const input=original?.content;
   if(original?.type!=='userMessage'||!Array.isArray(input)||input.length!==1||input[0]?.type!=='text'
@@ -1393,7 +1396,7 @@ const nativeTaskReadProof=(args,taskPass)=>exactDraftPass(args.taskPass,taskPass
  */
 const assistantInterruptedLegacyTechnicalPrelude=(turn,deliveryId,{taskPass,assistantId}={})=>{
   if(!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length<5||turn.items.length>128)return null;
+    ||!Array.isArray(turn.items)||turn.items.length<5)return null;
   const [original,...items]=turn.items;
   if(original?.type!=='userMessage')return null;
   const nativeReads=[original];
@@ -1511,7 +1514,7 @@ const assistantInterruptedLegacyTechnicalPrelude=(turn,deliveryId,{taskPass,assi
 // alone cannot establish this property for a legacy provider.
 const interruptedReadOnlyGuidePrelude=(turn,deliveryId,{taskPass,assistantId}={})=>{
   if(!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length<5||turn.items.length>128)return null;
+    ||!Array.isArray(turn.items)||turn.items.length<5)return null;
   const [original,...items]=turn.items;
   const preflight=[original],releases=new Map();
   const initialReads=new Set(['get_task','get_task_instruction_page','get_assistant_status','get_assistant_operation_contract']);
@@ -1680,7 +1683,7 @@ const committedControl=(args,result,taskPass)=>['personal','shared'].includes(ar
  * whole history before the coordinator may renew the original pass. */
 export const assistantInterruptedWorkspaceDraft=(turn,deliveryId,taskPass)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length<4||turn.items.length>128)return null;
+    ||!Array.isArray(turn.items)||turn.items.length<4)return null;
   const [original,...items]=turn.items;
   if(original?.type!=='userMessage'||original.content?.length!==1||original.content[0]?.type!=='text'
     ||typeof original.content[0].text!=='string'||!original.content[0].text.startsWith(assistantDeliveryMarker(deliveryId)+'\n'))return null;
@@ -1756,7 +1759,7 @@ const acceptedStatusHead=(result,run)=>{
  * a provider operation or any unconfirmed effect still fences the whole turn. */
 const assistantInterruptedWorkspaceFinish=(turn,deliveryId,taskPass,allowPending,retained=false)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length<6||turn.items.length>128)return null;
+    ||!Array.isArray(turn.items)||turn.items.length<6)return null;
   const [original,...items]=turn.items;
   if(original?.type!=='userMessage'||original.content?.length!==1||original.content[0]?.type!=='text'
     ||typeof original.content[0].text!=='string'||!original.content[0].text.startsWith(assistantDeliveryMarker(deliveryId)+'\n'))return null;
@@ -2119,7 +2122,7 @@ const historicalTaskSkillRead=(parameters,value,taskPass,options)=>{
  * until the signed execution policy has independently classified it. */
 const inspectAssistantInterruptedTaskCheckpoint=(turn,deliveryId,{taskPass,workStateContext,checkpoint}={})=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!exactDraftPass(taskPass,taskPass)||!Array.isArray(turn.items)||turn.items.length>128
+    ||!exactDraftPass(taskPass,taskPass)||!Array.isArray(turn.items)
     ||workStateContext?.workMode==='discussion'||workStateContext?.sourceReferences!==undefined
     ||workStateContext?.companyId!==taskPass.companyId||workStateContext?.taskId!==taskPass.taskId)return false;
   let selected;try{selected=validateAssistantWorkspaceCheckpoint(checkpoint);}catch{return false;}
@@ -2245,7 +2248,7 @@ export const assistantInterruptedTaskCheckpoint=(...args)=>Boolean(inspectAssist
  */
 export const assistantInterruptedNamedWorkspaceFinish=(turn,deliveryId,taskPass)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!exactDraftPass(taskPass,taskPass)||!Array.isArray(turn.items)||turn.items.length<8||turn.items.length>128)return null;
+    ||!exactDraftPass(taskPass,taskPass)||!Array.isArray(turn.items)||turn.items.length<8)return null;
   const [original,...items]=turn.items;
   if(original?.type!=='userMessage'||original.content?.length!==1||original.content[0]?.type!=='text'
     ||typeof original.content[0].text!=='string'||!original.content[0].text.startsWith(assistantDeliveryMarker(deliveryId)+'\n'))return null;
@@ -2374,7 +2377,7 @@ const workspaceSaveInstruction=(run,mode)=>{
  * independent business and external-effect checks. */
 const inspectAcceptedWorkspaceSave=(turn,deliveryId,taskPass,receipt,mode)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='completed'||turn.error!=null
-    ||!exactDraftPass(taskPass,taskPass)||!Array.isArray(turn.items)||turn.items.length<2||turn.items.length>128)return null;
+    ||!exactDraftPass(taskPass,taskPass)||!Array.isArray(turn.items)||turn.items.length<2)return null;
   const taskSave=mode!=='named_archive';
   let evidence;
   try{
@@ -2510,7 +2513,7 @@ const recoveredOutcomeSkillRead=(args,result,pass)=>{
  * or reopen either historical pass on its own. */
 export const assistantInterruptedReconciliationRead=(turn,deliveryId,{taskPass,assistantId,run}={})=>{
   if(!exactDraftPass(taskPass,taskPass)||turn?.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length>128)return null;
+    ||!Array.isArray(turn.items))return null;
   const items=turn.items.filter(item=>!completedTaskContextCompaction(item));
   const [original,...calls]=items;
   const preparations=calls.filter(item=>item?.type==='mcpToolCall'&&item.tool==='prepare_assistant_workspace_run');
@@ -2605,7 +2608,7 @@ export const assistantInterruptedReconciliationRead=(turn,deliveryId,{taskPass,a
 export const inspectRetiredAcceptedOutcome=(turn,deliveryId,taskPass,assistantId)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||!UUID.test(assistantId??'')
     ||!exactDraftPass(taskPass,taskPass)||turn.status!=='interrupted'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length>128)return null;
+    ||!Array.isArray(turn.items))return null;
   const [root,...items]=turn.items;
   const prefix=assistantDeliveryMarker(deliveryId)+'\nTRELIO_ASSISTANT_SCOPE '
     +JSON.stringify(assistantWorkStateContext({assistantId,companyId:taskPass.companyId,taskId:taskPass.taskId,scheduled:true}))+'\n';
@@ -2694,7 +2697,7 @@ export const inspectRetiredAcceptedOutcome=(turn,deliveryId,taskPass,assistantId
 export const inspectRetiredMaterialRefusal=(turn,marker,taskPass,assistantId,evidence,requestId)=>{
   if(!UUID.test(marker??'')||!UUID.test(turn?.id??'')||!UUID.test(assistantId??'')
     ||!plainRecord(evidence)||!UUID.test(requestId??'')||!exactDraftPass(taskPass,taskPass)||turn.status!=='completed'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length>12)return null;
+    ||!Array.isArray(turn.items))return null;
   const [root,...items]=turn.items;
   const prefix=assistantDeliveryMarker(marker)+'\nTRELIO_ASSISTANT_SCOPE '
     +JSON.stringify(assistantWorkStateContext({assistantId,companyId:taskPass.companyId,taskId:taskPass.taskId}))
@@ -2736,7 +2739,7 @@ const readOriginalRetiredTurn=async(request,threadId,
     // before support for confirmation arrived. Only its bounded read-only
     // inspection at the exact retirement marker may follow the original.
     if(!older||!['completed','interrupted'].includes(latest.status)||latest.error!=null
-      ||latest.items.length>128||latest.items.slice(1).some(item=>!['agentMessage','reasoning','sleep'].includes(item.type)
+      ||latest.items.slice(1).some(item=>!['agentMessage','reasoning','sleep'].includes(item.type)
         &&!completedTaskContextCompaction(item)&&(item.type!=='mcpToolCall'||item.server!=='trelio-assistant'
           ||!ASSISTANT_RETIRED_TASK_READ_TOOLS.includes(item.tool))))return null;
     original=older;
@@ -2762,7 +2765,7 @@ const readEmptyReconciliation=async(request,threadId,{original,successor}={})=>{
     const response=await request('thread/turns/list',{threadId,limit:1,sortDirection:'desc',itemsView:'full',...(cursor?{cursor}:{})});
     if(!Array.isArray(response?.data)||response.data.length!==1)return null;
     const [turn]=response.data;
-    if(!UUID.test(turn?.id??'')||turnIds.has(turn.id)||!Array.isArray(turn.items)||turn.items.length>128)return null;
+    if(!UUID.test(turn?.id??'')||turnIds.has(turn.id)||!Array.isArray(turn.items))return null;
     turnIds.add(turn.id);
     const items=turn.items.filter(item=>!completedTaskContextCompaction(item));
     const [root,...calls]=items;
@@ -2863,7 +2866,7 @@ const matchesRetiredAnswerRoot=(text,deliveryId,scope)=>{
 export const assistantRetiredAnswerEvidence=(original,deliveryId,{taskPass,assistantId,questionId,localDraft})=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(questionId??'')||!UUID.test(assistantId??'')||!exactDraftPass(taskPass,taskPass)
     ||original?.status!=='interrupted'||original.error!=null||!UUID.test(original.id??'')
-    ||!Array.isArray(original.items)||original.items.length>128)return false;
+    ||!Array.isArray(original.items))return false;
   const [marker,...items]=original.items;
   const scope=assistantWorkStateContext({assistantId,companyId:taskPass.companyId,taskId:taskPass.taskId,scheduled:true});
   if(marker?.type!=='userMessage'||marker.content?.length!==1||marker.content[0]?.type!=='text'
@@ -3123,7 +3126,7 @@ export const inspectAssistantRecoveredOutcome=({original,save},{deliveryId,origi
   if(!UUID.test(deliveryId??'')||!UUID.test(saveMarkerId??'')||saveMarkerId===deliveryId
     ||!UUID.test(originalTurnId??'')||!UUID.test(saveTurnId??'')||originalTurnId===saveTurnId
     ||original?.id!==originalTurnId||save?.id!==saveTurnId||original.status!=='interrupted'||original.error!=null
-    ||!['local_draft','portable_draft'].includes(mode)||!Array.isArray(original.items)||original.items.length>128)return null;
+    ||!['local_draft','portable_draft'].includes(mode)||!Array.isArray(original.items))return null;
   const run=inspectAcceptedWorkspaceSave(save,saveMarkerId,taskPass,receipt,mode);
   if(!run)return null;
   const originalMarker=sourceMarkerId??deliveryId;
@@ -3252,7 +3255,7 @@ export const inspectAssistantRecoveredOutcome=({original,save},{deliveryId,origi
 };
 const matchesOutcomePreparationRefusal=(turn,{retryFromReviewId,terminalTurnId,plan,taskPass})=>{
   if(turn?.id!==terminalTurnId||turn.status!=='completed'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length>16)return false;
+    ||!Array.isArray(turn.items))return false;
   const [root,...items]=turn.items;
   if(root?.type!=='userMessage'||!Array.isArray(root.content)||root.content.length!==1
     ||root.content[0]?.type!=='text'||typeof root.content[0].text!=='string'
@@ -3321,7 +3324,7 @@ const readInterruptedDraftTurn=async(request,threadId,deliveryId,taskPass)=>{
  */
 export const matchesAssistantPortableFinishTurn=(turn,deliveryId,pass,selection)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!exactDraftPass(pass,pass)||!Array.isArray(turn.items)||turn.items.length>128)return false;
+    ||!exactDraftPass(pass,pass)||!Array.isArray(turn.items))return false;
   let selected;try{selected=validateAssistantPortableFinish(selection);}catch{return false;}
   const [original,...items]=turn.items;
   if(original?.type!=='userMessage'||original.content?.length!==1||original.content[0]?.type!=='text'
@@ -3347,7 +3350,7 @@ export const matchesAssistantPortableFinishTurn=(turn,deliveryId,pass,selection)
  * owning writer, before these digests can be used to save any bytes. */
 const inspectAssistantInterruptedLocalDraft=(turn,deliveryId,pass,basis)=>{
   if(!UUID.test(deliveryId??'')||!UUID.test(turn?.id??'')||turn.status!=='interrupted'||turn.error!=null
-    ||!exactDraftPass(pass,pass)||!Array.isArray(turn.items)||turn.items.length>128)return null;
+    ||!exactDraftPass(pass,pass)||!Array.isArray(turn.items))return null;
   let selected;
   try{selected=validateAssistantLocalDraftBasis(basis);}catch{return null;}
   const [original,...items]=turn.items;
@@ -3469,7 +3472,7 @@ const unreadOwnerHookRefusal=(turn,deliveryId,intakePass)=>{
   if(!intakePass||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
     ||!Object.values(intakePass).every(value=>UUID.test(value??''))
     ||!UUID.test(turn?.id??'')||turn.status!=='completed'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length>32)return false;
+    ||!Array.isArray(turn.items))return false;
   const [root,...items]=turn.items;
   if(root?.type!=='userMessage'||!Array.isArray(root.content)||root.content.length!==1||root.content[0]?.type!=='text'
     ||typeof root.content[0].text!=='string'||!root.content[0].text.startsWith(assistantDeliveryMarker(deliveryId)+'\n'))return false;
@@ -3497,7 +3500,7 @@ const readCommittedTaskOutcome=async(thread,request,marker,{turnId,taskPass,expe
   const page=await request('thread/turns/list',{threadId:thread.id,limit:1,sortDirection:'desc',itemsView:'full'});
   const turn=Array.isArray(page?.data)&&page.data.length===1?page.data[0]:null;
   if(turn?.id!==turnId||turn.status!=='interrupted'||!Array.isArray(turn.items)
-    ||turn.items.length<2||turn.items.length>512)return uncertain;
+    ||turn.items.length<2)return uncertain;
   const [root,...items]=turn.items;
   if(root?.type!=='userMessage'||!Array.isArray(root.content)||root.content.length!==1
     ||root.content[0]?.type!=='text'||typeof root.content[0].text!=='string'
@@ -3743,7 +3746,7 @@ export const assistantPreparedOwnerReply=(turn,{deliveryId,intakePass}={})=>{
     ||Object.keys(intakePass).sort().join(',')!=='companyId,intakeId,sourceId'
     ||Object.values(intakePass).some(value=>!UUID.test(value??''))||!UUID.test(turn?.id??'')
     ||turn.status!=='completed'||turn.error!=null||!Array.isArray(turn.items)
-    ||turn.items.length<3||turn.items.length>512||turn.items[0]?.type!=='userMessage')return null;
+    ||turn.items.length<3||turn.items[0]?.type!=='userMessage')return null;
   const code='ASSISTANT_MCP_LOCAL_WORKSPACE_ARGUMENTS_TRELIO_BACKEND_HTTP_404';
   let users=0,contexts=0,selected=null;
   for(const item of turn.items){
@@ -3849,7 +3852,7 @@ export const readAssistantCodexPreparedOwnerReply=(threadId,deliveryId,intakePas
 export const assistantRejectedTriageIgnore=(turn,deliveryId,intakePass,eventIds)=>{
   const first=turn?.items?.[0];
   if(!UUID.test(turn?.id??'')||turn.status!=='completed'||turn.error!=null
-    ||!Array.isArray(turn.items)||turn.items.length>32||first?.type!=='userMessage'
+    ||!Array.isArray(turn.items)||first?.type!=='userMessage'
     ||first.content?.length!==1||first.content[0]?.type!=='text'||typeof first.content[0].text!=='string'
     ||!first.content[0].text.startsWith(assistantDeliveryMarker(deliveryId)+'\n'))return null;
   const tools=turn.items.slice(1).filter(item=>!['agentMessage','reasoning'].includes(item?.type));
@@ -4911,8 +4914,7 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
 } = {}) => {
   if (![turn?.id, deliveryId, assistantId, questionId, workspaceId, runId].every(value => UUID.test(value ?? ''))
     || !exactDraftPass(taskPass, taskPass) || turn.status !== 'interrupted' || turn.error != null
-    || !Array.isArray(turn.items) || turn.items.length < 2
-    || ordinaryDraft === undefined && turn.items.length > 128) return null;
+    || !Array.isArray(turn.items) || turn.items.length < 2) return null;
   const scope = assistantWorkStateContext({ assistantId, companyId: taskPass.companyId, taskId: taskPass.taskId,
     ownerQuestionIds: [questionId] });
   const [first, ...items] = turn.items;
@@ -4935,9 +4937,6 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
   let answered = false, prepared = false, openRequested = false;
   let beforeSha256 = null, afterSha256 = null, checkpoint = null, lastCheckpoint = null;
   let replacementNeedsReadBack = false;
-  // The ordinary material reader already bounds the full native response.
-  // Lengthy completed browser reads and reasoning must not hide a draft.
-  // Examine every retained item, including all actions after the checkpoint.
   for (const item of items) {
     if (['agentMessage', 'reasoning', 'sleep'].includes(item?.type) || completedTaskContextCompaction(item)) continue;
     if (item?.type !== 'mcpToolCall' || item.server !== 'trelio-assistant'
@@ -5060,8 +5059,7 @@ export const assistantCarriedAnswerReadOnly=({original,inspection},deliveryId,op
   // clear the original task fence through the carried-answer certificate.
   if(options?.ordinaryDraft!==undefined)return null;
   const material=assistantRetiredCheckpointMaterial(original,deliveryId,options);
-  if(!material||inspection?.status!=='completed'||inspection.error!=null||!Array.isArray(inspection.items)
-    ||inspection.items.length>128)return null;
+  if(!material||inspection?.status!=='completed'||inspection.error!=null||!Array.isArray(inspection.items))return null;
   const {taskPass}=options;
   const passive=item=>['reasoning','agentMessage','sleep'].includes(item?.type)||completedTaskContextCompaction(item);
   const trusted=item=>item?.type==='mcpToolCall'&&item.server==='trelio-assistant'&&plainRecord(item.arguments)

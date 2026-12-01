@@ -486,6 +486,61 @@ test('real SQLite coordinator provisions one chat and wakes only on a mention or
   assert.equal(await f.coordinator.workOnce(),null);
 });
 
+test('a deferred creation receipt does not block a due established chat in the same company', async t=>{
+  const f=fixture(t);
+  await f.coordinator.close();
+  const sourceId=randomUUID(),accountId=randomUUID(),ownerId=randomUUID(),newTaskId=randomUUID();
+  const source={...f.identity,companyId:f.companyId,provider:'telegram',accountId,bindingId:sourceId};
+  delete source.deviceId;
+  f.options.workspaceForIntake=async()=>process.cwd();
+  f.options.client.sourceAccounts=async()=>[{id:sourceId,companyId:f.companyId,deviceId:f.identity.deviceId,
+    localAccountId:accountId,projectId:null,skillId:'telegram-mtproto',state:'active',revision:0,ownerTaskIntakeAllowed:true}];
+  const normalTask=f.options.client.task;
+  let deferredReads=0;
+  f.options.client.task=async(companyId,taskId)=>{
+    if(taskId===newTaskId){
+      deferredReads++;
+      throw Object.assign(new Error('fixture'),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE',status:503});
+    }
+    return normalTask(companyId,taskId);
+  };
+  const coordinator=createAssistantCoordinator(f.options);
+  try{
+    await coordinator.pollOnce();
+    assert.equal((await coordinator.workOnce()).kind,'provision');
+    const established=coordinator.status()[0];
+
+    const inbox=createAssistantInbox({database:f.database,now:f.options.now});
+    inbox.register(source);
+    inbox.observeExternalSourceRevision(source,0);
+    const inboxPoll=inbox.claimPoll(source);
+    inbox.commitPage(source,{...inboxPoll,nextCursor:'1',hasMore:false,events:[{
+      id:'message:123:1',revision:'a'.repeat(64),taskId:null,wake:false,providerWake:true,ownerIdentityId:ownerId,
+      conversationKey:`telegram-conversation/v1.${'b'.repeat(64)}`,
+    }]});
+    const [intake]=inbox.ownerIntakes(),threadId=randomUUID(),receiptId=randomUUID();
+    inbox.prepareOwnerIntake(intake.id);
+    inbox.startOwnerIntakeProvision(intake.id);
+    inbox.bindOwnerIntakeThread(intake.id,threadId);
+    inbox.readyOwnerIntake(intake.id);
+    inbox.startOwnerIntake(intake.id);
+    inbox.finishOwnerIntake(intake.id,{state:'created',receiptId});
+    f.options.client.readSourceIntake=async()=>({id:intake.id,threadId,receiptId,state:'created',
+      eventId:intake.original_event_id,taskId:newTaskId,route:{id:randomUUID(),bindingId:randomUUID(),bindingRevision:0}});
+
+    f.advance(established.nextRunAt-f.options.now());
+    assert.equal((await coordinator.workOnce()).state,'completed');
+    assert.equal(coordinator.status()[0].threadId,established.threadId);
+    assert.ok(coordinator.status()[0].lastCycleAt);
+    assert.deepEqual(f.counts(),{starts:2,provisions:1,runs:1,acks:0});
+    assert.equal(deferredReads,1);
+    assert.equal(inbox.ownerIntake(intake.id).outcome_receipt,receiptId);
+    assert.equal(inbox.ownerIntake(intake.id).settled,0);
+    assert.equal(await coordinator.workOnce(),null);
+    assert.equal(deferredReads,1);
+  }finally{await coordinator.close();}
+});
+
 test('a mention-only discussion uses the permanent chat without enabling a timer, including across restart',async t=>{
   const f=fixture(t),reports=[],observed=[];
   f.authority.workMode='discussion';f.continuation.goalState='completed';

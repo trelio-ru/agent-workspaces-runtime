@@ -409,6 +409,11 @@ tests cover both delivery types independently of the Windows timer.
 
 ## Native adapter
 
+Native history is bounded by the App Server frame and total response sizes.
+Within that budget the evidence readers examine the entire turn. Passive
+reasoning, progress messages and waits do not consume an action budget.
+Each recovery still requires its own confirmed actions and receipts.
+
 ### Durable human goal
 
 Every business pass receives a strict structural task context over stdin:

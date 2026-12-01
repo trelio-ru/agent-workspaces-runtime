@@ -60,6 +60,8 @@ publication tooling также остаются вне этого публичн
   timer to be due. Keep both old deliveries in history.
   Check the native prefix through the checkpoint's exact original turn for
   the single newer inspection marker. Earlier history cannot certify this carry.
+  Native history is bounded at transport. Check the full retained turn and
+  actual actions without rejecting it by total item count.
   The Codex browser result carries the validated PNG and frame observation
   in MCP content so the model can see both. The private worker still validates
   the exact image, HTTPS origins and live protected input binding.
@@ -139,6 +141,8 @@ publication tooling также остаются вне этого публичн
   Retired task inspection uses the original chat/receipt and a separate
   one-use start bit. Only exact task reads and a pinned draft checkpoint can
   run there. Provider effects stay held; an independent task may proceed.
+  A deferred intake receipt may delay new chat provisioning. Established
+  chats use their own admission and retain their scheduled work.
 
 - Managed skill consent/setup and company Secret recipes reuse SAME owner/consent/grant engine, signed inspector, account catalogue and bounded protected input; no model argv/import/unattended login. Local setup/status resolve native company UUID/slug references; a sole company is selected in code, without browser/UUID questions. See the local-first scheduler contract.
   Ordinary owner chat uses the complete scoped catalogue and SAME published

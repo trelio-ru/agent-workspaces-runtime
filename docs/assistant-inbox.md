@@ -970,10 +970,10 @@ native turn retains its interrupted status. A pending send or another outstandin
 provider or recovery attempt retains its own guards. A crash after recording the
 receipt repeats only the verification. A question still waits for an actual answer,
 and acknowledging a provider event still requires its own original proof.
-A closed created receipt whose fresh task binding/ACL/transport read fails
-retains its receipt and
-typed cause, backs off new company work and never recreates, routes or ACKs the
-original event. An unknown active pass keeps its global fence.
+A closed created receipt whose fresh task binding read fails retains the receipt
+and typed cause and defers provisioning in its company. Established chats can
+still pass their own admission and run. The original event is never recreated,
+routed or acknowledged by the failed read. An unknown active pass keeps its global fence.
 
 Schema upgrade is additive, preserves all original cursors/deliveries/read/ACK
 proofs and does not invent owner evidence for historical rows. Tests use genuine

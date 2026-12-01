@@ -120,6 +120,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
   const reports = new Map();
   const notices = new Set();
   let blockedCompanies = new Set();
+  const deferredProvisionCompanies = new Set();
   const emit = code => {
     // An unchanged blocked state must not notify the owner on every 30s tick.
     // Reset only after a completed native pass, not a successful HTTP poll.
@@ -1493,12 +1494,11 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     if(saved&&saved.kind!=='source_intake')return null;
     if(!saved){await reconcileRejectedTriageIgnore(signal);await recoverUnreadCancelledIntake(signal);await recoverReadonlyOwnerIntake(signal);}
     const candidates=inbox.ownerIntakes(),rowSaved=saved?inbox.ownerIntake(saved.passId):null;
-    // Preserve a closed receipt's read-only ACL/transport backoff across ticks.
-    // Otherwise its previously accepted task could immediately re-enter normal
-    // provision and fail the SAME fresh read ahead of other companies. This
-    // defers new work only; it never changes task authority or native fences.
+    // A closed receipt may still need its new chat provisioned. Don't reenter
+    // provisioning on the same tick when its binding read is in backoff.
+    // Established chats have their own binding and dispatch admission.
     for(const candidate of candidates)if(candidate.state==='complete'&&candidate.next_check_at>now())
-      blockedCompanies.add(candidate.scope.companyId);
+      deferredProvisionCompanies.add(candidate.scope.companyId);
     if(rowSaved&&visited.has(rowSaved.id))fail('ASSISTANT_COORDINATOR_HOST_REVIEW_REQUIRED');
     let row=rowSaved??candidates.find(value=>!visited.has(value.id)&&(['started','uncertain'].includes(value.state)
       ||value.state==='provisioning'&&value.native_started===1||value.next_check_at<=now()));
@@ -1562,10 +1562,10 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         catch(error){
           // A positive created receipt is immutable even if its later task
           // binding was revoked or a fresh ACL/network read failed. With no
-          // remaining native pass, defer that receipt once rather than block
-          // every other company or recreate/route/ACK the original command.
+          // remaining native pass, defer the receipt and provisioning. Due
+          // work in an established chat does not depend on this receipt.
           if(await passHost.readActivePass())throw error;
-          blockedCompanies.add(row.scope.companyId);inbox.deferOwnerIntake(row.id);emit(errorCode(error));return deferredIntake(row);
+          deferredProvisionCompanies.add(row.scope.companyId);inbox.deferOwnerIntake(row.id);emit(errorCode(error));return deferredIntake(row);
         }
         if(outcome.state==='waiting_owner')inbox.deferOwnerIntake(row.id);return deferredIntake(row);
       }
@@ -3368,6 +3368,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     // SQLite lease, so a tick and manual kick cannot both provision the task.
     active=(async()=>{
       blockedCompanies=new Set();
+      deferredProvisionCompanies.clear();
       lease();
       const saved=passHost?await passHost.readActivePass():null;
       if(saved?.kind!=='source_intake'&&await reconcile(signal))return {state:'blocked'};
@@ -3401,7 +3402,9 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
           throw error;
         }
       };
-      for(const {scope,state} of inbox.listSources()) if(scope.provider==='trelio' && state==='active' && !blockedCompanies.has(scope.companyId)) {
+      for(const {scope,state} of inbox.listSources()) {
+        if(scope.provider!=='trelio'||state!=='active'||blockedCompanies.has(scope.companyId)
+          ||deferredProvisionCompanies.has(scope.companyId)) continue;
         for(const task of inbox.listTasks(scope).filter(task=>task.state==='accepted' && !findSchedule(scope,task.taskId))) {
           const job=await claim({provisionTask:{scope,taskId:task.taskId}});
           if(job) return perform(job,signal);
