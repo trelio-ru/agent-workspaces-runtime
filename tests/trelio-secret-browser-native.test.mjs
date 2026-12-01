@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import vm from "node:vm";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -18,9 +20,10 @@ import {
 import { withTrelioCallBudget } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
 import {
   createSecretBrowserControllerExpression, observeSecretBrowserPostSubmit,
-  prepareSecretBrowserControllerForExistingTab, prepareSecretBrowserControllerViaDevTools,
+  prepareSecretBrowserControllerForExistingTab, prepareSecretBrowserControllerViaDevTools, prepareSecretBrowserFill,
   SecretBrowserFillError,
 } from "../host-runtime/scripts/trelio-secret-browser.mjs";
+import { ensurePrivateDirectory } from "../host-runtime/scripts/trelio-workspace.mjs";
 
 const targetUrl = "https://login.example.test/account?flow=1";
 const context = {
@@ -79,6 +82,74 @@ test("native selectors preserve CSS id meaning and reject compound, type and pse
   for (const selector of ["#password.hidden", "#password:focus", "input#password", "[name=password]", "#a #b", "#a\\:b"]) {
     assert.throws(() => nativeIdFromSecretSelector(selector), SecretBrowserFillError);
   }
+});
+
+test("parallel Secret Browser preflights share one cold launch per profile", { timeout: 15_000 }, async (t) => {
+  const profileDirectory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "trelio-secret-launch-")));
+  const sockets = new Set();
+  const server = createServer();
+  server.on("upgrade", (request, socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    const accept = createHash("sha1")
+      .update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    // The stub only publishes Chrome's loopback handshake. The two
+    // preflights attach independent controllers without opening a website.
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(profileDirectory, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  let launches = 0;
+  const stalePort = "closed browser's old endpoint";
+  let observedPortBeforeLaunch;
+  const activePortPath = path.join(profileDirectory, "DevToolsActivePort");
+  const options = {
+    targetUrl,
+    targetOrigin: context.targetOrigin,
+    targetUrlSha256: context.targetUrlSha256,
+    fieldSelector: "#password",
+    profileDirectory,
+    ensurePrivateDirectory,
+    resolveBrowserExecutable: async () => "/synthetic/chrome",
+    launchBrowser: async () => {
+      launches++;
+      observedPortBeforeLaunch = await fs.readFile(activePortPath, "utf8").catch((error) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      // Both workers can reach the cold path before Chrome publishes the
+      // port. A lock scoped to a request or a lock released at spawn is too short.
+      await delay(250);
+      await fs.writeFile(activePortPath, `${server.address().port}\n/devtools/browser/mock-browser\n`);
+    },
+    prepareController: async () => ({ targetId: "test-target" }),
+  };
+  const sessions = await Promise.allSettled([prepareSecretBrowserFill(options), prepareSecretBrowserFill(options)]);
+  for (const session of sessions) {
+    if (session.status === "fulfilled") session.value.close();
+  }
+  for (const session of sessions) {
+    if (session.status === "rejected") throw session.reason;
+  }
+  assert.equal(launches, 1);
+  assert.equal(observedPortBeforeLaunch, null);
+
+  // A stale endpoint must survive until the newly launched Chrome replaces
+  // it. A failed handshake alone is equally consistent with a live browser.
+  await fs.writeFile(activePortPath, stalePort);
+  const restored = await prepareSecretBrowserFill(options);
+  restored.close();
+  assert.equal(launches, 2);
+  assert.equal(observedPortBeforeLaunch, stalePort);
 });
 
 test("a stalled Chrome fallback reports its pre-consume phase inside the ordinary MCP budget", async () => {

@@ -2073,6 +2073,10 @@ Exact legacy template bytes для распознавания при мигра�
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.
+  A local fixture that starts system Chrome directly closes its own browser
+  with DevTools `Browser.close` and waits for exit before deleting its temporary
+  profile. On macOS Chrome starts its code-sign clone cleanup during normal exit.
+  Use a forced stop only after a bounded graceful shutdown fails.
   Short-wait Workspace open fixtures observe terminal state through the
   original operation handle. Every poll keeps fresh native admission.
 - The Linux native browser gate normalizes official main/Azure/EC2 mirrorlist
@@ -2226,7 +2230,9 @@ Exact legacy template bytes для распознавания при мигра�
   `urlFragment` in the common Secret preflight and managed worker before
   any exact comparison or hash. Both materialized worker fixtures inject the
   same parser as the signed extension. Ordinary Chrome fallback also tests
-  a separately reported fragment after navigation commits. The same origin,
+  a separately reported fragment after navigation commits. Reuse the private
+  profile lock through DevTools readiness on cold start. A failed handshake
+  must not delete Chrome's endpoint file. The same origin,
   loader and stale-frame guards still apply. Site storage and credential
   destination stay separate. Test a real cross-origin redirect and stale
   document rejection after another navigation to the same URL. Negotiate the

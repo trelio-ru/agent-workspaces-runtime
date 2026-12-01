@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { trelioCallSignal, waitWithinTrelioCall } from "./trelio-hook-private-session.mjs";
 import { committedBrowserFrameUrl } from "./trelio-browser-policy.mjs";
-import { systemChromiumHeadlessUserAgentSwitch } from "./trelio-browser-session.mjs";
+import { systemChromiumHeadlessUserAgentSwitch, withBrowserAccountState } from "./trelio-browser-session.mjs";
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
 const DEFAULT_BROWSER_START_TIMEOUT_MS = 15_000;
@@ -362,7 +362,11 @@ const readProfileDevToolsEndpoint = async (profileDirectory) => {
   if (!metadata.isFile() || metadata.isSymbolicLink()) {
     throw new SecretBrowserFillError("DevToolsActivePort имеет небезопасный тип.", "browser_unavailable");
   }
-  return parseDevToolsEndpoint(await fs.readFile(activePortPath, "utf8"));
+  const contents = await fs.readFile(activePortPath, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  return contents === null ? null : parseDevToolsEndpoint(contents);
 };
 
 const tryConnectProfileDevTools = async (profileDirectory) => {
@@ -382,36 +386,47 @@ const acquireSecretBrowser = async ({
   const existingClient = await tryConnectProfileDevTools(profileDirectory);
   if (existingClient) return existingClient;
 
-  const activePortPath = path.join(profileDirectory, DEVTOOLS_ACTIVE_PORT_FILE);
-  const staleMetadata = await fs.lstat(activePortPath).catch((error) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  if (staleMetadata) {
-    if (!staleMetadata.isFile() || staleMetadata.isSymbolicLink()) {
-      throw new SecretBrowserFillError("DevToolsActivePort имеет небезопасный тип.", "browser_unavailable");
-    }
-    trelioCallSignal()?.throwIfAborted();
-    await fs.unlink(activePortPath);
-  }
-
-  const executable = await resolveBrowserExecutable();
   const signal = trelioCallSignal();
-  signal?.throwIfAborted();
-  const userAgentSwitch = headless ? await systemChromiumHeadlessUserAgentSwitch(executable, { signal }) : null;
-  signal?.throwIfAborted();
-  await launchBrowser({ executable, args: userAgentSwitch ? [userAgentSwitch, ...args] : args, headless });
+  let acquiredClient;
+  try {
+    return await withBrowserAccountState(profileDirectory, async () => {
+      // Grant workers are separate processes. Hold the profile's startup
+      // lock until the endpoint accepts connections, as spawn alone says
+      // nothing about whether Chrome has published DevToolsActivePort.
+      acquiredClient = await tryConnectProfileDevTools(profileDirectory);
+      if (acquiredClient) return acquiredClient;
 
-  const deadline = Date.now() + browserStartTimeoutMs;
-  while (Date.now() < deadline) {
-    const client = await tryConnectProfileDevTools(profileDirectory);
-    if (client) return client;
-    await wait(100);
+      // Chrome publishes its own endpoint on startup. A failed handshake
+      // does not prove that the file is stale: deleting it can break future
+      // attachment to a still-running browser.
+      const executable = await resolveBrowserExecutable();
+      signal?.throwIfAborted();
+      const userAgentSwitch = headless ? await systemChromiumHeadlessUserAgentSwitch(executable, { signal }) : null;
+      signal?.throwIfAborted();
+      await launchBrowser({ executable, args: userAgentSwitch ? [userAgentSwitch, ...args] : args, headless });
+
+      const deadline = Date.now() + browserStartTimeoutMs;
+      while (Date.now() < deadline) {
+        signal?.throwIfAborted();
+        acquiredClient = await tryConnectProfileDevTools(profileDirectory);
+        if (acquiredClient) return acquiredClient;
+        await wait(100);
+      }
+      throw new SecretBrowserFillError(
+        "Trelio Secret Browser не открыл локальный DevTools transport.",
+        "browser_unavailable",
+      );
+    }, { waitMs: browserStartTimeoutMs, signal });
+  } catch (error) {
+    acquiredClient?.close();
+    if (error?.code === "BROWSER_SESSION_STATE_BUSY") {
+      throw new SecretBrowserFillError(
+        "Trelio Secret Browser не завершил запуск выделенного профиля вовремя.",
+        "browser_unavailable",
+      );
+    }
+    throw error;
   }
-  throw new SecretBrowserFillError(
-    "Trelio Secret Browser не открыл локальный DevTools transport.",
-    "browser_unavailable",
-  );
 };
 
 // Код исполняется в отдельном isolated world DevTools. Он автоматически
