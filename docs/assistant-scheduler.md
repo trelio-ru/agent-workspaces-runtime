@@ -4561,7 +4561,11 @@ When the same owned tab and HTTPS origin instead show a unique empty password
 box and a unique native continuation, the closed `protected_password_ready`
 receipt carries the usual browser observation and that button point. The
 renderer validates this shape privately, including empty value, no visible OTP,
-and a same-form native button. It returns no page text or pixels. This
+and a same-form native button. Hidden copies of the password input may remain
+mounted. Only the sole visible input can be observed, and the isolated writer
+rechecks its visibility and empty value before filling. A second visible
+password input or a new-password form does not qualify. The receipt returns no
+page text or pixels. This
 continuation is tied to the acknowledged prior click's 60-second window.
 After a masked observation, the click response and a following screenshot
 can each spend up to five seconds checking only this same value-free form.

@@ -39,8 +39,13 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
           request.on('data', part => { body += part; });
           request.on('end', () => {
             received.push(new URLSearchParams(body).get('account') === value);
+            // Some sign-in pages keep an earlier input mounted but hidden
+            // while showing a single usable password field. The hidden copy
+            // must neither prevent observation nor receive the credential.
             response.end(`<!doctype html><title>Fixture</title><p>${value}</p>
-              <form method="post" action="/signed-in"><input type="password" name="password" aria-label="Password">
+              <form method="post" action="/signed-in">
+              <div hidden><input type="password" name="hidden-copy" value="untouched"></div>
+              <input type="password" name="password" aria-label="Password">
               <button type="submit" style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button></form>`);
           });
           return;
@@ -49,7 +54,8 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
           let body = '';
           request.on('data', part => { body += part; });
           request.on('end', () => {
-            received.push(new URLSearchParams(body).get('password') === passwordValue);
+            const fields = new URLSearchParams(body);
+            received.push(fields.get('password') === passwordValue && fields.get('hidden-copy') === 'untouched');
             response.end('<!doctype html><title>Fixture</title><p>VERIFIED AUTHENTICATED DOCUMENT</p>');
           });
           return;

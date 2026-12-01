@@ -1113,9 +1113,14 @@ export function installVisualAuthentication(definition, manualCompletion = null)
         // the account label, field value and arbitrary site content inside
         // this isolated document. A native password field and its singular
         // continuation are the only controls this receipt can identify.
-        const password = unique('input[type="password"]');
+        const passwordFields = document.querySelectorAll('input[type="password"]');
+        if (passwordFields.length > 64) { respond(null); return; }
+        // A framework may retain hidden fields from earlier views. Only the
+        // single visible field can earn the existing password observation.
+        const visibleFields = [...passwordFields].filter(visible);
+        const password = visibleFields.length === 1 ? visibleFields[0] : null;
         const ready = password instanceof HTMLInputElement && !password.disabled && !password.readOnly
-          && !password.value && document.querySelectorAll('input[type="password"]').length === 1
+          && !password.value && password.autocomplete !== 'new-password'
           && ![...document.querySelectorAll('input[autocomplete="one-time-code" i]')].some(visible);
         if (!ready) { respond(null); return; }
         const buttons = [...document.querySelectorAll('button,input[type="submit"]')];

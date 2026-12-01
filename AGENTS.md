@@ -845,6 +845,9 @@ publication tooling также остаются вне этого публичн
   Visible macOS retains windowless start.
   Protected automatic sign-in uses signed recipes and host-owned encrypted
   credentials, never model values; see [authentication](docs/visual-browser.md#protected-authentication).
+  A protected follow-up password observation selects one visible empty field,
+  even with hidden template inputs. Its private writer rechecks those same
+  conditions. General Secret selectors retain exact DOM uniqueness.
   Missing API support is a runtime capability gap, not a ban on automatic login.
   Signed setup guidance uses `trelio.protected-browser-auth-setup/v1` and the
   common local-form renderer. Static paragraphs/approved-origin links never

@@ -421,6 +421,7 @@ const installSecretBrowserController = (
   submitSelector,
   expectedUrl,
   allowFollowingClick = false,
+  observedPassword = false,
 ) => {
   // A later step can reuse the same URL/document/isolated world (SPA login).
   // Replace the completed controller rather than retaining its old targets.
@@ -461,10 +462,23 @@ const installSecretBrowserController = (
       && style.visibility !== "hidden";
   };
 
+  const fieldSelectorMatches = (selector) => {
+    const matches = document.querySelectorAll(selector);
+    if (!observedPassword || selector !== 'input[type="password"]' || matches.length > 64) return matches;
+    // The managed browser proved a single visible, empty password field.
+    // Reproduce that selection in the isolated writer instead of filling
+    // hidden template inputs. General selectors still require one DOM match.
+    return [...matches].filter(element => {
+      if (!isVisible(element) || element.closest('[hidden],[inert]')) return false;
+      const style = getComputedStyle(element);
+      return style.visibility === 'visible' && style.opacity !== '0';
+    });
+  };
+
   const resolveUnique = (selector, invalidReason = "field_selector_invalid") => {
     let matches;
     try {
-      matches = document.querySelectorAll(selector);
+      matches = fieldSelectorMatches(selector);
     } catch {
       state.status = "failed";
       state.reasonCode = invalidReason;
@@ -549,7 +563,8 @@ const installSecretBrowserController = (
       const target = mapping.nativeTarget ?? resolveUnique(mapping.selector);
       if (target === undefined || target === null) return;
       if (mapping.nativeTarget && target.ownerDocument !== document
-        || !isSupportedField(target) || !isVisible(target)) return;
+        || !isSupportedField(target) || !isVisible(target)
+        || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')) return;
       if (targets.some((mapping) => mapping.target === target)) {
         state.status = "failed";
         state.reasonCode = "field_ambiguous";
@@ -580,7 +595,7 @@ const installSecretBrowserController = (
     // A browser-selected accessibility node has no model-authored CSS
     // fallback. Once bound, replacement cannot inherit the checkout.
     ? nativeTarget.ownerDocument === document && nativeTarget.isConnected ? [nativeTarget] : []
-    : document.querySelectorAll(selector);
+    : fieldSelectorMatches(selector);
 
   globalThis.__trelioSecretBrowserApply = (rawValues) => {
     try {
@@ -610,6 +625,7 @@ const installSecretBrowserController = (
           || matches[0] !== target
           || !isSupportedField(target)
           || !isVisible(target)
+          || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')
         ) {
           throw new Error("field_changed");
         }
@@ -758,8 +774,9 @@ export const createSecretBrowserControllerExpression = (
   targetUrl,
   activationSelector,
   allowFollowingClick = false,
+  observedPassword = false,
 ) => (
-  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick})`
+  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword})`
 );
 
 const targetOriginFromUrl = (rawUrl) => {
@@ -870,6 +887,7 @@ const createControllerWorld = async ({
   submitSelector,
   targetUrl,
   allowAccessibilityObjects = false,
+  observedPassword = false,
 }) => {
   const { frameTree } = await client.request("Page.getFrameTree", {}, sessionId);
   const frameId = frameTree?.frame?.id;
@@ -919,6 +937,7 @@ const createControllerWorld = async ({
       targetUrl,
       activationSelector,
       allowAccessibilityObjects,
+      observedPassword,
     ),
     returnByValue: true,
   }, sessionId);
@@ -1065,14 +1084,14 @@ export const prepareSecretBrowserControllerViaDevTools = async ({
  * another browser. The private adapter owns the tab, target and deadline.
  */
 export const prepareSecretBrowserControllerForExistingTab = ({
-  client, targetId, sessionId, targetUrl, steps, fillTimeoutMs,
+  client, targetId, sessionId, targetUrl, steps, fillTimeoutMs, observedPassword = false,
 }) => prepareBoundSecretBrowserController({
-  client, targetId, sessionId, targetUrl, steps, fillTimeoutMs,
+  client, targetId, sessionId, targetUrl, steps, fillTimeoutMs, observedPassword,
   observePostSubmit: observeSecretBrowserPostSubmit, existingTab: true,
 });
 
 const prepareBoundSecretBrowserController = async ({
-  client, targetId, sessionId, targetUrl, steps, fillTimeoutMs, observePostSubmit, existingTab = false,
+  client, targetId, sessionId, targetUrl, steps, fillTimeoutMs, observePostSubmit, existingTab = false, observedPassword = false,
 }) => {
   const prepareStep = async (stepIndex, deadline) => {
     const step = steps[stepIndex];
@@ -1126,6 +1145,7 @@ const prepareBoundSecretBrowserController = async ({
           activationSelector: activationCompleted ? undefined : step.activationSelector,
           submitSelector: step.submitSelector,
           allowAccessibilityObjects: existingTab,
+          observedPassword,
           // TargetInfo may preserve a different textual URL spelling than
           // location.href. Its normalized form was already checked against
           // the grant hash above, so compare the controller to that form.

@@ -535,6 +535,9 @@ export class ExtensionVisualBrowser {
           current.controller = await prepareSecretBrowserControllerForExistingTab({
             client, targetId: 'managed-tab', sessionId: 'managed-tab', steps: binding.browserSteps,
             fillTimeoutMs: Math.max(1, expiry - Date.now()),
+            // Only the private worker can attest to the value-free password
+            // observation above. An ordinary grant retains exact CSS uniqueness.
+            observedPassword: bound.protectedPassword === true,
           });
           return { state: 'ready', handle };
         } catch (error) {
