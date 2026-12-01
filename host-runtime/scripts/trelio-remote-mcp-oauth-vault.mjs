@@ -106,11 +106,13 @@ export const createRemoteMcpOAuthVault = ({
   if (!credentialFile) throw new TypeError("OAuth credentialFile is required.");
   const file = path.join(path.dirname(credentialFile), "oauth-session.json");
 
-  const read = async (origin, resolved, { signal } = {}) => {
+  const read = async (origin, resolved, { signal, onStage } = {}) => {
     const account = remoteMcpOAuthSessionAccount(origin, resolved, namespace, nativeClient);
     let serialized = null;
     if (platform === "darwin") {
-      serialized = await keychain.read(KEYCHAIN_SERVICE, account, { signal });
+      serialized = await keychain.read(KEYCHAIN_SERVICE, account, {
+        signal, onStage, sharePreparation: nativeClient === "codex",
+      });
     } else if (platform === "win32") {
       const stored = await readPrivateJsonFile(file);
       if (stored?.account === account && typeof stored.ciphertext === "string") {

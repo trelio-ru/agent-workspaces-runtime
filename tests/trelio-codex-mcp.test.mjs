@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
 import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
   RemoteMcpHostError, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
-import { MacosKeychainHelperError, TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { createMacosBridgeKeychainPreparation, MacosKeychainHelperError, TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { createRemoteMcpOAuthVault } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
 import { RemoteMcpOAuthError } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
 import {
   cleanNativeRuntimeToolArguments, observeCodexMcpTurn, prepareCodexMcpToolArguments,
@@ -480,6 +483,88 @@ test("Keychain preparation timeouts keep Codex recovery available without openin
     blocked = false;
     assert.equal(readResult(await retry()).catalogStatus, "ready");
     assert.deepEqual(dispatched, ["initialize", "notifications/initialized", "tools/list"]);
+  }
+});
+
+test("Codex first sign-in joins the same cold Keychain build after its initial catalogue expires", {
+  skip: process.platform !== "darwin",
+  timeout: 10_000,
+}, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-codex-keychain-build-"));
+  const compilerStarted = Promise.withResolvers(), completeBuild = Promise.withResolvers();
+  const catalogueWaiting = Promise.withResolvers(), connectWaiting = Promise.withResolvers();
+  let compiles = 0, waits = 0, keychainReads = 0, oauthStarts = 0, saved = null;
+  const prepare = createMacosBridgeKeychainPreparation({ cacheDirectory, compile: async (_source, output) => {
+    compiles++;
+    compilerStarted.resolve();
+    await completeBuild.promise;
+    await writeFile(output, "fixture executable");
+  } });
+  const vault = createRemoteMcpOAuthVault({
+    platform: "darwin", credentialFile: path.join(cacheDirectory, "credential.json"), nativeClient: "codex",
+    keychain: {
+      read: async (_service, _account, { signal, sharePreparation, onStage }) => {
+        assert.equal(sharePreparation, true);
+        onStage?.("keychain_preparation");
+        const executable = prepare(signal);
+        if (++waits === 2) catalogueWaiting.resolve();
+        if (waits === 3) connectWaiting.resolve();
+        await executable;
+        keychainReads++;
+        return saved;
+      },
+      write: async (_service, _account, serialized) => { saved = serialized; },
+    },
+  });
+  const handler = createCodexUnifiedMcpHandler({ local: async () => null,
+    connect: (_caps, recovery) => createHarnessConnection({
+      nativeClient: "codex", ...recovery, vault,
+      httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
+      connectOAuth: async () => {
+        oauthStarts++;
+        return { issuer: "https://trelio.ru", clientId: "fixture-client",
+          accessToken: "fixture-grant", expiresAt: Date.now() + 60_000 };
+      },
+      httpRequest: async ({ payload }) => retryFixtureResult(payload, "fixture-session",
+        payload.method === "initialize" ? { protocolVersion: "2025-03-26" }
+          : payload.method === "tools/list" ? { tools: [{ name: "list_companies" }] } : {}),
+    }),
+  });
+  const requests = [];
+  try {
+    const probe = new AbortController();
+    requests.push(handler(frame("initialize"), { clientInfo, signal: probe.signal }));
+    await compilerStarted.promise;
+    // The short initialize probe exits while the one compiler still owns its
+    // claim. It cannot reach the credential store after losing its signal.
+    probe.abort();
+    assert.ok((await requests[0]).result);
+
+    requests.push(handler(frame("tools/list")));
+    await catalogueWaiting.promise;
+    t.mock.timers.tick(25_000);
+    const listing = await requests[1];
+    assert.equal(listing.result._meta["trelio/catalogReason"], "TRELIO_CODEX_CATALOG_TIMEOUT");
+    assert.equal(listing.result._meta["trelio/catalogTiming"].stage, "keychain_preparation");
+    assert.ok(listing.result.tools.some(tool => tool.name === "trelio_connect"));
+
+    requests.push(handler(frame("tools/call", { name: "trelio_connect" })));
+    await connectWaiting.promise;
+    assert.equal(compiles, 1);
+    assert.equal(keychainReads, 0);
+    assert.equal(oauthStarts, 0);
+
+    completeBuild.resolve();
+    assert.equal(readResult(await requests[2]).connected, true);
+    assert.equal(compiles, 1);
+    assert.equal(oauthStarts, 1);
+    assert.ok((await handler(frame("tools/list"))).result.tools.some(tool => tool.name === "list_companies"));
+  } finally {
+    completeBuild.resolve();
+    await Promise.allSettled(requests);
+    await handler.close();
+    await rm(cacheDirectory, { recursive: true, force: true });
   }
 });
 

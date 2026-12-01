@@ -535,8 +535,9 @@ export const withTrelioCallBudget = async (operation, {
   }
 };
 
-/** Only an already registered background finish may outlive its short poll.
- * This detaches the WAIT budget, not ACL, Run locks or the child's HTTP limits.
+/** Registered background work can outlive a short wait. Its own deadline
+ * and operation-specific safeguards still apply. A caller that detaches a
+ * compiler must keep the actual credential operation inside the call budget.
  */
 export const outsideTrelioCallBudget = (operation) => calls.run(undefined, operation);
 

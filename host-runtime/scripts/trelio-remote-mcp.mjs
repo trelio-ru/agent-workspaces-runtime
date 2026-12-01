@@ -8361,7 +8361,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
       throwIfAborted(signal);
       onStage?.("credential_store");
-      const current = await store.read(ORIGIN, identity, { signal });
+      const current = await store.read(ORIGIN, identity, { signal, onStage });
       throwIfAborted(signal);
       if (!current || current.expiresAt <= Date.now()) throw fail(publicProfile?.authRequired ?? "TRELIO_HARNESS_AUTH_REQUIRED",
         "Подключите Trelio инструментом trelio_connect. Вход выполняется только в браузере.");

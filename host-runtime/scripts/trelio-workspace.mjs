@@ -151,7 +151,7 @@ import {
 
 import {
   assertRuntimeHookBudget, scopedPrivateAclWorker, createPrivateAclWorker, withPrivateProcessSession, windowsPrivateWorkerOptions,
-  TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, trelioCallSignal, waitWithinTrelioCall, withTrelioCallBudget,
+  TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, outsideTrelioCallBudget, trelioCallSignal, waitWithinTrelioCall, withTrelioCallBudget,
   isTransientConnectionCode, isTransientGatewayStatus, withSafeTransportRetries,
   withHttpTimeoutEvidence, withTrelioCallPhase,
 } from "./trelio-hook-private-session.mjs";
@@ -2166,7 +2166,8 @@ const assertMacosKeychainHelperFile = async (filePath, expectedMode) => {
   }
 };
 
-const MACOS_KEYCHAIN_PREPARATION_MS = 15_000;
+const MACOS_KEYCHAIN_PREPARATION_MS = 90_000;
+const MACOS_COMMAND_LINE_TOOLS_DIRECTORY = "/Library/Developer/CommandLineTools";
 
 const keychainCompilationTimeout = () => new MacosKeychainHelperError(
   "Истекло время сборки macOS Keychain helper.", "MACOS_KEYCHAIN_COMPILATION_TIMEOUT",
@@ -2200,18 +2201,19 @@ const compileMacosBridgeKeychainHelper = async (sourceFile, outputFile, cwd, dea
     });
   };
   try {
-    await compile("/usr/bin/swiftc", ["-O"]);
+    // xcrun may rank an orphaned, newer SDK above the one paired with the
+    // installed Command Line Tools compiler. Prefer Apple's fixed pair. It
+    // also works independently of the active Xcode and its licence state.
+    await compile(
+      path.join(MACOS_COMMAND_LINE_TOOLS_DIRECTORY, "usr", "bin", "swiftc"),
+      ["-O", "-sdk", path.join(MACOS_COMMAND_LINE_TOOLS_DIRECTORY, "SDKs", "MacOSX.sdk")],
+    );
   } catch (error) {
     signal?.throwIfAborted();
     if (error instanceof MacosKeychainHelperError) throw error;
-    // Full Xcode can temporarily block /usr/bin/swiftc while waiting for a
-    // licence. The separately installed Apple Command Line Tools remain a
-    // valid fixed-path compiler and SDK; never fall back to PATH/Homebrew.
-    const commandLineTools = "/Library/Developer/CommandLineTools";
-    await compile(
-      path.join(commandLineTools, "usr", "bin", "swiftc"),
-      ["-O", "-sdk", path.join(commandLineTools, "SDKs", "MacOSX.sdk")],
-    ).catch(error => {
+    // A Mac can have full Xcode without standalone Command Line Tools.
+    // Only the system wrapper may select that alternate toolchain.
+    await compile("/usr/bin/swiftc", ["-O"]).catch(error => {
       signal?.throwIfAborted();
       if (error instanceof MacosKeychainHelperError) throw error;
       throw new Error(
@@ -2389,14 +2391,49 @@ export const resolveMacosBridgeKeychainHelper = async ({
   }
 };
 
-const executeMacosBridgeKeychainHelper = async (requestPayload, signal) => {
+export const createMacosBridgeKeychainPreparation = (buildOptions) => {
+  let preparation;
+  return async signal => {
+    signal?.throwIfAborted();
+    // The short Codex initialize/list budgets only bound their wait. The
+    // shared job compiles public source and publishes a verified executable.
+    // It never receives a vault request or its credentials. The existing
+    // build deadline and on-disk lock still bound work across processes.
+    preparation ??= outsideTrelioCallBudget(() => resolveMacosBridgeKeychainHelper(buildOptions))
+      .finally(() => { preparation = undefined; });
+    if (!signal) return preparation;
+
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      const executable = await Promise.race([preparation, aborted]);
+      signal.throwIfAborted();
+      return executable;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  };
+};
+
+const prepareMacosKeychainForCodex = createMacosBridgeKeychainPreparation();
+
+const executeMacosBridgeKeychainHelper = async (requestPayload, { signal, sharePreparation, onStage } = {}) => {
   const preparationSignal = trelioCallSignal(signal);
-  const executable = await resolveMacosBridgeKeychainHelper({ signal: preparationSignal }).catch(error => {
+  onStage?.("keychain_preparation");
+  const preparation = sharePreparation ? prepareMacosKeychainForCodex(preparationSignal)
+    : resolveMacosBridgeKeychainHelper({ signal: preparationSignal });
+  const executable = await preparation.catch(error => {
     preparationSignal?.throwIfAborted();
     if (error instanceof MacosKeychainHelperError) throw error;
     throw new MacosKeychainHelperError(error.message, "MACOS_KEYCHAIN_PREPARATION_FAILED", { cause: error });
   });
-  preparationSignal?.throwIfAborted();
+  // A cancelled reader must not dispatch the vault operation even if the
+  // shared executable became ready at the same time.
+  trelioCallSignal(signal)?.throwIfAborted();
+  onStage?.("credential_store");
   return new Promise((resolve, reject) => {
     const child = spawn(executable, [], {
       shell: false,
@@ -2500,7 +2537,7 @@ const executeMacosBridgeKeychainHelper = async (requestPayload, signal) => {
   });
 };
 
-const readMacosBridgeSessionToken = async (service, origin, { signal } = {}) => {
+const readMacosBridgeSessionToken = async (service, origin, options) => {
   const response = await executeMacosBridgeKeychainHelper({
     operation: "get",
     service,
@@ -2508,7 +2545,7 @@ const readMacosBridgeSessionToken = async (service, origin, { signal } = {}) => 
     ...(MACOS_BRIDGE_KEYCHAIN_TEST_PATH
       ? { keychainPath: MACOS_BRIDGE_KEYCHAIN_TEST_PATH }
       : {}),
-  }, signal);
+  }, options);
   if (response?.status === "not_found") return null;
   if (response?.status !== "ready" || typeof response.value !== "string") {
     throw new Error("macOS Keychain helper не подтвердил bridge device-session.");
