@@ -365,7 +365,8 @@ publication tooling также остаются вне этого публичн
   A genuine answered owner question can wake its task after a fully verified interrupted scheduled review. Match the existing notification, retired writer, entire native turn and clean accepted base in the [inbox contract](docs/assistant-inbox.md#owner-answer-after-a-retired-scheduled-pass-schema-v36).
   A separately admitted scheduled review may carry the checkpointed own WORK into its own fresh Run through the [fixed file command](docs/assistant-inbox.md#carry-forward-work). Verify both immutable blobs and preserve divergent destination edits.
   Bind a stopped ordinary answer's file evidence to the exact latest native
-  checkpoint and complete replacement chain. Observing it grants no new pass.
+  checkpoint and complete replacement chain. The due successor uses the same
+  restricted profile and rechecks the source under the owned writer.
   Prepare its own Run without any historical Run ID, then open and read its pinned authority before copying. A same-pass continuation reuses its destination Run when present.
   Open this successor in its deterministic parallel checkout, including beside an expired source. Keep the original checkout and its registry entry.
   SQLite v34 records one start marker before dispatch and settles the same

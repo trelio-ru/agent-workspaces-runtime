@@ -257,6 +257,10 @@ Compare the complete native history against the checkpoint and verify the
 chain of WORK replacements. A later uncheckpointed edit fails this observation.
 Historical Workspace reads do not attest new bytes. Keep this file evidence
 separate from any external-effect verification or permission to schedule.
+The same calendar profile may carry this draft after native admission of
+the due slot. The journal requires one original, acknowledged owner notice
+and never attaches that notice to the successor. Repeat the source history
+check under the owned writer before the successor starts.
 
 When a later scheduled pass has accepted that carry, settling the old fence
 still requires both native turns to prove that the original and its inspection

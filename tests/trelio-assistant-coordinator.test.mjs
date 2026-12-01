@@ -5728,6 +5728,108 @@ test(`a closed owner-answer writer releases the device while both task outcomes 
   }finally{await coordinator.close();}
 });
 
+for(const changedHistory of [false,true])
+test(`a due slot carries a stopped ordinary owner answer only while its native checkpoint agrees (${changedHistory?'changed':'same'})`,async t=>{
+  const f=fixture(t),inbox=createAssistantInbox({database:f.database,now:f.options.now});
+  const {client,native,passHost}=f.options;
+  f.authority.workMode='task';
+  await f.coordinator.pollOnce();await f.coordinator.workOnce();
+  const plan=f.coordinator.status()[0],questionId=randomUUID(),notificationId=randomUUID();
+  f.events.push({id:notificationId,revision:'ordinary-answer',taskId:f.taskId,wake:true,ownerQuestionId:questionId});
+  f.advance(300_001);await f.coordinator.pollOnce();
+  assert.ok(f.options.now()<plan.nextRunAt);
+  f.failNative(true);
+  await assert.rejects(f.coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
+  const original=f.activePass(),{deliveryId}=original;
+  assert.ok(deliveryId);
+  f.deliveries.delete(deliveryId);
+  f.advance(21*60_000);f.passes.get(deliveryId).state='closed';
+  const retirement={...original,state:'retired',leaseRevision:0,receiptId:randomUUID()};
+  inbox.recordRetiredTaskWriter(original,retirement);inbox.releaseRetiredTaskWriter(deliveryId,retirement);
+  await passHost.releasePass(retirement);
+  inbox.startRetiredTaskInspection(deliveryId,retirement);
+  f.failNative(false);
+  assert.deepEqual(inbox.ordinaryAnswerSource(deliveryId),{questionId,notificationId});
+  assert.deepEqual(inbox.pendingReconciliationTasks().map(row=>row.deliveryId),[deliveryId]);
+
+  const draft={workspaceId:randomUUID(),runId:randomUUID(),checkpointId:randomUUID(),draftHead:'b'.repeat(40)};
+  const {draftHead,...anchor}=draft,baseHead='a'.repeat(40),previousReceiptId=randomUUID(),sourceTurnId=randomUUID();
+  const basis={receiptId:previousReceiptId,workspaceId:draft.workspaceId,workspaceHead:baseHead};
+  const selected={sourceMarkerId:deliveryId,sourceTurnId,previousReceiptId,dueAt:plan.nextRunAt,...draft};
+  const material={sourceTurnId,...draft,path:`assistants/${f.identity.assistantId}/WORK.md`,beforeSha256:'a'.repeat(64),afterSha256:'b'.repeat(64)};
+  let claims=0,starts=0,observations=0,authenticAnswer=false;
+  const begin=client.beginTaskPass, readNative=native.readDelivery,readOutcome=client.readBusinessOutcome;
+  const retiredReconcile={passId:original.passId,expectedLeaseRevision:0,writerRetirementReceiptId:retirement.receiptId};
+  const retiredScheduled={writerRetirementReceiptId:retirement.receiptId,dueAt:plan.nextRunAt};
+  passHost.releaseRetiredTaskPass=value=>passHost.releasePass(value);
+  native.readWriterReleased=async()=>true;
+  client.readBusinessOutcome=input=>input.deliveryId===deliveryId?{schemaVersion:1,state:'pending'}:readOutcome(input);
+  client.readTaskRecoveryContext=async input=>{
+    assert.deepEqual(input.writerRetirement,retirement);
+    if(input.scheduled){
+      assert.deepEqual(input.scheduled,selected);
+      return {scheduled:{eligible:true,baseHead}};
+    }
+    if(input.ordinaryDraft){
+      assert.equal(input.notificationId,notificationId);
+      assert.deepEqual(input.review,{workspaceId:draft.workspaceId,acceptedHead:baseHead,
+        pendingOwnerCheck:{questionId,priorReceiptId:previousReceiptId,sourceMarkerId:deliveryId,sourceTurnId}});
+      return {ordinaryDraft:authenticAnswer?draft:null};
+    }
+    return {materialBasis:basis,draftEvidence:{intermediateDraft:draft,
+      localDraft:{...anchor,baseHead,anchorHead:draftHead},portableFinish:null}};
+  };
+  native.readDelivery=(thread,id,options)=>{
+    if(!options?.scheduledCheckpoint)return readNative(thread,id,options);
+    assert.equal(thread,original.threadId);assert.equal(id,deliveryId);
+    assert.equal(options.scheduledCheckpoint.questionId,questionId);
+    assert.deepEqual(options.scheduledCheckpoint.ordinaryDraft,draft);
+    observations++;
+    if(changedHistory&&observations===3)return {state:'checkpoint_observed',material:{...material,sourceTurnId:randomUUID()}};
+    return {state:'checkpoint_observed',material};
+  };
+  client.beginTaskPass=async input=>{
+    claims++;
+    assert.notEqual(input.deliveryId,deliveryId);
+    assert.equal(input.notificationId,undefined);
+    assert.deepEqual(input.retiredScheduled,{...retiredReconcile,review:selected});
+    return Object.assign(await begin(input),{retiredReconcile,retiredScheduled,startState:'created'});
+  };
+  native.run=async(input,options)=>{
+    assert.equal(input.taskContext.scheduled,true);
+    assert.equal(input.taskContext.ownerQuestionIds,undefined);
+    assert.equal(options.scheduledMaterial,'carry');
+    await options.beforeInvocation(options.signal);
+    starts++;
+    options.startInvocation();
+    assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:selected,baseHead,path:material.path,
+      beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
+    const result={state:'completed',receipt:`codex:${input.threadId}:${randomUUID()}`};
+    f.deliveries.set(input.deliveryId,result);
+    return result;
+  };
+  await f.coordinator.close();const coordinator=createAssistantCoordinator(f.options);
+  try{
+    f.advance(Math.max(0,plan.nextRunAt-f.options.now()));
+    await coordinator.workOnce();
+    assert.equal(claims,0,'a frozen file without the exact native owner event cannot start work');
+    authenticAnswer=true;
+    if(changedHistory){
+      await assert.rejects(coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
+      assert.equal(claims,1);assert.equal(starts,0);assert.equal(observations,3);
+      assert.equal(inbox.readDelivery(f.activePass().deliveryId).nativeStarted,false);
+      assert.equal(coordinator.status()[0].nextRunAt,plan.nextRunAt);
+      return;
+    }
+    assert.equal((await coordinator.workOnce()).state,'completed');
+    assert.equal(claims,1);assert.equal(starts,1);assert.equal(observations,3);
+    assert.equal(inbox.readDelivery(deliveryId).state,'uncertain');
+    assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events WHERE event_id=?').get(notificationId).processed,0);
+    assert.equal(f.activePass(),null);
+    assert.ok(coordinator.status()[0].nextRunAt>plan.nextRunAt);
+  }finally{await coordinator.close();}
+});
+
 for(const mode of ['carry','interrupted','settled','lost_settlement','unknown_effect'])
 test(`the due calendar after a stopped owner answer uses its frozen file and leaves the device available (${mode})`,async t=>{
   const interrupt=mode==='interrupted';

@@ -1280,6 +1280,26 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
   // the same still-pending answer available to the restricted path.
   const establishedAnswer=`EXISTS(SELECT 1 FROM assistant_retired_answer_deliveries a JOIN assistant_inbox_deliveries n
     ON n.delivery_id=a.delivery_id WHERE a.original_id=d.delivery_id AND NOT (${deferredAnswer}))`;
+  // The original answer remains attached to its own interrupted delivery.
+  // Select only a sole native wake for the same task/source. An external
+  // event, an added notice or a successor cannot substitute for that answer.
+  const ordinaryAnswerDelivery=`d.kind='task' AND d.scheduled=0 AND d.native_started=1
+    AND NOT EXISTS(SELECT 1 FROM assistant_retired_answer_deliveries a WHERE a.delivery_id=d.delivery_id)
+    AND (SELECT count(*) FROM assistant_inbox_delivery_events de WHERE de.delivery_id=d.delivery_id)=1
+    AND EXISTS(SELECT 1 FROM assistant_inbox_delivery_events de
+      JOIN assistant_inbox_events e ON e.event_key=de.event_key
+      JOIN assistant_inbox_sources s ON s.source_key=d.source_key
+      WHERE de.delivery_id=d.delivery_id AND e.source_key=d.source_key AND e.task_id=d.task_id
+        AND e.original_task_id=d.task_id AND e.dispatch_source_key IS NULL AND e.conversation_key IS NULL
+        AND e.owner_question_id IS NOT NULL AND e.wake=1 AND e.acked=1
+        AND json_extract(s.scope_json,'$.provider')='trelio')`;
+  const ordinaryAnswerSource=id=>{
+    const row=get(`SELECT e.event_id,e.owner_question_id FROM assistant_inbox_deliveries d
+      JOIN assistant_inbox_delivery_events de ON de.delivery_id=d.delivery_id
+      JOIN assistant_inbox_events e ON e.event_key=de.event_key
+      WHERE d.delivery_id=? AND ${ordinaryAnswerDelivery}`,id);
+    return row?{notificationId:uuid(row.event_id),questionId:uuid(row.owner_question_id)}:null;
+  };
   const hasActiveDelivery=()=>get(`SELECT 1 FROM assistant_inbox_deliveries d WHERE d.state IN ('leased','started','uncertain')
     AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1) LIMIT 1`);
   const taskProvisionRecovery = row => {
@@ -2950,9 +2970,13 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       return all(`SELECT w.delivery_id FROM assistant_retired_task_writers w
         JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
         WHERE w.released=1 AND w.read_only_settlement_receipt_id IS NULL AND d.state='uncertain' AND (d.scheduled=1 OR EXISTS
-          (SELECT 1 FROM assistant_retired_answer_deliveries a WHERE a.delivery_id=d.delivery_id AND d.native_started=1 AND a.draft_basis_json IS NOT NULL))
+          (SELECT 1 FROM assistant_retired_answer_deliveries a WHERE a.delivery_id=d.delivery_id AND d.native_started=1 AND a.draft_basis_json IS NOT NULL)
+          OR (${ordinaryAnswerDelivery}))
           AND NOT ${establishedAnswer} AND NOT EXISTS(SELECT 1 FROM assistant_reconciliation_deliveries h WHERE h.delivery_id=d.delivery_id)
         ORDER BY d.expires_at,w.delivery_id`).map(row=>this.readDelivery(row.delivery_id));
+    },
+    ordinaryAnswerSource(id){
+      return ordinaryAnswerSource(uuid(id));
     },
     pendingEmptyReconciliations(id=null){
       // Take only the first scheduled successor with both writers released
@@ -3026,10 +3050,11 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       const material=link.scheduled_material_json===null?null:JSON.parse(link.scheduled_material_json);
       if(material){
         const source=this.readRetiredAnswer(link.original_id);
-        if(!source||event||original.scheduled||!original.native_started||material.review.sourceMarkerId!==original.delivery_id
-          ||source.request.review.pendingOwnerCheck.priorReceiptId!==material.review.previousReceiptId
-          ||material.review.workspaceId!==source.localDraft?.workspaceId||material.review.runId!==source.localDraft.runId
-          ||!link.previous_receipt_id&&material.baseHead!==source.localDraft.baseHead)
+        if(event||original.scheduled||!original.native_started||material.review.sourceMarkerId!==original.delivery_id
+          ||(source?source.request.review.pendingOwnerCheck.priorReceiptId!==material.review.previousReceiptId
+            ||material.review.workspaceId!==source.localDraft?.workspaceId||material.review.runId!==source.localDraft.runId
+            ||!link.previous_receipt_id&&material.baseHead!==source.localDraft.baseHead
+            :!ordinaryAnswerSource(original.delivery_id)))
           fail('ASSISTANT_INBOX_CONFLICT');
         validateAssistantScheduledMaterial(material,receipt.assistantId);
       }else if(!original.scheduled)fail('ASSISTANT_INBOX_CONFLICT');
@@ -3082,10 +3107,11 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if(scheduledMaterial){
           const source=this.readRetiredAnswer(id);
           validateAssistantScheduledMaterial(scheduledMaterial,retired.receipt.assistantId);
-          if(!source||!original.native_started||ownerWake||scheduledMaterial.review.sourceMarkerId!==id
-            ||source.request.review.pendingOwnerCheck.priorReceiptId!==scheduledMaterial.review.previousReceiptId
-            ||scheduledMaterial.review.workspaceId!==source.localDraft?.workspaceId
-            ||scheduledMaterial.review.runId!==source.localDraft.runId||previousReceiptId===null&&scheduledMaterial.baseHead!==source.localDraft.baseHead)
+          if(!original.native_started||ownerWake||scheduledMaterial.review.sourceMarkerId!==id
+            ||(source?source.request.review.pendingOwnerCheck.priorReceiptId!==scheduledMaterial.review.previousReceiptId
+              ||scheduledMaterial.review.workspaceId!==source.localDraft?.workspaceId||scheduledMaterial.review.runId!==source.localDraft.runId
+              ||previousReceiptId===null&&scheduledMaterial.baseHead!==source.localDraft.baseHead
+              :!ordinaryAnswerSource(id)))
             fail('ASSISTANT_INBOX_CONFLICT');
         }
         const last=get(`SELECT d.delivery_id,d.state,d.external_receipt,h.previous_receipt_id,h.notification_id,h.scheduled_material_json FROM assistant_reconciliation_deliveries h

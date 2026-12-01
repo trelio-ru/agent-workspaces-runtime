@@ -2433,14 +2433,40 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     }
     return null;
   };
+  const checkpointSelection=(receipt,questionId,checkpoint,ordinary=false)=>({
+    assistantId:receipt.assistantId,taskPass:{companyId:receipt.companyId,taskId:receipt.taskId,passId:receipt.passId},
+    questionId,workspaceId:checkpoint.workspaceId,runId:checkpoint.runId,retirementReceiptId:receipt.receiptId,
+    ...(ordinary?{ordinaryDraft:{workspaceId:checkpoint.workspaceId,runId:checkpoint.runId,
+      checkpointId:checkpoint.checkpointId,draftHead:checkpoint.draftHead}}:{}),
+  });
+  const observeOrdinaryCheckpoint=async(receipt,answer,signal)=>{
+    const input={...receipt,expectedLeaseRevision:receipt.leaseRevision,writerRetirement:receipt};
+    const context=await client.readTaskRecoveryContext(input,signal);
+    const basis=context?.materialBasis,draft=context?.draftEvidence?.intermediateDraft;
+    if(!basis||!draft||context.draftEvidence.localDraft?.baseHead!==basis.workspaceHead||draft.workspaceId!==basis.workspaceId)return null;
+    const observation=await native.readDelivery(receipt.threadId,receipt.deliveryId,{signal,
+      scheduledCheckpoint:checkpointSelection(receipt,answer.questionId,draft,true)});
+    if(observation?.state!=='checkpoint_observed'||!uuid.test(observation.material?.sourceTurnId??''))return null;
+    const {sourceTurnId,workspaceId,runId,checkpointId,draftHead,path,beforeSha256,afterSha256}=observation.material;
+    if(!isDeepStrictEqual({workspaceId,runId,checkpointId,draftHead},draft))return null;
+    // The local native marker cannot certify the notification. Bind the exact
+    // original answer to the same immutable draft with the closed-pass reader.
+    const reviewed=await client.readTaskRecoveryContext({...input,notificationId:answer.notificationId,ordinaryDraft:true,
+      review:{workspaceId,acceptedHead:basis.workspaceHead,pendingOwnerCheck:{questionId:answer.questionId,
+        priorReceiptId:basis.receiptId,sourceMarkerId:receipt.deliveryId,sourceTurnId}}},signal);
+    if(!isDeepStrictEqual(reviewed?.ordinaryDraft,draft))return null;
+    return {review:{sourceMarkerId:receipt.deliveryId,sourceTurnId,workspaceId,runId,checkpointId,draftHead,
+      previousReceiptId:basis.receiptId},path,beforeSha256,afterSha256};
+  };
   const reconcileRetiredTask = async signal => {
     if(!passHost||typeof native.readWriterReleased!=='function'||typeof client.readTaskRecoveryContext!=='function')return null;
     for(const candidate of inbox.pendingReconciliationTasks()){
       signal.throwIfAborted();lease();
       const {scope,taskId,deliveryId}=candidate,plan=findSchedule(scope,taskId);
       const source=candidate.scheduled?null:inbox.readRetiredAnswer(deliveryId);
+      const ordinary=candidate.scheduled||source?null:inbox.ordinaryAnswerSource(deliveryId);
       const wake=inbox.reconciliationWake(deliveryId);
-      if(!candidate.scheduled&&(!source?.localDraft||wake))continue;
+      if(!candidate.scheduled&&(!(source?.localDraft||ordinary)||wake))continue;
       if(blockedCompanies.has(scope.companyId)||!plan)continue;
       const activeSchedule=plan.state==='active'&&Number.isSafeInteger(plan.nextRunAt);
       const due=activeSchedule&&plan.nextRunAt<=now();
@@ -2454,12 +2480,16 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       let job;
       try {
         let retained=null;
+        if(ordinary){
+          const material=inbox.firstScheduledMaterial(deliveryId)??await observeOrdinaryCheckpoint(receipt,ordinary,signal);
+          if(!material)continue;
+          retained={...material,review:{...material.review,dueAt:plan.nextRunAt}};
+        }
         if(source){
           retained=carried?.material??inbox.firstScheduledMaterial(deliveryId);
           if(!retained){
             const prior=source.request.review.pendingOwnerCheck;
-            const options={assistantId:identity.assistantId,taskPass:{companyId:receipt.companyId,taskId,passId:receipt.passId},
-              questionId:prior.questionId,workspaceId:source.localDraft.workspaceId,runId:source.localDraft.runId,retirementReceiptId:receipt.receiptId};
+            const options=checkpointSelection(receipt,prior.questionId,source.localDraft);
             const observation=await native.readDelivery(receipt.threadId,deliveryId,{signal,scheduledCheckpoint:options});
             if(observation?.state!=='checkpoint_observed')continue;
             const {sourceTurnId,workspaceId,runId,checkpointId,draftHead,path,beforeSha256,afterSha256}=observation.material;
@@ -3230,6 +3260,20 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
               ||!isDeepStrictEqual(current.retiredScheduled,calendarLink)||!isDeepStrictEqual(current.retiredReconcile,expectedPass.retiredReconcile)
               ||!samePass(await passHost.readActivePass())||!isDeepStrictEqual(inbox.readReconciliation(job.deliveryId),reconciliation)
               ||findSchedule(job.scope,job.taskId)?.nextRunAt!==calendarLink.dueAt)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
+            const ordinary=!reconciliation.previousReceiptId&&inbox.ordinaryAnswerSource(calendar.review.sourceMarkerId);
+            if(ordinary){
+              const {receipt}=inbox.readRetiredTaskWriter(calendar.review.sourceMarkerId);
+              const {sourceTurnId,workspaceId,runId,checkpointId,draftHead}=calendar.review;
+              const {path,beforeSha256,afterSha256}=reconciliation.scheduledMaterial;
+              // The owned writer may have taken time to acquire. An edited
+              // history or another real turn between preflight and launch
+              // must not serve as material for this new delivery.
+              const observed=await native.readDelivery(current.threadId,receipt.deliveryId,{signal:ownedSignal,
+                scheduledCheckpoint:checkpointSelection(receipt,ordinary.questionId,calendar.review,true)});
+              if(observed?.state!=='checkpoint_observed'||!isDeepStrictEqual(observed.material,
+                {sourceTurnId,workspaceId,runId,checkpointId,draftHead,path,beforeSha256,afterSha256}))
+                fail('ASSISTANT_PASS_REVIEW_REQUIRED');
+            }
             lease();ownedSignal.throwIfAborted();
           };
         }
