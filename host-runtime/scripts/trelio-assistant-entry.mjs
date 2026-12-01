@@ -4142,6 +4142,10 @@ const rejectLegacyAssistantTaskStorage=async(config,scope)=>{
 // The child retains a fixed operation budget; each request still has its
 // original, shorter private-session/native-admission clock.
 const ASSISTANT_WORKSPACE_MATERIALIZATION_MS=8*60_000;
+// Assistant deployments may grant a 20-minute Workspace lease. The human
+// manager waits 20 minutes for its first renewal, measured AFTER open returns.
+// Renew early enough to leave room for materialization and transient retries.
+const ASSISTANT_WORKSPACE_HEARTBEAT_MS=5*60_000;
 const assistantWorkspaceExecutionPlan = plan => ({prepared:true,scope:plan.scope,localAction:plan.localAction,
   ...(plan.encryptedInspection?{encryptedInspection:plan.encryptedInspection}:{}),
   ...(plan.encryptedLifecycle?{encryptedLifecycle:plan.encryptedLifecycle}:{})});
@@ -4155,7 +4159,10 @@ export const createAssistantWorkspaceExecutor = async ({runPlan=runAssistantWork
   if(!path.isAbsolute(config))fail('ASSISTANT_WORKSPACE_PLAN_INVALID');
   const plans=new Map();
   const finishes=createWorkspaceFinishOperations({...finishOptions,toolName:'continue_assistant_workspace_action'});
-  const opens=createWorkspaceFinishOperations({...finishOptions,toolName:'continue_assistant_workspace_action',operation:'open',
+  // Poll the exact original open by handle. A new, natively admitted open for
+  // the same Run must reach the common claimant after a lease expires, even
+  // when its prepared arguments are identical to the already delivered ones.
+  const opens=createWorkspaceFinishOperations({...finishOptions,toolName:'continue_assistant_workspace_action',operation:'open',reuseCompleted:false,
     instruction:'Workspace opening is still running. Use nextCall to observe the same opening; do not prepare or claim another Run. Read both authority files only after open completes.'});
   // Reuse the SAME bounded registry/short waits as finish. Legacy v1 retains
   // readiness only. V2 owns sync+query together and holds one undelivered value
@@ -4171,7 +4178,8 @@ export const createAssistantWorkspaceExecutor = async ({runPlan=runAssistantWork
   // replays its proof/query, retries a writer, or treats a transport/ACL refusal
   // as a timeout. Keep the retry state in this same bounded host lifetime.
   const preparationFailures=new Map();
-  const heartbeat=createWorkspaceRunHeartbeatManager({...heartbeatOptions,resolveOpenedDirectory:async()=>fail('ASSISTANT_WORKSPACE_REVIEW_REQUIRED'),
+  const heartbeat=createWorkspaceRunHeartbeatManager({heartbeatIntervalMs:ASSISTANT_WORKSPACE_HEARTBEAT_MS,
+    ...heartbeatOptions,resolveOpenedDirectory:async()=>fail('ASSISTANT_WORKSPACE_REVIEW_REQUIRED'),
     runBridge:async (_origin,args,options)=>{
       const plan=plans.get(path.resolve(options.cwd??''));
       if(!plan || args.length!==1 || args[0]!=='heartbeat')fail('ASSISTANT_WORKSPACE_REVIEW_REQUIRED');

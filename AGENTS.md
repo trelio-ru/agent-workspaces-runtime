@@ -217,6 +217,9 @@ publication tooling также остаются вне этого публичн
   Start an admitted open after the short private admission session closes.
   The one signed opener and its exact local registry read can outlive that
   session; polling retains a fresh native admission and the original handle.
+  A new native open after completion reaches the common Run claim again.
+  The old open receipt is only for exact polls, never a current lease.
+  The assistant starts Workspace heartbeat early enough for its shorter leases.
 - The initial task catalogue includes the native exact accepted-file reader
   for an independently authorized Workspace/head/path. It works before a Run
   and uses the same company-read transport and ACL.

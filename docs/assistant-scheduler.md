@@ -3940,6 +3940,12 @@ checkout returns the two pinned-authority read calls and starts its heartbeat.
 A wait cancellation does not stop or launch a second checkout. An unknown
 handle uses the existing read-back-only recovery. If local metadata is
 missing, the separate native Run status cannot certify a clean checkout.
+After a completed open, a new native open goes through the common claim
+and fencing-token checks again. Until replaced by a new open, the handle
+remains available to poll the original attempt. Its completion cannot stand
+in for a current lease.
+The assistant schedules its first heartbeat five minutes after the checkout
+so materialization and the first renewal fit inside a 20-minute lease.
 
 The assistant file commands and retained-finish preflight share one private
 32 MiB local Run metadata reader. Decoded pinned authority and inventories

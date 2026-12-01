@@ -65,7 +65,8 @@ const operationError = (code, message, details) => Object.assign(new Error(messa
  * CLI Run lock; losing/restarting this host does not authorize a second writer.
  * This is a host-lifetime registry, not a promise of a restartable job service.
  */
-export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs = 30 * 60_000, errorFactory = operationError, toolName = "continue_trelio_workspace_action",
+export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs = 30 * 60_000, reuseCompleted = true,
+  errorFactory = operationError, toolName = "continue_trelio_workspace_action",
   operation = "finish", instruction = "Сохранение продолжается. Через 10 секунд вызовите nextCall для этой операции; не запускайте новый finish и не меняйте файлы до завершения." } = {}) => {
   const entries = new Map();
   const prune = () => {
@@ -128,8 +129,14 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
         if (entry.state === "running") throw errorFactory("TRELIO_WORKSPACE_FINISH_IN_PROGRESS", "В этой папке ещё сохраняется другой Run.", snapshot(entry));
         entries.delete(key); entry = null;
       }
-      if (entry?.state === "failed") entries.delete(key);
-      if (entry && entry.state !== "failed") {
+      // Some operations observe or establish a live lease. Keep their result
+      // for exact polls, but a new start must go back through native admission
+      // and the live operation. Concurrent calls still share the active child.
+      if (entry?.state === "failed" || (entry?.state === "completed" && !reuseCompleted)) {
+        entries.delete(key);
+        entry = null;
+      }
+      if (entry) {
         if (entry.fingerprint !== fingerprint) throw errorFactory(
           "TRELIO_WORKSPACE_FINISH_IN_PROGRESS", "Для этой папки уже запущен finish с другими параметрами. Сначала проверьте его результат.", snapshot(entry),
         );

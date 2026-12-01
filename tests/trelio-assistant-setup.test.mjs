@@ -1227,6 +1227,53 @@ test('a slow own-Run opening survives a short caller wait, with one child and fr
   assert.equal(launches,1);
 });
 
+test('a fresh same-Run open after lease expiry cannot reuse the original completion',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-reopen-expired-'));
+  await fs.mkdir(path.join(root,'digital-assistants'));
+  await fs.writeFile(path.join(root,'digital-assistants','identity.json'),'{}');
+  const plan=workspacePlan(),{workspaceId,runId}=plan.localAction.parameters;
+  const runIdentity={workspaceId,runId};
+  const leaseWindowMs=20*60_000;
+  let lease='running',opens=0,admissions=0;
+  const heartbeatDelays=[];
+  const executor=await createAssistantWorkspaceExecutor({configDirectory:root,
+    heartbeatOptions:{scheduleTimer:(_callback,delay)=>heartbeatDelays.push(delay),cancelTimer:()=>{}},
+    runPlan:async raw=>{
+      assert.equal(raw.localAction.parameters.runId??raw.localAction.runIdentity.runId,runId);
+      if(raw.localAction.operation==='status')return {nativeRunStatus:{status:lease}};
+      assert.equal(raw.localAction.operation,'open');
+      opens++;
+      lease='running';
+      return {schemaVersion:1,operation:'open',stdout:'synthetic native claim'};
+    }});
+  t.after(async()=>{await executor.stop();await fs.rm(root,{recursive:true,force:true});});
+  const proxy=await createForwardingAssistantMcp({configurationDirectory:root,createWorkspace:()=>executor,
+    request:async raw=>{
+      admissions++;
+      const localAction=raw.arguments.operation==='open'?plan.localAction:raw.arguments;
+      return {content:[],structuredContent:{...plan,localAction}};
+    }});
+  const invoke=async arguments_ => (await proxy.callTool('continue_assistant_workspace_action',arguments_)).structuredContent;
+  const open=()=>invoke({operation:'open'});
+  const opened=await open();
+  assert.equal(opened.state,'completed');
+  const originalPoll={schemaVersion:1,operation:'status',runIdentity,parameters:{finishOperationId:opened.operationId}};
+  assert.equal((await invoke(originalPoll)).operationId,opened.operationId);
+  assert.equal(opens,1,'an exact observation never runs another claim');
+
+  lease='expired';
+  const expired=await invoke({schemaVersion:1,operation:'status',runIdentity,parameters:{}});
+  assert.equal(expired.nativeRunStatus.status,'expired');
+  const reopened=await open();
+  assert.notEqual(reopened.operationId,opened.operationId,'a new open must not report the old success');
+  assert.equal(reopened.state,'completed');
+  assert.equal(lease,'running');
+  assert.equal(opens,2);
+  assert.equal(admissions,4);
+  assert.equal(heartbeatDelays.length,2,'each real claim installs its own lease keeper');
+  assert.ok(heartbeatDelays.every(delay=>delay<leaseWindowMs),'renew before the observed server lease ends');
+});
+
 test('stdio completes a slow Workspace open after the original native admission closes',async t=>{
   const {runtimeHookSignal,assertRuntimeHookBudget}=await import('../host-runtime/scripts/trelio-hook-private-session.mjs');
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-stdio-open-'));
