@@ -4906,7 +4906,7 @@ export const maintainAssistantHostHealth=async({client,readJournal,writeJournal,
  * writer. This result grants neither authority to replay a tool nor authority
  * to open the Run. No question, WORK or external result text is returned. */
 export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
-  assistantId, taskPass, questionId, workspaceId, runId,
+  assistantId, taskPass, questionId, workspaceId, runId, ordinaryDraft,
 } = {}) => {
   if (![turn?.id, deliveryId, assistantId, questionId, workspaceId, runId].every(value => UUID.test(value ?? ''))
     || !exactDraftPass(taskPass, taskPass) || turn.status !== 'interrupted' || turn.error != null
@@ -4917,6 +4917,17 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
   if (first?.type !== 'userMessage' || first.content?.length !== 1 || first.content[0]?.type !== 'text'
     || !matchesTaskStartPrompt(first.content[0].text, deliveryId, scope)) return null;
   const run = { workspaceId, runId };
+  if (ordinaryDraft !== undefined) {
+    try { ordinaryDraft = validateAssistantWorkspaceCheckpoint(ordinaryDraft); } catch { return null; }
+    if (ordinaryDraft.workspaceId !== workspaceId || ordinaryDraft.runId !== runId) return null;
+  }
+  // An ordinary answer may have made several durable checkpoints in its own
+  // freshly prepared Run and separately opened a historical Run for reading.
+  // Only the server-selected checkpoint contributes bytes. Opening another
+  // checkout is never evidence of a write to either Run.
+  const historicalOpens = new Set();
+  const sameWorkspaceRun = value => sameDraftRun(value, { workspaceId, runId: value?.runId })
+    && UUID.test(value.runId ?? '');
   const path = scope.workStatePath;
   let answered = false, prepared = false, openRequested = false;
   let beforeSha256 = null, afterSha256 = null, checkpoint = null;
@@ -4927,53 +4938,73 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
     const args = item.arguments, result = item.result?.structuredContent;
     const success = item.status === 'completed' && item.error == null && item.result?.isError !== true && plainRecord(result);
     if (item.tool === 'get_assistant_status' && args.taskPass === undefined && onlyKeys(args, ['view'])) continue;
+    if (ordinaryDraft && args.taskPass === undefined && item.tool === 'get_trelio_tool_contract'
+      && onlyKeys(args, ['name'])) continue;
     if (!exactDraftPass(args.taskPass, taskPass)) return null;
     if (item.tool === 'get_assistant_owner_question') {
       if (!success || args.questionId !== questionId || result.id !== questionId || result.state !== 'answered'
         || result.taskId !== taskPass.taskId || result.assistantUserId !== assistantId) return null;
       answered = true;
     } else if (item.tool === 'prepare_assistant_workspace_run') {
-      if (!answered || prepared || !success || !UUID.test(args.clientRequestId ?? '')
-        || args.runId !== runId || args.workspaceId !== workspaceId || result.prepared !== true || result.resumed !== true
-        || result.run?.id !== runId || result.workspace?.id !== workspaceId || result.workspace.scopeType !== 'task'
-        || result.workspace.taskId !== taskPass.taskId || result.workspace.companyId !== taskPass.companyId
-        || !sameDraftRun(result.bridge?.actions?.open?.arguments?.parameters, run)) return null;
+      if (!answered || !success || !UUID.test(args.clientRequestId ?? '')
+        || result.prepared !== true || result.workspace?.id !== workspaceId || result.workspace.scopeType !== 'task'
+        || result.workspace.taskId !== taskPass.taskId || result.workspace.companyId !== taskPass.companyId) return null;
+      if (ordinaryDraft && result.run?.id !== runId) {
+        const selected = result.bridge?.actions?.open?.arguments?.parameters;
+        if (!sameWorkspaceRun(selected) || selected.runId !== result.run?.id || result.resumed !== true) return null;
+        historicalOpens.add(selected.runId);
+        continue;
+      }
+      if (prepared || !sameDraftRun(result.bridge?.actions?.open?.arguments?.parameters, run)
+        || (ordinaryDraft ? (args.runId !== undefined && args.runId !== runId)
+          || (args.workspaceId !== undefined && args.workspaceId !== workspaceId)
+          : args.runId !== runId || args.workspaceId !== workspaceId || result.resumed !== true)) return null;
       prepared = true;
     } else if (item.tool === 'use_assistant_workspace_files') {
-      if (!openRequested || !sameDraftRun(args.runIdentity, run)) return null;
       let command;
       try { command = parseAssistantRunFileCommand(args.command); } catch { return null; }
+      if (ordinaryDraft && sameWorkspaceRun(args.runIdentity) && args.runIdentity.runId !== runId
+        && (command.action === 'read' || command.action === 'list')) continue;
+      if (!openRequested || !sameDraftRun(args.runIdentity, run)) return null;
       if (command.action === 'replace') {
-        if (!success || command.path !== path || !beforeSha256 || command.expectedSha256 !== beforeSha256
-          || afterSha256 || result.state !== 'draft_updated' || result.sha256 === beforeSha256
+        const previous = afterSha256 ?? beforeSha256;
+        if (!success || command.path !== path || !previous || command.expectedSha256 !== previous
+          || (!ordinaryDraft && afterSha256) || result.state !== 'draft_updated' || result.sha256 === previous
           || result.sha256 !== createHash('sha256').update(command.text, 'utf8').digest('hex')) return null;
         afterSha256 = result.sha256;
+        // A later replacement needs a later checkpoint. Keep the original
+        // accepted digest so the material reader can verify the whole delta.
+        if (ordinaryDraft) checkpoint = null;
       } else if (command.action === 'read' && command.source === 'workspace' && command.path === path) {
+        if (ordinaryDraft && !success) continue;
         if (!success || !/^[a-f0-9]{64}$/u.test(result.sha256 ?? '')
           || (afterSha256 || beforeSha256) && result.sha256 !== (afterSha256 || beforeSha256)) return null;
         if (!afterSha256) beforeSha256 = result.sha256;
-      }
+      } else if (ordinaryDraft && !['list', 'read'].includes(command.action)) return null;
     } else if (item.tool === 'continue_assistant_workspace_action') {
       // Only these workspace transitions can attest the file. A new material
       // transition after it would invalidate the last-checkpoint claim. The
       // other closed calls, including provider results, establish no material.
       if (args.operation === 'open') {
+        if (ordinaryDraft && sameWorkspaceRun(args.parameters) && historicalOpens.has(args.parameters.runId)) continue;
         if (!prepared || openRequested || !success || !sameDraftRun(args.parameters, run)
-          || !observedWorkspacePollHandle(result, 'open', run)) return null;
+          || (!observedWorkspacePollHandle(result, 'open', run) && !(ordinaryDraft && observedWorkspaceOpen(result, run)))) return null;
         // A resumed checkout can remain usable when polling this open fails.
         // Only the subsequent successful own-file read, replacement and signed
         // checkpoint prove work on that Run; a running handle proves no bytes.
         openRequested = true;
       } else if (args.operation === 'status') {
-        if (!sameDraftRun(args.runIdentity, run)) return null;
+        if (!sameDraftRun(args.runIdentity, run) && !(ordinaryDraft && sameWorkspaceRun(args.runIdentity))) return null;
       } else if (args.operation === 'checkpoint') {
-        if (!afterSha256 || checkpoint || !success || !sameDraftRun(args.runIdentity, run)
+        if (!afterSha256 || (!ordinaryDraft && checkpoint) || !success || !sameDraftRun(args.runIdentity, run)
           || args.parameters?.type !== 'draft' || result.operation !== 'checkpoint') return null;
         try { checkpoint = validateAssistantWorkspaceCheckpoint(result.taskDraftCheckpoint); } catch { return null; }
         if (checkpoint.workspaceId !== workspaceId || checkpoint.runId !== runId) return null;
-      } else if (!['status', 'heartbeat', 'skill_run'].includes(args.operation)) return null;
+      } else if (!['heartbeat', 'skill_run'].includes(args.operation)
+        && !(ordinaryDraft && ['secret_browser_prepare', 'secret_browser_fill'].includes(args.operation))) return null;
     }
   }
+  if (ordinaryDraft && !isDeepStrictEqual(ordinaryDraft, checkpoint)) return null;
   return checkpoint ? { sourceTurnId: turn.id, ...checkpoint, path, beforeSha256, afterSha256 } : null;
 };
 
@@ -4982,6 +5013,9 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
  * coordinator may release the task fence. Browser actions are limited to
  * an observed closed visit and the actual screenshot framing refusal. */
 export const assistantCarriedAnswerReadOnly=({original,inspection},deliveryId,options)=>{
+  // The ordinary draft observation covers file provenance only. It cannot
+  // clear the original task fence through the carried-answer certificate.
+  if(options?.ordinaryDraft!==undefined)return null;
   const material=assistantRetiredCheckpointMaterial(original,deliveryId,options);
   if(!material||inspection?.status!=='completed'||inspection.error!=null||!Array.isArray(inspection.items)
     ||inspection.items.length>128)return null;

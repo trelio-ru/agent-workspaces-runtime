@@ -3421,6 +3421,11 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
       const expected={passId:body.passId,bindingId:id(input.bindingId),bindingRevision:revision(input.bindingRevision),
         deliveryId:id(input.deliveryId),threadId:id(input.threadId)};
       let expectedState='review_required', review;
+      if(input.ordinaryDraft!==undefined){
+        if(input.ordinaryDraft!==true||!input.review||!input.writerRetirement
+          ||input.scheduled!==undefined||input.reconcile!==undefined)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+        body.recoveryContext.ordinaryDraft=true;
+      }
       if(input.scheduled!==undefined){
         if(input.review!==undefined||input.reconcile!==undefined||input.notificationId!==undefined||!input.writerRetirement)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
         body.recoveryContext.scheduled=validateAssistantScheduledReview(input.scheduled);
@@ -3463,8 +3468,10 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
         ||!Object.hasOwn(value,'recoveryContext'))fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       const context=value.recoveryContext;
       if(context===null&&expectedState==='review_required')return null;
+      const projection=Object.keys({draftEvidence:true,materialBasis:true,operations:true,schemaVersion:true,
+        ...(input.scheduled?{scheduled:true}:input.reconcile?{reconcile:true}:input.ordinaryDraft?{ordinaryDraft:true}:review?{review:true}:{})});
       if(value.state!==expectedState||value.leaseRevision!==expectedLeaseRevision||value.workMode!=='task'||value.businessReady!==false
-        ||!object(context)||Object.keys(context).sort().join(',')!==(input.scheduled?'draftEvidence,materialBasis,operations,scheduled,schemaVersion':input.reconcile?'draftEvidence,materialBasis,operations,reconcile,schemaVersion':review?'draftEvidence,materialBasis,operations,review,schemaVersion':'draftEvidence,materialBasis,operations,schemaVersion')
+        ||!object(context)||Object.keys(context).sort().join(',')!==projection.sort().join(',')
         ||context.schemaVersion!==1)fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       const scheduled=context.scheduled;
       if(input.scheduled&&scheduled!==null&&(!object(scheduled)||scheduled.eligible!==true
@@ -3513,11 +3520,25 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
       });
       if(new Set(receipts.map(row=>row.receiptId)).size!==receipts.length)fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       const basis=materialBasis(context.materialBasis);
-      if(review&&context.review!==null&&(!object(context.review)||Object.keys(context.review).join(',')!=='questionState'
-        ||!['pending','answered','expired'].includes(context.review.questionState)||!basis
-        ||basis.workspaceId!==review.workspaceId||basis.workspaceHead!==review.acceptedHead
-        ||basis.receiptId!==review.pendingOwnerCheck.priorReceiptId))fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
-      return Object.freeze({schemaVersion:1,draftEvidence,materialBasis:basis,...(review?{review:context.review}:{}),
+      const matchesReview=review&&basis&&basis.workspaceId===review.workspaceId&&basis.workspaceHead===review.acceptedHead
+        &&basis.receiptId===review.pendingOwnerCheck.priorReceiptId;
+      let ordinaryDraft;
+      if(input.ordinaryDraft){
+        ordinaryDraft=null;
+        if(context.ordinaryDraft!==null){
+          let selected;
+          try{selected=validateAssistantWorkspaceCheckpoint(context.ordinaryDraft);}catch{fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');}
+          // Use the canonical checkpoint and its base from the same signed
+          // read. A structurally plausible but different draft is unusable.
+          if(!matchesReview||selected.workspaceId!==basis.workspaceId
+            ||!draftEvidence?.intermediateDraft||draftEvidence.localDraft.baseHead!==basis.workspaceHead
+            ||Object.keys(selected).some(key=>selected[key]!==draftEvidence.intermediateDraft[key]))
+            fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+          ordinaryDraft=draftEvidence.intermediateDraft;
+        }
+      }else if(review&&context.review!==null&&(!object(context.review)||Object.keys(context.review).join(',')!=='questionState'
+        ||!['pending','answered','expired'].includes(context.review.questionState)||!matchesReview))fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+      return Object.freeze({schemaVersion:1,draftEvidence,materialBasis:basis,...(input.ordinaryDraft?{ordinaryDraft}:review?{review:context.review}:{}),
         ...(input.reconcile?{reconcile}:{}),...(input.scheduled?{scheduled}:{}),
         operations:Object.freeze({coverage:'partial',receipts:Object.freeze(receipts),hasMore:operations.hasMore})});
     },

@@ -77,6 +77,48 @@ test('missing authority, ambiguous material or later changes cannot attest the s
   }
 });
 
+test('ordinary answer witnesses its final portable draft without certifying browser effects', () => {
+  const { turn, scope, deliveryId, expected } = example();
+  const [, , prepare, open, , , replace, saved] = turn.items;
+  const originalCheckpoint = saved.result.structuredContent.taskDraftCheckpoint;
+  // The actual ordinary path starts a fresh Run, then writes intermediate
+  // checkpoints. Its historical Run remains independently readable.
+  delete prepare.arguments.runId;
+  delete prepare.arguments.workspaceId;
+  prepare.result.structuredContent.resumed = false;
+  const lastChange = structuredClone(replace);
+  lastChange.arguments.command.text = 'Вход подтверждён, проверка продолжится.\n';
+  lastChange.arguments.command.expectedSha256 = expected.afterSha256;
+  const afterSha256 = digest(lastChange.arguments.command.text);
+  lastChange.result.structuredContent.sha256 = afterSha256;
+  const lastSave = structuredClone(saved);
+  const ordinaryDraft = { ...originalCheckpoint, checkpointId: randomUUID(), draftHead: 'e'.repeat(40) };
+  lastSave.result.structuredContent.taskDraftCheckpoint = ordinaryDraft;
+  const historicalRun = { workspaceId: scope.workspaceId, runId: randomUUID() };
+  const historicalPrepare = structuredClone(prepare);
+  Object.assign(historicalPrepare.result.structuredContent, { resumed: true, run: { id: historicalRun.runId },
+    bridge: { actions: { open: { arguments: { parameters: historicalRun } } } } });
+  const historicalOpen = structuredClone(open);
+  historicalOpen.arguments.parameters = historicalRun;
+  const browserFill = structuredClone(saved);
+  browserFill.arguments.operation = 'secret_browser_fill';
+  browserFill.result = { isError: true };
+  browserFill.status = 'failed';
+  turn.items.push(browserFill, lastChange, lastSave, historicalPrepare, historicalOpen);
+  const selector = { ...scope, ordinaryDraft };
+  assert.deepEqual(assistantRetiredCheckpointMaterial(turn, deliveryId, selector), { ...expected, ...ordinaryDraft, afterSha256 });
+  assert.equal(assistantRetiredCheckpointMaterial(turn, deliveryId, scope), null);
+  assert.equal(assistantRetiredCheckpointMaterial(turn, deliveryId, { ...scope, ordinaryDraft: originalCheckpoint }), null);
+
+  const historicalWrite = structuredClone(lastChange);
+  historicalWrite.arguments.runIdentity = historicalRun;
+  assert.equal(assistantRetiredCheckpointMaterial({ ...turn, items: [...turn.items, historicalWrite] }, deliveryId, selector), null);
+  const uncheckpointed = structuredClone(lastChange);
+  uncheckpointed.arguments.command = { ...uncheckpointed.arguments.command, expectedSha256: afterSha256, text: 'Новый черновик' };
+  uncheckpointed.result.structuredContent.sha256 = digest(uncheckpointed.arguments.command.text);
+  assert.equal(assistantRetiredCheckpointMaterial({ ...turn, items: [...turn.items, uncheckpointed] }, deliveryId, selector), null);
+});
+
 test('a carried answer releases the fence only after the whole original and inspection are read-only', () => {
   const { turn: original, scope, deliveryId, expected } = example();
   const siteOrigin = 'https://mail.google.com';

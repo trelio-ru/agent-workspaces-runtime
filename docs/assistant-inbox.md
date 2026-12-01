@@ -251,6 +251,13 @@ it. Independent destination edits stop the copy. The origin Run retains its
 history and other files. The new Run uses the ordinary checkpoint, finish and
 business outcome checks.
 
+For an ordinary owner-answer turn, the host may also observe the latest
+server-selected draft in that turn's own Run. The answer predates the turn.
+Compare the complete native history against the checkpoint and verify the
+chain of WORK replacements. A later uncheckpointed edit fails this observation.
+Historical Workspace reads do not attest new bytes. Keep this file evidence
+separate from any external-effect verification or permission to schedule.
+
 When a later scheduled pass has accepted that carry, settling the old fence
 still requires both native turns to prove that the original and its inspection
 had no external writes. Scan the bounded native history from newest to the

@@ -1638,6 +1638,17 @@ test('recovery context selects the original expired or retired pass without infe
   value={...value,recoveryContext:{...context,review:null}};
   assert.equal((await client.readTaskRecoveryContext({...readRetired,review,notificationId})).review,null);
   await assert.rejects(client.readTaskRecoveryContext({...readRetired,review}),/INVALID_INPUT/);
+  const ordinary={...readRetired,review,notificationId,ordinaryDraft:true};
+  expectedSelector={...expectedSelector,ordinaryDraft:true};
+  value={...value,recoveryContext:{...context,ordinaryDraft:checkpoint}};
+  assert.deepEqual((await client.readTaskRecoveryContext(ordinary)).ordinaryDraft,checkpoint);
+  for(const changed of [{...checkpoint,checkpointId:randomUUID()},{...checkpoint,draftHead:'f'.repeat(40)}]){
+    value={...value,recoveryContext:{...context,ordinaryDraft:changed}};
+    await assert.rejects(client.readTaskRecoveryContext(ordinary),/INVALID_RESPONSE/);
+  }
+  value={...value,recoveryContext:{...context,ordinaryDraft:null}};
+  assert.equal((await client.readTaskRecoveryContext(ordinary)).ordinaryDraft,null);
+  await assert.rejects(client.readTaskRecoveryContext({...ordinary,reconcile:true}),/INVALID_INPUT/);
   expectedSelector={expectedLeaseRevision:2,writerRetirementReceiptId:writerRetirement.receiptId};
   value={...value,recoveryContext:context};
   const questionId=randomUUID(),previousReceiptId=randomUUID();
