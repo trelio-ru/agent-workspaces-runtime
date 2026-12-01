@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { trelioCallSignal, waitWithinTrelioCall } from "./trelio-hook-private-session.mjs";
 import { committedBrowserFrameUrl } from "./trelio-browser-policy.mjs";
+import { systemChromiumHeadlessUserAgentSwitch } from "./trelio-browser-session.mjs";
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
 const DEFAULT_BROWSER_START_TIMEOUT_MS = 15_000;
@@ -395,8 +396,11 @@ const acquireSecretBrowser = async ({
   }
 
   const executable = await resolveBrowserExecutable();
-  trelioCallSignal()?.throwIfAborted();
-  await launchBrowser({ executable, args, headless });
+  const signal = trelioCallSignal();
+  signal?.throwIfAborted();
+  const userAgentSwitch = headless ? await systemChromiumHeadlessUserAgentSwitch(executable, { signal }) : null;
+  signal?.throwIfAborted();
+  await launchBrowser({ executable, args: userAgentSwitch ? [userAgentSwitch, ...args] : args, headless });
 
   const deadline = Date.now() + browserStartTimeoutMs;
   while (Date.now() < deadline) {

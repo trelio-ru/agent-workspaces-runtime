@@ -756,11 +756,17 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
   ? 'ordinary Chromium extension clicks, types, scrolls and restores auth without a page-code reader'
   : 'signed hidden Chromium clicks, types, scrolls and restores auth through the production presentation', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-fixture-')));
-  const received = [], webdriverAtInput = [];
+  const received = [], webdriverAtInput = [], userAgentAtInput = [];
   let ssoRestored = false, cookieRestored = false, persistentRestored = false, storageRestored = false, detailSeen = false, snapshot, viewport;
+  let firstRequestUserAgent;
   const server = http.createServer((request, response) => {
     const u = new URL(request.url, 'http://127.0.0.1');
-    if (u.pathname === '/typed') { received.push(u.searchParams.get('value')); webdriverAtInput.push(u.searchParams.get('webdriver')); response.end(); return; }
+    if (u.pathname === '/typed') {
+      received.push(u.searchParams.get('value'));
+      webdriverAtInput.push(u.searchParams.get('webdriver'));
+      userAgentAtInput.push(u.searchParams.get('userAgent'));
+      response.end(); return;
+    }
     if (u.pathname === '/viewport') { viewport = { width: Number(u.searchParams.get('width')), height: Number(u.searchParams.get('height')) }; response.end(); return; }
     if (u.pathname === '/storage') { if (u.searchParams.get('value') === 'SYNTHETIC_STORAGE') storageRestored = true; response.end(); return; }
     if (u.pathname === '/detail') detailSeen = true;
@@ -768,9 +774,12 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
     if (request.headers.cookie?.includes('fixture_persistent=SYNTHETIC_PERSISTENT')) persistentRestored = true;
     if (request.headers.host.startsWith('localhost:') && request.headers.cookie?.includes('fixture_sso=SYNTHETIC_SSO')) ssoRestored = true;
     if (u.pathname === '/sso-login') response.setHeader('Set-Cookie', 'fixture_sso=SYNTHETIC_SSO; HttpOnly; SameSite=Strict; Path=/');
-    if (u.pathname === '/login') response.setHeader('Set-Cookie', ['fixture_session=SYNTHETIC_COOKIE; HttpOnly; SameSite=Strict; Path=/', 'fixture_persistent=SYNTHETIC_PERSISTENT; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600']);
+    if (u.pathname === '/login') {
+      firstRequestUserAgent ??= request.headers['user-agent'];
+      response.setHeader('Set-Cookie', ['fixture_session=SYNTHETIC_COOKIE; HttpOnly; SameSite=Strict; Path=/', 'fixture_persistent=SYNTHETIC_PERSISTENT; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600']);
+    }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.end(`<!doctype html><body style="margin:0;background:#d6efde;font:24px sans-serif;${u.pathname === '/detail' ? '' : 'height:2400px'}"><input id="entry" style="position:absolute;left:5vw;top:60px;width:22vw;height:50px;font-size:24px"><button style="position:absolute;left:35vw;top:60px;width:20vw;height:55px" onclick="fetch('/typed?value='+encodeURIComponent(document.getElementById('entry').value)+'&webdriver='+navigator.webdriver)">Submit</button><a href="/detail" target="_blank" style="position:absolute;left:70vw;top:60px">Detail</a><h1 style="position:absolute;top:180px">${u.pathname === '/detail' ? 'Detail fixture' : 'Input fixture'}</h1><script>${u.pathname === '/login' ? 'localStorage.setItem("fixture","SYNTHETIC_STORAGE");' : ''}fetch('/storage?value='+localStorage.getItem('fixture'));fetch('/viewport?width='+innerWidth+'&height='+innerHeight)</script>`);
+    response.end(`<!doctype html><body style="margin:0;background:#d6efde;font:24px sans-serif;${u.pathname === '/detail' ? '' : 'height:2400px'}"><input id="entry" style="position:absolute;left:5vw;top:60px;width:22vw;height:50px;font-size:24px"><button style="position:absolute;left:35vw;top:60px;width:20vw;height:55px" onclick="fetch('/typed?value='+encodeURIComponent(document.getElementById('entry').value)+'&webdriver='+navigator.webdriver+'&userAgent='+encodeURIComponent(navigator.userAgent))">Submit</button><a href="/detail" target="_blank" style="position:absolute;left:70vw;top:60px">Detail</a><h1 style="position:absolute;top:180px">${u.pathname === '/detail' ? 'Detail fixture' : 'Input fixture'}</h1><script>${u.pathname === '/login' ? 'localStorage.setItem("fixture","SYNTHETIC_STORAGE");' : ''}fetch('/storage?value='+localStorage.getItem('fixture'));fetch('/viewport?width='+innerWidth+'&height='+innerHeight)</script>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -795,6 +804,8 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
   try {
     const startupFocus = focus();
     let f = ready(await browser.call('navigate', { url: `${origin}/login` }));
+    assert.ok(firstRequestUserAgent?.includes(` Chrome/${dependencies.chromiumVersion.split('.')[0]}.0.0.0 `),
+      'the first document request sends Chrome and the pinned major version');
     if (presentation === 'hidden' && startupFocus) assert.equal(focus(), startupFocus, 'hidden startup must preserve the foreground application');
     assert.equal(cookieRestored, true, 'the first document accepted its synthetic cookie before shutdown');
     const original = f.frameId;
@@ -818,6 +829,7 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
     f = ready(await browser.call('type-text', { frameId: f.frameId, text: 'Второй ввод' }));
     f = ready(await click(f, 0.45, 85));
     assert.deepEqual(received, ['Проверка ввода 123', 'Второй ввод']);
+    assert.deepEqual(userAgentAtInput, [firstRequestUserAgent, firstRequestUserAgent]);
     if (presentation === 'windowed' && process.env.TRELIO_VISUAL_EXTENSION_HEADED === '1') assert.deepEqual(webdriverAtInput, ['false', 'false']);
     f = ready(await click(f, 0.7 + 18 / viewport.width, 75));
     assert.equal(detailSeen, true); assert.equal(f.scroll.down, false);

@@ -514,8 +514,19 @@ Opera/Chrome и пользовательские профили автомати
 дерево при аварийной остановке launcher. Chromium не наследует stdio worker.
 Видимый macOS Chromium начинает без окна, а расширение создаёт его с
 `focused: false`. Ручной вход использует тот же неактивный показ.
-Нет Puppeteer launch, remote-debugging port/pipe, `--enable-automation`,
-AutomationControlled override или fingerprint spoof. MV3 extension использует
+Нет Puppeteer launch, remote-debugging port/pipe, `--enable-automation`
+или AutomationControlled override. В headless-режиме host передаёт desktop
+`User-Agent` с продуктом `Chrome` и major-версией выбранного Chromium. Chromium
+применяет его ко всем HTTP-запросам и `navigator.userAgent` с начала процесса.
+Версия managed Chromium берётся из manifest установщика. Общий Playwright
+runtime и выделенный Secret Browser используют версию выбранного системного
+executable. Если системная версия недоступна, действует стандартная строка
+браузера. Явный `--user-agent` подписанного навыка сохраняется, а видимое окно
+использует собственную строку browser binary. Client Hints остаются под
+управлением Chromium. При `--user-agent` расширенные Client Hints могут
+содержать пустые значения.
+
+MV3 extension использует
 внутренний `chrome.debugger`: только фиксированные Page raster/layout/MIME
 и Input события. Fixed Fetch guard приостанавливает только Document response
 до body: по status и bounded заголовкам разрешает настоящий 301/302/303/307/308

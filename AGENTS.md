@@ -1041,6 +1041,9 @@ publication tooling также остаются вне этого публичн
   навыков. Явные signed legacy значения `externalNavigation` поддерживаются.
   Default действует при новом запуске; режим живого owner сохраняется.
   [Visual contract](docs/visual-browser.md#внешние-ссылки).
+  Headless Chromium использует desktop User-Agent с major выбранного binary
+  с первого запроса. Режим окна и scopes сохраняют свой отдельный контракт.
+  [Версия и запуск](docs/visual-browser.md#обычный-chromium-и-локальный-adapter).
   Cookie overlay по умолчанию сохраняет exact scopes. Signed profileAuthentication
   вместе с externalNavigation сохраняет все auth cookies изолированного профиля
   без списка SSO; protected credential delivery сохраняет exact scopes.

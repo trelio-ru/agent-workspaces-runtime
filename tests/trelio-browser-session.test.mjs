@@ -14,6 +14,7 @@ import {
   assertManualAssistAllowed,
   bootstrapPlaywright,
   browserExecutableCandidates,
+  chromiumHeadlessUserAgentSwitch,
   defaultBrowserExecutable,
   inspectBrowserRuntime,
   npmCliCandidates,
@@ -27,6 +28,18 @@ import {
   prepareParallelBrowserProfile,
   withSharedAccountService, skillResourcePolicy,
 } from "../host-runtime/scripts/trelio-browser-session.mjs";
+
+test("headless startup uses the selected browser's reduced desktop UA and preserves the Edge product", () => {
+  const prefix = "--user-agent=Mozilla/5.0";
+  const suffix = "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
+  assert.equal(chromiumHeadlessUserAgentSwitch("156.0.8078.4", { platform: "darwin" }),
+    `${prefix} (Macintosh; Intel Mac OS X 10_15_7) ${suffix}`);
+  assert.equal(chromiumHeadlessUserAgentSwitch("156.0.8078.4", { platform: "linux" }),
+    `${prefix} (X11; Linux x86_64) ${suffix}`);
+  assert.equal(chromiumHeadlessUserAgentSwitch("156.0.8078.4", { platform: "win32", edge: true }),
+    `${prefix} (Windows NT 10.0; Win64; x64) ${suffix} Edg/156.0.0.0`);
+  assert.equal(chromiumHeadlessUserAgentSwitch("unavailable"), null);
+});
 
 test('chat ownership separates live control roots while preserving the reusable account root', () => {
   const root = path.resolve(os.tmpdir(), 'synthetic-account');
@@ -346,7 +359,8 @@ test("explicit foreground override and headless launch preserve the original Pla
   } };`);
   try {
     Object.assign(process.env, environment);
-    for (const options of [{ headed: true, startInBackground: false }, { headed: false }]) {
+    for (const options of [{ headed: true, startInBackground: false }, { headed: false },
+      { headed: false, launchArguments: ["--user-agent=provider-test"] }]) {
       await withPersistentBrowserSession({ ...options, profileDirectory: path.join(root, "profile"),
         downloadsDirectory: path.join(root, "downloads"), lockPath: path.join(root, "lock"),
         prepareContext: (context) => {
@@ -356,6 +370,12 @@ test("explicit foreground override and headless launch preserve the original Pla
           assert.equal(context.launchOptions.headless, !options.headed);
           assert.equal(context.launchOptions.ignoreDefaultArgs, undefined);
           assert.deepEqual(context.launchOptions.viewport, { width: 1280, height: 900 });
+          const userAgentArguments = context.launchOptions.args.filter(argument => argument.startsWith("--user-agent="));
+          if (options.headed || options.launchArguments) assert.deepEqual(userAgentArguments, options.launchArguments ?? []);
+          else {
+            assert.equal(userAgentArguments.length, 1);
+            assert.match(userAgentArguments[0], /^--user-agent=Mozilla\/5\.0 .* Chrome\/\d+\.0\.0\.0 /u);
+          }
         } }, async (page) => {
         assert.equal(await page.bringToFront(), "foreground-requested");
       });

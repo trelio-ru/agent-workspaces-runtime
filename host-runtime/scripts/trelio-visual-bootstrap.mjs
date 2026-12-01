@@ -119,9 +119,13 @@ export async function loadVisualDependencies({ root = path.join(browserCacheHome
   process.env.PLAYWRIGHT_BROWSERS_PATH = engines;
   return visualStartupPhase('dependency_load', () => {
     const { chromium } = require('playwright-core');
+    // The pinned installer uses this same manifest to select the full
+    // Chromium binary. Reuse its version instead of probing a second process.
+    const { browsers } = require(path.join(root, 'node_modules', 'playwright-core', 'browsers.json'));
+    const chromiumVersion = browsers.find(browser => browser.name === 'chromium')?.browserVersion;
     const { AsyncEntry } = require('@napi-rs/keyring');
     const { WebSocketServer } = require('ws');
-    return { chromium, AsyncEntry, WebSocketServer, root, engines, cli: path.join(root, 'node_modules', 'playwright-core', 'cli.js') };
+    return { chromium, chromiumVersion, AsyncEntry, WebSocketServer, root, engines, cli: path.join(root, 'node_modules', 'playwright-core', 'cli.js') };
   }, 'dependency_load_failed');
 }
 

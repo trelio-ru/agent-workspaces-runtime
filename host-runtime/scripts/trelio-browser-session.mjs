@@ -9,12 +9,13 @@ import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
  * becoming a generic remote-control surface.
  */
 import { createRequire } from "node:module";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fsp from "node:fs/promises";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
+import { promisify } from "node:util";
 import { isDirectModuleInvocation, nodeChildEnvironment } from "./trelio-local-path.mjs";
 export { createDocumentHttpObserver, safeHttpFailure } from "./trelio-browser-http.mjs";
 
@@ -655,6 +656,63 @@ const environmentValue = (environment, name, platform = process.platform) => {
   return key ? environment[key] : undefined;
 };
 
+const reducedDesktopUserAgentPlatforms = {
+  darwin: "Macintosh; Intel Mac OS X 10_15_7",
+  linux: "X11; Linux x86_64",
+  win32: "Windows NT 10.0; Win64; x64",
+};
+
+/** Match Chromium's desktop UA reduction using the actual selected browser
+ * major. A launch switch applies to the first request, redirects and workers
+ * as well as navigator.userAgent, independent of debugger attachment timing. */
+export function chromiumHeadlessUserAgentSwitch(version, { platform = process.platform, edge = false } = {}) {
+  const major = /^(\d{1,4})\.\d+\.\d+\.\d+$/u.exec(version || "")?.[1];
+  if (!major || !Object.hasOwn(reducedDesktopUserAgentPlatforms, platform)) return null;
+  const reducedVersion = `${major}.0.0.0`;
+  return `--user-agent=Mozilla/5.0 (${reducedDesktopUserAgentPlatforms[platform]}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${reducedVersion} Safari/537.36${edge ? ` Edg/${reducedVersion}` : ""}`;
+}
+
+const execFileAsync = promisify(execFile);
+
+/** Only the already selected system binary supplies its public version.
+ * Windows GUI binaries do not reliably write --version to stdout, so use the
+ * OS file metadata reader there. An unreadable version keeps the browser's
+ * own UA rather than inventing a version or blocking a previously usable browser. */
+export async function systemChromiumHeadlessUserAgentSwitch(executable, {
+  platform = process.platform, environment = process.env, signal, timeout = 2500,
+} = {}) {
+  const pathApi = platform === "win32" ? path.win32 : path;
+  if (!pathApi.isAbsolute(executable)) return null;
+  const edge = /^(?:msedge(?:\.exe)?|Microsoft Edge|microsoft-edge(?:-stable)?)$/iu.test(pathApi.basename(executable));
+  const options = { timeout, maxBuffer: 2048, windowsHide: true, signal };
+  try {
+    let version;
+    if (platform === "win32") {
+      const systemRoot = environmentValue(environment, "SystemRoot", platform);
+      if (!/^[A-Za-z]:\\/u.test(systemRoot || "")) return null;
+      const reader = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const command = "[Console]::Write([Diagnostics.FileVersionInfo]::GetVersionInfo($env:TRELIO_BROWSER_VERSION_FILE).ProductVersion)";
+      const { stdout } = await execFileAsync(reader, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], {
+        ...options,
+        env: { SystemRoot: systemRoot, TRELIO_BROWSER_VERSION_FILE: executable },
+      });
+      version = stdout.trim();
+    } else {
+      // Some distro launchers are shell scripts and need core utilities.
+      // Inherit only HOME, never the signed skill's process-only bindings.
+      const { stdout } = await execFileAsync(executable, ["--version"], {
+        ...options,
+        env: { HOME: environment.HOME, PATH: "/usr/bin:/bin", LANG: "C" },
+      });
+      version = /\b(?:Chromium|Google Chrome(?: for Testing)?|Microsoft Edge)\s+(\d+\.\d+\.\d+\.\d+)\b/u.exec(stdout)?.[1];
+    }
+    return chromiumHeadlessUserAgentSwitch(version, { platform, edge });
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  }
+}
+
 export const browserExecutableCandidates = ({
   platform = process.platform,
   environment = process.env,
@@ -1157,6 +1215,14 @@ export const withPersistentBrowserSession = async ({
       );
     }
     const { chromium } = loadPlaywright();
+    // Signed adapters that deliberately select a UA retain that setting.
+    let userAgentSwitch = null;
+    if (!headed && !launchArguments.some(argument => /^--user-agent(?:=|$)/u.test(argument))) {
+      userAgentSwitch = await systemChromiumHeadlessUserAgentSwitch(resolvedBrowserExecutable, {
+        timeout: Math.max(1, Math.min(2500, binding.deadlineAt - Date.now())),
+      });
+      if (binding.deadlineAt <= Date.now()) fail("BROWSER_SESSION_LEASE_EXPIRED", "Browser-session lease has expired.");
+    }
     const context = await chromium.launchPersistentContext(profileDirectory, {
       executablePath: resolvedBrowserExecutable,
       headless: !headed,
@@ -1168,6 +1234,7 @@ export const withPersistentBrowserSession = async ({
         "--disable-session-crashed-bubble",
         "--disable-blink-features=AutomationControlled",
         ...launchArguments,
+        ...(userAgentSwitch ? [userAgentSwitch] : []),
       ],
       ...(headed && startInBackground
         ? backgroundPersistentLaunchOptions(profileDirectory, launchArguments) : {}),

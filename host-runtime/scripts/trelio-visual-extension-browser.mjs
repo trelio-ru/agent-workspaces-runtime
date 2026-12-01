@@ -18,8 +18,7 @@ import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartup
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
-import { ProtectedBrowserMailAttempt } from './trelio-browser-session.mjs';
-import { acquireBrowserMailLock } from './trelio-browser-session.mjs';
+import { acquireBrowserMailLock, chromiumHeadlessUserAgentSwitch, ProtectedBrowserMailAttempt } from './trelio-browser-session.mjs';
 import { windowsPrivateWorkerOptions } from './trelio-hook-private-session.mjs';
 
 // The native grant can carry one digest for the original visual document.
@@ -791,7 +790,22 @@ export class ExtensionVisualBrowser {
     // --window-size can activate the first Windows window despite the
     // native show flag. Let Chromium use its normal profile bounds.
     const startupSize = inactiveWindowsStartup ? [] : ['--window-size=1440,1000'];
-    this.#child = spawnVisualBrowserProcess(executable, [`--user-data-dir=${this.#profile}`, `--load-extension=${extension}`, `--disable-extensions-except=${extension}`, '--silent-debugger-extension-api', '--no-first-run', '--no-default-browser-check', '--disable-background-mode', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', ...visualNativePresentationSwitches(process.platform, this.#headless), '--restore-last-session', ...startupSize, ...(process.platform === 'darwin' ? ['--no-startup-window'] : []), ...(this.#headless ? ['--headless=new'] : []), ...fixtureTlsFlags, ...(this.testNativeLogging ? ['--enable-logging', `--log-file=${path.join(this.#directory, 'native.log')}`] : []), ...(bootstrap ? [bootstrap.url] : [])], visualChildEnvironment(), { headless: this.#headless });
+    const headlessArgs = this.#headless
+      ? ['--headless=new', chromiumHeadlessUserAgentSwitch(this.dependencies.chromiumVersion)].filter(Boolean)
+      : [];
+    const launchArguments = [
+      `--user-data-dir=${this.#profile}`, `--load-extension=${extension}`, `--disable-extensions-except=${extension}`,
+      '--silent-debugger-extension-api', '--no-first-run', '--no-default-browser-check',
+      '--disable-background-mode', '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+      ...visualNativePresentationSwitches(process.platform, this.#headless),
+      '--restore-last-session', ...startupSize,
+      ...(process.platform === 'darwin' ? ['--no-startup-window'] : []),
+      ...headlessArgs, ...fixtureTlsFlags,
+      ...(this.testNativeLogging ? ['--enable-logging', `--log-file=${path.join(this.#directory, 'native.log')}`] : []),
+      ...(bootstrap ? [bootstrap.url] : []),
+    ];
+    this.#child = spawnVisualBrowserProcess(executable, launchArguments, visualChildEnvironment(), { headless: this.#headless });
     this.#childClosed = false;
     this.#child.once('close', () => { this.#childClosed = true; });
     // Reduce only the existing bounded private log, without adding a native
