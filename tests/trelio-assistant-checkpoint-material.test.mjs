@@ -94,17 +94,22 @@ test('ordinary answer witnesses its final portable draft without certifying brow
   const lastSave = structuredClone(saved);
   const ordinaryDraft = { ...originalCheckpoint, checkpointId: randomUUID(), draftHead: 'e'.repeat(40) };
   lastSave.result.structuredContent.taskDraftCheckpoint = ordinaryDraft;
-  const historicalRun = { workspaceId: scope.workspaceId, runId: randomUUID() };
+  const historicalRun = { workspaceId: randomUUID(), runId: randomUUID() };
   const historicalPrepare = structuredClone(prepare);
+  Object.assign(historicalPrepare.arguments, historicalRun);
   Object.assign(historicalPrepare.result.structuredContent, { resumed: true, run: { id: historicalRun.runId },
+    workspace: { id: historicalRun.workspaceId, scopeType: 'project', companyId: scope.taskPass.companyId },
     bridge: { actions: { open: { arguments: { parameters: historicalRun } } } } });
+  const historicalStatus = structuredClone(open);
+  Object.assign(historicalStatus.arguments, { operation: 'status', runIdentity: historicalRun, parameters: {} });
+  historicalStatus.result.structuredContent.operation = 'status';
   const historicalOpen = structuredClone(open);
   historicalOpen.arguments.parameters = historicalRun;
   const browserFill = structuredClone(saved);
   browserFill.arguments.operation = 'secret_browser_fill';
   browserFill.result = { isError: true };
   browserFill.status = 'failed';
-  turn.items.push(browserFill, lastChange, lastSave, historicalPrepare, historicalOpen);
+  turn.items.push(browserFill, lastChange, lastSave, historicalStatus, historicalPrepare, historicalOpen);
   const selector = { ...scope, ordinaryDraft };
   assert.deepEqual(assistantRetiredCheckpointMaterial(turn, deliveryId, selector), { ...expected, ...ordinaryDraft, afterSha256 });
   assert.equal(assistantRetiredCheckpointMaterial(turn, deliveryId, scope), null);
@@ -117,6 +122,50 @@ test('ordinary answer witnesses its final portable draft without certifying brow
   uncheckpointed.arguments.command = { ...uncheckpointed.arguments.command, expectedSha256: afterSha256, text: 'Новый черновик' };
   uncheckpointed.result.structuredContent.sha256 = digest(uncheckpointed.arguments.command.text);
   assert.equal(assistantRetiredCheckpointMaterial({ ...turn, items: [...turn.items, uncheckpointed] }, deliveryId, selector), null);
+});
+
+test('ordinary answer reads back a committed checkpoint after the native response was lost', () => {
+  const { turn, scope, deliveryId, expected } = example();
+  const initialCheckpoint = turn.items.at(-1).result.structuredContent.taskDraftCheckpoint;
+  const ordinaryDraft = { ...initialCheckpoint, checkpointId: randomUUID(), draftHead: 'e'.repeat(40) };
+  const firstReplacement = turn.items.at(-2);
+  const staleReplacement = structuredClone(firstReplacement);
+  staleReplacement.status = 'failed';
+  delete staleReplacement.arguments.taskPass;
+  staleReplacement.result = { content: [{ type: 'text', text: 'Invalid arguments' }] };
+  const laterReplacement = structuredClone(firstReplacement);
+  Object.assign(laterReplacement.arguments.command, { expectedSha256: expected.afterSha256, text: 'Проверка продолжается.\n' });
+  const afterSha256 = digest(laterReplacement.arguments.command.text);
+  laterReplacement.result.structuredContent.sha256 = afterSha256;
+  const lostSave = structuredClone(turn.items.at(-1));
+  lostSave.status = 'failed';
+  lostSave.result = { isError: true, structuredContent: { code: 'ASSISTANT_WORKSPACE_OUTCOME_REVIEW_REQUIRED' } };
+  const secretList = structuredClone(turn.items.at(-1));
+  secretList.arguments.operation = 'secret_list';
+  secretList.result.structuredContent = {};
+  const receiptRead = { ...secretList, tool: 'get_assistant_status', arguments: { operationReceipt: 'receipt' } };
+  // Real browser turns retain many passive items before the final actions.
+  turn.items.push(...Array.from({ length: 135 }, () => ({ type: 'reasoning' })), secretList,
+    receiptRead, staleReplacement, laterReplacement, lostSave);
+  const selector = { ...scope, ordinaryDraft };
+  assert.deepEqual(assistantRetiredCheckpointMaterial(turn, deliveryId, selector), { ...expected, ...ordinaryDraft, afterSha256 });
+  assert.equal(assistantRetiredCheckpointMaterial(turn, deliveryId, { ...scope, ordinaryDraft: initialCheckpoint }), null);
+  assert.equal(assistantRetiredCheckpointMaterial(turn, deliveryId, scope), null);
+  assert.equal(assistantCarriedAnswerReadOnly({ original: turn, inspection: null }, deliveryId, selector), null);
+
+  for (const change of [
+    items => { items.pop(); },
+    items => { items.at(-1).result.structuredContent.code = 'ASSISTANT_WORKSPACE_LEASE_EXPIRED'; },
+    items => { items.at(-1).arguments.runIdentity.runId = randomUUID(); },
+    items => { items.at(-2).arguments.command.expectedSha256 = 'f'.repeat(64); },
+    items => { items.push(staleReplacement); },
+    items => { items.at(-3).status = 'completed'; },
+    items => { items.push({ ...staleReplacement, status: 'inProgress' }); },
+  ]) {
+    const items = structuredClone(turn.items);
+    change(items);
+    assert.equal(assistantRetiredCheckpointMaterial({ ...turn, items }, deliveryId, selector), null);
+  }
 });
 
 test('a carried answer releases the fence only after the whole original and inspection are read-only', () => {

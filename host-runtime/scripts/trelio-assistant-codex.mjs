@@ -4911,7 +4911,8 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
 } = {}) => {
   if (![turn?.id, deliveryId, assistantId, questionId, workspaceId, runId].every(value => UUID.test(value ?? ''))
     || !exactDraftPass(taskPass, taskPass) || turn.status !== 'interrupted' || turn.error != null
-    || !Array.isArray(turn.items) || turn.items.length < 2 || turn.items.length > 128) return null;
+    || !Array.isArray(turn.items) || turn.items.length < 2
+    || ordinaryDraft === undefined && turn.items.length > 128) return null;
   const scope = assistantWorkStateContext({ assistantId, companyId: taskPass.companyId, taskId: taskPass.taskId,
     ownerQuestionIds: [questionId] });
   const [first, ...items] = turn.items;
@@ -4926,12 +4927,17 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
   // freshly prepared Run and separately opened a historical Run for reading.
   // Only the server-selected checkpoint contributes bytes. Opening another
   // checkout is never evidence of a write to either Run.
-  const historicalOpens = new Set();
-  const sameWorkspaceRun = value => sameDraftRun(value, { workspaceId, runId: value?.runId })
-    && UUID.test(value.runId ?? '');
+  const historicalRuns = new Map();
+  const exactRun = value => UUID.test(value?.workspaceId ?? '') && UUID.test(value?.runId ?? '') && sameDraftRun(value, value);
+  const historicalRun = value => sameDraftRun(value, historicalRuns.get(value?.runId));
+  const readsHistoricalRun = value => historicalRun(value) || exactRun(value) && value.workspaceId === workspaceId && value.runId !== runId;
   const path = scope.workStatePath;
   let answered = false, prepared = false, openRequested = false;
-  let beforeSha256 = null, afterSha256 = null, checkpoint = null;
+  let beforeSha256 = null, afterSha256 = null, checkpoint = null, lastCheckpoint = null;
+  let replacementNeedsReadBack = false;
+  // The ordinary material reader already bounds the full native response.
+  // Lengthy completed browser reads and reasoning must not hide a draft.
+  // Examine every retained item, including all actions after the checkpoint.
   for (const item of items) {
     if (['agentMessage', 'reasoning', 'sleep'].includes(item?.type) || completedTaskContextCompaction(item)) continue;
     if (item?.type !== 'mcpToolCall' || item.server !== 'trelio-assistant'
@@ -4939,24 +4945,38 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
     const args = item.arguments, result = item.result?.structuredContent;
     const success = item.status === 'completed' && item.error == null && item.result?.isError !== true && plainRecord(result);
     if (item.tool === 'get_assistant_status' && args.taskPass === undefined && onlyKeys(args, ['view'])) continue;
+    // The local adapter selects the retained pass for an operation receipt
+    // lookup. This is a structural read; its result contributes no bytes.
+    if (ordinaryDraft && item.tool === 'get_assistant_status' && typeof args.operationReceipt === 'string'
+      && onlyKeys(args, ['operationReceipt'])) continue;
     if (ordinaryDraft && args.taskPass === undefined && item.tool === 'get_trelio_tool_contract'
       && onlyKeys(args, ['name'])) continue;
-    if (!exactDraftPass(args.taskPass, taskPass)) return null;
+    const refusedUnscopedReplace = ordinaryDraft && args.taskPass === undefined && item.status === 'failed'
+      && item.tool === 'use_assistant_workspace_files' && onlyKeys(args, ['runIdentity', 'command']) && args.command?.action === 'replace';
+    if (!exactDraftPass(args.taskPass, taskPass) && !refusedUnscopedReplace) return null;
     if (item.tool === 'get_assistant_owner_question') {
       if (!success || args.questionId !== questionId || result.id !== questionId || result.state !== 'answered'
         || result.taskId !== taskPass.taskId || result.assistantUserId !== assistantId) return null;
       answered = true;
     } else if (item.tool === 'prepare_assistant_workspace_run') {
       if (!answered || !success || !UUID.test(args.clientRequestId ?? '')
-        || result.prepared !== true || result.workspace?.id !== workspaceId || result.workspace.scopeType !== 'task'
-        || result.workspace.taskId !== taskPass.taskId || result.workspace.companyId !== taskPass.companyId) return null;
+        || result.prepared !== true || result.workspace?.companyId !== taskPass.companyId) return null;
+      const selected = result.bridge?.actions?.open?.arguments?.parameters;
+      const taskWorkspace = result.workspace.id === workspaceId && result.workspace.scopeType === 'task'
+        && result.workspace.taskId === taskPass.taskId;
       if (ordinaryDraft && result.run?.id !== runId) {
-        const selected = result.bridge?.actions?.open?.arguments?.parameters;
-        if (!sameWorkspaceRun(selected) || selected.runId !== result.run?.id || result.resumed !== true) return null;
-        historicalOpens.add(selected.runId);
+        // A named Workspace can be opened for reading under the same pass.
+        // Match the explicit existing Run. Its files never attest this task
+        // checkpoint and any attempt to write there still refuses recovery.
+        if (!exactRun(selected) || selected.runId !== result.run?.id || selected.workspaceId !== result.workspace.id
+          || result.resumed !== true
+          || !taskWorkspace && (!['project', 'company'].includes(result.workspace.scopeType) || !sameDraftRun(selected, {
+            runId: args.runId, workspaceId: args.workspaceId,
+          }))) return null;
+        historicalRuns.set(selected.runId, selected);
         continue;
       }
-      if (prepared || !sameDraftRun(result.bridge?.actions?.open?.arguments?.parameters, run)
+      if (!taskWorkspace || prepared || !sameDraftRun(selected, run)
         || (ordinaryDraft ? (args.runId !== undefined && args.runId !== runId)
           || (args.workspaceId !== undefined && args.workspaceId !== workspaceId)
           : args.runId !== runId || args.workspaceId !== workspaceId || result.resumed !== true)) return null;
@@ -4964,15 +4984,22 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
     } else if (item.tool === 'use_assistant_workspace_files') {
       let command;
       try { command = parseAssistantRunFileCommand(args.command); } catch { return null; }
-      if (ordinaryDraft && sameWorkspaceRun(args.runIdentity) && args.runIdentity.runId !== runId
+      if (ordinaryDraft && readsHistoricalRun(args.runIdentity)
         && (command.action === 'read' || command.action === 'list')) continue;
       if (!openRequested || !sameDraftRun(args.runIdentity, run)) return null;
       if (command.action === 'replace') {
         const previous = afterSha256 ?? beforeSha256;
-        if (!success || command.path !== path || !previous || command.expectedSha256 !== previous
-          || (!ordinaryDraft && afterSha256) || result.state !== 'draft_updated' || result.sha256 === previous
+        if (command.path !== path || !previous || (!ordinaryDraft && afterSha256)) return null;
+        if (ordinaryDraft && item.status === 'failed') {
+          // A failed call proves no bytes. A later exact read or successful
+          // replacement with the same expected digest can prove the state.
+          replacementNeedsReadBack = true;
+          continue;
+        }
+        if (!success || command.expectedSha256 !== previous || result.state !== 'draft_updated' || result.sha256 === previous
           || result.sha256 !== createHash('sha256').update(command.text, 'utf8').digest('hex')) return null;
         afterSha256 = result.sha256;
+        replacementNeedsReadBack = false;
         // A later replacement needs a later checkpoint. Keep the original
         // accepted digest so the material reader can verify the whole delta.
         if (ordinaryDraft) checkpoint = null;
@@ -4981,13 +5008,14 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
         if (!success || !/^[a-f0-9]{64}$/u.test(result.sha256 ?? '')
           || (afterSha256 || beforeSha256) && result.sha256 !== (afterSha256 || beforeSha256)) return null;
         if (!afterSha256) beforeSha256 = result.sha256;
+        replacementNeedsReadBack = false;
       } else if (ordinaryDraft && !['list', 'read'].includes(command.action)) return null;
     } else if (item.tool === 'continue_assistant_workspace_action') {
       // Only these workspace transitions can attest the file. A new material
       // transition after it would invalidate the last-checkpoint claim. The
       // other closed calls, including provider results, establish no material.
       if (args.operation === 'open') {
-        if (ordinaryDraft && sameWorkspaceRun(args.parameters) && historicalOpens.has(args.parameters.runId)) continue;
+        if (ordinaryDraft && historicalRun(args.parameters)) continue;
         if (!prepared || openRequested || !success || !sameDraftRun(args.parameters, run)
           || (!observedWorkspacePollHandle(result, 'open', run) && !(ordinaryDraft && observedWorkspaceOpen(result, run)))) return null;
         // A resumed checkout can remain usable when polling this open fails.
@@ -4995,18 +5023,32 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
         // checkpoint prove work on that Run; a running handle proves no bytes.
         openRequested = true;
       } else if (args.operation === 'status') {
-        if (!sameDraftRun(args.runIdentity, run) && !(ordinaryDraft && sameWorkspaceRun(args.runIdentity))) return null;
+        // A named Run's standalone status is read before it is prepared.
+        // Polls still belong to an already selected Run.
+        if (!sameDraftRun(args.runIdentity, run) && !(ordinaryDraft && (readsHistoricalRun(args.runIdentity)
+          || exactRun(args.runIdentity) && onlyKeys(args.parameters, []) && success && result.operation === 'status'))) return null;
       } else if (args.operation === 'checkpoint') {
-        if (!afterSha256 || (!ordinaryDraft && checkpoint) || !success || !sameDraftRun(args.runIdentity, run)
-          || args.parameters?.type !== 'draft' || result.operation !== 'checkpoint') return null;
-        try { checkpoint = validateAssistantWorkspaceCheckpoint(result.taskDraftCheckpoint); } catch { return null; }
+        if (!afterSha256 || replacementNeedsReadBack || (!ordinaryDraft && checkpoint) || !sameDraftRun(args.runIdentity, run)
+          || args.parameters?.type !== 'draft') return null;
+        if (success && result.operation === 'checkpoint') {
+          try { checkpoint = validateAssistantWorkspaceCheckpoint(result.taskDraftCheckpoint); } catch { return null; }
+        } else if (ordinaryDraft && !checkpoint
+          && localDraftRefusal(item, 'ASSISTANT_WORKSPACE_OUTCOME_REVIEW_REQUIRED')
+          && ordinaryDraft.checkpointId !== lastCheckpoint?.checkpointId && ordinaryDraft.draftHead !== lastCheckpoint?.draftHead) {
+          // The server can commit a draft before the native invocation loses
+          // its reply. The independently selected server checkpoint can supply
+          // the identity only. The caller still verifies both immutable Git
+          // blobs against the observed digests before using the material.
+          checkpoint = ordinaryDraft;
+        } else return null;
         if (checkpoint.workspaceId !== workspaceId || checkpoint.runId !== runId) return null;
+        lastCheckpoint = checkpoint;
       } else if (!['heartbeat', 'skill_run'].includes(args.operation)
-        && !(ordinaryDraft && ['secret_browser_prepare', 'secret_browser_fill'].includes(args.operation))) return null;
+        && !(ordinaryDraft && ['secret_list', 'secret_browser_prepare', 'secret_browser_fill'].includes(args.operation))) return null;
     }
   }
   if (ordinaryDraft && !isDeepStrictEqual(ordinaryDraft, checkpoint)) return null;
-  return checkpoint ? { sourceTurnId: turn.id, ...checkpoint, path, beforeSha256, afterSha256 } : null;
+  return checkpoint && !replacementNeedsReadBack ? { sourceTurnId: turn.id, ...checkpoint, path, beforeSha256, afterSha256 } : null;
 };
 
 /** The checkpoint verifier establishes the exact carried WORK change. This

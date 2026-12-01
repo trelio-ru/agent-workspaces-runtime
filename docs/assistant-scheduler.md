@@ -132,8 +132,12 @@ pass may release its own writer while both attempts keep their fences. Other
 tasks on the device continue. Only authoritative settlement of the original
 operation can remove its fence.
 
-If an owner-answer turn resumed an earlier canonical Run and checkpointed its
-own WORK before stopping, a due calendar check can use that material. The host
+If an owner-answer turn checkpointed its own WORK in a fresh or resumed
+canonical Run before stopping, a due calendar check can use that material.
+A lost checkpoint reply is recoverable from the exact committed server
+checkpoint, unchanged local Run metadata and the two verified WORK blobs.
+Closed metadata reads and reads of an explicitly resumed named Workspace
+provide no evidence about the task file. The host
 binds both released writers, the original answered notification, the exact
 turn, Run, checkpoint, file digests and clock to the new restricted pass.
 The notification stays attached to its original delivery. The native turn input
