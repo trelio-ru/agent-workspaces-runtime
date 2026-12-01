@@ -348,6 +348,12 @@ test("background page binds its exact target, ignores another popup and avoids n
 
 test("explicit foreground override and headless launch preserve the original Playwright lifecycle", async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-browser-launch-modes-")));
+  // Playwright is a fixture here. On POSIX, the version probe should likewise
+  // use a fixture so a slow installed Chrome cannot change the launch options.
+  const chromeExecutable = process.platform === "win32" ? undefined : path.join(root, "chromium");
+  if (chromeExecutable) {
+    fs.writeFileSync(chromeExecutable, "#!/bin/sh\nprintf '%s\\n' 'Chromium 156.0.8078.4'\n", { mode: 0o700 });
+  }
   const environment = { ...bindingEnvironment(), TRELIO_CACHE_HOME: path.join(root, "cache") };
   const prior = new Map(Object.keys(environment).map((name) => [name, process.env[name]]));
   const module = path.join(environment.TRELIO_CACHE_HOME, "browser-session", `playwright-${PLAYWRIGHT_VERSION}`, "node_modules", "playwright-core");
@@ -361,7 +367,7 @@ test("explicit foreground override and headless launch preserve the original Pla
     Object.assign(process.env, environment);
     for (const options of [{ headed: true, startInBackground: false }, { headed: false },
       { headed: false, launchArguments: ["--user-agent=provider-test"] }]) {
-      await withPersistentBrowserSession({ ...options, profileDirectory: path.join(root, "profile"),
+      await withPersistentBrowserSession({ ...options, chromeExecutable, profileDirectory: path.join(root, "profile"),
         downloadsDirectory: path.join(root, "downloads"), lockPath: path.join(root, "lock"),
         prepareContext: (context) => {
           const preferences = JSON.parse(fs.readFileSync(path.join(root, 'profile', 'Default', 'Preferences')));
@@ -375,6 +381,7 @@ test("explicit foreground override and headless launch preserve the original Pla
           else {
             assert.equal(userAgentArguments.length, 1);
             assert.match(userAgentArguments[0], /^--user-agent=Mozilla\/5\.0 .* Chrome\/\d+\.0\.0\.0 /u);
+            if (chromeExecutable) assert.match(userAgentArguments[0], / Chrome\/156\.0\.0\.0 /u);
           }
         } }, async (page) => {
         assert.equal(await page.bringToFront(), "foreground-requested");
