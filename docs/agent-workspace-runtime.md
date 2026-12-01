@@ -1896,7 +1896,8 @@ Runtime ограничивает и полученные, и распакова�
 
 При известных сетевых ошибках (DNS/socket, timeout, HTTP, обрыв ответа,
 транспорт OAuth metadata) `tools/list` успешно возвращает host-owned
-`trelio_retry_catalog`, `trelio_connect` и в Codex стабильный `trelio_read`.
+`trelio_retry_catalog`, `trelio_connect` и в Codex стабильные
+`trelio_read`, `prepare_codex_connection` и `approve_agent_workspace_bridge_pairing`.
 В Codex тот же список возвращается при тайм-ауте подготовки macOS Keychain
 helper. Этап `keychain_preparation` различает ожидание блокировки
 (`MACOS_KEYCHAIN_PREPARATION_TIMEOUT`) и сборку
@@ -1920,9 +1921,10 @@ Raw message, URL, пути, тела HTTP, cause/stack и credentials не ра�
 Для неклассифицированного исключения причина `UNKNOWN`. Путь, сообщение
 исключения, вывод дочернего процесса, OAuth-данные и идентификаторы не
 копируются. Отказ остаётся отказом, его проекция не добавляет повтор или вход.
-При подтверждённом auth/scope отказе Codex сохраняет схему `trelio_read` для
-продолжения после согласия. Без действующего grant она не выдаёт каталога
-или данных. Остальные desktop OAuth profiles сохраняют `trelio_connect`.
+При подтверждённом auth/scope отказе Codex сохраняет те же определения чтения
+и привязки для продолжения после согласия. Без действующего grant они не
+выдают данные и не меняют состояние. Остальные desktop OAuth profiles
+сохраняют `trelio_connect`.
 
 Проверенный legacy helper используется по прежнему пути. При холодной сборке
 runtime использует отдельный кеш, поэтому старый `build.lock` без данных о
@@ -1972,6 +1974,15 @@ backend, затем runtime. Штатные ACL, OAuth, model admission и вы�
 Нативная проверка отключает `mcp_tool_list_changed`, доводит первый каталог до
 тайм-аута и в том же ходе проверяет открытие найденного навыка, чтение реестра
 и получение принятого материала из зашифрованной папки через declared local route.
+
+`prepare_codex_connection` и `approve_agent_workspace_bridge_pairing`
+доступны в первом каталоге как отдельные native tools, в том числе когда
+Codex не перечитывает список после `tools/list_changed`. Для обоих runtime
+запрашивает точное определение через действующий OAuth и сохраняет штатное
+одобрение клиента. Сетевой тайм-аут не повторяет нативный вызов. Ошибка
+`TRELIO_BRIDGE_PAIRING_REQUIRED` возвращает exact `nextCall` с двумя
+публичными полями. Backend проверяет ACL, source grant и одноразовый запрос.
+После одобрения агент повторяет остановленный шаг один раз.
 
 <a id="catalog-permissions"></a>
 

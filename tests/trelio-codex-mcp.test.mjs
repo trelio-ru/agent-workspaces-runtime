@@ -351,7 +351,8 @@ test("catalogue transport failures preserve visible recovery and only closed rea
     await handler(frame("initialize"), { clientInfo });
     const listed = await handler(frame("tools/list"));
     assert.equal(listed.error, undefined);
-    assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read"]);
+    assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read",
+      "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     assert.equal(listed.result._meta["trelio/catalogReason"], error.code);
     assert.ok(listed.result.tools[0].description.includes(error.code), "reason reaches model without hidden metadata");
     assert.equal(listed.result.tools[0].annotations.readOnlyHint, true);
@@ -380,7 +381,8 @@ test("catalogue auth, integrity, vault and cancellation failures are not network
     await handler(frame("initialize"), { clientInfo });
     const response = await handler(frame("tools/list"));
     if (["TRELIO_CODEX_AUTH_REQUIRED", "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(code)) {
-      assert.deepEqual(response.result.tools.map(tool => tool.name), ["trelio_connect", "trelio_read"]);
+      assert.deepEqual(response.result.tools.map(tool => tool.name), ["trelio_connect", "trelio_read",
+        "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     } else {
       const expectedCode = code === "PRIVATE_VAULT_FAILED" ? "TRELIO_CODEX_MCP_FAILED" : code;
       const expectedReason = code === "PRIVATE_VAULT_FAILED" ? "UNKNOWN" : code;
@@ -459,7 +461,8 @@ test("Keychain preparation timeouts keep Codex recovery available without openin
     const handler = createCodexMcpHandler({ connect: () => connection });
     assert.ok((await handler(frame("initialize"), { clientInfo })).result);
     const listing = await handler(frame("tools/list"));
-    assert.deepEqual(listing.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read"]);
+    assert.deepEqual(listing.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read",
+      "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     assert.match(listing.result.tools[0].description, new RegExp(reason, "u"));
     assert.equal(listing.result._meta["trelio/catalogReason"], reason);
     assert.equal(listing.result._meta["trelio/catalogTiming"].stage, "keychain_preparation");
@@ -869,7 +872,8 @@ test("real Codex stdio survives HTTP 503 catalogue failure and reloads without O
   try {
     assert.ok((await request("initialize", { clientInfo, protocolVersion: "2025-03-26" })).result);
     const initial = await request("tools/list");
-    assert.deepEqual(initial.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read"]);
+    assert.deepEqual(initial.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read",
+      "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     const retry = () => request("tools/call", { name: "trelio_retry_catalog", arguments: {} });
     assert.equal(readResult(await retry()).reason, "REMOTE_MCP_HTTP_ERROR");
     assert.equal(notifications.length, 0);
@@ -1394,8 +1398,89 @@ test("an unpaired Codex call leaves the company decision to the backend and retu
   assert.equal(denial.isError, true);
   assert.equal(denial.structuredContent.code, "TRELIO_BRIDGE_PAIRING_REQUIRED");
   assert.equal(denial.structuredContent.pairingId, pairing.pairingId);
+  const nextCall = { tool: "approve_agent_workspace_bridge_pairing",
+    arguments: { pairingId: pairing.pairingId, deviceName: pairing.deviceName } };
+  assert.deepEqual(denial.structuredContent.nextCall, nextCall);
   assert.doesNotMatch(JSON.stringify(denial), /codeVerifier/u);
   assert.deepEqual(received, [{ taskNumber: 42 }, { taskNumber: 42 }]);
+  const local = await handleLocalMcpMessage(frame("tools/call", {
+    name: "open_codex_connection_wizard", arguments: { companySlug: "fixture" },
+  }), { clientInfo, codexMcpRuntime: true,
+    callTool: async () => { throw Object.assign(new Error(), { code: "TRELIO_BRIDGE_PAIRING_REQUIRED", pairing }); } });
+  assert.deepEqual(readResult(local).nextCall, nextCall);
+  assert.doesNotMatch(JSON.stringify(local), /codeVerifier/u);
+});
+
+test("Codex can approve the device and prepare the wizard from its cached pre-OAuth list", async () => {
+  const approval = "approve_agent_workspace_bridge_pairing", wizard = "prepare_codex_connection";
+  const pairing = { pairingId: "11111111-1111-4111-8111-111111111111", deviceName: "Fixture device" };
+  const calls = [], lookups = [];
+  let signedIn = false, approvalAvailable = true;
+  const definitions = [
+    { name: approval, inputSchema: { type: "object" },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
+    { name: wizard, inputSchema: { type: "object" },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } },
+  ];
+  const handler = createCodexMcpHandler({ connect: () => ({
+    listTools: async (_signal, { toolNames, readRecovery } = {}) => {
+      lookups.push(toolNames);
+      assert.ok(!readRecovery, "setup stays in the server's ordinary native catalog");
+      if (!signedIn) throw new RemoteMcpHostError("TRELIO_CODEX_AUTH_REQUIRED", "fixture");
+      return definitions.filter(tool => (approvalAvailable || tool.name !== approval) && (!toolNames || toolNames.includes(tool.name)));
+    },
+    connect: async () => { signedIn = true; return { connected: true }; },
+    call: async (name, args) => { calls.push([name, args]); return { structuredContent: { dispatched: name }, content: [] }; },
+  }) });
+  const call = (name, args) => handler(frame("tools/call", { name, arguments: args }), { clientInfo });
+  await handler(frame("initialize"), { clientInfo });
+  const first = (await handler(frame("tools/list"))).result.tools;
+  assert.deepEqual(first.find(tool => tool.name === approval).annotations, definitions[0].annotations);
+  assert.deepEqual(first.find(tool => tool.name === wizard).annotations, definitions[1].annotations);
+  assert.equal(readResult(await call(approval, pairing)).code, "TRELIO_CODEX_AUTH_REQUIRED");
+  assert.equal(readResult(await call("trelio_connect", {})).connected, true);
+  // The client has not re-listed. The original, visible approved tool still
+  // dispatches only after an exact live selection on the authenticated route.
+  assert.equal(readResult(await call(approval, pairing)).dispatched, approval);
+  assert.equal(readResult(await call(wizard, { companySlug: "fixture" })).dispatched, wizard);
+  assert.equal(readResult(await call("trelio_read", { name: wizard, arguments: { companySlug: "fixture" } })).code, "TRELIO_CODEX_INPUT_INVALID");
+  assert.equal(readResult(await call("trelio_read", { name: approval, arguments: pairing })).code, "TRELIO_CODEX_INPUT_INVALID");
+  assert.equal(readResult(await call(approval, { ...pairing, codeVerifier: "private" })).code, "TRELIO_CODEX_INPUT_INVALID");
+  approvalAvailable = false;
+  assert.equal(readResult(await call(approval, pairing)).code, "TRELIO_CODEX_TOOL_UNAVAILABLE");
+  assert.deepEqual(lookups, [undefined, [approval], undefined, [approval], [wizard], [approval]]);
+  assert.deepEqual(calls, [[approval, pairing], [wizard, { companySlug: "fixture" }]]);
+});
+
+test("standalone Codex never replays a timed-out native setup call", async t => {
+  const approval = "approve_agent_workspace_bridge_pairing", wizard = "prepare_codex_connection";
+  const attempts = [];
+  let generation = 0;
+  const handler = standaloneRetryFixture(async ({ payload, sessionId }) => {
+    if (payload.method === "initialize") {
+      return retryFixtureResult(payload, `session-${++generation}`, { protocolVersion: "2025-03-26" });
+    }
+    if (payload.method === "notifications/initialized") return retryFixtureResult(payload, sessionId, {});
+    if (payload.method === "tools/list") {
+      const { "trelio/toolNames": [name], "trelio/readRecovery": readRecovery } = payload.params._meta;
+      assert.equal(readRecovery, undefined);
+      return retryFixtureResult(payload, sessionId, { tools: [{ name, inputSchema: { type: "object" },
+        annotations: { readOnlyHint: name === wizard, destructiveHint: false, openWorldHint: false } }] });
+    }
+    attempts.push(payload.params.name);
+    throw retryFixtureTimeout();
+  }, async ({ input }) => input);
+  t.after(() => handler.close());
+  const context = { clientInfo };
+  await handler(frame("initialize"), context);
+  const cases = [[wizard, { companySlug: "fixture" }],
+    [approval, { pairingId: "11111111-1111-4111-8111-111111111111", deviceName: "Fixture device" }]];
+  for (const [name, args] of cases) {
+    const failed = await handler(frame("tools/call", { name, arguments: args }), context);
+    assert.equal(failed.result.isError, true);
+    assert.equal(readResult(failed).code, "ETIMEDOUT");
+  }
+  assert.deepEqual(attempts, [wizard, approval]);
 });
 
 test("a verified upgrade before remote dispatch hands the original Codex frame to the signed delegate", async () => {

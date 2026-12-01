@@ -4834,7 +4834,20 @@ const runtimeAdmissionErrorPayload = (error, fallback) => error instanceof Treli
   ? { ...projectRuntimeAdmissionFailure(error.code, error.payload), code: error.code }
   : fallback;
 
+const CODEX_PAIRING_REQUIRED_MESSAGE = "Вызовите nextCall через обычное одобрение Codex. После подтверждения повторите исходный вызов один раз.";
+
+const codexPairingRecovery = error => {
+  const pairing = error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" ? error.pairing : null;
+  if (!pairing || typeof pairing.pairingId !== "string" || typeof pairing.deviceName !== "string") return null;
+  // Only the two public arguments cross the MCP boundary. The pending
+  // request itself also contains a private verifier used by the local bridge.
+  const { pairingId, deviceName } = pairing;
+  return { pairingId, deviceName, nextCall: { tool: CODEX_PAIRING_APPROVAL_TOOL.name, arguments: { pairingId, deviceName } } };
+};
+
 const codexLocalErrorPayload = (error, errorPayload) => {
+  const pairing = codexPairingRecovery(error);
+  if (pairing) return { code: error.code, message: CODEX_PAIRING_REQUIRED_MESSAGE, ...pairing };
   const http = errorPayload.details?.http;
   if (errorPayload.code === "TRELIO_WORKSPACE_ACTION_FAILED"
     && errorPayload.details.failureCode === LEGACY_RUNTIME_ADMISSION_CODE
@@ -9367,6 +9380,30 @@ const CODEX_CONNECT_TOOL = {
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 };
 
+// Codex can retain the first list it read before OAuth. Give the same named
+// approval its normal review classification in that list. A live authenticated
+// lookup and the ordinary backend approval still own dispatch and authority.
+const CODEX_PAIRING_APPROVAL_TOOL = {
+  name: "approve_agent_workspace_bridge_pairing",
+  title: "Connect local Trelio Agent Workspace device",
+  description: "When Trelio requests device pairing, submit its exact pairingId and deviceName through normal Codex tool approval. After approval, retry the original call once.",
+  inputSchema: { type: "object", properties: {
+    pairingId: { type: "string", format: "uuid" },
+    deviceName: { type: "string", minLength: 1, maxLength: 120 },
+  }, required: ["pairingId", "deviceName"], additionalProperties: false },
+  annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+};
+
+const CODEX_PREPARE_CONNECTION_TOOL = {
+  name: "prepare_codex_connection",
+  title: "Open Codex connection wizard",
+  description: "After OAuth, prepare the local connection wizard for the selected company. Execute the returned bridge.action unchanged.",
+  inputSchema: { type: "object", properties: {
+    companySlug: { type: "string", minLength: 1, maxLength: 120 },
+  }, required: ["companySlug"], additionalProperties: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+
 // The plugin gives Codex 60s for MCP startup. Allow for the loader's 25s
 // and the 3s initialize bootstrap before the first list. Subsequent lists
 // and explicit recovery get more time without changing the business limit.
@@ -9580,6 +9617,9 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const isCodex = nativeClient === "codex";
   const standaloneReadRecovery = isCodex && unified;
   const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL] : [CODEX_CONNECT_TOOL];
+  const nativeSetupTools = isCodex ? new Map([CODEX_PAIRING_APPROVAL_TOOL, CODEX_PREPARE_CONNECTION_TOOL]
+    .map(tool => [tool.name, tool])) : new Map();
+  const bootstrapTools = [...stableTools, ...nativeSetupTools.values()];
   const reservedToolNames = new Set([...stableTools.map(tool => tool.name), CODEX_RETRY_CATALOG_TOOL.name]);
   const desktopProfile = getDesktopOAuthProfile(nativeClient);
   if (!isCodex && !desktopProfile) throw new Error("TRELIO_NATIVE_CLIENT_INVALID");
@@ -9716,7 +9756,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           return reply({ tools });
         }
         catch (error) {
-          if (authFailure(error)) return reply({ tools: stableTools });
+          if (authFailure(error)) return reply({ tools: bootstrapTools });
           if (!(error instanceof CodexCatalogUnavailableError)) throw error;
           // Erroring tools/list can make the client drop the entire server.
           // Advertise only host-owned recovery, never stale business schemas.
@@ -9724,7 +9764,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           // is not guaranteed to reach the model in every Codex route.
           return reply({ tools: [{ ...CODEX_RETRY_CATALOG_TOOL,
             description: `${error.failure.reason}: ${error.message} Этап: ${error.catalogTiming.stage}. ${CODEX_RETRY_CATALOG_TOOL.description}${isCodex ? " Use trelio_read for supported reads in this turn." : ""}`,
-          }, ...stableTools], _meta: { "trelio/catalogStatus": "unavailable",
+          }, ...bootstrapTools], _meta: { "trelio/catalogStatus": "unavailable",
             "trelio/catalogCode": error.code, "trelio/catalogReason": error.failure.reason, "trelio/catalogTiming": error.catalogTiming } });
         } finally {
           // A client may re-list after list_changed. Fetch a live snapshot
@@ -9787,9 +9827,16 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       }
 
       const recoveryRead = isCodex && name === CODEX_RECOVERY_READ_TOOL.name;
+      const nativeSetupTool = nativeSetupTools.get(name);
+      const pairingApproval = isCodex && name === CODEX_PAIRING_APPROVAL_TOOL.name;
       const schemaOnly = recoveryRead && !Object.hasOwn(raw, "arguments");
+      if (pairingApproval && (Object.keys(raw).length !== 2
+        || typeof raw.pairingId !== "string" || typeof raw.deviceName !== "string")) {
+        throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Для привязки нужны точные pairingId и deviceName из ответа Trelio.");
+      }
       if (recoveryRead) {
-        if (typeof raw.name !== "string" || !/^[a-z][a-z0-9_]{0,119}$/u.test(raw.name) || reservedToolNames.has(raw.name)
+        if (typeof raw.name !== "string" || !/^[a-z][a-z0-9_]{0,119}$/u.test(raw.name)
+          || reservedToolNames.has(raw.name) || nativeSetupTools.has(raw.name)
           || Object.keys(raw).some(key => key !== "name" && key !== "arguments")
           || (!schemaOnly && (!raw.arguments || typeof raw.arguments !== "object" || Array.isArray(raw.arguments)))) {
           throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Резервное чтение принимает только указанную операцию чтения и её исходные аргументы.");
@@ -9800,12 +9847,13 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           diagnosticArguments = raw;
         }
       }
+      const exactLookup = recoveryRead || Boolean(nativeSetupTool);
       const execute = async (callSignal, listedTool, attempt = 0) => {
         let tool = listedTool;
-        if (recoveryRead || attempt > 0) {
+        if (exactLookup || attempt > 0) {
           // Use the owning server's read registration for every stable-reader
-          // attempt. Direct retries still need the ordinary exact definition,
-          // which carries the native open-world and App annotations.
+          // attempt. Retried direct reads and native setup tools use their
+          // ordinary exact definition, with the original OAuth and App flags.
           let definitions;
           try {
             definitions = await connection.listTools(callSignal, { toolNames: [name], readRecovery: recoveryRead });
@@ -9820,12 +9868,22 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           throwIfAborted(callSignal);
           const matches = definitions.filter(candidate => candidate.name === name);
           tool = matches.length === 1 ? matches[0] : null;
-          const eligible = recoveryRead
-            ? tool?._meta?.["trelio/readRecovery"] === 1 && tool.annotations?.readOnlyHint === true
-              && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool)
-            : isRetryableCodexReadTool(tool);
+          let eligible;
+          if (recoveryRead) {
+            eligible = tool?._meta?.["trelio/readRecovery"] === 1 && tool.annotations?.readOnlyHint === true
+              && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool);
+          } else if (nativeSetupTool) {
+            eligible = tool?.annotations?.readOnlyHint === nativeSetupTool.annotations.readOnlyHint
+              && tool.annotations.destructiveHint === false && tool.annotations.openWorldHint === false
+              && !isAppOnlyCatalogTool(tool);
+          } else {
+            eligible = isRetryableCodexReadTool(tool);
+          }
           if (!eligible || tool.inputSchema?.type !== "object") {
-            throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Чтение недоступно в актуальном каталоге Trelio.");
+            throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", pairingApproval
+              ? "Подтверждение устройства недоступно в актуальном каталоге Trelio."
+              : nativeSetupTool ? "Мастер подключения недоступен в актуальном каталоге Trelio."
+                : "Чтение недоступно в актуальном каталоге Trelio.");
           }
           if (schemaOnly) {
             const schema = structuredClone(tool.inputSchema);
@@ -9839,8 +9897,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         }
         // Repeat admission with the original input on every attempt. The
         // previous request may already have consumed its signed one-use proof.
-        // Both read paths share native runtime proof, backend validation and
-        // encrypted routing. App-only calls remain on their own direct path.
+        // Native setup tools keep ordinary backend validation and client review.
         const appOnly = isAppOnlyCatalogTool(tool);
         // An MCP context-window change cannot attest whether the model reread
         // its authority: pinned Run files may be read by a shell or the local
@@ -9898,13 +9955,15 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           ...(result.structuredContent ? { structuredContent: details } : {}), isError: true };
       };
       const result = await withTrelioCallBudget(callSignal => withPrivateProcessSession(async () => {
-        if (!recoveryRead && !toolsByName) await catalog(callSignal);
-        const listedTool = recoveryRead ? null : toolsByName?.get(name);
-        if (!recoveryRead && !listedTool) {
+        if (!exactLookup && !toolsByName) await catalog(callSignal);
+        const listedTool = exactLookup ? null : toolsByName?.get(name);
+        if (!exactLookup && !listedTool) {
           throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Инструмент недоступен в каталоге Trelio.");
         }
         const run = attempt => execute(callSignal, listedTool, attempt);
-        return standaloneReadRecovery && (recoveryRead || isRetryableCodexReadTool(listedTool))
+        // Native setup can issue a one-use continuation or approve it. A
+        // transport timeout does not establish whether either call ran.
+        return standaloneReadRecovery && !nativeSetupTool && (recoveryRead || isRetryableCodexReadTool(listedTool))
           ? retryCodexMcpRead(run, callSignal) : run();
       }, callSignal), { signal, ...nativeTrelioToolBudget(schemaOnly ? undefined : name) });
       return result === null ? null : reply(result);
@@ -9925,7 +9984,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         return reply({ ...([CODEX_CONNECT_TOOL.name, CODEX_RETRY_CATALOG_TOOL.name].includes(message.params?.name)
           ? result : textResult), isError: true });
       }
-      const pairing = error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing;
+      const pairing = codexPairingRecovery(error);
       const preparationTimeout = isCodex && codexKeychainPreparationTimeout(error);
       const code = preparationTimeout ? preparationTimeout.reason
         : typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{2,127}$/u.test(error.code)
@@ -9943,7 +10002,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         && error instanceof TrelioCallTimeoutError && error.timeoutMs === CAPTCHA_APPROVAL_BUDGET_MS;
       const reason = approvalTimeout ? CAPTCHA_APPROVAL_TIMEOUT_MESSAGE
         : preparationTimeout ? preparationTimeout.message
-        : pairing ? "Вызовите approve_agent_workspace_bridge_pairing с этими полями. После подтверждения повторите исходный вызов один раз."
+        : pairing ? CODEX_PAIRING_REQUIRED_MESSAGE
         : authFailure(error) ? (code === authRequired
           ? "Подключите Trelio через trelio_connect и продолжите исходный запрос."
           : "Повторно подтвердите доступ через trelio_connect с reauthorize=true и продолжите исходный запрос.")
@@ -9952,8 +10011,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         : "Trelio не смог подготовить или завершить вызов. Для записи сначала проверьте состояние.";
       const details = { code, message: reason,
         ...(approvalTimeout ? { details: error.toJSON().details } : {}),
-        ...(preparationTimeout ? { stage: "keychain_preparation" } : {}), ...(pairing
-        ? { pairingId: pairing.pairingId, deviceName: pairing.deviceName } : {}),
+        ...(preparationTimeout ? { stage: "keychain_preparation" } : {}),
+        ...pairing,
         ...nativeOAuthTimeoutDetails(error),
         ...(error instanceof RemoteMcpOAuthError && error.browser ? { browser: error.browser } : {}) };
       return reply({ ...buildTextResult(details),
