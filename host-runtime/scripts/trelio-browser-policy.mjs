@@ -21,6 +21,28 @@ export function committedBrowserFrameUrl(frame) {
   }
 }
 
+/** Runs in both isolated browser worlds. A login form can have a recovery
+ * button that is also a native submit. Prefer the one explicit continuation
+ * over that generic match. Multiple explicit continuations stay ambiguous. */
+export function selectProtectedPasswordContinuation(form) {
+  const buttons = document.querySelectorAll('button,input[type="submit"]');
+  if (buttons.length > 64) return null;
+  const named = [], native = [];
+  for (const button of buttons) {
+    if (button.disabled || button.form !== form || button.hidden || button.closest('[hidden],[inert]')) continue;
+    const style = getComputedStyle(button), rect = button.getBoundingClientRect();
+    if (style.display === 'none' || style.visibility !== 'visible' || style.opacity === '0'
+      || rect.width <= 0 || rect.height <= 0) continue;
+    if (form && button.type === 'submit') native.push(button);
+    if (button instanceof HTMLButtonElement && button.type !== 'reset') {
+      const label = button.innerText.trim().toLowerCase();
+      if (/^(next|continue|sign in|далее|продолжить|войти)$/u.test(label)) named.push({ button, label });
+    }
+  }
+  if (named.length) return named.length === 1 ? named[0] : null;
+  return native.length === 1 ? { button: native[0], label: null } : null;
+}
+
 /** The same completion-based pacing contract delivered by the Yandex Search
  * and Google AI Search skills. The owning browser worker keeps ONE controller
  * for the logical search session; short CLI calls must not reset its clock.

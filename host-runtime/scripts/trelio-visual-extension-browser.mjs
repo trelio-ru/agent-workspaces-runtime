@@ -1,4 +1,4 @@
-import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget } from './trelio-browser-policy.mjs';
+import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
 import { buildTextObserverScript, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -755,7 +755,7 @@ export class ExtensionVisualBrowser {
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
-    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)});`, { mode: 0o600 });
+    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()});`, { mode: 0o600 });
     if (this.attachmentDownloads) await fs.writeFile(path.join(extension, 'attachment-router.js'), `(${visualAttachmentRouter.toString()})();`, { mode: 0o600 });
     if (this.audioDownloads) {
       await fs.writeFile(path.join(extension, 'audio-receiver.js'), `(${visualAudioReceiver.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });

@@ -1045,7 +1045,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
  * Top-frame origin, document token, uniqueness, form destination and the whole
  * challenge are checked again immediately before each field and submission.
  */
-export function installVisualAuthentication(definition, manualCompletion = null) {
+export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation) {
   if (window.top !== window) return;
   const documentId = crypto.randomUUID(), spent = new Set();
   const visible = element => {
@@ -1123,13 +1123,9 @@ export function installVisualAuthentication(definition, manualCompletion = null)
           && !password.value && password.autocomplete !== 'new-password'
           && ![...document.querySelectorAll('input[autocomplete="one-time-code" i]')].some(visible);
         if (!ready) { respond(null); return; }
-        const buttons = [...document.querySelectorAll('button,input[type="submit"]')];
-        if (buttons.length > 64) { respond(null); return; }
-        const next = buttons.filter(button => visible(button) && !button.disabled && button.form === password.form
-          && (button.form && button.type === 'submit' || button instanceof HTMLButtonElement && button.type !== 'reset'
-            && /^(next|continue|sign in|далее|продолжить|войти)$/iu.test(button.innerText.trim())));
-        if (next.length !== 1) { respond(null); return; }
-        const button = next[0];
+        const next = selectPasswordContinuation(password.form);
+        if (!next) { respond(null); return; }
+        const { button } = next;
         if (button.form) {
           const action = new URL(button.getAttribute('formaction') || button.form.action, location.href);
           const target = button.formTarget || button.form.target || '_self';

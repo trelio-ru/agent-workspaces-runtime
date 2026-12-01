@@ -46,7 +46,10 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
               <form method="post" action="/signed-in">
               <div hidden><input type="password" name="hidden-copy" value="untouched"></div>
               <input type="password" name="password" aria-label="Password">
-              <button type="submit" style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button></form>`);
+              <button type="submit" formaction="/wrong-continuation"
+                style="position:absolute;left:30px;top:175px;width:170px;height:50px">Forgot password</button>
+              <button type="submit" name="intent" value="continue"
+                style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button></form>`);
           });
           return;
         }
@@ -55,9 +58,15 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
           request.on('data', part => { body += part; });
           request.on('end', () => {
             const fields = new URLSearchParams(body);
-            received.push(fields.get('password') === passwordValue && fields.get('hidden-copy') === 'untouched');
+            received.push(fields.get('password') === passwordValue && fields.get('hidden-copy') === 'untouched'
+              && fields.get('intent') === 'continue');
             response.end('<!doctype html><title>Fixture</title><p>VERIFIED AUTHENTICATED DOCUMENT</p>');
           });
+          return;
+        }
+        if (request.url === '/wrong-continuation' && request.method === 'POST') {
+          received.push(false);
+          response.end('<!doctype html><title>Unexpected continuation</title>');
           return;
         }
         response.end(`<!doctype html><title>Fixture</title>

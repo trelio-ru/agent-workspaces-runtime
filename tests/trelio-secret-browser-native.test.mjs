@@ -1281,6 +1281,37 @@ test("Chrome fallback fills both fields and binds the exact visible submit point
   assert.deepEqual(f.events, ["username", "password"]);
 });
 
+test("the password click remains pinned to the unique named continuation after fill", () => {
+  const f = controllerFixture();
+  const password = f.fields["#password"], next = f.fields["#login"];
+  const recovery = new f.realm.HTMLButtonElement("recover");
+  const form = { action: targetUrl, target: "" };
+  Object.assign(password, { type: "password", form });
+  Object.assign(next, { type: "submit", innerText: "Continue", form });
+  Object.assign(recovery, { type: "submit", innerText: "Forgot password", form });
+  f.realm.HTMLElement.prototype.closest = () => null;
+  f.realm.HTMLElement.prototype.getAttribute = () => null;
+  f.realm.URL = URL;
+  const buttons = [recovery, next];
+  f.realm.document.querySelectorAll = selector => selector === 'input[type="password"]' ? [password] : buttons;
+  vm.runInContext(createSecretBrowserControllerExpression(context.targetOrigin,
+    [{ fieldKey: "password", selector: 'input[type="password"]' }],
+    undefined, targetUrl, undefined, true, true), f.realm);
+  assert.equal(f.realm.__trelioSecretBrowserController().status, "ready");
+  assert.equal(f.realm.__trelioSecretBrowserApply({ password: values.password }).outcome, "succeeded");
+  assert.equal(f.realm.__trelioSecretBrowserCheckFollowingClick(15, 25), true);
+
+  f.realm.document.elementFromPoint = () => recovery;
+  assert.equal(f.realm.__trelioSecretBrowserCheckFollowingClick(15, 25), false);
+  f.realm.document.elementFromPoint = () => next;
+  recovery.innerText = "Next";
+  assert.equal(f.realm.__trelioSecretBrowserCheckFollowingClick(15, 25), false);
+  recovery.innerText = "Forgot password";
+  next.innerText = "Recover account";
+  buttons.shift();
+  assert.equal(f.realm.__trelioSecretBrowserCheckFollowingClick(15, 25), false);
+});
+
 test("SMTP-style named controls and input submit fill without returning credential bytes", () => {
   const f = controllerFixture();
   const username = f.fields["#username"], password = f.fields["#password"];

@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { trelioCallSignal, waitWithinTrelioCall } from "./trelio-hook-private-session.mjs";
-import { committedBrowserFrameUrl } from "./trelio-browser-policy.mjs";
+import { committedBrowserFrameUrl, selectProtectedPasswordContinuation } from "./trelio-browser-policy.mjs";
 import { systemChromiumHeadlessUserAgentSwitch, withBrowserAccountState } from "./trelio-browser-session.mjs";
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
@@ -441,6 +441,7 @@ const installSecretBrowserController = (
   expectedUrl,
   allowFollowingClick = false,
   observedPassword = false,
+  selectPasswordContinuation,
 ) => {
   // A later step can reuse the same URL/document/isolated world (SPA login).
   // Replace the completed controller rather than retaining its old targets.
@@ -718,11 +719,20 @@ const installSecretBrowserController = (
   // renderer returns a boolean, never a fresh picture, label or field value.
   if (allowFollowingClick && !submitSelector) {
     const originalResolve = globalThis.__trelioSecretBrowserController;
+    let passwordContinuation, passwordForm;
     globalThis.__trelioSecretBrowserController = () => {
       const result = originalResolve();
       if (result.status !== "ready") return result;
       const form = state.targets[0]?.target.form;
       if (!state.targets.every(({ target }) => target.form === form)) return result;
+      if (observedPassword) {
+        // Pin the chosen button, not every submit. A second same-form
+        // button could otherwise move under the original click after fill.
+        passwordForm = form;
+        passwordContinuation = selectPasswordContinuation(passwordForm);
+        state.followingButtons = passwordContinuation ? [passwordContinuation.button] : [];
+        return result;
+      }
       const buttons = document.querySelectorAll('button,input[type="submit"],input[type="button"]');
       if (buttons.length <= 64) state.followingButtons = [...buttons].filter(
         button => button.form === form && isSupportedSubmit(button) && !button.disabled && isVisible(button));
@@ -731,6 +741,13 @@ const installSecretBrowserController = (
     globalThis.__trelioSecretBrowserCheckFollowingClick = (x, y) => {
       if (state.status !== "succeeded" || location.origin !== expectedOrigin || location.href !== expectedUrl)
         return false;
+      if (observedPassword) {
+        // The setter has dropped its field references. Only the original
+        // form and chosen button are needed for this value-free recheck.
+        const current = selectPasswordContinuation(passwordForm);
+        if (!current || current.button !== passwordContinuation?.button
+          || current.label !== passwordContinuation.label) return false;
+      }
       const hit = document.elementFromPoint(x, y);
       if (!hit) return false;
       return state.followingButtons?.some(button => button.contains(hit)
@@ -795,7 +812,7 @@ export const createSecretBrowserControllerExpression = (
   allowFollowingClick = false,
   observedPassword = false,
 ) => (
-  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword})`
+  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword},${selectProtectedPasswordContinuation.toString()})`
 );
 
 const targetOriginFromUrl = (rawUrl) => {
