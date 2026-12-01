@@ -1,6 +1,8 @@
 /** Optional Codex navigation and Run metadata. No model turn or chat inventory. */
 import { spawn } from "node:child_process";
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import crypto from 'node:crypto';
 import http from "node:http";
@@ -681,6 +683,144 @@ export const runCodexFolderPickerProcess = (file, args, options) => new Promise(
   });
 });
 
+/** External installation of the official ChatGPT extension for this OS user.
+ * Chrome owns the download, signatures, permission prompt and updates. */
+const chromeExtensionId = "hehggadaopoacecdllhhajmbjkdcmajg";
+const chromeUpdateUrl = "https://clients2.google.com/service/update2/crx";
+const chromeRegistryKey = `Software\\Google\\Chrome\\Extensions\\${chromeExtensionId}`;
+const chromePreferenceName = `${chromeExtensionId}.json`;
+
+const chromeStat = (filesystem, file) => filesystem.lstat(file).catch(error => {
+  if (error.code === "ENOENT") return null;
+  throw error;
+});
+
+async function preferenceState(filesystem, file) {
+  const entry = await chromeStat(filesystem, file);
+  if (!entry) return "missing";
+  if (!entry.isFile() || entry.size > 4096) return "conflict";
+  // A regular file can be replaced after lstat. Do not follow a link or read
+  // an unbounded file when comparing an existing user's configuration.
+  const handle = await filesystem.open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const current = await handle.stat();
+    if (!current.isFile()) return "conflict";
+    const bytes = Buffer.alloc(4097);
+    const { bytesRead } = await handle.read(bytes);
+    if (bytesRead > 4096 || bytesRead !== current.size) return "conflict";
+    try {
+      const value = JSON.parse(bytes.toString("utf8", 0, bytesRead));
+      return value && Object.keys(value).length === 1 && value.external_update_url === chromeUpdateUrl
+        ? "configured" : "conflict";
+    } catch { return "conflict"; }
+  } finally { await handle.close(); }
+}
+
+async function registerMacPreference(filesystem, chromeRoot, signal) {
+  const directory = path.join(chromeRoot, "External Extensions");
+  const target = path.join(directory, chromePreferenceName);
+  try {
+    await filesystem.mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  // Constrain the write to Chrome's real per-user directory. A custom redirect
+  // is ambiguous and can point the installer at another user's configuration.
+  if (await filesystem.realpath(directory) !== directory) return "conflict";
+  const existing = await preferenceState(filesystem, target);
+  if (existing !== "missing") return existing;
+
+  // Stage complete bytes beside the target, then publish with link. Unlike
+  // rename this won't overwrite a different entry created after the read.
+  const temporary = path.join(directory, `.${chromePreferenceName}.${crypto.randomUUID()}.tmp`);
+  const handle = await filesystem.open(temporary, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify({ external_update_url: chromeUpdateUrl }) + "\n");
+    } finally { await handle.close(); }
+    signal?.throwIfAborted();
+    try { await filesystem.link(temporary, target); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+    return await preferenceState(filesystem, target);
+  } finally { await filesystem.unlink(temporary); }
+}
+
+async function registerWindowsPreference(environment, run, signal) {
+  const systemRoot = environment.SystemRoot ?? environment.SYSTEMROOT;
+  if (!/^[a-z]:[\\/]/iu.test(systemRoot ?? "")) return "unavailable";
+  const executable = path.win32.join(systemRoot, "System32", "reg.exe");
+  const invoke = args => run(executable, args, { shell: false, windowsHide: true,
+    signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])]),
+    maxBuffer: 4096, env: { SystemRoot: systemRoot, PATH: "" } });
+
+  const query = async (hive, view) => {
+    try { return (await invoke(["query", `${hive}\\${chromeRegistryKey}`, ...view])).stdout; }
+    catch (error) {
+      // REG QUERY uses code 1 for an absent key. Unexpected process failures
+      // are not absence. The add below still uses REG's own overwrite guard.
+      if (error.code === 1) return null;
+      throw error;
+    }
+  };
+  const decode = output => String(output).split(/\r?\n/u)
+    .some(line => /^\s*update_url\s+REG_SZ\s+(\S+)\s*$/iu.exec(line)?.[1] === chromeUpdateUrl)
+    ? "configured" : "conflict";
+  // Chromium uses the 32-bit machine view before the current user's view.
+  const machine = await query("HKLM", ["/reg:32"]);
+  if (machine !== null) return decode(machine);
+  const local = await query("HKCU", []);
+  if (local !== null) return decode(local);
+
+  signal?.throwIfAborted();
+  try {
+    // Keep /f absent and close stdin in the runner. If Chrome/another writer
+    // creates the value after our query, REG cannot confirm its overwrite.
+    await invoke(["add", `HKCU\\${chromeRegistryKey}`, "/v", "update_url", "/t", "REG_SZ", "/d", chromeUpdateUrl]);
+  } catch (error) {
+    if (error.code !== 1) throw error;
+  }
+  const saved = await query("HKCU", []);
+  return saved === null ? "unavailable" : decode(saved);
+}
+
+const ordinaryDirectory = async (filesystem, file) => (await chromeStat(filesystem, file))?.isDirectory() === true;
+
+/** Only inspect existence of the exact extension directory in ordinary Chrome
+ * profiles. Profile preferences, other extensions and account data are outside
+ * this operation. Files do not prove that the extension or @Chrome is enabled. */
+async function hasExtensionFiles(filesystem, root, signal) {
+  const profiles = await filesystem.opendir(root);
+  let entries = 0;
+  for await (const profile of profiles) {
+    signal?.throwIfAborted();
+    if (++entries > 512) throw Error("Chrome profile inventory exceeds its limit.");
+    if (!profile.isDirectory() || !/^(?:Default|Profile \d+)$/u.test(profile.name)) continue;
+    const extensions = path.join(root, profile.name, "Extensions");
+    if (await ordinaryDirectory(filesystem, extensions)
+      && await ordinaryDirectory(filesystem, path.join(extensions, chromeExtensionId))) return true;
+  }
+  return false;
+}
+
+const supportsCodexChromeRecovery = (platform = process.platform) => platform === "darwin" || platform === "win32";
+
+export async function recoverCodexChromeExtension({ platform = process.platform, filesystem = fs,
+  home = os.homedir(), environment = process.env, signal, run } = {}) {
+  if (!supportsCodexChromeRecovery(platform)) return "unavailable";
+  const chromeRoot = platform === "darwin"
+    ? path.join(home, "Library", "Application Support", "Google", "Chrome")
+    : /^[a-z]:[\\/]/iu.test(environment.LOCALAPPDATA ?? "")
+      && path.win32.join(environment.LOCALAPPDATA, "Google", "Chrome", "User Data");
+  // Only a Chrome data directory already created by Chrome is supported.
+  // Recovery doesn't provision browsers or create a synthetic Chrome profile.
+  if (!chromeRoot || !await ordinaryDirectory(filesystem, chromeRoot)) return "profile_missing";
+  if (await filesystem.realpath(chromeRoot) !== chromeRoot) return "conflict";
+  if (await hasExtensionFiles(filesystem, chromeRoot, signal)) return "files_present";
+  signal?.throwIfAborted();
+  return platform === "darwin" ? registerMacPreference(filesystem, chromeRoot, signal)
+    : registerWindowsPreference(environment, run, signal);
+}
+
 /** Fixed native programs and fixed scripts only. User paths/names never become
  * shell source, AppleScript/PowerShell code, a prompt, an environment or a log.
  * Cancellation preserves the form; unavailable GUI leaves manual path input. */
@@ -915,7 +1055,6 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
     || !safeConnectionName(previous.displayName) || typeof previous.createFolder !== "boolean")) {
     throw wizardError("CODEX_CONNECTION_LOCAL_STATE_INVALID");
   }
-  const { homedir } = await import("node:os");
   // The opener is read-only. Resolve the native project before displaying a
   // target, then pin it to this App capability until the human clicks Connect.
   const threadId = normalizeCodexNavigationThreadId(dependencies.codexThreadId);
@@ -934,11 +1073,12 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
   // A projectless Mac can start in a home folder without prompting for the
   // separate macOS Documents permission. Previously saved paths still win.
   const suggestedRoot = threadId && process.platform === "darwin"
-    ? path.join(homedir(), "Trelio") : path.join(homedir(), "Documents", "Trelio");
+    ? path.join(os.homedir(), "Trelio") : path.join(os.homedir(), "Documents", "Trelio");
   const state = { stage: "folder",
     folderPath: project?.folderPath ?? previous.folderPath ?? path.join(suggestedRoot, context.company.slug),
     displayName: previous.displayName ?? `Trelio · ${context.company.name}`.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, ""),
-    createFolder: project ? false : previous.createFolder ?? true };
+    createFolder: project ? false : previous.createFolder ?? true,
+    ...(supportsCodexChromeRecovery(dependencies.platform) ? { chromeRecoveryAvailable: true } : {}) };
   if (threadId) state.selection = project ? "current" : null;
   const now = Date.now();
   for (const [key, value] of wizardCapabilities) if (value.expiresAt <= now) wizardCapabilities.delete(key);
@@ -1073,7 +1213,7 @@ const verifyWizardFolderReadiness = async (folderPath, company, { filesystem, on
 
 export const handleCodexConnectionAction = async (origin, input, dependencies = {}) => {
   if (!object(input) || Object.keys(input).some(key => !["capabilityToken", "action", "settings"].includes(key))
-    || !["state", "pick", "save", "connect", "confirm_browser", "presented", "list_projects", "select_project"].includes(input.action)) {
+    || !["state", "pick", "save", "connect", "confirm_browser", "presented", "list_projects", "select_project", "chrome"].includes(input.action)) {
     throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
   }
   const cap = wizardCapabilities.get(input.capabilityToken);
@@ -1174,6 +1314,28 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
     if (input.action === "pick") await bridge.writePrivateJsonFile(cap.stateFile, {
       schemaVersion: 1, folderPath: cap.state.folderPath, displayName: cap.state.displayName, createFolder: cap.state.createFolder,
     });
+    if (input.action === "chrome") {
+      // The offline App sends this only after a folder registration and a
+      // deliberate Chrome recovery choice. Its live scope check above still
+      // applies. Optional Chrome I/O never rolls back the verified folder.
+      if (cap.state.stage !== "ready") throw wizardError("CODEX_CONNECTION_REGISTRATION_UNCONFIRMED");
+      if (!cap.state.chromeRecoveryAvailable) throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
+      try {
+        cap.state.chromeStatus = await recoverCodexChromeExtension({
+          platform: dependencies.platform,
+          filesystem: dependencies.chromeFilesystem ?? filesystem,
+          home: dependencies.chromeHome,
+          environment: dependencies.chromeEnvironment,
+          run: dependencies.chromeRun ?? runCodexFolderPickerProcess,
+          signal: dependencies.signal,
+        });
+      } catch {
+        // OS diagnostics can contain the home path or registry values. Only
+        // the independent optional status crosses the App boundary.
+        cap.state.chromeStatus = "unavailable";
+      }
+      return wizardResult(input.capabilityToken, cap, cap.state);
+    }
     if (input.action === "state" && cap.state.stage === "ready") {
       cap.state.stage = "folder";
     }
@@ -1293,7 +1455,7 @@ export const codexConnectionAppResource = () => ({
     "openai/widgetDescription": "Мастер подключения Codex: рабочая папка и проверенная регистрация в Trelio." },
   text: String.raw`<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Подключение Codex</title>
 <style>
-:root{color-scheme:light dark;font:15px/1.5 Arial,sans-serif;color:var(--color-text-primary,light-dark(#20242b,#f1f3f6));background:var(--color-background-primary,light-dark(#fff,#181b20))}*{box-sizing:border-box}body{margin:0;padding:20px}main{max-width:640px;margin:auto}h1{font-size:22px;line-height:1.3;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}p{margin:0 0 16px}.muted{color:var(--color-text-secondary,light-dark(#555e6e,#b7c0cf));font-size:14px}.surface{border:1px solid var(--color-border-primary,light-dark(#dfe3e9,#3c4350));border-radius:12px;padding:18px;margin:16px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.path{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:13px}.check{margin:8px 0}.check span{margin-right:8px}button,input,select{font:inherit}button{min-height:44px;padding:10px 16px;border:1px solid var(--color-border-primary,light-dark(#ccd2dc,#515b6e));border-radius:8px;cursor:pointer;color:inherit;background:transparent}button.primary{background:light-dark(#303d8f,#adbaff);color:light-dark(#fff,#10183c);border-color:transparent}button.text{border:0;text-decoration:underline;padding:8px}button:disabled{cursor:wait;opacity:.6}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid light-dark(#6672cc,#aab8ff);outline-offset:3px}label{display:block;font-weight:600;margin:14px 0 6px}input[type=text],select{width:100%;min-height:44px;border:1px solid var(--color-border-primary,light-dark(#bbc4d3,#596579));border-radius:8px;padding:10px;background:inherit;color:inherit}label.choice{font-weight:400;display:flex;gap:8px;align-items:center;min-height:44px;margin:0}input[type=checkbox]{width:18px;height:18px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}#status{margin:12px 0;overflow-wrap:anywhere}#status.error{color:light-dark(#a52429,#ffabb0)}[hidden]{display:none!important}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;text-decoration:underline}@media(max-width:420px){body{padding:12px}.surface{padding:14px}.actions>*{width:100%}.row{align-items:flex-start}}
+:root{color-scheme:light dark;font:15px/1.5 Arial,sans-serif;color:var(--color-text-primary,light-dark(#20242b,#f1f3f6));background:var(--color-background-primary,light-dark(#fff,#181b20))}*{box-sizing:border-box}body{margin:0;padding:20px}main{max-width:640px;margin:auto}h1{font-size:22px;line-height:1.3;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}p{margin:0 0 16px}.muted{color:var(--color-text-secondary,light-dark(#555e6e,#b7c0cf));font-size:14px}.surface{border:1px solid var(--color-border-primary,light-dark(#dfe3e9,#3c4350));border-radius:12px;padding:18px;margin:16px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.path{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:13px}.check{margin:8px 0}.check span{margin-right:8px}button,input,select{font:inherit}button{min-height:44px;padding:10px 16px;border:1px solid var(--color-border-primary,light-dark(#ccd2dc,#515b6e));border-radius:8px;cursor:pointer;color:inherit;background:transparent}button.primary{background:light-dark(#303d8f,#adbaff);color:light-dark(#fff,#10183c);border-color:transparent}button.text{border:0;text-decoration:underline;padding:8px}button:disabled{cursor:wait;opacity:.6}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid light-dark(#6672cc,#aab8ff);outline-offset:3px}label{display:block;font-weight:600;margin:14px 0 6px}input[type=text],select{width:100%;min-height:44px;border:1px solid var(--color-border-primary,light-dark(#bbc4d3,#596579));border-radius:8px;padding:10px;background:inherit;color:inherit}label.choice{font-weight:400;display:flex;gap:8px;align-items:center;min-height:44px;margin:0}input[type=checkbox]{width:18px;height:18px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}#status{margin:12px 0;overflow-wrap:anywhere}#chrome-status:empty{margin:0}#status.error{color:light-dark(#a52429,#ffabb0)}[hidden]{display:none!important}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;text-decoration:underline}@media(max-width:420px){body{padding:12px}.surface{padding:14px}.actions>*{width:100%}.row{align-items:flex-start}}
 </style></head><body><main aria-busy="false">
 <h1 id="title">Подключить Trelio к Codex</h1><p class="muted" id="company">Загрузка подключения…</p>
 <div id="setup" hidden><div class="check"><span aria-hidden="true">✓</span>Вход в Trelio подтверждён</div><div class="check"><span aria-hidden="true">✓</span>Разрешение Codex проверено</div>
@@ -1307,8 +1469,10 @@ export const codexConnectionAppResource = () => ({
 <label for="folder-path">Локальная папка</label><input id="folder-path" type="text" maxlength="4096" required autocomplete="off" aria-describedby="path-help"><p class="muted" id="path-help">Отдельная постоянная папка для Trelio. Репозиторий с кодом не подойдёт</p>
 <label class="choice"><input id="create" type="checkbox">Создать папку, если её ещё нет</label><div class="actions"><button id="pick" type="button">Выбрать существующую</button><button type="submit">Сохранить выбор</button></div></form></section>
 <p class="muted" id="connect-help">По кнопке «Подключить» сохраним в папке файлы AGENTS.md и CLAUDE.md и зарегистрируем путь в вашем аккаунте Trelio. Файлы настройки сохраняют существующий текст</p>
+<div id="chrome-choice" hidden><label class="choice"><input id="recover-chrome-with-setup" type="checkbox" aria-describedby="chrome-help">Плагин для Chrome недоступен. Восстановить @Chrome</label><p class="muted" id="chrome-help">Chrome скачает расширение с сервера Google и попросит включить его</p></div>
 <div class="actions"><button id="connect" class="primary" type="button">Подключить</button></div></div>
-<section class="surface" id="done" hidden><h2>Codex подключён</h2><p>Папка зарегистрирована в Trelio и проверена</p><p class="path" id="done-path"></p><p id="browser-help">Свяжите браузер с Codex, чтобы открывать новые чаты из задач Trelio.</p><div class="actions" id="browser-actions"><button class="primary" id="confirm-browser" type="button">Привязать к браузеру</button></div></section>
+<section class="surface" id="done" hidden><h2>Codex подключён</h2><p>Папка зарегистрирована в Trelio и проверена</p><p class="path" id="done-path"></p><p id="browser-help">Свяжите браузер с Codex, чтобы открывать новые чаты из задач Trelio.</p><div class="actions" id="browser-actions"><button class="primary" id="confirm-browser" type="button">Привязать к браузеру</button></div>
+<div id="chrome-recovery" hidden><div class="actions"><button class="text" id="recover-chrome" type="button">Плагин для Chrome недоступен?</button></div><p class="muted" id="chrome-status" role="status" aria-live="polite"></p></div></section>
 <p id="status" role="status" aria-live="polite"></p>
 </main><script>
 (function(){'use strict';
@@ -1354,6 +1518,21 @@ function resize() {
   window.parent.postMessage({jsonrpc:'2.0', method:'ui/notifications/size-changed',
     params:{height:document.documentElement.scrollHeight}}, '*');
 }
+function chromeNotice(text) {
+  $('chrome-status').textContent = text;
+
+}
+function renderChrome(status) {
+  var messages = {
+    configured:'Настройка сохранена. Откройте или перезапустите Chrome, включите расширение по запросу браузера и проверьте @Chrome в Codex.',
+    files_present:'Файлы расширения найдены. Проверьте, что оно включено в нужном профиле Chrome и доступно как @Chrome в Codex.',
+    profile_missing:'Не найден профиль Chrome. Откройте Google Chrome под своей учётной записью и повторите восстановление.',
+    conflict:'У Chrome уже есть другая настройка расширения или путь к профилю перенаправлен. Проверьте расширение в настройках Chrome.',
+    unavailable:'Не удалось сохранить настройку Chrome. Проверьте ограничения браузера и повторите попытку.'
+  };
+  chromeNotice(messages[status] || '');
+  $('recover-chrome').textContent = status ? 'Повторить восстановление @Chrome' : 'Плагин для Chrome недоступен?';
+}
 function render(result) {
   var meta = result && result._meta && result._meta['trelio/codexConnection'];
   if (!meta) return;
@@ -1387,6 +1566,9 @@ function render(result) {
     $('project-picker').hidden = meta.projectChoices.length === 0;
   }
   $('setup').hidden = done; $('done').hidden = !done;
+  $('chrome-choice').hidden = !meta.chromeRecoveryAvailable;
+  $('chrome-recovery').hidden = !meta.chromeRecoveryAvailable;
+  renderChrome(meta.chromeStatus);
   // Folder registration alone leaves browser confirmation available for retry.
   // Once confirmed, hide the whole action row; additional profiles use Trelio's connections page.
   var browserConfirmed = meta.browserConfirmed === true;
@@ -1461,16 +1643,34 @@ function unconfirmed(text) {
   // screen too. Retain the input so reopening/rechecking can reconcile it.
   $('done').hidden = true; $('setup').hidden = false; notice(text, true);
 }
+async function recoverChrome(requestCap) {
+  chromeNotice('Проверяем расширение и настройки Chrome…');
+  try {
+    var result = await rpc('tools/call', {name:'codex_connection_app_action',
+      arguments:{capabilityToken:requestCap, action:'chrome'}});
+    if (requestCap !== cap) return;
+    if (result?.structuredContent?.verified === false && result?._meta) return render(result);
+    var meta = result?._meta?.['trelio/codexConnection'];
+    if (meta?.capabilityToken !== requestCap || !meta.chromeStatus) return renderChrome('unavailable');
+    // Keep an independent status, including any prior Trelio browser error.
+    state.chromeStatus = meta.chromeStatus;
+    renderChrome(meta.chromeStatus);
+  } catch {
+    if (requestCap === cap) renderChrome('unavailable');
+  }
+}
 async function action(kind, settings) {
   if (busy || !cap) return;
   var requestCap = cap;
   var focusTarget;
+  var recoverAfterConnect = kind === 'connect' && state.chromeRecoveryAvailable && $('recover-chrome-with-setup').checked;
   setBusy(true);
-  notice(kind === 'connect' && (state.selection === 'folder' || settings?.selection === 'folder')
+  if (kind !== 'chrome') notice(kind === 'connect' && (state.selection === 'folder' || settings?.selection === 'folder')
     ? 'Если Codex спросит о доверии, подтвердите его и вернитесь к этому чату.'
     : kind === 'connect' ? 'Проверяем папку, сохраняем настройки и подтверждаем регистрацию в Trelio…'
     : kind === 'confirm_browser' ? 'Подтвердите привязку в открывшейся вкладке Trelio…' : 'Проверяем подключение…', false);
   try {
+    if (kind === 'chrome') return await recoverChrome(requestCap);
     var args = {capabilityToken:requestCap, action:kind};
     if (settings) args.settings = settings;
     var result = await rpc('tools/call', {name:'codex_connection_app_action', arguments:args});
@@ -1488,6 +1688,12 @@ async function action(kind, settings) {
     // Keep the existing protected App action and its separate time budget.
     if (kind === 'connect' && !result?.isError && result?.structuredContent?.verified === true
       && result._meta?.['trelio/codexConnection']?.capabilityToken === requestCap) {
+      if (recoverAfterConnect) {
+        // If Chrome is the default browser and closed, its normal launch for
+        // Trelio can also discover the preference just written by recovery.
+        await recoverChrome(requestCap);
+        if (requestCap !== cap || state.stage !== 'ready') return;
+      }
       notice('Подтвердите привязку в открывшейся вкладке Trelio…', false);
       result = await rpc('tools/call', {name:'codex_connection_app_action',
         arguments:{capabilityToken:requestCap, action:'confirm_browser'}});
@@ -1532,6 +1738,7 @@ $('connect').onclick = function() {
   if ($('settings').hidden || $('settings').reportValidity()) return action('connect', fields(!$('settings').hidden));
 };
 $('confirm-browser').onclick = function() { return action('confirm_browser') };
+$('recover-chrome').onclick = function() { return action('chrome') };
 window.addEventListener('message', function(event) {
   if (event.source !== window.parent) return;
   var m = event.data;

@@ -44,6 +44,10 @@ publication tooling также остаются вне этого публичн
   The opener reports preparation. An exact native chat checks one App receipt;
   unconfirmed presentation retires its card before same-chat recovery.
   Its manual continuation shares the device writer fence and fresh readiness checks.
+  [Восстановление @Chrome](docs/agent-workspace-runtime.md#восстановление-chrome)
+  запускается по выбору пользователя после подтверждения папки. Chrome сам
+  загружает расширение и запрашивает согласие. Квитанция локальной записи
+  не доказывает активацию и не влияет на готовность Trelio.
 
 - Human encrypted-device setup follows [browser self-enrollment](docs/agent-workspace-runtime.md#self-device-enrollment): personal phrases stay in Trelio, own-device confirmation and bounded readiness reads; managed/existing-only profiles never open that flow.
 

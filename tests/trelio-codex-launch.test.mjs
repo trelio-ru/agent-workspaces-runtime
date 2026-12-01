@@ -211,7 +211,7 @@ test("encryption failure never uploads plaintext or starts a different transport
 // These cases exercise the actual planner/apply and navigation writer together.
 // Only the remote server, private state store and human native dialog are fakes.
 import { openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, chooseCodexConnectionFolder,
-  registerAndVerifyCodexLaunchFolder, codexConnectionAppResource, runCodexFolderPickerProcess } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
+  registerAndVerifyCodexLaunchFolder, codexConnectionAppResource, runCodexFolderPickerProcess, recoverCodexChromeExtension } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import vm from "node:vm";
 
 const wizardFixture = async (t, pairedSetup = false) => {
@@ -817,10 +817,108 @@ test("native folder dialog uses fixed code on macOS/Windows/Linux and preserves 
   assert.match(html, /event\.source !== window\.parent/u);
 });
 
+const chromeExtensionId = "hehggadaopoacecdllhhajmbjkdcmajg";
+const chromeUpdateUrl = "https://clients2.google.com/service/update2/crx";
+const macChromeRoot = home => path.join(home, "Library", "Application Support", "Google", "Chrome");
+const chromeFixtureHome = async t => {
+  const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "trelio-chrome-")));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  return home;
+};
+
+test("Chrome recovery writes only one official Mac preference, preserves conflicts and detects installed files", async t => {
+  const home = await chromeFixtureHome(t);
+  const chromeRoot = macChromeRoot(home);
+  const recovery = () => recoverCodexChromeExtension({ platform: "darwin", home });
+  assert.equal(await recovery(), "profile_missing");
+  await fs.mkdir(chromeRoot, { recursive: true });
+
+  const destination = path.join(chromeRoot, "External Extensions", `${chromeExtensionId}.json`);
+  assert.equal(await recovery(), "configured");
+  assert.deepEqual(JSON.parse(await fs.readFile(destination, "utf8")), { external_update_url: chromeUpdateUrl });
+  assert.deepEqual(await fs.readdir(path.dirname(destination)), [path.basename(destination)]);
+  const saved = await fs.stat(destination);
+  assert.equal(await recovery(), "configured");
+  assert.equal((await fs.stat(destination)).mtimeMs, saved.mtimeMs);
+
+  const other = '{"external_update_url":"https://other.invalid/example"}\n';
+  await fs.writeFile(destination, other);
+  assert.equal(await recovery(), "conflict");
+  assert.equal(await fs.readFile(destination, "utf8"), other);
+  await fs.mkdir(path.join(chromeRoot, "Profile 1", "Extensions", chromeExtensionId), { recursive: true });
+  assert.equal(await recovery(), "files_present");
+  assert.equal(await fs.readFile(destination, "utf8"), other);
+});
+
+test("Mac Chrome preference refuses a redirected target and an entry created concurrently", async t => {
+  // Creating symlinks on Windows requires a separate developer/admin setting.
+  if (process.platform === "win32") return t.skip("macOS symlink fixture");
+  const home = await chromeFixtureHome(t);
+  const directory = path.join(macChromeRoot(home), "External Extensions");
+  const destination = path.join(directory, `${chromeExtensionId}.json`);
+  const other = path.join(home, "other");
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(other, "unrelated");
+  await fs.symlink(other, destination);
+  const recover = filesystem => recoverCodexChromeExtension({ platform: "darwin", home, filesystem });
+  assert.equal(await recover(fs), "conflict");
+  assert.equal(await fs.readFile(other, "utf8"), "unrelated");
+  await fs.unlink(destination);
+
+  const race = { ...fs, link: async (from, to) => {
+    await fs.writeFile(to, "concurrent value");
+    return fs.link(from, to);
+  } };
+  assert.equal(await recover(race), "conflict");
+  assert.equal(await fs.readFile(destination, "utf8"), "concurrent value");
+  assert.deepEqual(await fs.readdir(directory), [path.basename(destination)]);
+});
+
+test("Windows Chrome recovery uses the fixed current-user update URL and reuses a machine preference", async () => {
+  const existing = { isDirectory: () => true };
+  const filesystem = { lstat: async () => existing, realpath: async file => file, opendir: async () => [] };
+  const environment = { SystemRoot: "C:\\Windows", LOCALAPPDATA: "C:\\Users\\Fixture\\AppData\\Local" };
+  const missing = () => Object.assign(Error("absent"), { code: 1 });
+  let machine, user, added = 0;
+  let addRace = false;
+  const run = async (executable, args, options) => {
+    assert.equal(executable, "C:\\Windows\\System32\\reg.exe");
+    assert.equal(options.shell, false);
+    assert.ok(args[1].endsWith(`\\Software\\Google\\Chrome\\Extensions\\${chromeExtensionId}`));
+    if (args[0] === "query") {
+      const isMachine = args[1].startsWith("HKLM\\");
+      assert.deepEqual(args.slice(2), isMachine ? ["/reg:32"] : []);
+      const value = isMachine ? machine : user;
+      if (!value) throw missing();
+      return { stdout: `\r\n    update_url    REG_SZ    ${value}\r\n` };
+    }
+    assert.equal(args[0], "add");
+    assert.ok(args[1].startsWith("HKCU\\"));
+    assert.deepEqual(args.slice(2), ["/v", "update_url", "/t", "REG_SZ", "/d", chromeUpdateUrl]);
+    added++;
+    if (addRace) { user = "https://other.invalid"; throw missing(); }
+    user = chromeUpdateUrl;
+  };
+  const recovery = () => recoverCodexChromeExtension({ platform: "win32", filesystem, environment, run });
+  machine = "https://other.invalid";
+  assert.equal(await recovery(), "conflict");
+  machine = chromeUpdateUrl;
+  assert.equal(await recovery(), "configured");
+  assert.equal(added, 0);
+  machine = undefined;
+  assert.equal(await recovery(), "configured");
+  assert.equal(await recovery(), "configured");
+  assert.equal(added, 1);
+  user = undefined;
+  addRace = true;
+  assert.equal(await recovery(), "conflict");
+  assert.equal(user, "https://other.invalid");
+});
+
 test("wizard App handles real host RPC, disables duplicate actions and renders verified/error results", async t => {
   const fixture = await wizardFixture(t);
   const listeners = {}, messages = [], elements = new Map();
-  for (const id of ["title", "company", "setup", "done", "name", "path", "done-path", "display-name", "folder-path", "create", "status", "settings", "modify", "pick", "connect", "main", "browser-actions", "confirm-browser", "browser-help", "choose-target", "choose-help", "selected-folder", "project-list", "choose-folder", "project-picker", "projects", "use-project", "connect-help"]) {
+  for (const id of ["title", "company", "setup", "done", "name", "path", "done-path", "display-name", "folder-path", "create", "status", "settings", "modify", "pick", "connect", "main", "browser-actions", "confirm-browser", "browser-help", "choose-target", "choose-help", "selected-folder", "project-list", "choose-folder", "project-picker", "projects", "use-project", "connect-help", "chrome-choice", "recover-chrome-with-setup", "chrome-recovery", "recover-chrome", "chrome-status"]) {
     elements.set(id, { hidden: id === "settings", value: "", checked: false, textContent: "", disabled: false,
       setAttribute() {}, focus() {}, reportValidity: () => true });
   }
@@ -841,11 +939,13 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   const receive = data => listeners.message({ source: parent, data });
   receive({ jsonrpc: "2.0", id: messages[0].id, result: { hostCapabilities: { openLinks: {} } } });
   await new Promise(resolve => setImmediate(resolve));
-  const opened = await fixture.open({ trackPresentation: true,
+  const opened = await fixture.open({ trackPresentation: true, platform: "darwin",
     codexThreadId: "33333333-3333-7333-8333-333333333333", readProjectFolder: async () => null });
   receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: opened });
   assert.equal(elements.get("setup").hidden, false);
   assert.equal(elements.get("connect").hidden, true);
+  assert.equal(elements.get("chrome-recovery").hidden, false);
+  assert.equal(elements.get("done").hidden, true, "The manual Chrome action is inside the verified screen");
   show([{ isIntersecting: true, intersectionRect: { width: 0, height: 120 } }]);
   assert.equal(messages.some(message => message.method === "tools/call"), false, "Hidden or zero-width controls cannot acknowledge");
   show([{ isIntersecting: true, intersectionRect: { width: 200, height: 120 } }]);
@@ -853,6 +953,10 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal(presentation.params.arguments.action, "presented", "Visible controls acknowledge the opener to the local runtime");
   const prompted = await handleCodexConnectionAction(fixture.origin, structuredClone(presentation.params.arguments), { bridge: fixture.bridge });
   receive({ jsonrpc: "2.0", id: presentation.id, result: prompted });
+  const earlyRecovery = await handleCodexConnectionAction(fixture.origin, {
+    capabilityToken: opened._meta["trelio/codexConnection"].capabilityToken, action: "chrome",
+  }, { bridge: fixture.bridge });
+  assert.equal(earlyRecovery.structuredContent.code, "CODEX_CONNECTION_REGISTRATION_UNCONFIRMED");
   const existing = path.join(fixture.root, "existing-git-folder");
   await fs.mkdir(existing);
   const git = (...args) => execFileAsync("git", args, { cwd: existing, encoding: "utf8" });
@@ -872,6 +976,8 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   elements.get("choose-folder").onclick();
   elements.get("folder-path").value = existing;
   elements.get("display-name").value = "App fixture"; elements.get("create").checked = true;
+  assert.equal(elements.get("chrome-choice").hidden, false);
+  elements.get("recover-chrome-with-setup").checked = true;
   const clicked = elements.get("connect").onclick();
   await elements.get("connect").onclick();
   const calls = messages.filter(message => message.method === "tools/call" && message.params.arguments.action !== "presented");
@@ -887,6 +993,15 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal((await git("cat-file", "-t", treeId)).stdout.trim(), "tree");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(elements.get("done").hidden, false);
+  const chromeRequest = messages.filter(message => message.method === "tools/call").at(-1);
+  assert.equal(chromeRequest.params.arguments.action, "chrome");
+  await fs.mkdir(macChromeRoot(fixture.root), { recursive: true });
+  const chromeResult = await handleCodexConnectionAction(fixture.origin, structuredClone(chromeRequest.params.arguments), {
+    bridge: fixture.bridge, platform: "darwin", chromeHome: fixture.root,
+  });
+  receive({ jsonrpc: "2.0", id: chromeRequest.id, result: chromeResult });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(elements.get("chrome-status").textContent, /Настройка сохранена/u);
   assert.match(elements.get("status").textContent, /Подтвердите привязку/u);
   assert.equal(fixture.puts, 1);
   assert.equal(elements.get("browser-actions").hidden, false);
@@ -922,6 +1037,19 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal(elements.get("browser-actions").hidden, true);
   assert.match(elements.get("browser-help").textContent, /Привязка подтверждена/u);
   assert.equal(fixture.puts, 1, "Browser retry never repeats folder registration");
+
+  const retryChrome = elements.get("recover-chrome").onclick();
+  const failedRequest = messages.filter(message => message.method === "tools/call").at(-1);
+  assert.equal(failedRequest.params.arguments.action, "chrome");
+  const failed = await handleCodexConnectionAction(fixture.origin, structuredClone(failedRequest.params.arguments), {
+    bridge: fixture.bridge, platform: "darwin",
+    chromeFilesystem: { lstat: async () => { throw Error("non-public Chrome path"); } },
+  });
+  assert.doesNotMatch(JSON.stringify(failed), /non-public Chrome path/u);
+  receive({ jsonrpc: "2.0", id: failedRequest.id, result: failed }); await retryChrome;
+  assert.equal(elements.get("done").hidden, false, "Optional Chrome failure does not invalidate Trelio");
+  assert.match(elements.get("chrome-status").textContent, /Не удалось сохранить/u);
+  assert.equal(fixture.puts, 1);
 });
 
 
