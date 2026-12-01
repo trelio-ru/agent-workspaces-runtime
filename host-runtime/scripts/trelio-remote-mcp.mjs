@@ -4515,7 +4515,7 @@ const TRELIO_BROWSER_TOOL = {
 };
 
 const LOCAL_TOOLS = [
-  { name: "open_codex_connection_wizard", description: "Execute the exact prepare_codex_connection bridge.action, then its presentationCheck if returned.",
+  { name: "open_codex_connection_wizard", description: "Call prepare_codex_connection first. Copy its full bridge.action arguments, then follow presentationCheck if returned.",
     inputSchema: { type: "object", additionalProperties: false, required: ["companySlug"],
       properties: { companySlug: { type: "string", minLength: 1, maxLength: 120 },
         memberId: { type: "string", format: "uuid" }, runtimeSessionId: { type: "string", format: "uuid" } } },
@@ -6589,6 +6589,11 @@ const handleToolCallWithoutSkillHints = async (
       // The ordinary pairing error already carries the exact approval request.
       // Preserve its public instructions without serializing the local verifier.
       if (error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
+      if (error?.code === "CODEX_CONNECTION_INVALID_INPUT" && error.missingPreparation === true) {
+        throw new RemoteMcpHostError(error.code,
+          "Сначала вызовите prepare_codex_connection и передайте все аргументы из bridge.action.",
+          { nextCall: { tool: CODEX_PREPARE_CONNECTION_TOOL.name, arguments: { companySlug: rawArguments.companySlug } } });
+      }
       const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "CODEX_CONNECTION_FAILED";
       const reason = error?.reason ?? error?.payload?.reason;
       throw new RemoteMcpHostError(code, "Мастер подключения не подготовлен. Сохраните код ошибки и повторите настройку в этом чате.",

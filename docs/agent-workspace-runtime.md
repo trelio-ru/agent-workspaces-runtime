@@ -4838,6 +4838,10 @@ Backend `prepare_codex_connection({companySlug})` проверяет read/worksp
 плагина и native OAuth предшествуют доступности мастера; чужой grant не копируется.
 Отсутствующий tool означает несовместимую опубликованную версию, а не разрешение
 копировать implementation в plugin или имитировать успешное подключение.
+При вызове локального мастера только с корректным `companySlug` ошибка
+`CODEX_CONNECTION_INVALID_INPUT` возвращает `details.nextCall` для
+`prepare_codex_connection`. Мастер откроется по полному `bridge.action` из
+ответа. Неполная попытка не запускает привязку и не показывает карточку.
 
 Это единственный явный setup flow, где постоянная папка выбирается ПОСЛЕ plugin/
 OAuth. Browser deep link открывает projectless чат с неотправленным

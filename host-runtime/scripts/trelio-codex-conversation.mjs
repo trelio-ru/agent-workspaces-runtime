@@ -1044,9 +1044,20 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
   if (!object(raw) || raw.schemaVersion !== 1 || raw.operation !== "codex_connection_open"
     || Object.keys(raw).some(key => !["schemaVersion", "operation", "parameters"].includes(key))
     || !object(raw.parameters) || Object.keys(raw.parameters).some(key => !["companySlug", "runtimeSessionId", "memberId"].includes(key))
-    || typeof raw.parameters.companySlug !== "string" || !/^[a-z0-9][a-z0-9_-]{0,119}$/u.test(raw.parameters.companySlug)
-    || Object.hasOwn(raw.parameters, "runtimeSessionId") === Object.hasOwn(raw.parameters, "memberId")
-    || !UUID.test(raw.parameters.runtimeSessionId ?? raw.parameters.memberId ?? "")) throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
+    || typeof raw.parameters.companySlug !== "string" || !/^[a-z0-9][a-z0-9_-]{0,119}$/u.test(raw.parameters.companySlug)) {
+    throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
+  }
+  const hasRuntimeSession = Object.hasOwn(raw.parameters, "runtimeSessionId");
+  const hasMember = Object.hasOwn(raw.parameters, "memberId");
+  if (!hasRuntimeSession && !hasMember) {
+    // A company slug alone never authorizes local setup. It can only route
+    // Codex back to the authenticated preparation step for that company.
+    throw Object.assign(wizardError("CODEX_CONNECTION_INVALID_INPUT"), { missingPreparation: true });
+  }
+  const bindingId = hasRuntimeSession ? raw.parameters.runtimeSessionId : raw.parameters.memberId;
+  if ((hasRuntimeSession && hasMember) || typeof bindingId !== "string" || !UUID.test(bindingId)) {
+    throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
+  }
   const { context, token, bridge } = await liveWizardContext(origin, raw.parameters, dependencies, dependencies.signal, { allowPairing: true });
   const key = wizardBindingKey(origin, token, context);
   const stateFile = path.join(bridge.resolveWorkspaceBridgeConfigDirectory(), "codex-connections", `${key}.json`);

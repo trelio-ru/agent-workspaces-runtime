@@ -43,6 +43,8 @@ publication tooling также остаются вне этого публичн
   browser profiles from Trelio’s «Работа с агентом» section.
   The opener reports preparation. An exact native chat checks one App receipt;
   unconfirmed presentation retires its card before same-chat recovery.
+  A company-only opener call returns the exact authenticated preparation step
+  before any bridge access or App creation.
   Its manual continuation shares the device writer fence and fresh readiness checks.
   [Восстановление @Chrome](docs/agent-workspace-runtime.md#восстановление-chrome)
   запускается по выбору пользователя после подтверждения папки. Chrome сам

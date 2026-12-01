@@ -455,6 +455,27 @@ test("the Codex wizard receives only the thread ID from its native tool-call met
   assert.deepEqual(calls, [nativeId, null, null]);
 });
 
+test("the Codex wizard routes a company-only call back to authenticated preparation", async () => {
+  const invoke = async (args) => {
+    const { result } = await handleLocalMcpMessage({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "open_codex_connection_wizard", arguments: args },
+    }, { clientInfo: { name: "codex-mcp-client" }, codexMcpRuntime: true,
+      callTool: handleToolCall,
+    });
+    assert.equal(result.isError, true);
+    assert.equal(result._meta?.ui, undefined);
+    const error = JSON.parse(result.content[0].text);
+    assert.equal(error.code, "CODEX_CONNECTION_INVALID_INPUT");
+    return error.details?.nextCall;
+  };
+  assert.deepEqual(await invoke({ companySlug: "test-5" }), {
+    tool: "prepare_codex_connection", arguments: { companySlug: "test-5" },
+  });
+  assert.equal(await invoke({ companySlug: "invalid slug" }), undefined);
+  assert.equal(await invoke({ companySlug: "test-5", memberId: "invalid" }), undefined);
+});
+
 test("local MCP offers account discovery only for the bridge's own setup refusal", async () => {
   const parameters = {
     companyId: "11111111-1111-4111-8111-111111111111",
