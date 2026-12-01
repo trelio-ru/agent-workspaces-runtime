@@ -1844,6 +1844,9 @@ Exact legacy template bytes для распознавания при мигра�
   продолжает разрешённое чтение в исходном ходе через обычный admission/ACL.
   Native gate проверяет результат хода с отключённым обновлением каталога.
   [Контракт](docs/agent-workspace-runtime.md#codex-catalog-recovery).
+- Secret-аккаунт подписанного навыка использует текущие поля exact карточки
+  через выбранный data plane, без импорта в локальный каталог.
+  [Контракт](docs/agent-workspace-runtime.md#secret-backed-skill-account).
 - Plugin shell и host runtime имеют независимые release histories и versions.
   Изменение runtime само по себе не требует plugin release.
   Переход на standalone MCP принимает bundled main entry только из официального

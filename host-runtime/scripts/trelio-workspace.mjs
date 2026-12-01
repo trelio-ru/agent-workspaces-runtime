@@ -32,6 +32,7 @@ import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserCont
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
+import { readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments } from "./trelio-skill-secret-account.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
@@ -8415,6 +8416,10 @@ export const parseAndValidateAgentSkillPackage = (
   // validation alone cannot inspect an encrypted company's package contents.
   skillResourcePolicy({ files: parsedFiles, capabilities });
   const instructionGuidePaths = readSignedSkillInstructionGuides(parsedFiles, file => file.bytes);
+  const secretAccountProfile = readSkillSecretAccountProfile(parsedFiles);
+  if (secretAccountProfile && !capabilities.includes(ACCOUNT_CAPABILITY)) {
+    throw new Error("A signed Secret account profile requires the account selector capability.");
+  }
 
   return {
     format: AGENT_SKILL_PACKAGE_FORMAT,
@@ -8428,6 +8433,7 @@ export const parseAndValidateAgentSkillPackage = (
     browserSession,
     files: parsedFiles,
     ...(instructionGuidePaths ? { instructionGuidePaths } : {}),
+    ...(secretAccountProfile ? { secretAccountProfile } : {}),
     packageSha256: crypto.createHash("sha256").update(packageBytes).digest("hex"),
     packageSizeBytes: packageBytes.byteLength,
   };
@@ -9689,6 +9695,9 @@ export const buildAgentSkillRuntimeEnvironment = ({
       AGENT_SKILL_INHERITED_ENVIRONMENT_KEYS.has(key)
       || key.startsWith("LC_")
       || key.startsWith("TRELIO_SKILL_")
+      // Generic env checkout cannot manufacture the private file locator
+      // reserved for the signed-account branch below.
+      || (key === "TRELIO_AGENT_SECRET_ACCOUNT_FILE" && executionContext.secretAccount !== true)
       || /^(?:LD_|DYLD_|_RLD_|LDR_|NODE_|NPM_|PYTHON|OPENSSL_|GIT_|SSH_)/u.test(key)
       || [
         "BASH_ENV",
@@ -10639,6 +10648,11 @@ const skillCommand = async (
     humanInputSetup = null, assistantGuidePart, browserText, skillInput, multiToolSkillOwner, requireMultiToolBrowserOwner = false } = {},
 ) => {
   const skillSubcommand = positional[0];
+  const secretAccountSelector = skillSubcommand === "run" ? splitSkillSecretAccountArguments(positional.slice(1)) : null;
+  if (secretAccountSelector && (currentWorkspaceExecutionProfile()
+    || browserText !== undefined || skillInput !== undefined || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
+    throw Object.assign(new Error("Choose a Trelio credential through its protected account checkout."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
+  }
   // This flag is added only after verifying the signed command opt-in.
   // A caller must not be able to reinterpret protected checkout stdin as input.
   if (skillSubcommand === "run" && positional.slice(1).some(arg => /^--input-stdin(?:=|$)/u.test(arg))) {
@@ -10706,7 +10720,7 @@ const skillCommand = async (
   const admissionKey = assistant ? null : skillAdmissionKey({ origin, token,
     sessionId: runtimeSessionId, kind: "runtime", companyId, projectId,
     skillId, releaseId, hostVersion: HOST_RUNTIME_VERSION });
-  const cachedAdmission = assistant || refreshAdmission ? null
+  const cachedAdmission = assistant || refreshAdmission || secretAccountSelector ? null
     : await readRuntimeSkillAdmission(admissionKey, token);
   const admissionCheckedAt = Date.now();
   let rawResolution = cachedAdmission;
@@ -10795,7 +10809,7 @@ const skillCommand = async (
     runtimeDirectory = materialized.runtimeDirectory;
   }
 
-  const providerArguments = positional.slice(1);
+  const providerArguments = secretAccountSelector?.providerArguments ?? positional.slice(1);
   const modelInput = browserText !== undefined || skillInput !== undefined;
   if (modelInput) {
     if (profile || grantedStdin !== null || Object.keys(grantedEnvironment).length
@@ -10819,7 +10833,7 @@ const skillCommand = async (
   // every continuation, including when --local-account precedes the command.
   const controllerCommand = parseBrowserControllerArguments(
     artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
-      ? splitAccountArguments(positional.slice(1)).providerArguments : positional.slice(1), skillInput);
+      ? splitAccountArguments(providerArguments).providerArguments : providerArguments, skillInput);
   if (controllerCommand && (assistant || !browserControllerEnabled(artifactForCache.parsedPackage)
     || Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw Object.assign(new Error('BROWSER_CONTROLLER_COMMAND_DENIED'), { code: 'BROWSER_CONTROLLER_COMMAND_DENIED' });
@@ -10931,7 +10945,7 @@ const skillCommand = async (
     // an account import, provider child, setup grant or filesystem path from
     // argv. Legacy releases without the marker keep their normal account gate.
     const invalid = () => Object.assign(new Error("Invalid signed guide page request."), { code: "SKILL_GUIDE_PART_INVALID" });
-    if (guideArguments.accountId || privateSecretSetup || humanInputSetup || setupCommand
+    if (guideArguments.accountId || secretAccountSelector || privateSecretSetup || humanInputSetup || setupCommand
       || Object.keys(grantedEnvironment).length || grantedStdin !== null) throw invalid();
     const [command, flag, index] = providerArguments;
     let part = assistantGuidePart ?? 0;
@@ -10956,9 +10970,22 @@ const skillCommand = async (
     return assistant ? taskEffectReceipt(stdout) : undefined;
   }
 
-  let runtimeArguments = positional.slice(1);
+  let runtimeArguments = providerArguments;
   if (humanInputSetup) await profile.prepareHumanInputSkillSetupAccount({artifact:artifactForCache,runtimeDirectory,executionContext,humanInputCommand});
-  if (artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)) {
+  if (secretAccountSelector) {
+    // The portable identity belongs to the Secret card. Never import it into
+    // the local catalogue or try the current device default on a refused grant.
+    const identity = resolution.localIdentity;
+    if (!identity || !artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY) || cachedAdmission
+      || setupCommand || controllerCommand) {
+      throw Object.assign(new Error("Cannot execute the selected portable account."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
+    }
+    executionContext.account = {
+      id: secretAccountSelector.secretId, name: "Trelio", comment: "", providerRef: null,
+      companyBinding: accountScope({ origin, skillId, companyId, memberId: identity.memberId }).company,
+    };
+    executionContext.secretAccount = true;
+  } else if (artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)) {
     const inventory = assistant && profile.interactiveLocal !== true && !privateSecretSetup && !humanInputSetup
       && parseAccountCommand(runtimeArguments)?.operation === 'list';
     let inventoryOutput;
@@ -11005,7 +11032,7 @@ const skillCommand = async (
     ? await profile.prepareSkillBodyRead({artifact:artifactForCache,executionContext,runtimeArguments}) : null;
   const outgoing = assistant && !profile.retiredReconcile && !privateSecretSetup && typeof profile.prepareOutgoingConversation === 'function'
     ? await profile.prepareOutgoingConversation({artifact:artifactForCache,executionContext,runtimeArguments}) : null;
-  const executed = await runMaterializedAgentSkill({
+  const executeProvider = (prepareEnvironment) => runMaterializedAgentSkill({
     artifact: artifactForCache,
     runtimeDirectory,
     runtimeArguments: skillInput === undefined ? runtimeArguments : [...runtimeArguments, "--input-stdin"],
@@ -11014,11 +11041,42 @@ const skillCommand = async (
     grantedStdin: browserText ?? (skillInput === undefined ? grantedStdin : JSON.stringify(skillInput)),
     ...(assistant ? {captureOutput:true,captureMode:humanInputSetup?'assistant_skill_setup':'assistant_task',timeoutMs:humanInputSetup?600000:180_000} : {}),
     privateSecretSetup: privateSecretSetup ? {fieldKey:privateSecretSetup.fieldKey,environmentVariable:privateSecretSetup.environmentVariable} : null,
-    prepareSetupEnvironment: privateSecretSetup ? privateSecretSetup.prepareEnvironment : setupCommand ? () => deliverSkillSetupEnvironment({
+    prepareSetupEnvironment: prepareEnvironment ?? (privateSecretSetup ? privateSecretSetup.prepareEnvironment : setupCommand ? () => deliverSkillSetupEnvironment({
       request, origin, token, command: setupCommand, resolution, companyId,
       projectId, skillId, releaseId, runtimeSessionId,
-    }) : null,
+    }) : null),
   });
+  let executed;
+  if (secretAccountSelector) {
+    let deliveryDirectory;
+    try {
+      executed = await executeProvider(async () => {
+        const values = await readSkillSecretAccountValues({
+          profile: artifactForCache.parsedPackage.secretAccountProfile, selector: secretAccountSelector,
+          resolution, companyId, projectId, skillId, releaseId, runtimeSessionId,
+        }, {
+          routeCompany: (companySlug) => resolveBridgeDataPlaneRouting({ origin, token, companySlug }),
+          unlockCompany: ({ requestOrigin, company }) => ensureCompanyEncryptionContext({ origin, requestOrigin, token, company }),
+          fetchCheckout: async (targetOrigin, secretId, input) => {
+            const response = await request(targetOrigin, token, `/api/agent-secrets/secrets/${secretId}/skill-account`, {
+              method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input),
+            });
+            return response.json();
+          },
+          openValues: resolveCheckoutSecretValues,
+        });
+        deliveryDirectory = path.join(os.tmpdir(), `trelio-secret-account-${crypto.randomUUID()}`);
+        await ensurePrivateDirectory(deliveryDirectory);
+        const file = path.join(deliveryDirectory, "value.json");
+        await writePrivateJsonFile(file, values);
+        return { TRELIO_AGENT_SECRET_ACCOUNT_FILE: file };
+      });
+    } finally {
+      if (deliveryDirectory) await fs.rm(deliveryDirectory, { recursive: true, force: true });
+    }
+  } else {
+    executed = await executeProvider(null);
+  }
   if (bodyRead !== null) await profile.commitSkillBodyRead(bodyRead,executed);
   // In-process assistant composition must not inherit the provider's OS fd1:
   // it would bypass the bridge's bounded result/visual projection. The SAME
@@ -20722,6 +20780,17 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
       },
     }});
     return;
+  }
+
+  // A signed account gets its complete current field set from its own
+  // resolver. A generic caller-selected checkout could omit the configured
+  // destination fields, so do not spend a grant on this selector.
+  if (commandArguments[0] === "trelio-workspace") {
+    const parsed = parseArguments(commandArguments.slice(1));
+    if (parsed.command === "skill" && parsed.positional[0] === "run"
+      && splitSkillSecretAccountArguments(parsed.positional.slice(1))) {
+      throw Object.assign(new Error("Run the signed Secret account directly."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
+    }
   }
 
   // Endpoint атомарно учитывает текущее использование grant. Обычные Agent

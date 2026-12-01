@@ -4110,6 +4110,20 @@ SQLite, dependency bootstrap или запросов провайдера.
 `tests/trelio-skill-accounts.test.mjs`; provider storage/approval tests принадлежат
 `trelio-ru/agent-skills`.
 
+<a id="secret-backed-skill-account"></a>
+
+### Аккаунт навыка из Agent Secret
+
+`--agent-secret-account UUID COMMAND` выбирает exact карточку Trelio в
+обычном signed action. `trelio-account-secret.json` подписывает поля и
+разрешённые команды, включая `doctor`. Host повторно разрешает точный
+platform-reviewed релиз, получает checkout через выбранный data plane и
+сверяет компанию, участника, артефакт и команду. Зашифрованные поля
+открываются локально. Полный разрешённый набор значений передаётся одному
+provider process через owner-only файл, который удаляется после вызова.
+Селектор исключает локальный аккаунт, assistant execution и общий
+`secret exec`. Сценарий не создаёт запись в локальном каталоге.
+
 ### Внутренний consumer фонового чтения
 
 `runMaterializedAgentSkill` сохраняет обычный interactive stdout/exit ABI.
