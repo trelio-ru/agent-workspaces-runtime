@@ -48,8 +48,27 @@ public static class TrelioForegroundObserver {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr module, WinEvent callback, uint pid, uint tid, uint flags);
     [DllImport("user32.dll")] private static extern bool PeekMessage(out Message msg, IntPtr hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern IntPtr DispatchMessage(ref Message msg);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateWindowEx(uint exStyle, string windowClass, string title, uint style,
+        int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentProcessId();
+    private static IntPtr OpenReferenceWindow() {
+        // The isolated hosted desktop supplies no persistent foreground app.
+        // Provide a known window before recording any browser operation. The
+        // observer never activates or restores a window after this point.
+        // WS_VISIBLE | WS_OVERLAPPEDWINDOW. A console launcher's SW_HIDE
+        // startup flag cannot replace the first ShowWindow command this way.
+        IntPtr reference = CreateWindowEx(0, "STATIC", "Trelio foreground fixture", 0x10cf0000,
+            32, 32, 320, 120, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (reference == IntPtr.Zero) throw new InvalidOperationException();
+        if (GetForegroundWindow() != reference) SetForegroundWindow(reference);
+        return reference;
+    }
     private static string Classify(uint pid) {
         if (pid == 0) return "no_window";
+        if (pid == GetCurrentProcessId()) return "foreground_fixture";
         try {
             using (var process = Process.GetProcessById((int)pid)) {
                 // A foreground event can outlive its process. Report only
@@ -75,23 +94,31 @@ public static class TrelioForegroundObserver {
         Console.WriteLine("{0}:{1}", pid, Classify(pid));
         Console.Out.Flush();
     }
-    public static void Run() {
+    public static void Run(bool ownBaseline) {
+        IntPtr reference = ownBaseline ? OpenReferenceWindow() : IntPtr.Zero;
         // An out-of-context event hook can see activation even if the native
         // window loses foreground again before the host's next command.
         WinEvent callback = (hook, ev, hwnd, obj, child, thread, time) => Report(hwnd);
         if (SetWinEventHook(3, 3, IntPtr.Zero, callback, 0, 0, 0) == IntPtr.Zero)
             throw new InvalidOperationException();
-        Report(GetForegroundWindow());
+        IntPtr initial = GetForegroundWindow();
+        if (ownBaseline && initial != reference) {
+            Console.WriteLine("reference_not_foreground");
+            return;
+        }
+        Report(initial);
         while (true) {
             Message msg;
-            while (PeekMessage(out msg, IntPtr.Zero, 0, 0, 1)) {}
+            while (PeekMessage(out msg, IntPtr.Zero, 0, 0, 1)) {
+                if (ownBaseline) DispatchMessage(ref msg);
+            }
             GC.KeepAlive(callback);
             Thread.Sleep(10);
         }
     }
 }
 '@
-[TrelioForegroundObserver]::Run()
+[TrelioForegroundObserver]::Run($env:GITHUB_ACTIONS -ceq 'true')
 `;
 
 export async function observeVisualForeground(signal) {
@@ -103,8 +130,8 @@ export async function observeVisualForeground(signal) {
     ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(windowsObserver, 'utf16le').toString('base64')]
     : ['-e', macObserver];
   const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
-  // This testing helper observes native events only. Never send simulated input
-  // or reactivate the previous app to make a foreground check pass.
+  // The hosted Windows reference is owned by this fixture. After the baseline
+  // is recorded, never send simulated input or reactivate any app.
   const stop = () => { if (child.exitCode === null && child.signalCode === null) child.kill(); };
   signal.addEventListener('abort', stop, { once: true });
   const lines = createInterface({ input: child.stdout });
@@ -115,8 +142,12 @@ export async function observeVisualForeground(signal) {
     child.once('error', reject);
     child.once('close', () => reject(new Error('Native foreground observer exited')));
     lines.on('line', line => {
+      if (windows && line === 'reference_not_foreground') {
+        reject(new Error('Hosted foreground reference window was not activated before observing Chromium'));
+        return;
+      }
       const event = windows
-        ? /^(\d+):(no_window|chromium|desktop_shell|launch_helper|other|unavailable)$/u.exec(line)
+        ? /^(\d+):(no_window|foreground_fixture|chromium|desktop_shell|launch_helper|other|unavailable)$/u.exec(line)
         : /^(\d+)$/u.exec(line);
       if (!event) return;
       const pid = Number(event[1]);

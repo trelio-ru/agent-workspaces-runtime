@@ -906,7 +906,8 @@ publication tooling также остаются вне этого публичн
   regression и ignored browser stdio обязательны.
   The Windows fixture reports closed foreground process categories on failure,
   including unavailable actors. Every change from the baseline PID still fails.
-  No executable path, window title, extra observation or focus restoration.
+  Hosted Windows uses one owned reference window before observation. No input
+  or activation after the baseline and no executable path or title in logs.
   Startup-info fixture импортирует Utility по fixed PSHOME без module discovery;
   его closed stage diagnostics не продлевают 30s bound и не заменяют Win32 assertions.
   Новый owned профиль заранее получает обычный continue-session preference;
