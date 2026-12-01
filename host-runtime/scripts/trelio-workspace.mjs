@@ -21656,6 +21656,29 @@ const workspaceRootRetentionDays = (root, settings) => isRecoveryRunRoot(root)
   ? settings.recoveryRetentionDays
   : settings.workspaceRetentionDays;
 
+const workspaceRootLocalActivity = ({ metadata }) => Math.max(...[
+  metadata.lastUsedAt, metadata.claimedAt, metadata.createdAt,
+].map((value) => Date.parse(String(value || ""))).filter(Number.isFinite));
+
+const mayNeedWorkspaceRetentionRead = async (root, settings, now) => {
+  const retentionMs = workspaceRootRetentionDays(root, settings) * 24 * 60 * 60 * 1000;
+  // Server activity can only make a root newer. A recently used root can never
+  // be eligible yet, regardless of what the backend reports for its Run.
+  if (now - workspaceRootLocalActivity(root) < retentionMs) return false;
+  try {
+    const checkout = await fs.lstat(root.metadata.workspaceDirectory);
+    if (!checkout.isDirectory()) return false;
+    const gitMetadata = await fs.lstat(path.join(root.metadata.workspaceDirectory, ".git"));
+    // Accept linked worktrees as potential candidates. Actual Git, ownership
+    // and freshness checks still run again under the usual deletion lock.
+    return gitMetadata.isDirectory() || gitMetadata.isFile();
+  } catch {
+    // A legacy locator without its checkout, or with unreadable local state,
+    // cannot be deleted. In particular it must not trigger an exact Run read.
+    return false;
+  }
+};
+
 const hasUnmanagedWorkspaceRootEntries = async (rootDirectory) => {
   const rootEntries = await fs.readdir(rootDirectory, { withFileTypes: true });
 
@@ -21740,11 +21763,7 @@ const planWorkspaceCleanup = async ({
       || runState.updatedAt
       || "",
     );
-    const localActivityAt = Math.max(...[
-      root.metadata.lastUsedAt,
-      root.metadata.claimedAt,
-      root.metadata.createdAt,
-    ].map((value) => Date.parse(String(value || ""))).filter(Number.isFinite));
+    const localActivityAt = workspaceRootLocalActivity(root);
     const inactiveSince = Math.max(
       Number.isFinite(terminalAt) ? terminalAt : Number.NEGATIVE_INFINITY,
       Number.isFinite(localActivityAt) ? localActivityAt : Number.NEGATIVE_INFINITY,
@@ -22057,7 +22076,16 @@ const runAutomaticLocalCleanup = async (origin) => {
     ));
     if (!token) return;
     const deadline = performance.now() + AUTOMATIC_CLEANUP_WORKER_MS;
-    const roots = await withSliceBudget(() => discoverRegisteredRunRoots());
+    const roots = await withSliceBudget(async () => {
+      const settings = await readLocalSettings();
+      const now = Date.now();
+      const candidates = [];
+      for (const root of await discoverRegisteredRunRoots()) {
+        trelioCallSignal()?.throwIfAborted();
+        if (await mayNeedWorkspaceRetentionRead(root, settings, now)) candidates.push(root);
+      }
+      return candidates;
+    });
     const rootsByWorkspace = new Map();
     for (const root of roots) {
       let rootOrigin;

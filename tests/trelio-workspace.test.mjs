@@ -3054,6 +3054,7 @@ test("open and heartbeat complete while background retention is still stalled", 
   const origin = `http://127.0.0.1:${server.address().port}`;
   await writeTestCredential(homeDirectory, origin, environment);
   await mkdir(path.join(otherRoot, "workspace"), { recursive: true });
+  await runGit(path.join(otherRoot, "workspace"), ["init", "--initial-branch=main"]);
   const originalMetadata = JSON.stringify({ schemaVersion: 3, origin,
     workspaceId: otherWorkspaceId, runId: companyWorkspaceId,
     workspaceDirectory: path.join(otherRoot, "workspace") });
@@ -11578,6 +11579,7 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-precommitted-submit-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
+  const environment = workspaceFixtureEnvironment(homeDirectory);
   const runDirectory = path.join(temporaryDirectory, "run");
   const workspaceDirectory = path.join(runDirectory, "workspace");
   const objectDirectory = path.join(workspaceDirectory, "sources");
@@ -11685,21 +11687,10 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
     const serverAddress = server.address();
     assert.ok(serverAddress && typeof serverAddress === "object");
     const origin = `http://127.0.0.1:${serverAddress.port}`;
-    const credentialDirectory = path.join(
-      homeDirectory,
-      ".config",
-      "trelio",
-      "workspace-bridge",
-    );
-    await mkdir(credentialDirectory, { recursive: true, mode: 0o700 });
-    if (process.platform !== "win32") {
-      await chmod(credentialDirectory, 0o700);
-    }
-    await writeFile(
-      path.join(credentialDirectory, "credentials.json"),
-      `${JSON.stringify({ [origin]: { accessToken: "integration-token" } }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
+    // This exercises object registration on a loopback fixture. Reading the
+    // developer's system Keychain for this origin makes the submit timing
+    // depend on unrelated processes, rather than on the object protocol.
+    await writeTestCredential(homeDirectory, origin, environment);
     await writeFile(
       path.join(runDirectory, ".trelio-run.json"),
       `${JSON.stringify({
@@ -11732,10 +11723,7 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
         cwd: workspaceDirectory,
         encoding: "utf8",
         timeout: 8_000,
-        env: {
-          ...process.env,
-          HOME: homeDirectory,
-        },
+        env: environment,
       },
     );
 

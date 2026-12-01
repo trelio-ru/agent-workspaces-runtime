@@ -1294,6 +1294,7 @@ publication tooling также остаются вне этого публичн
 - Recovery и parallel roots имеют собственные 3 дня retention; sibling Runs не продлевают срок.
   Lifecycle лишь запускает фоновый процесс. Он сохраняет курсор проверенных
   папок после порции и заново проверяет кандидатов под open-lock перед удалением.
+  Недавние корни и локаторы без checkout не требуют server status read.
   Тайм-аут порции не задерживает открытие, продление аренды или результат записи.
   Последовательный Run переиспользует checkout; prepared независимый Run получает
   отдельный materialized root без takeover; legacy container сохраняет migration guards.
