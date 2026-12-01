@@ -1176,6 +1176,8 @@ publication tooling также остаются вне этого публичн
   Native OAuth fallback выдаёт временный start URL и expiresAt обычным tool
   result; агент показывает их человеку. Та же попытка живёт в runtime до
   callback, отмены/EOF или общего 10-минутного deadline, без продления на poll.
+  Native OAuth timeout сохраняет этап. После callback сначала проверяй доступ,
+  exchange не повторяй. Отсутствие подтверждения сообщает только срок callback.
   Verifier/code/tokens не выдавать; raw opener errors не логировать. Диагностика
   сохраняет этап и закрытые OS-коды, не угадывает sandbox по «Отказано в доступе».
 - Persistent messenger adapter по умолчанию использует `startInBackground=true`: headed

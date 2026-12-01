@@ -32,16 +32,34 @@ export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
 const TRELIO_NATIVE_OAUTH_RESOURCE = "https://trelio.ru/mcp";
 
 export class RemoteMcpOAuthError extends Error {
-  constructor(code, message, diagnostics) {
+  constructor(code, message, diagnostics, oauthStage) {
     super(message);
     this.code = code;
     // Only the opener's closed structural projection is accepted here. Never
     // attach the original process Error, callback URL, code or token response.
     if (diagnostics) this.browser = diagnostics;
+    if (oauthStage) this.oauthStage = oauthStage;
   }
 }
 
 const fail = (code, message) => new RemoteMcpOAuthError(code, message);
+const OAUTH_TIMEOUT_MESSAGES = Object.freeze({
+  metadata: "Не удалось вовремя получить настройки входа. Страница входа ещё не открывалась.",
+  client_registration: "Сервер авторизации не подтвердил подготовку входа вовремя. Страница входа ещё не открывалась.",
+  browser_confirmation: "За 10 минут подтверждение входа не поступило.",
+  token_exchange: "Подтверждение из браузера получено. Сервер авторизации не ответил вовремя при завершении входа.",
+});
+
+// Keep the existing timeout code for clients that already handle it. Only a
+// host-owned OAuth boundary knows whether the browser confirmation arrived.
+// In particular, a lost token response cannot authorize replay of its code.
+export const withOAuthTimeoutStage = async (stage, run) => {
+  try { return await run(); }
+  catch (error) {
+    if (!(error instanceof RemoteMcpOAuthError) || error.code !== "REMOTE_MCP_OAUTH_TIMEOUT") throw error;
+    throw new RemoteMcpOAuthError(error.code, OAUTH_TIMEOUT_MESSAGES[stage], error.browser, stage);
+  }
+};
 const baseOrigin = (endpoint) => new URL(endpoint).origin;
 const sameOriginUrl = (candidate, origin) => {
   let url;
@@ -327,7 +345,7 @@ const waitForOAuthCallback = async ({ issuer, openBrowserFn, buildAuthorizeUrl, 
     // One deadline covers registration, OS handoff and manual completion.
     // Polling or choosing a different browser never renews state/PKCE/port.
     timeout = setTimeout(() => rejectCallback(new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_TIMEOUT",
-      "Время входа истекло (10 минут). Начните новую попытку подключения.", browser)), Math.max(1, expiresAt - Date.now()));
+      OAUTH_TIMEOUT_MESSAGES.browser_confirmation, browser, "browser_confirmation")), Math.max(1, expiresAt - Date.now()));
     onAbort = () => rejectCallback(fail("REMOTE_MCP_OAUTH_CANCELLED", "OAuth-подключение отменено."));
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) onAbort();
@@ -377,7 +395,8 @@ export const connectRemoteMcpOAuth = async (
     || config.endpoint !== TRELIO_NATIVE_OAUTH_RESOURCE || resource !== TRELIO_NATIVE_OAUTH_RESOURCE)) {
     throw fail("REMOTE_MCP_OAUTH_PROFILE_INVALID", "Недопустимый public OAuth profile.");
   }
-  const metadata = await discoverRemoteMcpOAuth(config, { resolveEndpoint, httpJson, signal });
+  const metadata = await withOAuthTimeoutStage("metadata", () =>
+    discoverRemoteMcpOAuth(config, { resolveEndpoint, httpJson, signal }));
   const verifier = crypto.randomBytes(32).toString("base64url");
   const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const scopes = config.authentication.scopes.join(" ");
@@ -394,7 +413,7 @@ export const connectRemoteMcpOAuth = async (
     onManualAuthorization,
     buildAuthorizeUrl: async ({ redirectUri: callbackUrl, state }) => {
       if (fixedClientId === null) {
-        const registration = await httpJson(metadata.registrationEndpoint, {
+        const registration = await withOAuthTimeoutStage("client_registration", () => httpJson(metadata.registrationEndpoint, {
           method: "POST",
           contentType: "application/json",
           body: JSON.stringify({
@@ -407,7 +426,7 @@ export const connectRemoteMcpOAuth = async (
             scope: scopes,
           }),
           signal,
-        }, { resolveEndpoint });
+        }, { resolveEndpoint }));
         clientId = registration.body?.client_id;
         if (
           typeof clientId !== "string"
@@ -433,7 +452,7 @@ export const connectRemoteMcpOAuth = async (
     },
   });
   onAuthorizationReceived?.();
-  const tokenResponse = await httpJson(metadata.tokenEndpoint, {
+  const tokenResponse = await withOAuthTimeoutStage("token_exchange", () => httpJson(metadata.tokenEndpoint, {
     method: "POST",
     contentType: "application/x-www-form-urlencoded",
     body: new URLSearchParams({
@@ -445,7 +464,7 @@ export const connectRemoteMcpOAuth = async (
       ...(oauthResource === null ? {} : { resource: oauthResource }),
     }).toString(),
     signal,
-  }, { resolveEndpoint, identifyNodeClient: usesStaticClient });
+  }, { resolveEndpoint, identifyNodeClient: usesStaticClient }));
   if (typeof tokenResponse.body?.scope === "string") {
     const granted = new Set(tokenResponse.body.scope.split(/\s+/u));
     if (config.authentication.scopes.some((scope) => !granted.has(scope))) {

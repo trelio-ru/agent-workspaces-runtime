@@ -124,6 +124,7 @@ import {
   TRELIO_NATIVE_OAUTH_CLIENT_IDS,
   connectRemoteMcpOAuth,
   oauthHttpJson,
+  withOAuthTimeoutStage,
   REMOTE_MCP_NODE_USER_AGENT,
   refreshRemoteMcpOAuth,
 } from "./trelio-remote-mcp-oauth.mjs";
@@ -7281,8 +7282,23 @@ export const startHostRuntimeMcpDelegate = async ({
   };
 };
 
-// Preserve this known structural read-conflict code without exposing arbitrary
-// backend codes or HTTP payload/details, which can contain protected context.
+const NATIVE_OAUTH_TIMEOUT_ACTIONS = Object.freeze({
+  metadata: "Повторите trelio_connect один раз в этом же чате. Если ошибка повторится, сообщите, что страница входа ещё не открывалась.",
+  client_registration: "Проверьте доступ через list_companies в этом же чате. Не повторяйте регистрацию с неизвестным результатом.",
+  browser_confirmation: "Сообщите, что подтверждение не пришло в срок, и предложите повторить вход.",
+  token_exchange: "Проверьте доступ через list_companies в этом же чате. При успехе продолжите задачу. Если доступ всё ещё требует входа, предложите новую попытку.",
+});
+
+// These actions are for native Trelio setup only. Provider skills must not
+// receive a Trelio read as their suggested recovery.
+const nativeOAuthTimeoutDetails = error => (
+  error instanceof RemoteMcpOAuthError
+    && error.code === "REMOTE_MCP_OAUTH_TIMEOUT" && Object.hasOwn(NATIVE_OAUTH_TIMEOUT_ACTIONS, error.oauthStage)
+    ? { oauthStage: error.oauthStage, nextAction: NATIVE_OAUTH_TIMEOUT_ACTIONS[error.oauthStage] }
+    : {}
+);
+
+// Preserve known structural codes without exposing arbitrary backend payloads.
 // Serialization alone never authorizes replaying the original tool operation.
 const safeErrorPayload = (error) => {
   // request() already strips the native fetch cause down to closed technical
@@ -8084,7 +8100,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
   // (pairing verifier, credential cause, local grant or native process output).
   const nativeError = error => {
     const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{2,127}$/u.test(error.code) ? error.code : "TRELIO_HARNESS_FAILED";
-    return fail(code, `${code}: ${error instanceof Error ? error.message : "Ошибка native адаптера Trelio."}`);
+    const { nextAction } = nativeOAuthTimeoutDetails(error);
+    return fail(code, `${code}: ${error instanceof Error ? error.message : "Ошибка native адаптера Trelio."}${nextAction ? ` ${nextAction}` : ""}`);
   };
   const cleanInput = input => {
     if (!record(input) || Buffer.byteLength(JSON.stringify(input)) > MAX_ARGUMENT_BYTES) {
@@ -8438,7 +8455,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       try { return await initializing; } finally { initializing = null; }
     };
     const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
-      const target = await readMetadata(signal);
+      const target = await withOAuthTimeoutStage("metadata", () => readMetadata(signal));
       const current = await store.read(ORIGIN, target, { signal });
       if (reauthorize || !current || current.expiresAt <= Date.now()) {
         const created = await connectOAuth(config(), { signal, onManualAuthorization, onAuthorizationReceived,
@@ -8959,8 +8976,10 @@ export const createKimiMcpHandler = ({
         ? error.message : code === authRequired
         ? "Вызовите trelio_connect и продолжите исходный запрос после входа в этом чате."
         : "Проверьте доступ и повторите только безопасное чтение. Неизвестный результат изменения требует read-back.";
-      const details = { code, message: reason, ...(error instanceof RemoteMcpOAuthError && error.browser ? { browser: error.browser } : {}) };
-      return reply({ ...textResult(`${code}: ${reason}`, details), isError: true });
+      const recovery = nativeOAuthTimeoutDetails(error);
+      const details = { code, message: reason, ...recovery,
+        ...(error instanceof RemoteMcpOAuthError && error.browser ? { browser: error.browser } : {}) };
+      return reply({ ...textResult(`${code}: ${reason}${recovery.nextAction ? ` ${recovery.nextAction}` : ""}`, details), isError: true });
     }
   };
   handler.close = () => connection.close?.();
@@ -9857,6 +9876,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         ...(approvalTimeout ? { details: error.toJSON().details } : {}),
         ...(preparationTimeout ? { stage: "keychain_preparation" } : {}), ...(pairing
         ? { pairingId: pairing.pairingId, deviceName: pairing.deviceName } : {}),
+        ...nativeOAuthTimeoutDetails(error),
         ...(error instanceof RemoteMcpOAuthError && error.browser ? { browser: error.browser } : {}) };
       return reply({ ...buildTextResult(details),
         ...(toolsByName?.get(message.params?.name)?.outputSchema ? {} : { structuredContent: details }), isError: true });

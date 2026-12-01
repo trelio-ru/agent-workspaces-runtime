@@ -178,7 +178,7 @@ const buildCodexMcpRecoveryInspection = (restartRequired, codexMcpRuntime = fals
     method: "fully_quit_and_reopen_application",
     state: restartRequired ? "follow_required_action" : "requires_client_evidence",
     automatic: false,
-    instructions: `Полностью завершить Codex/ChatGPT обычной командой выхода, открыть заново и вернуться в тот же чат. Закрытие окна или создание нового чата в прежнем процессе не являются полным выходом. Предложи этот вариант при ${codexMcpRuntime ? "отсутствии инструмента на доступных маршрутах, включая trelio_read для поддерживаемого чтения" : "наблюдаемом отсутствии direct schema"}, подтверждённом stale/failed MCP либо обязательном process restart; не повторяй уже выполненный restart без нового evidence и не завершай процессы автоматически.`,
+    instructions: `Объясни полный выход из ChatGPT для ОС пользователя. На Mac нужно нажать правой кнопкой на значок в Dock и выбрать «Завершить», на Windows открыть меню значка рядом с часами и выбрать «Выход». После запуска попроси написать «Продолжай» в том же чате. Закрытие окна или создание нового чата в прежнем процессе не являются полным выходом. Предложи этот вариант при ${codexMcpRuntime ? "отсутствии инструмента на доступных маршрутах, включая trelio_read для поддерживаемого чтения" : "наблюдаемом отсутствии direct schema"}, подтверждённом stale/failed MCP либо обязательном process restart; не повторяй уже выполненный restart без нового evidence и не завершай процессы автоматически.`,
   },
   verification: {
     checks: ["same_thread_preserved", "linked_schedules_preserved", "fresh_mcp_starting_then_ready",

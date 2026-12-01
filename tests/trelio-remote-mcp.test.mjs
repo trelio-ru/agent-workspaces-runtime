@@ -4034,6 +4034,7 @@ test("Codex recovery keeps plugin toggle and full exit conditional on client evi
   assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
   assert.equal(recovery.restartAlternative.automatic, false);
   assert.match(recovery.restartAlternative.instructions, /Закрытие окна/u);
+  assert.match(recovery.restartAlternative.instructions, /Dock.*«Завершить».*рядом с часами.*«Выход».*написать «Продолжай» в том же чате/u);
   assert.match(recovery.verification.instructions, /не выдачу инструментов модели/u);
   assert.match(recovery.verification.instructions, /Чат не архивировать/u);
   assert.ok(recovery.verification.checks.includes("linked_schedules_preserved"));

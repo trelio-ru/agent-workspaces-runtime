@@ -10,6 +10,7 @@ import test from "node:test";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 
 import {
+  RemoteMcpOAuthError,
   connectRemoteMcpOAuth,
   discoverRemoteMcpOAuth,
   oauthHttpJson,
@@ -187,10 +188,33 @@ test("OAuth callback timeout closes the listener without exchanging a code", asy
         // Виртуализируем только JS timer; сам loopback server настоящий.
         setImmediate(() => t.mock.timers.tick(10 * 60 * 1_000));
       },
-    }), (error) => error.code === "REMOTE_MCP_OAUTH_TIMEOUT");
+    }), { code: "REMOTE_MCP_OAUTH_TIMEOUT", oauthStage: "browser_confirmation" });
   } finally {
     t.mock.timers.reset();
   }
+  await assertListenerClosed(callback);
+});
+
+test("OAuth timeout after the browser confirmation identifies token exchange without replay", async () => {
+  let callback, exchanges = 0;
+  await assert.rejects(connectRemoteMcpOAuth(callbackConfig, {
+    httpJson: createOAuthTransport(() => {
+      exchanges++;
+      throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_TIMEOUT", "Synthetic network timeout");
+    }),
+    openBrowserFn: async url => {
+      const start = new URL(url);
+      callback = new URL(start.searchParams.get("redirect_uri"));
+      callback.searchParams.set("state", start.searchParams.get("state"));
+      callback.searchParams.set("code", "synthetic-authorization-code");
+      assert.equal(await requestCallback(callback), 200);
+    },
+  }), {
+    code: "REMOTE_MCP_OAUTH_TIMEOUT",
+    oauthStage: "token_exchange",
+    message: /Подтверждение из браузера получено/u,
+  });
+  assert.equal(exchanges, 1);
   await assertListenerClosed(callback);
 });
 

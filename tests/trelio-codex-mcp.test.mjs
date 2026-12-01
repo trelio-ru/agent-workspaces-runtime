@@ -1316,6 +1316,27 @@ test("unknown native codes retain only UNKNOWN plus the existing collector gap",
   } finally { reporter.close(); }
 });
 
+test("the native OAuth tool tells agents whether to retry, wait for a new consent or verify the connection", async () => {
+  for (const [oauthStage, nextAction] of [
+    ["metadata", /Повторите trelio_connect один раз/u],
+    ["browser_confirmation", /подтверждение не пришло в срок/u],
+    ["token_exchange", /Проверьте доступ через list_companies.*При успехе продолжите задачу/u],
+  ]) {
+    const handler = createCodexMcpHandler({ connect: () => ({
+      listTools: async () => [],
+      connect: async () => { throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_TIMEOUT", "Synthetic timeout", null, oauthStage); },
+    }) });
+    await handler(frame("initialize"), { clientInfo });
+    const response = await handler(frame("tools/call", { name: "trelio_connect" }), { clientInfo });
+    assert.equal(response.result.isError, true);
+    const result = readResult(response);
+    assert.equal(result.code, "REMOTE_MCP_OAUTH_TIMEOUT");
+    assert.equal(result.oauthStage, oauthStage);
+    assert.match(result.nextAction, nextAction);
+    assert.equal(result.authorizationUrl, undefined);
+  }
+});
+
 test("desktop OAuth leaves approvals, Apps and exact Claude hook proof with the original tool", async () => {
   for (const nativeClient of ["claude-code", "cursor", "antigravity"]) {
     const forwarded = [];
