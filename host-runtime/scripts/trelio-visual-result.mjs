@@ -4,6 +4,7 @@ import { crc32 } from 'node:zlib';
 import path from 'node:path';
 import { BROWSER_MAIL_REQUEST_KIND, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
 import { ProcessDiagnosticError, PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
+import { PROTECTED_PASSWORD_FIELD } from './trelio-browser-policy.mjs';
 // Keep path-only validation at the pure MCP boundary; file IO belongs to the
 // existing private browser attachment lifecycle, never a model projection.
 export function validVisualUploadFiles(files) {
@@ -306,6 +307,13 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
 export function visualMcpResult(value) {
   validateVisualResult(value);
   const { image, kind, ...metadata } = value;
+  // The protected form masks its page and has only the original click's
+  // short lifetime. Give the caller the complete fixed field mapping now.
+  // No selector from the page, fresh grant or caller-chosen origin is added.
+  if (value.reason === 'protected_password_ready') {
+    metadata.passwordFields = [PROTECTED_PASSWORD_FIELD];
+    metadata.instruction = 'After verifying the intended form origin, copy passwordFields unchanged into steps[0].fields of secret_browser_prepare. The 60-second password window started at the preceding click.';
+  }
   const result = { ...(value.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },
     ...(image ? [{ type: 'image', mimeType: image.mimeType, data: image.data }] : []),

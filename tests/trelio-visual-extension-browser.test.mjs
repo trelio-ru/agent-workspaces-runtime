@@ -13,6 +13,8 @@ import { ExtensionVisualBrowser, visualLifecycleFailureEvidence, visualExtension
 import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { createVisualControlServer } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
+import { normalizeAssistantPrivateBrowserArguments } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
 import { syntheticDocx } from './fixtures/visual-docx.mjs';
 import { observeVisualForeground } from './fixtures/visual-foreground.mjs';
@@ -207,12 +209,24 @@ test('native managed Secret binds redirected HTTPS login and password forms to s
       assert.deepEqual(received, [true]);
       const emptyPassword = await browser.call('screenshot');
       assert.equal(emptyPassword.reason, 'protected_password_ready');
+      const displayed = visualMcpResult(emptyPassword);
+      assert.equal(displayed.content.length, 1, 'a protected password observation exposes no image');
+      const receipt = JSON.parse(displayed.content[0].text);
+      // Copy the field array exactly as shown to the model. The observed
+      // origins and the fixture's independent Run/Secret are still explicit.
+      const { selected: passwordInput } = await normalizeAssistantPrivateBrowserArguments({
+        schemaVersion: 1, operation: 'secret_browser_prepare',
+        parameters: { runId: randomUUID(), secretId: randomUUID(), steps: [{
+          observation: { sessionId: receipt.sessionId, frameId: receipt.frameId, siteOrigin, targetOrigin: origin },
+          fields: receipt.passwordFields,
+        }] },
+      });
       const passwordObservation = { sessionId: emptyPassword.sessionId, frameId: emptyPassword.frameId };
       const passwordBinding = await request({ operation: 'observe', ...passwordObservation, expectedOrigin: origin }).then(response => response.json());
       assert.equal(passwordBinding.state, 'observed');
       const passwordStep = {
         targetOrigin: origin, targetUrlSha256: passwordBinding.targetUrlSha256, observedFrameSha256: passwordBinding.observedFrameSha256,
-        fields: [{ fieldKey: 'password', selector: 'input[type="password"]' }],
+        fields: passwordInput.parameters.steps[0].fields,
       };
       const passwordContext = { ...context, fieldKeys: ['password'], targetUrlSha256: passwordBinding.targetUrlSha256, browserSteps: [passwordStep] };
       const passwordPlan = { operation: 'prepare', context: passwordContext, observation: passwordObservation };

@@ -21,6 +21,10 @@ export function committedBrowserFrameUrl(frame) {
   }
 }
 
+// The protected observation has already proved one empty password field.
+// The public plan hint and the private grant check share its fixed mapping.
+export const PROTECTED_PASSWORD_FIELD = Object.freeze({ fieldKey: 'password', selector: 'input[type="password"]' });
+
 /** Runs in both isolated browser worlds. A login form can have a recovery
  * button that is also a native submit. Prefer the one explicit continuation
  * over that generic match. Multiple explicit continuations stay ambiguous. */

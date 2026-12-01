@@ -851,6 +851,9 @@ publication tooling также остаются вне этого публичн
   The password observer and writer share one continuation rule. A unique
   named button takes priority over generic same-form submits. The writer
   pins that button and rejects replacement or ambiguity before click.
+  A protected password receipt gives the exact field mapping used by the
+  private writer. Copy it into the existing prepare schema. Keep independent
+  origin/Run/Secret checks and the original click's 60-second window.
   Missing API support is a runtime capability gap, not a ban on automatic login.
   Signed setup guidance uses `trelio.protected-browser-auth-setup/v1` and the
   common local-form renderer. Static paragraphs/approved-origin links never

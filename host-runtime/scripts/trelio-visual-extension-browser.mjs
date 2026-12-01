@@ -1,4 +1,4 @@
-import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
+import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
 import { buildTextObserverScript, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -514,7 +514,8 @@ export class ExtensionVisualBrowser {
           // This value-free observation identifies one empty password box.
           // Its button remains a separate explicit, one-use click.
           if (!observedPlan || step.submitSelector || step.fields.length !== 1
-            || step.fields[0].fieldKey !== 'password' || step.fields[0].selector !== 'input[type="password"]') {
+            || step.fields[0].fieldKey !== PROTECTED_PASSWORD_FIELD.fieldKey
+            || step.fields[0].selector !== PROTECTED_PASSWORD_FIELD.selector) {
             await this.#send('secret-browser-release', { handle, allowFollowingClick: false });
             return { state: 'refused', reasonCode: 'field_selector_invalid' };
           }
