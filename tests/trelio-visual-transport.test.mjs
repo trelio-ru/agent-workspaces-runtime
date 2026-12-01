@@ -180,6 +180,7 @@ test('real isolated visual worker installs once and atomically reuses the exact 
   const npmCli = path.join(process.platform === 'win32' ? path.join(programFiles, 'nodejs') : path.dirname(hostNode),
     'node_modules', 'npm', 'bin', 'npm-cli.js');
   const root = path.join(directory, 'Browser Dependencies'), journal = path.join(directory, 'installs');
+  const chromiumVersion = '156.0.8078.4';
   await fs.mkdir(path.dirname(hostNode), { recursive: true });
   await fs.copyFile(process.execPath, hostNode); await fs.chmod(hostNode, 0o700);
   await fs.mkdir(path.dirname(npmCli), { recursive: true });
@@ -198,6 +199,12 @@ test('real isolated visual worker installs once and atomically reuses the exact 
       const target=path.join(root,'node_modules',name);fs.mkdirSync(target,{recursive:true});
       fs.writeFileSync(path.join(target,'package.json'),JSON.stringify({version}));
       fs.writeFileSync(path.join(target,'index.js'),'module.exports={chromium:{fixture:true},AsyncEntry:class{},WebSocketServer:class{}};');
+      // Playwright's browser manifest, rather than its npm package version,
+      // supplies the installed Chromium version used at browser startup.
+      if(name==='playwright-core')fs.writeFileSync(path.join(target,'browsers.json'),JSON.stringify({browsers:[
+        {name:'chromium-headless-shell',browserVersion:'155.0.0.1'},
+        {name:'chromium',browserVersion:${JSON.stringify(chromiumVersion)}}
+      ]}));
     }`);
   const bootstrap = pathToFileURL(path.resolve('host-runtime/scripts/trelio-visual-bootstrap.mjs')).href;
   const entry = path.join(directory, 'worker.mjs');
@@ -207,7 +214,8 @@ test('real isolated visual worker installs once and atomically reuses the exact 
     const env=visualChildEnvironment();for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,env);
     const root=${JSON.stringify(root)};
     for(let i=0;i<2;i++){const deps=await loadVisualDependencies({root});
-      assert.equal(deps.chromium.fixture,true);assert.equal(typeof deps.AsyncEntry,'function');assert.equal(typeof deps.WebSocketServer,'function');}
+      assert.equal(deps.chromium.fixture,true);assert.equal(deps.chromiumVersion,${JSON.stringify(chromiumVersion)});
+      assert.equal(typeof deps.AsyncEntry,'function');assert.equal(typeof deps.WebSocketServer,'function');}
     assert.equal(await fs.readFile(${JSON.stringify(journal)},'utf8'),'install\\n');
     assert.deepEqual((await fs.readdir(path.dirname(root))).filter(name=>name.startsWith(path.basename(root)+'.candidate-')),[]);
     console.log(JSON.stringify({loaded:true,installs:1}));`);
