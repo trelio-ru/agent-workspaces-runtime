@@ -29,6 +29,11 @@ const retryFixtureTask = {
   name: "get_task", inputSchema: { type: "object" },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
+const recoveryFixtureTask = {
+  name: "get_task", inputSchema: { type: "object" },
+  annotations: { readOnlyHint: true, destructiveHint: false },
+  _meta: { "trelio/readRecovery": 1 },
+};
 const retryFixtureResult = (payload, sessionId, result) => ({
   sessionId, message: { jsonrpc: "2.0", id: payload.id, result },
 });
@@ -69,7 +74,8 @@ test("standalone catalogue and exact read recover together from a stuck initiali
       return retryFixtureResult(payload, sessionId, {});
     }
     assert.equal(sessionId, "session-3", "no catalogue or task traffic uses the incomplete sessions");
-    const result = payload.method === "tools/list" ? { tools: [retryFixtureTask] }
+    const listedTask = payload.params?._meta?.["trelio/readRecovery"] === 1 ? recoveryFixtureTask : retryFixtureTask;
+    const result = payload.method === "tools/list" ? { tools: [listedTask] }
       : { content: [{ type: "text", text: "task loaded" }] };
     return retryFixtureResult(payload, sessionId, result);
   }, async ({ input }) => input);
@@ -104,6 +110,7 @@ test("standalone native reads use at most three sessions and refresh proof on ea
   const input = { companySlug: "fixture", projectSlug: "tasks", taskNumber: 7 };
   const calls = [], exactReads = [];
   let generation = 0, proofs = 0, alwaysTimeout = false;
+  let unreviewedRecoverySession;
   const handler = standaloneRetryFixture(async ({ payload, sessionId }) => {
     if (payload.method === "initialize") {
       return retryFixtureResult(payload, `session-${++generation}`, { protocolVersion: "2025-03-26" });
@@ -111,8 +118,10 @@ test("standalone native reads use at most three sessions and refresh proof on ea
     if (payload.method === "notifications/initialized") return retryFixtureResult(payload, sessionId, {});
     if (payload.method === "tools/list") {
       const selected = payload.params?._meta?.["trelio/toolNames"];
-      if (selected) exactReads.push([sessionId, selected]);
-      return retryFixtureResult(payload, sessionId, { tools: selected ? [retryFixtureTask] : [retryFixtureTask, writeTool] });
+      const readRecovery = payload.params?._meta?.["trelio/readRecovery"];
+      if (selected) exactReads.push([sessionId, selected, readRecovery]);
+      const task = readRecovery === 1 && sessionId !== unreviewedRecoverySession ? recoveryFixtureTask : retryFixtureTask;
+      return retryFixtureResult(payload, sessionId, { tools: selected ? [task] : [retryFixtureTask, writeTool] });
     }
     calls.push([sessionId, payload.params]);
     if (alwaysTimeout || generation < 3) throw retryFixtureTimeout();
@@ -127,7 +136,7 @@ test("standalone native reads use at most three sessions and refresh proof on ea
   assert.deepEqual(calls, [1, 2, 3].map(n => [`session-${n}`, {
     name: "get_task", arguments: { ...input, runtimeSessionProof: `proof-${n}` },
   }]));
-  assert.deepEqual(exactReads, [["session-2", ["get_task"]], ["session-3", ["get_task"]]]);
+  assert.deepEqual(exactReads, [["session-2", ["get_task"], undefined], ["session-3", ["get_task"], undefined]]);
 
   alwaysTimeout = true;
   const exhausted = await call("trelio_read", { name: "get_task", arguments: input });
@@ -135,10 +144,22 @@ test("standalone native reads use at most three sessions and refresh proof on ea
   assert.equal(readResult(exhausted).code, "ETIMEDOUT");
   assert.doesNotMatch(JSON.stringify(exhausted), /private socket detail/);
   assert.deepEqual(calls.slice(3).map(([id]) => id), ["session-3", "session-4", "session-5"]);
+  assert.deepEqual(exactReads.slice(2), [3, 4, 5].map(n => [`session-${n}`, ["get_task"], 1]));
   const write = await call("update_task_title", { ...input, title: "fixture" });
   assert.equal(write.result.isError, true);
   assert.equal(readResult(write).code, "ETIMEDOUT");
   assert.deepEqual(calls.slice(6).map(([id, call]) => [id, call.name]), [["session-6", "update_task_title"]]);
+
+  // The next connection can revoke recovery eligibility. A prior exact
+  // marker authorizes neither a retry nor another one-use proof.
+  const firstRecovery = `session-${generation + 1}`;
+  unreviewedRecoverySession = `session-${generation + 2}`;
+  const earlierProofs = proofs;
+  const refusedRetry = await call("trelio_read", { name: "get_task", arguments: input });
+  assert.equal(readResult(refusedRetry).code, "TRELIO_CODEX_TOOL_UNAVAILABLE");
+  assert.deepEqual(exactReads.slice(-2), [firstRecovery, unreviewedRecoverySession].map(id => [id, ["get_task"], 1]));
+  assert.deepEqual(calls.slice(7).map(([id, call]) => [id, call.name]), [[firstRecovery, "get_task"]]);
+  assert.equal(proofs, earlierProofs + 1);
 });
 
 test("cancelling one standalone reader leaves the shared handshake available to its live waiter", { timeout: 3_000 }, async t => {
@@ -154,7 +175,8 @@ test("cancelling one standalone reader leaves the shared handshake available to 
       return complete.promise;
     }
     assert.equal(sessionId, "session-2");
-    const result = payload.method === "tools/list" ? { tools: [retryFixtureTask] }
+    const listedTask = payload.params?._meta?.["trelio/readRecovery"] === 1 ? recoveryFixtureTask : retryFixtureTask;
+    const result = payload.method === "tools/list" ? { tools: [listedTask] }
       : { content: [{ type: "text", text: "task loaded" }] };
     return retryFixtureResult(payload, sessionId, result);
   }, async ({ input }) => input);
@@ -524,12 +546,13 @@ test("stable Codex read uses a fresh exact definition and the normal guarded dis
     name: "get_task",
     inputSchema: { type: "object", properties: { taskNumber: {}, runtimeSessionProof: {}, knownInstructionLayerKeys: {} } },
     annotations: { readOnlyHint: true, destructiveHint: false },
+    _meta: { "trelio/readRecovery": 1 },
   };
   let exactDefinitions = [definition];
   const handler = createCodexMcpHandler({
     connect: () => ({
-      listTools: async (_signal, { toolNames }) => {
-        lookups.push(toolNames);
+      listTools: async (_signal, { toolNames, readRecovery }) => {
+        lookups.push({ toolNames, readRecovery });
         if (!toolNames) throw new RemoteMcpHostError("TRELIO_CODEX_CATALOG_TIMEOUT", "fixture private detail");
         return exactDefinitions;
       },
@@ -543,7 +566,8 @@ test("stable Codex read uses a fresh exact definition and the normal guarded dis
   await handler(frame("initialize"), { clientInfo });
   const listing = await handler(frame("tools/list"));
   const stable = listing.result.tools.find(tool => tool.name === "trelio_read");
-  assert.ok(stable.inputSchema.properties.name.enum.includes("get_task"));
+  assert.match("new_registered_read", new RegExp(stable.inputSchema.properties.name.pattern, "u"));
+  assert.equal(stable.inputSchema.properties.name.enum, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(stable)) <= 1000, "stable schema remains compact");
   const recover = args => handler(frame("tools/call", { name: "trelio_read", arguments: args, _meta: metadata }), { clientInfo });
 
@@ -554,25 +578,39 @@ test("stable Codex read uses a fresh exact definition and the normal guarded dis
   assert.deepEqual((await recover({
     name: "get_task", arguments: { ...nativeInput, runtimeSessionProof: "forged", knownInstructionLayerKeys: ["forged"] },
   })).result, returned);
-  assert.deepEqual(lookups, [undefined, ["get_task"], ["get_task"]]);
+  assert.deepEqual(lookups, [{ toolNames: undefined, readRecovery: undefined },
+    { toolNames: ["get_task"], readRecovery: true }, { toolNames: ["get_task"], readRecovery: true }]);
   assert.deepEqual(calls, [["get_task", { ...nativeInput, runtimeSessionProof: "fixture-signed" }]]);
   assert.equal(observations[0].metadata, metadata);
   assert.equal(observations[0].toolName, "mcp__trelio__get_task");
   assert.deepEqual(observations[0].input, nativeInput);
 
-  for (const invalid of [{ name: "update_task_status", arguments: {} }, { name: "get_task", arguments: [] },
+  for (const invalid of [{ name: "trelio_read", arguments: {} }, { name: "get_*" }, { name: "get_task", arguments: [] },
     { name: "get_task", arguments: {}, extra: true }]) {
     assert.equal(readResult(await recover(invalid)).code, "TRELIO_CODEX_INPUT_INVALID");
   }
   assert.equal(lookups.length, 3, "rejected envelopes do not read any catalogue");
   for (const denied of [[], [definition, definition], [{ ...definition, annotations: {} }],
-    [{ ...definition, _meta: { ui: { visibility: ["app"] } } }]]) {
+    [{ ...definition, _meta: undefined }],
+    [{ ...definition, _meta: { ...definition._meta, ui: { visibility: ["app"] } } }]]) {
     exactDefinitions = denied;
     assert.equal(readResult(await recover({ name: "get_task", arguments: nativeInput })).code,
       "TRELIO_CODEX_TOOL_UNAVAILABLE");
   }
+  exactDefinitions = [{ ...definition, name: "update_task_status", annotations: { readOnlyHint: false } }];
+  assert.equal(readResult(await recover({ name: "update_task_status", arguments: {} })).code,
+    "TRELIO_CODEX_TOOL_UNAVAILABLE");
+  exactDefinitions = [{ ...definition, name: "request_user_approval", _meta: undefined }];
+  assert.equal(readResult(await recover({ name: "request_user_approval", arguments: {} })).code,
+    "TRELIO_CODEX_TOOL_UNAVAILABLE");
   assert.equal(calls.length, 1, "missing scope, ambiguous definitions and App-only tools fail before dispatch");
   assert.equal(observations.length, 1);
+
+  exactDefinitions = [{ ...definition, name: "get_registry" }];
+  const registryInput = { companySlug: "fixture", registrySlug: "people" };
+  assert.deepEqual((await recover({ name: "get_registry", arguments: registryInput })).result, returned);
+  assert.deepEqual(calls.at(-1), ["get_registry", { ...registryInput, runtimeSessionProof: "fixture-signed" }]);
+  assert.equal(observations.at(-1).toolName, "mcp__trelio__get_registry");
 });
 
 test("Codex uses one 140-second budget for exact native search and its recovery read", async t => {
@@ -580,6 +618,7 @@ test("Codex uses one 140-second budget for exact native search and its recovery 
   const tools = ["search", "list_projects"].map(name => ({
     name, inputSchema: { type: "object" },
     annotations: { readOnlyHint: true, destructiveHint: false },
+    _meta: { "trelio/readRecovery": 1 },
   }));
   let started;
   const handler = createCodexMcpHandler({ connect: () => ({
@@ -778,6 +817,11 @@ test("real Codex stdio survives HTTP 503 catalogue failure and reloads without O
       assert.equal(request.headers["accept-encoding"], "gzip");
       if (unavailable) { response.writeHead(503); response.end("private backend diagnostic"); return; }
       const tool = { name: "list_companies", inputSchema: { type: "object", properties: {} } };
+      if (payload.params?._meta) {
+        assert.deepEqual(payload.params._meta, { "trelio/toolNames": ["list_companies"], "trelio/readRecovery": 1 });
+        tool.annotations = { readOnlyHint: true, destructiveHint: false };
+        tool._meta = { "trelio/readRecovery": 1 };
+      }
       const data = JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: { tools: [tool] } });
       response.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip", "mcp-session-id": "fixture-session" });
       response.end(gzipSync(`event: message\ndata: ${data}\n\n`));
@@ -837,10 +881,12 @@ test("real Codex stdio survives HTTP 503 catalogue failure and reloads without O
       clientToolExposure: "not_checked",
     });
     assert.deepEqual(notifications.map(row => row.method), ["notifications/tools/list_changed"]);
+    const exact = readResult(await request("tools/call", { name: "trelio_read", arguments: { name: "list_companies" } }));
+    assert.deepEqual(exact.tool, { name: "list_companies", inputSchema: { type: "object", properties: {} } });
     const fresh = await request("tools/list");
     assert.deepEqual(fresh.result.tools.map(tool => tool.name), ["list_companies", "trelio_connect", "trelio_read"]);
     assert.equal(fresh.result._meta, undefined, "healthy catalogue has no failure diagnostics");
-    assert.equal(catalogReads, 4);
+    assert.equal(catalogReads, 5);
     assert.equal(businessCalls, 0);
     assert.doesNotMatch(JSON.stringify([initial, fresh, notifications]), /private backend diagnostic|synthetic-token/u);
   } finally {

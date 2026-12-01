@@ -8604,12 +8604,16 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         if (row.outcome.error) throw row.outcome.error;
         return row.outcome.value;
       },
-      async listTools(signal, { onStage, toolNames } = {}) {
+      async listTools(signal, { onStage, toolNames, readRecovery } = {}) {
         await initialize(signal, onStage);
         const tools = [], cursors = new Set();
-        // Older servers ignore the optional selector. Check their complete
-        // response with the same bounds and intersect before exposing it.
-        const selection = toolNames && { "trelio/toolNames": toolNames };
+        // An older server may ignore the selector. Keep the existing size and
+        // intersection guards. Codex requires a positive recovery marker from
+        // the newer server before it will dispatch a nested read.
+        const selection = toolNames && {
+          "trelio/toolNames": toolNames,
+          ...(readRecovery ? { "trelio/readRecovery": 1 } : {}),
+        };
         let cursor;
         do {
           const { result } = await rpc("tools/list", {
@@ -9407,19 +9411,15 @@ const CODEX_RETRY_CATALOG_TOOL = {
 const CODEX_CATALOG_DIAGNOSTIC_READ_TOOLS = [
   "list_companies", "get_agent_instructions", "get_task", "list_my_tasks", "list_project_tasks",
 ];
-const CODEX_RECOVERY_READ_NAMES = [
-  ...CODEX_CATALOG_DIAGNOSTIC_READ_TOOLS,
-  "list_projects", "search", "fetch", "get_tasks", "get_task_instruction_page", "get_task_sections",
-];
 // Codex may retain its first tools/list indefinitely. This bounded definition
-// is present even if that list times out, and owns no upstream schema or ACL.
-// The same entry point can return the live schema or execute a fresh read.
+// is present even if that list times out. The same entry point obtains one
+// exact contract and its reviewed invocation mode from the owning server.
 const CODEX_RECOVERY_READ_TOOL = {
   name: "trelio_read",
-  description: "Continue a Trelio read in this turn when its native tool is missing or the catalogue timed out. Omit arguments for the live schema or pass native arguments ({} for no inputs) to read. Keep the original native arguments for a returned local continuation. No writes or full catalogue retry needed.",
+  description: "Read through Trelio in this turn when its native tool is missing. Use the exact name from Trelio or use search_trelio_tools via this tool. Omit arguments for the full input schema, or pass native arguments ({} for no inputs). Follow any returned local continuation with the original arguments. Only server-approved reads.",
   inputSchema: {
     type: "object",
-    properties: { name: { type: "string", enum: CODEX_RECOVERY_READ_NAMES }, arguments: { type: "object" } },
+    properties: { name: { type: "string", pattern: "^[a-z][a-z0-9_]{0,119}$" }, arguments: { type: "object" } },
     required: ["name"], additionalProperties: false,
   },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -9817,7 +9817,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       const recoveryRead = isCodex && name === CODEX_RECOVERY_READ_TOOL.name;
       const schemaOnly = recoveryRead && !Object.hasOwn(raw, "arguments");
       if (recoveryRead) {
-        if (!CODEX_RECOVERY_READ_NAMES.includes(raw.name)
+        if (typeof raw.name !== "string" || !/^[a-z][a-z0-9_]{0,119}$/u.test(raw.name) || reservedToolNames.has(raw.name)
           || Object.keys(raw).some(key => key !== "name" && key !== "arguments")
           || (!schemaOnly && (!raw.arguments || typeof raw.arguments !== "object" || Array.isArray(raw.arguments)))) {
           throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Резервное чтение принимает только указанную операцию чтения и её исходные аргументы.");
@@ -9831,11 +9831,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       const execute = async (callSignal, listedTool, attempt = 0) => {
         let tool = listedTool;
         if (recoveryRead || attempt > 0) {
-          // The stable reader and retries on a new session need the live exact
-          // definition. A stale catalogue cannot certify a replay as read-only.
+          // Use the owning server's read registration for every stable-reader
+          // attempt. Direct retries still need the ordinary exact definition,
+          // which carries the native open-world and App annotations.
           let definitions;
           try {
-            definitions = await connection.listTools(callSignal, { toolNames: [name] });
+            definitions = await connection.listTools(callSignal, { toolNames: [name], readRecovery: recoveryRead });
           } catch (error) {
             throwIfAborted(callSignal);
             const failure = codexCatalogTransportFailure(error);
@@ -9847,8 +9848,9 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           throwIfAborted(callSignal);
           const matches = definitions.filter(candidate => candidate.name === name);
           tool = matches.length === 1 ? matches[0] : null;
-          const eligible = recoveryRead && attempt === 0
-            ? tool?.annotations?.readOnlyHint === true && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool)
+          const eligible = recoveryRead
+            ? tool?._meta?.["trelio/readRecovery"] === 1 && tool.annotations?.readOnlyHint === true
+              && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool)
             : isRetryableCodexReadTool(tool);
           if (!eligible || tool.inputSchema?.type !== "object") {
             throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Чтение недоступно в актуальном каталоге Trelio.");
