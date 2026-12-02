@@ -551,9 +551,9 @@ publication tooling также остаются вне этого публичн
   бюджетные подсказки bundled skill относятся только к доступным nested tools.
   Для Codex stdio MCP проверь direct и Code Mode до вывода о недоступности.
   Missing direct schema сразу направляет в read-only диагностику только на
-  прежнем hook-маршруте. Общий folder template описывает оба маршрута, setup и
-  refresh используют одинаковые bytes, прежний direct-only блок заменяется по
-  CAS. Исправление предлагается по evidence с сохранением approval.
+  прежнем hook-маршруте. Технические инструкции маршрута принадлежат MCP.
+  Setup и refresh используют один минимальный блок привязки папки, старые блоки
+  заменяются по CAS. Исправление предлагается по evidence с сохранением approval.
   Diagnostic read plan выбирает exact следующий native read, но держит результат
   not_checked до client response; request target не меняет folder scope.
   Anonymous public probes для bootstrap и legacy дают справку о сети.
@@ -2511,9 +2511,9 @@ Kimi's short local tool aliases and MultiTool's single-server routes share a
 client-facing projection of typed protocol results. Cover original file delivery
 and encrypted continuations as well as open/inspect; preserve native arguments
 and all existing admission, scope and approval guards.
-The shared folder template keeps Kimi's MCP discovery/invocation and separate
-local continuation guidance across chats. Refresh existing blocks through the
-same folder plan, without dropping other clients' instructions.
+Kimi's MCP discovery, invocation and local continuation guidance belong to
+its MCP. The shared folder block contains only the binding and the instruction
+to use Trelio for every request. Refresh replaces the managed range in place.
 See [Kimi Work](docs/agent-workspace-runtime.md#kimi-work).
 [Xiaomi MiMo Desktop](docs/agent-workspace-runtime.md#xiaomi-mimo-desktop)
 shares the guarded Kimi stdio transport. Its two JSONC entries use its own
@@ -2530,10 +2530,12 @@ Explicit folder setup adds the stable project extension adapter after the bindin
 loads only the selected signed module and exact managed scope. The extension
 uses MultiTool's original MCP and enforces first-read tool ordering in a fresh
 top-level chat. The original native rules read completes its exact encrypted
-hop before delivering authority. Exact open/inspect routes omit chat cwd; read the returned local
-authority through EOF before using the materialized Workspace. The shared folder
-template checks relevant accepted task Workspaces after `get_task` and before
-external sources, using the read-only route unless a write is needed.
+hop before delivering authority. Exact MultiTool open/inspect routes omit chat
+cwd. The shared Workspace action handler builds one `authorityReadPlan` for all
+MCP clients from locally materialized rules and profile, using the same bounds
+as the snapshot writer. Preserve stdout and the completed action when the plan
+is unavailable. The adapter only projects the result and handles optional
+navigation. Read through EOF before using the Workspace.
 MultiTool's signed extension observes the native chat on each skill call.
 The local MCP consumes a one-use receipt for the exact call. This separates
 live browser state while preserving account authentication and admission.

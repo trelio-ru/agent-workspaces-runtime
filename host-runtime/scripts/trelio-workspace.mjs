@@ -199,6 +199,11 @@ const LOADED_CODEX_PLUGIN_DIRECTORY = process.env.TRELIO_PLUGIN_ROOT
     );
 export const WORKSPACE_CONTEXT_FILE_NAME = "WORKSPACE_CONTEXT.md";
 export const LEGACY_WORKSPACE_CONTEXT_FILE_NAME = "PROJECT_CONTEXT.md";
+// Share the materialization limits with the MCP response's local EOF check.
+export const WORKSPACE_AUTHORITY_FILE_LIMITS = {
+  "agent-instructions.md": 300 * 1024,
+  "user-profile.md": 128 * 1024,
+};
 const WORKSPACE_CONTEXT_WARNING_BYTES = 64 * 1024;
 const WORKSPACE_CONTEXT_MAX_BYTES = 128 * 1024;
 // Keep the generated workspace contract deliberately small. Scenario-specific
@@ -13565,7 +13570,7 @@ const normalizeAgentInstructionsSnapshot = (rawSnapshot) => {
     ? snapshot.compiledMarkdown
     : "";
 
-  if (!compiledMarkdown || Buffer.byteLength(compiledMarkdown, "utf8") > 300 * 1024) {
+  if (!compiledMarkdown || Buffer.byteLength(compiledMarkdown, "utf8") > WORKSPACE_AUTHORITY_FILE_LIMITS["agent-instructions.md"]) {
     throw new Error("Trelio вернул некорректный снимок рабочих правил.");
   }
 
@@ -13618,7 +13623,7 @@ const normalizeUserProfileSnapshot = (rawSnapshot) => {
     ? snapshot.compiledMarkdown
     : "";
 
-  if (!compiledMarkdown || Buffer.byteLength(compiledMarkdown, "utf8") > 128 * 1024) {
+  if (!compiledMarkdown || Buffer.byteLength(compiledMarkdown, "utf8") > WORKSPACE_AUTHORITY_FILE_LIMITS["user-profile.md"]) {
     throw new Error("Trelio вернул некорректный снимок личного профиля.");
   }
 

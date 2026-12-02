@@ -922,11 +922,10 @@ test("MultiTool completes the exact encrypted rules read on the original MCP cal
   }
 });
 
-test("MultiTool sends exact open and inspect envelopes and plans complete local authority reads", async t => {
-  const { createMultiToolConnection } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
-  const { buildLocalTaskReadToolResult } = await import("../host-runtime/scripts/trelio-task-read-budget.mjs");
-  const { TRELIO_WORKSPACE_ACTION_TOOL, buildTrelioWorkspaceActionInvocation,
-    readOpenedWorkspaceRunIdentity, resolveOpenedWorkspaceDirectory } =
+test("Codex and MultiTool deliver the same open and inspect authority plan", async t => {
+  const { createMultiToolConnection, handleLocalMcpMessage, handleToolCall } =
+    await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  const { TRELIO_WORKSPACE_ACTION_TOOL, handleTrelioWorkspaceActionOperation } =
     await import("../host-runtime/scripts/trelio-local-context.mjs");
   const trelioOrigin = "https://trelio.ru";
   const workspaceId = crypto.randomUUID();
@@ -942,7 +941,9 @@ test("MultiTool sends exact open and inspect envelopes and plans complete local 
   }), { mode: 0o600 });
   const instructions = path.join(contextDirectory, "agent-instructions.md");
   const profile = path.join(contextDirectory, "user-profile.md");
-  await fs.writeFile(instructions, "private-rule\n".repeat(121));
+  // Rules can exceed the old MultiTool-only 128 KiB bound and still be
+  // a valid snapshot. The response carries only metadata, independent of size.
+  await fs.writeFile(instructions, ("private-rule" + " ".repeat(1200) + "\n").repeat(121));
   await fs.writeFile(profile, "private-profile\nlast line without newline");
 
   const tool = TRELIO_WORKSPACE_ACTION_TOOL.name;
@@ -950,6 +951,17 @@ test("MultiTool sends exact open and inspect envelopes and plans complete local 
   const inspect = { schemaVersion: 1, operation: "inspect", parameters: { workspaceId } };
   const finish = { tool, server: "trelio-remote-skills", arguments: { schemaVersion: 1, operation: "finish", parameters: {}, runIdentity: { workspaceId, runId } } };
   const requests = [];
+  const callWorkspaceTool = (requestOrigin, name, input, options = {}) => handleToolCall(requestOrigin, name, input, {
+    ...options,
+    workspaceActionOperation: (dispatchOrigin, dispatchInput, dispatchOptions) =>
+      handleTrelioWorkspaceActionOperation(dispatchOrigin, dispatchInput, {
+        ...dispatchOptions,
+        runBridge: async () => {
+          requests.push(dispatchInput);
+          return { stdout: workspaceDirectory + "\n" };
+        },
+      }),
+  });
   const connection = createMultiToolConnection({
     native: {
       listTools: async () => ["prepare_agent_workspace_run", "prepare_agent_workspace_read"].map(name => ({
@@ -966,17 +978,11 @@ test("MultiTool sends exact open and inspect envelopes and plans complete local 
     },
     origin: trelioOrigin,
     workspaceTool: TRELIO_WORKSPACE_ACTION_TOOL,
-    resolveOpenedDirectory: resolveOpenedWorkspaceDirectory,
-    readOpenedRunIdentity: readOpenedWorkspaceRunIdentity,
-    local: async ({ params }, options) => {
+    local: createKimiLocalMcpHandler({ kimiRoutes: false, localMessage: (message, options) => {
       assert.equal(options.origin, trelioOrigin);
-      assert.equal(params.name, tool);
-      buildTrelioWorkspaceActionInvocation(params.arguments);
-      requests.push(params.arguments);
-      return { result: buildLocalTaskReadToolResult({
-        schemaVersion: 1, operation: params.arguments.operation, stdout: workspaceDirectory + "\n",
-      }) };
-    },
+      assert.equal(message.params.name, tool);
+      return handleLocalMcpMessage(message, { ...options, callTool: callWorkspaceTool });
+    } }),
   });
   const handler = createKimiMcpHandler({ connection, multiTool: true });
   const tools = (await handler({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result.tools;
@@ -997,8 +1003,15 @@ test("MultiTool sends exact open and inspect envelopes and plans complete local 
   const unexpectedDirectory = (await handler(call(prepared.open.tool, { ...prepared.open.arguments, workingDirectory: "current_project" }))).result;
   assert.equal(unexpectedDirectory.isError, true);
   assert.deepEqual(requests, []);
-  for (const descriptor of [prepared.open, read.structuredContent.bridge.action]) {
+  for (const [descriptor, action] of [[prepared.open, open], [read.structuredContent.bridge.action, inspect]]) {
     const result = (await handler(call(descriptor.tool, descriptor.arguments))).result;
+    const codex = (await handleLocalMcpMessage(call(tool, action), {
+      origin: trelioOrigin, codexMcpRuntime: true, callTool: callWorkspaceTool,
+    })).result;
+    // Codex projects the same response into structuredContent. MultiTool
+    // also needs one complete JSON TextContent block for its native reader.
+    assert.deepEqual(result.structuredContent, codex.structuredContent);
+    assert.deepEqual(JSON.parse(result.content[0].text), codex.structuredContent);
     assert.equal(result.structuredContent.authorityReadPlan.state, "ready");
     assert.equal(result.structuredContent.workspaceDirectory, workspaceDirectory);
     assert.deepEqual(result.structuredContent.authorityReadPlan.files, [
@@ -1007,13 +1020,13 @@ test("MultiTool sends exact open and inspect envelopes and plans complete local 
     ]);
     assert.doesNotMatch(result.content[0].text, /private-rule|private-profile|privateAppGrant/u);
   }
-  assert.deepEqual(requests, [open, inspect]);
+  assert.deepEqual(requests, [open, open, inspect, inspect]);
 
   await fs.rm(profile);
   const unavailable = (await handler(call(prepared.open.tool, prepared.open.arguments))).result;
   assert.equal(unavailable.structuredContent.operation, "open");
   assert.equal(unavailable.structuredContent.authorityReadPlan.state, "unavailable");
-  assert.equal(requests.length, 3, "a failed plan must not repeat open");
+  assert.equal(requests.length, 5, "a failed plan must not repeat open");
 });
 
 test("MultiTool installer prepares an exact signed-loader launch without modifying client configuration", async t => {

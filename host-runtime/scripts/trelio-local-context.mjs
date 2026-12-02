@@ -82,6 +82,7 @@ import {
   LEGACY_WORKSPACE_CONTEXT_FILE_NAME,
   TrelioApiError,
   WORKSPACE_CONTEXT_FILE_NAME,
+  WORKSPACE_AUTHORITY_FILE_LIMITS,
   BridgeTransportError,
   buildBridgeTransportDiagnosticDetails,
   ensureBridgeCompatibility,
@@ -11919,9 +11920,18 @@ const executeTrelioWorkspaceActionOperation = async (
       // checkout, its value or the browser owner into a model argument.
       ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
     });
-    if (heartbeatManager && invocation.operation === "open") {
-      const workspaceDirectory = await resolveOpenedWorkspaceDirectory(result.stdout);
-      const identity = await readOpenedWorkspaceRunIdentity(workspaceDirectory, origin);
+    const openingRun = invocation.operation === "open";
+    const materialized = openingRun || invocation.operation === "inspect";
+    const needsRunIdentity = openingRun && (heartbeatManager || runBridge === runWorkspaceBridge);
+    let workspaceDirectory;
+    if (materialized) {
+      const resolved = resolveOpenedWorkspaceDirectory(result.stdout);
+      // A real open already needs its exact directory for Run bookkeeping.
+      // An inspect has completed even if its reading plan cannot be built.
+      workspaceDirectory = needsRunIdentity ? await resolved : await resolved.catch(() => undefined);
+    }
+    const identity = needsRunIdentity ? await readOpenedWorkspaceRunIdentity(workspaceDirectory, origin) : null;
+    if (heartbeatManager && openingRun) {
       heartbeatManager.start({
         origin,
         workspaceId: identity.workspaceId,
@@ -11970,14 +11980,13 @@ const executeTrelioWorkspaceActionOperation = async (
         invocation.actionParameters ?? rawInput.parameters,
       );
     }
-    if (invocation.operation === "open" && runBridge === runWorkspaceBridge) {
-      const opened = await resolveOpenedWorkspaceDirectory(result.stdout);
-      skillConnections = (await readOpenedWorkspaceRunIdentity(opened, origin)).skillConnections;
-    }
+    if (openingRun && runBridge === runWorkspaceBridge) skillConnections = identity.skillConnections;
     const visual = invocation.operation === "skill_run" ? parseVisualSkillOutput(result.stdout) : null;
     return {
       schemaVersion: TRELIO_WORKSPACE_ACTION_SCHEMA_VERSION,
       operation: invocation.operation,
+      ...(workspaceDirectory ? { workspaceDirectory } : {}),
+      ...(materialized ? { authorityReadPlan: await buildWorkspaceAuthorityReadPlan(workspaceDirectory) } : {}),
       ...(skillConnections ? { skillConnections } : {}),
       ...(visual ? { visual } : {
         stdout: truncateWorkspaceActionOutput(result.stdout),
@@ -12879,6 +12888,55 @@ export const resolveOpenedWorkspaceDirectory = async (stdout) => {
     "LOCAL_WORKSPACE_OPEN_FAILED",
     "The local bridge did not return a materialized Workspace directory.",
   );
+};
+
+const describeWorkspaceAuthorityFile = async (contextDirectory, name, maxBytes) => {
+  const filePath = path.join(contextDirectory, name);
+  const file = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    // Bound the read itself, including if a file changes after stat. These
+    // bytes stay local. Only the native reader's input and the EOF count cross
+    // MCP, so an encrypted snapshot does not create another content channel.
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size === 0 || stat.size > maxBytes) {
+      throw new Error("Invalid Workspace authority file size or type.");
+    }
+    const buffer = Buffer.alloc(stat.size + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await file.read(buffer, size, buffer.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size !== stat.size) throw new Error("Workspace authority file changed during inspection.");
+    const markdown = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size));
+    const lineCount = markdown.split("\n").length - Number(markdown.endsWith("\n"));
+    return { filePath, offset: 1, limit: lineCount, expectedLastLine: lineCount };
+  } finally {
+    await file.close();
+  }
+};
+
+const buildWorkspaceAuthorityReadPlan = async (workspaceDirectory) => {
+  try {
+    if (workspaceDirectory) {
+      const contextDirectory = path.join(path.dirname(workspaceDirectory), "context");
+      const context = await fs.lstat(contextDirectory);
+      if (context.isDirectory() && !context.isSymbolicLink()) {
+        const files = [];
+        for (const [name, maxBytes] of Object.entries(WORKSPACE_AUTHORITY_FILE_LIMITS)) {
+          files.push(await describeWorkspaceAuthorityFile(contextDirectory, name, maxBytes));
+        }
+        return { state: "ready", files,
+          instruction: "Read each file in order to EOF. With a paged reader, use filePath, offset and limit and continue to expectedLastLine if shortened. Finish both reads before working with Workspace files." };
+      }
+    }
+  } catch {
+    // The local action already succeeded. An unreadable snapshot is a separate
+    // outcome, so callers must not replay open or use incomplete authority.
+  }
+  return { state: "unavailable",
+    instruction: "The bridge action completed, but full authority could not be verified. Stop Workspace work and report the missing authority." };
 };
 
 export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expectedOrigin, { includeNavigationLease = false } = {}) => {

@@ -39,7 +39,6 @@ import { ProcessDiagnosticError, processDiagnosticEvidence } from "./trelio-proc
 import { spawn } from "node:child_process";
 import dns from "node:dns/promises";
 import fs from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -149,7 +148,6 @@ import {
   TRELIO_LOCAL_PROPOSAL_RESOURCE_URI,
   TRELIO_WORKSPACE_ACTION_TOOL,
   readOpenedWorkspaceRunIdentity,
-  resolveOpenedWorkspaceDirectory,
   TrelioLocalContextError,
   handleTrelioLocalContextOperation,
   completeHumanCompanySearch,
@@ -4863,8 +4861,12 @@ const codexLocalErrorPayload = (error, errorPayload) => {
   }
   return codexRuntimeAdmissionPayload(runtimeAdmissionErrorPayload(error, errorPayload)) ?? errorPayload;
 };
-const buildWorkspaceActionResult = value => value?.operation === 'skill_run' && value.visual
-  ? visualMcpResult(value.visual) : buildTextResult(value);
+const buildWorkspaceActionResult = value => {
+  if (value?.operation === "skill_run" && value.visual) return visualMcpResult(value.visual);
+  const result = buildTextResult(value);
+  // Keep the existing JSON text for clients that expose only TextContent.
+  return value?.authorityReadPlan ? { ...result, structuredContent: value } : result;
+};
 
 /**
  * Put provider-selected follow-up routing beside encrypted search results.
@@ -9265,8 +9267,6 @@ const multiToolRoutes = {
   inspect: { name: "trelio_workspace_inspect", fields: ["workspaceId"],
     description: "Materialize the accepted Workspace in a separate read-only directory. Read the returned authority plan before reading files there." },
 };
-const multiToolAuthorityFiles = ["agent-instructions.md", "user-profile.md"];
-const multiToolAuthorityFileLimit = 128 * 1024;
 const multiToolUnavailable = () => Object.assign(new Error("Tool unavailable in MultiTool."),
   { code: "TRELIO_MULTITOOL_TOOL_UNAVAILABLE" });
 const exactKeys = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
@@ -9316,31 +9316,6 @@ const projectPreparation = (name, result, workspaceToolName) => {
   return result;
 };
 
-const describeAuthorityFile = async (contextDirectory, name) => {
-  const filePath = path.join(contextDirectory, name);
-  const file = await fs.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-  try {
-    // Bound the read itself, including if a file changes after stat. These
-    // bytes stay local. Only the native reader's input and the EOF count cross
-    // MCP, so an encrypted snapshot does not create another content channel.
-    const stat = await file.stat();
-    if (!stat.isFile() || stat.size === 0 || stat.size > multiToolAuthorityFileLimit) throw multiToolUnavailable();
-    const buffer = Buffer.alloc(stat.size + 1);
-    let size = 0;
-    while (size < buffer.length) {
-      const { bytesRead } = await file.read(buffer, size, buffer.length - size, size);
-      if (!bytesRead) break;
-      size += bytesRead;
-    }
-    if (size !== stat.size) throw multiToolUnavailable();
-    const markdown = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size));
-    const lineCount = markdown.split("\n").length - Number(markdown.endsWith("\n"));
-    return { filePath, offset: 1, limit: lineCount, expectedLastLine: lineCount };
-  } finally {
-    await file.close();
-  }
-};
-
 async function linkMultiToolOpenedChat(origin, identity, chat, signal) {
   const lease = identity.navigationLease;
   if (!lease || chat.scope.companySlug !== lease.company.slug) return;
@@ -9367,7 +9342,6 @@ export const createMultiToolConnection = ({
   local = createKimiLocalMcpHandler({ kimiRoutes: false }),
   origin = DEFAULT_ORIGIN,
   workspaceTool = TRELIO_WORKSPACE_ACTION_TOOL,
-  resolveOpenedDirectory = resolveOpenedWorkspaceDirectory,
   readOpenedRunIdentity = readOpenedWorkspaceRunIdentity,
   consumeSkillReceipt = consumeMultiToolSkillCallReceipt,
   consumeChatReceipt = (receipt, args) => consumeMultiToolSkillCallReceipt(receipt, args, { chatOpen: true }),
@@ -9392,49 +9366,19 @@ export const createMultiToolConnection = ({
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
   };
 
-  const withAuthorityPlan = async (result, operation, parameters, chat, signal) => {
-    if (result.isError) return result;
-    let bridgeResult;
-    let authorityReadPlan;
-    let workspaceDirectory;
-    let openedRun;
+  const linkObservedOpen = async (result, operation, parameters, chat, signal) => {
+    const opened = result.structuredContent;
+    if (result.isError || operation !== "open" || !chat || opened?.authorityReadPlan?.state !== "ready") return;
     try {
-      // The shared workspace dispatcher uses a single JSON TextContent block.
-      // Decode only that operation's closed response, never arbitrary tool
-      // output or stdout supplied by the model.
-      const [content] = result.content ?? [];
-      if (result.content?.length !== 1 || content.type !== "text") throw multiToolUnavailable();
-      const parsed = JSON.parse(content.text);
-      if (parsed?.schemaVersion !== 1 || parsed.operation !== operation
-        || typeof parsed.stdout !== "string" || !parsed.stdout) throw multiToolUnavailable();
-      bridgeResult = parsed;
-      workspaceDirectory = await resolveOpenedDirectory(bridgeResult.stdout);
-      if (operation === "open") {
-        openedRun = await readOpenedRunIdentity(workspaceDirectory, origin, { includeNavigationLease: Boolean(chat) });
-        if (openedRun.workspaceId !== parameters.workspaceId || (parameters.runId !== undefined && openedRun.runId !== parameters.runId)
-          || openedRun.terminalStatus) throw multiToolUnavailable();
-      }
-      const contextDirectory = path.join(path.dirname(workspaceDirectory), "context");
-      const context = await fs.lstat(contextDirectory);
-      if (!context.isDirectory() || context.isSymbolicLink()) throw multiToolUnavailable();
-      const files = [];
-      for (const name of multiToolAuthorityFiles) files.push(await describeAuthorityFile(contextDirectory, name));
-      authorityReadPlan = { state: "ready", files,
-        instruction: "Call the native file reader for each file in order with its exact filePath, offset and limit. Verify EOF at expectedLastLine. If a read is shortened, continue from the next line until EOF. Finish both complete reads before writing or reading accepted materials." };
-    } catch {
-      // Open/inspect already completed. Preserve that outcome and fail closed
-      // on the read plan. A missing local snapshot must not cause another open.
-      authorityReadPlan = { state: "unavailable",
-        instruction: "The bridge action completed, but full authority could not be verified. Stop Workspace work and report the missing authority." };
-    }
-    if (chat && openedRun && authorityReadPlan.state === "ready") {
+      // Navigation alone needs the private lease and observed chat. The
+      // shared action already prepared the directory and its reading plan.
+      const identity = await readOpenedRunIdentity(opened.workspaceDirectory, origin, { includeNavigationLease: true });
+      if (identity.workspaceId !== parameters.workspaceId
+        || (parameters.runId !== undefined && identity.runId !== parameters.runId)
+        || identity.terminalStatus) return;
       const deadline = AbortSignal.timeout(6000);
-      try {
-        await linkOpenedChat(origin, openedRun, chat, signal ? AbortSignal.any([signal, deadline]) : deadline);
-      } catch { /* A missing navigation link must not invalidate an already opened Run. */ }
-    }
-    return { ...result, structuredContent: { ...bridgeResult, operation,
-      ...(workspaceDirectory ? { workspaceDirectory } : {}), authorityReadPlan } };
+      await linkOpenedChat(origin, identity, chat, signal ? AbortSignal.any([signal, deadline]) : deadline);
+    } catch { /* A missing navigation link must not invalidate an already opened Run. */ }
   };
 
   const invoke = async (name, args, signal, ownedTransferProgress) => {
@@ -9461,15 +9405,14 @@ export const createMultiToolConnection = ({
     if (operation) {
       if (!exactKeys(args, multiToolRoutes[operation].fields)) throw multiToolUnavailable();
       const result = await execute(workspaceTool.name, { schemaVersion: 1, operation, parameters: args }, signal, null, ownedTransferProgress);
-      return projectText(await withAuthorityPlan(result, operation, args, chat, signal));
+      await linkObservedOpen(result, operation, args, chat, signal);
+      return projectText(result);
     }
     if (localNames.has(name)) {
       const result = await execute(name, args, signal, multiToolSkillOwner, ownedTransferProgress);
       // Some recoveries carry an explicit directory in a server-issued
-      // envelope. Preserve that exact action and return the same EOF plan.
-      if (name === workspaceTool.name && Object.hasOwn(multiToolRoutes, args?.operation)) {
-        return projectText(await withAuthorityPlan(result, args.operation, args.parameters, chat, signal));
-      }
+      // envelope. Preserve that exact action and the shared response.
+      if (name === workspaceTool.name) await linkObservedOpen(result, args.operation, args.parameters, chat, signal);
       return projectText(result, name === TRELIO_LOCAL_ACTION_TOOL.name ? args?.parameters?.nativeTool : undefined);
     }
     // The backend records the distinct OAuth attestation independently. Set

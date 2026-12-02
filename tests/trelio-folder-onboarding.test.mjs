@@ -106,8 +106,13 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     );
     assert.equal(result.status, "applied");
     const current = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
-    assert.ok(current.startsWith(personal));
-    assert.match(current, /`open`.*`workingDirectory`/u);
+    assert.equal(current, personal + "\n" + [
+      "<!-- trelio-agent-workspaces:start -->", "## Trelio", "",
+      'Папка привязана к компании «Тестовая компания» (`test-company`). Это контекст работы, а не привязка Git-репозитория.', "",
+      'Работа ограничена проектом «Рабочий проект» (`work-project`).', "",
+      "Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.",
+      "<!-- trelio-agent-workspaces:end -->", "",
+    ].join("\n"));
     assert.equal((current.match(/trelio-agent-workspaces:start/gu) ?? []).length, 1);
     if (native) await assert.rejects(fs.stat(path.join(root, "CLAUDE.md")), { code: "ENOENT" });
     if (clientKind === "multitool") {
@@ -117,48 +122,15 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     const healthy = await prepareTrelioFolderDiagnostic({ folderPath: root }, clientKind);
     assert.equal(healthy.status, "ready");
     assert.equal(healthy.scope.companySlug, binding.company.slug);
-    if (clientKind === "kimi-work") {
-      const guidance = current.split("\n").find((line) => line.startsWith("Kimi Work:"));
-      assert.match(guidance ?? "", /MCP-каталога.*system\.invoke.*trelio_find_tools.*trelio_call_tool.*локальные действия/u);
-      // An earlier managed block refreshes in place. A second client must see
-      // the same current template when the directory is shared.
-      const codex = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
-      assert.equal(codex.status, "ready");
-      assert.equal(codex.instructions.templateSha256, healthy.instructions.templateSha256);
-      await fs.writeFile(path.join(root, "AGENTS.md"), current.replace(`${guidance}\n`, ""));
-    } else if (clientKind === "mimo-desktop") {
-      assert.match(current, /Xiaomi MiMo Desktop:.*clientKind=mimo-desktop.*trelio-remote-skills/u);
-      await fs.writeFile(path.join(root, "AGENTS.md"), current.replace(/^Xiaomi MiMo Desktop:.*\n/mu, ""));
-    } else if (clientKind === "multitool") {
-      // Exercise the installed form of the old block and refresh through
-      // the same diagnostic action a new MultiTool chat sees.
-      await fs.writeFile(path.join(root, "AGENTS.md"), current
-        .replace(/^Мультитул:.*\n\n/mu, "")
-        .replace(/^Для чтения принятых материалов папки.*\n\n/mu, "")
-        .replace("Для записи или редактирования материалов открой Agent Run",
-          "Для задачи или именованного воркспейса сначала открой Agent Run")
-        .replace(/^- для точной задачи вызови.*$/mu, "- для точной задачи вызови `get_task`;"));
-    } else {
-      await makeTemplateOutdated(root);
-    }
+    const codex = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
+    assert.equal(codex.instructions.templateSha256, healthy.instructions.templateSha256);
+    await makeTemplateOutdated(root);
     const outdated = await prepareTrelioFolderDiagnostic({ folderPath: root }, clientKind);
     assert.equal(outdated.status, "refresh_available");
     await handleTrelioWorkspaceActionOperation(
       "https://trelio.example", outdated.refresh.action.arguments, actionOptions,
     );
-    const refreshed = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
-    assert.equal(refreshed, current);
-    if (clientKind === "multitool") {
-      assert.match(refreshed, /^Мультитул:.*`trelio_find_tools`.*`trelio_call_tool`.*`authorityReadPlan`.*EOF/mu);
-      assert.match(refreshed, /`get_task`.*Прочитай нужные принятые материалы.*`prepare_agent_workspace_read`.*`bridge\.action`.*`agent-instructions\.md`.*`user-profile\.md`.*`WORKSPACE_CONTEXT\.md`.*Чтение выполняется без Agent Run.*До этой проверки не используй WebSearch/su);
-      assert.doesNotMatch(refreshed, /Для задачи или именованного воркспейса сначала открой Agent Run/u);
-      const codex = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
-      assert.equal(codex.instructions.templateSha256, healthy.instructions.templateSha256);
-    }
-    if (clientKind === "kimi-work") {
-      const next = await prepareTrelioFolderDiagnostic({ folderPath: root }, "kimi-work");
-      assert.equal(next.status, "ready");
-    }
+    assert.equal(await fs.readFile(path.join(root, "AGENTS.md"), "utf8"), current);
   });
 }
 
@@ -250,6 +222,7 @@ test("MultiTool takes the exact native session and directory through a private, 
   const materialized = await makeRoot();
   const workspaceDirectory = path.join(materialized, "workspace");
   const context = path.join(materialized, "context");
+  await fs.mkdir(workspaceDirectory);
   await fs.mkdir(context);
   await Promise.all(["agent-instructions.md", "user-profile.md"].map(file =>
     fs.writeFile(path.join(context, file), "Pinned authority\n")));
@@ -273,11 +246,12 @@ test("MultiTool takes the exact native session and directory through a private, 
     local: async ({ params }) => {
       assert.equal(params.arguments.operation, "open");
       assert.deepEqual(params.arguments.parameters, openArgs);
-      return { result: { content: [{ type: "text", text: JSON.stringify({
-        schemaVersion: 1, operation: "open", stdout: "trusted bridge result",
-      }) }] } };
+      return { result: await handleToolCall("https://trelio.example", params.name, params.arguments, {
+        workspaceActionOperation: (origin, input) => handleTrelioWorkspaceActionOperation(origin, input, {
+          runBridge: async () => ({ stdout: workspaceDirectory + "\n" }),
+        }),
+      }) };
     },
-    resolveOpenedDirectory: async () => workspaceDirectory,
     readOpenedRunIdentity: async () => openArgs,
     consumeChatReceipt: (receipt, args) =>
       consumeMultiToolSkillCallReceipt(receipt, args, { directory: receiptDirectory, chatOpen: true }),
@@ -508,7 +482,10 @@ test("diagnostic refresh replaces the published direct-only rule and preserves p
   // This was written by the signed runtime even when the client used the
   // new stdio MCP. Fresh setup and refresh must agree on the replacement.
   const directOnlyRule = "Codex: direct mcp__trelio.get_task вне functions.exec; ALL_TOOLS ≠ direct inventory, ready/CLI ≠ tools модели. Нет direct schema – сразу read-only trelio-diagnostics.";
-  const outdated = current.replace(/^Codex(?: с новым MCP)?: .+(?:\nПрежний Codex с hooks: .+)?$/mu, directOnlyRule);
+  const outdated = current.replace(
+    "Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.",
+    directOnlyRule + "\nМультитул: после open и inspect прочитай файлы из authorityReadPlan.",
+  );
   assert.ok(outdated !== current, "the published rule must differ from the generated block");
   const prefix = "# Personal  \r\n\r\n";
   const suffix = "\r\n\r\nKeep this rule  \r\n";
@@ -727,12 +704,7 @@ test("an active AGENTS.override.md requires an explicit target decision", async 
   });
   assert.equal(prepared.plan.instructionTarget, "AGENTS.override.md");
   assert.match(prepared.plan.preview.managedBlock, /Тестовая компания/u);
-  const managedBlock = prepared.plan.preview.managedBlock;
-  const runtimeRule = managedBlock.match(/^Codex: .+$/mu)?.[0] ?? "";
-  assert.match(runtimeRule, /оба маршрута Trelio.*mcp__trelio_runtime.*В старом чате.*mcp__trelio_runtime_local/u);
-  assert.match(runtimeRule, /прямо или через Code Mode.*на всех доступных маршрутах.*diagnose_trelio_installation/u);
-  assert.match(managedBlock, /^Прежний Codex с hooks: .*mcp__trelio.*mcp__trelio_remote_skills.*только напрямую/mu);
-  assert.doesNotMatch(managedBlock, /Нет direct schema – сразу read-only trelio-diagnostics/u);
+  assert.match(prepared.plan.preview.managedBlock, /Для любого запроса в этой папке используй рабочий контекст Трелио/u);
 });
 
 const prepareLegacyGitOnboarding = (input, dependencies) =>

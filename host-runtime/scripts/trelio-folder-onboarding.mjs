@@ -6,12 +6,6 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { sameLocalPath } from "./trelio-local-path.mjs";
 import {
-  CODEX_RUNTIME_LOCAL_NAMESPACE,
-  CODEX_RUNTIME_REMOTE_NAMESPACE,
-  CODEX_TRELIO_DIRECT_TOOL_NAMESPACES,
-} from "./trelio-codex-routing.mjs";
-
-import {
   GIT_DISABLED_GLOBAL_CONFIG_PATH,
   GIT_DISABLED_HOOKS_PATH,
   resolveGitExecutable,
@@ -750,44 +744,9 @@ const buildManagedBindingBlock = ({ company, project }) => {
       "",
     );
   }
-  lines.push(
-    "Не создавай рабочие материалы, `tmp/` или `output/` в корне этой папки. Для записи или редактирования материалов открой Agent Run и работай только в пути, который вернул bridge. Для новой папки в Трелио bridge создаёт локальный каталог `workspaces/<workspace-id>/`; внутри `workspace/` лежат редактируемые файлы, а `context/` и `.trelio-run.json` остаются служебными.",
-    "Для bridge action `open` передай эту выбранную клиентом папку в `workingDirectory`; остальные returned arguments сохрани. Не подставляй cwd процесса MCP, каталог плагина или home.",
-    "",
-    "Если в корне осталась служебная `.git` клиента, сохраняй её и корневое исключение `/workspaces/` в `.gitignore`. Не выполняй Git add/commit/push из корня и не добавляй туда remote. Git-операции Trelio выполняются только в локальной папке, которую выдал bridge.",
-    "",
-    // The managed file outlives a chat and can be refreshed by another client.
-    // A shared template prevents different clients from rewriting the file.
-    `Codex: оба маршрута Trelio используют \`${CODEX_RUNTIME_REMOTE_NAMESPACE}\`. В старом чате локальный инструмент может быть доступен только в \`${CODEX_RUNTIME_LOCAL_NAMESPACE}\`; тогда вызови его там. `
-      + "Вызывай точный инструмент прямо или через Code Mode. Если одного маршрута не видно, используй другой доступный маршрут текущего хода. "
-      + "Отсутствие инструмента проверяй на всех доступных маршрутах до объявления сбоя и перехода к read-only `diagnose_trelio_installation`. "
-      + "В Code Mode передавай серверное продолжение с исходными аргументами без изменений.",
-    `Прежний Codex с hooks: при подтверждённой регистрации с PreToolUse вызывай \`${CODEX_TRELIO_DIRECT_TOOL_NAMESPACES[0]}\` и \`${CODEX_TRELIO_DIRECT_TOOL_NAMESPACES[1]}\` только напрямую. Если новый MCP доступен, используй его.`,
-    "Kimi Work: вызывай инструменты из MCP-каталога, без `system.invoke`. Если удалённого инструмента в чате нет, используй `trelio_find_tools` для его точной схемы и `trelio_call_tool` для вызова. Существующий OAuth переиспользуй. Для диагностики, настройки папки и привязки браузера используй `diag` на локальном `trelio-remote-skills`; возвращённые локальные действия выполняй через указанные MCP server/tool (`local`, `ws` или `prop`), при необходимости загрузив точное показанное Kimi имя через `select_tools`. Если указан `nativeArgumentsTarget`, заполни только этот слот исходными аргументами.",
-    "Xiaomi MiMo Desktop: используй свой OAuth и clientKind=mimo-desktop. Для удалённых инструментов используй trelio, для диагностики и возвращённых локальных действий – trelio-remote-skills с полными именами инструментов.",
-    "",
-    "Мультитул: используй MCP-сервер Trelio и действующий OAuth. Если нужный удалённый инструмент не виден, получи его точную схему через `trelio_find_tools` и вызови через `trelio_call_tool`. Локальные действия выполняй через возвращённые MCP server/tool и аргументы. После `open` или `inspect` прочитай оба файла из `authorityReadPlan` по порядку до EOF. Если план недоступен или один из файлов не удалось прочитать полностью, останови работу с папкой и укажи причину.",
-    "",
-    "По запросу диагностики Trelio сначала вызови diagnose_trelio_installation с intent=diagnostics, реальным clientKind и текущей выбранной клиентом папкой в folderOnboarding.folderPath. Следуй возвращённому плану; не создавай учебные задачи или Run. Обновляй только существующий managed Trelio-блок через returned refresh action, если пользователь не запретил изменения.",
-    "",
-    "Каждое сообщение обрабатывай в контексте Trelio. Уже загруженные в текущей сессии правила и данные используй повторно, пока тема, объект и требования к актуальности не изменились.",
-    "",
-    "Если нужного контекста нет:",
-    "",
-    "- для точной задачи вызови `get_task` и примени возвращённые правила. Если для ответа или работы нужны материалы, проверь каноническую и релевантные связанные папки этой задачи. Прочитай нужные принятые материалы до ответа и до обращения к внешним источникам. Карточка задачи не содержит этих файлов;",
-    `- иначе получи правила через \`get_agent_instructions\`, затем вызови Trelio \`search\` с \`companySlugs: [\"${company.slug}\"]\`. Если поиск нашёл нужную задачу, выполни предыдущий пункт.`,
-    "",
-    // The same block is refreshed by every client. Keep the read/write decision
-    // here so a fresh chat can choose the read path even before loading a skill.
-    "Для чтения принятых материалов папки используй `prepare_agent_workspace_read` с точным ID папки или координатами её задачи и выполни возвращённый `bridge.action` на указанном локальном MCP server/tool с его аргументами. Сначала полностью прочитай `agent-instructions.md` и `user-profile.md`, затем `WORKSPACE_CONTEXT.md`, если он есть, и релевантные файлы. Чтение выполняется без Agent Run, запуска браузера и изменений снимка. Для зашифрованной компании следуй локальному маршруту, который вернул Trelio. Если подходящих материалов нет или чтение заблокировано, явно укажи это.",
-    "",
-    "До этой проверки не используй WebSearch, WebFetch, другие внешние источники и не отвечай по существу из собственных знаний. Если после проверки нужны данные подключённого сервиса, сначала проверь `search.guidance` в точной компании и загрузи инструкции и исполнение подходящего Agent Skill через `get_agent_skill`.",
-    "",
-    "Не решай самостоятельно, что запрос «нерабочий» или не требует Trelio. Пропустить проверку можно только по прямому указанию пользователя в текущем сообщении.",
-    "",
-    "Если Trelio недоступен, сообщи, что контекст не проверен, и не подменяй его догадками.",
-    MANAGED_END,
-  );
+  // The binding can be read by several clients in the same folder. Keep
+  // tool names and operational procedures in their MCP contracts.
+  lines.push("Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.", MANAGED_END);
   return lines.join("\n");
 };
 
