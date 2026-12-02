@@ -3913,8 +3913,12 @@ for(const fixture of ['task','named','retained-task','portable-task','local-draf
         const [uploadId,operation,index]=parsed.pathname.slice((storage+'/uploads/').length).split('/'),upload=uploads.get(uploadId);
         if(!upload)return new Response(JSON.stringify({code:'NOT_FOUND'}),{status:404,headers:{'content-type':'application/json'}});
         if(operation==='parts'){
-          const bytes=Buffer.from(options.body),part={uploadId,partIndex:Number(index),sha256:digest(bytes),sizeBytes:bytes.length};
-          assert.equal(part.sha256,options.headers.get('x-trelio-ciphertext-sha256'));
+          // Consume the same request body as Fetch. The binary bridge can
+          // now yield chunks as the transport gains capacity to send them.
+          const request=new Request(url,options),bytes=Buffer.from(await request.arrayBuffer());
+          const part={uploadId,partIndex:Number(index),sha256:digest(bytes),sizeBytes:bytes.length};
+          assert.equal(request.headers.get('content-length'),String(bytes.length));
+          assert.equal(part.sha256,request.headers.get('x-trelio-ciphertext-sha256'));
           assert.equal(bytes.includes(Buffer.from('SYNTHETIC_FINISH_PRIVATE_SUMMARY')),false);
           upload.parts.push(part);upload.bytes[Number(index)]=bytes;return json(part);
         }
