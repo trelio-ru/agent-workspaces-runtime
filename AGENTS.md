@@ -843,9 +843,11 @@ publication tooling также остаются вне этого публичн
   Website notifications are blocked and read back before provider navigation in
   every owned profile, including restore. Native site dialogs retain the
   original input without replay. Prompt values stay private until a fresh
-  confirmation; beforeunload only stays on the page. Unreadable messages on
-  verified pages can be dismissed. Report exact closed site dialog refusals
-  without declaring manual handoff. Login and OS gates use their own routes.
+  confirmation; beforeunload only stays on the page. Text shows the whole
+  bounded message; screenshots page it and enable confirmation at the end.
+  Unreadable messages on verified pages can be dismissed. Report exact closed
+  site dialog refusals without declaring manual handoff. Login and OS gates
+  use their own routes.
   Detached workers close owned windows after ten idle minutes through the SAME
   graceful save/cleanup path. Only valid working commands reset idle; status,
   wait and heartbeats never do. In-flight bounded work finishes first; manual

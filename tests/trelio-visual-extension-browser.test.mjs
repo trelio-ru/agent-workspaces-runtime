@@ -331,7 +331,7 @@ test('lifecycle failure callbacks contain closed original errno/syscall only, ne
 
 test('native site dialogs recover without replay in text/image modes and restored profiles deny notifications', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-dialog-')));
-  const effects = [], promptAnswers = [], oversizedAnswers = [];
+  const effects = [], promptAnswers = [], oversizedAnswers = [], pagedAnswers = [];
   let snapshot, browser, clickStarts = 0, unwantedNavigation = 0;
   t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
   const server = http.createServer((request, response) => {
@@ -340,6 +340,7 @@ test('native site dialogs recover without replay in text/image modes and restore
     if (url.pathname === '/effect') { effects.push({ answer: url.searchParams.get('answer'), count: url.searchParams.get('count'), permission: url.searchParams.get('permission') }); response.end(); return; }
     if (url.pathname === '/prompt-effect') { promptAnswers.push(url.searchParams.get('answer')); response.end(); return; }
     if (url.pathname === '/oversized-effect') { oversizedAnswers.push(url.searchParams.get('answer')); response.end(); return; }
+    if (url.pathname === '/paged-effect') { pagedAnswers.push(url.searchParams.get('answer')); response.end(); return; }
     if (url.pathname === '/discard-draft') unwantedNavigation++;
     const left = url.searchParams.get('layout') === 'offset' ? 220 : 20;
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -359,6 +360,9 @@ test('native site dialogs recover without replay in text/image modes and restore
       <button style="position:absolute;left:${left}px;top:380px;width:300px;height:55px" onclick="
         const answer=confirm('PRIVATE_OVERSIZED '.repeat(400));
         fetch('/oversized-effect?answer='+answer);">Show long confirmation</button>
+      <button style="position:absolute;left:${left+320}px;top:380px;width:300px;height:55px" onclick="
+        const answer=confirm(Array.from({length:50},(_,i)=>'Site line '+(i+1)+'.').join(String.fromCharCode(10)));
+        fetch('/paged-effect?answer='+answer);">Show multiline confirmation</button>
       <button style="position:absolute;left:${left}px;top:455px;width:300px;height:60px" onclick="
         window.onbeforeunload=event=>{event.preventDefault();return 'unsaved';};
         document.getElementById('draft').textContent='UNSAVED_DRAFT_STILL_HERE';">Edit draft</button>
@@ -428,6 +432,20 @@ test('native site dialogs recover without replay in text/image modes and restore
       for (let attempt = 0; oversizedAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(oversizedAnswers.length, expected);
       assert.equal(oversizedAnswers.at(-1), 'false');
+      let paged = ready(await click(view, observationMode, 'Show multiline confirmation', { x: 450, y: 405 }));
+      if (observationMode === 'text') assert.match(paged.text, /Site line 1\.[\s\S]+Site line 50\./u);
+      else {
+        assert.ok(paged.image);
+        assert.equal((await browser.call('key', { frameId: paged.frameId, key: 'Enter' })).reason, 'invalid_input');
+        const firstPageId = paged.frameId;
+        paged = ready(await browser.call('key', { frameId: firstPageId, key: 'PageDown' }));
+        assert.ok(paged.image);
+        assert.notEqual(paged.frameId, firstPageId);
+      }
+      view = ready(await browser.call('key', { frameId: paged.frameId, key: 'Enter' }));
+      for (let attempt = 0; pagedAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(pagedAnswers.length, expected);
+      assert.equal(pagedAnswers.at(-1), 'true');
       view = ready(await click(view, observationMode, 'Edit draft', { x: 100, y: 480 }));
       const beforeunload = ready(await browser.call('navigate', { url: origin + '/discard-draft' }));
       if (observationMode === 'text') assert.equal(beforeunload.controls[0].label, 'Stay on page (Escape)');

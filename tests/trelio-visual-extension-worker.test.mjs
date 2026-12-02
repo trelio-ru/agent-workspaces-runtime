@@ -939,7 +939,7 @@ test('a verified dialog with unreadable text can be dismissed without approving 
   await worker.dispatch('read-text');
   for (const [type, message, label] of [
     ['confirm', 'PRIVATE_LONG '.repeat(400), 'Cancel (Escape)'],
-    ['prompt', 'PRIVATE_LINE\n'.repeat(41), 'Cancel (Escape)'],
+    ['prompt', 'PRIVATE_UNPAIRED\uD800', 'Cancel (Escape)'],
     ['alert', 'PRIVATE_CONTROL\x00', 'Dismiss (Escape)'],
   ]) {
     worker.open(type, message, { defaultPrompt: 'PRIVATE_DEFAULT' });
@@ -954,6 +954,40 @@ test('a verified dialog with unreadable text can be dismissed without approving 
   }
   assert.deepEqual(worker.answers, [{ accept: false }, { accept: false }, { accept: false }]);
   assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_/u);
+});
+
+test('a multiline site message is whole in text and paged in raster without input to the website', async () => {
+  const rows = Array.from({ length: 51 }, (_, index) => `Site line ${index + 1}.`);
+  const text = await dialogWorker();
+  await text.dispatch('read-text');
+  text.open('confirm', rows.join('\n'));
+  const observed = await text.dispatch('read-text');
+  assert.ok(observed.text.endsWith(rows.join('\n')));
+  assert.deepEqual(observed.controls.map(control => control.label), ['Cancel (Escape)', 'OK (Enter)']);
+  const worker = await dialogWorker({ image: true });
+  await worker.dispatch('screenshot');
+  worker.open('prompt', rows.join('\n'));
+  const first = await worker.dispatch('screenshot');
+  assert.ok(worker.raster.some(line => line.endsWith('page 1 of 2')));
+  assert.deepEqual(worker.raster.filter(line => line.startsWith('Site line ')), rows.slice(0, 40));
+  assert.equal((await worker.dispatch('type-text', { frameId: first.frameId, text: 'answer' })).reason, 'invalid_input');
+  assert.equal((await worker.dispatch('key', { frameId: first.frameId, key: 'Enter' })).reason, 'invalid_input');
+  const second = await worker.dispatch('click', { frameId: first.frameId, x: 410, y: first.height - 56 });
+  assert.equal(second.state, 'ready');
+  assert.notEqual(second.frameId, first.frameId);
+  assert.ok(worker.raster.some(line => line.endsWith('page 2 of 2')));
+  assert.deepEqual(worker.raster.filter(line => line.startsWith('Site line ')), rows);
+  assert.equal((await worker.dispatch('key', { frameId: first.frameId, key: 'Escape' })).reason, 'stale_frame');
+  const staged = await worker.dispatch('type-text', { frameId: second.frameId, text: 'answer' });
+  const previous = await worker.dispatch('key', { frameId: staged.frameId, key: 'PageUp' });
+  const reobserved = await worker.dispatch('key', { frameId: previous.frameId, key: 'PageDown' });
+  assert.equal((await worker.dispatch('key', { frameId: reobserved.frameId, key: 'Enter' })).reason, 'invalid_input',
+    'paging back cleared the already staged response');
+  assert.equal(worker.answers.length, 0);
+  assert.equal(worker.nativeCommands.some(value => value.method.startsWith('Input.')), false);
+  const restaged = await worker.dispatch('type-text', { frameId: reobserved.frameId, text: 'answer' });
+  assert.equal((await worker.dispatch('key', { frameId: restaged.frameId, key: 'Enter' })).state, 'ready');
+  assert.deepEqual(worker.answers, [{ accept: true, promptText: 'answer' }]);
 });
 
 test('prompt stages ordinary text with a new frame and never submits the website default', async () => {
