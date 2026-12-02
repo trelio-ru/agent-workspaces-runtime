@@ -396,8 +396,15 @@ test('first scheduled file command carries the checkpoint through the signed wor
   const client = { readTaskPass: async () => ({ ...pass, state: 'leased', leaseExpiresAt: expiresAt }) };
   const store = { get: async ({ kind, id }) => kind === 'runtime' && id === pass.passId ? runtime
     : kind === 'device' && id === identity.assistantId ? device : null };
+  let priorSkills=['telegram-mtproto'];
   const profile = await createAssistantWorkspaceProfile({ identity, host, store, client, workspaceRun: runIdentity,
-    lockDirectory: path.join(config, 'locks') });
+    lockDirectory: path.join(config, 'locks'),readRetiredProviderEffects:async(observedThread,delivery,options)=>{
+      assert.equal(observedThread,threadId);assert.equal(delivery,closed.deliveryId);
+      assert.deepEqual(options.retiredProviderEffects,{assistantId:identity.assistantId,
+        taskPass:{companyId,taskId,passId:closed.passId},sourceTurnId:review.sourceTurnId});
+      return {state:'provider_effects_observed',effects:{skills:priorSkills,
+        browserOrigins:['https://accounts.google.com','https://mail.google.com']}};
+    } });
   let reads = 0;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     url = new URL(url);
@@ -426,5 +433,23 @@ test('first scheduled file command carries the checkpoint through the signed wor
   assert.equal(await fs.readFile(path.join(next, relative), 'utf8'), after);
   assert.equal(await fs.readFile(path.join(previous, relative), 'utf8'), 'Later unverified change');
   assert.equal(inbox.readDelivery(job.deliveryId).state, 'started');
+  const account={id:randomUUID(),providerRef:'synthetic'};
+  const report={operationId:randomUUID(),chat:'-1000000000123',body:'Synthetic report',silent:false,noLinkPreview:false};
+  const reportClaim={operationId:report.operationId,requestHash:digest(JSON.stringify([account.id,account.providerRef,report]))};
+  await assert.rejects(profile.claimScheduledTelegramReport(report,account,()=>assert.fail('Denied before account read')),
+    {code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
+  priorSkills=[];
+  await profile.claimScheduledTelegramReport(report,account,async()=>{});
+  // A separately opened action worker sees the same durable intent. Changing
+  // either the caller's UUID or the exact provider request cannot send again.
+  const reopened=await openAssistantDatabase(path.join(config,'digital-assistants','runtime',identity.assistantId,identity.deviceId));
+  try{
+    const laterWorker=createAssistantInbox({database:reopened.database});
+    assert.equal(laterWorker.claimScheduledReport(pass,reportClaim),report.operationId);
+    for(const changed of [{...reportClaim,operationId:randomUUID()},{...reportClaim,requestHash:digest('different message')}])
+      assert.throws(()=>laterWorker.claimScheduledReport(pass,changed),/ASSISTANT_SCHEDULED_REPORT_CONFLICT/);
+  }finally{await reopened.close();}
+  await assert.rejects(profile.claimScheduledTelegramReport(report,{...account,id:randomUUID()},async()=>{}),
+    {code:'ASSISTANT_SCHEDULED_REPORT_CONFLICT'});
   t.diagnostic('scheduled carry checked');
 });

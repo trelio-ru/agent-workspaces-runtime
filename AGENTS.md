@@ -404,6 +404,11 @@ publication tooling также остаются вне этого публичн
   turn. Treat a skill call without a signed read witness as a possible provider
   effect. Keep browser origins separate. Return only structural observations
   and preserve the original fence.
+  A calendar carry can dispatch its one independently authorized Telegram
+  report with the signed text receipt if the stopped turn only affected
+  independent Google Chat/account origins. Claim that due slot immediately
+  before spawn in inbox v41. The same UUID, bound account and request survive
+  a different delivery of the slot. The provider owns send and read-back.
   [Contract](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
 - Cached Desktop discovery retains two native intake definitions before pass
   activation. During an owner pass its model view hides triage-only resolver

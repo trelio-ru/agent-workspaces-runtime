@@ -982,6 +982,44 @@ test('a restricted task starts only declared read commands and performs no accou
   });
 });
 
+test('a calendar report crosses the real child boundary only after the closed profile claims its exact intent',async t=>{
+  const {withWorkspaceExecutionProfile}=await import('../host-runtime/scripts/trelio-workspace.mjs');
+  const f=await monitorFixture(t,`import fs from 'node:fs'; fs.appendFileSync(new URL('./calls',import.meta.url),process.argv[2]+'\\n');`);
+  const operationId=crypto.randomUUID();
+  const args=['send','--chat','-1000000000123','--message','Synthetic report','--confirm','--delivery-id',operationId];
+  const policy={schemaVersion:3,taskCommands:[['send']],readOnlyCommands:[],deniedOptions:[]};
+  f.input.artifact.skillId='telegram-mtproto';
+  f.input.artifact.parsedPackage.files=[{path:'trelio-assistant-execution.json',bytes:Buffer.from(JSON.stringify(policy))}];
+  const writerRetirementReceiptId=crypto.randomUUID();
+  const expected={operationId,chat:'-1000000000123',body:'Synthetic report',silent:false,noLinkPreview:false};
+  const calls=path.join(f.input.runtimeDirectory,'calls');
+  const profile={kind:'digital_assistant',retiredReconcile:{writerRetirementReceiptId},
+    retiredScheduled:{writerRetirementReceiptId,dueAt:Date.now()},resolveSkillRuntimeChat:async()=>null,
+    requireToken:async()=>assert.fail(),prepareRequest:async()=>assert.fail()};
+  const run=(argv,verifyCurrent)=>f.run({captureMode:'assistant_task',runtimeArguments:argv,
+    executionContext:{...f.input.executionContext,verifyScheduledReportCurrent:verifyCurrent}});
+  const denied={code:'ASSISTANT_CAPABILITY_UNAVAILABLE'};
+  await withWorkspaceExecutionProfile(profile,()=>assert.rejects(run(args,()=>assert.fail()),denied));
+  let claims=0;
+  const admitted={...profile,claimScheduledTelegramReport:async(report,account,verifyCurrent)=>{
+    assert.deepEqual(report,expected);
+    assert.equal(account.id,f.input.executionContext.account.id);
+    await assert.rejects(fs.stat(calls),{code:'ENOENT'});
+    await verifyCurrent();
+    claims++;
+  }};
+  await withWorkspaceExecutionProfile(admitted,async()=>{
+    for(const invalid of [args.slice(0,-2),[...args,'--file','fixture.txt'],[...args,'--delivery-id',operationId]]){
+      await assert.rejects(run(invalid,()=>assert.fail()),denied);
+    }
+    await assert.rejects(run(args,async()=>{throw Object.assign(Error('revoked'),denied);}),denied);
+    assert.equal(claims,0);
+    await run(args,async()=>{});
+    assert.equal(claims,1);
+    assert.equal(await fs.readFile(calls,'utf8'),'send\n');
+  });
+});
+
 test('a completed restricted read retains only its current local account binding',async t=>{
   const {directory,make}=await fixture(t),catalogue=make(),id=crypto.randomUUID();
   await catalogue.change({operation:'create',id,name:'One',expectedRevision:0});

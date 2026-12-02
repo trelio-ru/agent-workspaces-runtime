@@ -286,6 +286,17 @@ the original delivery marker on that exact turn. The prefix must reach that
 turn within budget. Older history cannot attest this carry or consume its
 search budget.
 
+### One calendar report (schema v41)
+
+The existing scheduler binding and due time select one report even when the
+slot needs a different Codex delivery. The journal stores the caller's
+operation UUID and only a digest of its selected account and exact send.
+Reserve immediately before invoking the signed provider. Reopening or
+resuming that slot accepts the same UUID and digest. A changed request
+cannot bypass the original provider receipt by switching account or UUID.
+The host claim is neither a Telegram send result nor a business outcome.
+See [independent calendar work](assistant-scheduler.md#new-work-with-a-retained-external-effect).
+
 ## External ACK attempts (schema v5)
 
 The same private event journal adds an `ack_started` bit, original attempt

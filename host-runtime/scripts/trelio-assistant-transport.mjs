@@ -1375,7 +1375,7 @@ export const withAssistantManagedContentArguments=async({identity,host,client,st
  * are resolved from the existing private slot through a callback, never a
  * model-visible getter or a human-token fallback. */
 export const createAssistantWorkspaceProfile = async ({identity,client,store,host,lockDirectory,
-  sourceReads=null,encryptedTaskRead=null,encryptedCompanyContext=null,sourceAttachment=null,sourceWorkspaceFile=null,sourceRegistryDocument=null,encryptedInspection=null,encryptedSkillRead=null,workspaceRun=null,materialWorkspaceId=null,secretBrowserFill=null,secretGeneration=null,secretSkill=null,remoteMcp=null,skillAccountSetup=null,lock=withRuntimeStateLock,now=Date.now}) => {
+  sourceReads=null,encryptedTaskRead=null,encryptedCompanyContext=null,sourceAttachment=null,sourceWorkspaceFile=null,sourceRegistryDocument=null,encryptedInspection=null,encryptedSkillRead=null,workspaceRun=null,materialWorkspaceId=null,secretBrowserFill=null,secretGeneration=null,secretSkill=null,remoteMcp=null,skillAccountSetup=null,readRetiredProviderEffects=null,lock=withRuntimeStateLock,now=Date.now}) => {
   const uuid=UUID, same=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
   const {runtimeHookSignal}=await import('./trelio-hook-private-session.mjs');
   const invocationSignal=runtimeHookSignal();
@@ -1559,6 +1559,43 @@ export const createAssistantWorkspaceProfile = async ({identity,client,store,hos
     kind:'digital_assistant',
     ...(pass.retiredReconcile?{retiredReconcile:pass.retiredReconcile}:{}),
     ...(pass.retiredScheduled?{retiredScheduled:pass.retiredScheduled}:{}),
+    async claimScheduledTelegramReport(report,account,verifyCurrent,signal){
+      if(!pass.retiredScheduled||!account?.id)fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
+      await assertLivePass(signal);
+      const [{openAssistantDatabase},{createAssistantInbox,readAssistantScheduledProviderSource},
+        {resolveWorkspaceBridgeConfigDirectory},{readAssistantCodexDelivery}]=await Promise.all([
+        import('./trelio-assistant-private.mjs'),import('./trelio-assistant-inbox.mjs'),
+        import('./trelio-workspace.mjs'),import('./trelio-assistant-codex.mjs'),
+      ]);
+      const directory=path.join(host.configurationDirectory??resolveWorkspaceBridgeConfigDirectory(),
+        'digital-assistants','runtime',identity.assistantId.toLowerCase(),identity.deviceId.toLowerCase());
+      const opened=await openAssistantDatabase(directory,{readOnly:true});
+      let source;
+      try{source=readAssistantScheduledProviderSource(opened.database,pass);}
+      finally{await opened.close();}
+      const {threadId,deliveryId,...retiredProviderEffects}=source;
+      const previous=await (readRetiredProviderEffects??readAssistantCodexDelivery)(threadId,deliveryId,{signal,retiredProviderEffects});
+      // Google account and chat actions do not dispatch the Telegram sender.
+      // An unknown skill, unclassified browser scope or incomplete history
+      // cannot establish this independence. Neither browser input nor the
+      // original signer gain permission from the new report.
+      const googleChatOrigins=['https://accounts.google.com','https://mail.google.com','https://chat.google.com'];
+      if(previous.state!=='provider_effects_observed'||previous.effects.skills.length
+        ||previous.effects.browserOrigins.some(origin=>!googleChatOrigins.includes(origin)))
+        fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
+      const requestHash=createHash('sha256').update(JSON.stringify([account.id,account.providerRef,report])).digest('hex');
+      await verifyCurrent();
+      await assertLivePass(signal);
+      const journal=await openAssistantDatabase(directory);
+      try{
+        // The provider receipt is per account. Keep the account, destination
+        // and body fixed at the host before the first subprocess too, so a
+        // follow-up cannot bypass that receipt through a different account.
+        createAssistantInbox({database:journal.database}).claimScheduledReport(pass,{
+          operationId:report.operationId,requestHash,
+        });
+      }finally{await journal.close();}
+    },
     async prepareAttachmentRead(value){
       if([privateFill,privateGeneration,privateSkill,encryptedRead,inspection,ownRun,materialWorkspaceId,skillRead].some(Boolean))fail('ASSISTANT_WORKSPACE_PROFILE_DENIED');
       const selected=await validateAssistantEncryptedAttachment(value,identity.origin);

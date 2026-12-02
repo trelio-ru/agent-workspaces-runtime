@@ -117,8 +117,9 @@ ACL, its own accepted material and existing accounts. Provider calls require
 live platform verification and read-only arguments declared by that exact signed
 package. The host also rechecks the selected local account after a read and
 discards output if its binding was revoked. Immutable guide pages use the ordinary signed guide reader. Ordinary
-task or browser mutations, credential setup, sending and source acknowledgements
-have no admission in this profile.
+task or browser mutations, credential setup and source acknowledgements
+have no admission in this profile. A separately scheduled Telegram report
+uses the receipt-bound path below.
 
 The worker uses the observations already in its chat and records newly verified
 facts, partial results and remaining limitations in a new canonical task Run.
@@ -139,6 +140,18 @@ its skill ID, and managed browser calls retain their HTTPS origins. The
 projection contains neither browser paths nor provider arguments. An
 unrecognized executor leaves the projection unavailable. This observation
 changes no pass profile and supplies no settlement or send authority.
+
+An admitted calendar carry can send one explicitly authorized report about its
+verified new interval through the existing signed Telegram sender. The original
+turn must have no possible skill effect and any browser use must be bound to the
+independent Google Chat or Google account origins. An unclassified operation
+leaves the original hold intact. This path does not admit browser input.
+The host reserves the existing binding's due slot in the same private inbox
+immediately before the child starts. Schema v41 retains the report operation UUID
+and a digest of its selected account, recipient, content and options. A new
+delivery of the same slot can use only the same request. The provider owns
+its exact message ID, durable submit fence and read-back. The native task
+outcome still requires the accepted Workspace and existing cadence.
 
 If an owner-answer turn checkpointed its own WORK in a fresh or resumed
 canonical Run before stopping, a due calendar check can use that material.

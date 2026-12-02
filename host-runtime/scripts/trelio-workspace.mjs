@@ -10119,14 +10119,17 @@ const runMaterializedAgentSkillUnqueued = async ({
   // This flag comes only from the verified current pass. Recheck at the last
   // shared executor so a differently composed caller cannot switch capture
   // modes, supply setup grants or turn an ordinary command into a read.
-  // Carrying a checkpoint into a later scheduled slot does not reopen the
-  // original invocation. Like any reconciliation, the new pass can execute
-  // only a command the signed package declares read-only, under current
-  // task/account authority and without any setup grant or injected input.
+  // Carrying a checkpoint never reopens the original invocation. In a
+  // scheduled pass, an explicit receipt-bearing report is checked against
+  // that retired turn and claimed in the current calendar slot before spawn.
+  const scheduledReport = profile?.retiredScheduled
+    ? scheduledTelegramReport(artifact.skillId,runtimeArguments) : null;
   if (profile?.retiredScheduled && !profile.retiredReconcile
     || profile?.retiredReconcile && (!taskCapture || !captureOutput || privateSetup || prepareSetupEnvironment
     || Object.keys(grantedEnvironment).length || grantedStdin !== null
-    || assertAssistantTaskSkillCommand(artifact.parsedPackage,runtimeArguments) !== 'read_only'))
+    || assertAssistantTaskSkillCommand(artifact.parsedPackage,runtimeArguments) !== 'read_only'
+      && !(scheduledReport&&typeof profile.claimScheduledTelegramReport==='function'
+        &&typeof executionContext.verifyScheduledReportCurrent==='function')))
     throw Object.assign(new Error('ASSISTANT_CAPABILITY_UNAVAILABLE'),{code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
   if(privateSetup && (!taskCapture || profile?.kind!=='digital_assistant'
     || typeof profile.authorizePrivateSkillCheckout!=='function' || typeof prepareSetupEnvironment!=='function'
@@ -10325,6 +10328,13 @@ const runMaterializedAgentSkillUnqueued = async ({
       if(profile.sourceIntakeInputKind==='assistant-source-audio/v1')runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_AUDIO='1';
       else if(profile.sourceIntakeInputKind==='source-original-audio/v1')runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_MEDIA='1';
       else throw Object.assign(new Error('Invalid private original input protocol.'),{code:'ASSISTANT_INTAKE_ACCESS_DENIED'});
+    }
+    if(scheduledReport){
+      await profile.claimScheduledTelegramReport(scheduledReport,executionContext.account,
+        executionContext.verifyScheduledReportCurrent,signal);
+      remaining=budget-(performance.now()-runtimeStartedClock);
+      if(signal?.aborted||remaining<=0)throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_LEASE_EXPIRED',
+        'Истёк срок выполнения навыка.',{operation:'skill_run'});
     }
     try {
       const pending = execFileAsync(executable, args, {
@@ -10782,6 +10792,26 @@ export const assistantSkillGuideSelection = (args, part) => {
   return guides ? part ?? 0 : undefined;
 };
 
+// A calendar report is one explicit own-account text send. Reject forms that
+// the provider's durable text receipt doesn't support, such as a scheduled
+// send, attachment, or alternate author. The ordinary CLI remains unchanged.
+const scheduledTelegramReport = (skillId,args) => {
+  if(skillId!=='telegram-mtproto'||args[0]!=='send')return null;
+  const values=new Map();
+  for(let i=1;i<args.length;i++){
+    const option=args[i];
+    if(values.has(option))return null;
+    if(['--confirm','--silent','--no-link-preview'].includes(option)){values.set(option,true);continue;}
+    if(!['--chat','--message','--delivery-id'].includes(option)||i+1>=args.length)return null;
+    values.set(option,args[++i]);
+  }
+  const operationId=values.get('--delivery-id');
+  if(!values.has('--confirm')||!/^-[1-9]\d{0,18}$/u.test(values.get('--chat')??'')||!values.get('--message')
+    ||typeof operationId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationId))return null;
+  return {operationId,chat:values.get('--chat'),body:values.get('--message'),
+    silent:values.has('--silent'),noLinkPreview:values.has('--no-link-preview')};
+};
+
 /** Validate assistant-only paging, then project the ordinary CLI action.
  * Both pre-encryption privacy checks and admitted execution must use this
  * projection. The generic human CLI has no guidePart field. Keep the original
@@ -11066,6 +11096,7 @@ const skillCommand = async (
     || Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw Object.assign(new Error('BROWSER_CONTROLLER_COMMAND_DENIED'), { code: 'BROWSER_CONTROLLER_COMMAND_DENIED' });
   }
+  let scheduledReportOperation=false;
   if (profile?.retiredReconcile) {
     // Immutable guide pages and inventory below are host reads. All other
     // calls must have an affirmative declaration in this exact signed package
@@ -11074,10 +11105,11 @@ const skillCommand = async (
     const accountCommand=parseAccountCommand(providerArguments);
     const args=parsed.capabilities.includes(ACCOUNT_CAPABILITY)?splitAccountArguments(providerArguments).providerArguments:providerArguments;
     const inventory=parsed.capabilities.includes(ACCOUNT_CAPABILITY)&&accountCommand?.operation==='list'&&!accountCommand.help;
+    scheduledReportOperation=Boolean(profile.retiredScheduled&&scheduledTelegramReport(artifactForCache.skillId,args));
     if (resolution.artifact.contentProtection!=='plain'||resolution.trust.level!=='platform_verified'
       ||resolution.trust.artifactLevel!=='platform_verified'||resolution.trust.requiresDeviceConsent
       ||setupCommand||privateSecretSetup||humanInputSetup||controllerCommand||Object.keys(grantedEnvironment).length||grantedStdin!==null
-      ||accountCommand&&!inventory||(!inventory&&!readsSignedGuide&&assertAssistantTaskSkillCommand(parsed,args)!=='read_only'))
+      ||accountCommand&&!inventory||(!inventory&&!readsSignedGuide&&assertAssistantTaskSkillCommand(parsed,args)!=='read_only'&&!scheduledReportOperation))
       throw Object.assign(new Error('ASSISTANT_CAPABILITY_UNAVAILABLE'),{code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
   }
   const humanInputCommand = humanInputSetup === null ? null : readSkillHumanInputSetupCommand(artifactForCache.parsedPackage, humanInputSetup.commandId);
@@ -11251,7 +11283,10 @@ const skillCommand = async (
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  if (assistant) await verifyCurrentAssistantSkill();
+  // The retired report has a native history read before its claim. Move the
+  // existing current-release/account read to the end of that observation.
+  if(scheduledReportOperation) executionContext.verifyScheduledReportCurrent=verifyCurrentAssistantSkill;
+  else if (assistant) await verifyCurrentAssistantSkill();
   // Observe an exact queued body through the SAME signed process/account
   // engine. The private profile validates native source/task routing before
   // launch and after complete successful pipes; no provider output is saved

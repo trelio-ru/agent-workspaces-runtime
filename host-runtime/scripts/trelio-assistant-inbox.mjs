@@ -715,7 +715,7 @@ export const readAssistantInboxDispatchSummary = ({ database: db, identity, comp
     // dispatch diagnostics unavailable and prevents its health recovery. This
     // does not admit old schedule executors, interpret clocks or migrate state;
     // unknown/multiple versions and all retained uncertainty still fail closed.
-    if(versions.length!==1||![10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40].includes(versions[0].version)||schedules.length!==1||![1,2].includes(schedules[0].version))
+    if(versions.length!==1||![10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41].includes(versions[0].version)||schedules.length!==1||![1,2].includes(schedules[0].version))
       fail('ASSISTANT_INBOX_UNSUPPORTED_SCHEMA');
     // Scheduler keys already index the canonical task scope. Keep this bounded
     // structural map inside the reader instead of a quadratic JSON join for
@@ -823,7 +823,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
   if(rebuilding&&foreignKeys){db.exec('PRAGMA foreign_keys=OFF');if(get('PRAGMA foreign_keys').foreign_keys!==0)fail('ASSISTANT_INBOX_CONFLICT');}
   try{transaction(() => {
     const versions = all('SELECT version FROM assistant_inbox_meta');
-    if (versions.length && (versions.length !== 1 || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40].includes(versions[0].version))) fail('ASSISTANT_INBOX_UNSUPPORTED_SCHEMA');
+    if (versions.length && (versions.length !== 1 || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41].includes(versions[0].version))) fail('ASSISTANT_INBOX_UNSUPPORTED_SCHEMA');
     if(versions[0]?.version>=14&&!get("SELECT name FROM sqlite_master WHERE type='table' AND name='assistant_pass_continuations'"))
       fail('ASSISTANT_INBOX_CONFLICT'); // Missing history is corruption, never a fresh retry budget.
     db.exec(`
@@ -1117,6 +1117,16 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
     const materialColumn=all('PRAGMA table_info(assistant_reconciliation_deliveries)').some(row=>row.name==='scheduled_material_json');
     if(versions[0]?.version>=38&&!materialColumn)fail('ASSISTANT_INBOX_CONFLICT');
     if(!materialColumn)db.exec('ALTER TABLE assistant_reconciliation_deliveries ADD COLUMN scheduled_material_json TEXT');
+    if(versions[0]?.version>=41&&!get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assistant_scheduled_reports'"))
+      fail('ASSISTANT_INBOX_CONFLICT');
+    // Same calendar slot can get a different native delivery after an
+    // interruption. Its one report keeps the original provider intent and
+    // selected account across follow-ups. The journal stores only a digest.
+    db.exec(`CREATE TABLE IF NOT EXISTS assistant_scheduled_reports (
+      binding_id TEXT NOT NULL, due_at INTEGER NOT NULL,
+      operation_id TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL,
+      PRIMARY KEY(binding_id,due_at)
+    )`);
     const retiredColumns=all('PRAGMA table_info(assistant_retired_task_writers)').map(column=>column.name);
     if(versions[0]?.version>=33&&!retiredColumns.includes('inspection_started')) fail('ASSISTANT_INBOX_CONFLICT');
     if(!retiredColumns.includes('inspection_started'))db.exec(`ALTER TABLE assistant_retired_task_writers
@@ -3190,6 +3200,24 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         const version=resumeCarry?40:scheduledMaterial?38:37;
         run('UPDATE assistant_inbox_meta SET version=? WHERE version<?',version,version);
         return {...this.readDelivery(newId),events:deliveryEvents(newId)};
+      });
+    },
+    claimScheduledReport(pass,{operationId,requestHash}){
+      uuid(operationId);sha256(requestHash);
+      return transaction(()=>{
+        const {material}=readScheduledRetirement(db,pass,false);
+        const dueAt=material.review.dueAt;
+        const saved=get('SELECT operation_id,request_hash FROM assistant_scheduled_reports WHERE binding_id=? AND due_at=?',
+          pass.bindingId,dueAt);
+        if(saved){
+          if(saved.operation_id!==operationId||saved.request_hash!==requestHash)fail('ASSISTANT_SCHEDULED_REPORT_CONFLICT');
+          return operationId;
+        }
+        if(get('SELECT 1 FROM assistant_scheduled_reports WHERE operation_id=?',operationId))fail('ASSISTANT_SCHEDULED_REPORT_CONFLICT');
+        run('INSERT INTO assistant_scheduled_reports(binding_id,due_at,operation_id,request_hash) VALUES(?,?,?,?)',
+          pass.bindingId,dueAt,operationId,requestHash);
+        run('UPDATE assistant_inbox_meta SET version=41 WHERE version<41');
+        return operationId;
       });
     },
     deferReconciliation(id){
