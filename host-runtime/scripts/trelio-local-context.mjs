@@ -13618,7 +13618,7 @@ export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
 
 export const TRELIO_WORKSPACE_ACTION_TOOL = {
   name: "continue_trelio_workspace_action",
-  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only. Recover open once. Follow nextCall for running transfers.",
+  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only. Recover open once; save in place unless semantic conflict.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
