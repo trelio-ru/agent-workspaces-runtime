@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveWorkspaceBridgeConfigDirectory, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
 import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualChildEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
-import { visualGuestStorageScope, visualStandaloneStorageScope, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
+import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
+  normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
 import { DEFAULT_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, browserExecutionDirectory, withBrowserAccountState } from './trelio-browser-session.mjs';
@@ -413,17 +414,53 @@ function validStandaloneVisualCommand(operation, args) {
     && (operation !== 'scroll' || (delta(args.deltaY) && (args.deltaX === undefined || delta(args.deltaX))));
 }
 
-/** Native MCP owns the session identity. The model supplies a browser command
- * only, so the standalone tool has no way to select a skill profile or pass. */
-export async function runStandaloneVisualBrowser({ origin, owner, input, signal, run = runVisualSession }) {
-  const { operation, args = {} } = input ?? {};
-  if (typeof input !== 'object' || !input || Array.isArray(input)
-      || Object.keys(input).some(key => !['operation', 'args'].includes(key))
-      || typeof operation !== 'string' || !validStandaloneVisualCommand(operation, args))
+const standaloneProfileResult = metadata => ({
+  ...(metadata.state === 'error' ? { isError: true } : {}),
+  content: [{ type: 'text', text: JSON.stringify(metadata) }],
+});
+
+/** Native MCP still owns the live browser identity. A named profile selector
+ * identifies only reusable local state, never another chat's active browser.
+ */
+export async function runStandaloneVisualBrowser({ origin, owner, input, signal, directory, run = runVisualSession }) {
+  const { operation, args = {}, profileId } = input ?? {};
+  if (!exact(input, ['operation', 'args', 'profileId']) || typeof operation !== 'string'
+      || (profileId !== undefined && (typeof profileId !== 'string' || !uuid.test(profileId)))) {
     return visualMcpResult(visualStatus('error', 'invalid_input'));
+  }
+  const listing = operation === 'list-profiles';
+  const creating = operation === 'create-profile';
+  const name = creating ? normalizeVisualProfileName(args?.name) : undefined;
+  const validCommand = listing || creating
+    ? profileId === undefined && exact(args, creating ? ['name'] : []) && (!creating || name !== null)
+    : validStandaloneVisualCommand(operation, args);
+  if (!validCommand) return visualMcpResult(visualStatus('error', 'invalid_input'));
 
   signal?.throwIfAborted();
-  const scope = visualStandaloneStorageScope({ origin, ...owner });
+  const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
+  let scope = ownerScope;
+  if (listing || creating || profileId !== undefined) {
+    let catalogue;
+    try {
+      catalogue = await standaloneProfileCatalogue({
+        origin, directory: directory ?? resolveWorkspaceBridgeConfigDirectory(), name, signal,
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      const reasons = {
+        VISUAL_STORAGE_CORRUPT: 'storage_corrupt',
+        VISUAL_PROFILE_CATALOGUE_FULL: 'profile_catalogue_full',
+        BROWSER_SESSION_STATE_BUSY: 'session_busy',
+      };
+      return standaloneProfileResult({ state: 'error',
+        reason: Object.hasOwn(reasons, error?.code) ? reasons[error.code] : 'storage_unavailable' });
+    }
+    if (listing) return standaloneProfileResult({ state: 'ready', profiles: catalogue });
+    if (creating) return standaloneProfileResult({ state: 'ready', profile: catalogue });
+    const selected = catalogue.find(profile => profile.id === profileId.toLowerCase());
+    if (!selected) return standaloneProfileResult({ state: 'error', reason: 'profile_not_found' });
+    scope = visualNamedProfileStorageScope({ origin, profileId: selected.id });
+  }
   // Use the ordinary hidden browser and the existing file receiver. The caller
   // can select a visible file control by frame and coordinates, but cannot
   // supply a download URL, file path, MIME override or presentation flag.
@@ -431,7 +468,8 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   // before the next navigation starts hidden. None of these switches changes
   // the scope or imports another browser's authentication.
   const result = await run({ origins: [origin], externalNavigation: true, profileAuthentication: true,
-    presentation: 'hidden', attachmentDownloads: true, standaloneScope: scope, operation, args, signal });
+    presentation: 'hidden', attachmentDownloads: true, standaloneScope: scope,
+    ...(scope === ownerScope ? {} : { standaloneOwnerScope: ownerScope }), operation, args, signal });
   signal?.throwIfAborted();
   return visualMcpResult(result);
 }
@@ -441,7 +479,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, signal }) {
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
   // policy from an older signed caller remains a choice for that caller.
@@ -485,8 +523,14 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     || assistantBrowserSecrets || authentication || manualCompletion || attachmentFilePolicy
     || attachmentRedirectDomains.length || audioDownloads || fileUploads))
     return visualStatus('error', 'invalid_input');
+  // There is one live worker per named profile. Using a different owner's
+  // hash with the same storage scope returns session_busy before any request
+  // to that worker. After it closes the next chat can restore the snapshot.
+  // Keep the existing binding for already-running unnamed chat profiles.
   const binding = standaloneScope
-    ? { scope: standaloneScope, bindingHash: hash(['standalone-browser/v1', standaloneScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS }
+    ? { scope: standaloneScope, bindingHash: standaloneOwnerScope === undefined
+      ? hash(['standalone-browser/v1', standaloneScope])
+      : hash(['standalone-named-browser/v1', standaloneScope, standaloneOwnerScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS }
     : visualSessionBinding(env);
   // The first-party assistant uses a separate profile for this device, company
   // and site. A read-only recovery can narrow navigation while restoring the

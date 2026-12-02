@@ -235,10 +235,10 @@
     },
     "use_trelio_browser": {
       "modelVisible": true,
-      "baselineBytes": 1212,
-      "maxBytes": 1232,
-      "baselineTokens": 303,
-      "maxTokens": 312
+      "baselineBytes": 1344,
+      "maxBytes": 1360,
+      "baselineTokens": 336,
+      "maxTokens": 340
     }
   }
 }

@@ -81,6 +81,61 @@ export function visualStandaloneStorageScope({ origin, kind, id }) {
   return visualScopeKey(origin, 'standalone-browser', ['local-mcp/v1', kind, id.toLowerCase()]);
 }
 
+export function visualNamedProfileStorageScope({ origin, profileId }) {
+  if (!visualUuid.test(profileId)) throw invalid('VISUAL_IDENTITY_INVALID');
+  // The name is a label. A separate UUID namespace gives named profiles their
+  // own snapshot and key, independent of chat IDs and provider accounts.
+  return visualScopeKey(origin, 'standalone-browser', ['named-profile/v1', profileId]);
+}
+
+export function normalizeVisualProfileName(value) {
+  if (typeof value !== 'string' || /[\p{Cc}]/u.test(value) || [...value].length > 120) return null;
+  const name = value.trim().normalize('NFC');
+  return name && [...name].length <= 120 ? name : null;
+}
+
+const profileNameKey = name => name.toLowerCase().normalize('NFC');
+// Keep the full catalogue within the 40 KB model output budget even when
+// names with quotes or backslashes are escaped in both JSON envelopes.
+const MAX_PROFILE_CATALOGUE_BYTES = 16_384;
+
+/** Shares metadata across ordinary chats of this OS user and Trelio origin.
+ * The catalogue holds only labels and selectors. Chromium state and keys stay
+ * in the existing protected store, which profile selection does not open.
+ */
+export async function standaloneProfileCatalogue({ directory, origin, name, signal }) {
+  const namespace = visualScopeKey(origin, 'standalone-browser', ['named-profile-catalogue/v1']);
+  const root = path.join(directory, 'visual-browser-profile-catalogues', namespace);
+  const file = path.join(root, 'profiles.json');
+  // Serialize the read/modify/write across MCP processes. Readers use the same
+  // lock so a Windows reader cannot hold the old file during atomic replace.
+  return withBrowserAccountState(root, async () => {
+    const state = await readPrivateJsonFile(file, { maximumBytes: MAX_PROFILE_CATALOGUE_BYTES, fatalUtf8: true });
+    const missing = state && typeof state === 'object' && !Array.isArray(state) && Object.keys(state).length === 0;
+    const profiles = missing ? [] : state?.profiles;
+    if (!missing && (state?.schemaVersion !== 1 || !Array.isArray(profiles)
+        || profiles.some(profile => typeof profile?.id !== 'string' || !visualUuid.test(profile.id)
+          || typeof profile.name !== 'string' || normalizeVisualProfileName(profile.name) !== profile.name))) {
+      throw invalid('VISUAL_STORAGE_CORRUPT');
+    }
+    if (name === undefined) return profiles.map(({ id, name }) => ({ id, name }));
+
+    // A repeat of the same name (including a retry after lost delivery)
+    // returns the same saved profile without creating another login slot.
+    const key = profileNameKey(name);
+    const existing = profiles.find(profile => profileNameKey(profile.name) === key);
+    if (existing) return { id: existing.id, name: existing.name };
+    const profile = { id: crypto.randomUUID(), name };
+    const next = { schemaVersion: 1, profiles: [...profiles, profile] };
+    if (Buffer.byteLength(JSON.stringify(next, null, 2)) + 1 > MAX_PROFILE_CATALOGUE_BYTES) {
+      throw invalid('VISUAL_PROFILE_CATALOGUE_FULL');
+    }
+    signal?.throwIfAborted();
+    await writePrivateJsonFile(file, next);
+    return profile;
+  }, { signal });
+}
+
 /**
  * A device-local AEAD snapshot, with the random key held by the native OS
  * credential service. The verified host binds it to a personal account or

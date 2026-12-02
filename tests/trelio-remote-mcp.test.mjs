@@ -8,7 +8,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 
 import {
   AGENT_SKILL_ROUTING_INSTRUCTIONS,
@@ -401,6 +401,71 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal(calls[4].standaloneScope, calls[5].standaloneScope);
   assert.notEqual(calls[4].standaloneScope, calls[6].standaloneScope);
   assert.notEqual(calls[4].standaloneScope, calls[0].standaloneScope);
+});
+
+test("standalone MCP lists reusable profiles and selects one per call across chats", async t => {
+  const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-mcp-browser-profiles-")));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const origin = "https://trelio.test";
+  const firstChat = "33333333-3333-7333-8333-333333333333";
+  const secondChat = "44444444-4444-7444-8444-444444444444";
+  const calls = [];
+  const shared = { origin, codexMcpRuntime: true, clientInfo: { name: "codex-mcp-client" },
+    browserProfileDirectory: directory,
+    loadCatalogPermissions: async () => { throw Error("no backend"); },
+    callTool: async () => assert.fail("profile operations cannot call Trelio"),
+    runBrowser: async options => {
+      calls.push(options);
+      return { kind: "trelio.visual-browser/v1", state: "ready", reason: "none" };
+    },
+  };
+  const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
+  const { properties } = catalogue.result.tools.find(tool => tool.name === "use_trelio_browser").inputSchema;
+  assert.ok(properties.operation.enum.includes("list-profiles"));
+  assert.ok(properties.operation.enum.includes("create-profile"));
+  assert.equal(properties.profileId.format, "uuid");
+  assert.equal(properties.args.properties.name.type, "string");
+  const dispatch = async (input, threadId = firstChat, override = {}) => {
+    const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/call",
+      params: { name: "use_trelio_browser", _meta: { threadId }, arguments: input },
+    }, { ...shared, ...override });
+    return JSON.parse(response.result.content[0].text);
+  };
+  const list = { operation: "list-profiles" };
+  const create = name => ({ operation: "create-profile", args: { name } });
+  assert.deepEqual((await dispatch(list)).profiles, []);
+  const [personal, work, retry] = await Promise.all([
+    dispatch(create("Яндекс — личный")), dispatch(create("Яндекс — рабочий"), secondChat),
+    dispatch(create("Яндекс — личный"), secondChat),
+  ]);
+  assert.deepEqual(retry.profile, personal.profile);
+  assert.notEqual(work.profile.id, personal.profile.id);
+  assert.deepEqual(new Set((await dispatch(list, secondChat)).profiles.map(profile => profile.id)),
+    new Set([personal.profile.id, work.profile.id]));
+  assert.deepEqual((await dispatch(list, firstChat, { origin: "https://other-trelio.test" })).profiles, []);
+  assert.match((await dispatch(list, "invalid-chat")).code, /TRELIO_BROWSER_SESSION_REQUIRED/u);
+  assert.equal((await dispatch({ operation: "status", profileId: firstChat })).reason, "invalid_input");
+  assert.equal((await dispatch({ operation: "status", profileId: "55555555-5555-4555-8555-555555555555" })).reason, "profile_not_found");
+  assert.equal((await dispatch(create(" "))).reason, "invalid_input");
+  assert.equal((await dispatch({ ...list, profileId: personal.profile.id })).reason, "invalid_input");
+  assert.equal(calls.length, 0, "metadata and invalid selectors must not dispatch Chromium");
+
+  const navigate = { operation: "navigate", args: { url: "https://site.test" } };
+  await dispatch(navigate);
+  await dispatch({ ...navigate, profileId: personal.profile.id });
+  await dispatch({ ...navigate, profileId: work.profile.id });
+  await dispatch({ operation: "screenshot", profileId: personal.profile.id });
+  await dispatch({ ...navigate, profileId: personal.profile.id }, secondChat);
+  await dispatch(navigate);
+  const [defaultFirst, personalFirst, workFirst, personalAgain, personalSecond, defaultAgain] = calls;
+  assert.equal(defaultAgain.standaloneScope, defaultFirst.standaloneScope);
+  assert.equal(defaultFirst.standaloneOwnerScope, undefined);
+  assert.notEqual(defaultFirst.standaloneScope, personalFirst.standaloneScope);
+  assert.notEqual(personalFirst.standaloneScope, workFirst.standaloneScope);
+  assert.equal(personalFirst.standaloneScope, personalAgain.standaloneScope);
+  assert.equal(personalFirst.standaloneScope, personalSecond.standaloneScope);
+  assert.equal(personalFirst.standaloneOwnerScope, defaultFirst.standaloneScope);
+  assert.notEqual(personalFirst.standaloneOwnerScope, personalSecond.standaloneOwnerScope);
 });
 
 test("parallel Codex open calls pass only their own native thread IDs to the bridge pipe", async () => {

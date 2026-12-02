@@ -12,7 +12,7 @@ import { runStandaloneVisualBrowser, runVisualSession, withVisualOwnerFileLock, 
   createVisualControlServer, observeAssistantManagedVisualTarget, prepareAssistantManagedVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
 import { visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
-import { ProtectedVisualStore, visualStandaloneStorageScope, visualStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
+import { ProtectedVisualStore, visualNamedProfileStorageScope, visualStandaloneStorageScope, visualStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { resolveVisualWorkerNode } from '../host-runtime/scripts/trelio-visual-node.mjs';
 import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnostic,
@@ -597,6 +597,7 @@ test('standalone headless browser restores its manual profile and delivers a fil
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-standalone-')));
   const seen = [];
+  const accountChecks = [];
   const original = Buffer.from('%PDF-1.4\nSynthetic standalone browser original\n%%EOF\n');
   let restoredCookie;
   let downloadCount = 0;
@@ -615,11 +616,12 @@ test('standalone headless browser restores its manual profile and delivers a fil
     }
     res.setHeader('Content-Type', 'text/html');
     if (req.url === '/proof') seen.push(req.url);
-    if (req.url === '/fixture-login') {
+    if (req.url === '/fixture-login' || req.url === '/fixture-team-login') {
       // Only the visible setup response establishes the synthetic login.
       // Authentication inherited from the earlier headless page would not
       // prove that this manual profile was saved and restored.
-      res.setHeader('Set-Cookie', 'browser_fixture=kept; Path=/; HttpOnly');
+      const account = req.url === '/fixture-login' ? 'kept' : 'team';
+      res.setHeader('Set-Cookie', `browser_fixture=${account}; Path=/; HttpOnly`);
       res.end('<!doctype html><main>Fixture signed in</main>');
       return;
     }
@@ -628,6 +630,7 @@ test('standalone headless browser restores its manual profile and delivers a fil
       res.end('<!doctype html><a href="/original" style="position:absolute;left:10px;top:10px;width:180px;height:45px">Download original</a>');
       return;
     }
+    if (req.url === '/account-check') accountChecks.push(req.headers.cookie);
     res.end('<!doctype html><main style="height:1800px"><a href="/proof">Fixture link</a></main>');
   });
   const listener = ownFixtureHttpServer(server, t.signal);
@@ -636,26 +639,30 @@ test('standalone headless browser restores its manual profile and delivers a fil
   const owner = { kind: 'codex', id: randomUUID() };
   const sibling = { kind: 'codex', id: randomUUID() };
   const active = path.join(directory, 'visual-browser', visualStandaloneStorageScope({ origin, ...owner }), 'active');
-  const call = async (operation, args = {}, currentOwner = owner, signal = t.signal) => {
-    const result = await runStandaloneVisualBrowser({ origin, owner: currentOwner, input: { operation, args }, signal,
+  const claims = [{ active, owner }];
+  const call = async (operation, args = {}, currentOwner = owner, signal = t.signal, profileId) => {
+    const result = await runStandaloneVisualBrowser({ origin, owner: currentOwner, directory, signal,
+      input: { operation, args, ...(profileId ? { profileId } : {}) },
       run: options => runVisualSession({ ...options, fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } }),
     });
     const [meta, image] = result.content;
     return { ...JSON.parse(meta.text), image };
   };
-  t.after(async () => {
-    await listener.stop();
-    await call('close', {}, owner, null).catch(() => {});
+  const waitForRelease = async claim => {
     for (let i = 0; i < 160; i++) {
-      if (!await fs.stat(active).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) {
-        // The claim is gone, but Chromium may still be releasing file handles
-        // in this owned fixture directory. A persistent cleanup failure stays red.
-        await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-        return;
-      }
+      if (!await fs.stat(claim).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     throw new Error('Standalone fixture worker did not release its own claim');
+  };
+  t.after(async () => {
+    await listener.stop();
+    for (const claim of claims) {
+      await call('close', {}, claim.owner, null, claim.profileId).catch(() => {});
+      await waitForRelease(claim.active);
+    }
+    // Chromium can still be releasing its own file handles after claim removal.
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
   const started = await call('navigate', { url: origin });
@@ -691,6 +698,56 @@ test('standalone headless browser restores its manual profile and delivers a fil
   assert.equal(downloaded.image, undefined);
   assert.equal((await call('download-attachment', coordinates)).reason, 'stale_frame');
   assert.equal(downloadCount, 1);
+  assert.equal((await call('close')).state, 'closed');
+  await waitForRelease(active);
+
+  const createProfile = async name => {
+    const { profile } = await call('create-profile', { name });
+    const scope = visualNamedProfileStorageScope({ origin, profileId: profile.id });
+    const claim = { active: path.join(directory, 'visual-browser', scope, 'active'), owner, profileId: profile.id };
+    claims.push(claim);
+    return claim;
+  };
+  const personal = await createProfile('Personal');
+  const team = await createProfile('Team');
+  const inProfile = (claim, operation, args) => call(operation, args, claim.owner, t.signal, claim.profileId);
+  const login = async (claim, endpoint) => {
+    assert.equal((await inProfile(claim, 'setup', { url: origin + endpoint })).state, 'preparing');
+    let manualState;
+    for (let i = 0; i < 100; i++) {
+      manualState = await inProfile(claim, 'status');
+      if (manualState.state !== 'preparing') break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.equal(manualState.state, 'manual_input_required', JSON.stringify(manualState));
+    // Another chat can choose this profile but cannot see or close the first
+    // chat's active login window. No handoff of the live session is needed.
+    assert.equal((await inProfile({ ...claim, owner: sibling }, 'screenshot')).reason, 'session_busy');
+    assert.equal((await inProfile({ ...claim, owner: sibling }, 'close')).reason, 'session_busy');
+    const saved = await inProfile(claim, 'ready');
+    assert.equal(saved.state, 'saved_unverified', JSON.stringify(saved));
+    // Completing manual login saves and stops Chromium, but the worker still
+    // owns the session until close. Release it before a cold restore.
+    assert.equal((await inProfile(claim, 'close')).state, 'closed');
+    await waitForRelease(claim.active);
+  };
+  await login(personal, '/fixture-login');
+  await login(team, '/fixture-team-login');
+
+  const checkAccount = async claim => {
+    assert.equal((await inProfile(claim, 'navigate', { url: origin + '/account-check' })).state, 'preparing');
+    const result = await inProfile(claim, 'wait');
+    assert.equal(result.state, 'ready', JSON.stringify({ reason: result.reason, diagnostic: result.diagnostic }));
+  };
+  // Both accounts remain independent when used in the same chat. After a
+  // normal close a second chat can restore the same personal snapshot.
+  await checkAccount(personal);
+  await checkAccount(team);
+  assert.equal((await inProfile(personal, 'close')).state, 'closed');
+  await waitForRelease(personal.active);
+  personal.owner = sibling;
+  await checkAccount(personal);
+  assert.deepEqual(accountChecks, ['browser_fixture=kept', 'browser_fixture=team', 'browser_fixture=kept']);
 });
 
 test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {

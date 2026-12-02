@@ -4491,15 +4491,17 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Navigate headless with args.url and wait if preparing. Screenshot supplies a fresh frameId for click, scroll, type-text, key or download-attachment on a file control. For sign-in use visible setup with args.url, show-login if needed, then ready when the user finishes.",
+  description: "Navigate args.url; wait if preparing. Use a fresh screenshot frameId for input/download. Manual login: setup (args.url), show-login, ready. Use list-profiles or create-profile (args.name) on request. Pass profileId on every named-profile call; omission uses the chat profile. Close when finished.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
       operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "click", "scroll",
-        "type-text", "key", "download-attachment", "setup", "show-login", "ready", "close"] },
+        "type-text", "key", "download-attachment", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
+      profileId: { type: "string", format: "uuid" },
       args: {
         type: "object", additionalProperties: false,
         properties: {
+          name: { type: "string", minLength: 1, maxLength: 120 },
           url: { type: "string", minLength: 1, maxLength: 4096 },
           frameId: { type: "string", format: "uuid" },
           x: { type: "integer", minimum: 0 }, y: { type: "integer", minimum: 0 },
@@ -7381,6 +7383,7 @@ export const handleLocalMcpMessage = async (
     codexMcpAppCompatibility = false,
     browserConnectionId = null,
     runBrowser,
+    browserProfileDirectory,
     platform = process.platform,
     nativeCodexBridgeDependencies,
     textCompatibility = false,
@@ -7532,7 +7535,8 @@ export const handleLocalMcpMessage = async (
             if (!owner || currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw new RemoteMcpHostError("TRELIO_BROWSER_SESSION_REQUIRED",
               "The client did not establish a local browser session. Reconnect the local Trelio MCP server.");
             const { runStandaloneVisualBrowser } = await import("./trelio-visual-session.mjs");
-            return runStandaloneVisualBrowser({ origin, owner, input: message.params?.arguments, signal: callSignal, run: runBrowser });
+            return runStandaloneVisualBrowser({ origin, owner, input: message.params?.arguments, signal: callSignal,
+              directory: browserProfileDirectory, run: runBrowser });
           }
           const args = codexMcpRuntime && name === TRELIO_LOCAL_ACTION_TOOL.name
             ? await prepareCodexMcpToolArguments({ metadata: message.params?._meta, clientInfo,
