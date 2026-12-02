@@ -58,6 +58,10 @@ publication tooling также остаются вне этого публичн
   Release its calendar fence only after complete native read-only evidence and
   the exact accepted successor receipt. Settlement does not require the
   timer to be due. Keep both old deliveries in history.
+  An interrupted restricted calendar writer can yield its same slot through
+  the exact released retirement receipt (inbox v40). Keep the original root
+  and restricted tools. Reuse the frozen source or last accepted material.
+  Only a confirmed result advances the slot.
   Check the native prefix through the checkpoint's exact original turn for
   the single newer inspection marker. Earlier history cannot certify this carry.
   Native history is bounded at transport. Check the full retained turn and

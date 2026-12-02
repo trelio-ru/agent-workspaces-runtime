@@ -5783,8 +5783,10 @@ test(`a closed owner-answer writer releases the device while both task outcomes 
   }finally{await coordinator.close();}
 });
 
-for(const changedHistory of [false,true])
-test(`a due slot carries a stopped ordinary owner answer only while its native checkpoint agrees (${changedHistory?'changed':'same'})`,async t=>{
+for(const history of ['same','changed','interrupted calendar'])
+test(`a due slot carries a stopped ordinary owner answer only while its native checkpoint agrees (${history})`,async t=>{
+  const changedHistory=history==='changed';
+  const interruptedCalendar=history==='interrupted calendar';
   const f=fixture(t),inbox=createAssistantInbox({database:f.database,now:f.options.now});
   const {client,native,passHost}=f.options;
   f.authority.workMode='task';
@@ -5859,6 +5861,8 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
     options.startInvocation();
     assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:selected,baseHead,path:material.path,
       beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
+    if(interruptedCalendar)throw Object.assign(new Error('calendar turn interrupted after native start'),
+      {code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
     const result={state:'completed',receipt:`codex:${input.threadId}:${randomUUID()}`};
     f.deliveries.set(input.deliveryId,result);
     return result;
@@ -5874,6 +5878,80 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
       assert.equal(claims,1);assert.equal(starts,0);assert.equal(observations,3);
       assert.equal(inbox.readDelivery(f.activePass().deliveryId).nativeStarted,false);
       assert.equal(coordinator.status()[0].nextRunAt,plan.nextRunAt);
+      return;
+    }
+    if(interruptedCalendar){
+      await assert.rejects(coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
+      const current=f.activePass(),server=f.passes.get(current.deliveryId);
+      const {retiredReconcile:predecessor,retiredScheduled:calendar,...coordinates}=current;
+      assert.deepEqual(predecessor,retiredReconcile);
+      assert.deepEqual(calendar,retiredScheduled);
+      const stopped={...coordinates,state:'retired',leaseRevision:0,receiptId:randomUUID()};
+      const attempt={passId:current.passId,clientRequestId:randomUUID(),leaseRevision:0};
+      f.advance(21*60_000);server.state='closed';
+      inbox.startTaskWriterRetirement(current.deliveryId,attempt);
+      client.readTaskWriterRetirement=async()=>({state:'retired',clientRequestId:attempt.clientRequestId,receipt:stopped});
+      await coordinator.workOnce();
+      assert.equal(f.activePass(),null);
+      assert.equal(inbox.readRetiredTaskWriter(current.deliveryId).released,true);
+      assert.equal(claims,1);
+      assert.equal(starts,1);
+      assert.equal(inbox.readDelivery(deliveryId).state,'uncertain');
+      assert.equal(inbox.readDelivery(current.deliveryId).state,'uncertain');
+      assert.equal(coordinator.status()[0].nextRunAt,plan.nextRunAt);
+      assert.deepEqual(inbox.pendingEmptyReconciliations(),[],
+        'a stopped answer with a committed checkpoint is not an empty scheduled chain');
+      assert.deepEqual(inbox.firstScheduledMaterial(deliveryId),{review:selected,baseHead,path:material.path,
+        beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
+
+      // Reproduce the real split between writer retirement and business
+      // completion. A native check can name the exact predecessor without
+      // claiming that it advanced the schedule or settled an old action.
+      let eligiblePredecessor=randomUUID();
+      client.readTaskRecoveryContext=async input=>{
+        assert.deepEqual(input.writerRetirement,retirement);
+        assert.deepEqual(input.scheduled,selected);
+        return {scheduled:{eligible:true,baseHead,previousReceiptId:eligiblePredecessor}};
+      };
+      await coordinator.workOnce();
+      assert.equal(claims,1,'an unrelated receipt cannot replace the stopped writer');
+      eligiblePredecessor=stopped.receiptId;
+      let freshDelivery;
+      client.beginTaskPass=async input=>{
+        claims++;
+        assert.equal(input.previousReceiptId,stopped.receiptId);
+        assert.deepEqual(input.retiredScheduled,{...retiredReconcile,review:selected});
+        assert.equal(input.notificationId,undefined);
+        assert.notEqual(input.deliveryId,deliveryId);
+        assert.notEqual(input.deliveryId,current.deliveryId);
+        freshDelivery=input.deliveryId;
+        return Object.assign(await begin(input),{retiredReconcile,retiredScheduled,startState:'created'});
+      };
+      native.run=async(input,options)=>{
+        assert.equal(input.taskContext.scheduled,true);
+        assert.equal(input.taskContext.ownerQuestionIds,undefined);
+        assert.deepEqual(options.retiredReconcile,retiredReconcile);
+        assert.equal(options.scheduledMaterial,'carry');
+        await options.beforeInvocation(options.signal);
+        options.startInvocation();
+        starts++;
+        assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:selected,baseHead,path:material.path,
+          beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
+        // The fixture separates native completion from the server's business
+        // receipt. Only the latter advances this same scheduled slot.
+        const result={state:'completed',receipt:`codex:${input.threadId}:${randomUUID()}`};
+        f.deliveries.set(input.deliveryId,result);
+        return result;
+      };
+      assert.equal((await coordinator.workOnce()).state,'completed');
+      assert.equal(claims,2);
+      assert.equal(starts,2);
+      assert.equal(inbox.readDelivery(freshDelivery).state,'complete');
+      assert.equal(inbox.readDelivery(deliveryId).state,'uncertain');
+      assert.equal(inbox.readDelivery(current.deliveryId).state,'uncertain');
+      assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events WHERE event_id=?').get(notificationId).processed,0);
+      assert.ok(coordinator.status()[0].nextRunAt>plan.nextRunAt);
+      assert.equal(f.database.prepare('SELECT version FROM assistant_inbox_meta').get().version,40);
       return;
     }
     assert.equal((await coordinator.workOnce()).state,'completed');

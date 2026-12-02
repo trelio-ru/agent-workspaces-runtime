@@ -267,6 +267,14 @@ the due slot. The journal requires one original, acknowledged owner notice
 and never attaches that notice to the successor. Repeat the source history
 check under the owned writer before the successor starts.
 
+If that restricted writer also stops, schema v40 can record a new delivery
+with its exact released retirement as the predecessor. Use the same frozen
+material and due slot. The unique predecessor edge remains the one-start
+boundary. A previous accepted outcome keeps its own current material basis.
+The stopped writer's draft and unresolved history are retained. The next
+delivery starts within the same restricted profile. Its own confirmed
+business result is required to advance the slot.
+
 When a later scheduled pass has accepted that carry, settling the old fence
 still requires both native turns to prove that the original and its inspection
 had no external writes. Scan the bounded native history from newest to the

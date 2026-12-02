@@ -3096,7 +3096,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
           passId:admitted.passId,deliveryId:job.deliveryId,threadId:plan.threadId,bindingId:authority.bindingId,bindingRevision:authority.revision,
           ...(reconciliation?{retiredReconcile:reconciliation.retiredReconcile,...(calendarLink?{retiredScheduled:calendarLink}:{}),
             ...(reconciliation.notificationId?{notificationId:reconciliation.notificationId}:{})}:{})},identity);
-        if(calendar)options.scheduledMaterial=reconciliation.previousReceiptId?'current':'carry';
+        if(calendar)options.scheduledMaterial=reconciliation.carriesCheckpoint?'carry':'current';
         if(reconciliation)options.retiredReconcile=reconciliation.retiredReconcile;
         const samePass=value=>isDeepStrictEqual(value,expectedPass);
         if(!continuation&&admitted.state==='closed'){
@@ -3264,7 +3264,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
               ||!isDeepStrictEqual(current.retiredScheduled,calendarLink)||!isDeepStrictEqual(current.retiredReconcile,expectedPass.retiredReconcile)
               ||!samePass(await passHost.readActivePass())||!isDeepStrictEqual(inbox.readReconciliation(job.deliveryId),reconciliation)
               ||findSchedule(job.scope,job.taskId)?.nextRunAt!==calendarLink.dueAt)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
-            const ordinary=!reconciliation.previousReceiptId&&inbox.ordinaryAnswerSource(calendar.review.sourceMarkerId);
+            const ordinary=reconciliation.carriesCheckpoint&&inbox.ordinaryAnswerSource(calendar.review.sourceMarkerId);
             if(ordinary){
               const {receipt}=inbox.readRetiredTaskWriter(calendar.review.sourceMarkerId);
               const {sourceTurnId,workspaceId,runId,checkpointId,draftHead}=calendar.review;

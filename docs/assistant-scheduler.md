@@ -156,9 +156,12 @@ allow same-origin navigation, screenshots, scroll, status and close. Restoring
 the protected profile keeps its session cookies, including the identity host's
 cookies, while the browser stays within the requested origin. Browser input
 and Secret fill require ordinary task authority.
-The old external action stays fenced. If a third writer stops, its own
-verified retirement releases the device while each prior outcome remains on
-the affected task.
+The old external action stays fenced. If the restricted calendar writer
+stops, its own verified retirement releases the device. Native admission may
+select that exact receipt for the same outstanding slot. The new restricted
+writer uses its own Run and the same frozen checkpoint or the prior accepted
+material. The interrupted drafts and all prior effects remain attached to
+their own passes. An already completed slot cannot admit another writer.
 
 The private native history reader can distinguish an interrupted reconciliation
 that only read the task and opened its exact, independently selected Run. It

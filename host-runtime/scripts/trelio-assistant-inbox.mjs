@@ -178,15 +178,30 @@ const validateAssistantScheduledMaterial=(value,assistantId)=>{
   if(value.path!==`assistants/${uuid(assistantId)}/WORK.md`||value.beforeSha256===value.afterSha256
     ||![value.beforeSha256,value.afterSha256].every(hash=>typeof hash==='string'&&/^[a-f0-9]{64}$/u.test(hash)))inputError();
 };
-// The local file worker opens the coordinator's existing inbox read-only. One
-// SELECT binds the frozen transfer to the exact first calendar pass, old
-// retirement and task. Reading this receipt cannot claim an event or a writer.
+// Both the coordinator and the read-only file worker use the same recorded
+// edge. A retirement receipt can carry the same checkpoint in the same slot.
+// An outcome receipt, used by a later slot, can only read accepted material.
+const carriesScheduledCheckpointSql = `(h.previous_receipt_id='' OR EXISTS (
+  SELECT 1 FROM assistant_retired_task_writers prior
+  JOIN assistant_reconciliation_deliveries link ON link.delivery_id=prior.delivery_id
+  JOIN assistant_inbox_deliveries stopped ON stopped.delivery_id=prior.delivery_id
+  WHERE prior.receipt_id=h.previous_receipt_id AND prior.released=1
+    AND prior.outcome_marker IS NULL AND prior.read_only_settlement_receipt_id IS NULL
+    AND stopped.state='uncertain' AND stopped.native_started=1
+    AND link.original_id=h.original_id AND link.notification_id IS NULL
+    AND link.scheduled_material_json=h.scheduled_material_json
+    AND NOT EXISTS (SELECT 1 FROM assistant_reconciliation_deliveries earlier
+      JOIN assistant_inbox_deliveries completed ON completed.delivery_id=earlier.delivery_id
+      WHERE earlier.original_id=h.original_id AND earlier.rowid<link.rowid AND completed.state='complete')))`;
+
+// The local file worker opens the same inbox read-only. Only the exact
+// protected delivery can copy its frozen source into its own new Run.
 export const readAssistantScheduledSource=(db,pass)=>{
   const row=db.prepare(`SELECT h.scheduled_material_json,w.receipt_json
     FROM assistant_reconciliation_deliveries h
     JOIN assistant_inbox_deliveries d ON d.delivery_id=h.delivery_id
     JOIN assistant_retired_task_writers w ON w.delivery_id=h.original_id
-    WHERE h.delivery_id=? AND h.previous_receipt_id='' AND h.notification_id IS NULL
+    WHERE h.delivery_id=? AND ${carriesScheduledCheckpointSql} AND h.notification_id IS NULL
       AND h.scheduled_material_json IS NOT NULL AND d.task_id=? AND d.scheduled=1
       AND d.native_started=1 AND d.state IN ('started','uncertain') AND w.released=1`).get(uuid(pass.deliveryId),uuid(pass.taskId));
   if(!row||!pass.retiredScheduled||pass.notificationId)fail('ASSISTANT_INBOX_CONFLICT');
@@ -686,7 +701,7 @@ export const readAssistantInboxDispatchSummary = ({ database: db, identity, comp
     // dispatch diagnostics unavailable and prevents its health recovery. This
     // does not admit old schedule executors, interpret clocks or migrate state;
     // unknown/multiple versions and all retained uncertainty still fail closed.
-    if(versions.length!==1||![10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39].includes(versions[0].version)||schedules.length!==1||![1,2].includes(schedules[0].version))
+    if(versions.length!==1||![10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40].includes(versions[0].version)||schedules.length!==1||![1,2].includes(schedules[0].version))
       fail('ASSISTANT_INBOX_UNSUPPORTED_SCHEMA');
     // Scheduler keys already index the canonical task scope. Keep this bounded
     // structural map inside the reader instead of a quadratic JSON join for
@@ -794,7 +809,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
   if(rebuilding&&foreignKeys){db.exec('PRAGMA foreign_keys=OFF');if(get('PRAGMA foreign_keys').foreign_keys!==0)fail('ASSISTANT_INBOX_CONFLICT');}
   try{transaction(() => {
     const versions = all('SELECT version FROM assistant_inbox_meta');
-    if (versions.length && (versions.length !== 1 || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39].includes(versions[0].version))) fail('ASSISTANT_INBOX_UNSUPPORTED_SCHEMA');
+    if (versions.length && (versions.length !== 1 || ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40].includes(versions[0].version))) fail('ASSISTANT_INBOX_UNSUPPORTED_SCHEMA');
     if(versions[0]?.version>=14&&!get("SELECT name FROM sqlite_master WHERE type='table' AND name='assistant_pass_continuations'"))
       fail('ASSISTANT_INBOX_CONFLICT'); // Missing history is corruption, never a fresh retry budget.
     db.exec(`
@@ -3038,7 +3053,8 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         eventKey:events[0].event_key}:null;
     },
     readReconciliation(id){
-      const link=get('SELECT original_id,previous_receipt_id,notification_id,scheduled_material_json FROM assistant_reconciliation_deliveries WHERE delivery_id=?',uuid(id));
+      const link=get(`SELECT h.*, ${carriesScheduledCheckpointSql} AS carries_checkpoint
+        FROM assistant_reconciliation_deliveries h WHERE h.delivery_id=?`,uuid(id));
       if(!link)return null;
       const original=delivery(link.original_id), {receipt,released}=readRetiredWriter(original)??{};
       const successor=delivery(id);
@@ -3053,12 +3069,14 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if(event||original.scheduled||!original.native_started||material.review.sourceMarkerId!==original.delivery_id
           ||(source?source.request.review.pendingOwnerCheck.priorReceiptId!==material.review.previousReceiptId
             ||material.review.workspaceId!==source.localDraft?.workspaceId||material.review.runId!==source.localDraft.runId
-            ||!link.previous_receipt_id&&material.baseHead!==source.localDraft.baseHead
+            ||link.carries_checkpoint===1&&material.baseHead!==source.localDraft.baseHead
             :!ordinaryAnswerSource(original.delivery_id)))
           fail('ASSISTANT_INBOX_CONFLICT');
         validateAssistantScheduledMaterial(material,receipt.assistantId);
       }else if(!original.scheduled)fail('ASSISTANT_INBOX_CONFLICT');
-      return {retiredReconcile,...(material?{retiredScheduled:{...retiredReconcile,review:material.review},scheduledMaterial:material}:{}),...(event?{notificationId:uuid(link.notification_id)}:{}),...(link.previous_receipt_id?{previousReceiptId:uuid(link.previous_receipt_id)}:{})};
+      return {retiredReconcile,...(material?{retiredScheduled:{...retiredReconcile,review:material.review},scheduledMaterial:material,
+        carriesCheckpoint:link.carries_checkpoint===1}:{}),...(event?{notificationId:uuid(link.notification_id)}:{}),
+        ...(link.previous_receipt_id?{previousReceiptId:uuid(link.previous_receipt_id)}:{})};
     },
     // A subsequent period keeps the source anchor, but only the first period
     // can transfer its old file. Later periods use their own accepted WORK.
@@ -3117,11 +3135,19 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         const last=get(`SELECT d.delivery_id,d.state,d.external_receipt,h.previous_receipt_id,h.notification_id,h.scheduled_material_json FROM assistant_reconciliation_deliveries h
           JOIN assistant_inbox_deliveries d ON d.delivery_id=h.delivery_id WHERE h.original_id=? ORDER BY h.rowid DESC LIMIT 1`,id);
         const previous=previousReceiptId===null?'':uuid(previousReceiptId);
-        // Both ledgers must name the same confirmed immediately preceding
-        // outcome. A missing response cannot allocate another successor.
+        // A stopped restricted carry has no business receipt. The server may
+        // instead name its exact retirement; the local writer must be released
+        // and the frozen material (including the due slot) must be identical.
+        // Both kinds of receipt are consumed by the same unique journal edge.
         const deferred=last?.state==='not_accepted'&&last.external_receipt==='host:reconcile-not-admitted';
-        if(deferred?(last.previous_receipt_id!==previous||last.notification_id!==(ownerWake?.notificationId??null))
-          :last?(last.state!=='complete'||!previous||last.external_receipt?.split(':')[1]!==previous):Boolean(previous))return null;
+        const stopped=scheduledMaterial&&last?.state==='uncertain'&&!ownerWake
+          ?get(`SELECT receipt_id FROM assistant_retired_task_writers
+            WHERE delivery_id=? AND released=1 AND outcome_marker IS NULL AND read_only_settlement_receipt_id IS NULL`,last.delivery_id)
+          :null;
+        const resumeCarry=stopped?.receipt_id===previous&&last.notification_id===null
+          &&last.scheduled_material_json===JSON.stringify(scheduledMaterial);
+        if(!resumeCarry&&(deferred?(last.previous_receipt_id!==previous||last.notification_id!==(ownerWake?.notificationId??null))
+          :last?(last.state!=='complete'||!previous||last.external_receipt?.split(':')[1]!==previous):Boolean(previous)))return null;
         const task=get("SELECT revision FROM assistant_inbox_tasks WHERE source_key=? AND task_id=? AND state='accepted'",original.source_key,original.task_id);
         if(!task||!get("SELECT 1 FROM assistant_inbox_sources WHERE source_key=? AND state='active'",original.source_key))return null;
         if(deferred&&scheduledMaterial&&!isDeepStrictEqual(JSON.parse(last.scheduled_material_json),scheduledMaterial))return null;
@@ -3139,7 +3165,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if(wake)run('INSERT INTO assistant_inbox_delivery_events(delivery_id,event_key,event_ordinal) VALUES(?,?,0)',newId,wake.eventKey);
         run('INSERT INTO assistant_reconciliation_deliveries(delivery_id,original_id,previous_receipt_id,notification_id,scheduled_material_json) VALUES(?,?,?,?,?)',
           newId,id,previous,wake?.notificationId??null,scheduledMaterial?JSON.stringify(scheduledMaterial):null);
-        const version=scheduledMaterial?38:37;
+        const version=resumeCarry?40:scheduledMaterial?38:37;
         run('UPDATE assistant_inbox_meta SET version=? WHERE version<?',version,version);
         return {...this.readDelivery(newId),events:deliveryEvents(newId)};
       });
