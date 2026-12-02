@@ -1222,18 +1222,30 @@ export class ExtensionVisualBrowser {
         if (!this.#child) return visualStatus('error', 'session_closed');
         if (this.#manual) return this.#status('manual_control_active');
         await this.#send('authentication-start');
-        let result;
-        try {
-          result = await authenticateVisualBrowser({ store: this.store, definition: this.authentication, send: (op, input) => this.#send(op, input), active: () => { if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired'); } });
-        } catch (error) {
-          result = { state: 'manual_input_required', reason: ['authentication_setup_required', 'lease_expired'].includes(error.code) ? error.code : 'authentication_unknown' };
-        }
-        // Uncertain input retains the observation gate. Only verified success
-        // or an explicit human handoff can release this browser again.
-        this.#manual = result.state !== 'saved_unverified';
-        await this.#send('authentication-end', { success: !this.#manual });
-        this.#state = result.state;
-        return visualStatus(result.state, result.reason, { sessionId: this.sessionId, hasStoredSession: this.#saved });
+        const authenticate = async () => {
+          let result;
+          try {
+            result = await authenticateVisualBrowser({ store: this.store, definition: this.authentication, send: (op, input) => this.#send(op, input), active: () => { if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired'); } });
+          } catch (error) {
+            result = { state: 'manual_input_required', reason: ['authentication_setup_required', 'lease_expired'].includes(error.code) ? error.code : 'authentication_unknown' };
+          }
+          // Uncertain input retains the observation gate. Only verified success
+          // or an explicit human handoff can release this browser again.
+          this.#manual = result.state !== 'saved_unverified';
+          await this.#send('authentication-end', { success: !this.#manual });
+          this.#state = result.state;
+          this.#setupReason = result.reason === 'none' ? undefined : result.reason;
+          return this.#status();
+        };
+        if (!this.authentication.steps.some(step => step.protectedPasswordPost)) return authenticate();
+        // The worker outlives a short MCP call. Reuse its existing authentication
+        // task slot so status/wait can follow slow navigation without opening a
+        // second attempt, and close joins the task before disposing the browser.
+        this.#state = 'preparing';
+        this.#authenticationTask = authenticate().catch(() => {
+          this.#manual = true; this.#state = 'manual_input_required'; this.#setupReason = 'authentication_unknown';
+        }).finally(() => { this.#authenticationTask = undefined; });
+        return this.#status();
       }
       if (operation === 'ready') return this.#manual ? this.#finishManual() : this.#status();
       if (operation === 'show-login') return this.#manual && this.#child ? this.#presentManualWindow() : this.#status();

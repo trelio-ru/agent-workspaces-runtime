@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import vm from 'node:vm';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { normalizeVisualAuthentication, normalizeVisualManualCompletion, installVisualAuthentication, visualAuthenticationFingerprint, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials, VISUAL_AUTHENTICATION_TRANSITIONS_API, VISUAL_AUTHENTICATION_COMPATIBILITY_API } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { ProtectedVisualStore, visualStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { deriveAgentSecretTotp } from '../host-runtime/scripts/trelio-workspace.mjs';
@@ -342,6 +343,46 @@ test('authentication transition cannot consume another secret before the origina
    }else await assert.rejects(run(),{code:'authentication_unknown'});
    assert.equal(fills,1);assert.equal(store.saved.attempt.state,'pending');
  }
+});
+
+test('a submitted password can finish loading within five minutes without extending input or replaying', async () => {
+  const origin = 'https://auth.example.test', source = recipe(origin);
+  Object.assign(source.steps[0], { documentPath: '/work/sign-in', protectedPasswordPost: true });
+  const def = normalizeVisualAuthentication(source, { origins: [origin] });
+  for (const readyAt of [90_000, 270_000, Infinity]) {
+    let clock = 0, fills = 0;
+    const store = memoryStore(def);
+    const run = () => authenticateVisualBrowser({
+      store, definition: def, active() {}, now: () => clock, wait: async elapsed => { clock += elapsed; },
+      send: async (operation, args) => {
+        if (operation === 'authentication-fill') {
+          assert.equal(args.stepId, 'password');
+          fills++;
+          return { state: 'submitted' };
+        }
+        assert.equal(operation, 'authentication-probe');
+        if (!fills) return { state: 'challenge', stepId: 'password', documentId: randomUUID() };
+        if (clock >= readyAt) return { state: 'success' };
+        // A late second factor cannot consume input during the password-only
+        // observation period, even when it is signed and recognizable.
+        if (clock > 30_000) return { state: 'challenge', stepId: 'totp', documentId: randomUUID() };
+        return { state: 'unknown' };
+      },
+    });
+    const result = await run();
+    assert.equal(fills, 1);
+    if (Number.isFinite(readyAt)) {
+      assert.deepEqual(result, { state: 'saved_unverified', reason: 'none' });
+      assert.equal(clock, readyAt);
+      assert.equal(store.saved.attempt.state, 'complete');
+    } else {
+      assert.deepEqual(result, { state: 'manual_input_required', reason: 'authentication_timeout' });
+      assert.equal(clock, 300_000);
+      assert.equal(store.saved.attempt.state, 'pending');
+      await assert.rejects(run(), { code: 'authentication_unknown' });
+      assert.equal(fills, 1);
+    }
+  }
 });
 
 test('credential management rejects value-bearing arguments before identity, state writes or worker creation', async () => {
@@ -730,7 +771,8 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
   })</script>`;
   // Model an alternate deployment using a native, separately pinned POST.
   const alternateForm = (action, method) => `<!doctype html><form id="alternate" action="${action}" method="${method}"><input type="text" name="login"><input name="password" type="password"><button type="submit">Sign in</button></form>`;
-  let submissions = 0, leaked = false, verified = false;
+  let submissions = 0, leaked = false, verified = false, unblockBoot;
+  const firstBoot = new Promise(resolve => { unblockBoot = resolve; });
   const listener = http.createServer(async (req, res) => {
     leaked ||= /SYNTHETIC_(?:LOGIN|PASSWORD)/u.test(req.url);
     if (['/work/login', '/work/session'].includes(req.url) && req.method === 'POST') {
@@ -739,6 +781,7 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
       const fields = new URLSearchParams(Buffer.concat(body).toString());
       verified = fields.get('login') === 'SYNTHETIC_LOGIN' && fields.get('password') === 'SYNTHETIC_PASSWORD';
       submissions++;
+      if (submissions === 1) await firstBoot;
       if (verified && req.url === '/work/session') res.writeHead(303, { location: mainPath }).end();
       else res.writeHead(verified ? 204 : 403).end();
       return;
@@ -774,9 +817,23 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     const open = () => new ExtensionVisualBrowser({ dependencies, store, authentication,
       policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin],
       presentation: 'hidden', lease: { deadlineAt: Date.now() + 70000 } });
+    const waitAuth = async () => {
+      const deadline = Date.now() + 15_000;
+      let state;
+      do {
+        state = await browser.call('status');
+        if (state.state !== 'preparing') return state;
+        await sleep(100);
+      } while (Date.now() < deadline);
+      assert.fail('native authentication did not settle');
+    };
+    const authenticate = async () => {
+      assert.equal((await browser.call('authenticate')).state, 'preparing');
+      return waitAuth();
+    };
     browser = open();
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}/test/authform.html` })));
-    assert.equal((await browser.call('authenticate')).reason, 'authentication_required');
+    assert.equal((await authenticate()).reason, 'authentication_required');
     assert.equal(submissions, 0);
     assert.equal(store.saved.attempt, null, 'a neighboring publication cannot spend the credential attempt');
     for (const invalid of ['method', 'target']) {
@@ -785,22 +842,28 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
       await browser.close(); browser = open();
       const observed = await browser.call('navigate', { url: `${origin}${alternatePath}?invalid=${invalid}` });
       assert.ok(nativeAuthenticationNavigationAllowed(observed), `${invalid}: ${observed.state}/${observed.reason}`);
-      assert.equal((await browser.call('authenticate')).reason, 'authentication_required');
+      assert.equal((await authenticate()).reason, 'authentication_required');
       assert.equal(store.saved.attempt, null, 'an unreviewed POST or a GET cannot spend the attempt');
     }
     await browser.close(); browser = open();
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?sysver=fixture` })));
-    const first = await browser.call('authenticate');
+    assert.equal((await browser.call('authenticate')).state, 'preparing');
+    // Both commands see the original in-flight attempt. A second authenticate
+    // cannot submit again and a screenshot cannot expose credential fields.
+    assert.equal((await browser.call('authenticate')).state, 'preparing');
+    assert.equal((await browser.call('screenshot')).state, 'preparing');
+    unblockBoot();
+    const first = await waitAuth();
     assert.equal(first.state, 'saved_unverified', first.reason);
     assert.equal(submissions, 1);
     assert.equal(verified, true);
     assert.equal(leaked, false);
     assert.equal((await browser.call('screenshot')).state, 'ready');
-    assert.equal((await browser.call('authenticate')).state, 'saved_unverified');
+    assert.equal((await authenticate()).state, 'saved_unverified');
     assert.equal(submissions, 1, 'a verified session needs no new password attempt');
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}/work/logout` })));
     assert.equal(verified, false);
-    const second = await browser.call('authenticate');
+    const second = await authenticate();
     assert.equal(second.state, 'saved_unverified', second.reason);
     assert.equal(submissions, 2);
     assert.equal(verified, true);
@@ -808,14 +871,15 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     assert.equal((await browser.call('screenshot')).state, 'ready');
     await browser.close(); browser = open();
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?stayDisabled` })));
-    assert.equal((await browser.call('authenticate')).reason, 'authentication_unknown');
+    assert.equal((await authenticate()).reason, 'authentication_unknown');
     assert.equal(submissions, 2, 'the host cannot force a disabled site button');
     assert.equal(store.saved.attempt.state, 'pending', 'input events keep the existing one-attempt fence');
     await browser.close(); browser = open();
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?sysver=fixture` })));
-    assert.equal((await browser.call('authenticate')).reason, 'authentication_unknown');
+    assert.equal((await authenticate()).reason, 'authentication_unknown');
     assert.equal(submissions, 2, 'a new browser cannot replay an unresolved attempt');
   } finally {
+    unblockBoot();
     try { await browser?.close(); } finally {
       await server.stop();
       await fs.rm(directory, { recursive: true, force: true });

@@ -1101,17 +1101,18 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
     const attempt = { id: crypto.randomUUID(), state: 'pending', steps: [] };
     credentials.attempt = attempt;
     await store.writeCredentials(credentials);
-    const requestedAt = now(), until = requestedAt + (method === 'email' ? 120_000 : 30_000);
+    const requestedAt = now(), inputUntil = requestedAt + (method === 'email' ? 120_000 : 30_000);
+    let observeUntil = inputUntil;
     if (method === 'email') {
       if (typeof prepareMail !== 'function') fail('invalid_input');
-      await prepareMail({ credentials, requestedAt, expiresAt: until });
+      await prepareMail({ credentials, requestedAt, expiresAt: inputUntil });
       // A human/site navigation during mailbox preparation revokes the old
       // challenge rather than resuming a password on a different document.
       active(); const fresh = await observe();
       if (fresh.state !== 'challenge' || fresh.stepId !== initial.stepId || fresh.documentId !== initial.documentId) fail('authentication_unknown');
     }
     let probe = initial;
-    while (now() < until) {
+    while (now() < observeUntil) {
       active();
       if (probe.state === 'success') {
         attempt.state = 'complete'; await store.writeCredentials(credentials);
@@ -1119,7 +1120,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
         return { state: 'saved_unverified', reason: 'none' };
       }
       const step = definition.steps.find(item => item.id === probe.stepId);
-      if (probe.state === 'challenge' && step && !attempt.steps.includes(step.id)) {
+      if (probe.state === 'challenge' && step && !attempt.steps.includes(step.id) && now() < inputUntil) {
         // Different signed layouts describe alternatives for the same initial
         // sign-in. A redirect or a rerender cannot spend another password
         // step after the first alternative has already dispatched.
@@ -1149,7 +1150,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
           if (key === 'emailOtp') {
             if (method !== 'email' || !requestMailCode) fail('authentication_required');
             values.emailOtp = await requestMailCode({ step, documentId: probe.documentId, credentials,
-              requestedAt, expiresAt: until, persist: () => store.writeCredentials(credentials) });
+              requestedAt, expiresAt: inputUntil, persist: () => store.writeCredentials(credentials) });
             // Mail arrival can outlive navigation. Re-probe the whole signed
             // challenge and exact document before consuming the code locally.
             active(); const fresh = await observe();
@@ -1170,12 +1171,18 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
         try { value = await send('authentication-fill', { stepId: step.id, documentId: probe.documentId, values, ...methodArguments }); }
         finally { for (const key of Object.keys(values)) values[key] = ''; }
         if (!exact(value, ['state']) || value.state !== 'submitted') fail('authentication_unknown');
+        // A web client may bootstrap its authenticated UI well after POST.
+        // Only a positively acknowledged path-bound password submission earns
+        // this extra observation time. Input and the browser lease keep their
+        // original deadlines, even if another signed challenge appears later.
+        if (step.protectedPasswordPost) observeUntil = now() + 5 * 60_000;
       }
-      await wait(200); active(); probe = await observe(attempt.steps.length > 0);
+      // Slow app startup needs no high-frequency DOM polling.
+      await wait(observeUntil === inputUntil ? 200 : 1_000); active(); probe = await observe(attempt.steps.length > 0);
       // Unknown after submission can be a normal redirect/SPA loading state.
       // Wait only within this attempt; never choose another field or method.
     }
-    return { state: 'manual_input_required', reason: 'authentication_unknown' };
+    return { state: 'manual_input_required', reason: observeUntil === inputUntil ? 'authentication_unknown' : 'authentication_timeout' };
   } finally {
     // The mail broker persists its structural outcome through this SAME
     // credentials object before we erase the in-memory secret strings. A late

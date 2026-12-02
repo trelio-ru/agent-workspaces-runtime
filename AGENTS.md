@@ -39,7 +39,9 @@ publication tooling также остаются вне этого публичн
 - Path-bound protected password forms may enable their own submit on input.
   Recheck the same button and POST destination while filling. Require native
   enablement before clicking, and keep the original attempt fence if it never
-  enables. See [visual authentication](docs/visual-browser.md).
+  enables. After an acknowledged submit, follow the same detached browser for
+  up to five minutes without extending its input deadline or lease. See
+  [visual authentication](docs/visual-browser.md).
 
 - Encrypted task description edits and direct comment writes project canonical
   mention nodes from the exact document entering the existing local bridge.
