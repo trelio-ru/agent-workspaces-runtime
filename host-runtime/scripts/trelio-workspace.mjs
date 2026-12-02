@@ -1978,15 +1978,23 @@ export const request = async (origin, token, pathname, options = {}) => {
   const requestDeadline = clock?.signal ?? AbortSignal.timeout(TRELIO_CALL_BUDGET_MS);
   const callerSignal = trelioCallSignal(fetchOptions.signal);
   fetchOptions.signal = callerSignal ? AbortSignal.any([callerSignal, requestDeadline]) : requestDeadline;
-  let requestSignal = fetchOptions.signal;
-  let response;
+  let prepared;
   try {
-    requestSignal.throwIfAborted();
+    fetchOptions.signal.throwIfAborted();
     const profile = currentWorkspaceExecutionProfile();
-    const prepared = profile
+    prepared = profile
       ? await profile.prepareRequest({ origin, token, pathname, options: fetchOptions, buildHeaders: buildBridgeRequestHeaders })
       : { url: new URL(pathname, origin + "/"), headers: buildBridgeRequestHeaders(token, fetchOptions.headers || {}), options: {} };
-    if (prepared.options?.signal) requestSignal = AbortSignal.any([requestSignal, prepared.options.signal]);
+  } catch (error) {
+    // Admission may refuse a closed pass before any HTTP request exists.
+    // Stop the transfer clock but preserve the exact refusal for the caller.
+    clock?.stop();
+    throw error;
+  }
+  const requestSignal = prepared.options?.signal
+    ? AbortSignal.any([fetchOptions.signal, prepared.options.signal]) : fetchOptions.signal;
+  let response;
+  try {
     const options = { ...fetchOptions, ...prepared.options, signal: requestSignal, headers: prepared.headers };
     if (clock && options.body) {
       options.body = trackBridgeUpload(options.body, options.headers, clock);
