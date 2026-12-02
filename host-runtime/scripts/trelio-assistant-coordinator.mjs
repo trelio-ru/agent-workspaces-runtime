@@ -3264,7 +3264,11 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
               ||!isDeepStrictEqual(current.retiredScheduled,calendarLink)||!isDeepStrictEqual(current.retiredReconcile,expectedPass.retiredReconcile)
               ||!samePass(await passHost.readActivePass())||!isDeepStrictEqual(inbox.readReconciliation(job.deliveryId),reconciliation)
               ||findSchedule(job.scope,job.taskId)?.nextRunAt!==calendarLink.dueAt)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
-            const ordinary=reconciliation.carriesCheckpoint&&inbox.ordinaryAnswerSource(calendar.review.sourceMarkerId);
+            // Verify the live source history before its first carry. A
+            // same-slot successor already has the exact frozen checkpoint
+            // proven at its predecessor's native start. The calendar turn
+            // itself can move the source outside the first-carry read window.
+            const ordinary=!reconciliation.previousReceiptId&&inbox.ordinaryAnswerSource(calendar.review.sourceMarkerId);
             if(ordinary){
               const {receipt}=inbox.readRetiredTaskWriter(calendar.review.sourceMarkerId);
               const {sourceTurnId,workspaceId,runId,checkpointId,draftHead}=calendar.review;

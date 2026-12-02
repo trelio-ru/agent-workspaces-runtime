@@ -5843,6 +5843,9 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
     assert.deepEqual(options.scheduledCheckpoint.ordinaryDraft,draft);
     observations++;
     if(changedHistory&&observations===3)return {state:'checkpoint_observed',material:{...material,sourceTurnId:randomUUID()}};
+    // The calendar turn and its inspection now follow the original answer.
+    // The first-carry reader can no longer find that answer in its own window.
+    if(interruptedCalendar&&starts>0)return {state:'uncertain'};
     return {state:'checkpoint_observed',material};
   };
   client.beginTaskPass=async input=>{
@@ -5946,6 +5949,7 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
       assert.equal((await coordinator.workOnce()).state,'completed');
       assert.equal(claims,2);
       assert.equal(starts,2);
+      assert.equal(observations,3,'the same-slot successor uses the checkpoint already checked before the original start');
       assert.equal(inbox.readDelivery(freshDelivery).state,'complete');
       assert.equal(inbox.readDelivery(deliveryId).state,'uncertain');
       assert.equal(inbox.readDelivery(current.deliveryId).state,'uncertain');

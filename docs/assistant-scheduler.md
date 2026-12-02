@@ -159,9 +159,11 @@ and Secret fill require ordinary task authority.
 The old external action stays fenced. If the restricted calendar writer
 stops, its own verified retirement releases the device. Native admission may
 select that exact receipt for the same outstanding slot. The new restricted
-writer uses its own Run and the same frozen checkpoint or the prior accepted
-material. The interrupted drafts and all prior effects remain attached to
-their own passes. An already completed slot cannot admit another writer.
+writer uses its own Run and the same frozen checkpoint verified before the
+preceding writer started, or the prior accepted material. Only the first
+carry needs the original answer in the latest native history. The interrupted
+drafts and all prior effects remain attached to their own passes. An already
+completed slot cannot admit another writer.
 
 The private native history reader can distinguish an interrupted reconciliation
 that only read the task and opened its exact, independently selected Run. It

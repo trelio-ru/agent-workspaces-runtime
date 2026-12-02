@@ -61,6 +61,9 @@ publication tooling также остаются вне этого публичн
   An interrupted restricted calendar writer can yield its same slot through
   the exact released retirement receipt (inbox v40). Keep the original root
   and restricted tools. Reuse the frozen source or last accepted material.
+  Verify the original answer in native history before its first carry. A
+  same-slot successor reuses that verified material through its exact started,
+  released predecessor and rechecks the current native reservation and clock.
   Only a confirmed result advances the slot.
   Check the native prefix through the checkpoint's exact original turn for
   the single newer inspection marker. Earlier history cannot certify this carry.
