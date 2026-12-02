@@ -1,5 +1,13 @@
 // Generated portable Trelio response contract. Do not edit by hand.
 import { AGENT_SKILL_GUIDES_FILE } from "./trelio-agent-skill-budget.mjs";
+const AGENT_SKILL_CAPTCHA_INSTRUCTIONS = [
+    "When CAPTCHA appears in any current or future Agent Skill, call request_user_approval with the exact current skillId and action=captcha.solve, even if the skill's signed instructions never mention CAPTCHA.",
+    "For CAPTCHA in a plain browser outside a skill, call the same tool with action=captcha.solve and a fresh browser:<UUIDv4> (lowercase) as skillId. Keep the reference associated with this exact browser session, tab, challenge origin and challenge in the current client context. Never reuse it for another challenge or send browser identifiers or site data in the request.",
+    "Proceed only after the response has type=user_approval, decision=approved, approved=true and the same skillId/action. Stay in the same skill, account, provider flow and session, or verify the original browser session, tab, origin and challenge before proceeding. Solve only the standard controls presented by the current site. Do not ask the user again or switch to another search, provider or skill merely because CAPTCHA appeared.",
+    "This approval covers CAPTCHA solving only, never login, sending, payment or another mutation. Never put CAPTCHA images or text, URLs, cookies or tokens in the approval exchange; never use a third-party solver or bypass the site's protection.",
+    "If approval is declined or unavailable, use ordinary manual handoff in the original surface. Discard the browser approval if its context changes or cannot be verified. Independent browser or tool permissions still apply. If the outcome is unknown, use read-back in the original surface before any further action; never replay or switch providers automatically.",
+].join(" ");
+const AGENT_SKILL_BROWSER_INPUT_INSTRUCTIONS = "Browser skills with type-text: read authorized work text from the source window. Focus the destination field in the selected skill and account. Within the skill's input limit, pass the entire text, preserving line breaks, in one type-text call with the fresh frameId and the declared text parameter. Use protected input for passwords, codes and other secrets. Verify the inserted text before a separately authorized send or save.";
 import { createHash } from "node:crypto";
 export const MCP_RESPONSE_PROJECTION_VERSION = 4;
 /**
@@ -1126,6 +1134,12 @@ const projectCancelledWorkspaceRun = (payload) => {
         },
     };
 };
+// Common guidance is a model-facing layer. Keep it independent of the signed
+// provider Markdown, including for skill reads hydrated on the local host.
+// The browser rule is conditional in the text because private releases may
+// have opaque capability metadata. The rule cannot enable a missing command.
+const skillPlatformInstructions = [AGENT_SKILL_CAPTCHA_INSTRUCTIONS, AGENT_SKILL_BROWSER_INPUT_INSTRUCTIONS].join("\n\n");
+const skillPlatformInstructionsKey = createHash("sha256").update(skillPlatformInstructions).digest("hex");
 const projectAgentSkillDetail = (payload, args) => {
     const skill = record(payload.skill);
     if (!skill || typeof skill.id !== "string" || own(payload, "deferredData"))
@@ -1147,7 +1161,10 @@ const projectAgentSkillDetail = (payload, args) => {
     const personalKey = personalRules
         ? `:${String(personalRules.memberId)}:${String(personalRules.revisionId ?? "empty")}`
         : "";
-    const instructionKey = `agent-skill:${String(payload.companySlug ?? args.companySlug ?? "unknown")}:${String(payload.projectSlug ?? args.projectSlug ?? "company")}:${skill.id}:${releaseIdentity}${personalKey}`;
+    // Platform policy is independent from immutable provider Markdown. Its digest
+    // invalidates warm reads when the common guidance changes, without a new
+    // provider signature, release or device consent.
+    const instructionKey = `agent-skill:${String(payload.companySlug ?? args.companySlug ?? "unknown")}:${String(payload.projectSlug ?? args.projectSlug ?? "company")}:${skill.id}:${releaseIdentity}${personalKey}:platform:${skillPlatformInstructionsKey}`;
     const requested = new Set(stringArray(args.sections).filter((section) => (MCP_AGENT_SKILL_SECTION_NAMES.includes(section))));
     const available = [
         ...(own(skill, "instructionsMarkdown") ? ["instructions"] : []),
@@ -1179,6 +1196,7 @@ const projectAgentSkillDetail = (payload, args) => {
     if (requested.has("instructions") && !reuseInstructions) {
         projectedSkill = {
             ...projectedSkill, instructionsMarkdown,
+            platformInstructions: skillPlatformInstructions,
             ...(personalRules && typeof personalRules.instructionsMarkdown === "string"
                 && personalRules.instructionsMarkdown.trim() ? { personalRules } : {}),
         };
@@ -1683,7 +1701,7 @@ const withSkillRuntimeOnboarding = (payload) => {
                         listArguments: ["account", "list"],
                         instruction: managed
                             ? "Use the managed account inventory and owner-approved setup route. Select a bound account before provider commands, including legacy guides."
-                            : "Before the first provider command in this scope (including legacy guides), list local accounts unless the exact bound account is already confirmed. Use the explicit choice, default or sole bound account. Ask on ambiguity. Create or bind with user authority. A failed list or transport timeout proves no account state.",
+                            : "Before the first provider command in this scope (including legacy guides), list local accounts unless the exact binding is confirmed. Follow accountSelection, or read bound/default on older hosts. Honor the explicit account choice ahead of defaults. When a binding is required and missing, offer the saved account or continue without the skill. Verify a named source company’s binding with bound=true in that scope. Bind the exact choice using the list revision; verify provider readiness. Ask on ambiguity. A failed list or transport timeout proves no account state.",
                     } } : {}),
             },
         },

@@ -836,6 +836,8 @@ publication tooling также остаются вне этого публичн
   Copy/paste uses an explicit rendered selection and fresh frame in the same
   worker. One-use RAM only, no ambient clipboard or copied text in receipts.
   [Workflow](docs/visual-browser.md#как-перенести-выделенный-текст).
+  Cross-window work text uses one declared type-text call with the destination
+  frame. Keep common skill guidance in the generated MCP projection.
   Signed semantic controls/field comparisons pin exact owner policy before IO;
   compare business intent privately, return enums only, preserve auth/manual gates.
   Managed visual/persistent profiles disable Chromium sign-in with both current

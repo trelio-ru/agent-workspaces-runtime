@@ -298,6 +298,7 @@ test("local skill detail loads authority sections lazily and reuses only an exac
   const baseArgs = { companySlug: "demo", projectSlug: "mobile", skillId: "provider-skill" };
   const summary = JSON.parse(compactLocalNativeMcpResult("get_agent_skill", envelope, baseArgs).content[0].text);
   assert.equal(summary.skill.instructionsMarkdown, undefined);
+  assert.equal(summary.skill.platformInstructions, undefined);
   assert.equal(summary.skill.personalRules, undefined);
   assert.equal(summary.runtimeExecution, undefined);
   assert.deepEqual(summary.deferredData.sections, ["instructions", "connection", "execution", "publication"]);
@@ -306,6 +307,7 @@ test("local skill detail loads authority sections lazily and reuses only an exac
   const selectedArgs = { ...baseArgs, sections: ["instructions", "execution"] };
   const selected = JSON.parse(compactLocalNativeMcpResult("get_agent_skill", envelope, selectedArgs).content[0].text);
   assert.equal(selected.skill.instructionsMarkdown, payload.skill.instructionsMarkdown);
+  assert.match(selected.skill.platformInstructions, /source window.*in one type-text call.*fresh frameId/u);
   assert.deepEqual(selected.skill.personalRules, payload.skill.personalRules);
   assert.deepEqual(selected.runtimeExecution.localAction, payload.runtimeExecution.localAction);
   assert.equal(selected.runtimeExecution.command, undefined);
@@ -319,6 +321,7 @@ test("local skill detail loads authority sections lazily and reuses only an exac
     knownInstructionKey: summary.skill.instructionKey,
   }).content[0].text);
   assert.equal(reused.skill.instructionsMarkdown, undefined);
+  assert.equal(reused.skill.platformInstructions, undefined);
   assert.equal(reused.skill.personalRules, undefined);
   // Local hydration delivers the same separate personal layer; changing it or
   // clearing it invalidates reuse without modifying the signed base Markdown.
@@ -598,7 +601,15 @@ test("local skill guard measures complete hydrated and final text-compatible env
 test("Antigravity local continuation sizes the final text before rejecting a near-limit skill", async () => {
   const nativeTool = "get_agent_skill";
   const args = { sections: ["instructions"] };
-  const structuredContent = { companySlug: "sample", skill: { id: "synthetic", instructionsMarkdown: "я".repeat(19700) } };
+  const sampleText = "я".repeat(18000);
+  const structuredContent = { companySlug: "sample", skill: { id: "synthetic", instructionsMarkdown: sampleText } };
+  // Measure the fixed metadata in the single-copy fallback. A tiny sample
+  // fits in the duplicate envelope and would measure a different shape.
+  const sample = { structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] };
+  const sampleResult = compactLocalNativeMcpResult(nativeTool, sample, args, true);
+  assert.equal(sampleResult.structuredContent, undefined);
+  const metadataBytes = Buffer.byteLength(JSON.stringify(sampleResult)) - Buffer.byteLength(sampleText);
+  structuredContent.skill.instructionsMarkdown = "я".repeat(Math.floor((40000 - metadataBytes) / 2));
   const original = { structuredContent, content: [{ type: "text", text: JSON.stringify(structuredContent) }] };
   assert.equal(compactLocalNativeMcpResult(nativeTool, original, args).isError, true);
   const reply = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/call",
@@ -608,6 +619,7 @@ test("Antigravity local continuation sizes the final text before rejecting a nea
   });
   assert.equal(reply.result.isError, undefined);
   assert.equal(reply.result.structuredContent, undefined);
-  assert.ok(Buffer.byteLength(JSON.stringify(reply.result)) <= 40000);
+  const finalBytes = Buffer.byteLength(JSON.stringify(reply.result));
+  assert.ok(finalBytes >= 39999 && finalBytes <= 40000);
   assert.equal(JSON.parse(reply.result.content[0].text).skill.instructionsMarkdown, structuredContent.skill.instructionsMarkdown);
 });
