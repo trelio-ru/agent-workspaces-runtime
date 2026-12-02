@@ -162,6 +162,27 @@ test('signed authentication recipe pins exact origins and rejects unknown instru
   assert.notEqual(visualAuthenticationFingerprint(def), visualAuthenticationFingerprint(changed));
 });
 
+test('signed document-bound password recipes pin the publication independently of the origin', async () => {
+  const origin = 'https://auth.example.test', base = recipe(origin);
+  const step = { ...base.steps[0], documentPath: '/production/authform.html', protectedPasswordPost: true };
+  const make = (change = {}) => normalizeVisualAuthentication({ steps: [{ ...step, ...change }],
+    success: [{ origin, selector: '#account', documentPath: '/production/mainform.html' }] }, { origins: [origin] });
+  const production = make(), testBase = make({ documentPath: '/test/authform.html' });
+  const store = memoryStore(production);
+  assert.equal(await hasVisualAuthenticationCredentials(store, production), true);
+  await assert.rejects(hasVisualAuthenticationCredentials(store, testBase), { code: 'authentication_setup_required' });
+  const differentPost = make({ postActionPath: '/production/session' });
+  await assert.rejects(hasVisualAuthenticationCredentials(store, differentPost), { code: 'authentication_setup_required' });
+  for (const change of [{ documentPath: '/production/%2fauthform.html' }, { documentPath: '/a/../authform.html' },
+    { documentPath: '/login?secret=' }, { documentPath: '//elsewhere.example.test/login' },
+    { documentPath: undefined }, { protectedPasswordPost: false }, { submit: null },
+    { postActionPath: '//elsewhere.example.test/login' },
+    { postActionPath: '/production/session?query=private' },
+    { protectedPasswordPost: undefined, postActionPath: '/production/session' },
+    { fields: { ...step.fields, totp: '#code' } }])
+    assert.throws(() => make(change), { code: 'invalid_input' });
+});
+
 test('TOTP reuses the existing private generator and RFC vectors, not a seed delivered to the browser', () => {
   assert.equal(deriveAgentSecretTotp(seed, 59000), '287082');
   assert.equal(deriveAgentSecretTotp(`otpauth://totp/Fixture?secret=${seed}&digits=8`, 59000), '94287082');
@@ -685,6 +706,106 @@ test('detached authentication uses the same account vault, pins the recipe and e
   }
 });
 
+
+test('native document-bound login verifies two forms, rejects sibling paths and starts a fresh attempt after logout', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 90000,
+}, async t => {
+  const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-document-auth-')));
+  const authPath = '/work/authform.html', alternatePath = '/work/sign-in', mainPath = '/work/mainform.html';
+  const emptyForm = '<!doctype html><form id="login-form" action=""><input id="login" name="login" autocomplete="username"><input id="password" name="password" type="password" autocomplete="current-password"><button id="submit">Sign in</button></form>';
+  // Model the provider's actual client-side handler on an independent
+  // disposable site. The native fallback would use GET without the guard.
+  const client = `<script>document.getElementById('login-form').addEventListener('submit',async event=>{
+    event.preventDefault();const form=event.currentTarget;if(form.method!=='post')return;
+    const verified=await fetch('/work/login',{method:'POST',body:new URLSearchParams(new FormData(form))});
+    if(verified.ok)location.assign('${mainPath}');
+  })</script>`;
+  // Model an alternate deployment using a native, separately pinned POST.
+  const alternateForm = (action, method) => `<!doctype html><form id="alternate" action="${action}" method="${method}"><input type="text" name="login"><input name="password" type="password"><button type="submit">Sign in</button></form>`;
+  let submissions = 0, leaked = false, verified = false;
+  const listener = http.createServer(async (req, res) => {
+    leaked ||= /SYNTHETIC_(?:LOGIN|PASSWORD)/u.test(req.url);
+    if (['/work/login', '/work/session'].includes(req.url) && req.method === 'POST') {
+      const body = [];
+      for await (const chunk of req) body.push(chunk);
+      const fields = new URLSearchParams(Buffer.concat(body).toString());
+      verified = fields.get('login') === 'SYNTHETIC_LOGIN' && fields.get('password') === 'SYNTHETIC_PASSWORD';
+      submissions++;
+      if (verified && req.url === '/work/session') res.writeHead(303, { location: mainPath }).end();
+      else res.writeHead(verified ? 204 : 403).end();
+      return;
+    }
+    if (req.url === '/work/logout') {
+      verified = false;
+      res.writeHead(303, { location: alternatePath }).end();
+      return;
+    }
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (req.url === mainPath && verified) res.end('<!doctype html><h1 id="account">Ready</h1>');
+    else if (req.url === alternatePath) res.end(alternateForm('/work/session', 'post'));
+    else if (req.url === `${alternatePath}?invalid=method`) res.end(alternateForm('/work/session', 'get'));
+    else if (req.url === `${alternatePath}?invalid=target`) res.end(alternateForm('/work/session?unreviewed', 'post'));
+    else res.end(emptyForm + client);
+  });
+  const server = ownFixtureHttpServer(listener, t.signal);
+  let browser;
+  try {
+    await server.listen();
+    const origin = `http://127.0.0.1:${listener.address().port}`;
+    const authentication = normalizeVisualAuthentication({
+      steps: [{ id: 'login', origin, documentPath: authPath, protectedPasswordPost: true, challenge: '#login-form',
+        fields: { login: '#login', password: '#password' }, submit: '#submit' }, {
+        id: 'alternate', origin, documentPath: alternatePath, postActionPath: '/work/session',
+        protectedPasswordPost: true, challenge: '#alternate',
+        fields: { login: '#alternate input[type="text"]', password: '#alternate input[type="password"]' },
+        submit: '#alternate button[type="submit"]',
+      }],
+      success: [{ origin, documentPath: mainPath, selector: '#account' }],
+    }, { origins: [origin], fixtureOnly: true });
+    const store = memoryStore(authentication); store.directory = directory;
+    const open = () => new ExtensionVisualBrowser({ dependencies, store, authentication,
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin],
+      presentation: 'hidden', lease: { deadlineAt: Date.now() + 70000 } });
+    browser = open();
+    assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}/test/authform.html` })));
+    assert.equal((await browser.call('authenticate')).reason, 'authentication_required');
+    assert.equal(submissions, 0);
+    assert.equal(store.saved.attempt, null, 'a neighboring publication cannot spend the credential attempt');
+    for (const invalid of ['method', 'target']) {
+      // Start each negative case from a blank worker. An unrecognized live
+      // password page deliberately retains its own protected navigation gate.
+      await browser.close(); browser = open();
+      const observed = await browser.call('navigate', { url: `${origin}${alternatePath}?invalid=${invalid}` });
+      assert.ok(nativeAuthenticationNavigationAllowed(observed), `${invalid}: ${observed.state}/${observed.reason}`);
+      assert.equal((await browser.call('authenticate')).reason, 'authentication_required');
+      assert.equal(store.saved.attempt, null, 'an unreviewed POST or a GET cannot spend the attempt');
+    }
+    await browser.close(); browser = open();
+    assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?sysver=fixture` })));
+    const first = await browser.call('authenticate');
+    assert.equal(first.state, 'saved_unverified', first.reason);
+    assert.equal(submissions, 1);
+    assert.equal(verified, true);
+    assert.equal(leaked, false);
+    assert.equal((await browser.call('screenshot')).state, 'ready');
+    assert.equal((await browser.call('authenticate')).state, 'saved_unverified');
+    assert.equal(submissions, 1, 'a verified session needs no new password attempt');
+    assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}/work/logout` })));
+    assert.equal(verified, false);
+    const second = await browser.call('authenticate');
+    assert.equal(second.state, 'saved_unverified', second.reason);
+    assert.equal(submissions, 2);
+    assert.equal(verified, true);
+    assert.equal(leaked, false);
+    assert.equal((await browser.call('screenshot')).state, 'ready');
+  } finally {
+    try { await browser?.close(); } finally {
+      await server.stop();
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  }
+});
 
 test('manual completion accepts only bounded signed exact-origin conditions before identity/storage I/O', async () => {
   const origin = 'https://app.example.test';
