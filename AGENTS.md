@@ -39,6 +39,7 @@ publication tooling также остаются вне этого публичн
 
 - [Claude Desktop Code Local navigation](docs/agent-workspace-runtime.md#claude-desktop-local-navigation) uses the private native tab record and a server-confirmed locator; engine IDs never substitute for Desktop tabs.
 - [Browser confirmation](docs/agent-workspace-runtime.md#codex-connection-wizard) opens after verified interactive setup. Recheck the exact local folder after registration and browser confirmation. Late service Git recovery uses the existing planner and CAS for `.gitignore` only. Native approval and folder registration remain independent.
+  Manual Codex binding refusals must direct the user to same-folder diagnostics and the existing folder plan when the binding is missing.
   The wizard shows the browser action until confirmation succeeds. Link additional
   browser profiles from Trelio’s «Работа с агентом» section.
   The opener reports preparation. An exact native chat checks one App receipt;

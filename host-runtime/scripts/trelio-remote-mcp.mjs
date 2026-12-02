@@ -6275,6 +6275,7 @@ const handleToolCallWithoutSkillHints = async (
     multiToolSkillOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
+    confirmCodexFolderBrowser = confirmManualCodexBrowser,
     confirmHarnessBrowser = null,
     proposalOperation = handleTrelioLocalProposalOperation,
     proposalProviderSelectionRecorder = null,
@@ -6627,7 +6628,7 @@ const handleToolCallWithoutSkillHints = async (
       try {
         const { companySlug, projectSlug, folderPath } = folderOnboarding;
         if (registerMultiToolFolder) return buildTextResult(await confirmMultiToolBrowser(origin, { companySlug, projectSlug, folderPath }, { signal }));
-        if (registerFolder) return buildTextResult(await confirmManualCodexBrowser(origin, { companySlug, folderPath }, { signal }));
+        if (registerFolder) return buildTextResult(await confirmCodexFolderBrowser(origin, { companySlug, folderPath }, { signal }));
         if (clientKind === "deepseek-harness" && confirmHarnessBrowser) {
           return buildTextResult(await confirmHarnessBrowser(companySlug, signal));
         }
@@ -6636,6 +6637,15 @@ const handleToolCallWithoutSkillHints = async (
       } catch (error) {
         if (registerMultiToolFolder && error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
         const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "DESKTOP_BROWSER_CONFIRMATION_FAILED";
+        if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_UNCONFIRMED") {
+          // Manual setup checks the binding before registration and again after the
+          // browser exchange. Route this refusal back to local folder diagnostics.
+          throw new RemoteMcpHostError(code,
+            "Не удалось подтвердить привязку выбранной рабочей папки к указанной компании. "
+            + "Проверьте эту же папку через diagnose_trelio_installation с intent=diagnostics. "
+            + "Если диагностика вернёт TRELIO_FOLDER_ONBOARDING_BINDING_REQUIRED, "
+            + "завершите настройку папки через intent=folder_onboarding и повторите исходный вызов.");
+        }
         throw new RemoteMcpHostError(code, "Привязка браузера не завершена. Попросите открыть страницу привязки заново в этом приложении.");
       }
     }

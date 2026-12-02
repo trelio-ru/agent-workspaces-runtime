@@ -9,6 +9,7 @@ import { inspectCodexLaunchFolder, synchronizeDesktopLaunchFolder, codexLaunchFo
 import { createHash, randomUUID } from "node:crypto";
 import { findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { prepareTrelioFolderDiagnostic } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
+import { handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
 const managed = line => `<!-- trelio-agent-workspaces:start -->\n## Trelio\n${line}\n<!-- trelio-agent-workspaces:end -->\n`;
 const canonical = managed("Папка привязана к компании «Company A» (`company-a`). Это контекст работы, а не привязка Git-репозитория.");
@@ -610,7 +611,9 @@ test("manual Codex setup verifies the exact managed folder before opening browse
   const fixture = await wizardFixture(t, true);
   const folderPath = path.join(fixture.root, "manual-setup");
   const child = path.join(folderPath, "nested");
+  const unbound = path.join(fixture.root, "unbound");
   await fs.mkdir(child, { recursive: true });
+  await fs.mkdir(unbound);
   const instructions = path.join(folderPath, "AGENTS.md");
   await fs.writeFile(instructions, canonical);
   const input = { companySlug: "company-a", folderPath };
@@ -624,9 +627,29 @@ test("manual Codex setup verifies the exact managed folder before opening browse
       return { connected: true };
     },
   };
-  await assert.rejects(confirmManualCodexBrowser(fixture.origin, { ...input, folderPath: child }, dependencies), /BINDING_UNCONFIRMED/u);
+  const call = (selectedFolder) => handleToolCall(fixture.origin, "diagnose_trelio_installation", {
+    clientKind: "codex", intent: "onboarding",
+    folderOnboarding: { ...input, folderPath: selectedFolder, confirmBrowser: true },
+  }, {
+    codexFolderSetupClient: true,
+    confirmCodexFolderBrowser: (origin, scope) => confirmManualCodexBrowser(origin, scope, dependencies),
+  });
+  for (const selectedFolder of [unbound, child]) {
+    // Neither a missing binding nor a parent binding confirms the selected folder.
+    // Recovery must keep the original path private and skip the browser challenge.
+    await assert.rejects(call(selectedFolder), error => {
+      assert.equal(error.code, "CODEX_CONNECTION_BINDING_UNCONFIRMED");
+      assert.match(error.message, /рабочей папки.*intent=diagnostics.*intent=folder_onboarding/u);
+      assert.doesNotMatch(error.message, /открыть страницу привязки/u);
+      assert.ok(!error.message.includes(selectedFolder));
+      return true;
+    });
+  }
+  const diagnosis = await prepareTrelioFolderDiagnostic({ folderPath: unbound }, "codex");
+  assert.equal(diagnosis.reasonCode, "TRELIO_FOLDER_ONBOARDING_BINDING_REQUIRED");
   assert.equal(fixture.puts, 0);
-  assert.deepEqual(await confirmManualCodexBrowser(fixture.origin, input, dependencies), { connected: true });
+  assert.equal(confirmations, 0);
+  assert.deepEqual(JSON.parse((await call(folderPath)).content[0].text), { connected: true });
   assert.equal(confirmations, 1);
   assert.equal(await fs.readFile(instructions, "utf8"), canonical);
 });
