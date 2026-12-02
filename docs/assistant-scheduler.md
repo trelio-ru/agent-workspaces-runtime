@@ -132,6 +132,14 @@ pass may release its own writer while both attempts keep their fences. Other
 tasks on the device continue. Only authoritative settlement of the original
 operation can remove its fence.
 
+The native reader can project provider attempts from one stopped task turn
+selected by its recorded delivery and turn ID. It uses the full App Server
+record. Signed read receipts identify reads. An unconfirmed skill call retains
+its skill ID, and managed browser calls retain their HTTPS origins. The
+projection contains neither browser paths nor provider arguments. An
+unrecognized executor leaves the projection unavailable. This observation
+changes no pass profile and supplies no settlement or send authority.
+
 If an owner-answer turn checkpointed its own WORK in a fresh or resumed
 canonical Run before stopping, a due calendar check can use that material.
 A lost checkpoint reply is recoverable from the exact committed server

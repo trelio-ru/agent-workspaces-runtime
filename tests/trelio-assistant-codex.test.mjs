@@ -12,13 +12,67 @@ import { assistantInterruptedReconciliationRead, assistantReconciliationPrompt }
 import { ASSISTANT_WORKSPACE_ACCEPTED_TOOLS, ASSISTANT_WORKSPACE_DRAFT_TOOLS,
   ASSISTANT_NAMED_ARCHIVE_RECOVERY_TOOLS, assistantRetiredOutcomeCompletion } from '../host-runtime/scripts/trelio-assistant-inbox.mjs';
 import { assistantInterruptedTaskCheckpoint, matchesAssistantPortableFinishTurn, assistantInterruptedLocalDraft,
-  runAssistantTurn,readAssistantCodexWriterReleased,withAssistantCodexWriter,inspectRetiredAcceptedOutcome } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
+  runAssistantTurn,readAssistantCodexWriterReleased,withAssistantCodexWriter,inspectRetiredAcceptedOutcome,
+  inspectRetiredTaskProviderEffects } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
 import { bindAssistantTaskSkillArtifact, bindAssistantTaskSkillRead, reviewedAssistantHistoricalSkillRead } from '../host-runtime/scripts/trelio-skill-secret-setup.mjs';
 import { assistantSkillGuidePage, projectAssistantSkillGuideResult } from '../host-runtime/scripts/trelio-workspace.mjs';
 const runAssistantCodexPass=(input,options)=>runNativePass(input,{readWorkflow:async()=>'Synthetic admitted workflow',...options});
 
 const execution = {modelId:'gpt-6.1-sol',effortLevel:'high',revision:1};
 const taskContext = { assistantId:randomUUID(),companyId:randomUUID(),taskId:randomUUID() };
+
+test('a stopped task keeps its attempted provider and browser scopes independently',async()=>{
+  const threadId=randomUUID(),deliveryId=randomUUID(),sourceTurnId=randomUUID();
+  const taskPass={companyId:taskContext.companyId,taskId:taskContext.taskId,passId:randomUUID()};
+  const options={taskPass,assistantId:taskContext.assistantId,sourceTurnId};
+  const call=(tool,args,result,status='completed')=>({type:'mcpToolCall',server:'trelio-assistant',tool,status,
+    arguments:{taskPass,...args},...(result?{result:{structuredContent:result}}:{})});
+  const operation=(operation,parameters,result,status)=>call('continue_assistant_workspace_action',
+    {schemaVersion:1,operation,parameters},result,status);
+  const skill={companyId:taskContext.companyId,skillId:'telegram-mtproto',releaseId:randomUUID(),
+    arguments:['export','--chat','-1000000000123']};
+  const stdout=JSON.stringify({ok:true,messageCount:0});
+  const taskSkillRead=bindAssistantTaskSkillRead({schemaVersion:1,releaseId:skill.releaseId,packageSha256:'c'.repeat(64),
+    outputSha256:createHash('sha256').update(stdout).digest('hex')},{scope:taskPass,parameters:skill,stdout});
+  const observation={sessionId:randomUUID(),frameId:randomUUID(),siteOrigin:'https://chat.example.invalid',
+    targetOrigin:'https://login.example.invalid'};
+  const turn={id:sourceTurnId,status:'interrupted',items:[{type:'userMessage',content:[{type:'text',
+    text:assistantNativePrompt(deliveryId,assistantWorkStateContext({...taskContext,scheduled:true}),{})}]},
+  call('get_task',{}),operation('checkpoint',{}),
+  call('use_assistant_browser',{siteOrigin:'https://chat.example.invalid',command:{operation:'navigate'}}),
+  operation('secret_browser_fill',{grantId:randomUUID(),observation},null,'failed'),
+  {...call('use_assistant_workspace_files',{},null,'failed'),arguments:{command:{action:'read'}}},
+  operation('skill_run',skill,{operation:'skill_run',schemaVersion:1,stdout,taskSkillRead})]};
+  const expected={sourceTurnId,skills:[],browserOrigins:['https://chat.example.invalid','https://login.example.invalid']};
+  const inspect=value=>inspectRetiredTaskProviderEffects(value,deliveryId,options);
+  assert.deepEqual(inspect(turn),expected);
+
+  // An absent provider reply is enough to retain that provider scope; it is
+  // never treated as proof the send failed. Unknown executors cover no scope.
+  const send=operation('skill_run',{...skill,arguments:['send','--confirm']},null,'inProgress');
+  assert.deepEqual(inspect({...turn,items:[...turn.items,send]}),{...expected,skills:['telegram-mtproto']});
+  const unbound=structuredClone(turn);
+  delete unbound.items.at(-1).result.structuredContent.taskSkillRead;
+  assert.deepEqual(inspect(unbound),{...expected,skills:['telegram-mtproto']});
+  for(const item of [{type:'commandExecution',status:'completed'},call('call_remote_agent_skill_tool',{}),
+    call('use_assistant_browser',{siteOrigin:'http://invalid.example'})]){
+    assert.equal(inspect({...turn,items:[...turn.items,item]}),null);
+  }
+  assert.equal(inspect({...turn,id:randomUUID()}),null);
+  const wrongPass=structuredClone(turn);
+  wrongPass.items.at(-1).arguments.taskPass.passId=randomUUID();
+  assert.equal(inspect(wrongPass),null);
+
+  const later={id:randomUUID(),status:'completed',items:[{type:'userMessage',content:[{type:'text',text:'Later work'}]}]};
+  const read=(summary,full)=>readAssistantCodexDelivery(threadId,deliveryId,{executable:process.execPath,environment:{},
+    retiredProviderEffects:options,spawnProcess:nativeRpc(request=>({result:request.method==='thread/read'
+      ?{thread:{id:threadId,cwd:process.cwd()}}
+      :{data:request.params.itemsView==='summary'?summary:full,nextCursor:null}}))});
+  assert.deepEqual(await read([later,turn],[later,turn]),{state:'provider_effects_observed',effects:expected});
+  assert.deepEqual(await read([later,turn],[turn,later]),{state:'uncertain'});
+  const copiedMarker={...later,items:[turn.items[0]]};
+  assert.deepEqual(await read([copiedMarker,turn],[copiedMarker,turn]),{state:'uncertain'});
+});
 
 test('a retired scheduled task can confirm its own accepted Run with independently verified effects',async()=>{
   const deliveryId=randomUUID(),threadId=randomUUID(),retirementReceiptId=randomUUID();

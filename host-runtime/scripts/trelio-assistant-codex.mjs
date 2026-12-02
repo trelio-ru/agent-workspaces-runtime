@@ -20,6 +20,7 @@ import { ASSISTANT_RECONCILE_TASK_TOOLS, ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOL
 import { ASSISTANT_PINNED_AUTHORITY_FILES, parseAssistantRunFileCommand, validateWorkspaceFileLocator } from './trelio-workspace-files.mjs';
 import { readAssistantHookComponentRequirement, verifyAssistantHookComponentIntegrity, assistantSkillGuideSelection, isAssistantSkillGuidePage, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
 import { parseAccountCommand, splitAccountArguments } from './trelio-skill-accounts.mjs';
+import { normalizeAssistantManagedVisualObservation } from './trelio-visual-session.mjs';
 import { inspectHistoricalTaskDelivery, matchesAssistantTaskSkillArtifact, matchesAssistantTaskSkillRead,
   reviewedAssistantHistoricalSkillRead, reviewedHistoricalCheckpointSkill } from './trelio-skill-secret-setup.mjs';
 
@@ -2506,6 +2507,79 @@ const recoveredOutcomeSkillRead=(args,result,pass)=>{
   return historicalTaskSkillRead(p,result,pass,{terminal:true});
 };
 
+const workspaceRecoveryOperations=new Set(['inspect','open','status','heartbeat','checkpoint','finish','pause']);
+
+const effectOrigin=value=>{
+  if(typeof value!=='string')return null;
+  try{
+    const url=new URL(value);
+    return url.protocol==='https:'&&!url.username&&!url.password?url.origin:null;
+  }catch{return null;}
+};
+
+/** Project the effect boundaries of one stopped task turn. A lost result
+ * keeps the provider or browser origin of the original request in the
+ * projection. Native task and Workspace operations have their own receipts.
+ * The projection never settles an effect or authorizes another invocation.
+ */
+export const inspectRetiredTaskProviderEffects=(turn,deliveryId,{taskPass,assistantId,sourceTurnId}={})=>{
+  if(![deliveryId,assistantId,sourceTurnId].every(value=>UUID.test(value??''))
+    ||!exactDraftPass(taskPass,taskPass)||turn?.id!==sourceTurnId
+    ||turn.status!=='interrupted'||!Array.isArray(turn.items))return null;
+  const [first,...items]=turn.items;
+  const input=first?.content?.[0];
+  if(first?.type!=='userMessage'||first.content.length!==1||input?.type!=='text'||typeof input.text!=='string')return null;
+  const [marker,scopeLine]=input.text.split('\n',2);
+  const scopePrefix='TRELIO_ASSISTANT_SCOPE ';
+  if(marker!==assistantDeliveryMarker(deliveryId)||!scopeLine?.startsWith(scopePrefix))return null;
+  let scope;
+  try{scope=JSON.parse(scopeLine.slice(scopePrefix.length));}catch{return null;}
+  if(scope?.assistantUserId!==assistantId||scope.companyId!==taskPass.companyId||scope.taskId!==taskPass.taskId)return null;
+
+  const skills=new Set(),browserOrigins=new Set();
+  for(const item of items){
+    if(['agentMessage','reasoning','sleep'].includes(item?.type)||completedTaskContextCompaction(item))continue;
+    const args=item?.arguments;
+    if(item?.type!=='mcpToolCall'||item.server!=='trelio-assistant'||!plainRecord(args))return null;
+    // The local status and message self-check cannot dispatch a provider.
+    if(item.tool==='get_assistant_status'||item.tool==='review_outgoing_message'
+      ||item.tool==='use_assistant_workspace_files'&&args.taskPass===undefined&&item.status==='failed')continue;
+    if(!exactDraftPass(args.taskPass,taskPass))return null;
+    if(recoveredOutcomeReads.has(item.tool)||item.tool==='prepare_assistant_workspace_run'
+      ||item.tool==='use_assistant_workspace_files')continue;
+    if(item.tool==='use_assistant_browser'){
+      const origin=effectOrigin(args.siteOrigin);
+      if(!origin)return null;
+      browserOrigins.add(origin);
+      continue;
+    }
+    if(item.tool!=='continue_assistant_workspace_action'||args.schemaVersion!==1)return null;
+    if(workspaceRecoveryOperations.has(args.operation)||args.operation==='secret_list'
+      ||args.operation==='secret_browser_prepare')continue;
+    if(args.operation==='secret_browser_fill'){
+      let origin;
+      try{
+        const observation=args.parameters?.observation;
+        if(observation!==undefined){
+          const {siteOrigin,targetOrigin}=normalizeAssistantManagedVisualObservation(observation);
+          browserOrigins.add(siteOrigin);
+          origin=targetOrigin;
+        }else origin=effectOrigin(args.parameters?.targetUrl??args.parameters?.targetOrigin);
+      }catch{return null;}
+      if(!origin)return null;
+      browserOrigins.add(origin);
+      continue;
+    }
+    if(args.operation!=='skill_run')return null;
+    const {companyId,skillId,releaseId}=args.parameters??{};
+    if(companyId!==taskPass.companyId||typeof skillId!=='string'||!UUID.test(releaseId??''))return null;
+    const success=item.status==='completed'&&item.error==null&&item.result?.isError!==true;
+    if(success&&recoveredOutcomeSkillRead(args,item.result?.structuredContent,taskPass)===true)continue;
+    skills.add(skillId);
+  }
+  return {sourceTurnId,skills:[...skills].sort(),browserOrigins:[...browserOrigins].sort()};
+};
+
 /** Classify the complete interrupted restricted turn before attempting retired
  * settlement. Opening a Run is allowed here only for the independently selected
  * empty Run. The caller must still inspect its actual Git tree and native Run
@@ -2801,7 +2875,7 @@ const readEmptyReconciliation=async(request,threadId,{original,successor}={})=>{
 // can contain its subsequent inspection. Older turns cannot attest this carry.
 const readCarriedAnswerTurns=async(request,threadId,deliveryId,inspectionId,sourceTurnId)=>{
   if(!UUID.test(sourceTurnId??'')||deliveryId===inspectionId)return null;
-  const markers=[deliveryId,inspectionId].map(value=>assistantDeliveryMarker(value)+'\n');
+  const markers=(inspectionId===null?[deliveryId]:[deliveryId,inspectionId]).map(value=>assistantDeliveryMarker(value)+'\n');
   const selected=new Map(),seen=new Set(),turnIds=new Set();
   let cursor=null;
   for(let index=0;index<12;index++){
@@ -2840,9 +2914,11 @@ const readCarriedAnswerTurns=async(request,threadId,deliveryId,inspectionId,sour
         selected.set(marker,turn);
       }
     }
-    if(foundSource)
+    if(foundSource){
+      if(inspectionId===null)return selected.size===1?{original:selected.get(markers[0])}:null;
       return selected.size===2&&selected.keys().next().value===markers[1]
         ?{original:selected.get(markers[0]),inspection:selected.get(markers[1])}:null;
+    }
     if(typeof summary.nextCursor!=='string'||!summary.nextCursor||summary.nextCursor.length>1024||seen.has(summary.nextCursor))return null;
     cursor=summary.nextCursor;seen.add(cursor);
   }
@@ -3528,6 +3604,11 @@ export const readAssistantCodexDelivery = (threadId, deliveryId, options = {}) =
   threadId = id(threadId);
   const marker = assistantDeliveryMarker(deliveryId);
   return readNative(threadId, async (_thread, request) => {
+    if(options.retiredProviderEffects!==undefined){
+      const selected=await readCarriedAnswerTurns(request,threadId,deliveryId,null,options.retiredProviderEffects.sourceTurnId);
+      const effects=selected&&inspectRetiredTaskProviderEffects(selected.original,deliveryId,options.retiredProviderEffects);
+      return effects?{state:'provider_effects_observed',effects}:{state:'uncertain'};
+    }
     if(options.scheduledCheckpoint!==undefined){
       const selected=await readOriginalRetiredTurn(request,threadId,options.scheduledCheckpoint);
       const material=selected&&assistantRetiredCheckpointMaterial(selected.original,deliveryId,options.scheduledCheckpoint);

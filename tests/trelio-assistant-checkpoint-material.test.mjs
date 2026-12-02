@@ -284,7 +284,7 @@ test('first scheduled file command carries the checkpoint through the signed wor
   const { createAssistantWorkspaceProfile, assistantTaskStorageDirectory } = await import('../host-runtime/scripts/trelio-assistant-transport.mjs');
   const { workspaceParallelDirectory } = await import('../host-runtime/scripts/trelio-workspace-directory.mjs');
   const { materializeAssistantWorkspaceFiles } = await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
-  const { createAssistantInbox } = await import('../host-runtime/scripts/trelio-assistant-inbox.mjs');
+  const { createAssistantInbox, readAssistantScheduledProviderSource } = await import('../host-runtime/scripts/trelio-assistant-inbox.mjs');
   const { openAssistantDatabase } = await import('../host-runtime/scripts/trelio-assistant-private.mjs');
   const config = common.resolveWorkspaceBridgeConfigDirectory();
   const identity = { schemaVersion: 1, origin: 'https://assistant.test', assistantId: randomUUID(), deviceId: randomUUID() };
@@ -379,6 +379,11 @@ test('first scheduled file command carries the checkpoint through the signed wor
   const pass = { ...makePass(job.deliveryId),
     retiredReconcile: { passId: closed.passId, writerRetirementReceiptId: closed.receiptId, expectedLeaseRevision: closed.leaseRevision },
     retiredScheduled: { writerRetirementReceiptId: closed.receiptId, dueAt: clock } };
+  const priorEffects=readAssistantScheduledProviderSource(db.database,pass);
+  assert.deepEqual(priorEffects,{deliveryId:closed.deliveryId,threadId,assistantId:identity.assistantId,
+    taskPass:{companyId,taskId,passId:closed.passId},sourceTurnId:review.sourceTurnId});
+  assert.throws(()=>readAssistantScheduledProviderSource(db.database,{...pass,
+    retiredScheduled:{...pass.retiredScheduled,dueAt:clock+1}}),/ASSISTANT_INBOX_CONFLICT/);
   const runtimeSessionId = randomUUID(), expiresAt = new Date(Date.now() + 300000).toISOString();
   const { generateKeyPairSync, randomBytes } = await import('node:crypto');
   const device = { assistantId: identity.assistantId, deviceId: identity.deviceId,

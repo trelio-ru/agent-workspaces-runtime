@@ -194,17 +194,18 @@ const carriesScheduledCheckpointSql = `(h.previous_receipt_id='' OR EXISTS (
       JOIN assistant_inbox_deliveries completed ON completed.delivery_id=earlier.delivery_id
       WHERE earlier.original_id=h.original_id AND earlier.rowid<link.rowid AND completed.state='complete')))`;
 
-// The local file worker opens the same inbox read-only. Only the exact
-// protected delivery can copy its frozen source into its own new Run.
-export const readAssistantScheduledSource=(db,pass)=>{
+// The retained turn stays the same when a later due slot reads the last
+// accepted material. Only file carry requires the first-checkpoint SQL.
+const readScheduledRetirement=(db,pass,carryCheckpoint)=>{
+  if(!pass.retiredScheduled||pass.notificationId)fail('ASSISTANT_INBOX_CONFLICT');
   const row=db.prepare(`SELECT h.scheduled_material_json,w.receipt_json
     FROM assistant_reconciliation_deliveries h
     JOIN assistant_inbox_deliveries d ON d.delivery_id=h.delivery_id
     JOIN assistant_retired_task_writers w ON w.delivery_id=h.original_id
-    WHERE h.delivery_id=? AND ${carriesScheduledCheckpointSql} AND h.notification_id IS NULL
+    WHERE h.delivery_id=? ${carryCheckpoint?`AND ${carriesScheduledCheckpointSql}`:''} AND h.notification_id IS NULL
       AND h.scheduled_material_json IS NOT NULL AND d.task_id=? AND d.scheduled=1
       AND d.native_started=1 AND d.state IN ('started','uncertain') AND w.released=1`).get(uuid(pass.deliveryId),uuid(pass.taskId));
-  if(!row||!pass.retiredScheduled||pass.notificationId)fail('ASSISTANT_INBOX_CONFLICT');
+  if(!row)fail('ASSISTANT_INBOX_CONFLICT');
   const source=validateAssistantTaskWriterRetirement(JSON.parse(row.receipt_json));
   const material=JSON.parse(row.scheduled_material_json);
   validateAssistantScheduledMaterial(material,pass.assistantId);
@@ -212,7 +213,20 @@ export const readAssistantScheduledSource=(db,pass)=>{
     ||source.passId===pass.passId||source.deliveryId!==material.review.sourceMarkerId
     ||!isDeepStrictEqual(pass.retiredReconcile,{passId:source.passId,writerRetirementReceiptId:source.receiptId,expectedLeaseRevision:source.leaseRevision})
     ||!isDeepStrictEqual(pass.retiredScheduled,{writerRetirementReceiptId:source.receiptId,dueAt:material.review.dueAt}))fail('ASSISTANT_INBOX_CONFLICT');
-  return material;
+  return {source,material};
+};
+
+// The local file worker opens the same inbox read-only. Only the exact
+// protected delivery can copy its frozen source into its own new Run.
+export const readAssistantScheduledSource=(db,pass)=>readScheduledRetirement(db,pass,true).material;
+
+// Only structural locators leave the protected inbox. No checkpoint data is
+// needed to inspect the registered turn's independent provider attempts.
+export const readAssistantScheduledProviderSource=(db,pass)=>{
+  const {source,material}=readScheduledRetirement(db,pass,false);
+  return {deliveryId:source.deliveryId,threadId:source.threadId,
+    taskPass:{companyId:source.companyId,taskId:source.taskId,passId:source.passId},
+    assistantId:source.assistantId,sourceTurnId:material.review.sourceTurnId};
 };
 export const validateAssistantRetiredOwnerReview=value=>{
   object(value,['workspaceId','acceptedHead','pendingOwnerCheck']);

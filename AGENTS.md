@@ -400,6 +400,10 @@ publication tooling также остаются вне этого публичн
   reads from the actual signed arguments. An unverified historical command stays
   fenced while an authenticated owner answer can progress. Recheck the account before
   disclosing output and confirm only the new canonical Run.
+  The retired effect reader selects the exact native delivery and checkpoint
+  turn. Treat a skill call without a signed read witness as a possible provider
+  effect. Keep browser origins separate. Return only structural observations
+  and preserve the original fence.
   [Contract](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
 - Cached Desktop discovery retains two native intake definitions before pass
   activation. During an owner pass its model view hides triage-only resolver
