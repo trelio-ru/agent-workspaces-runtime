@@ -61,13 +61,35 @@ export function api(cwd, endpoint) {
   }
   return JSON.parse(result.stdout.slice(separator.index + separator[0].length));
 }
-export function validateJobs(run, pages, names) {
+// GitHub re-runs can contain only a subset of the original jobs. Read the
+// complete same-run history and take each job's last execution, including a
+// failure or cancellation. Never let a superseded success supply evidence.
+export function effectiveHostedJobs(run, pages) {
+  if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page.jobs)
+    || !Number.isSafeInteger(page.total_count) || page.total_count !== pages[0].total_count)) {
+    throw Error('Incomplete hosted job inventory');
+  }
   const jobs = pages.flatMap(page => page.jobs);
-  if (!pages.length || pages.some(page => !Array.isArray(page.jobs) || page.total_count !== jobs.length)
-    || new Set(jobs.map(job => job.id)).size !== jobs.length) throw Error('Incomplete hosted job inventory');
+  if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1
+    || pages[0].total_count !== jobs.length || new Set(jobs.map(job => job.id)).size !== jobs.length
+    || !jobs.some(job => job.run_attempt === run.run_attempt)) throw Error('Incomplete hosted job inventory');
+  const latest = new Map(), executions = new Set();
   for (const job of jobs) {
-    if (job.run_id !== run.id || job.run_attempt !== run.run_attempt || job.head_sha !== run.head_sha
-      || job.status !== 'completed' || !['success', 'skipped'].includes(job.conclusion)) throw Error('Unsuccessful exact hosted job');
+    if (!Number.isSafeInteger(job.id) || job.id < 1 || typeof job.name !== 'string' || !job.name
+      || job.run_id !== run.id || job.head_sha !== run.head_sha || !Number.isSafeInteger(job.run_attempt)
+      || job.run_attempt < 1 || job.run_attempt > run.run_attempt) throw Error('Wrong hosted job source or attempt');
+    const key = JSON.stringify([job.name, job.run_attempt]);
+    if (executions.has(key)) throw Error('Ambiguous hosted job name within an attempt');
+    executions.add(key);
+    if (!latest.has(job.name) || latest.get(job.name).run_attempt < job.run_attempt) latest.set(job.name, job);
+  }
+  return [...latest.values()];
+}
+
+export function validateJobs(run, pages, names) {
+  const jobs = effectiveHostedJobs(run, pages);
+  for (const job of jobs) {
+    if (job.status !== 'completed' || !['success', 'skipped'].includes(job.conclusion)) throw Error('Unsuccessful exact hosted job');
     if (job.conclusion === 'success' && (!job.labels?.includes('github-hosted')
       && !/^GitHub Actions /u.test(job.runner_group_name ?? ''))) {
       // GitHub's ordinary public runners expose runner_group_name="GitHub
@@ -149,7 +171,7 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
       if (run === undefined) return 'pending';
       if (run.repository?.full_name !== repo || run.head_sha !== sha || run.event !== event
         || run.path !== `.github/workflows/${requirement.file}` || run.conclusion !== 'success' || run.status !== 'completed') throw Error(`Exact PR gate failed: ${requirement.file}`);
-      const jobsPages = pages(readApi, cwd, `repos/${repo}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, 'jobs');
+      const jobsPages = pages(readApi, cwd, `repos/${repo}/actions/runs/${run.id}/jobs?filter=all`, 'jobs');
       if (jobsPages === undefined) return 'pending';
       validateJobs(run, jobsPages, requirement.jobs);
       await validate?.({run, jobsPages, requirement});
@@ -171,12 +193,14 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
 export async function verifyRuntimePlan(cwd, {run, jobsPages}, implementation) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-ci-plan-'));
   try {
+    const selection = {runId: run.id, runAttempt: run.run_attempt, headSha: run.head_sha, event: run.event};
+    const {planArtifact} = implementation.runtimeCiInputs(selection, jobsPages);
     const result = spawnSync('gh', ['run', 'download', String(run.id), '--repo', policy(cwd).repository,
-      '--name', 'runtime-ci-plan', '--dir', directory], {cwd, stdio: 'inherit'});
+      '--name', planArtifact, '--dir', directory], {cwd, stdio: 'inherit'});
     if (result.error || result.status !== 0) throw Error('Missing exact runtime CI plan');
     const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'ci-plan.json'), 'utf8'));
     const recomputedPlan = implementation.readRuntimeCiPlan({repository: cwd, baseSha: receipt.baseSha, headSha: run.head_sha, full: run.event === 'workflow_dispatch'});
     return implementation.verifyRuntimeCiGate({receipt, recomputedPlan, jobsPages,
-      selection: {runId: run.id, runAttempt: run.run_attempt, headSha: run.head_sha, event: run.event}});
+      selection});
   } finally { fs.rmSync(directory, {recursive: true}); }
 }

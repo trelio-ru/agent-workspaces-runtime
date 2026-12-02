@@ -47,10 +47,9 @@ jobs:
         run: node scripts/runtime-ci-plan.mjs create --base "$RELEASE_BASE_SHA" --head "$RELEASE_HEAD_SHA" --expected "$EXPECTED_HEAD_SHA" --output "$RUNNER_TEMP/ci-plan.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: runtime-ci-plan
+          name: runtime-ci-plan-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-plan.json
           if-no-files-found: error
-          overwrite: true
 
   visual-browser:
     if: github.event_name == 'workflow_dispatch' && needs.ci-plan.outputs.profile == 'full'
@@ -83,7 +82,7 @@ jobs:
           path: _contracts/agent-skills
       - uses: actions/download-artifact@v4
         with:
-          name: windows-private-worker
+          name: ${{ needs.windows-private-build.outputs.artifact }}
           path: host-runtime/scripts/native-private-process/bin
       - uses: actions/setup-node@v4
         with:
@@ -215,6 +214,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     name: Build native Windows private worker
     needs: ci-plan
+    outputs:
+      artifact: windows-private-worker-a${{ github.run_attempt }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -232,7 +233,7 @@ jobs:
           node -e 'const fs=require("fs"),a=require("assert/strict");const read=p=>JSON.parse(fs.readFileSync(p,"utf8").replace(/^\uFEFF/,""));a.deepEqual(read(process.argv[1]),read(process.argv[2]))' "$env:RUNNER_TEMP/native-first.json" host-runtime/scripts/native-private-process/bin/metadata.json
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-private-worker
+          name: windows-private-worker-a${{ github.run_attempt }}
           path: host-runtime/scripts/native-private-process/bin
           if-no-files-found: error
 
@@ -247,7 +248,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: windows-private-worker
+          name: ${{ needs.windows-private-build.outputs.artifact }}
           path: host-runtime/scripts/native-private-process/bin
       - uses: actions/setup-node@v4
         with:
@@ -301,7 +302,7 @@ jobs:
       # read-only test input and is never copied into a runtime package.
       - uses: actions/download-artifact@v4
         with:
-          name: windows-private-worker
+          name: ${{ needs.windows-private-build.outputs.artifact }}
           path: host-runtime/scripts/native-private-process/bin
 
       - name: Read actual search pacing contract sources
@@ -455,7 +456,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: windows-private-worker
+          name: ${{ needs.windows-private-build.outputs.artifact }}
           path: host-runtime/scripts/native-private-process/bin
 
       - name: Check out plugin contract
@@ -786,7 +787,7 @@ jobs:
       - name: Download native binaries from the verified release run
         uses: actions/download-artifact@v4
         with:
-          name: windows-private-worker
+          name: ${{ needs.verified-source.outputs.worker-artifact }}
           path: host-runtime/scripts/native-private-process/bin
           run-id: ${{ needs.verified-source.outputs.run-id }}
           github-token: ${{ github.token }}
@@ -801,7 +802,8 @@ jobs:
 
   verified-source:
     outputs:
-      run-id: ${{ steps.gate.outputs.run-id }}
+      run-id: ${{ steps.source.outputs.run-id }}
+      worker-artifact: ${{ steps.inputs.outputs.worker-artifact }}
     name: Verify exact hosted release gate
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -821,21 +823,29 @@ jobs:
         run: |
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/runtime-tests.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=100" > "$RUNNER_TEMP/runs.json"
           node scripts/runtime-ci-plan.mjs select-run --runs "$RUNNER_TEMP/runs.json" --head "$GITHUB_SHA" --output "$RUNNER_TEMP/selection.json"
+      - name: Resolve immutable artifacts from effective producer jobs
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_RUN_ID: ${{ steps.source.outputs.run-id }}
+        shell: bash
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$PR_RUN_ID/jobs?filter=all&per_page=25" > "$RUNNER_TEMP/jobs.json"
+          node scripts/runtime-ci-plan.mjs select-inputs --selection "$RUNNER_TEMP/selection.json" --jobs "$RUNNER_TEMP/jobs.json" --head "$GITHUB_SHA"
       - name: Read the exact run's pinned CI plan
         uses: actions/download-artifact@v4
         with:
-          name: runtime-ci-plan
+          name: ${{ steps.inputs.outputs.plan-artifact }}
           path: ${{ runner.temp }}/source-ci-plan
           run-id: ${{ steps.source.outputs.run-id }}
           github-token: ${{ github.token }}
       - name: Recompute complete diff and require every selected native job
-        id: gate
         env:
           GH_TOKEN: ${{ github.token }}
           PR_RUN_ID: ${{ steps.source.outputs.run-id }}
           PR_RUN_ATTEMPT: ${{ steps.source.outputs.run-attempt }}
         shell: bash
         run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$PR_RUN_ID/attempts/$PR_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
           node scripts/runtime-ci-plan.mjs verify --plan "$RUNNER_TEMP/source-ci-plan/ci-plan.json" --selection "$RUNNER_TEMP/selection.json" --jobs "$RUNNER_TEMP/jobs.json" --head "$GITHUB_SHA"
-          echo "run-id=$PR_RUN_ID" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PR_RUN_ID" |
+            jq -e --arg sha "$GITHUB_SHA" --argjson attempt "$PR_RUN_ATTEMPT" '.head_sha == $sha and .run_attempt == $attempt and .status == "completed" and .conclusion == "success"'

@@ -70,15 +70,21 @@ export function findHostedWindowsWorker({cwd, baseSha, key, getJson = githubJson
     if (!Array.isArray(artifacts?.artifacts) || artifacts.total_count !== artifacts.artifacts.length) {
       throw Error('Incomplete Windows worker artifact inventory.');
     }
-    const matches = artifacts.artifacts.filter(item => item?.name === artifactName && item.expired === false);
+    const live = artifacts.artifacts.filter(item => item?.expired === false);
+    if (!live.some(item => item.name === artifactName || item.name?.startsWith(artifactName + '-a'))) continue;
+    const jobs = getJson(cwd, 'runs/' + run.id + '/jobs?filter=all&per_page=100');
+    const worker = validateJobs(run, [jobs], [jobName]).find(job => job.name === jobName);
+    // New workflows publish an immutable name for each producer attempt. The
+    // old unversioned upload cannot have been overwritten by another producer.
+    const expected = live.some(item => item.name?.startsWith(artifactName + '-a'))
+      ? artifactName + '-a' + worker.run_attempt : artifactName;
+    const matches = live.filter(item => item.name === expected);
     if (!matches.length) continue;
     const [artifact] = matches;
     if (matches.length !== 1 || !isId(artifact.id) || !isDigest(artifact.digest)
       || !isId(artifact.size_in_bytes) || artifact.size_in_bytes > maxArchive) {
       throw Error('Invalid or ambiguous Windows worker artifact.');
     }
-    const jobs = getJson(cwd, 'runs/' + run.id + '/attempts/' + run.run_attempt + '/jobs?per_page=100');
-    validateJobs(run, [jobs], [jobName]);
     return {id: artifact.id, digest: artifact.digest};
   }
   throw Error('No verified hosted Windows worker for these build inputs. Prepare a matching official CI artifact before integrating.');
