@@ -64,6 +64,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return undefined;
   }
   let socket, frame, pendingLink, manual = config.manual === true, tail = Promise.resolve();
+  // One explicitly copied selection lives only in this worker. In particular,
+  // a hidden assistant must never paste from or write to the desktop clipboard.
+  let copiedText, copyTimer;
+  const clearCopiedText = () => { clearTimeout(copyTimer); copiedText = undefined; };
   let authenticating = false;
   let protectedSecretTab, followingSecretClick, submittedLogin, submittedPassword;
   const secretDocumentMasks = new Map();
@@ -779,6 +783,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const value = await chrome.tabs.sendMessage(tabId, { kind: 'authentication-guard' }, { frameId: 0 });
     if (value?.blocked !== false) throw Error('manual_control_active');
     dialogGuards.set(tabId, navigationGeneration(tabId));
+    return value.documentId;
   }
   function assertInputCurrent(observation) {
     // The token is consumed before input, but preparation still awaits native
@@ -1374,6 +1379,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       }
     }
     if (op === 'manual') {
+      clearCopiedText();
       manual = true; frame = undefined;
       if (config.profileAuthentication === true) await installRules();
       for (const tabId of attached) await chrome.debugger.detach({ tabId }).catch(() => {});
@@ -1397,6 +1403,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     if (op === 'ready') { manual = false; frame = undefined; await installRules(); return { state: 'saved_unverified' }; }
     if (op === 'close-windows' || (op === 'fixture-close-windows' && config.fixtureOnly)) {
+      clearCopiedText();
       stopping = true;
       windowDiagnostic('close_start');
       if (bootstrapState === 'pending') authReady?.reject(Error('lease_expired'));
@@ -1514,7 +1521,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
     navigationStage?.('input_credential_guard');
-    await credentialGuard(tab.id);
+    const guardedDocumentId = await credentialGuard(tab.id);
     // The guard is an asynchronous native message. Navigation, document
     // refusal or detach can retire the frame while its reply is pending.
     // Recheck before consuming the token or dispatching the first input.
@@ -1673,6 +1680,39 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (typeof args.text !== 'string' || !args.text.length || args.text.length > 4000) throw Error('invalid_input');
       await command(f.tabId, 'Input.insertText', { text: args.text });
     } else if (op === 'key') {
+      const clipboardAction = /^(?:Control|Ctrl|Meta|Cmd)\+([cv])$/iu.exec(args.key)?.[1]?.toLowerCase();
+      if (clipboardAction === 'c') {
+        // A failed copy must not leave the previous selection available for
+        // this workflow. The fixed renderer adapter returns only the active
+        // selection, without invoking the site's copy handler or OS clipboard.
+        clearCopiedText();
+        const connection = socket;
+        const text = await chrome.tabs.sendMessage(f.tabId, {
+          kind: 'browser-copy-selection', url: tab.url, documentId: guardedDocumentId,
+        }, { frameId: 0 });
+        assertInputCurrent(f);
+        if (connection !== socket || socket.readyState !== WebSocket.OPEN) throw Error('session_closed');
+        if (typeof text !== 'string' || !text.length || text.length > 4000 || !text.isWellFormed())
+          throw Error('clipboard_selection_required');
+        const until = Math.min(config.deadlineAt, Date.now() + 60_000);
+        copiedText = { text, until };
+        copyTimer = setTimeout(clearCopiedText, until - Date.now());
+        return { state: 'ready', reason: 'clipboard_copied' };
+      }
+      if (clipboardAction === 'v') {
+        if (!copiedText || copiedText.until <= Date.now()) {
+          clearCopiedText();
+          throw Error('clipboard_empty');
+        }
+        const { text, until } = copiedText;
+        // Consume before dispatch. An ambiguous native result cannot replay
+        // the value. Return a receipt without taking a snapshot of the field.
+        clearCopiedText();
+        const inserted = await chrome.tabs.sendMessage(f.tabId,
+          { kind: 'browser-paste-selection', text, until, url: tab.url, documentId: guardedDocumentId }, { frameId: 0 });
+        if (inserted !== true) throw Error('clipboard_insert_refused');
+        return { state: 'ready', reason: 'clipboard_inserted' };
+      }
       const keys = { Enter: [13, 'Enter', 'Enter'], Tab: [9, 'Tab', 'Tab'], Escape: [27, 'Escape', 'Escape'], Backspace: [8, 'Backspace', 'Backspace'], Delete: [46, 'Delete', 'Delete'], ArrowUp: [38, 'ArrowUp', 'ArrowUp'], ArrowDown: [40, 'ArrowDown', 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft', 'ArrowLeft'], ArrowRight: [39, 'ArrowRight', 'ArrowRight'], Home: [36, 'Home', 'Home'], End: [35, 'End', 'End'], PageUp: [33, 'PageUp', 'PageUp'], PageDown: [34, 'PageDown', 'PageDown'], 'Control+A': [65, 'a', 'KeyA', 2], 'Meta+A': [65, 'a', 'KeyA', 4], 'Shift+Tab': [9, 'Tab', 'Tab', 8] };
       const spec = keys[args.key]; if (!spec) throw Error('invalid_input');
       await command(f.tabId, 'Input.dispatchKeyEvent', { type: args.key === 'Enter' ? 'keyDown' : 'rawKeyDown', windowsVirtualKeyCode: spec[0], key: spec[1], code: spec[2], modifiers: spec[3] || 0,
@@ -1719,7 +1759,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         }
         catch (error) {
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
-          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'document_blocked', 'manual_control_active', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required'].includes(error.message) ? error.message : 'operation_failed');
+          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'document_blocked', 'manual_control_active', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
             ...(reason === 'document_blocked' && error.documentDiagnostic
               ? { documentDiagnostic: error.documentDiagnostic } : {}),
@@ -1737,6 +1777,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Reconnect only the transport. Never resend a previous action or infer
     // its outcome from a missing reply after worker/browser disconnect.
     socket.onclose = () => {
+      clearCopiedText();
       frame = undefined; followingSecretClick = undefined; protectedSecretTab = undefined; submittedPassword = undefined;
       if (!stopping) setTimeout(connect, 1000);
     };

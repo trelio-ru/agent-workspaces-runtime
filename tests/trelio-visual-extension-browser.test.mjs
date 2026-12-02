@@ -818,7 +818,13 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
       response.setHeader('Set-Cookie', ['fixture_session=SYNTHETIC_COOKIE; HttpOnly; SameSite=Strict; Path=/', 'fixture_persistent=SYNTHETIC_PERSISTENT; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600']);
     }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    response.end(`<!doctype html><body style="margin:0;background:#d6efde;font:24px sans-serif;${u.pathname === '/detail' ? '' : 'height:2400px'}"><input id="entry" style="position:absolute;left:5vw;top:60px;width:22vw;height:50px;font-size:24px"><button style="position:absolute;left:35vw;top:60px;width:20vw;height:55px" onclick="fetch('/typed?value='+encodeURIComponent(document.getElementById('entry').value)+'&webdriver='+navigator.webdriver+'&userAgent='+encodeURIComponent(navigator.userAgent))">Submit</button><a href="/detail" target="_blank" style="position:absolute;left:70vw;top:60px">Detail</a><h1 style="position:absolute;top:180px">${u.pathname === '/detail' ? 'Detail fixture' : 'Input fixture'}</h1><script>${u.pathname === '/login' ? 'localStorage.setItem("fixture","SYNTHETIC_STORAGE");' : ''}fetch('/storage?value='+localStorage.getItem('fixture'));fetch('/viewport?width='+innerWidth+'&height='+innerHeight)</script>`);
+    const entryStyle = 'position:absolute;left:5vw;top:60px;width:22vw;height:50px;font-size:24px';
+    const entry = u.pathname === '/clipboard-destination'
+      // Test a chat-style controlled editor. Its submit reads only the text
+      // received by the input listener, not a directly altered DOM value.
+      ? `<div id="entry" contenteditable="true" style="${entryStyle};background:white" oninput="this.dataset.edit=this.innerText"></div>`
+      : `<input id="entry" style="${entryStyle}">`;
+    response.end(`<!doctype html><body style="margin:0;background:#d6efde;font:24px sans-serif;${u.pathname === '/detail' ? '' : 'height:2400px'}">${entry}<button style="position:absolute;left:35vw;top:60px;width:20vw;height:55px" onclick="const field=document.getElementById('entry');fetch('/typed?value='+encodeURIComponent(field.value??field.dataset.edit)+'&webdriver='+navigator.webdriver+'&userAgent='+encodeURIComponent(navigator.userAgent))">Submit</button><a href="/detail" target="_blank" style="position:absolute;left:70vw;top:60px">Detail</a><h1 style="position:absolute;top:180px">${u.pathname === '/detail' ? 'Detail fixture' : 'Input fixture'}</h1><script>${u.pathname === '/login' ? 'localStorage.setItem("fixture","SYNTHETIC_STORAGE");' : ''}fetch('/storage?value='+localStorage.getItem('fixture'));fetch('/viewport?width='+innerWidth+'&height='+innerHeight)</script>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -872,6 +878,28 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
     if (presentation === 'windowed' && process.env.TRELIO_VISUAL_EXTENSION_HEADED === '1') assert.deepEqual(webdriverAtInput, ['false', 'false']);
     f = ready(await click(f, 0.7 + 18 / viewport.width, 75));
     assert.equal(detailSeen, true); assert.equal(f.scroll.down, false);
+    // Both visible and hidden providers use the same keyboard route. Use
+    // different documents/origins in the same worker, with no system clipboard
+    // access and no copied value in either command's public receipt.
+    const clipboardFixture = 'Синтетический текст 🟢';
+    f = ready(await click(f, 0.15, 85));
+    f = ready(await browser.call('type-text', { frameId: f.frameId, text: clipboardFixture }));
+    f = ready(await browser.call('key', { frameId: f.frameId, key: 'Control+A' }));
+    const copied = ready(await browser.call('key', { frameId: f.frameId, key: 'Ctrl+c' }));
+    assert.equal(copied.reason, 'clipboard_copied');
+    assert.deepEqual(Object.keys(copied).sort(), ['kind', 'reason', 'sessionId', 'state']);
+    f = ready(await browser.call('navigate', { url: `http://localhost:${server.address().port}/clipboard-destination` }));
+    f = ready(await click(f, 0.15, 85));
+    const inserted = ready(await browser.call('key', { frameId: f.frameId, key: 'Cmd+v' }));
+    assert.equal(inserted.reason, 'clipboard_inserted');
+    assert.deepEqual(Object.keys(inserted).sort(), ['kind', 'reason', 'sessionId', 'state']);
+    assert.equal(received.length, 2, 'insertion never clicks Submit');
+    f = ready(await browser.call('screenshot'));
+    assert.equal((await browser.call('key', { frameId: f.frameId, key: 'Meta+V' })).reason, 'clipboard_empty');
+    f = ready(await browser.call('screenshot'));
+    f = ready(await click(f, 0.45, 85));
+    assert.equal(received.at(-1), clipboardFixture);
+    assert.equal(received.length, 3);
     ready(await browser.call('navigate', { url: `http://localhost:${server.address().port}/sso-login` }));
     await browser.close();
     assert.equal(snapshot.schemaVersion, 2);

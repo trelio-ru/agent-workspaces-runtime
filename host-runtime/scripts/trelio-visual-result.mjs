@@ -33,6 +33,7 @@ for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
 for (const reason of ['protected_submit_dispatched', 'protected_password_ready']) reasons.add(reason);
+for (const reason of ['clipboard_copied', 'clipboard_inserted', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty']) reasons.add(reason);
 const fail = () => { const error = new Error('VISUAL_RESULT_INVALID'); error.code = 'VISUAL_RESULT_INVALID'; throw error; };
 
 /** Audio refusal evidence is deliberately content-free. A closed stage and
@@ -206,6 +207,11 @@ function validatePng(bytes, discardBrowserColorProfile = false) {
 
 function validateResult(value, discardBrowserColorProfile) {
   if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  // Clipboard replies carry only a receipt. A screenshot could disclose the
+  // text even if no value was serialized as a field.
+  if (value.reason.startsWith('clipboard_') && (!uuid.test(value.sessionId ?? '')
+    || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state'
+    || value.state !== (['clipboard_copied', 'clipboard_inserted'].includes(value.reason) ? 'ready' : 'error'))) fail();
   if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
     || !uuid.test(value.sessionId) || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();
   if (value.reason === 'protected_password_ready') {

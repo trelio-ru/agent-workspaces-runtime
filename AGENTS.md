@@ -833,6 +833,9 @@ publication tooling также остаются вне этого публичн
   readonly exact-origin/document observations; blockers/unknown/expiry never
   authorize close, input, credential access or lease renewal. Default remains off.
   Общий UI fallback использует только уже допущенные controls, без write replay.
+  Copy/paste uses an explicit rendered selection and fresh frame in the same
+  worker. One-use RAM only, no ambient clipboard or copied text in receipts.
+  [Workflow](docs/visual-browser.md#как-перенести-выделенный-текст).
   Signed semantic controls/field comparisons pin exact owner policy before IO;
   compare business intent privately, return enums only, preserve auth/manual gates.
   Managed visual/persistent profiles disable Chromium sign-in with both current

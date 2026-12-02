@@ -1078,6 +1078,8 @@ export function installVisualAuthentication(definition, manualCompletion, select
     return nodes.length === 1 ? nodes[0] : null;
   };
   const sensitive = () => [...document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')].some(visible);
+  const plainTextControl = element => element instanceof HTMLTextAreaElement
+    || element instanceof HTMLInputElement && ['text', 'search', 'tel', 'url'].includes(element.type);
   const challenge = step => {
     if (location.origin !== step.origin || !unique(step.challenge) || step.manual.some(selector => [...document.querySelectorAll(selector)].some(visible))) return null;
     if (step.action === 'follow') {
@@ -1127,7 +1129,41 @@ export function installVisualAuthentication(definition, manualCompletion, select
             && !item.blocked.some(selector => [...document.querySelectorAll(selector)].some(visible)));
         respond(success ? { state: 'success', documentId } : { state: 'unknown' }); return;
       }
-      if (message?.kind === 'authentication-guard') { respond({ blocked: sensitive() || Boolean(definition?.steps.some(step => challenge(step))) }); return; }
+      if (message?.kind === 'authentication-guard') { respond({ blocked: sensitive() || Boolean(definition?.steps.some(step => challenge(step))), documentId }); return; }
+      if (message?.kind === 'browser-copy-selection' || message?.kind === 'browser-paste-selection') {
+        // The worker has spent the reviewed frame. Recheck the top document
+        // and credential gate here, in the same renderer turn as the read or
+        // insertion. A focus/navigation change cannot redirect a pending value
+        // between a separate preflight and native edit.
+        if (documentId !== message.documentId || location.href !== message.url
+          || sensitive() || definition?.steps.some(step => challenge(step))) {
+          respond(null); return;
+        }
+        const active = document.activeElement;
+        if (message.kind === 'browser-copy-selection') {
+          if (plainTextControl(active)) {
+            const start = active.selectionStart, end = active.selectionEnd;
+            respond(visible(active) && end > start && end - start <= 4000 ? active.value.slice(start, end) : null);
+          } else {
+            const selection = document.getSelection();
+            // Read only a rendered, noncollapsed selection in the top page.
+            // An unsupported focused input must not fall through to its value.
+            respond(!(active instanceof HTMLInputElement) && selection?.rangeCount === 1
+              && !selection.isCollapsed && selection.getRangeAt(0).getClientRects().length
+              ? selection.toString().slice(0, 4001) : null);
+          }
+          return;
+        }
+        const editable = visible(active) && (plainTextControl(active)
+          ? !active.disabled && !active.readOnly : active.isContentEditable);
+        // Chromium's editor operation preserves selection replacement and
+        // emits the ordinary input event used by controlled editors. It does
+        // not dispatch paste listeners, trigger a submit, or touch a clipboard.
+        respond(editable && Date.now() < message.until && typeof message.text === 'string'
+          && message.text.length > 0 && message.text.length <= 4000 && message.text.isWellFormed()
+          && document.execCommand('insertText', false, message.text));
+        return;
+      }
       if (message?.kind === 'protected-password-outcome') {
         // Report only a standard visible field's type. A visible password
         // does not establish rejection. A code field does not identify its
