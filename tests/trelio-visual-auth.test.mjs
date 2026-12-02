@@ -345,24 +345,38 @@ test('authentication transition cannot consume another secret before the origina
  }
 });
 
-test('a submitted password can finish loading within five minutes without extending input or replaying', async () => {
+test('a submitted password uses the default or signed observation duration without extending input or replaying', async () => {
   const origin = 'https://auth.example.test', source = recipe(origin);
   Object.assign(source.steps[0], { documentPath: '/work/sign-in', protectedPasswordPost: true });
-  const def = normalizeVisualAuthentication(source, { origins: [origin] });
-  for (const readyAt of [90_000, 270_000, Infinity]) {
-    let clock = 0, fills = 0;
-    const store = memoryStore(def);
+  const policy = { origins: [origin] };
+  const old = normalizeVisualAuthentication(source, policy);
+  const extended = normalizeVisualAuthentication({ ...source, postSubmitTimeoutMs: 300_000 }, policy);
+  assert.equal(visualAuthenticationFingerprint(extended), visualAuthenticationFingerprint(old));
+  assert.throws(() => normalizeVisualAuthentication({ ...source, postSubmitTimeoutMs: '300000' }, policy),
+    { code: 'invalid_input' });
+  for (const [definition, readyAt, timeout] of [
+    [old, 59_000, 60_000],
+    [old, 90_000, 60_000],
+    [extended, 90_000, 300_000],
+    [extended, 270_000, 300_000],
+    [extended, Infinity, 300_000],
+  ]) {
+    let clock = 0, fills = 0, submittedAt;
+    const store = memoryStore(old);
     const run = () => authenticateVisualBrowser({
-      store, definition: def, active() {}, now: () => clock, wait: async elapsed => { clock += elapsed; },
+      store, definition, active() {}, now: () => clock, wait: async elapsed => { clock += elapsed; },
       send: async (operation, args) => {
         if (operation === 'authentication-fill') {
           assert.equal(args.stepId, 'password');
           fills++;
+          // The server acknowledges the submit after the initial call.
+          clock += 700;
+          submittedAt = clock;
           return { state: 'submitted' };
         }
         assert.equal(operation, 'authentication-probe');
         if (!fills) return { state: 'challenge', stepId: 'password', documentId: randomUUID() };
-        if (clock >= readyAt) return { state: 'success' };
+        if (clock - submittedAt >= readyAt) return { state: 'success' };
         // A late second factor cannot consume input during the password-only
         // observation period, even when it is signed and recognizable.
         if (clock > 30_000) return { state: 'challenge', stepId: 'totp', documentId: randomUUID() };
@@ -371,13 +385,13 @@ test('a submitted password can finish loading within five minutes without extend
     });
     const result = await run();
     assert.equal(fills, 1);
-    if (Number.isFinite(readyAt)) {
+    if (readyAt < timeout) {
       assert.deepEqual(result, { state: 'saved_unverified', reason: 'none' });
-      assert.equal(clock, readyAt);
+      assert.equal(clock - submittedAt, readyAt);
       assert.equal(store.saved.attempt.state, 'complete');
     } else {
       assert.deepEqual(result, { state: 'manual_input_required', reason: 'authentication_timeout' });
-      assert.equal(clock, 300_000);
+      assert.equal(clock - submittedAt, timeout);
       assert.equal(store.saved.attempt.state, 'pending');
       await assert.rejects(run(), { code: 'authentication_unknown' });
       assert.equal(fills, 1);
@@ -804,6 +818,7 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     await server.listen();
     const origin = `http://127.0.0.1:${listener.address().port}`;
     const authentication = normalizeVisualAuthentication({
+      postSubmitTimeoutMs: 300_000,
       steps: [{ id: 'login', origin, documentPath: authPath, protectedPasswordPost: true, challenge: '#login-form',
         fields: { login: '#login', password: '#password' }, submit: '#submit' }, {
         id: 'alternate', origin, documentPath: alternatePath, postActionPath: '/work/session',

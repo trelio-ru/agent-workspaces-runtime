@@ -14,7 +14,7 @@ import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfi
   normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
-import { DEFAULT_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, browserExecutionDirectory, withBrowserAccountState } from './trelio-browser-session.mjs';
+import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, browserExecutionDirectory, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { nodeChildEnvironment } from './trelio-local-path.mjs';
 import { withMirrorRetentionLock } from './trelio-mirror-retention.mjs';
@@ -585,7 +585,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     return visualStatus('error', 'invalid_input');
   const policy = createVisualOriginPolicy({ origins, domains, externalNavigation, allowLoopback: Boolean(fixture) });
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
-  const authenticationFingerprint = authentication ? visualAuthenticationFingerprint(authentication) : null;
+  const authenticationFingerprint = visualAuthenticationPolicyFingerprint(authentication);
   if (!args || typeof args !== 'object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args)) > 32_768) return visualStatus('error', 'invalid_input');
   if (operation === 'navigate' || operation === 'setup') {
     if (typeof args.url !== 'string' || args.url.length > 4096) return visualStatus('error', 'invalid_input');
@@ -859,7 +859,7 @@ const id = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,47}$/u.test(
 export function normalizeVisualAuthentication(value, policy) {
   if (value === undefined || value === null) return null;
   if (Buffer.byteLength(JSON.stringify(value)) > 16_384) fail('invalid_input');
-  if (!exact(value, ['steps', 'success', 'setup', 'credentialCompatibility']) || !Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > 8 || !Array.isArray(value.success) || value.success.length < 1 || value.success.length > 8) fail('invalid_input');
+  if (!exact(value, ['steps', 'success', 'setup', 'credentialCompatibility', 'postSubmitTimeoutMs']) || !Array.isArray(value.steps) || value.steps.length < 1 || value.steps.length > 8 || !Array.isArray(value.success) || value.success.length < 1 || value.success.length > 8) fail('invalid_input');
   const origin = raw => {
     if (typeof raw !== 'string' || !policy.origins?.includes(raw)) fail('navigation_blocked');
     const url = new URL(raw);
@@ -947,7 +947,14 @@ export function normalizeVisualAuthentication(value, policy) {
       return { label: item.label, url: url.href };
     }) };
   }
-  const result = { steps, success, ...(setup ? { setup } : {}) };
+  const { postSubmitTimeoutMs } = value;
+  // No observation can outlive the browser lease. Use its existing maximum
+  // as the upper bound for the signed duration, without granting more lease time.
+  if (postSubmitTimeoutMs !== undefined
+    && (!Number.isSafeInteger(postSubmitTimeoutMs) || postSubmitTimeoutMs < 1 || postSubmitTimeoutMs > MAX_LEASE_MS))
+    fail('invalid_input');
+  const result = { steps, success, ...(setup ? { setup } : {}),
+    ...(postSubmitTimeoutMs !== undefined ? { postSubmitTimeoutMs } : {}) };
   if (value.credentialCompatibility !== undefined) {
     // Old records contain only a full recipe hash, not enough information to
     // infer a safe destination. The signed provider may carry exact previous
@@ -956,7 +963,7 @@ export function normalizeVisualAuthentication(value, policy) {
     if (!exact(compatibility, ['previousRecipes']) || !Array.isArray(compatibility.previousRecipes)
       || compatibility.previousRecipes.length < 1 || compatibility.previousRecipes.length > 4) fail('invalid_input');
     const previousRecipes = compatibility.previousRecipes.map(previous => {
-      if (!exact(previous, ['steps', 'success', 'setup'])) fail('invalid_input');
+      if (!exact(previous, ['steps', 'success', 'setup', 'postSubmitTimeoutMs'])) fail('invalid_input');
       const normalized = normalizeVisualAuthentication(previous, policy);
       if (!normalized || credentialDeliveryFingerprint(normalized) !== credentialDeliveryFingerprint(result)) fail('invalid_input');
       return normalized;
@@ -968,10 +975,19 @@ export function normalizeVisualAuthentication(value, policy) {
   return result;
 }
 
-// Static setup copy cannot change credential destinations, invalidate a saved
-// login or clear an unknown-outcome fence. Legacy field/follow fingerprints
-// remain byte-identical; all executable recipe fields stay in this digest.
-export const visualAuthenticationFingerprint = ({ setup: _presentation, credentialCompatibility: _evidence, ...definition }) => crypto.createHash('sha256').update(JSON.stringify(definition)).digest('hex');
+// Setup copy and observation duration do not change credential delivery.
+// Keep the original fingerprint so both saved credentials and the record of
+// an unresolved attempt survive a timeout change.
+export const visualAuthenticationFingerprint = ({ setup: _presentation, credentialCompatibility: _evidence, postSubmitTimeoutMs: _duration, ...definition }) => hash(definition);
+
+function visualAuthenticationPolicyFingerprint(definition) {
+  if (!definition) return null;
+  const fingerprint = visualAuthenticationFingerprint(definition);
+  // Pin an explicit duration to the running worker without changing the owner
+  // fingerprint for callers whose recipes omit it.
+  return definition.postSubmitTimeoutMs === undefined
+    ? fingerprint : hash([fingerprint, definition.postSubmitTimeoutMs]);
+}
 
 /** Only delivery of reusable stored secrets belongs in this digest. Keep the
  * entire exact secret-bearing step (including manual guards, submit and IDs),
@@ -1102,7 +1118,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
     credentials.attempt = attempt;
     await store.writeCredentials(credentials);
     const requestedAt = now(), inputUntil = requestedAt + (method === 'email' ? 120_000 : 30_000);
-    let observeUntil = inputUntil;
+    let postSubmitUntil;
     if (method === 'email') {
       if (typeof prepareMail !== 'function') fail('invalid_input');
       await prepareMail({ credentials, requestedAt, expiresAt: inputUntil });
@@ -1112,7 +1128,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
       if (fresh.state !== 'challenge' || fresh.stepId !== initial.stepId || fresh.documentId !== initial.documentId) fail('authentication_unknown');
     }
     let probe = initial;
-    while (now() < observeUntil) {
+    while (now() < (postSubmitUntil ?? inputUntil)) {
       active();
       if (probe.state === 'success') {
         attempt.state = 'complete'; await store.writeCredentials(credentials);
@@ -1175,14 +1191,18 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
         // Only a positively acknowledged path-bound password submission earns
         // this extra observation time. Input and the browser lease keep their
         // original deadlines, even if another signed challenge appears later.
-        if (step.protectedPasswordPost) observeUntil = now() + 5 * 60_000;
+        if (step.protectedPasswordPost) postSubmitUntil = now() + (definition.postSubmitTimeoutMs ?? 60_000);
       }
-      // Slow app startup needs no high-frequency DOM polling.
-      await wait(observeUntil === inputUntil ? 200 : 1_000); active(); probe = await observe(attempt.steps.length > 0);
+      // App startup needs no high-frequency DOM polling. Bound the last
+      // sleep by the signed duration so even a short override is honored.
+      const remaining = (postSubmitUntil ?? inputUntil) - now();
+      if (remaining <= 0) break;
+      await wait(Math.min(remaining, postSubmitUntil === undefined ? 200 : 1_000));
+      active(); probe = await observe(attempt.steps.length > 0);
       // Unknown after submission can be a normal redirect/SPA loading state.
       // Wait only within this attempt; never choose another field or method.
     }
-    return { state: 'manual_input_required', reason: observeUntil === inputUntil ? 'authentication_unknown' : 'authentication_timeout' };
+    return { state: 'manual_input_required', reason: postSubmitUntil === undefined ? 'authentication_unknown' : 'authentication_timeout' };
   } finally {
     // The mail broker persists its structural outcome through this SAME
     // credentials object before we erase the in-memory secret strings. A late

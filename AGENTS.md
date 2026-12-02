@@ -39,8 +39,9 @@ publication tooling также остаются вне этого публичн
 - Path-bound protected password forms may enable their own submit on input.
   Recheck the same button and POST destination while filling. Require native
   enablement before clicking, and keep the original attempt fence if it never
-  enables. After an acknowledged submit, follow the same detached browser for
-  up to five minutes without extending its input deadline or lease. See
+  enables. After an acknowledged submit, observe the same detached browser
+  for 60 seconds by default. A signed recipe may set `postSubmitTimeoutMs`.
+  Preserve the input deadline, browser lease, saved login and attempt fence. See
   [visual authentication](docs/visual-browser.md).
 
 - Encrypted task description edits and direct comment writes project canonical
