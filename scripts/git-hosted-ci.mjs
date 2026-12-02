@@ -86,6 +86,21 @@ export function effectiveHostedJobs(run, pages) {
   return [...latest.values()];
 }
 
+// GitHub can copy a retained job into the new attempt under a new ID. It
+// preserves the original execution interval and runner. A copy did not upload
+// anything, so resolve the original record before naming its artifacts.
+export function hostedJobExecution(job, pages) {
+  const started = Date.parse(job.started_at), finished = Date.parse(job.completed_at);
+  if (!Number.isFinite(started) || !Number.isFinite(finished) || started > finished || job.conclusion !== 'success') {
+    throw Error('Missing successful hosted job execution');
+  }
+  const copies = pages.flatMap(page => page.jobs).filter(row => row.name === job.name
+    && row.status === 'completed' && row.conclusion === 'success'
+    && row.run_id === job.run_id && row.head_sha === job.head_sha && row.runner_id === job.runner_id
+    && row.started_at === job.started_at && row.completed_at === job.completed_at);
+  return {attempt: Math.min(...copies.map(row => row.run_attempt)), started, finished};
+}
+
 export function validateJobs(run, pages, names) {
   const jobs = effectiveHostedJobs(run, pages);
   for (const job of jobs) {

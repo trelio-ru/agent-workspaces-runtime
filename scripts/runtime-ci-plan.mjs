@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { effectiveHostedJobs } from './git-hosted-ci.mjs';
+import { effectiveHostedJobs, hostedJobExecution } from './git-hosted-ci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/u;
@@ -163,19 +163,24 @@ export const runtimeCiInputs = (selection, jobsPages) => {
   };
   const planner = completed('Runtime CI plan');
   const worker = completed('Build native Windows private worker');
-  // Artifact names are immutable within the run and carry the producer's
-  // attempt. The workflow wires the worker output to every consumer via needs.
-  // A later producer run invalidates surviving consumers of its old artifact.
+  const planExecution = hostedJobExecution(planner, jobsPages);
+  const workerExecution = hostedJobExecution(worker, jobsPages);
+  // A copied row can get the new attempt number without observing a new
+  // producer. Compare the actual start of each consumer to its inputs.
   const consumesWorker = new Set(requiredRuntimeCiJobs('full')
     .filter(name => ![planner.name, worker.name, 'Canonical main Git guard'].includes(name)));
   const requiredNames = new Set(requiredRuntimeCiJobs('full'));
-  if (jobs.some(job => job.conclusion === 'success' && requiredNames.has(job.name)
-    && (job.run_attempt < planner.run_attempt || (consumesWorker.has(job.name) && job.run_attempt < worker.run_attempt)))) {
-    throw Error('Hosted job used superseded CI inputs');
+  for (const job of jobs) {
+    if (job.name === planner.name || job.conclusion !== 'success' || !requiredNames.has(job.name)) continue;
+    const start = Date.parse(job.started_at);
+    if (!Number.isFinite(start) || start < planExecution.finished
+      || consumesWorker.has(job.name) && start < workerExecution.finished) {
+      throw Error('Hosted job used superseded CI inputs');
+    }
   }
-  return {jobs, planAttempt: planner.run_attempt,
-    planArtifact: `runtime-ci-plan-a${planner.run_attempt}`,
-    workerArtifact: `windows-private-worker-a${worker.run_attempt}`};
+  return {jobs, planAttempt: planExecution.attempt,
+    planArtifact: `runtime-ci-plan-a${planExecution.attempt}`,
+    workerArtifact: `windows-private-worker-a${workerExecution.attempt}`};
 };
 
 export const verifyRuntimeCiGate = ({receipt, selection, jobsPages, recomputedPlan}) => {

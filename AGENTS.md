@@ -11,6 +11,10 @@ Passive monitor refusals likewise consume complete bounded stderr privately
 (legacy stdout only when stderr is empty), then expose only reviewed source
 codes or the original exit bucket. Success/partial-pipe guards stay unchanged.
 
+GitHub can copy successful jobs to a new attempt with new IDs. Match the
+original execution interval and runner before selecting its immutable artifact.
+Compare consumer start times to the actual producer when checking inputs.
+
 ## Назначение репозитория
 
 Этот публичный репозиторий – канонический источник generic Trelio host runtime.

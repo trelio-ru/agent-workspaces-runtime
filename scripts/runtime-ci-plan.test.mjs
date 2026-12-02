@@ -15,8 +15,12 @@ const entryPath = 'host-runtime/scripts/trelio-assistant-entry.mjs';
 const modified = name => ({path: name, status: 'M', oldMode: '100644', newMode: '100644', oldOid: baseSha, newOid: headSha});
 const plan = (changes = [modified(sourcePath)], readSource = () => 'import fs from "node:fs";\nconst value = 1;') =>
   planRuntimeCi({baseSha, headSha, changes, readSource});
-const jobsFor = profile => requiredRuntimeCiJobs(profile).map((name, index) =>
-  ({id: index + 1, run_id: 50, run_attempt: 2, head_sha: headSha, name, status: 'completed', conclusion: 'success'}));
+const time = minute => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+const jobsFor = profile => requiredRuntimeCiJobs(profile).map((name, index) => {
+  const started = name === 'Runtime CI plan' ? 0 : name === 'Build native Windows private worker' ? 2 : 4 + index;
+  return {id: index + 1, run_id: 50, run_attempt: 2, head_sha: headSha, name, status: 'completed', conclusion: 'success',
+    runner_id: index + 10, started_at: time(started), completed_at: time(started + 1)};
+});
 const setup = (selected = plan()) => ({receipt: {...selected, runId: 50, runAttempt: 2, event: 'pull_request', pullRequestNumber: 7}, recomputedPlan: selected,
   selection: {runId: 50, runAttempt: 2, headSha, event: 'pull_request'},
   jobsPages: [{jobs: jobsFor(selected.profile), total_count: requiredRuntimeCiJobs(selected.profile).length}]});
@@ -167,7 +171,7 @@ test('tag gate rejects forged diff/profile, stale run/attempt/base/head and inco
   assert.throws(() => verifyRuntimeCiGate(pages));
 });
 
-test('the tag gate reuses the plan and immutable worker of a job-only rerun', () => {
+test('copied jobs with new IDs still bind to their original immutable plan and worker', () => {
   const state = setup(plan([modified('scripts/runtime-ci-plan.mjs')]));
   state.receipt.runAttempt = 1;
   const jobs = state.jobsPages[0].jobs;
@@ -175,11 +179,14 @@ test('the tag gate reuses the plan and immutable worker of a job-only rerun', ()
   for (const job of jobs) job.run_attempt = 1;
   const failed = jobs.find(job => job.name === failedName);
   failed.conclusion = 'failure';
-  jobs.unshift({...failed, id: 700, run_attempt: 2, conclusion: 'success'});
-  state.jobsPages[0].total_count++;
+  // This is the actual GitHub all-attempts shape. Retained jobs have new IDs
+  // and attempt numbers, but their original execution intervals and runner.
+  jobs.push(...jobs.map((job, index) => ({...job, id: 700 + index, run_attempt: 2,
+    ...(job === failed ? {conclusion: 'success', started_at: time(30), completed_at: time(31)} : {})})));
+  state.jobsPages[0].total_count = jobs.length;
   assert.equal(verifyRuntimeCiGate(state).workerArtifact, 'windows-private-worker-a1');
-  jobs.push({...jobs.find(job => job.name === 'Build native Windows private worker'), id: 701, run_attempt: 2});
-  state.jobsPages[0].total_count++;
+  const rerunWorker = jobs.find(job => job.name === 'Build native Windows private worker' && job.run_attempt === 2);
+  Object.assign(rerunWorker, {started_at: time(28), completed_at: time(29)});
   assert.throws(() => verifyRuntimeCiGate(state), /superseded CI inputs/u);
 });
 

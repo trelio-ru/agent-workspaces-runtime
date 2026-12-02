@@ -66,7 +66,10 @@ job history for the selected run and SHA, and keeps the last execution of
 each job. A newer failure or cancellation supersedes its earlier success.
 This supports GitHub's failed-job rerun without another full matrix run.
 
-Artifact-producing jobs publish immutable names bound to the producer attempt.
+Artifact-producing jobs publish immutable names bound to the actual producer
+execution. GitHub may copy a completed job under new IDs and attempt numbers
+while preserving its original execution interval and runner. The verifier
+uses the original record to resolve the artifact in that case.
 Consumers select those names through the declared workflow dependencies.
 The runtime tag verifier reads the effective producer names and rejects an
 older consumer of a superseded planner or worker. It rechecks the run

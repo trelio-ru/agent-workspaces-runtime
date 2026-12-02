@@ -3,7 +3,7 @@ import {createHash} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {read} from './git-coordinator.mjs';
-import {validateJobs} from './git-hosted-ci.mjs';
+import {hostedJobExecution, validateJobs} from './git-hosted-ci.mjs';
 import {validateWindowsPrivateWorker} from './validate-windows-private-worker.mjs';
 
 const repository = 'trelio-ru/agent-workspaces-runtime';
@@ -77,7 +77,7 @@ export function findHostedWindowsWorker({cwd, baseSha, key, getJson = githubJson
     // New workflows publish an immutable name for each producer attempt. The
     // old unversioned upload cannot have been overwritten by another producer.
     const expected = live.some(item => item.name?.startsWith(artifactName + '-a'))
-      ? artifactName + '-a' + worker.run_attempt : artifactName;
+      ? artifactName + '-a' + hostedJobExecution(worker, [jobs]).attempt : artifactName;
     const matches = live.filter(item => item.name === expected);
     if (!matches.length) continue;
     const [artifact] = matches;

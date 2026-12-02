@@ -19,6 +19,7 @@ const run = (id, overrides = {}) => ({
 const artifact = {id: 71, name: 'windows-private-worker', digest, expired: false, size_in_bytes: 100};
 const workerJob = (source, overrides = {}) => ({id: 91, name: 'Build native Windows private worker',
   run_id: source.id, run_attempt: source.run_attempt, head_sha: source.head_sha,
+  started_at: '2026-01-01T00:00:00Z', completed_at: '2026-01-01T00:01:00Z', runner_id: 17,
   status: 'completed', conclusion: 'success', runner_group_name: 'GitHub Actions', ...overrides});
 const inventory = runs => ({workflow_runs: runs});
 const availableArtifacts = (...artifacts) => ({total_count: artifacts.length, artifacts});
@@ -48,6 +49,19 @@ test('worker selection verifies the official workflow, main lineage, build input
   });
   assert.deepEqual(selected, {id: artifact.id, digest: artifact.digest});
   assert.equal(seen.length, 4);
+});
+
+test('a copied producer points to the immutable artifact of its actual attempt', () => {
+  const source = run(7, {run_attempt: 2});
+  const retained = workerJob(source, {run_attempt: 1});
+  const copy = {...retained, id: 92, run_attempt: 2};
+  const selected = findHostedWindowsWorker({
+    cwd: '/fixture', baseSha: candidateBase, key, isAncestor: () => true, resolveInputs: () => key,
+    getJson: (_cwd, endpoint) => endpoint.startsWith('workflows/') ? inventory([source])
+      : endpoint.includes('/artifacts?') ? availableArtifacts({...artifact, name: 'windows-private-worker-a1'})
+        : jobs(copy, retained),
+  });
+  assert.deepEqual(selected, {id: artifact.id, digest: artifact.digest});
 });
 
 test('a digest is insufficient without one exact artifact and successful hosted worker job', () => {
