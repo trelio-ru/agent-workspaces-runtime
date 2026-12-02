@@ -367,7 +367,10 @@ test('native site dialogs recover without replay in text/image modes and restore
         window.onbeforeunload=event=>{event.preventDefault();return 'unsaved';};
         document.getElementById('draft').textContent='UNSAVED_DRAFT_STILL_HERE';">Edit draft</button>
       <p id="draft" style="position:absolute;top:540px"></p>
-      <button style="position:absolute;left:${left}px;top:625px;width:300px;height:60px" onclick="
+      <!-- Keep the last control inside the hosted Windows content viewport.
+           The text case still requires a genuine renderer hit near the same
+           vertical range as the other controls, without a scroll or retry. -->
+      <button style="position:absolute;left:${left}px;top:370px;width:300px;height:60px" onclick="
         window.onbeforeunload=null;
         document.getElementById('draft').textContent='DRAFT_SAVED';">Save draft</button>
       <script>document.getElementById('permission').textContent=Notification.permission;</script>`);
@@ -455,7 +458,7 @@ test('native site dialogs recover without replay in text/image modes and restore
       assert.equal(unwantedNavigation, 0);
       // The handler survives cancellation. Saving disarms it through the
       // fixture's own control before graceful browser/profile shutdown.
-      view = ready(await click(view, observationMode, 'Save draft', { x: 100, y: 650 }));
+      view = ready(await click(view, observationMode, 'Save draft', { x: 100, y: 400 }));
       if (observationMode === 'text') assert.match(view.text, /DRAFT_SAVED/u);
       await browser.close(); browser = undefined;
       assert.ok(snapshot, 'the second mode exercises an actually restored profile');
