@@ -54,6 +54,25 @@ test('password outcome evidence stays a screenshot-only refusal without a frame 
     assert.throws(() => validateVisualResult({ ...evidence, ...extra }), /VISUAL_RESULT_INVALID/);
 });
 
+test('site dialog refusals expose fixed recovery instructions and no page data', () => {
+  const sessionId = randomUUID();
+  for (const [reason, instruction] of [
+    ['site_dialog_document_unverified', /before this page could be verified/u],
+    ['site_dialog_unsupported', /cannot be handled by the browser runtime/u],
+    ['site_dialog_answer_unverified', /Do not send the response, click, or save again/u],
+  ]) {
+    const source = visualStatus('manual_input_required', reason, { sessionId });
+    const parsed = parseVisualSkillOutput(JSON.stringify(source));
+    const [block] = visualMcpResult(parsed).content;
+    assert.match(JSON.parse(block.text).instruction, instruction);
+    assert.throws(() => validateVisualResult({ ...source, state: 'ready' }), /VISUAL_RESULT_INVALID/);
+    for (const extra of [{ url: 'https://private.example' }, { message: 'PRIVATE' }, { frameId: randomUUID() }, { instruction: 'PRIVATE' }])
+      assert.throws(() => validateVisualResult({ ...source, ...extra }), /VISUAL_RESULT_INVALID/);
+  }
+  const generic = visualMcpResult(visualStatus('error', 'manual_control_active', { sessionId }));
+  assert.match(JSON.parse(generic.content[0].text).instruction, /only if it was explicitly requested or observed/u);
+});
+
 test('closed startup diagnostics cross actual worker HTTP and typed MCP unchanged without raw output fallback', async () => {
   let diagnostic = { stage: 'browser_spawn', code: 'browser_exited', exitCode: 1, signal: 'SIGTERM' };
   const server = createVisualControlServer({ token: 'a'.repeat(64), dispatch: async () => visualStatus('error', 'bootstrap_failed', { diagnostic }) });

@@ -915,18 +915,45 @@ test('unknown answer outcome remains consumed; unsupported dialogs and manual ph
   const page = await worker.dispatch('read-text');
   const modal = await worker.dispatch('click', { frameId: page.frameId, x: 20, y: 30 });
   worker.failAnswer = true;
-  assert.equal((await worker.dispatch('key', { frameId: modal.frameId, key: 'Enter' })).reason, 'operation_failed');
+  assert.equal((await worker.dispatch('key', { frameId: modal.frameId, key: 'Enter' })).reason, 'site_dialog_answer_unverified');
   assert.equal((await worker.dispatch('key', { frameId: modal.frameId, key: 'Enter' })).reason, 'stale_frame');
-  assert.equal((await worker.dispatch('read-text')).state, 'manual_input_required');
+  assert.deepEqual(await worker.dispatch('read-text'), { state: 'manual_input_required', reason: 'site_dialog_answer_unverified' });
   assert.equal(worker.answers.length, 1); worker.humanClose();
-  for (const [type, message] of [['unknown', 'PRIVATE_UNKNOWN'], ['confirm', 'x'.repeat(4001)]]) {
-    worker.open(type, message, { defaultPrompt: 'PRIVATE_DEFAULT' });
-    assert.equal((await worker.dispatch('read-text')).state, 'manual_input_required'); worker.humanClose();
-  }
+  worker.open('unknown', 'PRIVATE_UNKNOWN', { defaultPrompt: 'PRIVATE_DEFAULT' });
+  assert.deepEqual(await worker.dispatch('read-text'), { state: 'manual_input_required', reason: 'site_dialog_unsupported' });
+  worker.humanClose();
+  worker.restoreDocument('unverified');
+  worker.open('confirm', 'PRIVATE_UNVERIFIED');
+  assert.deepEqual(await worker.dispatch('read-text'), { state: 'manual_input_required', reason: 'site_dialog_document_unverified' });
+  assert.equal(worker.answers.length, 1);
+  worker.humanClose();
+  assert.equal((await worker.dispatch('read-text')).state, 'ready');
   assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_/);
   const manual = await dialogWorker({ manual: true }); manual.open('confirm', 'PRIVATE_LOGIN');
-  assert.equal((await manual.dispatch('read-text')).state, 'manual_input_required');
+  assert.deepEqual(await manual.dispatch('read-text'), { state: 'manual_input_required', reason: 'manual_control_active' });
   assert.doesNotMatch(JSON.stringify(manual.sent), /PRIVATE_LOGIN/);
+});
+
+test('a verified dialog with unreadable text can be dismissed without approving or entering text', async () => {
+  const worker = await dialogWorker();
+  await worker.dispatch('read-text');
+  for (const [type, message, label] of [
+    ['confirm', 'PRIVATE_LONG '.repeat(400), 'Cancel (Escape)'],
+    ['prompt', 'PRIVATE_LINE\n'.repeat(41), 'Cancel (Escape)'],
+    ['alert', 'PRIVATE_CONTROL\x00', 'Dismiss (Escape)'],
+  ]) {
+    worker.open(type, message, { defaultPrompt: 'PRIVATE_DEFAULT' });
+    const dialog = await worker.dispatch('read-text');
+    assert.equal(dialog.state, 'ready');
+    assert.match(dialog.text, /could not be shown in full/);
+    const [button] = dialog.controls;
+    assert.deepEqual(dialog.controls.map(control => control.label), [label]);
+    assert.equal((await worker.dispatch('key', { frameId: dialog.frameId, key: 'Enter' })).reason, 'invalid_input');
+    assert.equal((await worker.dispatch('type-text', { frameId: dialog.frameId, text: 'answer' })).reason, 'invalid_input');
+    assert.equal((await worker.dispatch('click', { frameId: dialog.frameId, x: button.x, y: button.y })).text, 'Original site result');
+  }
+  assert.deepEqual(worker.answers, [{ accept: false }, { accept: false }, { accept: false }]);
+  assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_/u);
 });
 
 test('prompt stages ordinary text with a new frame and never submits the website default', async () => {

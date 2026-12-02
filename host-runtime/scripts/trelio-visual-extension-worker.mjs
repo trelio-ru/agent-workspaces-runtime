@@ -794,12 +794,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (guardFailed) throw documentBlocked(guardDiagnostic);
     if (observation.generation !== navigationGeneration(observation.tabId)) throw Error('stale_frame');
   }
-  function dialogText(dialog) {
+  function dialogRefusal(dialog) {
     // A renderer blocked by a dialog cannot answer the credential guard. Only
-    // the SAME document's successful pre-input/read guard admits its message.
-    if (manual || authenticating || !['alert', 'confirm', 'prompt', 'beforeunload'].includes(dialog.type)
+    // the SAME document's successful pre-input/read guard admits a response.
+    // A native dialog does not itself hand the window to a human.
+    if (manual || authenticating) return 'manual_control_active';
+    if (dialog.consumed) return 'site_dialog_answer_unverified';
+    if (!['alert', 'confirm', 'prompt', 'beforeunload'].includes(dialog.type)) return 'site_dialog_unsupported';
+    if (guardFailed || documentFailures.has(dialog.tabId) || httpFailures.has(dialog.tabId)
       || dialogGuards.get(dialog.tabId) !== dialog.generation
-      || dialog.generation !== navigationGeneration(dialog.tabId) || !allowed(dialog.url)) return null;
+      || dialog.generation !== navigationGeneration(dialog.tabId) || !allowed(dialog.url)) return 'site_dialog_document_unverified';
+    return null;
+  }
+  const siteDialogUnavailable = reason => ({ state: 'manual_input_required', reason });
+  function dialogText(dialog) {
     // The safe recovery for a dirty editor is to stay on the original page.
     // Use fixed browser copy and never surface or rely on its site-supplied message.
     if (dialog.type === 'beforeunload') return ['Leaving could discard changes. Stay on this page to check the form.'];
@@ -822,7 +830,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     activeStartup();
     const dialog = currentDialog();
     if (!dialog) throw Error('stale_frame');
-    if (!dialogText(dialog) || dialog.consumed) return Promise.resolve({ state: 'manual_input_required', reason: 'manual_control_active' });
+    const refusal = dialogRefusal(dialog);
+    if (refusal) return Promise.resolve(siteDialogUnavailable(refusal));
     // The native message is immutable until closed. Reuse its one-use token
     // for repeated observations, including a late original input completion;
     // an unobserved background capture must not invalidate the model's card.
@@ -838,19 +847,24 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return dialog.rendering;
   }
   async function renderDialog(dialog) {
-    const lines = dialogText(dialog);
-    if (!lines) return { state: 'manual_input_required', reason: 'manual_control_active' };
+    const nativeLines = dialogText(dialog);
+    // If the site supplied a message that cannot be shown completely within
+    // the observation bounds, never show a misleading prefix or allow approval.
+    // Explicit cancellation is still useful on this already verified page.
+    const omitted = !nativeLines;
+    const lines = nativeLines ?? ['The website message could not be shown in full. You can close this dialog without approving it.'];
     const width = 1280, height = Math.max(360, 230 + lines.length * 26);
     const isPrompt = dialog.type === 'prompt', isLeaving = dialog.type === 'beforeunload';
     const textStaged = isPrompt && typeof dialog.promptText === 'string';
-    const canAccept = !isLeaving && (!isPrompt || textStaged);
+    const canAccept = !omitted && !isLeaving && (!isPrompt || textStaged);
     const buttons = [];
-    if (dialog.type !== 'alert') buttons.push({ label: isLeaving ? 'Stay on page (Escape)' : 'Cancel (Escape)',
+    if (dialog.type !== 'alert' || omitted) buttons.push({ label: isLeaving ? 'Stay on page (Escape)'
+      : dialog.type === 'alert' ? 'Dismiss (Escape)' : 'Cancel (Escape)',
       accept: false, x: width - (canAccept ? 440 : 190), y: height - 56 });
     if (canAccept) buttons.push({ label: 'OK (Enter)', accept: true, x: width - 190, y: height - 56 });
-    const hint = isPrompt && (textStaged ? 'Text is ready. Choose OK to submit it or Cancel to discard it.'
+    const hint = isPrompt && !omitted && (textStaged ? 'Text is ready. Choose OK to submit it or Cancel to discard it.'
       : 'Use type-text with this frame to enter ordinary text. The website default stays hidden.');
-    const message = isLeaving ? lines[0] : dialog.message;
+    const message = isLeaving || omitted ? lines[0] : dialog.message;
     const frameId = crypto.randomUUID();
     const value = { state: 'ready', frameId, width, height,
       scroll: { up: false, down: false, left: false, right: false } };
@@ -882,7 +896,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       value.image = { mimeType: 'image/png', data: btoa(binary) };
     }
     if (currentDialog() !== dialog || dialog.consumed || Date.now() >= config.deadlineAt) throw Error('stale_frame');
-    frame = { frameId, tabId: dialog.tabId, dialogId: dialog.id, dialogTabId: dialog.tabId, at: Date.now(), width, height, buttons };
+    const refusal = dialogRefusal(dialog);
+    if (refusal) return siteDialogUnavailable(refusal);
+    frame = { frameId, tabId: dialog.tabId, dialogId: dialog.id, dialogTabId: dialog.tabId, at: Date.now(), width, height, buttons,
+      promptInput: isPrompt && !omitted };
     observedFrameId = frameId;
     dialog.observedFrame = frame; dialog.observation = value;
     return value;
@@ -894,8 +911,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return { dialog, f };
   }
   function stagePromptText(args) {
-    const { dialog } = reviewedDialog(args);
-    if (dialog.type !== 'prompt' || !dialogText(dialog)
+    const { dialog, f } = reviewedDialog(args);
+    const refusal = dialogRefusal(dialog);
+    if (refusal) return siteDialogUnavailable(refusal);
+    if (!f.promptInput
       || typeof args.text !== 'string' || !args.text.length || args.text.length > 4000
       || !args.text.isWellFormed() || /[\u0000-\u001f]/u.test(args.text)) throw Error('invalid_input');
     // Typing replaces the pending visible answer request. It cannot answer
@@ -907,7 +926,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   function answerDialog(op, args) {
     const { dialog, f } = reviewedDialog(args);
-    if (!dialogText(dialog)) return { state: 'manual_input_required', reason: 'manual_control_active' };
+    const refusal = dialogRefusal(dialog);
+    if (refusal) return siteDialogUnavailable(refusal);
     let accept;
     if (op === 'key' && ['Enter', 'Escape'].includes(args.key)) accept = args.key === 'Enter';
     else if (op === 'click' && Number.isInteger(args.x) && Number.isInteger(args.y)) {
@@ -915,8 +935,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!button) throw Error('invalid_input');
       accept = button.accept;
     } else throw Error('invalid_input');
-    if (accept && (dialog.type === 'beforeunload' || dialog.type === 'prompt' && typeof dialog.promptText !== 'string'))
-      throw Error('invalid_input');
+    if (accept && !f.buttons.some(button => button.accept)) throw Error('invalid_input');
     const answer = { accept, ...(accept && dialog.type === 'prompt' ? { promptText: dialog.promptText } : {}) };
     // Consume BEFORE the one native answer. A lost response, a human click,
     // another tab or the next dialog cannot reuse this observation token.
@@ -924,6 +943,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     dialog.consumed = true; frame = undefined; observedFrameId = undefined;
     return command(dialog.tabId, 'Page.handleJavaScriptDialog', answer).then(() => {
       if (dialogs.get(dialog.tabId) === dialog) dialogs.delete(dialog.tabId);
+    }, error => {
+      // The debugger may fail before reporting whether Chromium dismissed the
+      // dialog. If this exact dialog is still observed, preserve its consumed
+      // state and return the closed diagnosis rather than inviting a retry.
+      if (currentDialog() === dialog) return siteDialogUnavailable('site_dialog_answer_unverified');
+      throw error;
     });
   }
   async function awaitExecution(execution) {

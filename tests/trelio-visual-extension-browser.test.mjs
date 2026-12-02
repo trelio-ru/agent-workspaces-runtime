@@ -331,7 +331,7 @@ test('lifecycle failure callbacks contain closed original errno/syscall only, ne
 
 test('native site dialogs recover without replay in text/image modes and restored profiles deny notifications', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-dialog-')));
-  const effects = [], promptAnswers = [];
+  const effects = [], promptAnswers = [], oversizedAnswers = [];
   let snapshot, browser, clickStarts = 0, unwantedNavigation = 0;
   t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
   const server = http.createServer((request, response) => {
@@ -339,6 +339,7 @@ test('native site dialogs recover without replay in text/image modes and restore
     if (url.pathname === '/click-start') { clickStarts++; response.end(); return; }
     if (url.pathname === '/effect') { effects.push({ answer: url.searchParams.get('answer'), count: url.searchParams.get('count'), permission: url.searchParams.get('permission') }); response.end(); return; }
     if (url.pathname === '/prompt-effect') { promptAnswers.push(url.searchParams.get('answer')); response.end(); return; }
+    if (url.pathname === '/oversized-effect') { oversizedAnswers.push(url.searchParams.get('answer')); response.end(); return; }
     if (url.pathname === '/discard-draft') unwantedNavigation++;
     const left = url.searchParams.get('layout') === 'offset' ? 220 : 20;
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -355,6 +356,9 @@ test('native site dialogs recover without replay in text/image modes and restore
       <button style="position:absolute;left:${left}px;top:300px;width:300px;height:60px" onclick="
         const answer=prompt('Draft name?','PRIVATE_DEFAULT');
         fetch('/prompt-effect?answer='+encodeURIComponent(answer));">Name draft</button>
+      <button style="position:absolute;left:${left}px;top:380px;width:300px;height:55px" onclick="
+        const answer=confirm('PRIVATE_OVERSIZED '.repeat(400));
+        fetch('/oversized-effect?answer='+answer);">Show long confirmation</button>
       <button style="position:absolute;left:${left}px;top:455px;width:300px;height:60px" onclick="
         window.onbeforeunload=event=>{event.preventDefault();return 'unsaved';};
         document.getElementById('draft').textContent='UNSAVED_DRAFT_STILL_HERE';">Edit draft</button>
@@ -416,6 +420,14 @@ test('native site dialogs recover without replay in text/image modes and restore
       for (let attempt = 0; promptAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(promptAnswers.length, expected);
       assert.equal(promptAnswers.at(-1), 'SYNTHETIC_DRAFT_NAME');
+      const oversized = ready(await click(view, observationMode, 'Show long confirmation', { x: 100, y: 405 }));
+      if (observationMode === 'text') assert.deepEqual(oversized.controls.map(control => control.label), ['Cancel (Escape)']);
+      assert.doesNotMatch(JSON.stringify(oversized), /PRIVATE_OVERSIZED/u);
+      assert.equal((await browser.call('key', { frameId: oversized.frameId, key: 'Enter' })).reason, 'invalid_input');
+      view = ready(await browser.call('key', { frameId: oversized.frameId, key: 'Escape' }));
+      for (let attempt = 0; oversizedAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(oversizedAnswers.length, expected);
+      assert.equal(oversizedAnswers.at(-1), 'false');
       view = ready(await click(view, observationMode, 'Edit draft', { x: 100, y: 480 }));
       const beforeunload = ready(await browser.call('navigate', { url: origin + '/discard-draft' }));
       if (observationMode === 'text') assert.equal(beforeunload.controls[0].label, 'Stay on page (Escape)');

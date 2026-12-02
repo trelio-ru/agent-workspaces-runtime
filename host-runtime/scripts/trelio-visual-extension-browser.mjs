@@ -14,7 +14,7 @@ import { visualCookieState } from './trelio-visual-cookie-state.mjs';
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
-import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult } from './trelio-visual-result.mjs';
+import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
@@ -1291,13 +1291,14 @@ export class ExtensionVisualBrowser {
         return visualStatus(value.state, value.reason, { sessionId: this.sessionId,
           frameId: value.frameId, submitPoint: value.submitPoint });
       }
-      // A native interaction outside the ordinary site dialog contract is a
-      // concrete handoff, not a successful click or a generic transport error.
-      // Keep the browser and original attempt alive; the caller can ask its
-      // owner through the existing task/intake workflow without replaying input.
+      // A site dialog can block input without an actual manual handoff. Keep
+      // its closed cause in status without flipping the manual/login gate or
+      // claiming an outcome for the original click.
       if (value.state === 'manual_input_required') {
-        this.#state = value.state; this.#setupReason = 'manual_control_active';
-        return visualStatus(value.state, 'manual_control_active', { sessionId: this.sessionId });
+        const dialogBlocked = visualSiteDialogInstruction(value.reason);
+        if (dialogBlocked && Object.keys(value).sort().join(',') !== 'reason,state') throw fault('invalid_input');
+        this.#state = value.state; this.#setupReason = dialogBlocked ? value.reason : 'manual_control_active';
+        return visualStatus(value.state, this.#setupReason, { sessionId: this.sessionId });
       }
       if (value.state !== 'ready') throw fault('operation_failed');
       // A dialog opened during extraction, or an older worker, cannot fulfill

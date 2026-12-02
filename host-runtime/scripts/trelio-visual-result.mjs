@@ -34,6 +34,15 @@ const exact = (value, keys) => value && typeof value === 'object' && !Array.isAr
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
 for (const reason of ['protected_submit_dispatched', 'protected_password_ready']) reasons.add(reason);
 for (const reason of ['clipboard_copied', 'clipboard_inserted', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty']) reasons.add(reason);
+// Only these closed facts may cross the browser boundary. Give callers the
+// same recovery instruction regardless of the website or provider skill.
+const siteDialogInstructions = new Map([
+  ['site_dialog_document_unverified', 'A website dialog opened before this page could be verified for input. If the owner can see this browser window, ask them to review the dialog. Check the original result before repeating any action.'],
+  ['site_dialog_unsupported', 'This website dialog cannot be handled by the browser runtime. If the owner can see this browser window, ask them to review the dialog. Check the original result before repeating any action.'],
+  ['site_dialog_answer_unverified', 'The browser could not verify the dialog response. Read the original site state once the dialog closes. Do not send the response, click, or save again while its outcome is unknown.'],
+]);
+export const visualSiteDialogInstruction = reason => siteDialogInstructions.get(reason);
+for (const reason of siteDialogInstructions.keys()) reasons.add(reason);
 const fail = () => { const error = new Error('VISUAL_RESULT_INVALID'); error.code = 'VISUAL_RESULT_INVALID'; throw error; };
 
 /** Audio refusal evidence is deliberately content-free. A closed stage and
@@ -212,6 +221,8 @@ function validateResult(value, discardBrowserColorProfile) {
   if (value.reason.startsWith('clipboard_') && (!uuid.test(value.sessionId ?? '')
     || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state'
     || value.state !== (['clipboard_copied', 'clipboard_inserted'].includes(value.reason) ? 'ready' : 'error'))) fail();
+  if (siteDialogInstructions.has(value.reason) && (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '')
+    || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession']))) fail();
   if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
     || !uuid.test(value.sessionId) || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();
   if (value.reason === 'protected_password_ready') {
@@ -325,6 +336,11 @@ export function visualMcpResult(value) {
     metadata.passwordFields = [PROTECTED_PASSWORD_FIELD];
     metadata.instruction = 'After verifying the intended form origin, copy passwordFields unchanged into steps[0].fields of secret_browser_prepare. The 60-second password window started at the preceding click.';
   }
+  // An older worker can report the same generic refusal for a protected form
+  // and a real manual handoff. Preserve that uncertainty in the instruction.
+  const dialogInstruction = visualSiteDialogInstruction(value.reason) ?? (value.reason === 'manual_control_active'
+    && !value.authenticationDiagnostic ? 'Browser input or observation is blocked. Report manual control only if it was explicitly requested or observed. Verify the original site state before repeating an action.' : undefined);
+  if (dialogInstruction) metadata.instruction = dialogInstruction;
   const result = { ...(value.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },
     ...(image ? [{ type: 'image', mimeType: image.mimeType, data: image.data }] : []),
