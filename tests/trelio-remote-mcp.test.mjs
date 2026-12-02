@@ -4263,7 +4263,7 @@ test("Codex recovery keeps plugin toggle and full exit conditional on client evi
   assert.equal(fallback.state, "requires_client_evidence");
   assert.equal(fallback.automatic, false);
   assert.match(fallback.instructions, /сам плагин Trelio Agent Workspaces/u);
-  assert.match(fallback.instructions, /не отдельного MCP-сервера/u);
+  assert.match(fallback.instructions, /текущее MCP-подключение предоставляет включённый плагин/u);
   assert.equal(recovery.restartAlternative.method, "fully_quit_and_reopen_application");
   assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
   assert.equal(recovery.restartAlternative.automatic, false);

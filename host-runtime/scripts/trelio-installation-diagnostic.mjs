@@ -26,7 +26,7 @@ const buildTrelioConnectionRecovery = (read, requiredActions, codexMcpRuntime) =
   connectionRetried: false,
   restartRequired: requiresClientRestart(requiredActions),
   instructions: codexMcpRuntime
-    ? "Если liveVerification.read предлагает nextCall, выполни одно штатное чтение в текущем чате через direct или Code Mode. При точном отказе следуй его причине. Восстановление клиента нужно при подтверждённом сбое MCP или отсутствии инструмента на доступных маршрутах."
+    ? "Если liveVerification.read предлагает nextCall, выполни одно штатное чтение в текущем чате через direct или Code Mode. При точном отказе следуй его причине. Восстановление клиента нужно при сбое MCP или если загруженный runtime поддерживает нужный инструмент, но клиент не выдаёт его ни на одном доступном маршруте."
     : "Если план чтения предлагает nextCall, проверь direct schema и выполни одно штатное чтение в текущем чате. При отсутствии schema перейди к восстановлению для фактического клиента. Тайм-аут анонимного запроса описывает только этот запрос. Без наблюдаемого client blocker или exact requiredAction не советуй restart. Login, pairing и переустановка требуют отдельных оснований.",
 });
 
@@ -131,20 +131,19 @@ const requireEnum = (value, allowed, fieldName) => {
 
 /**
  * These are native-client recovery instructions, never a runtime repair action.
- * The installed Codex plugin toggle reloads the owning process's configuration;
- * editing config from this separate stdio host would not perform that reload.
- * Keep the UI step with the client/user, preserve the same chat and schedules,
- * and never present toggling as a substitute for a required process restart.
- * The option names are stable, but the local doctor cannot confirm a failure
- * in the owning chat. Keep the option states conditional on client evidence
- * unless an exact diagnostic action already specifies a restart.
+ * Unified MCP is registered directly in Codex. Even if files from an earlier
+ * plugin installation exist on disk, a plugin toggle does not own this route.
+ * On other routes the client must confirm its plugin actually owns the
+ * connection before suggesting a toggle. A separate stdio process cannot
+ * observe the owning chat or perform its config reload. Leave recovery
+ * conditional on client evidence unless an exact action requires a restart.
  * Archive is excluded entirely: it can delete a chat's associated automation.
  */
-const buildCodexMcpRecoveryInspection = (restartRequired, codexMcpRuntime = false) => ({
+const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime, codexMcpUnified = false }) => ({
   state: "client_preflight_required",
   connectionRetried: false,
   restartRequired,
-  userOptions: restartRequired
+  userOptions: restartRequired || codexMcpUnified
     ? ["fully_quit_and_reopen_application"]
     : ["toggle_trelio_plugin", "fully_quit_and_reopen_application"],
   archiveRecoveryAllowed: false,
@@ -153,12 +152,13 @@ const buildCodexMcpRecoveryInspection = (restartRequired, codexMcpRuntime = fals
     state: "not_checked",
     accepted: [codexMcpRuntime ? "tool_absent_from_available_current_turn_routes" : "direct_schema_absent_in_current_turn",
       "diagnosed_stale_or_failed_mcp_connection"],
-    insufficient: [codexMcpRuntime ? "one_route_unavailable" : "empty_nested_ALL_TOOLS", "public_probe_timeout", "cli_inventory"],
+    insufficient: [codexMcpRuntime ? "one_route_unavailable" : "empty_nested_ALL_TOOLS", "public_probe_timeout",
+      "cli_inventory", "unsupported_operation_in_loaded_runtime"],
     instructions: [
       codexMcpRuntime
         ? "Проверь доступные маршруты текущего хода: direct и Code Mode. Если один не показывает инструмент, проверь другой, когда он есть. При доступном инструменте выполни обычное чтение. Если его нет, перед восстановлением MCP используй trelio_read для поддерживаемого чтения, когда этот маршрут доступен. Разбери точный ACL/OAuth/runtime-отказ по коду."
         : "Сначала проверь реально доступную direct schema текущего хода. Отсутствие только в ALL_TOOLS не является отсутствием инструмента. Если direct schema отсутствует даже при server ready, предложи восстановление выдачи tools; не приписывай серверу тайм-аут и не требуй ещё один doctor. Наличие schema ведёт к обычному direct read; его ACL/OAuth/hook-отказ разбирается по точному коду, а не через toggle.",
-      "Предлагай варианты восстановления только после наблюдения из списка evidence.accepted. Успешное чтение завершает эту ветку. Тайм-аут публичной проверки и ошибка браузера сами по себе не подтверждают сбой MCP. Отдельный обязательный restart выполняется на этапе, указанном в requiredAction.",
+      "Предлагай варианты восстановления только после наблюдения из списка evidence.accepted. Успешное чтение завершает эту ветку. Если нужная операция ещё не поддерживается загруженным runtime, проверь опубликованную подписанную версию. Ошибка валидации операции и тайм-аут публичной проверки сами по себе не подтверждают сбой MCP. Отдельный обязательный restart выполняется на этапе, указанном в requiredAction.",
     ].join(" "),
   },
   preferred: {
@@ -168,17 +168,23 @@ const buildCodexMcpRecoveryInspection = (restartRequired, codexMcpRuntime = fals
     availability: "not_checked",
     instructions: "Только через доступный штатный API текущего owner. Новый codex app-server не обновляет подключение старого процесса; private IPC, правка приложения и повторный OAuth ради reload запрещены.",
   },
-  sameThreadFallback: {
+  ...(!codexMcpUnified && { sameThreadFallback: {
     method: "toggle_trelio_plugin",
     state: restartRequired ? "not_applicable" : "requires_client_evidence",
     automatic: false,
-    instructions: `При ${codexMcpRuntime ? "наблюдаемом отсутствии инструмента на доступных маршрутах текущего хода, включая trelio_read для поддерживаемого чтения" : "наблюдаемом отсутствии direct schema в текущем ходе"} либо подтверждённом зависшем/неудачном MCP startup предложи два варианта: выключить и включить сам плагин Trelio Agent Workspaces в настройках Codex/ChatGPT → Плагины либо полностью выйти из приложения и открыть его снова. Сначала предложи переключение плагина как вариант без полного выхода. Нужен переключатель всего плагина, не отдельного MCP-сервера; дождись выключения, затем включения и вернись в прежний чат. Шаг выполняет пользователь либо доступный штатный client tool; local runtime не автоматизирует UI и не редактирует config ради имитации reload. Если переключателя нет или проверка после переключения не прошла, используй полный выход. Exact requiredAction с restartRequired=true требует полного выхода: переключение его не заменяет. Не удаляй/переустанавливай плагин, не меняй OAuth, pairing или hook trust.`,
-  },
+    ...(!restartRequired && {
+      instructions: "Предлагай выключить и снова включить сам плагин Trelio Agent Workspaces только после наблюдения из evidence.accepted и подтверждения, что текущее MCP-подключение предоставляет включённый плагин с доступным переключателем. Вернись в тот же чат. Не подменяй этот шаг правкой config, переустановкой плагина или изменением OAuth, pairing либо hook trust.",
+    }),
+  } }),
   restartAlternative: {
     method: "fully_quit_and_reopen_application",
     state: restartRequired ? "follow_required_action" : "requires_client_evidence",
     automatic: false,
-    instructions: `Объясни полный выход из ChatGPT для ОС пользователя. На Mac нужно нажать правой кнопкой на значок в Dock и выбрать «Завершить», на Windows открыть меню значка рядом с часами и выбрать «Выход». После запуска попроси написать «Продолжай» в том же чате. Закрытие окна или создание нового чата в прежнем процессе не являются полным выходом. Предложи этот вариант при ${codexMcpRuntime ? "отсутствии инструмента на доступных маршрутах, включая trelio_read для поддерживаемого чтения" : "наблюдаемом отсутствии direct schema"}, подтверждённом stale/failed MCP либо обязательном process restart; не повторяй уже выполненный restart без нового evidence и не завершай процессы автоматически.`,
+    instructions: [
+      "Предлагай полный выход, если его требует requiredAction, либо после наблюдения из evidence.accepted, когда штатный reload и применимый переключатель недоступны или не помогли.",
+      "На Mac нажми правой кнопкой на значок ChatGPT в Dock и выбери «Завершить». На Windows открой меню значка рядом с часами и выбери «Выход». После запуска попроси написать «Продолжай» в том же чате.",
+      "Закрытие окна или создание нового чата в прежнем процессе не являются полным выходом. Не повторяй уже выполненный restart без нового evidence и не завершай процессы автоматически.",
+    ].join(" "),
   },
   verification: {
     checks: ["same_thread_preserved", "linked_schedules_preserved", "fresh_mcp_starting_then_ready",
@@ -212,11 +218,13 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
           checks: ["loaded_definition", "current_definition_trust_and_enabled", "effective_hooks_and_managed_only_policy", "pretooluse_started_and_completed"],
           instructions: "Сопоставь текущий чат и call_id с владеющим App Server, его версией, effective config и hook events. Версия CLI из PATH и новый дочерний codex.exe не доказывают версию/перезапуск owner. Имя dispatch из журнала не является tool_name hook; не выводи ошибку matcher из их различия. Если клиент не раскрывает эти сведения, сохрани unknown, без изменения trust/config/OAuth.",
         } }),
-        ...(intent === "diagnostics" ? { mcpRecovery: buildCodexMcpRecoveryInspection(requiresClientRestart(requiredActions), codexMcpRuntime) } : {}),
-        pluginInventory: {
+        ...(intent === "diagnostics" ? { mcpRecovery: buildCodexMcpRecoveryInspection({
+          restartRequired: requiresClientRestart(requiredActions), codexMcpRuntime, codexMcpUnified,
+        }) } : {}),
+        ...(!codexMcpUnified && { pluginInventory: {
           command: "codex plugin list --json",
           proves: ["installed_plugin_version", "plugin_enabled_state"],
-        },
+        } }),
         mcpInventory: {
           command: "codex mcp list --json",
           proves: ["remote_mcp_registration", "local_mcp_registration"],
@@ -477,7 +485,7 @@ export const buildTrelioBootstrapVerification = ({ local }) => {
       selection: codexMcpRuntime
         ? "Используй ветку фактического клиента. Для нового Codex MCP проверь доступный direct или Code Mode маршрут. Версия CLI сама не доказывает доступность инструментов."
         : "Используй только ветку фактического клиента. CLI не определяет clientKind, direct toolset или effective routing. Codex: обычный прямой MCP-вызов вне functions.exec; ветка codex применяется только после проверки её evidence. Для другого клиента используй его штатные возможности, не инструкции Codex.",
-      codex: buildCodexMcpRecoveryInspection(requiresClientRestart(requiredActions), codexMcpRuntime),
+      codex: buildCodexMcpRecoveryInspection({ restartRequired: requiresClientRestart(requiredActions), codexMcpRuntime }),
       claudeCode: buildClaudeOAuthRecovery(),
     },
   };

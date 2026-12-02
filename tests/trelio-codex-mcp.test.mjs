@@ -1276,6 +1276,40 @@ test("new Codex diagnostics offer a real MCP read without probing anonymous HTTP
   assert.deepEqual(report.requiredActions, []);
 });
 
+test("standalone Codex diagnostics offer owner MCP reload without a plugin toggle", async t => {
+  const handler = createCodexUnifiedMcpHandler({
+    local: (message, context) => handleLocalMcpMessage(message, {
+      ...context,
+      callTool: (origin, name, args, options) => handleToolCall(origin, name, args, {
+        ...options,
+        // A leftover ready shell is not evidence that the standalone
+        // connection belongs to an enabled plugin.
+        localPrerequisiteDiagnosis: async () => ({ status: "ready", node: { status: "ready" },
+          git: { status: "ready" }, plugin: { status: "ready", loadedVersion: "3.3.2" },
+          connection: { status: "ready" } }),
+      }),
+    }),
+  });
+  t.after(() => handler.close());
+  await handler(frame("initialize"), { clientInfo });
+  const reply = await handler(frame("tools/call", {
+    name: "diagnose_trelio_installation", arguments: { clientKind: "codex", intent: "diagnostics" },
+  }), { clientInfo });
+  const report = readResult(reply);
+  assert.deepEqual(report.clientInspection.toolExposure.expectedNamespaces, ["mcp__trelio_runtime"]);
+  assert.deepEqual(report.requiredActions, []);
+  assert.equal(report.clientInspection.pluginInventory, undefined);
+  const recovery = report.clientInspection.mcpRecovery;
+  assert.equal(recovery.preferred.method, "config/mcpServer/reload");
+  assert.equal(recovery.preferred.availability, "not_checked");
+  assert.deepEqual(recovery.userOptions, ["fully_quit_and_reopen_application"]);
+  assert.equal(recovery.sameThreadFallback, undefined);
+  assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
+  assert.ok(recovery.evidence.insufficient.includes("unsupported_operation_in_loaded_runtime"));
+  assert.match(recovery.evidence.instructions, /проверь опубликованную подписанную версию/u);
+  assert.doesNotMatch(JSON.stringify(recovery), /toggle_trelio_plugin|выключить и снова включить/u);
+});
+
 test("a stalled Codex component check returns partial diagnostics before the total deadline", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const started = Promise.withResolvers();
