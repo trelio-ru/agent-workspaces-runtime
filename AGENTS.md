@@ -2428,7 +2428,9 @@ or value retry. Private legacy holder/AAD and company ACL remain separate.
   [Contract](docs/assistant-inbox.md#native-max-through-the-same-source-journal).
 
 Pre-native reservation recovery keeps the same delivery, zero start bit, lease
-and native history. After guarded renewal, observe the same live lease through
+and native history. An exact committed renewal that has expired permits the next
+lease revision under the same owned writer. Unknown renewal outcomes keep their
+original key. After guarded renewal, observe the same live lease through
 the ordinary watchdog. Test the real coordinator and native executor together for
 an answered notification and scheduled reconciliation with/without an answer.
 For a terminal reconciliation turn, re-read the protected pass by value and verify its original restriction in every v2 continuation response. See [automatic terminal continuation](docs/assistant-scheduler.md#automatic-terminal-continuation).

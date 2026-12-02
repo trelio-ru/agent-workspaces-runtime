@@ -200,6 +200,11 @@ The SAME native account/model preflight runs once, then host-only
 `beforeInvocation` performs existing `renew` with explicit `preNativeRecovery`.
 A UUID/previous lease revision is committed first in the SAME v12 delivery row;
 lost response/restart repeats that exact intent, without another delivery/chat.
+If the exact idempotent reply and current pass agree that a committed renewal
+has already expired, replace the settled intent with one for that next lease
+revision. The same owned writer has already observed the missing native
+marker. Keep the zero-start bit and freeze the new key before the same guarded
+pre-native renewal. An unresolved reply cannot rotate the key.
 Setup/identity and inbox leases, current native binding/model and the zero-start
 bit are rechecked around HTTP and before the irreversible start CAS. Watchdog
 renewal starts only after this receipt settles. Native registration history,

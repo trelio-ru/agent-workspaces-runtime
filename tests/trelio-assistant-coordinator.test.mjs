@@ -2996,11 +2996,12 @@ test(`lost first pass response preserves the exact reservation until guarded rec
   }finally{await host.close();}
 });
 
-test('expired pre-native pass recovery retains SAME SQLite intent across lost response/reopen and launches once',async t=>{
+for(const renewalExpired of [false,true])
+test(`pre-native recovery survives a lost renewal response and launches once (renewalExpired=${renewalExpired})`,async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-pre-native-recovery-'));
   const file=path.join(directory,'inbox.sqlite');let database=new DatabaseSync(file),coordinator;
   const f=fixture(t,{database,ownsDatabase:false});coordinator=f.coordinator;
-  const originalRun=f.options.native.run;let attempts=0,nativePreflights=0;const requests=[];
+  const originalRun=f.options.native.run;let nativePreflights=0;const requests=[];
   f.options.native.run=async(input,options)=>{
     nativePreflights++;
     if(nativePreflights===1)throw Object.assign(new Error('closed fixture preflight'),{code:'ASSISTANT_CODEX_UNAVAILABLE'});
@@ -3010,12 +3011,25 @@ test('expired pre-native pass recovery retains SAME SQLite intent across lost re
   let receipt=null;
   f.options.passHost.recoverPass=async(input,expected)=>{
     assert.deepEqual(expected,f.activePass());requests.push({...input});
+    const pass=f.passes.get(expected.deliveryId);
     if(!receipt){
-      const pass=f.passes.get(expected.deliveryId);assert.equal(pass.leaseRevision,input.expectedLeaseRevision);
-      Object.assign(pass,{state:'leased',leaseRevision:input.expectedLeaseRevision+1,leaseExpiresAt:new Date(Date.parse(pass.leaseExpiresAt)+3600000).toISOString()});
+      assert.equal(pass.leaseRevision,input.expectedLeaseRevision);
+      // Short clock on the fixture renewal keeps the next scheduled cycle
+      // outside this test of the original delivery.
+      Object.assign(pass,{state:'leased',leaseRevision:input.expectedLeaseRevision+1,leaseExpiresAt:new Date(f.options.now()+60_000).toISOString()});
       receipt={...pass};throw Object.assign(new Error('closed lost response'),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE'});
     }
-    assert.deepEqual(input,requests[0]);return receipt;
+    if(input.clientRequestId===requests[0].clientRequestId){
+      assert.deepEqual(input,requests[0]);return {...receipt,state:pass.state};
+    }
+    // The previous idempotent native reply identified an already expired
+    // renewal. The next revision is still for the same zero-start delivery.
+    assert.ok(renewalExpired);
+    assert.equal(pass.leaseRevision,input.expectedLeaseRevision);
+    assert.equal(input.passId,pass.passId);
+    assert.equal(pass.state,'review_required');
+    Object.assign(pass,{state:'leased',leaseRevision:input.expectedLeaseRevision+1,leaseExpiresAt:new Date(f.options.now()+20*60_000).toISOString()});
+    return {...pass};
   };
   try{
     const original={id:randomUUID(),revision:'original',taskId:f.taskId,wake:true};f.events.push(original);
@@ -3028,9 +3042,15 @@ test('expired pre-native pass recovery retains SAME SQLite intent across lost re
     const stored=database.prepare(`SELECT pass_recovery_json,delivery_id FROM assistant_inbox_deliveries WHERE kind='task'`).get();
     assert.deepEqual(JSON.parse(stored.pass_recovery_json),{passId,expectedLeaseRevision:0,clientRequestId:requests[0].clientRequestId});
     assert.equal(f.counts().runs,0);assert.equal(database.prepare('SELECT processed FROM assistant_inbox_events').get().processed,0);
+    if(renewalExpired){f.advance(2*60_000);pass.state='review_required';}
     await coordinator.close();database.close();database=new DatabaseSync(file);coordinator=createAssistantCoordinator({...f.options,database});
     await coordinator.workOnce();
-    assert.equal(requests.length,2);assert.deepEqual(requests[1],requests[0]);assert.equal(f.counts().runs,1);
+    assert.equal(requests.length,renewalExpired?3:2);assert.deepEqual(requests[1],requests[0]);assert.equal(f.counts().runs,1);
+    if(renewalExpired){
+      assert.notEqual(requests[2].clientRequestId,requests[0].clientRequestId);
+      assert.equal(requests[2].expectedLeaseRevision,1);
+      assert.equal(pass.leaseRevision,2);
+    }
     assert.equal(f.passes.size,1);assert.equal(f.passes.get(deliveryId).passId,passId);assert.equal(f.passes.get(deliveryId).threadId,threadId);
     assert.equal(database.prepare(`SELECT count(*) AS n FROM assistant_inbox_deliveries WHERE kind='task'`).get().n,1);
     assert.equal(database.prepare('SELECT processed FROM assistant_inbox_events').get().processed,1);

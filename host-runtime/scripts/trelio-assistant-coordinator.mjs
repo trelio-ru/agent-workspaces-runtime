@@ -3207,28 +3207,41 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
             if(JSON.stringify(assistantExecutionConfiguration(currentExecution))!==JSON.stringify(execution))fail('ASSISTANT_PASS_REVIEW_REQUIRED');
           };
           await recheck();
-          const intent=inbox.preparePassRecovery(job.deliveryId,{passId:admitted.passId,
+          let intent=inbox.preparePassRecovery(job.deliveryId,{passId:admitted.passId,
             expectedLeaseRevision:recoveryIntent?.expectedLeaseRevision??admitted.leaseRevision});
+          const confirmRenewal=async request=>{
+            const recovered=await passHost.recoverPass({companyId:job.scope.companyId,taskId:job.taskId,...request},expectedPass,combined);
+            lease();await recheck();
+            const live=await client.readTaskPass({companyId:job.scope.companyId,taskId:job.taskId,passId:request.passId},combined);
+            lease();await recheck();
+            // The committed reply and current pass must refer to the same
+            // lease revision and expiry. A stale or foreign reply never
+            // selects a new intent or authorizes execution.
+            if(recovered.passId!==request.passId||recovered.leaseRevision!==request.expectedLeaseRevision+1
+              ||live.state!==recovered.state||live.leaseExpiresAt!==recovered.leaseExpiresAt
+              ||live.leaseRevision!==recovered.leaseRevision||live.passId!==request.passId
+              ||live.bindingId!==expectedPass.bindingId||live.bindingRevision!==expectedPass.bindingRevision
+              ||live.deliveryId!==expectedPass.deliveryId||live.threadId!==expectedPass.threadId
+              ||JSON.stringify(live.execution)!==JSON.stringify(execution)
+              ||live.workMode!==admitted.workMode||!sameReconciliationScope(expectedPass,live))
+              fail('ASSISTANT_PASS_REVIEW_REQUIRED');
+            return live;
+          };
           options.requireAbsentMarker=true;
           options.beforeInvocation=async()=>{
             // Normal native.run performs account/model preflight once before
             // entering this callback. Watchdog cannot overwrite its CAS receipt:
             // taskPass becomes live only after recovery has settled.
             await recheck();
-            const recovered=await passHost.recoverPass({companyId:job.scope.companyId,taskId:job.taskId,...intent},expectedPass,combined);
-            lease();await recheck();
-            const live=await client.readTaskPass({companyId:job.scope.companyId,taskId:job.taskId,passId:intent.passId},combined);
-            lease();await recheck();
-            if(recovered.passId!==intent.passId||recovered.leaseRevision!==intent.expectedLeaseRevision+1
-              ||live.state!=='leased'||live.leaseRevision!==recovered.leaseRevision||live.passId!==intent.passId
-              ||live.bindingId!==expectedPass.bindingId||live.bindingRevision!==expectedPass.bindingRevision
-              ||live.deliveryId!==expectedPass.deliveryId||live.threadId!==expectedPass.threadId
-              ||Date.parse(live.leaseExpiresAt)<=now()||JSON.stringify(live.execution)!==JSON.stringify(execution))
-              fail('ASSISTANT_PASS_REVIEW_REQUIRED');
-            if(live.workMode!==admitted.workMode||!isDeepStrictEqual(live.retiredReconcile,expectedPass.retiredReconcile)
-              ||!isDeepStrictEqual(live.retiredScheduled,expectedPass.retiredScheduled)
-              ||expectedPass.retiredReconcile&&live.notificationId!==expectedPass.notificationId)
-              fail('ASSISTANT_PASS_REVIEW_REQUIRED');
+            let live=await confirmRenewal(intent);
+            if(live.state==='review_required'&&Date.parse(live.leaseExpiresAt)<=now()){
+              // The same protected writer has verified this delivery still
+              // has no native invocation. Reacquire its now-expired lease
+              // using the server's ordinary pre-native checks and a new CAS.
+              intent=inbox.preparePassRecovery(job.deliveryId,{passId:intent.passId,expectedLeaseRevision:live.leaseRevision},intent);
+              live=await confirmRenewal(intent);
+            }
+            if(live.state!=='leased'||!(Date.parse(live.leaseExpiresAt)>now()))fail('ASSISTANT_PASS_REVIEW_REQUIRED');
             if(live.workMode==='task')observeTaskLease(live);
             else observePassUntil(live.leaseExpiresAt);
             taskPass=expectedPass;

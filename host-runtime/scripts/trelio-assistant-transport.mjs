@@ -3591,7 +3591,12 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
       const value=await call('passRenew',{companyId:id(input.companyId),taskId:id(input.taskId),passId:id(input.passId),
         expectedLeaseRevision:revision(input.expectedLeaseRevision),clientRequestId:id(input.clientRequestId),
         ...(input.preNativeRecovery===true?{preNativeRecovery:true}:{})},signal);
-      if(value.passId!==input.passId || value.leaseRevision!==input.expectedLeaseRevision+1 || value.state!=='leased') fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+      // The server can return an expired result for the exact idempotency
+      // key of a committed pre-native renewal. It is evidence of that
+      // renewal only. The ordinary watchdog always requires a live lease.
+      if(value.passId!==input.passId || value.leaseRevision!==input.expectedLeaseRevision+1
+        || value.state!=='leased'&&!(input.preNativeRecovery===true&&value.state==='review_required'))
+        fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       // The watchdog compares this native receipt to the active writer before
       // moving its cutoff. All scope fields must come from the response, just
       // as in readTaskPass; the request itself cannot attest that binding.

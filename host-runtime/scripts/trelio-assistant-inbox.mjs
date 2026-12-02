@@ -2572,7 +2572,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         run("UPDATE assistant_inbox_deliveries SET state='started',expires_at=? WHERE delivery_id=?", time()+LEASE_MS, id);
       });
     },
-    preparePassRecovery(id, {passId,expectedLeaseRevision}) {
+    preparePassRecovery(id, {passId,expectedLeaseRevision}, settledIntent=null) {
       passId=uuid(passId);expectedLeaseRevision=integer(expectedLeaseRevision,0,2_147_483_646);
       return transaction(()=>{
         const row=delivery(id);
@@ -2580,9 +2580,17 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if(row.pass_recovery_json){
           const prior=JSON.parse(row.pass_recovery_json);
           object(prior,['passId','expectedLeaseRevision','clientRequestId']);
-          if(prior.passId!==passId||prior.expectedLeaseRevision!==expectedLeaseRevision)fail('ASSISTANT_INBOX_CONFLICT');
-          uuid(prior.clientRequestId);return Object.freeze(prior);
-        }
+          if(prior.passId!==passId)fail('ASSISTANT_INBOX_CONFLICT');
+          uuid(prior.clientRequestId);
+          if(settledIntent===null){
+            if(prior.expectedLeaseRevision!==expectedLeaseRevision)fail('ASSISTANT_INBOX_CONFLICT');
+            return Object.freeze(prior);
+          }
+          // A lost response keeps its original key. Replace only the exact
+          // intent the coordinator confirmed had committed and since expired.
+          if(!isDeepStrictEqual(prior,settledIntent)||prior.expectedLeaseRevision+1!==expectedLeaseRevision)
+            fail('ASSISTANT_INBOX_CONFLICT');
+        }else if(settledIntent!==null)fail('ASSISTANT_INBOX_CONFLICT');
         const intent={passId,expectedLeaseRevision,clientRequestId:randomUUID()};
         run('UPDATE assistant_inbox_deliveries SET pass_recovery_json=? WHERE delivery_id=?',JSON.stringify(intent),id);
         return Object.freeze(intent);
