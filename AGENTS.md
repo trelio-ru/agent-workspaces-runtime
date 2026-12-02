@@ -32,6 +32,11 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- Path-bound protected password forms may enable their own submit on input.
+  Recheck the same button and POST destination while filling. Require native
+  enablement before clicking, and keep the original attempt fence if it never
+  enables. See [visual authentication](docs/visual-browser.md).
+
 - Encrypted task description edits and direct comment writes project canonical
   mention nodes from the exact document entering the existing local bridge.
   Current task ACL and the ordinary native mention path own notification.

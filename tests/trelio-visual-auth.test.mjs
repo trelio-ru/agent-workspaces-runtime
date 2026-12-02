@@ -713,10 +713,17 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-document-auth-')));
   const authPath = '/work/authform.html', alternatePath = '/work/sign-in', mainPath = '/work/mainform.html';
-  const emptyForm = '<!doctype html><form id="login-form" action=""><input id="login" name="login" autocomplete="username"><input id="password" name="password" type="password" autocomplete="current-password"><button id="submit">Sign in</button></form>';
+  const emptyForm = '<!doctype html><form id="login-form" action=""><input id="login" name="login" autocomplete="username"><input id="password" name="password" type="password" autocomplete="current-password"><button id="submit" disabled>Sign in</button></form>';
   // Model the provider's actual client-side handler on an independent
-  // disposable site. The native fallback would use GET without the guard.
-  const client = `<script>document.getElementById('login-form').addEventListener('submit',async event=>{
+  // disposable site. Both inputs are required to enable the button. The
+  // native fallback would use GET without the guard.
+  const client = `<script>
+  const form=document.getElementById('login-form');
+  form.addEventListener('input',()=>{
+    if(!location.search.includes('stayDisabled')&&form.elements.login.value&&form.elements.password.value)
+      document.getElementById('submit').disabled=false;
+  });
+  form.addEventListener('submit',async event=>{
     event.preventDefault();const form=event.currentTarget;if(form.method!=='post')return;
     const verified=await fetch('/work/login',{method:'POST',body:new URLSearchParams(new FormData(form))});
     if(verified.ok)location.assign('${mainPath}');
@@ -799,6 +806,15 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     assert.equal(verified, true);
     assert.equal(leaked, false);
     assert.equal((await browser.call('screenshot')).state, 'ready');
+    await browser.close(); browser = open();
+    assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?stayDisabled` })));
+    assert.equal((await browser.call('authenticate')).reason, 'authentication_unknown');
+    assert.equal(submissions, 2, 'the host cannot force a disabled site button');
+    assert.equal(store.saved.attempt.state, 'pending', 'input events keep the existing one-attempt fence');
+    await browser.close(); browser = open();
+    assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?sysver=fixture` })));
+    assert.equal((await browser.call('authenticate')).reason, 'authentication_unknown');
+    assert.equal(submissions, 2, 'a new browser cannot replay an unresolved attempt');
   } finally {
     try { await browser?.close(); } finally {
       await server.stop();

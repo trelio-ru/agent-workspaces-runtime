@@ -1111,7 +1111,7 @@ export function installVisualAuthentication(definition, manualCompletion, select
     || element instanceof HTMLInputElement && ['text', 'search', 'tel', 'url'].includes(element.type);
   const onDocument = item => location.origin === item.origin
     && (item.documentPath === undefined || location.pathname === item.documentPath);
-  const challenge = (step, requirePost = false) => {
+  const challenge = (step, { requirePost = false, beforeSubmit = false } = {}) => {
     if (!onDocument(step)) return null;
     const container = unique(step.challenge);
     if (!container || step.manual.some(selector => [...document.querySelectorAll(selector)].some(visible))) return null;
@@ -1128,11 +1128,16 @@ export function installVisualAuthentication(definition, manualCompletion, select
       return { target };
     }
     const submit = step.submit === null ? null : unique(step.submit);
-    if (step.submit !== null && (!(submit instanceof HTMLButtonElement || submit instanceof HTMLInputElement) || submit.disabled)) return null;
+    // Some path-bound password forms enable their submit only after both
+    // fields dispatch input. Match that control while filling, but require
+    // the site itself to enable it before the host clicks. Non-password
+    // challenges continue to require an enabled submit from the first probe.
+    if (step.submit !== null && (!(submit instanceof HTMLButtonElement || submit instanceof HTMLInputElement)
+      || ((!step.protectedPasswordPost || beforeSubmit) && submit.matches(':disabled')))) return null;
     const fields = [];
     for (const [key, selectors] of Object.entries(step.fields)) for (const selector of selectors) {
       const input = unique(selector);
-      if (!(input instanceof HTMLInputElement) || input.disabled || input.readOnly || !['text', 'email', 'tel', 'password', 'number'].includes(input.type) || (key === 'password' && input.type !== 'password')) return null;
+      if (!(input instanceof HTMLInputElement) || input.matches(':disabled') || input.readOnly || !['text', 'email', 'tel', 'password', 'number'].includes(input.type) || (key === 'password' && input.type !== 'password')) return null;
       fields.push({ key, input });
     }
     if (new Set(fields.map(item => item.input)).size !== fields.length) return null;
@@ -1287,9 +1292,9 @@ export function installVisualAuthentication(definition, manualCompletion, select
       }
       const indexes = {};
       for (const { key, input } of controls.fields) {
-        const fresh = challenge(step, step.protectedPasswordPost === true);
+        const fresh = challenge(step, { requirePost: step.protectedPasswordPost === true });
         if (!input.isConnected || fresh?.form !== controls.form || !fresh.fields.some(item => item.input === input)
-          || step.protectedPasswordPost && fresh.actionUrl !== controls.actionUrl) throw Error();
+          || step.protectedPasswordPost && (fresh.submit !== controls.submit || fresh.actionUrl !== controls.actionUrl)) throw Error();
         const value = message.values[key], parts = step.fields[key].length;
         if (parts > 1 && value.length !== parts) throw Error();
         const index = indexes[key] || 0; indexes[key] = index + 1;
@@ -1297,7 +1302,7 @@ export function installVisualAuthentication(definition, manualCompletion, select
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      const final = challenge(step, step.protectedPasswordPost === true);
+      const final = challenge(step, { requirePost: step.protectedPasswordPost === true, beforeSubmit: true });
       if (!final || final.form !== controls.form || final.submit !== controls.submit
         || step.protectedPasswordPost && final.actionUrl !== controls.actionUrl) throw Error();
       // A TOTP last-character handler may already submit. No click is made if
