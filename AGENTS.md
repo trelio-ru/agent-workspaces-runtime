@@ -877,6 +877,12 @@ publication tooling также остаются вне этого публичн
   Visible macOS retains windowless start.
   Protected automatic sign-in uses signed recipes and host-owned encrypted
   credentials, never model values; see [authentication](docs/visual-browser.md#protected-authentication).
+  Signed protected form login binds the exact document and optional distinct
+  native POST path in the secret-delivery fingerprint. Force the same-document
+  HTML fallback to POST before either field. Distinct actions must already be
+  POST. Recheck the same form, action and method before each setter and the
+  single click. Alternative layouts share one password attempt; selectors
+  stay in the signed skill.
   A protected follow-up password observation selects one visible empty field,
   even with hidden template inputs. Its private writer rechecks those same
   conditions. General Secret selectors retain exact DOM uniqueness.

@@ -748,6 +748,7 @@ export const VISUAL_EMBEDDED_PICKER_API = 'trelio.visual-embedded-picker/v1';
 export const VISUAL_AUTHENTICATION_TRANSITIONS_API = 'trelio.protected-browser-auth-transitions/v1';
 export const VISUAL_AUTHENTICATION_SETUP_API = 'trelio.protected-browser-auth-setup/v1';
 export const VISUAL_AUTHENTICATION_COMPATIBILITY_API = 'trelio.protected-browser-auth-compatibility/v1';
+export const VISUAL_AUTHENTICATION_DOCUMENT_API = 'trelio.protected-browser-auth-document/v1';
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 const selector = value => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\x00-\x1f\x7f]/u.test(value);
 const id = value => typeof value === 'string' && /^[a-z][a-z0-9-]{0,47}$/u.test(value);
@@ -768,6 +769,12 @@ export function normalizeVisualAuthentication(value, policy) {
     if (url.origin !== raw || url.username || url.password || (url.protocol !== 'https:' && !policy.fixtureOnly)) fail('navigation_blocked');
     return raw;
   };
+  const documentPath = (raw, boundOrigin) => {
+    if (typeof raw !== 'string' || raw.length > 1024 || !raw.startsWith('/') || raw.startsWith('//')
+      || /[\x00-\x20\x7f?#\\]|%(?:2f|5c|2e)/iu.test(raw)
+      || new URL(raw, boundOrigin).pathname !== raw) fail('invalid_input');
+    return raw;
+  };
   const steps = value.steps.map(step => {
     if (step?.factor !== undefined && !['totp', 'email'].includes(step.factor)) fail('invalid_input');
     const factor = step?.factor ? { factor: step.factor } : {};
@@ -784,7 +791,7 @@ export function normalizeVisualAuthentication(value, policy) {
       if (!Array.isArray(manual) || manual.length > 8 || !manual.every(selector)) fail('invalid_input');
       return { id: step.id, origin: boundOrigin, challenge: step.challenge, action: 'follow', target: step.target, path: step.path, manual: manual.slice(), ...factor };
     }
-    if (!exact(step, ['id', 'origin', 'challenge', 'fields', 'submit', 'manual', 'factor', 'mail']) || !id(step.id) || !selector(step.challenge) || (step.submit !== null && !selector(step.submit)) || !exact(step.fields, ['login', 'password', 'totp', 'emailOtp']) || !Object.keys(step.fields).length) fail('invalid_input');
+    if (!exact(step, ['id', 'origin', 'challenge', 'fields', 'submit', 'manual', 'factor', 'mail', 'documentPath', 'protectedPasswordPost', 'postActionPath']) || !id(step.id) || !selector(step.challenge) || (step.submit !== null && !selector(step.submit)) || !exact(step.fields, ['login', 'password', 'totp', 'emailOtp']) || !Object.keys(step.fields).length) fail('invalid_input');
     const fields = {};
     for (const key of ['login', 'password', 'totp', 'emailOtp']) if (Object.hasOwn(step.fields, key)) {
       const list = Array.isArray(step.fields[key]) ? step.fields[key] : [step.fields[key]];
@@ -796,7 +803,21 @@ export function normalizeVisualAuthentication(value, policy) {
     const manual = step.manual ?? [];
     if (!Array.isArray(manual) || manual.length > 8 || !manual.every(selector)) fail('invalid_input');
     if (fields.emailOtp ? step.factor !== 'email' || Object.keys(fields).length !== 1 || !step.mail : step.mail !== undefined) fail('invalid_input');
-    return { id: step.id, origin: origin(step.origin), challenge: step.challenge, fields, submit: step.submit, manual: manual.slice(), ...factor,
+    const boundOrigin = origin(step.origin);
+    const boundPath = step.documentPath === undefined ? undefined : documentPath(step.documentPath, boundOrigin);
+    // A signed initial login/password form can opt in to a protected POST. A
+    // distinct endpoint must already use POST and has its own exact path. Both
+    // paths enter the credential-delivery fingerprint. Existing recipes omit
+    // these fields and retain their original behavior and fingerprints.
+    if (step.protectedPasswordPost !== undefined && (step.protectedPasswordPost !== true || !boundPath
+      || step.submit === null || step.factor !== undefined || !fields.login || !fields.password
+      || Object.keys(fields).length !== 2)) fail('invalid_input');
+    const actionPath = step.postActionPath === undefined ? undefined : documentPath(step.postActionPath, boundOrigin);
+    if (actionPath !== undefined && !step.protectedPasswordPost) fail('invalid_input');
+    return { id: step.id, origin: boundOrigin, challenge: step.challenge, fields, submit: step.submit, manual: manual.slice(), ...factor,
+      ...(boundPath === undefined ? {} : { documentPath: boundPath }),
+      ...(step.protectedPasswordPost === true ? { protectedPasswordPost: true } : {}),
+      ...(actionPath === undefined ? {} : { postActionPath: actionPath }),
       ...(fields.emailOtp ? { mail: normalizeBrowserMailSpec(step.mail) } : {}) };
   });
   // This private API is for a credential workflow, not an arbitrary signed
@@ -805,8 +826,10 @@ export function normalizeVisualAuthentication(value, policy) {
   if (steps.filter(step => step.fields?.emailOtp).length > 1) fail('invalid_input');
   if (new Set(steps.map(step => step.id)).size !== steps.length) fail('invalid_input');
   const success = value.success.map(item => {
-    if (!exact(item, ['origin', 'selector']) || !selector(item.selector)) fail('invalid_input');
-    return { origin: origin(item.origin), selector: item.selector };
+    if (!exact(item, ['origin', 'selector', 'documentPath']) || !selector(item.selector)) fail('invalid_input');
+    const boundOrigin = origin(item.origin);
+    return { origin: boundOrigin, selector: item.selector,
+      ...(item.documentPath === undefined ? {} : { documentPath: documentPath(item.documentPath, boundOrigin) }) };
   });
   let setup;
   if (value.setup !== undefined) {
@@ -1000,6 +1023,12 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
       }
       const step = definition.steps.find(item => item.id === probe.stepId);
       if (probe.state === 'challenge' && step && !attempt.steps.includes(step.id)) {
+        // Different signed layouts describe alternatives for the same initial
+        // sign-in. A redirect or a rerender cannot spend another password
+        // step after the first alternative has already dispatched.
+        if (step.protectedPasswordPost && attempt.steps.some(id =>
+          definition.steps.some(prior => prior.id === id && prior.protectedPasswordPost)))
+          return { state: 'manual_input_required', reason: 'authentication_unknown' };
         if (step.action === 'follow') {
           // Fence this value-free input in the SAME durable attempt before
           // dispatch. A lost click response cannot replay this transition or
@@ -1080,8 +1109,12 @@ export function installVisualAuthentication(definition, manualCompletion, select
   const sensitive = () => [...document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')].some(visible);
   const plainTextControl = element => element instanceof HTMLTextAreaElement
     || element instanceof HTMLInputElement && ['text', 'search', 'tel', 'url'].includes(element.type);
-  const challenge = step => {
-    if (location.origin !== step.origin || !unique(step.challenge) || step.manual.some(selector => [...document.querySelectorAll(selector)].some(visible))) return null;
+  const onDocument = item => location.origin === item.origin
+    && (item.documentPath === undefined || location.pathname === item.documentPath);
+  const challenge = (step, requirePost = false) => {
+    if (!onDocument(step)) return null;
+    const container = unique(step.challenge);
+    if (!container || step.manual.some(selector => [...document.querySelectorAll(selector)].some(visible))) return null;
     if (step.action === 'follow') {
       // Do not navigate away from a live password/OTP form. This operation
       // follows one observed same-origin anchor in its existing top frame;
@@ -1106,12 +1139,28 @@ export function installVisualAuthentication(definition, manualCompletion, select
     // A same-origin form action is necessary but does not sandbox the site's
     // own JavaScript. Only explicitly trusted provider origins may be signed.
     const form = fields[0]?.input.form;
-    if (!form || fields.some(item => item.input.form !== form) || (submit && submit.form !== form) || new URL(submit?.formAction || form.action, location.href).origin !== step.origin || (submit?.formTarget || form.target || '_self') !== '_self' || (submit?.getAttribute('formmethod') || form.method).toLowerCase() !== 'post') return null;
-    return { fields, submit };
+    if (!form || fields.some(item => item.input.form !== form) || (submit && submit.form !== form)
+      || (submit?.formTarget || form.target || '_self') !== '_self') return null;
+    const action = new URL(step.protectedPasswordPost ? form.action : submit?.formAction || form.action, location.href);
+    const method = (submit?.getAttribute('formmethod') || form.method).toLowerCase();
+    if (action.origin !== step.origin) return null;
+    if (step.protectedPasswordPost) {
+      // Permit a same-document fallback or one reviewed native POST endpoint.
+      // Never change a GET form that points elsewhere into a credential POST.
+      const sameDocument = action.href === location.href;
+      const pinnedPost = step.postActionPath !== undefined && method === 'post'
+        && action.pathname === step.postActionPath && !action.search && !action.hash;
+      if (form !== container || submit.type !== 'submit' || (!sameDocument && !pinnedPost) || action.username || action.password
+        || submit.hasAttribute('formaction') || submit.hasAttribute('formmethod') || submit.hasAttribute('formtarget')
+        || !['get', 'post'].includes(method) || requirePost && method !== 'post'
+        || [...document.querySelectorAll('input[autocomplete="one-time-code" i],input[autocomplete="new-password" i]')].some(visible)
+        || [...document.querySelectorAll('input[type="password"]')].filter(visible).length !== 1) return null;
+    } else if (method !== 'post') return null;
+    return { fields, submit, form, actionUrl: action.href };
   };
   const probe = (method = 'totp') => {
     if (!definition) return { state: 'unknown' };
-    if (!sensitive() && definition.success.some(item => location.origin === item.origin && unique(item.selector))) return { state: 'success' };
+    if (!sensitive() && definition.success.some(item => onDocument(item) && unique(item.selector))) return { state: 'success' };
     if (!['totp', 'email'].includes(method)) return { state: 'unknown' };
     const matches = definition.steps.filter(step => (!step.factor || step.factor === method) && challenge(step));
     return matches.length === 1 ? { state: 'challenge', stepId: matches[0].id, documentId } : { state: 'unknown' };
@@ -1230,9 +1279,17 @@ export function installVisualAuthentication(definition, manualCompletion, select
       // Fence BEFORE setting the first character. Even an event handler that
       // throws, navigates, submits early or replaces a field cannot replay it.
       spent.add(step.id);
+      if (step.protectedPasswordPost && controls.form.method !== 'post') {
+        // Make a native fallback a POST before setting either field. The page
+        // still receives its normal events. Leave the safe method in place
+        // until navigation, including if its handler submits asynchronously.
+        controls.form.method = 'post';
+      }
       const indexes = {};
       for (const { key, input } of controls.fields) {
-        if (location.origin !== step.origin || !input.isConnected || !challenge(step)?.fields.some(item => item.input === input)) throw Error();
+        const fresh = challenge(step, step.protectedPasswordPost === true);
+        if (!input.isConnected || fresh?.form !== controls.form || !fresh.fields.some(item => item.input === input)
+          || step.protectedPasswordPost && fresh.actionUrl !== controls.actionUrl) throw Error();
         const value = message.values[key], parts = step.fields[key].length;
         if (parts > 1 && value.length !== parts) throw Error();
         const index = indexes[key] || 0; indexes[key] = index + 1;
@@ -1240,8 +1297,9 @@ export function installVisualAuthentication(definition, manualCompletion, select
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      const final = challenge(step);
-      if (!final || final.submit !== controls.submit || location.origin !== step.origin) throw Error();
+      const final = challenge(step, step.protectedPasswordPost === true);
+      if (!final || final.form !== controls.form || final.submit !== controls.submit
+        || step.protectedPasswordPost && final.actionUrl !== controls.actionUrl) throw Error();
       // A TOTP last-character handler may already submit. No click is made if
       // it replaced/detached the form. Such an uncertain result stays fenced.
       // null is a signed declaration that the provider auto-submits on input.
