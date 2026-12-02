@@ -699,15 +699,23 @@ startup failure. Existing Preferences не переписываются host-о�
 не доказывает работоспособность этой функции и не разрешает тайный allow/fallback.
 
 Native `Page.javascriptDialogOpening/Closed` наблюдаются отдельно от renderer
-command queue. Для `alert` и `confirm` того же owned attached target доступны
-только native type/message и answer. Предыдущий успешный credential guard
-того же document generation обязателен: ожидающий диалог renderer не опрашивается
-через DOM, content script или новый page input. Manual/authentication phases,
-непроверенный новый документ, `prompt`, `beforeunload` и неизвестные types
-возвращают `manual_input_required/manual_control_active` без native text/defaults.
-Это handoff для штатного owner-question flow цифрового ассистента; runtime
-не получает права согласиться за владельца либо самостоятельно отправить вопрос.
-Touch ID, Keychain, CAPTCHA и иные OS/provider gates этим API не обходятся.
+command queue. Операции используют прежний успешный credential guard того же
+документа и вкладки. Пока диалог открыт, новый DOM-запрос не нужен.
+
+- `alert` и `confirm` показывают сообщение страницы и доступные кнопки.
+- `prompt` показывает вопрос страницы. Для обычного рабочего текста вызови
+  `type-text` с кадром диалога. Браузер подготовит значение и вернёт новый
+  кадр. Подтверди его отдельным Enter или кнопкой OK. Escape отменяет ввод.
+  Исходное значение сайта и подготовленный текст скрыты в наблюдениях.
+  Для паролей, кодов и других секретов используй защищённый ввод.
+- Когда Chromium показывает предупреждение `beforeunload`, выбери
+  «Остаться на странице» или нажми Escape. Затем проверь форму и результат
+  сохранения. Enter в этом диалоге недоступен.
+
+При заблокированном входе, ручном управлении, неизвестном типе или непроверенном
+документе браузер возвращает `manual_input_required/manual_control_active`.
+Это наблюдение доступности команды. Результат исходного действия проверяется
+в интерфейсе. Окна ОС, Touch ID, Keychain и CAPTCHA идут своими маршрутами.
 
 Сообщение ограничено 4000 UTF-16 units, 40 строками по 88 units и полными
 Unicode code points. Управляющие/неполные строки и превышение лимита не
@@ -715,18 +723,18 @@ Unicode code points. Управляющие/неполные строки и п�
 Image mode rasterises явно помеченную Trelio observation в extension-local
 OffscreenCanvas, без дополнительного tab/window и site injection. Native text
 не появляется в model JSON. Text mode использует прежний bounded text DTO.
-Оба варианта показывают untrusted website content и только OK/Cancel controls;
-смысловой выбор остаётся у модели в пределах реального поручения и независимых
-owner decisions. Никакого auto-accept всех подтверждений нет.
+Оба варианта показывают untrusted website content и доступные для данного
+диалога кнопки. Ассистент выбирает действие в пределах поручения и отдельно
+полученных решений владельца.
 
 Обычный `key Enter|Escape` либо coordinate click по показанной кнопке отвечает
 только exact observed native dialog. Immutable modal observation переиспользует
 один frame token до его расходования/60-second TTL, чтобы поздний внутренний
 capture исходного input не отзывал уже выданную модели карточку. Нативный answer
 расходует token ДО dispatch; human close, detach, document change и следующий
-диалог не позволяют его использовать повторно. Other page input при открытом
-диалоге отклоняется. Hidden `dialogId`, native URL/defaultPrompt и raw CDP
-никогда не входят в public result/args.
+диалог не позволяют его использовать повторно. Остальной ввод страницы
+отклоняется, пока диалог открыт. Hidden `dialogId`, native URL/defaultPrompt и
+raw CDP не входят в public result/args.
 
 Исходный click/key/submit может ещё ждать native acknowledgement. Его model call
 возвращает modal observation, сохраняя тот же input promise. Answer освобождает

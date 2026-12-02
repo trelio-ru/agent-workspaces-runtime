@@ -910,7 +910,7 @@ test('a confirm cancellation and a following alert retain their distinct one-use
   assert.deepEqual(worker.answers, [{ accept: false }, { accept: true }]);
 });
 
-test('unknown answer outcome remains consumed; prompt defaults, unsupported dialogs and manual phases stay private', async () => {
+test('unknown answer outcome remains consumed; unsupported dialogs and manual phases stay private', async () => {
   const worker = await dialogWorker();
   const page = await worker.dispatch('read-text');
   const modal = await worker.dispatch('click', { frameId: page.frameId, x: 20, y: 30 });
@@ -919,7 +919,7 @@ test('unknown answer outcome remains consumed; prompt defaults, unsupported dial
   assert.equal((await worker.dispatch('key', { frameId: modal.frameId, key: 'Enter' })).reason, 'stale_frame');
   assert.equal((await worker.dispatch('read-text')).state, 'manual_input_required');
   assert.equal(worker.answers.length, 1); worker.humanClose();
-  for (const [type, message] of [['prompt', 'PRIVATE_PROMPT'], ['beforeunload', 'PRIVATE_UNSAVED'], ['confirm', 'x'.repeat(4001)]]) {
+  for (const [type, message] of [['unknown', 'PRIVATE_UNKNOWN'], ['confirm', 'x'.repeat(4001)]]) {
     worker.open(type, message, { defaultPrompt: 'PRIVATE_DEFAULT' });
     assert.equal((await worker.dispatch('read-text')).state, 'manual_input_required'); worker.humanClose();
   }
@@ -927,6 +927,37 @@ test('unknown answer outcome remains consumed; prompt defaults, unsupported dial
   const manual = await dialogWorker({ manual: true }); manual.open('confirm', 'PRIVATE_LOGIN');
   assert.equal((await manual.dispatch('read-text')).state, 'manual_input_required');
   assert.doesNotMatch(JSON.stringify(manual.sent), /PRIVATE_LOGIN/);
+});
+
+test('prompt stages ordinary text with a new frame and never submits the website default', async () => {
+  const worker = await dialogWorker();
+  await worker.dispatch('read-text');
+  worker.open('prompt', 'Name this draft', { defaultPrompt: 'PRIVATE_DEFAULT' });
+  const prompt = await worker.dispatch('read-text');
+  assert.match(prompt.text, /Name this draft/);
+  assert.deepEqual(prompt.controls.map(control => control.label), ['Cancel (Escape)']);
+  assert.equal((await worker.dispatch('key', { frameId: prompt.frameId, key: 'Enter' })).reason, 'invalid_input');
+  const staged = await worker.dispatch('type-text', { frameId: prompt.frameId, text: 'SYNTHETIC_ANSWER' });
+  assert.notEqual(staged.frameId, prompt.frameId);
+  assert.match(staged.text, /Text is ready/);
+  assert.equal(worker.answers.length, 0, 'typing does not submit');
+  assert.equal((await worker.dispatch('key', { frameId: prompt.frameId, key: 'Enter' })).reason, 'stale_frame');
+  assert.equal((await worker.dispatch('key', { frameId: staged.frameId, key: 'Enter' })).state, 'ready');
+  assert.deepEqual(worker.answers, [{ accept: true, promptText: 'SYNTHETIC_ANSWER' }]);
+  assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_DEFAULT|SYNTHETIC_ANSWER/);
+});
+
+test('beforeunload can stay on the original page but cannot accept by pressing Enter', async () => {
+  const worker = await dialogWorker();
+  const page = await worker.dispatch('read-text');
+  worker.type = 'beforeunload';
+  const dialog = await worker.dispatch('click', { frameId: page.frameId, x: 20, y: 30 });
+  assert.deepEqual(dialog.controls.map(control => control.label), ['Stay on page (Escape)']);
+  assert.equal((await worker.dispatch('key', { frameId: dialog.frameId, key: 'Enter' })).reason, 'invalid_input');
+  const result = await worker.dispatch('key', { frameId: dialog.frameId, key: 'Escape' });
+  assert.equal(result.text, 'Original site result');
+  assert.equal(worker.counts().clicks, 1);
+  assert.deepEqual(worker.answers, [{ accept: false }]);
 });
 
 test('image-mode dialog observation rasterises native text without a new page or text-valued model payload', async () => {

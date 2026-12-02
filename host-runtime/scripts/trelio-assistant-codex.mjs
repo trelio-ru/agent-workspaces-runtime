@@ -4648,16 +4648,19 @@ export const assistantFreshPrompt = (deliveryId,scope) => {
   return lines.join('\n')+'\n';
 };
 
-// Outstanding scheduled work can have either exact original prompt. Scope and
+// Outstanding scheduled work can have a previously issued exact prompt. Scope and
 // marker are rebuilt from trusted evidence by each caller. No prefix, normalized
 // text or shortened match can turn another mode into a recoverable task root.
+const legacyBrowserDialogGuidance = 'Browser notification prompts are blocked by the runtime. Observe alert/confirm and answer with its fresh frame/button or Enter/Escape only within the already authorized action. A sensitive action still requires its independent persisted owner decision.';
+const browserDialogGuidance = 'Browser notification prompts are blocked by the runtime. Use fresh dialog frames within the already authorized action. Use the shown controls for alert/confirm. For an ordinary prompt, use type-text with its frame, then confirm the new frame separately. Use Escape to stay on the page when leaving could discard changes, then verify whether the save completed. For protected login or OS interaction, name the observed blocker. Sensitive actions still require the independent persisted owner decision.';
 const browserCloseGuidance = 'Close windows when this work finishes or enters owner waiting. Saved login is retained, and the runtime also closes idle windows after ten minutes. Verify the actual site outcome before reporting success.';
 const matchesTaskStartPrompt = (text,deliveryId,scope) => {
   if(text===assistantFreshPrompt(deliveryId,scope))return true;
   const native=assistantNativePrompt(deliveryId,scope,{});
-  // Older task starts carried one intake sentence even in task prompts. Only
-  // accept that exact historical variant; retained task scope stays identical.
-  return text===native||text===native.replace(browserCloseGuidance,'Source intake stays read-only. '+browserCloseGuidance);
+  const legacy=native.replace(browserDialogGuidance,legacyBrowserDialogGuidance);
+  // Only versions actually issued are accepted. The old intake sentence
+  // belonged to the old dialog copy and never changes the retained task scope.
+  return text===native||text===legacy||text===legacy.replace(browserCloseGuidance,'Source intake stays read-only. '+browserCloseGuidance);
 };
 
 export const assistantNativePrompt = (deliveryId,workStateContext,options) => {
@@ -4768,7 +4771,7 @@ export const assistantNativePrompt = (deliveryId,workStateContext,options) => {
     ? [
       `For websites, use a matching published skill through its ordinary commands under current ${workStateContext?.kind==='source_intake'?'':'task '}admission. Use use_assistant_browser for ordinary site work that needs no specialized capability or existing skill session.`,
       'A skill that requires its own browser can use only its admitted commands or an explicitly supported fallback admitted for this assistant. Do not use ordinary Chrome, native computer tools or a shell/browser script as a silent fallback. If the required capability is unavailable, report that exact blocker through the existing owner dialogue. Keep the same authorized service, account and approvals.',
-      'Browser notification prompts are blocked by the runtime. Observe alert/confirm and answer with its fresh frame/button or Enter/Escape only within the already authorized action. A sensitive action still requires its independent persisted owner decision.',
+      browserDialogGuidance,
       'Unsupported authentication or OS prompts are concrete blockers. Save progress, ask the owner the specific missing decision or setup and wait. Read back an uncertain result before further input. Never replay it or switch transport.',
       options.replyOnlyRecovery===true
         ? 'Reply-only recovery keeps browser navigation, screenshots and scrolling. Use those observations to answer the original question.'

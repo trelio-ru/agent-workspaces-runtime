@@ -777,6 +777,8 @@ test('native execution uses the exact chat/cwd, stdin marker, one-use start and 
   for(const invariant of ['use a matching published skill through its ordinary commands under current task admission','already authorized action',
     'independent persisted owner decision','Read back an uncertain result before further input',
     'Do not use ordinary Chrome','Verify the actual site outcome','closes idle windows after ten minutes'])assert.ok(input.includes(invariant));
+  assert.match(input,/For an ordinary prompt, use type-text with its frame, then confirm the new frame separately/u);
+  assert.match(input,/Use Escape to stay on the page when leaving could discard changes, then verify whether the save completed/u);
   assert.match(input,/separate last successfully reviewed message position for each task\/account\/conversation\/topic/);
   assert.match(input,/advance that position only together with successfully accepted task material/);
   assert.match(input,/newly verified complete interval is substantive task material even when it contains no new messages/);
@@ -4057,8 +4059,14 @@ test('native history selects only the exact interrupted scheduled review that ob
       result:request.method==='thread/read'?{thread:{id:threadId,cwd:process.cwd()}}:{data:[turn],nextCursor:null}}))});
   const selected=turn=>({state:'owner_question_observed',questionId,turnId:turn.id});
   const plain=makeRoot();assert.deepEqual(await read(plain),selected(plain));
+  const previous=makeRoot();
+  previous.items[0].content[0].text=assistantNativePrompt(deliveryId,scope,{}).replace(
+    /Browser notification prompts are blocked by the runtime\. Use fresh dialog frames[^\n]+?Sensitive actions still require the independent persisted owner decision\./u,
+    'Browser notification prompts are blocked by the runtime. Observe alert/confirm and answer with its fresh frame/button or Enter/Escape only within the already authorized action. A sensitive action still requires its independent persisted owner decision.');
+  assert.match(previous.items[0].content[0].text,/Observe alert\/confirm/u);
+  assert.deepEqual(await read(previous),selected(previous),'previous native dialog guidance remains recoverable');
   const oldBrowserPrompt=makeRoot();
-  oldBrowserPrompt.items[0].content[0].text=assistantNativePrompt(deliveryId,scope,{}).replace(
+  oldBrowserPrompt.items[0].content[0].text=previous.items[0].content[0].text.replace(
     'Close windows when this work finishes', 'Source intake stays read-only. Close windows when this work finishes');
   assert.deepEqual(await read(oldBrowserPrompt),selected(oldBrowserPrompt),'exact older task prompts remain recoverable');
   const parameters={skillId:'signed-example',companyId:taskPass.companyId,projectId:randomUUID(),

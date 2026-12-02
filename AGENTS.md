@@ -841,11 +841,10 @@ publication tooling также остаются вне этого публичн
   Managed visual/persistent profiles disable Chromium sign-in with both current
   and next-startup preferences; website login and personal Chrome stay separate.
   Website notifications are blocked and read back before provider navigation in
-  every owned profile, including restore. Native alert/confirm observation and
-  one-use Enter/Escape/button answers bypass renderer waits while retaining the
-  original input promise, never replaying it. Raster mode stays raster-only;
-  login/unsupported dialogs remain explicit manual handoffs. See the same
-  contract for immutable modal frames, bounds and real Chromium regressions.
+  every owned profile, including restore. Native site dialogs retain the
+  original input without replay. Prompt values stay private until a fresh
+  confirmation; beforeunload only stays on the page. Login and OS gates use
+  their own routes. See the same contract for frames and Chromium regressions.
   Detached workers close owned windows after ten idle minutes through the SAME
   graceful save/cleanup path. Only valid working commands reset idle; status,
   wait and heartbeats never do. In-flight bounded work finishes first; manual

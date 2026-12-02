@@ -329,14 +329,17 @@ test('lifecycle failure callbacks contain closed original errno/syscall only, ne
   assert.doesNotMatch(JSON.stringify(visualLifecycleFailureEvidence(error)), /PRIVATE|SECRET|path|cookie|message|stack/u);
 });
 
-test('native alert/confirm is observed and answered without replay in text/image modes and restored profiles deny notifications', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
+test('native site dialogs recover without replay in text/image modes and restored profiles deny notifications', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-dialog-')));
-  const effects = []; let snapshot, browser, clickStarts = 0;
+  const effects = [], promptAnswers = [];
+  let snapshot, browser, clickStarts = 0, unwantedNavigation = 0;
   t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, 'http://fixture.test');
     if (url.pathname === '/click-start') { clickStarts++; response.end(); return; }
     if (url.pathname === '/effect') { effects.push({ answer: url.searchParams.get('answer'), count: url.searchParams.get('count'), permission: url.searchParams.get('permission') }); response.end(); return; }
+    if (url.pathname === '/prompt-effect') { promptAnswers.push(url.searchParams.get('answer')); response.end(); return; }
+    if (url.pathname === '/discard-draft') unwantedNavigation++;
     const left = url.searchParams.get('layout') === 'offset' ? 220 : 20;
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     response.end(`<!doctype html><title>Native dialog fixture</title><body>
@@ -349,8 +352,16 @@ test('native alert/confirm is observed and answered without replay in text/image
         fetch('/effect?answer='+accepted+'&amp;count='+window.clicks+'&amp;permission='+Notification.permission);
         document.getElementById('result').textContent='ORIGINAL_ACTION_FINISHED';">Open confirm</button>
       <p id="result" style="position:absolute;top:200px"></p>
-      <button style="position:absolute;left:${left}px;top:300px;width:300px;height:60px"
-        onclick="prompt('PRIVATE_UNSUPPORTED_PROMPT','PRIVATE_DEFAULT')">Open unsupported prompt</button>
+      <button style="position:absolute;left:${left}px;top:300px;width:300px;height:60px" onclick="
+        const answer=prompt('Draft name?','PRIVATE_DEFAULT');
+        fetch('/prompt-effect?answer='+encodeURIComponent(answer));">Name draft</button>
+      <button style="position:absolute;left:${left}px;top:455px;width:300px;height:60px" onclick="
+        window.onbeforeunload=event=>{event.preventDefault();return 'unsaved';};
+        document.getElementById('draft').textContent='UNSAVED_DRAFT_STILL_HERE';">Edit draft</button>
+      <p id="draft" style="position:absolute;top:540px"></p>
+      <button style="position:absolute;left:${left}px;top:625px;width:300px;height:60px" onclick="
+        window.onbeforeunload=null;
+        document.getElementById('draft').textContent='DRAFT_SAVED';">Save draft</button>
       <script>document.getElementById('permission').textContent=Notification.permission;</script>`);
   });
   const listener = ownFixtureHttpServer(server, t.signal); t.after(() => listener.stop()); await listener.listen();
@@ -395,10 +406,27 @@ test('native alert/confirm is observed and answered without replay in text/image
       for (let attempt = 0; effects.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(effects.length, expected);
       assert.deepEqual(effects.at(-1), { answer: 'false', count: '1', permission: 'denied' });
-      const unsupported = await click(view, observationMode, 'Open unsupported prompt', { x: 100, y: 325 });
-      assert.equal(unsupported.state, 'manual_input_required');
-      assert.equal((await browser.call('status')).state, 'manual_input_required');
-      assert.doesNotMatch(JSON.stringify(unsupported), /PRIVATE_/);
+      const prompt = ready(await click(view, observationMode, 'Name draft', { x: 100, y: 325 }));
+      if (observationMode === 'text') assert.match(prompt.text, /Draft name\?/u);
+      assert.doesNotMatch(JSON.stringify(prompt), /PRIVATE_DEFAULT/u);
+      assert.equal((await browser.call('key', { frameId: prompt.frameId, key: 'Enter' })).reason, 'invalid_input');
+      const staged = ready(await browser.call('type-text', { frameId: prompt.frameId, text: 'SYNTHETIC_DRAFT_NAME' }));
+      assert.doesNotMatch(JSON.stringify(staged), /SYNTHETIC_DRAFT_NAME/u);
+      view = ready(await browser.call('key', { frameId: staged.frameId, key: 'Enter' }));
+      for (let attempt = 0; promptAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      assert.equal(promptAnswers.length, expected);
+      assert.equal(promptAnswers.at(-1), 'SYNTHETIC_DRAFT_NAME');
+      view = ready(await click(view, observationMode, 'Edit draft', { x: 100, y: 480 }));
+      const beforeunload = ready(await browser.call('navigate', { url: origin + '/discard-draft' }));
+      if (observationMode === 'text') assert.equal(beforeunload.controls[0].label, 'Stay on page (Escape)');
+      assert.equal((await browser.call('key', { frameId: beforeunload.frameId, key: 'Enter' })).reason, 'invalid_input');
+      view = ready(await browser.call('key', { frameId: beforeunload.frameId, key: 'Escape' }));
+      if (observationMode === 'text') assert.match(view.text, /UNSAVED_DRAFT_STILL_HERE/u);
+      assert.equal(unwantedNavigation, 0);
+      // The handler survives cancellation. Saving disarms it through the
+      // fixture's own control before graceful browser/profile shutdown.
+      view = ready(await click(view, observationMode, 'Save draft', { x: 100, y: 650 }));
+      if (observationMode === 'text') assert.match(view.text, /DRAFT_SAVED/u);
       await browser.close(); browser = undefined;
       assert.ok(snapshot, 'the second mode exercises an actually restored profile');
     }

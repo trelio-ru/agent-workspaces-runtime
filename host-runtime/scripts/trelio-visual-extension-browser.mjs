@@ -1291,7 +1291,7 @@ export class ExtensionVisualBrowser {
         return visualStatus(value.state, value.reason, { sessionId: this.sessionId,
           frameId: value.frameId, submitPoint: value.submitPoint });
       }
-      // A native prompt outside the supported alert/confirm contract is a
+      // A native interaction outside the ordinary site dialog contract is a
       // concrete handoff, not a successful click or a generic transport error.
       // Keep the browser and original attempt alive; the caller can ask its
       // owner through the existing task/intake workflow without replaying input.
