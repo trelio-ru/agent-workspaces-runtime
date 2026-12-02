@@ -790,6 +790,32 @@ test("Kimi and MultiTool resolve remote and local continuations against their ow
   assert.equal(fixtures.fetch.materialize.tool, workspaceTool);
 });
 
+test("MultiTool polls the already-started local file transfer on the same connection", async () => {
+  const { createMultiToolConnection } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  const tool = "continue_trelio_workspace_action";
+  const download = { schemaVersion: 1, operation: "download_file", parameters: { filePath: "synthetic.txt" } };
+  let release, starts = 0;
+  const work = new Promise(resolve => { release = resolve; });
+  const connection = createMultiToolConnection({ native: {}, local: async (message, options) => {
+    assert.deepEqual(message.params.arguments, download);
+    starts++;
+    assert.equal(typeof options.ownedTransferProgress, "function");
+    await work;
+    return { result: output({ delivery: "local-file" }) };
+  } });
+  const other = createMultiToolConnection({ native: {}, local: async () => assert.fail("foreign poll dispatched") });
+  try {
+    const running = (await connection.call(tool, download, signal())).structuredContent;
+    assert.equal(running.state, "running");
+    assert.equal(running.nextCall.server, "trelio");
+    assert.equal(running.cancelCall.server, "trelio");
+    await assert.rejects(other.call(tool, running.nextCall.arguments, signal()), { code: "TRELIO_BRIDGE_TRANSFER_UNKNOWN" });
+    release();
+    assert.equal((await connection.call(tool, running.nextCall.arguments, signal())).structuredContent.delivery, "local-file");
+    assert.equal(starts, 1);
+  } finally { release(); await Promise.all([connection.close(), other.close()]); }
+});
+
 test("Kimi bridge state never adopts a common Codex/Claude device or legacy OAuth credential", { timeout: 30_000 }, async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-kimi-isolation-"));
   t.after(() => fs.rm(home, { recursive: true, force: true }));

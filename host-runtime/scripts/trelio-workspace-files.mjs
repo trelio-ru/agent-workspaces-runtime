@@ -13,7 +13,7 @@ import {
   resolveBridgeDataPlaneRouting, hydrateAgentCompanyEncryptedJson,
   ensurePrivateDirectory, hardenWindowsPrivatePath, resolveWorkspaceBridgeConfigDirectory,
   withEncryptedAcceptedWorkspaceFiles, readAcceptedWorkspaceBlob, readGitTreeEntry,
-  isProtectedWorkspaceControlPath,
+  isProtectedWorkspaceControlPath, recheckLongAcceptedWorkspaceRead,
 } from "./trelio-workspace.mjs";
 import { decryptFileFromCompanyContainer, decryptFileFromCompanyContainerBytes } from "./trelio-company-encryption.mjs";
 import { materializeLocalAttachment, LOCAL_ATTACHMENT_MAX_BYTES } from "./trelio-local-attachments.mjs";
@@ -512,6 +512,7 @@ export const readEncryptedWorkspaceSearchChunks = async (input, file) => {
 
 /** One exact file; fresh ACL/head and authority are read even for repeated downloads. */
 export const downloadAcceptedWorkspaceFile = async (origin, rawLocator, { signal, assertPlainCompanyRead } = {}) => {
+  const startedAt = performance.now();
   const locator = validateWorkspaceFileLocator(rawLocator);
   const token = await requireToken(origin);
   const compatibility = await ensureBridgeCompatibility(origin, token);
@@ -569,6 +570,8 @@ export const downloadAcceptedWorkspaceFile = async (origin, rawLocator, { signal
     // A managed company read repeats its original recipient/pass after slow
     // storage/decryption and before publishing a private plaintext receipt.
     // Human delivery stays unchanged; no model boolean creates this callback.
+    await recheckLongAcceptedWorkspaceRead({ origin: requestOrigin, token, workspaceId: locator.workspaceId,
+      acceptedHead: locator.workspaceHead, companyId: rawSnapshot.company.id, startedAt, signal });
     await currentWorkspaceExecutionProfile()?.assertCompanyContextCurrent?.(signal);
     const file = await materializeLocalAttachment({ bytes, originalName, signal });
     return {

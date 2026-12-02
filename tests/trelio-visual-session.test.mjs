@@ -35,6 +35,34 @@ test('exact text capture validates a canonical signed-origin HTTPS address befor
   ]) assert.equal((await runVisualSession({ origins: ['https://example.test'], operation, args, observationMode, env })).reason, 'invalid_input');
 });
 
+test('a disconnected authenticated file request cancels only its own worker command', async t => {
+  const token = 'a'.repeat(64), entered = Promise.withResolvers(), aborted = Promise.withResolvers();
+  const control = createVisualControlServer({ token, async dispatch(operation, args, signal) {
+    if (operation === 'status') {
+      assert.equal(signal, undefined);
+      return visualStatus('closed');
+    }
+    assert.equal(operation, 'download-attachment');
+    entered.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    aborted.resolve();
+    return visualStatus('error', 'operation_failed');
+  } });
+  const listener = ownFixtureHttpServer(control, t.signal);
+  t.after(() => listener.stop());
+  await listener.listen();
+  const url = 'http://127.0.0.1:' + control.address().port + '/command';
+  const headers = { authorization: 'Bearer ' + token, 'content-type': 'application/json' };
+  const cancel = new AbortController();
+  const rejected = assert.rejects(fetch(url, { method: 'POST', headers, signal: cancel.signal,
+    body: JSON.stringify({ operation: 'download-attachment', args: { frameId: randomUUID(), x: 1, y: 1 } }) }), { name: 'AbortError' });
+  await entered.promise;
+  cancel.abort();
+  await Promise.all([rejected, aborted.promise]);
+  const status = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ operation: 'status', args: {} }) });
+  assert.equal((await status.json()).state, 'closed');
+});
+
 test('protected browser selection keeps the original assistant, device, company and observed execution', async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-secret-owner-')));
   const identity = { origin: 'https://trelio.test', assistantId: randomUUID(), deviceId: randomUUID(), companyId: randomUUID() };

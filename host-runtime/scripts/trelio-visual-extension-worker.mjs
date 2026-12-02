@@ -664,20 +664,36 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     const length = headers.get('content-length');
     if (length !== undefined && (!/^\d{1,10}$/u.test(length) || Number(length) > maximum)) throw Error('attachment_too_large');
-    const check = () => { if (pendingAttachment !== download || Date.now() >= download.until || Date.now() >= config.deadlineAt) throw Error('operation_failed'); };
+    const check = () => {
+      download.signal?.throwIfAborted();
+      if (pendingAttachment !== download || Date.now() >= download.until || Date.now() >= config.deadlineAt) throw Error('operation_failed');
+    };
     check();
+    // Only valid response headers and actual body bytes renew this transfer.
+    // The signed session expiry remains immutable, including on slow links.
+    download.advance();
     const { stream } = await command(download.tabId, 'Fetch.takeResponseBodyAsStream', { requestId: params.requestId });
     let total = 0; const chunks = [];
     try {
       for (;;) {
         check();
-        let timer;
-        const item = await Promise.race([command(download.tabId, 'IO.read', { handle: stream, size: 65536 }), new Promise((_, reject) => { timer = setTimeout(() => reject(Error('operation_failed')), Math.max(1, download.until - Date.now())); })]).finally(() => clearTimeout(timer));
+        let timer, abort;
+        const stalled = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Error('operation_failed')), Math.max(1, download.until - Date.now()));
+          abort = () => reject(download.signal.reason);
+          download.signal?.addEventListener('abort', abort, { once: true });
+        });
+        const item = await Promise.race([command(download.tabId, 'IO.read', { handle: stream, size: 65536 }), stalled])
+          .finally(() => {
+            clearTimeout(timer);
+            download.signal?.removeEventListener('abort', abort);
+          });
         check();
         if (typeof item.data !== 'string' || item.data.length > 131072) throw Error('attachment_too_large');
         const chunk = item.base64Encoded ? Uint8Array.from(atob(item.data), c => c.charCodeAt(0)) : new TextEncoder().encode(item.data);
         if ((total += chunk.length) > maximum) throw Error('attachment_too_large');
         chunks.push(chunk);
+        if (chunk.length) download.advance();
         if (item.eof) break;
         if (!chunk.length) throw Error('operation_failed');
       }
@@ -713,7 +729,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(download.tabId, 'IO.close', { handle: stream }).catch(() => {});
     }
   }
-  async function downloadOriginal(f, candidate, audioOnly, until) {
+  async function downloadOriginal(f, candidate, audioOnly, until, signal) {
+    signal?.throwIfAborted();
     if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
     let url, explicitRequired;
     try {
@@ -729,12 +746,27 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const downloadOnlyUrl = ownOrigin ? null : await exactFileRuleUrl(url, 'initial_url');
     // This helper is the SAME single main-document browser stream for files
     // and audio. It never enables XHR/subresource interception or raw HTTP.
-    // Source discovery, blob reading and network transfer share ONE deadline.
-    let timer;
+    // The supplied deadline covers acquiring this exact response. After
+    // valid headers arrive, its receiver owns a 30-second idle timer within
+    // the same browser session and cannot widen the authorized origin.
+    signal?.throwIfAborted();
+    let timer, abort;
     const promise = new Promise((resolve, reject) => {
-      pendingAttachment = { tabId: f.tabId, mainFrameId: f.mainFrameId, audioOnly, until, resolve, reject,
+      const download = { tabId: f.tabId, mainFrameId: f.mainFrameId, audioOnly, until, resolve, reject, signal,
         expectedUrl: url.href, explicitRequired, downloadOnlyUrl, redirectCount: 0 };
-      timer = setTimeout(() => reject(Error('operation_failed')), Math.max(1, until - Date.now()));
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => reject(Error('operation_failed')), Math.max(1, download.until - Date.now()));
+      };
+      download.advance = () => {
+        if (pendingAttachment !== download || Date.now() >= download.until) throw Error('operation_failed');
+        download.until = Math.min(config.deadlineAt, Date.now() + 30_000);
+        arm();
+      };
+      pendingAttachment = download;
+      abort = () => reject(signal.reason);
+      signal?.addEventListener('abort', abort, { once: true });
+      arm();
     });
     promise.catch(() => {});
     try {
@@ -742,12 +774,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (navigationGeneration(f.tabId) !== f.generation && f.generation !== undefined) throw Error('stale_frame');
       guardUpdate = guardUpdate.then(() => installRules()); await guardUpdate;
       if (guardFailed || Date.now() >= until) throw Error('operation_failed');
+      signal?.throwIfAborted();
       assertInputCurrent(f);
       await chrome.tabs.update(f.tabId, { url: url.href });
       const result = await promise;
       return result.viewer === true ? captureDefault() : result;
     } finally {
       clearTimeout(timer); pendingAttachment = undefined;
+      signal?.removeEventListener('abort', abort);
       guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
       await guardUpdate;
     }
@@ -1026,7 +1060,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (execution.error) throw execution.error;
     return execution.value;
   }
-  async function executeWithDialogs(op, args, navigationStage) {
+  async function executeWithDialogs(op, args, navigationStage, signal) {
+    signal?.throwIfAborted();
     if (['heartbeat', 'close-windows', 'restore-session-auth', 'snapshot-session-auth', 'manual'].includes(op)
       || secretBrowserOperations.has(op)) {
       if (op !== 'secret-browser-release' && secretBrowserOperations.has(op) && pendingExecution && !pendingExecution.settled)
@@ -1064,7 +1099,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (['screenshot', 'read-text'].includes(op)) return awaitExecution(pendingExecution);
       throw Error('stale_frame');
     }
-    return beginExecution(op, args, () => execute(op, args, navigationStage));
+    return beginExecution(op, args, () => execute(op, args, navigationStage, signal));
   }
   function beginExecution(op, args, action = () => execute(op, args)) {
     const execution = { settled: false, operation: op };
@@ -1277,7 +1312,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
       ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}) };
   }
-  async function execute(op, args, navigationStage) {
+  async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the
     // normal native download, origin checks and one reviewed click below.
     if (op === 'read-inline-attachment') op = 'download-attachment';
@@ -1655,17 +1690,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (op === 'download-audio') {
       if (config.audioDownloads !== true || pendingAudio || pendingAttachment) throw Error('invalid_input');
       const until = Math.min(Date.now() + 30_000, config.deadlineAt), generation = navigationGeneration(f.tabId);
-      const current = () => {
+      const current = (selecting = true) => {
+        signal?.throwIfAborted();
         if (Date.now() >= config.deadlineAt) throw Error('lease_expired');
         if (manual || authenticating) throw Error('manual_control_active');
         if (navigationGeneration(f.tabId) !== generation) throw Error('stale_frame');
-        if (Date.now() >= until) throw Error('operation_failed');
+        if (selecting && Date.now() >= until) throw Error('operation_failed');
       };
       let value = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_audio_link', x, y }, { frameId: 0 });
       current();
       if (!value?.url) {
-        const nonce = crypto.randomUUID(); let timer;
+        const nonce = crypto.randomUUID(); let timer, abort;
         const source = new Promise((resolve, reject) => {
+          abort = () => reject(signal.reason);
+          signal?.addEventListener('abort', abort, { once: true });
           pendingAudio = { nonce, tabId: f.tabId, generation, until, resolve, reject };
           timer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(1, until - Date.now()));
         });
@@ -1681,6 +1719,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           value = await source;
         } finally {
           clearTimeout(timer); pendingAudio = undefined;
+          signal?.removeEventListener('abort', abort);
           await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_audio_click' }, { frameId: 0 }).catch(() => {});
         }
       }
@@ -1691,12 +1730,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const url = new URL(value.url);
       if (url.protocol === 'blob:') {
         if (url.origin !== new URL(tab.url).origin) throw Error('navigation_blocked');
-        value = await chrome.tabs.sendMessage(f.tabId, { kind: 'read_audio_blob', url: url.href, until }, { frameId: 0 });
-        current(); await credentialGuard(f.tabId); current();
+        const nonce = crypto.randomUUID();
+        const abort = () => { void chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_audio_blob', nonce }, { frameId: 0 }).catch(() => {}); };
+        signal?.addEventListener('abort', abort, { once: true });
+        try {
+          value = await chrome.tabs.sendMessage(f.tabId, { kind: 'read_audio_blob', url: url.href, nonce, until: config.deadlineAt }, { frameId: 0 });
+        } finally {
+          signal?.removeEventListener('abort', abort);
+        }
+        // The source is frozen. Check document identity and lease after the
+        // read, while the isolated receiver enforces its own byte-idle limit.
+        current(false); await credentialGuard(f.tabId); current(false);
         if (!value?.file) throw Object.assign(Error('attachment_unsupported'), value?.audioDiagnostic ? { audioDiagnostic: value.audioDiagnostic } : {});
         return { state: 'ready', file: value.file };
       }
-      return downloadOriginal({ ...f, generation }, url.href, true, until);
+      return downloadOriginal({ ...f, generation }, url.href, true, until, signal);
     }
     if (op === 'upload-files') {
       if (config.fileUploads !== true || pendingUpload || !Array.isArray(args.files)
@@ -1728,15 +1776,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (config.attachmentDownloads !== true || pendingAttachment) throw Error('invalid_input');
       const generation = navigationGeneration(f.tabId);
       const link = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
+      signal?.throwIfAborted();
       let candidate = link?.url;
       if (!candidate) {
         // Some attachment cards are buttons calling window.open, without an
         // anchor href. A fixed one-click MAIN router captures that destination
         // locally before Chrome can activate a popup. No site code is read or
         // evaluated, and a timeout never falls back to opening a native window.
-        const nonce = crypto.randomUUID(); let linkTimer;
+        const nonce = crypto.randomUUID(); let linkTimer, abort;
         const tree = await command(f.tabId, 'Page.getFrameTree');
+        signal?.throwIfAborted();
         const destination = new Promise((resolve, reject) => {
+          abort = () => reject(signal.reason);
+          signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId, loaderId: f.loaderId,
             generation, nonce, resolve, reject, claimed: false,
             until: Math.min(Date.now() + 5000, config.deadlineAt) };
@@ -1751,14 +1803,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             { resourceType: 'Document', requestStage: 'Request' },
             { resourceType: 'Document', requestStage: 'Response' },
           ] });
+          signal?.throwIfAborted();
           assertInputCurrent(f);
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+          signal?.throwIfAborted();
           assertInputCurrent(f);
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
           candidate = await destination;
         } finally {
           clearTimeout(linkTimer); pendingFileLink = undefined;
+          signal?.removeEventListener('abort', abort);
           await command(f.tabId, 'Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] });
           await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
         }
@@ -1766,7 +1821,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
       let href;
       try { href = new URL(candidate, tab.url).href; } catch { throw attachmentNavigationBlocked('initial_url'); }
-      return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt));
+      return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal);
     }
     if (op === 'click') {
       // Arm a fixed, isolated content adapter before this exact trusted click.
@@ -1849,6 +1904,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   function connect() {
     if (stopping || Date.now() >= config.deadlineAt) return;
     socket = new WebSocket(config.endpoint, ['trelio-visual-v1', config.token]);
+    // Register the exact download before it enters the serial queue. A lost
+    // connection or a private cancel must also stop work that has yet to start.
+    const downloads = new Map();
     socket.onopen = () => {
       startupProgress(startupFixturePhase);
       if (bootstrapState === 'ready') send({ kind: 'hello', version: 1 });
@@ -1858,7 +1916,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     socket.onmessage = event => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
-      if (!message || typeof message.id !== 'string' || typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
+      if (!message || typeof message.id !== 'string') return;
+      if (message.kind === 'cancel-download') {
+        downloads.get(message.id)?.abort(Error('operation_failed'));
+        return;
+      }
+      if (typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment'].includes(message.operation)
+        ? new AbortController() : null;
+      if (download) {
+        if (downloads.has(message.id)) return;
+        downloads.set(message.id, download);
+      }
       // Closed, synthetic-only witnesses for the exact original command.
       // Emit before the await: a stuck browser API cannot publish its outcome.
       // The request id only correlates the private pipe; it is never logged.
@@ -1874,11 +1943,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const run = async () => {
         navigationStage?.('dequeued');
         try {
-          const result = await executeWithDialogs(message.operation, message.args || {}, navigationStage);
+          const result = await executeWithDialogs(message.operation, message.args || {}, navigationStage, download?.signal);
+          if (download?.signal.aborted) return;
           navigationStage?.('result_ready');
           send({ kind: 'result', id: message.id, result });
         }
         catch (error) {
+          if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
           const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'document_blocked', 'manual_control_active', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
@@ -1888,6 +1959,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               ? { attachmentDiagnostic: error.attachmentDiagnostic } : {}),
             ...(message.operation === 'download-audio' && reason === 'attachment_unsupported' && error.audioDiagnostic
               ? { audioDiagnostic: error.audioDiagnostic } : {}) } });
+        } finally {
+          if (download) downloads.delete(message.id);
         }
       };
       // A renderer input acknowledgement must not prevent transport keepalive
@@ -1898,6 +1971,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Reconnect only the transport. Never resend a previous action or infer
     // its outcome from a missing reply after worker/browser disconnect.
     socket.onclose = () => {
+      for (const download of downloads.values()) download.abort(Error('operation_failed'));
       clearCopiedText();
       for (const dialog of dialogs.values()) {
         delete dialog.promptText;

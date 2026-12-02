@@ -95,6 +95,9 @@ import {
   parseWorkspaceObjectPointer,
   readEncryptedWorkspaceSearchDocuments,
   readBridgeResponseBody,
+  readBoundedResponseBuffer,
+  fetchBridgeBinaryUrl,
+  reportBridgeTransferFiles,
   withSafeBridgeTransport,
   readPrivateJsonFile,
   readJsonResponse as readJson,
@@ -3534,29 +3537,16 @@ const readBoundedLocalActionDownload = async (url, signal) => {
       "Encrypted attachment delivery must use HTTPS.",
     );
   }
-  const response = await withTrelioCallPhase("http_headers", () => fetch(parsed, { signal, redirect: "error" }));
+  const response = await withTrelioCallPhase("http_headers", () => fetchBridgeBinaryUrl(parsed, { signal }));
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_DOWNLOAD_FAILED",
       `Encrypted attachment download failed with HTTP ${response.status}.`,
     );
   }
-  const declared = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > LOCAL_ACTION_MAX_RESPONSE_BYTES) {
-    throw new TrelioLocalContextError(
-      "LOCAL_ACTION_DOWNLOAD_TOO_LARGE",
-      "Encrypted attachment exceeds the local MCP download limit.",
-    );
-  }
-  const bytes = Buffer.from(await readBridgeResponseBody(response, () => response.arrayBuffer()));
-  if (bytes.byteLength > LOCAL_ACTION_MAX_RESPONSE_BYTES) {
-    bytes.fill(0);
-    throw new TrelioLocalContextError(
-      "LOCAL_ACTION_DOWNLOAD_TOO_LARGE",
-      "Encrypted attachment exceeds the local MCP download limit.",
-    );
-  }
-  return bytes;
+  return readBoundedResponseBuffer(response, LOCAL_ACTION_MAX_RESPONSE_BYTES, "Encrypted attachment", () =>
+    new TrelioLocalContextError("LOCAL_ACTION_DOWNLOAD_TOO_LARGE", "Encrypted attachment exceeds the local MCP download limit."));
 };
 
 export const openLocalActionAttachmentResult = async ({
@@ -10212,7 +10202,9 @@ export const uploadLocalImportFiles = async ({ rawResult, manifestPath, origin, 
   const sessions = rawResult?.structuredContent?.fileUploads ?? [];
   if (!Array.isArray(sessions) || sessions.length > 2000) throw new TrelioLocalContextError("IMPORT_INVALID_FILE_SESSIONS", "Invalid import file sessions.");
   const root = await fs.realpath(path.dirname(manifestPath));
+  let completedFiles = 0;
   for (const session of sessions) {
+    signal?.throwIfAborted();
     const relative = session?.path;
     if (typeof relative !== "string" || relative.length > 500 || !relative.startsWith("files/") || /[\\:\u0000-\u001f]/u.test(relative) || relative.split("/").some((part) => !part || part === "." || part === "..")) throw new TrelioLocalContextError("IMPORT_INVALID_FILE_PATH", "Invalid import source path.");
     let target = root;
@@ -10226,6 +10218,7 @@ export const uploadLocalImportFiles = async ({ rawResult, manifestPath, origin, 
       const uploadSession = parseLocalTaskAttachmentUploadSession({ structuredContent: { uploadSession: session } }, { sizeBytes: snapshot.sizeBytes, sha256: snapshot.sha256 }, "upload_import_file");
       const uploaded = await uploadLocalTaskAttachmentStream({ origin, token, uploadSession, uploadFilePath: snapshot.stagedFilePath, signal });
       if (uploaded.structuredContent?.uploaded !== true) throw new TrelioLocalContextError("IMPORT_FILE_UPLOAD_FAILED", "File upload did not complete.");
+      reportBridgeTransferFiles(++completedFiles, sessions.length);
     } finally { await fs.rm(snapshot.temporaryDirectory, { recursive: true, force: true }); }
   }
   const { fileUploads: _sessions, ...receipt } = rawResult.structuredContent;
@@ -10557,7 +10550,7 @@ export const runLocalProcess = async (executable, argumentsList, { cwd, signal, 
   // filesystem continuation must not spawn a writer after its MCP timeout.
   signal = trelioCallSignal(signal);
   signal?.throwIfAborted();
-  if (onProgress) return runWorkspaceFinishProcess(executable, argumentsList, { cwd, signal, onProgress, env });
+  if (onProgress) return runWorkspaceFinishProcess(executable, argumentsList, { cwd, signal, onProgress, input, env });
   const pending = execFileAsync(executable, argumentsList, {
     ...(cwd ? { cwd } : {}),
     ...(signal ? { signal } : {}),
@@ -10640,6 +10633,9 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
         // bridge child an explicit cwd instead of inheriting that stale inode.
         // Run-bound actions retain their validated workspace directory; never
         // chdir the shared host or discover a replacement plugin/Node version.
+        ...(options.onProgress && { env: { ...environment,
+          ...(options.multiToolSkillOwner && { TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner }),
+          TRELIO_BRIDGE_TRANSFER_PROGRESS: "1" } }),
         cwd: options.cwd ?? WORKSPACE_BRIDGE_PLUGIN_DIRECTORY,
       },
     );
@@ -13622,7 +13618,7 @@ export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
 
 export const TRELIO_WORKSPACE_ACTION_TOOL = {
   name: "continue_trelio_workspace_action",
-  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only. Recover open once; save in place unless semantic conflict.",
+  description: "Copy action.arguments. Handoff: checkpoint/pause/finish only. Recover open once. Follow nextCall for running transfers.",
   inputSchema: {
     type: "object",
     additionalProperties: false,

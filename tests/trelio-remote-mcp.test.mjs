@@ -68,7 +68,7 @@ import {
   connectRemoteMcpOAuth,
   refreshRemoteMcpOAuth,
 } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
-import { BridgeTransportError, TrelioApiError, readJsonResponse, request, withRateLimitRetry, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { BridgeTransportError, TrelioApiError, readJsonResponse, request, createBridgeTransferClock, withBridgeTransferProgress, withRateLimitRetry, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, parseTrelioCallTimeout, readTrelioTimeoutEvidence,
   withTrelioCallBudget, withTrelioCallPhase } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
 
@@ -217,6 +217,99 @@ test("request-only deadline maps a stalled body back to the typed HTTP timeout",
       return true;
     });
   } finally { await closeTestServer(server); }
+});
+
+test("binary HTTP keeps receiving and sending bytes beyond the fixed metadata deadline", async t => {
+  const nativeTimeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => nativeTimeout(ms === TRELIO_CALL_BUDGET_MS ? 225 : ms));
+  const tick = () => new Promise(resolve => setTimeout(resolve, 45));
+  const fixture = Buffer.from("0123456789");
+  const server = await listenOnLoopback(async (incoming, outgoing) => {
+    if (incoming.method === "PUT") {
+      const chunks = [];
+      for await (const chunk of incoming) chunks.push(chunk);
+      outgoing.end(JSON.stringify({ value: Buffer.concat(chunks).toString() }));
+      return;
+    }
+    outgoing.writeHead(200, { "content-length": fixture.length });
+    for (const byte of fixture) {
+      if (outgoing.destroyed) return;
+      outgoing.write(Buffer.from([byte]));
+      await tick();
+    }
+    outgoing.end();
+  });
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const progress = [];
+  try {
+    await withBridgeTransferProgress(value => progress.push(value), async () => {
+      const download = await request(origin, null, "/api/agent-workspaces/workspaces/example/encrypted-bundle?head=exact");
+      assert.deepEqual(Buffer.from(await download.arrayBuffer()), fixture);
+      const upload = await request(origin, null, "/api/agent-workspaces/runs/run/encrypted-storage/uploads/upload/parts/0", {
+        method: "PUT", duplex: "half", headers: { "content-length": String(fixture.length) },
+        body: (async function* () {
+          for (const byte of fixture) {
+            await tick();
+            yield Buffer.from([byte]);
+          }
+        })(),
+      });
+      assert.deepEqual(await upload.json(), { value: fixture.toString() });
+    });
+    assert.ok(progress.some(item => item.downloadedBytes > 0 && item.totalBytes === fixture.length));
+    assert.ok(progress.some(item => item.uploadedBytes > 0 && item.totalBytes === fixture.length));
+    const metadata = await request(origin, null, "/api/agent-workspaces/workspaces/example/read-snapshot");
+    await assert.rejects(readJsonResponse(metadata), TrelioCallTimeoutError);
+  } finally { await closeTestServer(server); }
+});
+
+test("transfer idle expiry stays distinct from a request deadline through the child envelope", async () => {
+  const clock = createBridgeTransferClock({ timeoutMs: 120 });
+  for (let count = 0; count < 4; count++) {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    clock.advance({ downloadedBytes: count + 1 });
+  }
+  assert.equal(clock.signal.aborted, false, "active transfer has already exceeded one timeout interval");
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal(clock.signal.reason?.toJSON().details.timeoutKind, "idle");
+  const childFrame = "Ошибка: " + JSON.stringify(new TrelioCallTimeoutError({ idle: true }).toJSON());
+  assert.equal(parseTrelioCallTimeout(childFrame).toJSON().details.timeoutKind, "idle");
+});
+
+test("a transfer exposes same-chat polling without reissuing the original action", async () => {
+  const thread = "01000000-0000-7000-8000-000000000001";
+  const otherThread = "01000000-0000-7000-8000-000000000002";
+  const locator = { schemaVersion: 1, operation: "inspect", parameters: { workspaceId: "synthetic" } };
+  const observations = [];
+  let started = 0, release;
+  const work = new Promise(resolve => { release = resolve; });
+  const call = (args, threadId = thread) => handleLocalMcpMessageProduction({
+    jsonrpc: "2.0", id: 21, method: "tools/call",
+    params: { name: "continue_trelio_workspace_action", arguments: args, _meta: { threadId } },
+  }, {
+    browserConnectionId: "synthetic-connection", clientInfo: { name: "codex-mcp-client" }, codexMcpRuntime: true,
+    callTool: async (_origin, _tool, input, { onTransferProgress }) => {
+      assert.deepEqual(input, locator);
+      started++;
+      onTransferProgress({ stage: "transferring", downloadedBytes: 9, totalBytes: 12 });
+      await work;
+      return { structuredContent: { receipt: "complete" }, content: [{ type: "text", text: "complete" }] };
+    },
+    recordDiagnostic: (_name, _args, code) => observations.push(code),
+  });
+  try {
+    const running = (await call(locator)).result.structuredContent;
+    assert.equal(running.state, "running");
+    assert.deepEqual(running.progress.downloadedBytes, 9);
+    assert.equal(running.cancelCall.arguments.operation, "transfer_cancel");
+    assert.deepEqual(observations, ["ROUTED"]);
+    assert.equal((await call(running.nextCall.arguments, otherThread)).result.isError, true);
+    const duplicate = call(locator);
+    release();
+    assert.equal((await duplicate).result.structuredContent.receipt, "complete");
+    assert.equal((await call(running.nextCall.arguments)).result.structuredContent.receipt, "complete");
+    assert.equal(started, 1);
+  } finally { release(); }
 });
 
 test("rate-limit waits consume the original budget and cannot launch a late retry", async () => {

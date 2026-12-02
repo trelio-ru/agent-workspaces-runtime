@@ -311,6 +311,27 @@ test("background finish detaches from a short caller budget but every poll remai
   assert.equal(final.stdout, "accepted");
 });
 
+test("an aborted poll leaves its worker running, explicit cancellation reaches only the owner", async () => {
+  const manager = createWorkspaceFinishOperations({ allowCancellation: true, waitMs: 3,
+    operation: "transfer", operationIdField: "transferOperationId" });
+  let workerSignal;
+  const result = await manager.start({ key: "read", scope: "chat", fingerprint: "request",
+    pollAction: { operation: "transfer_status" }, execute: (_onProgress, signal) => {
+      workerSignal = signal;
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const observer = new AbortController();
+  const poll = manager.observeTransfer("chat", result.operationId, observer.signal);
+  observer.abort();
+  await assert.rejects(poll, { name: "AbortError" });
+  assert.equal(workerSignal.aborted, false);
+  await assert.rejects(manager.observeTransfer("other", result.operationId, undefined, { cancel: true }), { code: "TRELIO_WORKSPACE_FINISH_UNKNOWN" });
+  assert.equal(workerSignal.aborted, false);
+  await assert.rejects(manager.observeTransfer("chat", result.operationId, undefined, { cancel: true }), { code: "TRELIO_WORKSPACE_FINISH_CANCELLED" });
+  assert.equal(workerSignal.aborted, true);
+});
+
 test("progress parser accepts split frames and drops prose, fields and oversized lines", () => {
   const seen = [];
   const parse = createFinishProgressParser((value) => seen.push(value));

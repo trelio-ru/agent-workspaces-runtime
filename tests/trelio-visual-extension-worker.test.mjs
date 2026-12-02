@@ -8,6 +8,7 @@ import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
 // Materialize the same worker dependencies as the installed extension.
 const startWorker = (config, context) => {
+  context.AbortController ??= AbortController;
   context.chrome.contentSettings ??= { notifications: { async set() {}, async get() { return { setting: 'block' }; } } };
   return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()});`, context);
 };
@@ -1111,6 +1112,8 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
+  let clockShift = 0, slowRead = null, slowChunk = 0, waitForRead, releaseRead, streamClosed;
+  const WorkerDate = class extends Date { static now() { return Date.now() + clockShift; } };
   const cdn = 'https://files.download.test/export?sig=PRIVATE_REDIRECT_ID';
   const direct = 'https://files.direct.test/fixture.svg?sig=PRIVATE_FILE_ID';
   const foreignCdn = cdn.replace('download.test', 'download.test.other');
@@ -1122,7 +1125,7 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
     'cdn-too-long': direct + 'x'.repeat(1536),
   };
   let exactFileRequests = 0;
-  const context = { URL, Date, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
+  const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
       runtime: { id: 'fixture', onMessage: events },
       debugger: { onDetach: events, onEvent: { addListener(fn) { nativeEvent = fn; } }, async attach() {},
@@ -1152,7 +1155,19 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
             }
           }
           if (method === 'Fetch.takeResponseBodyAsStream') { reads++; return { stream: 'synthetic' }; }
-          if (method === 'IO.read') return { data: 'AQID', base64Encoded: true, eof: true };
+          if (method === 'IO.close') streamClosed?.();
+          if (method === 'IO.read') {
+            if (slowRead === 'cancel') {
+              waitForRead();
+              return new Promise(resolve => { releaseRead = resolve; });
+            }
+            if (slowRead) {
+              clockShift += slowRead === 'active' ? 20_000 : 31_000;
+              const data = ['AQ==', 'Ag==', 'Aw=='][slowChunk++];
+              return { data, base64Encoded: true, eof: slowChunk === 3 };
+            }
+            return { data: 'AQID', base64Encoded: true, eof: true };
+          }
           if (method === 'Fetch.continueRequest' && args.requestId === 'network-redirect') {
             const exemptions = rules.filter(rule => rule.condition.tabIds);
             assert.equal(exemptions.length, 1);
@@ -1233,7 +1248,7 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text',
     attachmentDownloads: true, attachmentRedirectDomains: ['download.test'],
-    attachmentFilePolicy: { origins: ['https://files.direct.test'] }, deadlineAt: Date.now() + 10_000 }, context);
+    attachmentFilePolicy: { origins: ['https://files.direct.test'] }, deadlineAt: Date.now() + 120_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
   const waitForWorkerMessage = async (label, matches, startCommand) => {
@@ -1321,6 +1336,37 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
   }
   assert.equal(continuations, 3, 'a refused redirect must never reach the destination');
   assert.equal(reads, 5, 'diagnostics must not read a refused response body');
+  mode = 'direct-file';
+  for (const variant of ['active', 'stalled']) {
+    clockShift = 0; slowChunk = 0; slowRead = variant;
+    const frame = await dispatch('read-text');
+    const result = await dispatch('download-attachment', { frameId: frame.frameId, x: 10, y: 20 });
+    if (variant === 'active') {
+      assert.equal(clockShift, 60_000, 'the fixture has streamed across the old total timeout');
+      assert.equal(result.file?.dataBase64, 'AQID');
+    } else {
+      assert.equal(result.reason, 'operation_failed');
+      assert.equal(result.file, undefined);
+    }
+    assert.equal(rules.some(rule => rule.condition.tabIds), false);
+  }
+  clockShift = 0; slowRead = 'cancel';
+  const frame = await dispatch('read-text');
+  const reading = new Promise(resolve => { waitForRead = resolve; });
+  let didClose = false;
+  const closed = new Promise(resolve => { streamClosed = () => { didClose = true; resolve(); }; });
+  const id = String(++sequence);
+  socket.onmessage({ data: JSON.stringify({ id, operation: 'read-inline-attachment', args: { frameId: frame.frameId, x: 10, y: 20 } }) });
+  await reading;
+  socket.onmessage({ data: JSON.stringify({ id: 'foreign', kind: 'cancel-download' }) });
+  await tick();
+  assert.equal(didClose, false);
+  socket.onmessage({ data: JSON.stringify({ id, kind: 'cancel-download' }) });
+  await closed;
+  releaseRead({ data: 'AQID', base64Encoded: true, eof: true });
+  assert.equal((await dispatch('read-text')).state, 'ready');
+  assert.equal(sent.some(message => message.id === id), false, 'a cancelled transfer cannot return a file later');
+  assert.equal(rules.some(rule => rule.condition.tabIds), false);
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 

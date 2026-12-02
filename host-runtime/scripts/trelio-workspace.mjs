@@ -1811,9 +1811,153 @@ export const formatBridgeCommandError = (error, command = "") => {
     + "Автоматически повторять запрос не нужно. Пополните баланс и повторите исходную команду.";
 };
 
+const bridgeTransferProgress = new AsyncLocalStorage();
+export const withBridgeTransferProgress = (onProgress, callback) => bridgeTransferProgress.run(onProgress, callback);
+export const reportBridgeTransferFiles = (completedFiles, totalFiles) =>
+  bridgeTransferProgress.getStore()?.({ stage: "transferring", completedFiles, totalFiles });
+
+const bridgeBinaryRoutes = {
+  GET: [
+    /^workspaces\/[^/]+\/(?:bundle|encrypted-bundle|encrypted-revision-bundle|file|encrypted-search-files)$/u,
+    /^runs\/[^/]+\/(?:bundle|encrypted-bundle|context\/(?:company|project|related\/[^/]+)\/(?:bundle|encrypted-bundle)|objects\/[^/]+)$/u,
+    /^files\/[^/]+\/encrypted-content$/u,
+  ],
+  PUT: [
+    /^runs\/[^/]+\/(?:objects\/[^/]+\/content|encrypted-storage\/uploads\/[^/]+\/parts\/\d+)$/u,
+    /^(?:task-attachment-uploads|import-uploads|import-files)\/[^/]+\/content$/u,
+  ],
+  POST: [
+    /^runs\/[^/]+\/(?:draft|candidate)$/u,
+    /^workspaces\/[^/]+\/encrypted-browser-projection-migration$/u,
+  ],
+};
+
+const isBridgeBinaryTransfer = (pathname, options) => {
+  const [route] = pathname.split("?", 1);
+  const method = options.method ?? "GET";
+  if (method === "GET" && ["/api/agent-skills/runtime/package",
+    "/api/digital-assistants/runtime/source-skills/package"].includes(route)) return true;
+  const prefix = "/api/agent-workspaces/";
+  return route.startsWith(prefix) && (method === "GET" || options.duplex === "half" || Buffer.isBuffer(options.body))
+    && bridgeBinaryRoutes[method]?.some(pattern => pattern.test(route.slice(prefix.length)));
+};
+
+// This clock begins before dispatch, so a connection that never starts
+// remains bounded. Only headers and nonempty chunks renew it.
+export const createBridgeTransferClock = ({
+  timeoutMs = TRELIO_CALL_BUDGET_MS, onProgress = bridgeTransferProgress.getStore()
+    ?? (process.env.TRELIO_BRIDGE_TRANSFER_PROGRESS === "1" ? writeFinishProgress : null),
+} = {}) => {
+  const controller = new AbortController();
+  let deadline = 0, timer, lastNotice = 0, stopped = false;
+  const stop = () => { stopped = true; clearTimeout(timer); };
+  const expire = () => {
+    stop();
+    controller.abort(new TrelioCallTimeoutError({ timeoutMs, idle: true }));
+  };
+  const arm = () => {
+    deadline = performance.now() + timeoutMs;
+    clearTimeout(timer);
+    timer = setTimeout(expire, timeoutMs);
+    timer.unref?.();
+  };
+  arm();
+  return {
+    signal: controller.signal, stop,
+    advance(progress) {
+      if (!stopped && performance.now() >= deadline) expire();
+      controller.signal.throwIfAborted();
+      if (stopped) return;
+      arm();
+      const now = performance.now();
+      if (progress && (lastNotice === 0 || now - lastNotice >= 250)) {
+        lastNotice = now;
+        onProgress?.({ stage: "transferring", ...progress });
+      }
+    },
+  };
+};
+
+const transferLength = (headers) => {
+  const value = new Headers(headers).get("content-length");
+  return value !== null && /^\d+$/u.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined;
+};
+
+// Fetch pulls this source with backpressure. Split already-buffered parts
+// too, so submitting a whole part to fetch does not count it as transmitted.
+const trackBridgeUpload = async function* (body, headers, clock) {
+  const totalBytes = transferLength(headers);
+  let uploadedBytes = 0;
+  for await (const chunk of Buffer.isBuffer(body) ? [body] : body) {
+    for (let offset = 0; offset < chunk.byteLength; offset += 64 * 1024) {
+      const slice = chunk.subarray(offset, offset + 64 * 1024);
+      yield slice;
+      uploadedBytes += slice.byteLength;
+      clock.advance({ uploadedBytes, totalBytes });
+    }
+  }
+};
+
+const wrapBridgeTransferResponse = (response, clock, signal) => {
+  clock.advance();
+  if (!response.body) {
+    clock.stop();
+    return response;
+  }
+  const reader = response.body.getReader();
+  const totalBytes = transferLength(response.headers);
+  let downloadedBytes = 0;
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) {
+          clock.stop();
+          controller.close();
+        } else {
+          if (value.byteLength) {
+            downloadedBytes += value.byteLength;
+            clock.advance({ downloadedBytes, totalBytes });
+          }
+          controller.enqueue(value);
+        }
+      } catch (error) {
+        clock.stop();
+        controller.error(signal.aborted ? signal.reason : error);
+        await reader.cancel().catch(() => undefined);
+      }
+    },
+    cancel(reason) {
+      clock.stop();
+      return reader.cancel(reason);
+    },
+  }, { highWaterMark: 0 });
+  const result = new Response(body, response);
+  for (const key of ["url", "redirected", "type"]) Object.defineProperty(result, key, { value: response[key] });
+  return result;
+};
+
+// A protected native read chooses the URL. No bridge credentials follow
+// it. Attachment delivery refuses redirects; context grants keep their
+// existing signed-object redirect policy.
+export const fetchBridgeBinaryUrl = async (url, { signal, redirect = "error" } = {}) => {
+  const clock = createBridgeTransferClock();
+  const callerSignal = trelioCallSignal(signal);
+  const combined = callerSignal ? AbortSignal.any([callerSignal, clock.signal]) : clock.signal;
+  try {
+    combined.throwIfAborted();
+    return wrapBridgeTransferResponse(await fetch(url, { signal: combined, redirect }), clock, combined);
+  } catch (error) {
+    clock.stop();
+    throw combined.aborted ? combined.reason : error;
+  }
+};
+
 const bridgeResponseDeadlines = new WeakMap();
 const bridgeAbortReason = (signal, deadline, stage) => deadline.aborted && signal.reason === deadline.reason
-  ? withHttpTimeoutEvidence(new TrelioCallTimeoutError(), stage) : signal.reason;
+  ? withHttpTimeoutEvidence(deadline.reason instanceof TrelioCallTimeoutError ? deadline.reason : new TrelioCallTimeoutError(), stage)
+  : signal.reason;
 
 export const readBridgeResponseBody = (response, consume) => withTrelioCallPhase("http_body", async () => {
   try { return await consume(); }
@@ -1828,30 +1972,33 @@ export const readBridgeResponseBody = (response, consume) => withTrelioCallPhase
 
 export const request = async (origin, token, pathname, options = {}) => {
   const { diagnosticPhase = "api_request", maximumErrorResponseBytes, ...fetchOptions } = options;
-  // Keep the signal on the Response too: fetch resolves at headers, whereas
-  // the body can still stall or trickle forever. Native timeout is absolute,
-  // not renewed by bytes, and also bounds standalone/background bridge HTTP.
-  const requestDeadline = AbortSignal.timeout(TRELIO_CALL_BUDGET_MS);
+  // Keep short metadata requests on the absolute deadline. An explicit
+  // caller or managed pass signal still takes precedence on a binary route.
+  const clock = isBridgeBinaryTransfer(pathname, fetchOptions) ? createBridgeTransferClock() : null;
+  const requestDeadline = clock?.signal ?? AbortSignal.timeout(TRELIO_CALL_BUDGET_MS);
   const callerSignal = trelioCallSignal(fetchOptions.signal);
   fetchOptions.signal = callerSignal ? AbortSignal.any([callerSignal, requestDeadline]) : requestDeadline;
-  fetchOptions.signal.throwIfAborted();
-  const profile = currentWorkspaceExecutionProfile();
-  const prepared = profile
-    ? await profile.prepareRequest({ origin, token, pathname, options: fetchOptions, buildHeaders: buildBridgeRequestHeaders })
-    : { url: new URL(pathname, `${origin}/`), headers: buildBridgeRequestHeaders(token, fetchOptions.headers || {}), options: {} };
-  // A managed execution profile may impose an even shorter pass lifetime.
-  // Preserve it as well; neither a profile nor a caller may extend this HTTP.
-  const requestSignal = prepared.options?.signal
-    ? AbortSignal.any([fetchOptions.signal, prepared.options.signal]) : fetchOptions.signal;
+  let requestSignal = fetchOptions.signal;
   let response;
   try {
-    // An async profile preparation may return after the enclosing clock
-    // expired but before its timer got a turn. Recheck before dispatch.
+    requestSignal.throwIfAborted();
+    const profile = currentWorkspaceExecutionProfile();
+    const prepared = profile
+      ? await profile.prepareRequest({ origin, token, pathname, options: fetchOptions, buildHeaders: buildBridgeRequestHeaders })
+      : { url: new URL(pathname, origin + "/"), headers: buildBridgeRequestHeaders(token, fetchOptions.headers || {}), options: {} };
+    if (prepared.options?.signal) requestSignal = AbortSignal.any([requestSignal, prepared.options.signal]);
+    const options = { ...fetchOptions, ...prepared.options, signal: requestSignal, headers: prepared.headers };
+    if (clock && options.body) {
+      options.body = trackBridgeUpload(options.body, options.headers, clock);
+      options.duplex = "half";
+    }
+    // A delayed local preflight cannot dispatch after its caller expires.
     trelioCallSignal()?.throwIfAborted();
     requestSignal.throwIfAborted();
-    response = await withTrelioCallPhase("http_headers", () =>
-      fetch(prepared.url, { ...fetchOptions, ...prepared.options, signal: requestSignal, headers: prepared.headers }));
+    response = await withTrelioCallPhase("http_headers", () => fetch(prepared.url, options));
+    if (clock) response = wrapBridgeTransferResponse(response, clock, requestSignal);
   } catch (error) {
+    clock?.stop();
     // Caller cancellation and our deadline are distinct from a network fault;
     // neither permits a transport retry or replacement of local credentials.
     if (requestSignal.aborted) throw bridgeAbortReason(requestSignal, requestDeadline, "http_headers");
@@ -2003,10 +2150,12 @@ export const readBoundedResponseBuffer = (
   response,
   maximumBytes,
   label = "HTTP response",
+  overflow = () => new Error(label + " превышает допустимый размер " + maximumBytes + " байт."),
 ) => readBridgeResponseBody(response, async () => {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) {
-    throw new Error(`${label} превышает допустимый размер ${maximumBytes} байт.`);
+    await response.body?.cancel().catch(() => undefined);
+    throw overflow();
   }
   if (!response.body) return Buffer.alloc(0);
 
@@ -2019,7 +2168,7 @@ export const readBoundedResponseBuffer = (
       // The streaming count remains authoritative when Content-Length is
       // absent, compressed or dishonest. Reject before Buffer.concat can
       // allocate an attacker-controlled response in one large block.
-      throw new Error(`${label} превышает допустимый размер ${maximumBytes} байт.`);
+      throw overflow();
     }
     chunks.push(chunk);
   }
@@ -2035,16 +2184,16 @@ export const withEncryptedWorkspaceTransport = (operation) => withTrelioCallBudg
 // Retry surrounds the logical operation, not just fetch. Protocol-v2 callers
 // first reconcile upload/publication state inside that operation, so even an
 // upstream 429 after a committed write cannot resend an accepted part or record.
-export const withRateLimitRetry = async (operation, {
+const runRateLimitRetry = async (operation, {
   waitForRetry = wait,
   random = Math.random,
   report = (message) => process.stdout.write(message),
   canRetry = () => true,
-} = {}) => withTrelioCallBudget(async (signal) => {
+}, signal) => {
   let retryCount = 0;
 
   while (true) {
-    signal.throwIfAborted();
+    signal?.throwIfAborted();
     try {
       return await operation();
     } catch (error) {
@@ -2079,16 +2228,22 @@ export const withRateLimitRetry = async (operation, {
       );
       const previousStage = finishProgressStage;
       reportFinishProgress("retry_wait", { retryAfterMs: delayMilliseconds });
-      await withTrelioCallPhase("rate_limit_wait", () => waitForRetry(delayMilliseconds));
-      signal.throwIfAborted();
+      await withTrelioCallPhase("rate_limit_wait", () => waitForRetry(delayMilliseconds, { signal }));
+      signal?.throwIfAborted();
       reportFinishProgress(previousStage);
     }
   }
-});
+};
+
+// Binary attempts already have a connection/body idle clock. The closed
+// 429 retry count and per-wait ceiling still bound rejections and wait time.
+export const withRateLimitRetry = (operation, { streaming = false, ...options } = {}) => streaming
+  ? runRateLimitRetry(operation, options, trelioCallSignal())
+  : withTrelioCallBudget(signal => runRateLimitRetry(operation, options, signal));
 
 export const requestWithRateLimitRetry = ({
   origin, token, pathname, createOptions,
-  rejectedBeforeExecutionOnly = false,
+  rejectedBeforeExecutionOnly = false, streaming = false,
 }) =>
   // A consumed ReadStream cannot be reused. Each attempt opens the same
   // immutable file again through the existing options factory.
@@ -2096,15 +2251,14 @@ export const requestWithRateLimitRetry = ({
     // A checkpoint creates an immutable record. Repeat only an explicit
     // backend guard rejection, never a proxy's unknown 429, timeout or 5xx.
     // Older servers without this marker remain fail-closed for these writes.
+    streaming,
     canRetry: (error) => !rejectedBeforeExecutionOnly || error.code === "REQUEST_RATE_LIMITED",
   });
 
 export const withEncryptedWorkspaceRequestRetry = (operation, options = {}) =>
-  // Only an eligible 429 follows the bounded retry path. Network uncertainty
-  // returns immediately and never starts another transport attempt.
-  withEncryptedWorkspaceTransport(
-    () => withRateLimitRetry(operation, options),
-  );
+  // Network uncertainty never starts another transport attempt. The caller
+  // performs exact read-back before any permitted repeat of a write.
+  withRateLimitRetry(operation, options);
 
 const getKeychainValue = async (
   service,
@@ -8201,9 +8355,9 @@ const requestAndDecryptCompanyWorkspaceBundle = async ({
     });
     return { decrypted, inspected };
   };
-  // Assistant materialization has a separate fixed whole-worker clock. Each
-  // request still carries the independent ordinary 60s HTTP/body deadline.
-  return localMaterializationSignal ? download() : withEncryptedWorkspaceTransport(download);
+  // Explicit cancellation and managed pass limits still apply to this
+  // operation. The binary body owns its own idle clock through EOF.
+  return download();
 };
 
 export const parseWorkspaceObjectPointer = (value) => {
@@ -15866,6 +16020,19 @@ export const resolveWorkspaceInspectionDirectory = async () => {
   return directory;
 };
 
+// Only reads long enough to outlive the former foreground call need a
+// second live access check. A sealed local directory is not an ACL capability.
+export const recheckLongAcceptedWorkspaceRead = async ({
+  origin, token, workspaceId, acceptedHead, companyId, startedAt, signal,
+}) => {
+  if (performance.now() - startedAt < TRELIO_CALL_BUDGET_MS) return;
+  const response = await request(origin, token, "/api/agent-workspaces/workspaces/" + workspaceId + "/read-snapshot", { signal });
+  const fresh = validateWorkspaceReadSnapshot(await readJsonResponse(response), workspaceId);
+  if (fresh.acceptedHead !== acceptedHead || fresh.company.id !== companyId) {
+    throw new TrelioApiError(409, "Принятая ревизия папки изменилась во время передачи.", null, "WORKSPACE_OUTDATED");
+  }
+};
+
 const materializeWorkspaceInspection = async ({
   origin,
   token,
@@ -15874,9 +16041,13 @@ const materializeWorkspaceInspection = async ({
   companyEncryption,
   resolvePayloads,
   signal,
+  startedAt = performance.now(),
 }) => {
   signal?.throwIfAborted();
   const { acceptedHead } = validateWorkspaceReadSnapshot(rawSnapshot, workspaceId);
+  const assertCurrent = () => recheckLongAcceptedWorkspaceRead({
+    origin, token, workspaceId, acceptedHead, companyId: rawSnapshot.company.id, startedAt, signal,
+  });
   const snapshot = await hydrateAgentCompanyEncryptedJson({
     value: rawSnapshot,
     origin,
@@ -15921,6 +16092,7 @@ const materializeWorkspaceInspection = async ({
       await writeWorkspaceInspectionContext({ rootDirectory: freshContextRoot, publishedRootDirectory: targetRoot,
         workspace: snapshot.workspace, company: snapshot.company, acceptedHead,
         agentInstructionsSnapshot: snapshot.agentInstructionsSnapshot, userProfileSnapshot: snapshot.userProfileSnapshot });
+      await assertCurrent();
       signal?.throwIfAborted();
       const contextStat = await fs.lstat(contextDirectory);
       if (!contextStat.isDirectory() || contextStat.isSymbolicLink()) throw new Error("Unsafe inspection context directory.");
@@ -16024,6 +16196,7 @@ const materializeWorkspaceInspection = async ({
       createdAt: new Date().toISOString(),
       contentFingerprint: await fingerprintWorkspaceInspection(workspaceDirectory, { signal }),
     });
+    await assertCurrent();
     signal?.throwIfAborted();
     await removePreviousWorkspaceInspection(targetRoot, workspaceId);
     await fs.rename(stagingRoot, targetRoot);
@@ -16311,6 +16484,7 @@ export const readEncryptedWorkspaceSearchDocuments = async (input) => {
 
 export const inspectAcceptedWorkspace = async (origin, options, { signal } = {}) => {
   signal?.throwIfAborted();
+  const startedAt = performance.now();
   const workspaceId = requireUuid(options.workspace, "workspace");
   const token = await requireToken(origin);
   await ensureBridgeCompatibility(origin, token);
@@ -16351,6 +16525,7 @@ export const inspectAcceptedWorkspace = async (origin, options, { signal } = {})
         rawSnapshot,
         companyEncryption,
         signal,
+        startedAt,
       }));
       signal?.throwIfAborted();
       await inspectionProfile?.assertWorkspaceInspectionCurrent?.();
@@ -16818,7 +16993,7 @@ const fetchRunContextObject = async (
   const cached = await ensureCachedWorkspaceObject({
     pointer,
     fetchResponse: async () => {
-      const response = await fetch(new URL(authorization.url, `${workspaceOrigin}/`));
+      const response = await fetchBridgeBinaryUrl(new URL(authorization.url, workspaceOrigin + "/"), { redirect: "follow" });
 
       if (!response.ok) {
         throw new TrelioApiError(response.status, await response.text());
@@ -18545,7 +18720,7 @@ const registerWorkspaceObject = async ({
     const uploadResponse = await requestWithRateLimitRetry({
       origin,
       token,
-      pathname: `/api/agent-workspaces/runs/${metadata.runId}/objects/${inspection.sha256}/content`,
+      pathname: `/api/agent-workspaces/runs/${metadata.runId}/objects/${inspection.sha256}/content`, streaming: true,
       createOptions: () => ({
         method: "PUT",
         duplex: "half",
@@ -19685,7 +19860,7 @@ const saveRunDraftSnapshot = async ({
       }
       const bundleStat = await fs.stat(bundlePath);
       const response = await requestWithRateLimitRetry({ origin, token,
-        pathname: `/api/agent-workspaces/runs/${metadata.runId}/draft`, rejectedBeforeExecutionOnly: true,
+        pathname: `/api/agent-workspaces/runs/${metadata.runId}/draft`, rejectedBeforeExecutionOnly: true, streaming: true,
         createOptions: () => ({
           method: "POST",
           duplex: "half",
@@ -19995,7 +20170,7 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
       const bundleStat = await fs.stat(bundlePath);
       const response = await requestWithRateLimitRetry({
         origin: workspaceOrigin, token,
-        pathname: `/api/agent-workspaces/runs/${metadata.runId}/candidate`,
+        pathname: `/api/agent-workspaces/runs/${metadata.runId}/candidate`, streaming: true,
         rejectedBeforeExecutionOnly: true,
         createOptions: () => ({
           method: "POST",

@@ -137,7 +137,7 @@ try {
   // explicit close. It preserves the encrypted login and never touches another
   // chat's browser or the user's Chrome. The absolute lease remains unchanged.
   idle = createVisualIdleSupervisor({ onIdle: () => { void stop(); } });
-  async function dispatch(operation, args) {
+  async function dispatch(operation, args, signal) {
     if (stopping) return visualStatus('closed');
     if (operation === 'close') { setTimeout(() => { void stop(); }, 50); return visualStatus('closed'); }
     if (operation === 'wait') {
@@ -164,7 +164,7 @@ try {
     // Explicit work supersedes the opening observation. A read-only status
     // poll, including one from another short invocation, cannot retire it.
     if (operation !== 'status') awaitingOriginalNavigation = false;
-    return idle.run(operation, args, () => engine.call(operation, args));
+    return idle.run(operation, args, () => engine.call(operation, args, signal));
   }
   startupPhase = 'control_server';
   server = createVisualControlServer({ token: owner.token, dispatch,

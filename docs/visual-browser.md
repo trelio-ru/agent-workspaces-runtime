@@ -533,6 +533,9 @@ lease, frame TTL, manual gate и origin. Ordinary read, ввод и открыт
 Exact Playwright distribution manager загружает managed Chromium. OS keyring и
 WebSocket transport также закреплены отдельным npm lockfile; lifecycle scripts
 не исполняются. Versioned candidate cache атомарно повышается после read-back.
+При первом запуске загрузку Chromium ограничивают таймер сетевого простоя
+Playwright и исходный срок сессии. Закрытие сессии останавливает её installer.
+
 Worker и installer сохраняют общий fixed-root PATH signed skill через
 `buildAgentSkillRuntimePath`: отдельный desktop Node без npm не скрывает
 установленный Homebrew/local npm. Windows сохраняет case-insensitive
@@ -980,7 +983,7 @@ Browser сам делает один authenticated main-document GET по выб
 получает временное исключение из attachment DNR rule; subframes, другие вкладки
 и обычные navigate/click сохраняют запрет. Fetch stream читает лишь этот ответ,
 не HTML/JS/JSON/XML/SVG, XHR, subresources или arbitrary URL. MIME и bounded
-headers проверяются до body; body ограничен 20 МиБ и общим 30-секундным deadline
+headers проверяются до body; body ограничен 20 МиБ и 30 секундами без новых байтов
 внутри исходной lease. По окончании 204 сохраняет прежний чат; exception
 отзывается также при ошибке/detach. Browser-native Save As не получает body.
 
@@ -1098,9 +1101,12 @@ AAC/ADTS и FLAC; HTML/JSON, video-only/unknown containers и несовмест
 или отсутствие audio/data. Receipt получает `audio/mp4` и `.m4a` по контейнеру;
 исходные bytes не меняются. Проверка формата не заменяет последующее декодирование reader-ом.
 
-Оба пути делят один 30-секундный deadline внутри исходной lease, максимум
-20 МиБ и тот же private attachments cache/receipt на 24ч. Source selection не
-даёт новый transfer budget. Navigation/detach отзывают pending source; перед
+Оба пути используют исходную lease, максимум 20 МиБ и тот же private
+attachments cache/receipt на 24ч. Выбор источника имеет отдельный срок.
+После валидных заголовков HTTP и локальный blob используют 30 секунд простоя
+между непустыми блоками. Внешний loopback и extension transport ждут под
+исходной lease. Отмена закрывает только выбранную загрузку и не повторяет
+клик. Navigation/detach отзывают pending source; перед
 выдачей blob повторно проверяются frame generation и credential gate.
 Модель получает только path/size/SHA/MIME/expiry, без URL, headers и binary.
 Чтение не включает ASR и не отправляет запись во внешний сервис: разрешённый

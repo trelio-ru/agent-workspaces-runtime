@@ -109,7 +109,7 @@ export const readEncryptedWorkspaceBaseManifest = async ({ capabilities, metadat
     await ensurePrivateDirectory(directory);
     const bytes = await retry(async () => readBoundedResponseBuffer(
       await api(`/api/agent-workspaces/files/${projection.manifestFileId}/encrypted-content`),
-      ENCRYPTED_WORKSPACE_MAX_MANIFEST_BYTES + 1024 * 1024, "Encrypted Workspace manifest"));
+      ENCRYPTED_WORKSPACE_MAX_MANIFEST_BYTES + 1024 * 1024, "Encrypted Workspace manifest"), { streaming: true });
     ensure(bytes.length === Number(manifestReference.sizeBytes), "Размер encrypted manifest не совпадает с accepted base.");
     const encryptedPath = path.join(directory, "manifest.trelioe1");
     const manifestPath = path.join(directory, "manifest.json");
@@ -304,7 +304,7 @@ export const uploadEncryptedWorkspaceFile = async ({ file, metadata, api, retry,
           const saved = await response.json();
           ensure(saved.uploadId === file.uploadId && saved.partIndex === partIndex
             && saved.sha256 === sha256 && saved.sizeBytes === bytes.length, "Сервер не подтвердил exact encrypted часть.");
-        });
+        }, { streaming: true });
       }
       offset += bytes.length;
       await onProgress({ uploadedBytes: offset, totalBytes: file.ciphertextSizeBytes });

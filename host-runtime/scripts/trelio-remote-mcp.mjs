@@ -102,7 +102,9 @@ import {
   resolveWorkspaceBridgeConfigDirectory,
   workspaceBridgeClientEnvironment,
   writePrivateJsonFile,
+  withBridgeTransferProgress,
 } from "./trelio-workspace.mjs";
+import { createWorkspaceFinishOperations } from "./trelio-workspace-finish-progress.mjs";
 import { diagnosePublicTrelioService } from "./trelio-public-service-diagnostic.mjs";
 import {
   TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME,
@@ -6274,6 +6276,7 @@ const handleToolCallWithoutSkillHints = async (
     localActionOperation = handleTrelioLocalActionOperation,
     localWorkspaceOperation = handleTrelioLocalWorkspaceOperation,
     workspaceActionOperation = handleTrelioWorkspaceActionOperation,
+    onTransferProgress,
     multiToolSkillOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
@@ -6502,7 +6505,7 @@ const handleToolCallWithoutSkillHints = async (
           schemaVersion: 1, operation: "checkpoint",
           runIdentity: parameters.runIdentity,
           parameters: { nativeInput: nativeArguments },
-        }, { signal }));
+        }, { signal, onProgress: onTransferProgress }));
       }
       return buildTextResult(await localWorkspaceOperation(
         origin,
@@ -6607,7 +6610,7 @@ const handleToolCallWithoutSkillHints = async (
     return buildWorkspaceActionResult(await workspaceActionOperation(
       origin,
       rawArguments,
-      { signal, ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}) },
+      { signal, onProgress: onTransferProgress, ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}) },
     ));
   }
   if (name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME) {
@@ -7367,6 +7370,62 @@ const safeErrorPayload = (error) => {
   };
 };
 
+const transferWorkspaceOperations = new Set([
+  "inspect", "open", "download_file", "checkpoint", "pause", "submit", "merge",
+  "context_sync", "context_attach", "context_fetch",
+]);
+const transferActionTools = new Set([
+  "download_attachment", "upload_attachment", "upload_knowledge_base_attachment",
+  "upload_import_package", "upload_public_product_feedback_image",
+]);
+
+const bridgeTransfers = createWorkspaceFinishOperations({
+  operation: "transfer", operationIdField: "transferOperationId",
+  errorPrefix: "TRELIO_BRIDGE_TRANSFER", allowCancellation: true, reuseCompleted: false,
+  waitMs: 10_000, retentionMs: 5 * 60_000,
+  instruction: "Операция продолжается. Вызовите nextCall для этой же передачи и дождитесь её результата.",
+  errorFactory: (code, message, details) => new TrelioLocalContextError(code, message, details),
+});
+
+const hasSkillExecution = sections => Array.isArray(sections) && sections.includes("execution");
+const transferCall = (name, args) => name === TRELIO_BROWSER_TOOL.name
+  ? args?.operation === "download-attachment"
+  : args?.schemaVersion === 1 && (
+  name === TRELIO_WORKSPACE_ACTION_TOOL.name && transferWorkspaceOperations.has(args.operation)
+  || name === TRELIO_LOCAL_ACTION_TOOL.name && (
+    args.route === "action" && (transferActionTools.has(args.parameters?.nativeTool)
+      || args.parameters?.nativeTool === "get_agent_skill" && hasSkillExecution(args.parameters?.arguments?.sections))
+    || args.route === "workspace" && ["checkpoint_native", "restore_revision"].includes(args.parameters?.operation)
+  )
+);
+
+const observeBridgeTransfer = async (scope, args, signal) => {
+  const operationId = args?.parameters?.transferOperationId;
+  if (!scope || args.schemaVersion !== 1 || typeof operationId !== "string" || !UUID_PATTERN.test(operationId)
+    || Object.keys(args).length !== 3 || Object.keys(args.parameters).length !== 1) {
+    throw new TrelioLocalContextError("TRELIO_BRIDGE_TRANSFER_UNKNOWN", "Передайте действие для этой передачи без изменений.");
+  }
+  return bridgeTransfers.observeTransfer(scope, operationId, signal, { cancel: args.operation === "transfer_cancel" });
+};
+
+const projectBridgeTransfer = value => value.state === "completed" ? value.result
+  : { ...buildTextResult(value), structuredContent: value };
+const transferOnConnection = connectionId => scope => JSON.parse(scope)[1] === connectionId;
+const startBridgeTransfer = async (scope, name, args, signal, execute) => {
+  // Only runtime-owned proof is excluded. Source, upload idempotency key and
+  // all other original arguments still identify a distinct operation.
+  const { runtimeSessionProof: _oneUseProof, ...identity } = args;
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify([name, identity])).digest("hex");
+  return projectBridgeTransfer(await bridgeTransfers.start({
+    key: JSON.stringify([scope, fingerprint]), scope, fingerprint, signal,
+    pollAction: { schemaVersion: 1, operation: "transfer_status" }, initialWaitMs: 2000,
+    execute: async (onProgress, transferSignal) => ({
+      result: await withPrivateProcessSession(() => withBridgeTransferProgress(
+        onProgress, () => execute(transferSignal, onProgress)), transferSignal, { fresh: true }),
+    }),
+  }));
+};
+
 export const handleLocalMcpMessage = async (
   message,
   {
@@ -7382,6 +7441,8 @@ export const handleLocalMcpMessage = async (
     codexMcpUnified = false,
     codexMcpAppCompatibility = false,
     browserConnectionId = null,
+    localTransferOwner = null,
+    ownedTransferProgress,
     runBrowser,
     browserProfileDirectory,
     platform = process.platform,
@@ -7522,7 +7583,13 @@ export const handleLocalMcpMessage = async (
         || (message.params?.name === TRELIO_WORKSPACE_ACTION_TOOL.name && message.params?.arguments?.operation === "open"))
         ? nativeThreadId
         : null;
-      const execute = async (callSignal) => {
+      // Long transfers have one owner. A shared Codex host binds that owner to
+      // trusted request metadata, and a dedicated legacy MCP host uses its
+      // connection ID. Managed passes retain their original execution clock.
+      const owner = nativeCodex || codexMcpRuntime ? nativeThreadId : localTransferOwner ?? browserConnectionId;
+      const transferScope = owner && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
+        ? JSON.stringify([origin, browserConnectionId, owner]) : null;
+      const execute = async (callSignal, onTransferProgress) => {
         try {
           const name = String(message.params?.name || "");
           if (name === TRELIO_BROWSER_TOOL.name) {
@@ -7544,7 +7611,7 @@ export const handleLocalMcpMessage = async (
             : message.params?.arguments;
           const dispatch = () => callTool(origin, name, args,
             { signal: callSignal, proposalProviderSelectionRecorder, proposalCapabilityConfigDirectory, clientCapabilities, textCompatibility, codexMcpRuntime,
-              codexMcpUnified, requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, ...(codexThreadId ? { codexThreadId } : {}),
+              codexMcpUnified, requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, onTransferProgress, ...(codexThreadId ? { codexThreadId } : {}),
               ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
               ...(nativeCodex && (name === "open_codex_connection_wizard" || name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)
                 ? { codexFolderSetupClient: true } : {}) });
@@ -7561,7 +7628,7 @@ export const handleLocalMcpMessage = async (
           // A verified pre-dispatch upgrade is the only safe automatic replay.
           // Recovery spends this SAME call budget; a stalled update must not
           // turn a timed-out ordinary call into a late delegated mutation.
-          if (runtimeUpgradeRecovery && isHostRuntimeUpgradeRequiredError(error)) {
+          if (!onTransferProgress && runtimeUpgradeRecovery && isHostRuntimeUpgradeRequiredError(error)) {
             try {
               if (await runtimeUpgradeRecovery(error, message, callSignal)) { delegated = true; return null; }
             } catch (recoveryError) {
@@ -7604,8 +7671,21 @@ export const handleLocalMcpMessage = async (
           { timeoutMs: BROWSER_FILL_CALL_BUDGET_MS, automaticRetry: false }),
       } : { timeoutMs: toolCallBudgetMs,
         trackTimeoutPhase: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.route === "action" };
-      const value = await (ownsLifetime ? execute(signal)
-        : withTrelioCallBudget(execute, { signal, ...budget }));
+      let value;
+      if (name === TRELIO_WORKSPACE_ACTION_TOOL.name && ["transfer_status", "transfer_cancel"].includes(args?.operation)) {
+        value = projectBridgeTransfer(await withTrelioCallBudget(
+          observationSignal => observeBridgeTransfer(transferScope, args, observationSignal),
+          { signal, ...budget }));
+      } else if (ownedTransferProgress && transferCall(name, args)) {
+        // The native adapter owns the full operation, including its terminal
+        // authority plan. Avoid nesting a second observer or losing its result.
+        value = await execute(signal, ownedTransferProgress);
+      } else if (transferScope && transferCall(name, args)) {
+        value = await withTrelioCallBudget(observationSignal =>
+          startBridgeTransfer(transferScope, name, args, observationSignal, execute), { signal, ...budget });
+      } else {
+        value = await (ownsLifetime ? execute(signal) : withTrelioCallBudget(execute, { signal, ...budget }));
+      }
       if (delegated) return null;
       const localAction = message.params?.name === "continue_trelio_local_action";
       const nativeTool = localAction ? message.params?.arguments?.parameters?.nativeTool ?? ""
@@ -7613,6 +7693,7 @@ export const handleLocalMcpMessage = async (
       const secretAdmission = codexMcpRuntime && localAction && value?.isError === true
         && ["save_known_agent_secret", "generate_agent_secret"].includes(nativeTool)
         ? codexRuntimeAdmissionPayload(value.structuredContent) : null;
+      const transferPending = value?.structuredContent?.operation === "transfer" && value.structuredContent.state === "running";
       const result = deliverLocalMcpResult(secretAdmission
         ? { ...buildTextResult(secretAdmission), structuredContent: secretAdmission, isError: true }
         : value, textCompatibility, nativeTool);
@@ -7625,7 +7706,7 @@ export const handleLocalMcpMessage = async (
       // may report the compatible admission bucket.
       try { recordDiagnostic?.(message.params?.name, nativeTool === TRELIO_BROWSER_TOOL.name ? undefined : message.params?.arguments,
         secretAdmission ? LEGACY_RUNTIME_ADMISSION_CODE
-          : result?.isError === true ? "REMOTE_MCP_PROVIDER_ERROR" : "OK"); }
+          : result?.isError === true ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK"); }
       catch { /* Keep original result. */ }
       return {
         jsonrpc: "2.0",
@@ -7712,7 +7793,8 @@ const readInstalledRuntimeVersion = async (environment) => {
   return SHA256_PATTERN.test(pointer?.packageSha256) ? pointer.runtimeVersion : null;
 };
 
-const hasLocalMcpContinuations = () => hasLocalWorkspaceContinuations()
+const hasLocalMcpContinuations = (connectionId) => bridgeTransfers.hasRetainedOperations(transferOnConnection(connectionId))
+  || hasLocalWorkspaceContinuations()
   || hasLiveCodexConnectionWizard()
   || localSearchSelections.hasRetainedSelections()
   // Older proposal cards can still use the transport's private route table.
@@ -7898,7 +7980,7 @@ export const runStdioHost = async ({
     && existingInitializeResult && !runtimeDelegatePromise
     && !inFlightDispatches.size && !pendingClientRequests.size
     && !handleMessage.hasPendingOAuth?.()
-    && (runtimeArguments[1] !== "local" || !hasLocalMcpContinuations());
+    && (runtimeArguments[1] !== "local" || !hasLocalMcpContinuations(browserConnectionId));
 
   const refreshInstalledRuntime = () => {
     if (installedRuntimeRefresh || !isIdleForRefresh()) return;
@@ -8088,6 +8170,7 @@ export const runStdioHost = async ({
   transportClosed = true;
   clearInterval(runtimeRefreshTimer);
   const closingSearches = closeHumanCompanySearches();
+  const closingTransfers = bridgeTransfers.closeTransfers(transferOnConnection(browserConnectionId));
   const closingPluginPreservation = pluginPreservation?.close();
   for (const controller of activeToolCalls.values()) {
     controller.abort(createCancellationError());
@@ -8102,6 +8185,7 @@ export const runStdioHost = async ({
   await Promise.allSettled([...inFlightDispatches]);
   await closingHandler;
   await closingSearches;
+  await closingTransfers;
   await closingPluginPreservation;
   if (runtimeDelegatePromise) {
     await runtimeDelegatePromise.catch(() => null);
@@ -8678,6 +8762,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       || typeof ctx?.effect !== "function") {
       throw fail("TRELIO_HARNESS_API_INCOMPATIBLE", "Harness не предоставил совместимый native API плагина Trelio.");
     }
+    const transferConnectionId = crypto.randomUUID();
     let disposed = false;
     let disposers = [];
     const continuations = createHarnessContinuations();
@@ -8747,8 +8832,12 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           const confirmHarnessBrowser = desktopNavigation && tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
             ? (companySlug, signal) => desktopNavigation.confirmBrowser(companySlug, observeHarnessRuntime(execution).sessionId, signal)
             : null;
+          const tracksTransfer = transferCall(tool.name, input) || tool.name === TRELIO_WORKSPACE_ACTION_TOOL.name
+            && ["transfer_status", "transfer_cancel"].includes(input.operation);
           const reply = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/call",
             params: { name: tool.name, arguments: input } }, { origin: ORIGIN, signal: callSignal,
+            ...(tracksTransfer && { browserConnectionId: transferConnectionId,
+              localTransferOwner: observeHarnessRuntime(execution).sessionId }),
             confirmHarnessBrowser,
             textCompatibility: tool.name === "continue_trelio_local_action" && input.parameters?.nativeTool === "get_agent_skill" });
           if (!reply?.result) throw fail("TRELIO_HARNESS_LOCAL_FAILED", "Локальный компонент Trelio отклонил вызов.");
@@ -8781,7 +8870,13 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       // remain available just as it is with the two-server stdio setup.
       text: () => [connection.instructions(), AGENT_SKILL_ROUTING_INSTRUCTIONS].filter(Boolean).join("\n\n"),
     }));
-    ctx.effect(() => () => { disposed = true; void connection.close?.(); for (const dispose of disposers) dispose(); disposers = []; });
+    ctx.effect(() => () => {
+      disposed = true;
+      void bridgeTransfers.closeTransfers(transferOnConnection(transferConnectionId));
+      void connection.close?.();
+      for (const dispose of disposers) dispose();
+      disposers = [];
+    });
     try { await refresh(); }
     catch (error) {
       // Boot with the explicit recovery tool when no grant exists. A network,
@@ -8851,7 +8946,7 @@ const projectDesktopLocalResult = (result, client, { workspaceToolName = TRELIO_
       && [workspaceToolName, TRELIO_LOCAL_ACTION_TOOL.name].includes(name) ? { ...action, server: "trelio" } : action;
   };
   let payload = source;
-  for (const key of ["providerSelection", "contentProvider", "materialize", "localUpload", "localAction", "nextCall"]) {
+  for (const key of ["providerSelection", "contentProvider", "materialize", "localUpload", "localAction", "nextCall", "cancelCall"]) {
     payload = projectResultField(payload, key, project);
   }
   payload = projectResultField(payload, "runtimeExecution", execution => projectResultField(execution, "localAction", project));
@@ -9278,6 +9373,8 @@ export const createMultiToolConnection = ({
   consumeChatReceipt = (receipt, args) => consumeMultiToolSkillCallReceipt(receipt, args, { chatOpen: true }),
   linkOpenedChat = linkMultiToolOpenedChat,
 } = {}) => {
+  const transferConnectionId = crypto.randomUUID();
+  const transferScope = JSON.stringify([origin, transferConnectionId, transferConnectionId]);
   const localTools = [workspaceTool, TRELIO_LOCAL_ACTION_TOOL,
     LOCAL_TOOLS.find(tool => tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)];
   const localNames = new Set(localTools.map(tool => tool.name));
@@ -9287,9 +9384,9 @@ export const createMultiToolConnection = ({
       properties: Object.fromEntries(fields.map(field => [field, { type: "string", format: "uuid" }])) },
   }));
 
-  const execute = async (name, args, signal, multiToolSkillOwner = null) => {
+  const execute = async (name, args, signal, multiToolSkillOwner = null, ownedTransferProgress) => {
     const response = await local({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name, arguments: args } }, { origin, signal, multiToolSkillOwner,
+      params: { name, arguments: args } }, { origin, signal, multiToolSkillOwner, ownedTransferProgress,
       textCompatibility: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.parameters?.nativeTool === "get_agent_skill" });
     if (!response?.result) throw multiToolUnavailable();
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
@@ -9340,6 +9437,57 @@ export const createMultiToolConnection = ({
       ...(workspaceDirectory ? { workspaceDirectory } : {}), authorityReadPlan } };
   };
 
+  const invoke = async (name, args, signal, ownedTransferProgress) => {
+    let multiToolSkillOwner = null;
+    if (Object.hasOwn(args, MULTITOOL_SKILL_RECEIPT_FIELD)) {
+      const { [MULTITOOL_SKILL_RECEIPT_FIELD]: receipt, ...input } = args;
+      args = input;
+      if (name === workspaceTool.name && isMultiToolBoundSkillAction(args)) {
+        multiToolSkillOwner = await consumeSkillReceipt(receipt, args);
+        if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
+      }
+    }
+    let chat = null;
+    if (Object.hasOwn(args, MULTITOOL_CHAT_RECEIPT_FIELD)) {
+      const { [MULTITOOL_CHAT_RECEIPT_FIELD]: receipt, ...input } = args;
+      args = input;
+      if (name === multiToolRoutes.open.name || (name === workspaceTool.name && args.operation === "open")) {
+        try {
+          chat = await consumeChatReceipt(receipt, args);
+        } catch { /* Navigation is optional; never trust the raw receipt instead. */ }
+      }
+    }
+    const operation = Object.keys(multiToolRoutes).find(key => multiToolRoutes[key].name === name);
+    if (operation) {
+      if (!exactKeys(args, multiToolRoutes[operation].fields)) throw multiToolUnavailable();
+      const result = await execute(workspaceTool.name, { schemaVersion: 1, operation, parameters: args }, signal, null, ownedTransferProgress);
+      return projectText(await withAuthorityPlan(result, operation, args, chat, signal));
+    }
+    if (localNames.has(name)) {
+      const result = await execute(name, args, signal, multiToolSkillOwner, ownedTransferProgress);
+      // Some recoveries carry an explicit directory in a server-issued
+      // envelope. Preserve that exact action and return the same EOF plan.
+      if (name === workspaceTool.name && Object.hasOwn(multiToolRoutes, args?.operation)) {
+        return projectText(await withAuthorityPlan(result, args.operation, args.parameters, chat, signal));
+      }
+      return projectText(result, name === TRELIO_LOCAL_ACTION_TOOL.name ? args?.parameters?.nativeTool : undefined);
+    }
+    // The backend records the distinct OAuth attestation independently. Set
+    // the presentation client label here so a default cannot imply Codex.
+    const input = name === "prepare_agent_workspace_run" ? { ...args, clientKind: "multitool" } : args;
+    const result = projectDesktopLocalResult(await native.call(name, input, signal), "multitool", { workspaceToolName: workspaceTool.name });
+    if (name === "get_agent_instructions" && typeof args?.companySlug === "string"
+      && !args.forEditing && !args.includeHistory) {
+      const continuation = readMultiToolScopeContinuation(result.structuredContent, args);
+      // A routing envelope is not loaded authority. This single exact read
+      // can complete its selected local hop on the original MCP request,
+      // before MultiTool gives the result back to the model. The local
+      // dispatcher still performs its ordinary scope, ACL and device checks.
+      if (continuation) return projectText(await execute(TRELIO_LOCAL_ACTION_TOOL.name, continuation, signal), name);
+    }
+    return projectText(projectPreparation(name, result, workspaceTool.name), name);
+  };
+
   return {
     ...native,
     async listTools(signal, { toolNames } = {}) {
@@ -9349,54 +9497,21 @@ export const createMultiToolConnection = ({
         .filter(tool => !toolNames || toolNames.includes(tool.name));
     },
     async call(name, args, signal) {
-      let multiToolSkillOwner = null;
-      if (Object.hasOwn(args, MULTITOOL_SKILL_RECEIPT_FIELD)) {
-        const { [MULTITOOL_SKILL_RECEIPT_FIELD]: receipt, ...input } = args;
-        args = input;
-        if (name === workspaceTool.name && isMultiToolBoundSkillAction(args)) {
-          multiToolSkillOwner = await consumeSkillReceipt(receipt, args);
-          if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
-        }
+      if (name === workspaceTool.name && ["transfer_status", "transfer_cancel"].includes(args?.operation)) {
+        const result = projectBridgeTransfer(await observeBridgeTransfer(transferScope, args, signal));
+        return projectText(projectDesktopLocalResult(result, "multitool", { workspaceToolName: workspaceTool.name }));
       }
-      let chat = null;
-      if (Object.hasOwn(args, MULTITOOL_CHAT_RECEIPT_FIELD)) {
-        const { [MULTITOOL_CHAT_RECEIPT_FIELD]: receipt, ...input } = args;
-        args = input;
-        if (name === multiToolRoutes.open.name || (name === workspaceTool.name && args.operation === "open")) {
-          try {
-            chat = await consumeChatReceipt(receipt, args);
-          } catch { /* Navigation is optional; never trust the raw receipt instead. */ }
-        }
+      const alias = Object.keys(multiToolRoutes).find(key => multiToolRoutes[key].name === name);
+      if (alias || transferCall(name, args)) {
+        const result = await startBridgeTransfer(transferScope, name, args, signal,
+          (workerSignal, onProgress) => invoke(name, args, workerSignal, onProgress));
+        return projectText(projectDesktopLocalResult(result, "multitool", { workspaceToolName: workspaceTool.name }));
       }
-      const operation = Object.keys(multiToolRoutes).find(key => multiToolRoutes[key].name === name);
-      if (operation) {
-        if (!exactKeys(args, multiToolRoutes[operation].fields)) throw multiToolUnavailable();
-        const result = await execute(workspaceTool.name, { schemaVersion: 1, operation, parameters: args }, signal);
-        return projectText(await withAuthorityPlan(result, operation, args, chat, signal));
-      }
-      if (localNames.has(name)) {
-        const result = await execute(name, args, signal, multiToolSkillOwner);
-        // Some recoveries carry an explicit directory in a server-issued
-        // envelope. Preserve that exact action and return the same EOF plan.
-        if (name === workspaceTool.name && Object.hasOwn(multiToolRoutes, args?.operation)) {
-          return projectText(await withAuthorityPlan(result, args.operation, args.parameters, chat, signal));
-        }
-        return projectText(result, name === TRELIO_LOCAL_ACTION_TOOL.name ? args?.parameters?.nativeTool : undefined);
-      }
-      // The backend records the distinct OAuth attestation independently. Set
-      // the presentation client label here so a default cannot imply Codex.
-      const input = name === "prepare_agent_workspace_run" ? { ...args, clientKind: "multitool" } : args;
-      const result = projectDesktopLocalResult(await native.call(name, input, signal), "multitool", { workspaceToolName: workspaceTool.name });
-      if (name === "get_agent_instructions" && typeof args?.companySlug === "string"
-        && !args.forEditing && !args.includeHistory) {
-        const continuation = readMultiToolScopeContinuation(result.structuredContent, args);
-        // A routing envelope is not loaded authority. This single exact read
-        // can complete its selected local hop on the original MCP request,
-        // before MultiTool gives the result back to the model. The local
-        // dispatcher still performs its ordinary scope, ACL and device checks.
-        if (continuation) return projectText(await execute(TRELIO_LOCAL_ACTION_TOOL.name, continuation, signal), name);
-      }
-      return projectText(projectPreparation(name, result, workspaceTool.name), name);
+      return invoke(name, args, signal);
+    },
+    async close() {
+      await bridgeTransfers.closeTransfers(transferOnConnection(transferConnectionId));
+      await native.close?.();
     },
   };
 };

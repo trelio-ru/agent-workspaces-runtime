@@ -104,7 +104,7 @@ export function visualAttachmentRouter() {
  * Source URLs and binary remain in the private extension channel, never MCP.
  */
 export function visualAudioReceiver(fixtureOnly = false) {
-  let pending;
+  let pending, blob;
   // Synthetic native CI may observe fixed phases from this original arm only.
   // This is neither source/DOM evidence nor permission to click/retry. Ordinary
   // signed providers never enable this diagnostic channel.
@@ -128,29 +128,34 @@ export function visualAudioReceiver(fixtureOnly = false) {
   const stop = () => {
     if (!pending) return;
     const previous = pending; pending = undefined;
-    clearTimeout(previous.timer); previous.abort.abort();
+    clearTimeout(previous.timer);
     window.removeEventListener('message', previous.listener);
     window.postMessage({ kind: 'trelio_audio_cancel', nonce: previous.nonce }, '*');
   };
-  async function resolve(url, until, signal) {
+  async function resolve(url, until, signal, advance) {
     if (typeof url !== 'string' || !url || url.length > 4096 || Date.now() >= until) throw Error('attachment_link_required');
     const parsed = new URL(url);
     if (parsed.protocol !== 'blob:') return { url }; // Worker rechecks signed origins.
     if (parsed.origin !== location.origin || !['https:', 'http:'].includes(location.protocol)) throw Error('attachment_unsupported');
     const response = await fetch(parsed.href, { signal });
+    signal.throwIfAborted();
     const mimeType = (response.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
     if (!response.ok) throw refuse('invalid_body');
     if (!/^(?:audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|opus|mp4|x-m4a|aac|aacp|flac|x-flac)|application\/(?:ogg|octet-stream))$/u.test(mimeType)) throw refuse('unsupported_mime', mimeFamily(mimeType));
+    // A verified, same-document blob gets its own byte-idle clock. The
+    // worker supplies the original lease once and the reader cannot extend it.
+    advance();
     const reader = response.body?.getReader();
     if (!reader) throw refuse('invalid_body');
     const chunks = []; let total = 0;
     try {
       for (;;) {
-        if (signal.aborted || Date.now() >= until) throw Error('operation_failed');
+        signal.throwIfAborted();
         const item = await reader.read();
         if (item.done) break;
         if ((total += item.value.length) > 20 * 1024 * 1024) throw Error('attachment_too_large');
         chunks.push(item.value);
+        if (item.value.length) advance();
       }
       if (!total || signal.aborted || Date.now() >= until) throw refuse('invalid_body');
       const bytes = new Uint8Array(total); let offset = 0;
@@ -168,15 +173,41 @@ export function visualAudioReceiver(fixtureOnly = false) {
       reply(source(audio) ? { url: source(audio) } : null); return;
     }
     if (message?.kind === 'cancel_audio_click') { stop(); return; }
+    if (message?.kind === 'cancel_audio_blob') {
+      if (blob && blob.nonce === message.nonce) blob.abort.abort();
+      return;
+    }
     if (message?.kind === 'read_audio_blob') {
-      const abort = new AbortController(), timer = setTimeout(() => abort.abort(), Math.max(1, message.until - Date.now()));
-      resolve(message.url, message.until, abort.signal).then(reply, error => reply({ reason: 'attachment_unsupported',
-        ...(error.audioDiagnostic ? { audioDiagnostic: error.audioDiagnostic } : {}) })).finally(() => clearTimeout(timer));
+      if (blob || !Number.isSafeInteger(message.until) || message.until <= Date.now()) {
+        reply({ reason: 'attachment_unsupported' }); return;
+      }
+      const current = { nonce: message.nonce, abort: new AbortController() };
+      blob = current;
+      let timer, idleUntil;
+      const arm = () => {
+        clearTimeout(timer);
+        idleUntil = Math.min(message.until, Date.now() + 30_000);
+        timer = setTimeout(() => current.abort.abort(), Math.max(1, idleUntil - Date.now()));
+      };
+      const advance = () => {
+        if (Date.now() >= idleUntil) current.abort.abort();
+        current.abort.signal.throwIfAborted();
+        arm();
+      };
+      const complete = result => {
+        clearTimeout(timer);
+        blob = undefined;
+        reply(result);
+      };
+      arm();
+      resolve(message.url, message.until, current.abort.signal, advance)
+        .then(complete, error => complete({ reason: 'attachment_unsupported',
+          ...(error.audioDiagnostic ? { audioDiagnostic: error.audioDiagnostic } : {}) }));
       return true;
     }
     if (message?.kind !== 'arm_audio_click' || typeof message.nonce !== 'string' || message.nonce.length !== 36 || !Number.isSafeInteger(message.until) || message.until <= Date.now()) return;
     stop();
-    const current = { nonce: message.nonce, abort: new AbortController(), claimed: false };
+    const current = { nonce: message.nonce, claimed: false };
     current.listener = event => {
       if (pending !== current || event.source !== window || event.data?.nonce !== current.nonce) return;
       if (fixtureOnly === true && event.data.kind === 'trelio_audio_fixture_stage'
@@ -186,19 +217,17 @@ export function visualAudioReceiver(fixtureOnly = false) {
       if (event.data.kind === 'trelio_audio_armed') { reply({ ready: true }); return; }
       if (event.data.kind !== 'trelio_audio_source' || current.claimed) return;
       current.claimed = true;
-      clearTimeout(current.timer);
-      current.timer = setTimeout(() => { if (pending === current) { void chrome.runtime.sendMessage({ kind: 'route_audio_source', nonce: current.nonce, reason: 'attachment_link_required' }); stop(); } }, Math.max(1, message.until - Date.now()));
-      resolve(event.data.url, message.until, current.abort.signal).then(
-        result => { if (pending === current) void chrome.runtime.sendMessage({ kind: 'route_audio_source', nonce: current.nonce, ...result }); },
-        error => { if (pending === current) void chrome.runtime.sendMessage({ kind: 'route_audio_source', nonce: current.nonce,
-          reason: ['attachment_too_large', 'attachment_unsupported'].includes(error.message) ? error.message : 'attachment_link_required',
-          ...(error.audioDiagnostic ? { audioDiagnostic: error.audioDiagnostic } : {}) }); },
-      ).finally(() => { if (pending === current) stop(); });
+      // Return only the selected source to the worker. Its exact tab/frame
+      // checks precede the separate download, including local blob reads.
+      const url = event.data.url;
+      void chrome.runtime.sendMessage({ kind: 'route_audio_source', nonce: current.nonce,
+        ...(typeof url === 'string' && url.length > 0 && url.length <= 4096 ? { url } : { reason: 'attachment_link_required' }) });
+      stop();
     };
     pending = current;
     window.addEventListener('message', current.listener);
-    // The full file transfer shares the original 30s/lease bound. A player
-    // must identify its source within five seconds, never a future click.
+    // A player must identify its source within five seconds. This clock
+    // belongs to the reviewed click only, and cannot limit the later transfer.
     current.timer = setTimeout(() => {
       if (pending === current) { report(current.nonce, 'source_wait_expired'); void chrome.runtime.sendMessage({ kind: 'route_audio_source', nonce: current.nonce, reason: 'attachment_link_required' }); stop(); }
     }, Math.max(1, Math.min(5000, message.until - Date.now())));

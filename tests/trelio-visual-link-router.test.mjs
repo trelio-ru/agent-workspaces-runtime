@@ -89,6 +89,48 @@ test('isolated audio reads only same-origin blobs and never fetches an HTTPS or 
   assert.equal(unknown.audioDiagnostic.format, 'other'); assert.doesNotMatch(JSON.stringify(unknown), /PRIVATE_HEADER|blob:|dataBase64/u);
 });
 
+test('the isolated blob receiver measures byte-idle time and aborts only the requested read', async () => {
+  let listener, shift = 0, step = 0, variant = 'active', bodyStarted, activeSignal;
+  const clock = class extends Date { static now() { return Date.now() + shift; } };
+  vm.runInNewContext(`(${visualAudioReceiver.toString()})();`, {
+    chrome: { runtime: { id: 'fixture', onMessage: { addListener(fn) { listener = fn; } } } },
+    window: {}, location: { origin: 'https://example.test', protocol: 'https:' }, URL, Date: clock,
+    AbortController, setTimeout, clearTimeout, Uint8Array, btoa,
+    async fetch(_url, { signal }) {
+      return { ok: true, headers: new Headers({ 'content-type': 'audio/ogg' }), body: { getReader() { return {
+        async read() {
+          if (variant === 'cancel') {
+            activeSignal = signal; bodyStarted.resolve();
+            await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+            throw signal.reason;
+          }
+          if (step === 3) return { done: true };
+          shift += variant === 'active' ? 20_000 : 31_000;
+          return { value: new Uint8Array([++step]) };
+        },
+        async cancel() {},
+        releaseLock() {},
+      }; } } };
+    },
+  });
+  const nonce = 'synthetic', sender = { id: 'fixture' };
+  const read = () => new Promise(resolve => listener({ kind: 'read_audio_blob', url: 'blob:https://example.test/synthetic',
+    nonce, until: clock.now() + 120_000 }, sender, resolve));
+  assert.equal((await read()).file.dataBase64, 'AQID');
+  assert.equal(shift, 60_000);
+  await new Promise(setImmediate);
+  variant = 'stalled'; step = 0;
+  assert.equal((await read()).reason, 'attachment_unsupported');
+  await new Promise(setImmediate);
+  variant = 'cancel'; bodyStarted = Promise.withResolvers();
+  const pending = read();
+  await bodyStarted.promise;
+  listener({ kind: 'cancel_audio_blob', nonce: 'another' }, sender);
+  assert.equal(activeSignal.aborted, false);
+  listener({ kind: 'cancel_audio_blob', nonce }, sender);
+  assert.equal((await pending).reason, 'attachment_unsupported');
+});
+
 test('link routing is one-shot, trusted and bound to the armed coordinates', () => {
   let listener, arm; const messages = [];
   vm.runInNewContext(`(${visualLinkRouter.toString()})();`, {

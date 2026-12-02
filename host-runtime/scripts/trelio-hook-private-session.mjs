@@ -371,8 +371,10 @@ export const scopedPrivateAclWorker = (options) => {
 // A standalone bridge command may perform many private reads too. Reuse the
 // transport only inside that invocation, with bounded startup/requests and no
 // cached ACL/token result. Nested calls preserve the enclosing hook deadline.
-export const withPrivateProcessSession = async (operation, signal) => {
-  if (hookScope.getStore()) return operation();
+export const withPrivateProcessSession = async (operation, signal, { fresh = false } = {}) => {
+  // A transfer can outlive the observer that owns the old private worker.
+  // Its trusted entry point opens an independent, cancellable worker instead.
+  if (!fresh && hookScope.getStore()) return operation();
   const scope = { signal, worker: null };
   return hookScope.run(scope, async () => {
     try { return await operation(); }
@@ -448,16 +450,17 @@ export const withHttpTimeoutEvidence = (error, stage) => calls.getStore()?.trace
  * Keep the frame content-free and explicitly refuse automatic mutation replay.
  */
 export class TrelioCallTimeoutError extends Error {
-  constructor({ timeoutMs = TRELIO_CALL_BUDGET_MS,
-    message = `Trelio не завершил вызов за ${timeoutMs / 1000} секунд. Результат записи может быть неизвестен; перед повтором проверьте состояние на сервере.`,
+  constructor({ timeoutMs = TRELIO_CALL_BUDGET_MS, idle = false,
+    message = idle ? "Передача Trelio остановилась: истёк срок ожидания новых данных." : `Trelio не завершил вызов за ${timeoutMs / 1000} секунд. Результат записи может быть неизвестен; перед повтором проверьте состояние на сервере.`,
   } = {}) {
     super(message);
     this.code = "TRELIO_CALL_TIMEOUT";
     this.timeoutMs = timeoutMs;
+    this.idle = idle;
   }
   toJSON() {
     return { code: this.code, message: this.message,
-      details: { timeoutMs: this.timeoutMs, automaticRetry: false } };
+      details: { timeoutMs: this.timeoutMs, automaticRetry: false, ...(this.idle && { timeoutKind: "idle" }) } };
   }
 }
 
@@ -471,7 +474,7 @@ export const parseTrelioCallTimeout = (stderr) => {
   try {
     const value = JSON.parse(line.slice("Ошибка: ".length));
     return value?.code === "TRELIO_CALL_TIMEOUT" && value.details?.timeoutMs === TRELIO_CALL_BUDGET_MS
-      && value.details?.automaticRetry === false ? new TrelioCallTimeoutError() : null;
+      && value.details?.automaticRetry === false ? new TrelioCallTimeoutError({ idle: value.details?.timeoutKind === "idle" }) : null;
   } catch { return null; }
 };
 
@@ -541,8 +544,8 @@ export const withTrelioCallBudget = async (operation, {
  */
 export const outsideTrelioCallBudget = (operation) => calls.run(undefined, operation);
 
-export const waitWithinTrelioCall = async (milliseconds) => {
-  const signal = trelioCallSignal();
+export const waitWithinTrelioCall = async (milliseconds, { signal: callerSignal } = {}) => {
+  const signal = trelioCallSignal(callerSignal);
   signal?.throwIfAborted();
   await delay(milliseconds, undefined, { signal });
   signal?.throwIfAborted();

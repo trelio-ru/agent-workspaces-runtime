@@ -459,7 +459,7 @@ test('bootstrap cancellation waits for its own process exit and keeps native out
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-cancel-')));
   const marker = path.join(directory, 'started');
   const controller = new AbortController();
-  const child = runVisualChild(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1],String(process.pid)); console.error("SYNTHETIC_PRIVATE_NATIVE_OUTPUT"); setInterval(()=>{},1000)', marker], { signal: controller.signal });
+  const child = runVisualChild(process.execPath, ['-e', 'require("node:fs").writeFileSync(process.argv[1],String(process.pid)); console.error("SYNTHETIC_PRIVATE_NATIVE_OUTPUT"); setInterval(()=>{},1000)', marker], { signal: controller.signal, timeout: null, startupStage: 'browser_install' });
   // Attach rejection immediately; the expected abort must not become an
   // unhandled rejection while the fixture waits for its launch marker.
   const stopped = assert.rejects(child, error => error.code === 'VISUAL_BOOTSTRAP_FAILED' && !error.message.includes('SYNTHETIC_PRIVATE_NATIVE_OUTPUT'));

@@ -676,10 +676,13 @@ publication tooling также остаются вне этого публичн
   403, transport/5xx, version gate и противоречивый успешный probe не разрешают
   замену. Исходная рабочая mutation не повторяется этим recovery.
 - После неоднозначной mutation сначала установи live state; blind retry запрещён.
-- Обычный local MCP использует один непродлеваемый бюджет 60 секунд, включая
-  подготовку, HTTP/body и 429 waits. HTTP standalone/background bridge также
-  ограничен 60 секундами; transport failure не запускает sleep/replay.
-  Штатный OAuth/MCP к Trelio использует тот же 60-секундный HTTP-лимит.
+- Обычный local MCP и JSON bridge сохраняют непродлеваемые 60 секунд.
+  Выбранные бинарные операции принадлежат конкретному чату/MCP-соединению и
+  продолжаются за пределами короткого status-запроса. Остановка TCP, HTTP
+  либо тела на 60 секунд прерывает передачу. Поступление байтов обновляет
+  срок. ACL, закреплённая ревизия, размер, хеш и exact read-back сохраняются.
+  [Контракт](docs/agent-workspace-runtime.md#call-time-budget).
+  Штатный OAuth/MCP к Trelio использует 60-секундный HTTP-лимит для JSON.
   Exact native `search` получает 140 секунд на весь вызов и его HTTP.
   Лимит сторонних Remote MCP не применяется к этому маршруту.
   Human company search готовит полный снимок и ищет в одном изолированном

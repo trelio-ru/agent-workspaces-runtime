@@ -1,3 +1,4 @@
+import { request as requestLoopback } from "node:http";
 import { normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, validExpectedDocumentUrl } from './trelio-browser-text.mjs';
 import { collectCredentialThroughLoopback } from './trelio-remote-mcp.mjs';
 import fs from 'node:fs/promises';
@@ -153,15 +154,54 @@ function validOwner(owner, binding) {
 const startupDiagnosticsHeader = 'x-trelio-visual-startup-diagnostics';
 const startupDiagnosticsVersion = '2';
 
-async function request(owner, operation, args, signal) {
-  const response = await fetch(`http://127.0.0.1:${owner.port}/command`, {
-    method: 'POST', headers: { authorization: `Bearer ${owner.token}`, 'content-type': 'application/json',
-      [startupDiagnosticsHeader]: startupDiagnosticsVersion },
-    body: JSON.stringify({ operation, args }), signal: signal?AbortSignal.any([signal,AbortSignal.timeout(50_000)]):AbortSignal.timeout(50_000), redirect: 'error',
+const maximumVisualReplyBytes = 3 * 1024 * 1024;
+
+// This exact loopback response is withheld until the browser has a complete
+// verified file receipt. Use the existing owner lease at this IPC boundary,
+// independent of Undici's internal header deadline and of the file idle clock.
+const requestVisualDownload = (owner, headers, body, signal) => new Promise((resolve, reject) => {
+  const request = requestLoopback({ host: "127.0.0.1", port: owner.port, method: "POST",
+    path: "/command", signal, headers: { ...headers, "content-length": String(Buffer.byteLength(body)) },
+  }, async response => {
+    try {
+      if (response.statusCode !== 200 || Number(response.headers["content-length"] || 0) > maximumVisualReplyBytes) {
+        throw new Error("VISUAL_WORKER_UNAVAILABLE");
+      }
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response) {
+        size += chunk.length;
+        if (size > maximumVisualReplyBytes) throw new Error("VISUAL_RESULT_INVALID");
+        chunks.push(chunk);
+      }
+      resolve(Buffer.concat(chunks, size).toString("utf8"));
+    } catch (error) {
+      response.destroy();
+      reject(error);
+    }
   });
-  if (response.status !== 200 || Number(response.headers.get('content-length') || 0) > 3 * 1024 * 1024) throw new Error('VISUAL_WORKER_UNAVAILABLE');
-  const text = await response.text();
-  if (Buffer.byteLength(text) > 3 * 1024 * 1024) throw new Error('VISUAL_RESULT_INVALID');
+  request.once("error", reject);
+  request.end(body);
+});
+
+async function request(owner, operation, args, signal) {
+  const headers = { authorization: 'Bearer ' + owner.token, 'content-type': 'application/json',
+    [startupDiagnosticsHeader]: startupDiagnosticsVersion };
+  const body = JSON.stringify({ operation, args });
+  const download = ['download-attachment', 'download-audio'].includes(operation);
+  const localLimit = AbortSignal.timeout(download ? Math.max(1, owner.deadlineAt - Date.now()) : 50_000);
+  const requestSignal = signal ? AbortSignal.any([signal, localLimit]) : localLimit;
+  let text;
+  if (download) {
+    text = await requestVisualDownload(owner, headers, body, requestSignal);
+  } else {
+    const response = await fetch('http://127.0.0.1:' + owner.port + '/command', {
+      method: 'POST', headers, body, signal: requestSignal, redirect: 'error',
+    });
+    if (response.status !== 200 || Number(response.headers.get('content-length') || 0) > maximumVisualReplyBytes) throw new Error('VISUAL_WORKER_UNAVAILABLE');
+    text = await response.text();
+    if (Buffer.byteLength(text) > maximumVisualReplyBytes) throw new Error('VISUAL_RESULT_INVALID');
+  }
   return validateVisualCommandResult(JSON.parse(text), operation, args);
 }
 
@@ -753,7 +793,19 @@ export function createVisualControlServer({ token, dispatch, mailDispatch, secre
         res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' }); res.end(body); return;
       }
       if (!value || Object.keys(value).sort().join() !== 'args,operation' || typeof value.operation !== 'string') throw new Error('invalid_input');
-      let result = validateVisualCommandResult(await dispatch(value.operation, value.args), value.operation, value.args);
+      // Only a file operation follows its exact authenticated caller's
+      // disconnect. A lost reply must never cancel or replay ordinary input.
+      const transfer = ['download-attachment', 'download-audio'].includes(value.operation) ? new AbortController() : null;
+      const abort = () => { if (!res.writableFinished) transfer.abort(); };
+      if (transfer) res.once('close', abort);
+      let result;
+      try {
+        if (res.destroyed) return;
+        result = validateVisualCommandResult(await dispatch(value.operation, value.args, transfer?.signal), value.operation, value.args);
+      } finally {
+        if (transfer) res.off('close', abort);
+      }
+      if (res.destroyed) return;
       if (result.diagnostic && req.headers[startupDiagnosticsHeader] !== startupDiagnosticsVersion) {
         // A launcher already running during an upgrade can poll the new
         // worker with the old strict validator. Keep its original result
@@ -768,6 +820,7 @@ export function createVisualControlServer({ token, dispatch, mailDispatch, secre
       const body = JSON.stringify(result);
       res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' }); res.end(body);
     } catch (error) {
+      if (res.destroyed) return;
       const body = JSON.stringify(privateSecret ? { state: 'refused', reasonCode: 'adapter_error' }
         : privateMail ? { ok: false, code: 'authentication_mail_unavailable' }
         : visualStatus('error', 'operation_failed', { diagnostic: visualStartupDiagnostic('worker_request', undefined, error) }));

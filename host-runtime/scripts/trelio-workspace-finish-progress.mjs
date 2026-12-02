@@ -8,7 +8,7 @@ import { rememberDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 const PREFIX = "TRELIO_FINISH_PROGRESS ";
 const STAGES = new Set([
   "validating", "heartbeat", "checkpoint", "preparing", "derived", "projection",
-  "revision", "publishing", "cleanup", "accepted", "retry_wait",
+  "revision", "publishing", "cleanup", "accepted", "retry_wait", "transferring",
 ]);
 
 // Child stderr can contain business data. Only this closed, bounded frame is
@@ -17,7 +17,7 @@ const STAGES = new Set([
 export const normalizeFinishProgress = (value) => {
   if (!value || !STAGES.has(value.stage)) return null;
   const progress = { stage: value.stage };
-  for (const key of ["completedFiles", "totalFiles", "uploadedBytes", "totalBytes", "retryAfterMs"]) {
+  for (const key of ["completedFiles", "totalFiles", "uploadedBytes", "downloadedBytes", "totalBytes", "retryAfterMs"]) {
     if (Number.isSafeInteger(value[key]) && value[key] >= 0) progress[key] = value[key];
   }
   return progress;
@@ -67,13 +67,16 @@ const operationError = (code, message, details) => Object.assign(new Error(messa
  */
 export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs = 30 * 60_000, reuseCompleted = true,
   errorFactory = operationError, toolName = "continue_trelio_workspace_action",
-  operation = "finish", instruction = "Сохранение продолжается. Через 10 секунд вызовите nextCall для этой операции; не запускайте новый finish и не меняйте файлы до завершения." } = {}) => {
+  operation = "finish", operationIdField = "finishOperationId", allowCancellation = false,
+  errorPrefix = "TRELIO_WORKSPACE_FINISH", instruction = "Сохранение продолжается. Через 10 секунд вызовите nextCall для этой операции; не запускайте новый finish и не меняйте файлы до завершения." } = {}) => {
   const entries = new Map();
   const prune = () => {
     for (const [key, entry] of entries) {
       if (entry.endedAt && Date.now() - entry.endedAt > retentionMs) entries.delete(key);
     }
   };
+  const operationAction = (args) => ({ tool: toolName,
+    ...(allowCancellation && { server: "trelio-remote-skills" }), arguments: args });
   const snapshot = (entry) => ({
     schemaVersion: 1,
     operation,
@@ -81,7 +84,8 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
     operationId: entry.id,
     elapsedMs: Date.now() - entry.startedAt,
     progress: entry.progress,
-    nextCall: { tool: toolName, arguments: entry.pollAction },
+    nextCall: operationAction(entry.pollAction),
+    ...(allowCancellation && { cancelCall: operationAction({ ...entry.pollAction, operation: "transfer_cancel" }) }),
     instruction,
   });
   const wait = async (entry, signal, budgetMs = waitMs) => {
@@ -119,14 +123,17 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
       if (entry && entry.id === id && entry.scope === scope) await entry.done;
     },
     has(key, id) { return entries.get(key)?.id === id; },
-    hasRetainedOperations() { prune(); return entries.size > 0; },
+    hasRetainedOperations(ownsScope = () => true) {
+      prune();
+      return [...entries.values()].some(entry => ownsScope(entry.scope));
+    },
     active(key) { const entry = entries.get(key); return entry?.state === "running" ? snapshot(entry) : null; },
     async start({ key, scope, fingerprint, pollAction, execute, signal, background = false, initialWaitMs = waitMs }) {
       signal?.throwIfAborted();
       prune();
       let entry = entries.get(key);
       if (entry && entry.scope !== scope) {
-        if (entry.state === "running") throw errorFactory("TRELIO_WORKSPACE_FINISH_IN_PROGRESS", "В этой папке ещё сохраняется другой Run.", snapshot(entry));
+        if (entry.state === "running") throw errorFactory(errorPrefix + "_IN_PROGRESS", "В этой папке ещё сохраняется другой Run.", snapshot(entry));
         entries.delete(key); entry = null;
       }
       // Some operations observe or establish a live lease. Keep their result
@@ -138,7 +145,7 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
       }
       if (entry) {
         if (entry.fingerprint !== fingerprint) throw errorFactory(
-          "TRELIO_WORKSPACE_FINISH_IN_PROGRESS", "Для этой папки уже запущен finish с другими параметрами. Сначала проверьте его результат.", snapshot(entry),
+          errorPrefix + "_IN_PROGRESS", "Для этой папки уже запущен finish с другими параметрами. Сначала проверьте его результат.", snapshot(entry),
         );
         return wait(entry, signal);
       }
@@ -149,17 +156,18 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
           if (oldEntry.endedAt) { entries.delete(oldKey); break; }
         }
       }
-      if (entries.size >= 64) throw errorFactory("TRELIO_WORKSPACE_FINISH_CAPACITY", "Слишком много незавершённых или недавних finish; проверьте их результаты.");
+      if (entries.size >= 64) throw errorFactory(errorPrefix + "_CAPACITY", "Слишком много незавершённых или недавних finish; проверьте их результаты.");
       const id = randomUUID();
+      const controller = allowCancellation ? new AbortController() : null;
       entry = { id, scope, fingerprint, state: "running", startedAt: Date.now(), progress: { stage: "validating" },
-        pollAction: { ...pollAction, parameters: { finishOperationId: id } } };
+        controller, pollAction: { ...pollAction, parameters: { [operationIdField]: id } } };
       // Register synchronously before the first await: simultaneous finish
       // requests must share one execution even before child spawn completes.
       entries.set(key, entry);
       entry.done = outsideTrelioCallBudget(() => Promise.resolve().then(() => execute((progress) => {
         const safe = normalizeFinishProgress(progress);
         if (safe) entry.progress = { ...safe, updatedAt: new Date().toISOString() };
-      })).then((result) => {
+      }, controller?.signal)).then((result) => {
         entry.state = "completed"; entry.result = result; entry.endedAt = Date.now();
       }, (error) => {
         entry.state = "failed"; entry.error = error; entry.endedAt = Date.now();
@@ -167,6 +175,28 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
       // A new search can wait longer than a poll. Its bounded replacement
       // still starts in the background, and existing callers use waitMs.
       return background ? snapshot(entry) : wait(entry, signal, initialWaitMs);
+    },
+    async closeTransfers(ownsScope) {
+      const owned = [...entries.values()].filter(entry => entry.controller && ownsScope(entry.scope));
+      for (const entry of owned) entry.controller.abort();
+      await Promise.all(owned.map(entry => entry.done));
+      for (const [key, entry] of entries) if (owned.includes(entry)) entries.delete(key);
+    },
+    async observeTransfer(scope, id, signal, { cancel = false } = {}) {
+      signal?.throwIfAborted();
+      prune();
+      // The untrusted operation ID is never authority for a different chat
+      // or client connection. Both the original scope and ID must match.
+      const entry = allowCancellation && [...entries.values()].find(item => item.scope === scope && item.id === id);
+      if (!entry) throw errorFactory(errorPrefix + "_UNKNOWN", "Эта передача недоступна в текущем чате.");
+      if (cancel && entry.state === "running") {
+        // Request cancellation once, then observe the worker. A lost response
+        // does not prove that the server left an upload unapplied.
+        const reason = errorFactory(errorPrefix + "_CANCELLED",
+          "Передача отменена. Для записи сначала проверьте состояние на сервере.");
+        entry.controller.abort(reason);
+      }
+      return wait(entry, signal);
     },
     async poll(key, id, signal, scope) {
       const entry = entries.get(key);

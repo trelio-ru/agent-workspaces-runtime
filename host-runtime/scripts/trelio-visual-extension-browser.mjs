@@ -860,7 +860,7 @@ export class ExtensionVisualBrowser {
     if (manual) await this.#presentManualWindow();
     else this.#state = 'saved_unverified';
   }
-  #send(operation, args = {}) {
+  #send(operation, args = {}, signal) {
     // The detached native fixture needs the outcome of this exact request.
     // A timeout, closed socket and an extension refusal all have the same
     // public error on some paths. Keep only the fixed stage, never args or ids.
@@ -878,17 +878,35 @@ export class ExtensionVisualBrowser {
       reportNavigation?.('socket_unavailable');
       return Promise.reject(fault('operation_failed'));
     }
-    const result = new Promise((resolve, reject) => {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    let cancelDownload;
+    const pending = new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
+      // Downloads already have a byte-idle watchdog in the original browser
+      // request. The private command channel waits up to the signed lease.
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment'].includes(operation);
+      const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reportNavigation?.('response_timeout');
         reject(fault('operation_failed'));
-      }, 40_000);
+      }, waitMs);
       this.#pending.set(id, { socket, resolve, reject, timer, ...(reportNavigation ? { reportNavigation, recordNavigationPhase: phase => { lastPhase = phase; } } : {}) });
+      if (download && signal) {
+        cancelDownload = () => {
+          if (!this.#pending.delete(id)) return;
+          clearTimeout(timer);
+          // The extension accepts cancellation only for a download pending
+          // on this private socket and never forwards it as browser input.
+          try { socket.send(JSON.stringify({ kind: 'cancel-download', id })); } catch {}
+          reject(signal.reason);
+        };
+        signal.addEventListener('abort', cancelDownload, { once: true });
+      }
       socket.send(JSON.stringify({ id, operation, args }));
       reportNavigation?.('sent');
     });
+    const result = cancelDownload ? pending.finally(() => signal.removeEventListener('abort', cancelDownload)) : pending;
     // Only the existing localhost-fixture callback can observe these closed
     // protocol buckets. Distinguish a lost input acknowledgement from a later
     // read failure without logging arguments, document IDs, credentials, native
@@ -1059,7 +1077,7 @@ export class ExtensionVisualBrowser {
     })();
     return this.#finishing;
   }
-  call(operation, args = {}) {
+  call(operation, args = {}, signal) {
     // The browser API stays closed even when called by another signed provider
     // or an authenticated local client. Private transport commands are never
     // public aliases for model-selected debugger methods.
@@ -1076,6 +1094,7 @@ export class ExtensionVisualBrowser {
     if (!validVisualArguments(operation, args)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'status') return Promise.resolve(this.#status());
     const result = this.#tail.then(async () => {
+      signal?.throwIfAborted();
       if (this.#closed || Date.now() >= this.lease.deadlineAt) return visualStatus('error', 'lease_expired');
       if (this.#secretReservation?.expiry <= Date.now())
         await this.#releaseSecretReservation(this.#secretReservation, false);
@@ -1266,7 +1285,8 @@ export class ExtensionVisualBrowser {
       let wireOperation = operation;
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' ? 'read-text' : 'screenshot';
-      const value = await this.#send(wireOperation, args);
+      const value = await this.#send(wireOperation, args, signal);
+      signal?.throwIfAborted();
       if (value.authenticationDiagnostic !== undefined
         && (operation !== 'screenshot' || !this.#assistantBrowserSecrets || value.state !== 'error'
           || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,reason,state')) throw fault('invalid_input');

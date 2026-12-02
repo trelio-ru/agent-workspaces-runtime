@@ -54,7 +54,7 @@ export async function runVisualChild(executable, args, { timeout = 180_000, env 
     // Rejection waits for exit so atomic-candidate cleanup cannot race npm's
     // still-open files on Windows. Never signal a PID read from saved state.
     const fail = () => { failed = true; child.kill('SIGKILL'); };
-    const timer = setTimeout(fail, timeout);
+    const timer = timeout === null ? undefined : setTimeout(fail, timeout);
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', fail); };
     signal?.addEventListener('abort', fail, { once: true });
     child.once('error', native => { cleanup(); reject(error(undefined, undefined, native)); });
@@ -200,9 +200,14 @@ export async function ensureVisualChromium(dependencies, { signal } = {}) {
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
     // Playwright owns its cross-process browser installation lock, temporary
-    // download and completed marker. Preserve that installer instead of adding
-    // an unverified second browser downloader or a system-browser fallback.
-    await runVisualChild(process.execPath, [dependencies.cli, 'install', 'chromium', '--no-shell'], { env: visualChildEnvironment({ PLAYWRIGHT_BROWSERS_PATH: dependencies.engines }), timeout: 300_000, signal, startupStage: 'browser_install' });
+    // download and completed marker. Its socket timer already bounds network
+    // inactivity. The owned browser launch signal enforces the original lease,
+    // so the parent must not impose a second elapsed limit on a healthy
+    // Chromium download. Keep a bound for unowned standalone callers.
+    await runVisualChild(process.execPath, [dependencies.cli, 'install', 'chromium', '--no-shell'], {
+      env: visualChildEnvironment({ PLAYWRIGHT_BROWSERS_PATH: dependencies.engines }),
+      timeout: signal ? null : 300_000, signal, startupStage: 'browser_install',
+    });
     await access(dependencies.chromium.executablePath());
   }
   return dependencies.chromium.executablePath();
