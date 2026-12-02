@@ -498,6 +498,20 @@ test('hosted gate rejects missing/skipped required jobs, stale attempts and self
   assert.throws(() => validateJobs(run, [{total_count: 2, jobs: [job]}], ['Native Windows']));
 });
 
+test('a job-only rerun keeps other good jobs and supersedes the earlier failed job', () => {
+  const run = {id: 5, run_attempt: 2, head_sha: 'a'.repeat(40)};
+  const job = (id, name, attempt, conclusion) => ({id, name, run_id: 5, head_sha: run.head_sha,
+    run_attempt: attempt, status: 'completed', conclusion, runner_group_name: 'GitHub Actions'});
+  const mac = job(1, 'macOS', 1, 'success');
+  const first = job(2, 'Windows', 1, 'failure');
+  const retry = job(3, 'Windows', 2, 'success');
+  const gate = jobs => validateJobs(run, [{total_count: jobs.length, jobs}], ['Windows', 'macOS']);
+  assert.deepEqual(gate([retry, mac, first]), [retry, mac]);
+  assert.throws(() => gate([mac, {...first, conclusion: 'success'}, {...retry, conclusion: 'failure'}]), /Unsuccessful/u);
+  assert.throws(() => gate([mac, first, retry, {...retry, id: 4}]), /Ambiguous/u);
+  assert.throws(() => gate([mac, {...first, head_sha: 'b'.repeat(40)}, retry]), /Wrong hosted job source/u);
+});
+
 test('CI waiting accepts only an explicit pending observation and stops at its original deadline', async () => {
   const options = {timeoutMs: 500, pollMs: 1, timeoutMessage: 'CI resource is still busy'};
   let calls = 0;

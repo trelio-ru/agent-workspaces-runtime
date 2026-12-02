@@ -2118,7 +2118,9 @@ Exact legacy template bytes для распознавания при мигра�
   Shell transport retries only natural live-FIFO mutex acquisition under one fixed bound; never delete an unchanged dead/foreign claim, borrow authority or replay a push.
   Правила версии, восстановления и общего maintainer dependency –
   [контракт координации](docs/git-coordination.md).
-  GitHub jobs читаются страницами по 25, с проверкой полного exact attempt.
+  GitHub jobs читаются страницами по 25. Для каждого имени берётся последняя
+  попытка в том же run и SHA. Успех сохраняется при выборочном повторе
+  с тем же планом и неизменными входными артефактами.
   Временная занятость CI и TCP dial timeout точного GitHub GET до HTTP-ответа
   сохраняют тикет в исходном бюджете. Повтор снова проверяет полный exact
   attempt. Допустимые наблюдения описаны в контракте координации.
@@ -2171,7 +2173,7 @@ Exact legacy template bytes для распознавания при мигра�
   до targeted coverage, без автоматического full или нерелевантного smoke.
   Maintainer Markdown проверяет полный Git diff без запуска runtime.
   Полный набор из `.github/workflows/runtime-tests.yml` выполняет release.
-  Tag проверяет plan, SHA, run/attempt и все обязательные результаты.
+  Tag проверяет план, SHA, последние обязательные jobs и артефакты их производителей.
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.

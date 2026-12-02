@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { effectiveHostedJobs } from './git-hosted-ci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/u;
@@ -151,34 +152,48 @@ export const selectRuntimeCiRun = (pages, {headSha, repository, event = 'pull_re
   if (!run || run.status !== 'completed' || run.conclusion !== 'success') throw Error('Exact successful hosted gate is required');
   return {runId: run.id, runAttempt: run.run_attempt, headSha, event: run.event};
 };
+export const runtimeCiInputs = (selection, jobsPages) => {
+  const jobs = effectiveHostedJobs({
+    id: selection.runId, run_attempt: selection.runAttempt, head_sha: selection.headSha,
+  }, jobsPages);
+  const completed = name => {
+    const job = jobs.find(row => row.name === name);
+    if (job?.conclusion !== 'success' || job.status !== 'completed') throw Error(`Incomplete exact CI gate: ${name}`);
+    return job;
+  };
+  const planner = completed('Runtime CI plan');
+  const worker = completed('Build native Windows private worker');
+  // Artifact names are immutable within the run and carry the producer's
+  // attempt. The workflow wires the worker output to every consumer via needs.
+  // A later producer run invalidates surviving consumers of its old artifact.
+  const consumesWorker = new Set(requiredRuntimeCiJobs('full')
+    .filter(name => ![planner.name, worker.name, 'Canonical main Git guard'].includes(name)));
+  const requiredNames = new Set(requiredRuntimeCiJobs('full'));
+  if (jobs.some(job => job.conclusion === 'success' && requiredNames.has(job.name)
+    && (job.run_attempt < planner.run_attempt || (consumesWorker.has(job.name) && job.run_attempt < worker.run_attempt)))) {
+    throw Error('Hosted job used superseded CI inputs');
+  }
+  return {jobs, planAttempt: planner.run_attempt,
+    planArtifact: `runtime-ci-plan-a${planner.run_attempt}`,
+    workerArtifact: `windows-private-worker-a${worker.run_attempt}`};
+};
+
 export const verifyRuntimeCiGate = ({receipt, selection, jobsPages, recomputedPlan}) => {
   if (!positive(selection?.runId) || !positive(selection?.runAttempt) || selection.headSha !== recomputedPlan.headSha
     || !['pull_request', 'workflow_dispatch'].includes(selection.event) || receipt?.event !== selection.event
     || (selection.event === 'pull_request' && !positive(receipt.pullRequestNumber))
     || (selection.event === 'workflow_dispatch' && (receipt.pullRequestNumber !== undefined || recomputedPlan.profile !== 'full'))
-    || receipt?.runId !== selection.runId || receipt.runAttempt !== selection.runAttempt) throw Error('Stale CI run receipt');
+    || receipt?.runId !== selection.runId) throw Error('Stale CI run receipt');
+  const {jobs, planAttempt, workerArtifact} = runtimeCiInputs(selection, jobsPages);
+  if (receipt.runAttempt !== planAttempt) throw Error('CI receipt is not from the effective planner job');
   const {runId: _run, runAttempt: _attempt, event: _event, pullRequestNumber: _pr, ...recordedPlan} = receipt;
   assert.deepEqual(recordedPlan, recomputedPlan, 'CI plan must match complete exact Git diff');
-  // GitHub can return an empty run.pull_requests after a successful merge (the
-  // real release run does). The pinned base/head came from the native PR event
-  // in the isolated planner job, not mutable PR metadata queried after merge.
-  // Bind that report to GitHub's exact authenticated PR run/attempt/head, then
-  // recompute its complete tree diff instead of weakening to workflow success.
-  // gh --paginate --slurp retains all pages. Never infer success from the first
-  // 100 jobs, a same-name old attempt, or a workflow-level success with skips.
-  if (!Array.isArray(jobsPages) || !jobsPages.length || jobsPages.some(page => !Array.isArray(page.jobs)
-    || !Number.isSafeInteger(page.total_count) || page.total_count < 0
-    || page.total_count !== jobsPages[0].total_count)) throw Error('Incomplete CI jobs');
-  const jobs = jobsPages.flatMap(page => page.jobs);
-  if (jobs.length !== jobsPages[0].total_count || new Set(jobs.map(job => job.id)).size !== jobs.length) throw Error('Incomplete CI jobs');
-  if (jobs.some(job => !positive(job.id) || job.run_id !== selection.runId
-    || job.run_attempt !== selection.runAttempt || job.head_sha !== receipt.headSha)) throw Error('Wrong CI job source or attempt');
   for (const name of requiredRuntimeCiJobs(receipt.profile)) {
-    const matches = jobs.filter(job => job.name === name);
-    if (matches.length !== 1 || matches[0].conclusion !== 'success' || matches[0].status !== 'completed') throw Error(`Incomplete exact CI gate: ${name}`);
+    const job = jobs.find(row => row.name === name);
+    if (job?.conclusion !== 'success' || job.status !== 'completed') throw Error(`Incomplete exact CI gate: ${name}`);
   }
   if (jobs.some(job => !['success', 'skipped'].includes(job.conclusion) || job.status !== 'completed')) throw Error('Unsuccessful CI job');
-  return {runId: selection.runId, runAttempt: selection.runAttempt, profile: receipt.profile};
+  return {runId: selection.runId, runAttempt: selection.runAttempt, profile: receipt.profile, workerArtifact};
 };
 
 const json = name => JSON.parse(fs.readFileSync(name, 'utf8'));
@@ -207,6 +222,11 @@ const main = () => {
     const selection = selectRuntimeCiRun(json(args.runs), {headSha: args.head, repository: process.env.GITHUB_REPOSITORY, event: 'workflow_dispatch'});
     write(args.output, selection);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `run-id=${selection.runId}\nrun-attempt=${selection.runAttempt}\n`);
+  } else if (command === 'select-inputs') {
+    const selection = json(args.selection);
+    if (selection.headSha !== args.head) throw Error('Wrong tagged source');
+    const {planArtifact, workerArtifact} = runtimeCiInputs(selection, json(args.jobs));
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, `plan-artifact=${planArtifact}\nworker-artifact=${workerArtifact}\n`);
   } else if (command === 'verify') {
     const receipt = json(args.plan), selection = json(args.selection);
     if (selection.headSha !== args.head) throw Error('Wrong tagged source');

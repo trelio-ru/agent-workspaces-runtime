@@ -317,9 +317,9 @@ Synthetic handler-entry evidence distinguishes missed input from an
 unobserved dialog without retrying the click.
 
 Planning uploads `runtime-ci-plan/ci-plan.json`, binding the complete diff,
-base/head, full profile, required jobs and exact GitHub run/attempt. The tag job
+base/head, full profile, required jobs and exact GitHub run. The tag job
 selects the latest dispatched workflow for the same repository and tagged SHA,
-recomputes the plan and verifies all paginated jobs from that attempt. Missing,
+recomputes the plan and verifies the latest execution of each required job across attempts. It pins the plan and native worker to the effective producer jobs. Missing,
 failed, pending, stale or ambiguous evidence blocks the package build.
 
 Only after verification does the tag job download the Windows worker binaries

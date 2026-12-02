@@ -42,7 +42,7 @@ test('worker selection verifies the official workflow, main lineage, build input
       if (endpoint.startsWith('workflows/')) return inventory([...before, source]);
       if (endpoint.startsWith('runs/6/')) return availableArtifacts({...artifact, expired: true});
       if (endpoint === 'runs/7/artifacts?per_page=100') return availableArtifacts(artifact);
-      if (endpoint === 'runs/7/attempts/1/jobs?per_page=100') return jobs(workerJob(source));
+      if (endpoint === 'runs/7/jobs?filter=all&per_page=100') return jobs(workerJob(source));
       assert.fail(endpoint);
     },
   });

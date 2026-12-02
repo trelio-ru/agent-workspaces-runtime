@@ -167,6 +167,22 @@ test('tag gate rejects forged diff/profile, stale run/attempt/base/head and inco
   assert.throws(() => verifyRuntimeCiGate(pages));
 });
 
+test('the tag gate reuses the plan and immutable worker of a job-only rerun', () => {
+  const state = setup(plan([modified('scripts/runtime-ci-plan.mjs')]));
+  state.receipt.runAttempt = 1;
+  const jobs = state.jobsPages[0].jobs;
+  const failedName = 'Native visual browser (windows-latest)';
+  for (const job of jobs) job.run_attempt = 1;
+  const failed = jobs.find(job => job.name === failedName);
+  failed.conclusion = 'failure';
+  jobs.unshift({...failed, id: 700, run_attempt: 2, conclusion: 'success'});
+  state.jobsPages[0].total_count++;
+  assert.equal(verifyRuntimeCiGate(state).workerArtifact, 'windows-private-worker-a1');
+  jobs.push({...jobs.find(job => job.name === 'Build native Windows private worker'), id: 701, run_attempt: 2});
+  state.jobsPages[0].total_count++;
+  assert.throws(() => verifyRuntimeCiGate(state), /superseded CI inputs/u);
+});
+
 test('run selection needs exact successful PR source and repository even when merged PR metadata is empty', () => {
   const run = {id: 50, run_attempt: 2, head_sha: headSha, event: 'pull_request', status: 'completed', conclusion: 'success',
     repository: {full_name: 'trelio-ru/agent-workspaces-runtime'}, pull_requests: [{number: 7, base: {sha: baseSha}, head: {sha: headSha}}]};
@@ -218,7 +234,7 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   assert.match(workflow, /RELEASE_BASE_SHA: \$\{\{ inputs\.base_sha \}\}/u);
   assert.match(workflow, /RELEASE_HEAD_SHA: \$\{\{ github\.sha \}\}/u);
   assert.match(workflow, /fetch-depth: 0/u);
-  assert.match(workflow, /attempts\/\$PR_RUN_ATTEMPT\/jobs\?per_page=100/u);
+  assert.match(workflow, /\/jobs\?filter=all&per_page=25/u);
   assert.match(workflow, /runtime-ci-plan\.mjs verify --plan/u);
   assert.match(workflow, /runtime-ci-plan\.mjs assistant-tests/u);
   assert.match(workflow, /Run Windows hook timeout regressions\n        if: needs\.ci-plan\.outputs\.profile == 'full'/u);

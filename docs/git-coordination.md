@@ -29,7 +29,7 @@ Reading `--wait TICKET` reports outcome without transferring ownership.
 
 For an already integrated exact main SHA the release ticket publishes its branch
 and uses the same full dispatch. It reuses successful evidence for the exact SHA
-and verifies the latest run, attempt, required jobs and native receipt.
+and verifies the latest run, effective required jobs and native receipt.
 
 The short existing main mutex serializes ordinary admission and release claim.
 A deferred release starts as `<ticket>.release.json`. The claim atomically
@@ -60,14 +60,20 @@ Canonical pre-push checks live process ancestry, exact worktree/branch/SHA/tag
 and verified ticket state. A caller-authored boolean, direct main/tag push or
 old transport wrapper cannot borrow the slot. Required CI remains repository
 owned: ordinary runtime checks bind the live ticket to the published base and
-source. For releases, the verifier recomputes the full plan and checks every
-required OS job and attempt before permitting transport. A new failed attempt never reuses an
-older green run. No test runner or VM is started as a fallback by this package.
+source. For releases, the verifier recomputes the full plan and checks each required job
+before permitting transport. It reads all pages of the authenticated GitHub
+job history for the selected run and SHA, and keeps the last execution of
+each job. A newer failure or cancellation supersedes its earlier success.
+This supports GitHub's failed-job rerun without another full matrix run.
 
-Hosted verification reads jobs in pages of 25 because large job and step
-inventories can fail as a single GitHub response. Every job still has to
-belong to the exact successful attempt, and truncated or duplicate inventories
-fail verification.
+Artifact-producing jobs publish immutable names bound to the producer attempt.
+Consumers select those names through the declared workflow dependencies.
+The runtime tag verifier reads the effective producer names and rejects an
+older consumer of a superseded planner or worker. It rechecks the run
+after loading the evidence so a concurrent retry cannot admit old results.
+
+Hosted verification reads jobs in pages of 25. Truncated and duplicate
+inventories fail verification.
 
 A CI adapter waits inside its existing ticket only for an explicit pending
 observation. The shared `waitForCi` helper in `./hosted-ci` has one time budget.
