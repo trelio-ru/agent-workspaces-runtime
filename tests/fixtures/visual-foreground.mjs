@@ -60,8 +60,38 @@ public static class TrelioForegroundObserver {
                         return "chromium";
                     case "explorer":
                     case "shellexperiencehost":
+                    case "startmenuexperiencehost":
+                    case "searchhost":
                         return "desktop_shell";
                     case "trelio-private-process": return "launch_helper";
+                    // The Windows hosted visual job can observe another
+                    // foreground process during startup or manual handoff.
+                    // Distinguish console, browser and OS dialog activity
+                    // without changing which foreground events fail.
+                    case "conhost":
+                    case "openconsole":
+                    case "windowsterminal":
+                        return "native_console";
+                    case "powershell":
+                    case "pwsh":
+                    case "cmd":
+                    case "bash":
+                        return "fixture_shell";
+                    case "msedge":
+                    case "msedgewebview2":
+                        return "edge";
+                    case "werfault":
+                    case "werfaultsecure":
+                    case "wermgr":
+                        return "error_dialog";
+                    case "consent":
+                    case "credentialuibroker":
+                    case "logonui":
+                        return "system_prompt";
+                    case "applicationframehost":
+                    case "runtimebroker":
+                    case "backgroundtaskhost":
+                        return "windows_ui_host";
                     default: return "other";
                 }
             }
@@ -116,7 +146,7 @@ export async function observeVisualForeground(signal) {
     child.once('close', () => reject(new Error('Native foreground observer exited')));
     lines.on('line', line => {
       const event = windows
-        ? /^(\d+):(no_window|chromium|desktop_shell|launch_helper|other|unavailable)$/u.exec(line)
+        ? /^(\d+):(no_window|chromium|desktop_shell|launch_helper|native_console|fixture_shell|edge|error_dialog|system_prompt|windows_ui_host|other|unavailable)$/u.exec(line)
         : /^(\d+)$/u.exec(line);
       if (!event) return;
       const pid = Number(event[1]);

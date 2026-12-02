@@ -918,7 +918,8 @@ publication tooling также остаются вне этого публичн
   exit и владеет дочерним Job Object. Native startup-info, OS foreground
   regression и ignored browser stdio обязательны.
   The Windows fixture reports closed foreground process categories on failure,
-  including unavailable actors. Every change from the baseline PID still fails.
+  distinguishing console, shell, browser and Windows UI/dialog actors.
+  Every change from the baseline PID still fails, including unavailable actors.
   No executable path, window title, extra observation or focus restoration.
   Startup-info fixture импортирует Utility по fixed PSHOME без module discovery;
   его closed stage diagnostics не продлевают 30s bound и не заменяют Win32 assertions.
