@@ -633,13 +633,19 @@ Main-frame HTTP(S) navigation по умолчанию ограничена signe
 Правила принадлежат browser session: устанавливаются до первой provider
 navigation и не сохраняются как persistent extension ruleset. Их lifetime
 совпадает с owned browser process; reconnect не снимает действующие правила.
-MIME-only DNR rule нельзя применять к 301 без Content-Type: это обычный переход,
-не готовый файл. Host сначала включает Fetch guard exact owned tab, затем даёт
-только этому tab исключение из main-frame MIME rule. Первый URL открывается
+MIME-only DNR rule не может различить HTTP-редирект без HTML Content-Type
+и конечный файл. Host сначала включает Fetch guard exact owned tab и
+автоподключение его вложенных фреймов, затем даёт только этому tab исключение
+из MIME rule для основного и вложенных документов. Первый URL открывается
 через blank после guard. Служебная bootstrap/new-tab вкладка сначала коммитится в
 инертную about:blank под прежним deadline; до Fetch нет provider HTTP.
-Новые незащищённые popups и subframes сохраняют строгий
-DNR default. При native detach exception отзывается, input/capture ждут policy
+Новые незащищённые popups сохраняют строгий DNR default. Вложенный фрейм
+в отдельном процессе Chromium подключается только к своей вкладке и
+возобновляется после установки того же response-only Fetch guard. Его
+собственные вложенные фреймы подключаются так же. Редирект проходит по
+проверенному HTTP-статусу, конечный не-HTML или attachment отклоняется.
+Правило DNR для attachment во вложенном фрейме остаётся активным.
+При native detach exception отзывается, input/capture ждут policy
 write и fail-closed при ошибке. Browser error document возвращает document_blocked,
 не выдаётся за страницу с отсутствующим text adapter.
 При отказе Fetch расширение блокирует конкретный ответ и отбрасывает прежний

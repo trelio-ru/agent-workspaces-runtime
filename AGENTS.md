@@ -1047,8 +1047,13 @@ publication tooling также остаются вне этого публичн
   без чтения request headers/body, XHR или POST replay. В остальном guard остаётся response-only,
   без чтения body/headers в MCP. Headerless HTTP redirects разрешаются по status;
   конечный main document требует HTML и не может стать download. MIME exception
-  DNR даётся exact tab только после включения Fetch; новые popups и subframes
-  сохраняют строгий DNR default. Отказ подтверждённого дочернего фрейма закрывает
+  DNR даётся exact tab только после включения Fetch и auto-attach вложенных
+  фреймов. Новые popups сохраняют строгий DNR default. Вложенная страница
+  проходит тот же status-aware Fetch guard, включая отдельный Chromium target
+  и его дочерние фреймы. Guard включается до возобновления этого target,
+  а команды ответа идут с его native sessionId. Проверяй iframe-редиректы
+  с binary MIME и отказ конечного файла даже при наличии Location.
+  Отказ подтверждённого дочернего фрейма закрывает
   его ответ и отзывает прежний токен, но не блокирует свежее чтение родителя;
   основной и неопознанный фреймы закрыты по [контракту](docs/visual-browser.md).
   Навигация и отказ привязаны к той же вкладке, что и наблюдение. Известный

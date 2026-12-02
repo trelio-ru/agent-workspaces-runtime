@@ -39,8 +39,9 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
         async get() { return { setting: policyFailure === 'read' ? 'ask' : 'block' }; },
       } },
       debugger: { async detach(source) { detached(source); }, onDetach: { addListener(fn) { detached = fn; } }, onEvent: { addListener(fn) { nativeEvent = fn; } }, async attach() {},
-        async sendCommand(_source, method, args) {
-          nativeCommands.push({ method, args: JSON.parse(JSON.stringify(args)) });
+        async sendCommand(source, method, args) {
+          nativeCommands.push({ method, args: JSON.parse(JSON.stringify(args)),
+            ...(source.sessionId ? { sessionId: source.sessionId } : {}) });
           if (method === 'Emulation.setFocusEmulationEnabled') await focusEmulation?.();
           if (['Fetch.continueRequest', 'Fetch.failRequest'].includes(method)) await resolvePausedResponse?.(method);
           if (method === 'Page.getFrameTree') {
@@ -141,7 +142,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     await tick();
   };
   return { dispatch, open, sent, answers, policy, raster, navigation, transport, nativeCommands, windowUpdates, tabUpdates, networkRules, runtimeMessage,
-    frameEvent: (method, params, tabId = 1) => nativeEvent({ tabId }, method, params),
+    frameEvent: (method, params, tabId = 1, sessionId) =>
+      nativeEvent(sessionId ? { tabId, sessionId } : { tabId }, method, params),
     restoreDocument(id) {
       loaderId = id;
       nativeEvent({ tabId: 1 }, 'Page.frameNavigated', { type: 'BackForwardCacheRestore', frame: { id: 'main', loaderId, url: currentUrl } });
@@ -1423,7 +1425,11 @@ for (const externalNavigation of [false, true]) test(`extension applies signed n
       windows: { onCreated: events, onRemoved: events, async getAll() { assert.ok(rules, 'navigation policy precedes window discovery'); return [{ id: 1 }]; } },
       tabs: { onCreated: events, onRemoved: events, async query() { assert.ok(rules); return [{ id: 1, url: 'chrome://newtab/' }]; }, async update(_id, value) {
         if (value.url === 'about:blank') assert.equal(guardCommands.includes('Fetch.enable'), false, 'privileged new-tab commits inert blank before attachment');
-        else { assert.equal(value.url, initialUrl); assert.ok(guardCommands.includes('Fetch.enable'), 'provider URL follows the installed response guard'); }
+        else {
+          assert.equal(value.url, initialUrl);
+          assert.ok(guardCommands.includes('Fetch.enable'), 'provider URL follows the installed response guard');
+          assert.ok(guardCommands.includes('Target.setAutoAttach'), 'embedded target protection precedes the provider URL');
+        }
         return { id: 1, url: value.url, status: 'complete' };
       } },
       cookies: { onChanged: events, async getAll() { return []; }, async set() { throw Error('unexpected_cookie_restore'); } },
@@ -1445,10 +1451,12 @@ for (const externalNavigation of [false, true]) test(`extension applies signed n
   assert.equal(sent.at(-1).kind, 'hello');
   assert.ok(guardCommands.includes('Fetch.enable'), 'response interception precedes the first provider URL');
   assert.deepEqual([...rules.find(rule => rule.id === 3).condition.excludedTabIds], [1]);
-  assert.equal(rules.find(rule => rule.id === 4).condition.excludedTabIds, undefined, 'subframe MIME guards remain strict');
+  assert.deepEqual([...rules.find(rule => rule.id === 4).condition.excludedTabIds], [1]);
+  assert.equal(rules.find(rule => rule.id === 5).condition.excludedTabIds, undefined, 'subframe attachment fallback stays active in every tab');
   detach({ tabId: 1 });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(rules.find(rule => rule.id === 3).condition.excludedTabIds, undefined, 'native detach revokes the exact MIME exception');
+  assert.equal(rules.find(rule => rule.id === 4).condition.excludedTabIds, undefined, 'native detach also restores the fallback for frames');
   const allows = url => rules.some(rule => rule.action.type === 'allow' && new RegExp(rule.condition.regexFilter).test(url));
   assert.equal(allows('https://www.example.test/detail'), true);
   assert.equal(allows('https://user:secret@documents.other.test/contract'), false, 'web navigation never admits URL credentials');
@@ -1456,6 +1464,31 @@ for (const externalNavigation of [false, true]) test(`extension applies signed n
   socket.onmessage({ data: JSON.stringify({ id: 'one', operation: 'navigate', args: { url: externalNavigation ? 'file:///private/data' : 'https://example.test.evil.com/' } }) });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.at(-1).result.reason, 'navigation_blocked');
+});
+
+test('owned embedded targets install the same response policy before resuming the renderer', async () => {
+  const worker = await dialogWorker();
+  const child = 'fixture-child-session';
+  const emit = (method, params, sessionId) => worker.frameEvent(method, params, 1, sessionId);
+  const yieldToWorker = () => new Promise(resolve => setImmediate(resolve));
+  emit('Target.attachedToTarget', { sessionId: child, targetInfo: { type: 'iframe' }, waitingForDebugger: true });
+  await yieldToWorker();
+  assert.deepEqual(worker.nativeCommands.filter(command => command.sessionId === child).map(command => command.method),
+    ['Fetch.enable', 'Target.setAutoAttach', 'Runtime.runIfWaitingForDebugger']);
+
+  const headers = [{ name: 'Content-Type', value: 'application/binary' }, { name: 'Location', value: '/next' }];
+  for (const [status, responseCommand] of [[302, 'Fetch.continueRequest'], [200, 'Fetch.failRequest']]) {
+    emit('Fetch.requestPaused', { requestId: String(status), frameId: 'native-embedded-frame',
+      resourceType: 'Document', responseStatusCode: status, responseHeaders: headers }, child);
+    await yieldToWorker();
+    assert.equal(worker.nativeCommands.at(-1).method, responseCommand);
+    assert.equal(worker.nativeCommands.at(-1).sessionId, child, 'a child request resolves in its own session');
+  }
+  const count = worker.nativeCommands.length;
+  emit('Target.detachedFromTarget', { sessionId: child });
+  emit('Fetch.requestPaused', { requestId: 'late', resourceType: 'Document', responseStatusCode: 302, responseHeaders: headers }, child);
+  await yieldToWorker();
+  assert.equal(worker.nativeCommands.length, count, 'a detached embedded target gets no reply');
 });
 
 test('bootstrap reports only a closed policy failure before accepting input', async () => {

@@ -1264,6 +1264,7 @@ test('manual window close and ready save once before unlocking images; crash pre
 test('document guard follows headerless redirects, blocks final files and isolates rejected subframes', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-redirect-')));
   let childRequests = 0;
+  const children = new Set();
   const server = http.createServer((request, response) => {
     if (request.url === '/short' || request.url === '/chain') {
       response.writeHead(request.url === '/short' ? 301 : 302, { Location: request.url === '/short' ? '/detail' : '/short' }); response.end(); return;
@@ -1274,9 +1275,36 @@ test('document guard follows headerless redirects, blocks final files and isolat
     if (request.url === '/missing-type') { response.end('SYNTHETIC_WITHOUT_CONTENT_TYPE'); return; }
     if (request.url === '/parent') {
       response.setHeader('Content-Type', 'text/html');
-      response.end('<!doctype html><body>Readable parent document<iframe hidden src="/blocked-child"></iframe></body>');
+      // Real embedded apps may redirect with a binary MIME type. Keep a
+      // different-site iframe too so a separate Chromium target is exercised.
+      const otherSite = `http://localhost:${server.address().port}`;
+      response.end(`<!doctype html><body>Readable parent document
+        <iframe hidden src="/blocked-child"></iframe>
+        <iframe hidden src="/redirect-same-site"></iframe>
+        <iframe hidden src="${otherSite}/foreign-parent"></iframe>
+        </body>`);
       return;
     }
+    if (request.url === '/foreign-parent') {
+      response.setHeader('Content-Type', 'text/html');
+      response.end('<!doctype html><iframe src="/redirect-other-site"></iframe><iframe src="/child-file"></iframe>');
+      return;
+    }
+    if (request.url === '/redirect-same-site' || request.url === '/redirect-other-site') {
+      response.writeHead(302, { 'Content-Type': 'application/binary', Location: request.url.replace('/redirect-', '/loaded-') });
+      response.end();
+      return;
+    }
+    if (request.url === '/loaded-same-site' || request.url === '/loaded-other-site') children.add(request.url);
+    if (request.url === '/child-file') {
+      // A Location header on a final 200 response is not a redirect. The
+      // iframe's HTML response must not be allowed to execute its script.
+      response.writeHead(200, { 'Content-Type': 'application/octet-stream', Location: '/unexpected-child',
+        'X-Content-Type-Options': 'nosniff' });
+      response.end('<!doctype html><script>fetch("/unexpected-child")</script>');
+      return;
+    }
+    if (request.url === '/unexpected-child') children.add(request.url);
     if (request.url === '/blocked-child') {
       childRequests++;
       // Match the native DNR MIME prefix, but fail the exact Fetch guard so
@@ -1302,6 +1330,7 @@ test('document guard follows headerless redirects, blocks final files and isolat
     assert.equal(childRequests, 1, 'Chromium requested the embedded document');
     assert.equal(parent.state, 'ready', JSON.stringify({ state: parent.state, reason: parent.reason }));
     assert.match(parent.text, /Readable parent document/u);
+    assert.deepEqual([...children].sort(), ['/loaded-other-site', '/loaded-same-site']);
     const read = await browser.call('read-text');
     assert.equal(read.state, 'ready');
     assert.match(read.text, /Readable parent document/u);

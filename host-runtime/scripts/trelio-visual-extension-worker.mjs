@@ -90,6 +90,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const attached = new Set();
   const renderingTabs = new Set();
   const guardedTabs = new Set(), documentFailures = new Map(), childFrames = new Map();
+  const frameSessions = new Map();
   const rootFrames = new Map();
   let guardUpdate = Promise.resolve(), guardFailed = false;
   let guardDiagnostic;
@@ -291,9 +292,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     try { if (message.download) throw Error('document_blocked'); pending.resolve(allowedNavigation(message.url)); }
     catch { pending.reject(Error('navigation_blocked')); }
   });
-  const command = (tabId, method, args = {}) => chrome.debugger.sendCommand({ tabId }, method, args);
+  const command = (tabId, method, args = {}, sessionId) =>
+    chrome.debugger.sendCommand(sessionId ? { tabId, sessionId } : { tabId }, method, args);
+  const documentResponses = { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] };
+  // A cross-site frame may render in another Chromium process. Arm its
+  // document guard before resuming that target. Same-process frames keep
+  // using the parent session. No worker, popup or other tab is attached here.
+  const embeddedFrames = {
+    autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+    filter: [{ type: 'iframe' }, { exclude: true }],
+  };
   chrome.debugger.onDetach.addListener(source => {
     attached.delete(source.tabId); renderingTabs.delete(source.tabId); guardedTabs.delete(source.tabId);
+    for (const [session, tab] of frameSessions) if (tab === source.tabId) frameSessions.delete(session);
     childFrames.delete(source.tabId);
     navigationGenerations.delete(source.tabId);
     rootFrames.delete(source.tabId);
@@ -308,6 +319,32 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
   });
   chrome.debugger.onEvent.addListener((source, method, params) => {
+    if (method === 'Target.detachedFromTarget' && frameSessions.get(params.sessionId) === source.tabId) {
+      frameSessions.delete(params.sessionId);
+      return;
+    }
+    if (source.sessionId && frameSessions.get(source.sessionId) !== source.tabId) return;
+    if (method === 'Target.attachedToTarget' && attached.has(source.tabId) && params.targetInfo?.type === 'iframe') {
+      const { sessionId } = params;
+      frameSessions.set(sessionId, source.tabId);
+      void (async () => {
+        await command(source.tabId, 'Fetch.enable', documentResponses, sessionId);
+        // Auto-attach is one level deep. Arm the same guard on nested targets
+        // before any frame is allowed to resume.
+        await command(source.tabId, 'Target.setAutoAttach', embeddedFrames, sessionId);
+        if (params.waitingForDebugger) await command(source.tabId, 'Runtime.runIfWaitingForDebugger', {}, sessionId);
+      })().catch(() => {
+        if (frameSessions.get(sessionId) !== source.tabId) return;
+        // A live target without a verified guard stays paused. Restore the
+        // tab's strict network fallback and refuse further observations.
+        guardedTabs.delete(source.tabId);
+        recordGuardFailure('response_interception');
+        invalidateDocumentFrame(source.tabId);
+        guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
+      });
+      return;
+    }
+    if (source.sessionId && method !== 'Fetch.requestPaused') return;
     // Classify only native frame identities from this exact attached tab.
     // Querying Page.getFrameTree while a Document is paused can wait for the
     // navigation that Fetch itself has stopped, so never query here. An
@@ -397,7 +434,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // instead of window.open. Cancel that exact GET before network dispatch,
       // then reuse the ordinary main-document file receiver. Never inspect an
       // XHR/body, replay a POST, or leave Request interception enabled at rest.
-      if (params.responseStatusCode === undefined && params.responseHeaders === undefined && params.responseErrorReason === undefined) {
+      if (!source.sessionId && params.responseStatusCode === undefined && params.responseHeaders === undefined && params.responseErrorReason === undefined) {
         const originalPending = pendingFileLink;
         void (async () => {
           const pending = originalPending;
@@ -482,13 +519,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         }
         const document = params.resourceType === 'Document';
         const decision = document ? documentPolicy(params.responseStatusCode, params.responseHeaders) : 'block';
-        const child = document && !source.sessionId && childFrames.get(source.tabId)?.has(params.frameId);
+        const child = document && (source.sessionId || childFrames.get(source.tabId)?.has(params.frameId));
         const documentFrame = child ? 'child' : document && !source.sessionId && typeof params.frameId === 'string'
           && rootFrames.get(source.tabId) === params.frameId ? 'main' : 'unresolved';
         if (decision === 'block') {
           invalidateDocumentFrame(source.tabId);
-          // Fetch pauses both top-level and embedded Documents on this native
-          // target. Both are refused below; only a positively identified child
+          // Both top-level and embedded Documents use the same response guard.
+          // Both are refused below; only a positively identified child
           // may leave the parent readable. Missing native frame evidence must
           // still fence the tab (e.g. a rejected navigation may leave the old
           // HTML visually intact rather than commit a Chromium error page).
@@ -506,9 +543,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         }
         try {
           if (decision === 'block') {
-            await command(source.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' });
+            await command(source.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' }, source.sessionId);
           } else {
-            await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+            await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }, source.sessionId);
           }
         } catch (error) {
           const retired = retiredResponse(error);
@@ -726,12 +763,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // cannot activate a native file dialog after a timed-out call. Manual
     // handoff detaches the debugger, restoring the human browser's own chooser.
     if (config.fileUploads === true && !manual) await command(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
-    // Enable the final-document guard BEFORE exempting this exact owned tab
-    // from DNR's MIME-only rule. Unattached popups keep the strict default;
-    // their mere creation never opens an unguarded download/navigation gap.
+    // Install both guards before changing the MIME fallback for this tab.
+    // Unattached popups still start under the strict DNR default.
     if (!(manual && config.profileAuthentication === true)) {
-      await command(tabId, 'Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] });
-      guardedTabs.add(tabId);
+      await command(tabId, 'Fetch.enable', documentResponses);
+      await command(tabId, 'Target.setAutoAttach', embeddedFrames);
+      if (!guardFailed) guardedTabs.add(tabId);
     }
     guardUpdate = guardUpdate.then(() => installRules());
     try { await guardUpdate; } catch (error) { recordGuardFailure('session_rules'); throw error; }
@@ -1893,9 +1930,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   connect();
   async function installRules() {
       // Attachment rules always outrank origin allow rules. The MIME-only
-      // fallback stays strict for new/unattached tabs and subframes; an exact
-      // tab is exempted only after its response-status-aware Fetch guard exists.
-      // Otherwise a legitimate headerless redirect is mistaken for a file.
+      // fallback stays strict for new/unattached tabs. An owned tab and its
+      // frames use Fetch's status-aware guard after both handlers are armed.
+      // MIME alone cannot distinguish an embedded redirect from a final file.
       // During explicit human profile login no page response enters the model.
       // Let Chromium complete ordinary redirects, empty SSO responses, popups
       // and subframes without extension network filtering. The work phase
@@ -1909,7 +1946,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         { id: 1, priority: 1, action: { type: 'block' }, condition: { regexFilter: '^https?://', resourceTypes: ['main_frame'] } },
         { id: 2, priority: 3, action: { type: 'block' }, condition: { regexFilter: '^https?://', resourceTypes: ['main_frame'], ...(pendingAttachment && guardedTabs.has(pendingAttachment.tabId) ? { excludedTabIds: [pendingAttachment.tabId] } : {}), responseHeaders: [{ header: 'content-disposition', values: ['*attachment*'] }] } },
         { id: 3, priority: 3, action: { type: 'block' }, condition: { regexFilter: '^https?://', resourceTypes: ['main_frame'], ...(guardedTabs.size ? { excludedTabIds: [...guardedTabs] } : {}), excludedResponseHeaders: [{ header: 'content-type', values: ['text/html*'] }] } },
-        { id: 4, priority: 3, action: { type: 'block' }, condition: { regexFilter: '^https?://', resourceTypes: ['sub_frame'], excludedResponseHeaders: [{ header: 'content-type', values: ['text/html*'] }] } },
+        { id: 4, priority: 3, action: { type: 'block' }, condition: { regexFilter: '^https?://', resourceTypes: ['sub_frame'], ...(guardedTabs.size ? { excludedTabIds: [...guardedTabs] } : {}), excludedResponseHeaders: [{ header: 'content-type', values: ['text/html*'] }] } },
         { id: 5, priority: 3, action: { type: 'block' }, condition: { regexFilter: '^https?://', resourceTypes: ['sub_frame'], responseHeaders: [{ header: 'content-disposition', values: ['*attachment*'] }] } },
       ];
       let ruleId = 6;
