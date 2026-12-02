@@ -6628,7 +6628,7 @@ const handleToolCallWithoutSkillHints = async (
       try {
         const { companySlug, projectSlug, folderPath } = folderOnboarding;
         if (registerMultiToolFolder) return buildTextResult(await confirmMultiToolBrowser(origin, { companySlug, projectSlug, folderPath }, { signal }));
-        if (registerFolder) return buildTextResult(await confirmCodexFolderBrowser(origin, { companySlug, folderPath }, { signal }));
+        if (registerFolder) return buildTextResult(await confirmCodexFolderBrowser(origin, { companySlug, folderPath }, { signal, codexThreadId }));
         if (clientKind === "deepseek-harness" && confirmHarnessBrowser) {
           return buildTextResult(await confirmHarnessBrowser(companySlug, signal));
         }
@@ -6637,6 +6637,14 @@ const handleToolCallWithoutSkillHints = async (
       } catch (error) {
         if (registerMultiToolFolder && error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
         const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "DESKTOP_BROWSER_CONFIRMATION_FAILED";
+        if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_CONFLICT") {
+          throw new RemoteMcpHostError(code,
+            "Выбранная папка уже связана с другой компанией или проектом. Выберите папку для этой компании.");
+        }
+        if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_FOLDER_REVIEW_REQUIRED") {
+          throw new RemoteMcpHostError(code,
+            "Настройка выбранной папки требует проверки. Откройте штатный план через diagnose_trelio_installation с intent=folder_onboarding.");
+        }
         if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_UNCONFIRMED") {
           // Manual setup checks the binding before registration and again after the
           // browser exchange. Route this refusal back to local folder diagnostics.
@@ -7506,6 +7514,8 @@ export const handleLocalMcpMessage = async (
       const nativeThreadId = nativeCodex ? normalizeCodexNavigationThreadId(message.params?._meta?.threadId) : null;
       const codexThreadId = (message.params?.name === "open_codex_connection_wizard"
         || message.params?.name === CODEX_CONNECTION_PRESENTATION
+        || (message.params?.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
+          && message.params?.arguments?.intent === "onboarding")
         || (message.params?.name === TRELIO_WORKSPACE_ACTION_TOOL.name && message.params?.arguments?.operation === "open"))
         ? nativeThreadId
         : null;

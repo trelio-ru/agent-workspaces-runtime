@@ -528,7 +528,7 @@ export const CODEX_CONNECTION_PRESENTATION = "check_codex_connection_presentatio
 // Short-lived loopback server. Only the browser that reaches this machine
 // after the authenticated approval can deliver the server's one-use receipt.
 // The verifier and bridge credential stay in the local process.
-export const confirmDesktopBrowser = async (origin, { companySlug, provider, runtimeSessionId }, dependencies = {}) => {
+export const confirmDesktopBrowser = async (origin, { companySlug, provider, runtimeSessionId, reuseBrowser = false }, dependencies = {}) => {
   if (!/^[a-z0-9][a-z0-9_-]{0,119}$/u.test(companySlug)
     || !["codex", "claude", "deepseek", "cursor-grok", "antigravity", "kimi-work", "multitool", "mimo-desktop"].includes(provider)
     || (runtimeSessionId !== undefined && !UUID.test(runtimeSessionId))) {
@@ -588,6 +588,9 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
     challengeId = (await response.json()).id;
     if (!UUID.test(challengeId)) throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
     page.searchParams.set("confirmComputer", challengeId);
+    // Let Trelio check the current browser profile only during Codex setup.
+    // This URL cannot establish or extend any browser permission on its own.
+    if (provider === "codex" && reuseBrowser) page.searchParams.set("reuseBrowser", "1");
     // Create a separate URL for the initial page so the final redirect drops
     // both the challenge identifier and the one-use receipt.
     const approvalUrl = page.href;
@@ -893,8 +896,8 @@ const liveWizardContext = async (origin, parameters, dependencies, signal, { all
 const wizardBindingKey = (origin, token, context) => crypto.createHmac("sha256", token)
   .update(`${origin}\n${context.company.id}\n${context.memberId}`).digest("hex");
 
-/** Manual setup has already selected and configured this exact root. Use the
- * same device fence, registration and final checks that protect the card. */
+/** Manual setup can complete an unconfigured root selected by the native
+ * chat. A path in model arguments alone can only register an existing binding. */
 export const confirmManualCodexBrowser = async (origin, { companySlug, folderPath }, dependencies = {}) => {
   if (!safeFolderPath(folderPath) || typeof companySlug !== "string" || !/^[a-z0-9][a-z0-9_-]{0,119}$/u.test(companySlug)) {
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
@@ -905,29 +908,56 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
   wizardBusy.add(busyKey);
   try {
     const { filesystem } = await wizardDependencies(dependencies);
-    const folder = await inspectCodexLaunchFolder(folderPath, { bridge, filesystem });
-    if (folder?.state !== "bound" || folder.folderPath !== path.resolve(folderPath)
-      || folder.company.slug !== companySlug || folder.project) {
+    const resolvedPath = path.resolve(folderPath);
+    const inspect = () => inspectCodexLaunchFolder(resolvedPath, { bridge, filesystem });
+    const verifyAccount = async () => {
+      dependencies.signal?.throwIfAborted();
+      const current = await liveWizardContext(origin, { companySlug }, dependencies, dependencies.signal);
+      if (busyKey !== wizardBindingKey(origin, current.token, current.context)) {
+        throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
+      }
+    };
+    const checks = { filesystem, onboarding: dependencies.onboarding, signal: dependencies.signal };
+    let folder = await inspect();
+    if (!folder || folder.folderPath !== resolvedPath) {
       throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
     }
-    const checks = { filesystem, onboarding: dependencies.onboarding, signal: dependencies.signal };
+    if (folder.state === "unbound") {
+      const threadId = normalizeCodexNavigationThreadId(dependencies.codexThreadId);
+      const project = threadId && await (dependencies.readProjectFolder ?? readCodexProjectFolder)(threadId, {
+        signal: dependencies.signal,
+      });
+      if (project?.folderPath !== resolvedPath) throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
+
+      // Reuse the same planner and CAS as the wizard. An override awaiting a
+      // choice, a foreign binding, or a different physical root requires review.
+      const folderModule = checks.onboarding ?? await import("./trelio-folder-onboarding.mjs");
+      const options = { filesystem, preserveExistingBinding: true };
+      const { plan } = await folderModule.prepareTrelioFolderOnboarding({ folderPath: resolvedPath, company: context.company }, options);
+      if (plan?.folderPath !== resolvedPath) throw wizardError("CODEX_CONNECTION_FOLDER_REVIEW_REQUIRED");
+      if (plan.apply) {
+        await verifyAccount();
+        await folderModule.applyTrelioFolderOnboarding(plan.apply.arguments.parameters, options);
+      }
+      folder = await inspect();
+    }
+    if (folder?.state !== "bound" || folder.folderPath !== resolvedPath) {
+      throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
+    }
+    if (folder.company.slug !== companySlug || folder.project) throw wizardError("CODEX_CONNECTION_BINDING_CONFLICT");
     await verifyWizardFolderReadiness(folder.folderPath, context.company, checks);
     const receipt = await (dependencies.register ?? registerAndVerifyCodexLaunchFolder)({
       origin, token, folder, signal: dependencies.signal,
     }, dependencies);
     if (receipt?.verified !== true) throw wizardError("CODEX_CONNECTION_REGISTRATION_UNCONFIRMED");
     const recheck = async () => {
-      dependencies.signal?.throwIfAborted();
-      const current = await liveWizardContext(origin, { companySlug }, dependencies, dependencies.signal);
-      if (busyKey !== wizardBindingKey(origin, current.token, current.context)) {
-        throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
-      }
+      await verifyAccount();
       await verifyWizardFolderReadiness(folder.folderPath, context.company, checks);
     };
     await recheck();
     try {
       // Keep the browser challenge on the same verified device as registration.
-      const result = await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin, { companySlug, provider: "codex" },
+      const result = await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin, { companySlug, provider: "codex", reuseBrowser: true },
         { ...dependencies, bridge: { ...bridge, loadToken: async () => token } });
       await recheck();
       return result;
@@ -1412,7 +1442,8 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
       let confirmationError;
       try {
         await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin, { companySlug: cap.company.slug, provider: "codex",
-          runtimeSessionId: cap.parameters.runtimeSessionId }, { bridge, signal: dependencies.signal });
+          runtimeSessionId: cap.parameters.runtimeSessionId, reuseBrowser: true },
+        { bridge, signal: dependencies.signal });
       } catch (error) {
         confirmationError = error || wizardError("DESKTOP_BROWSER_CONFIRMATION_FAILED");
       }
@@ -1679,7 +1710,7 @@ async function action(kind, settings) {
   if (kind !== 'chrome') notice(kind === 'connect' && (state.selection === 'folder' || settings?.selection === 'folder')
     ? 'Если Codex спросит о доверии, подтвердите его и вернитесь к этому чату.'
     : kind === 'connect' ? 'Проверяем папку, сохраняем настройки и подтверждаем регистрацию в Trelio…'
-    : kind === 'confirm_browser' ? 'Подтвердите привязку в открывшейся вкладке Trelio…' : 'Проверяем подключение…', false);
+    : kind === 'confirm_browser' ? 'Проверяем привязку в браузере…' : 'Проверяем подключение…', false);
   try {
     if (kind === 'chrome') return await recoverChrome(requestCap);
     var args = {capabilityToken:requestCap, action:kind};
@@ -1705,7 +1736,7 @@ async function action(kind, settings) {
         await recoverChrome(requestCap);
         if (requestCap !== cap || state.stage !== 'ready') return;
       }
-      notice('Подтвердите привязку в открывшейся вкладке Trelio…', false);
+      notice('Проверяем привязку в браузере…', false);
       result = await rpc('tools/call', {name:'codex_connection_app_action',
         arguments:{capabilityToken:requestCap, action:'confirm_browser'}});
       if (requestCap !== cap) return;

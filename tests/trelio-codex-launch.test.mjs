@@ -9,7 +9,7 @@ import { inspectCodexLaunchFolder, synchronizeDesktopLaunchFolder, codexLaunchFo
 import { createHash, randomUUID } from "node:crypto";
 import { findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { prepareTrelioFolderDiagnostic } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
-import { handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
 const managed = line => `<!-- trelio-agent-workspaces:start -->\n## Trelio\n${line}\n<!-- trelio-agent-workspaces:end -->\n`;
 const canonical = managed("Папка привязана к компании «Company A» (`company-a`). Это контекст работы, а не привязка Git-репозитория.");
@@ -215,7 +215,7 @@ import { openCodexConnectionWizard, checkCodexConnectionPresentation, handleCode
   registerAndVerifyCodexLaunchFolder, codexConnectionAppResource, runCodexFolderPickerProcess, recoverCodexChromeExtension } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import vm from "node:vm";
 
-const wizardFixture = async (t, pairedSetup = false) => {
+const wizardFixture = async (t, pairedSetup = false, { openWizard = true } = {}) => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "trelio-wizard-")));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const origin = "https://trelio.ru", files = new Map();
@@ -248,8 +248,7 @@ const wizardFixture = async (t, pairedSetup = false) => {
   const raw = { schemaVersion: 1, operation: "codex_connection_open", parameters: { companySlug: "company-a",
     ...(pairedSetup ? { memberId: originalMemberId } : { runtimeSessionId: state.runtimeSessionId }) } };
   const open = (extra = {}) => openCodexConnectionWizard(origin, raw, { bridge, ...extra });
-  const first = await open();
-  const token = first._meta["trelio/codexConnection"].capabilityToken;
+  const token = openWizard ? (await open())._meta["trelio/codexConnection"].capabilityToken : null;
   const action = (action, settings, extra = {}) => handleCodexConnectionAction(origin, { capabilityToken: token, action,
     ...(settings ? { settings } : {}) }, { bridge, ...extra });
   return { root, origin, bridge, open, action, token, company, files, get puts() { return puts; },
@@ -621,7 +620,7 @@ test("manual Codex setup verifies the exact managed folder before opening browse
   const dependencies = {
     bridge: fixture.bridge,
     confirmBrowser: async (_origin, scope) => {
-      assert.deepEqual(scope, { companySlug: "company-a", provider: "codex" });
+      assert.deepEqual(scope, { companySlug: "company-a", provider: "codex", reuseBrowser: true });
       assert.equal(fixture.puts, 1, "Folder registration precedes browser confirmation");
       confirmations++;
       return { connected: true };
@@ -652,6 +651,60 @@ test("manual Codex setup verifies the exact managed folder before opening browse
   assert.deepEqual(JSON.parse((await call(folderPath)).content[0].text), { connected: true });
   assert.equal(confirmations, 1);
   assert.equal(await fs.readFile(instructions, "utf8"), canonical);
+});
+
+test("manual Codex onboarding configures only the native chat's selected root and registers it once", async t => {
+  const fixture = await wizardFixture(t, true, { openWizard: false });
+  const selected = path.join(fixture.root, "selected");
+  const foreign = path.join(fixture.root, "foreign");
+  await Promise.all([fs.mkdir(selected), fs.mkdir(foreign)]);
+  const personal = "# Personal instructions  ";
+  const existingBinding = canonical.replaceAll("company-a", "company-b");
+  await Promise.all([
+    fs.writeFile(path.join(selected, "AGENTS.md"), personal),
+    fs.writeFile(path.join(foreign, "AGENTS.md"), existingBinding),
+  ]);
+  const threadId = "33333333-3333-7333-8333-333333333333";
+  let projectReads = 0;
+  const call = (folderPath, metadata = {}) => handleLocalMcpMessage({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "diagnose_trelio_installation", _meta: metadata,
+      arguments: { clientKind: "codex", intent: "onboarding",
+        folderOnboarding: { companySlug: "company-a", folderPath, confirmBrowser: true } },
+    },
+  }, {
+    origin: fixture.origin,
+    clientInfo: { name: "codex-mcp-client", version: "fixture" },
+    callTool: (origin, tool, input, options) => handleToolCall(origin, tool, input, {
+      ...options,
+      confirmCodexFolderBrowser: (origin, scope, context) => confirmManualCodexBrowser(origin, scope, {
+        ...context, bridge: fixture.bridge,
+        readProjectFolder: async id => {
+          assert.equal(id, threadId);
+          projectReads++;
+          return { projectId: "selected-project", folderPath: selected };
+        },
+        confirmBrowser: async (_origin, input) => {
+          assert.equal(input.reuseBrowser, true);
+          assert.equal(fixture.puts, 1, "The browser opens only after registration");
+          return { connected: true };
+        },
+      }),
+    }),
+  });
+  assert.match((await call(selected)).result.content[0].text, /CODEX_CONNECTION_BINDING_UNCONFIRMED/u);
+  assert.equal(await fs.readFile(path.join(selected, "AGENTS.md"), "utf8"), personal);
+  assert.match((await call(foreign, { threadId })).result.content[0].text, /CODEX_CONNECTION_BINDING_CONFLICT/u);
+  assert.equal(await fs.readFile(path.join(foreign, "AGENTS.md"), "utf8"), existingBinding);
+  assert.equal(fixture.puts, 0);
+
+  assert.deepEqual(JSON.parse((await call(selected, { threadId })).result.content[0].text), { connected: true });
+  assert.deepEqual(JSON.parse((await call(selected, { threadId })).result.content[0].text), { connected: true });
+  const saved = await fs.readFile(path.join(selected, "AGENTS.md"), "utf8");
+  assert.ok(saved.startsWith(personal));
+  assert.match(saved, /Папка привязана к компании.+`company-a`/u);
+  assert.equal(projectReads, 1, "The already bound folder needs no native selection read on retry");
+  assert.equal(fixture.puts, 1);
 });
 
 test("fallback reconciles registration once and resumes after an unconfirmed browser", async t => {
@@ -1025,7 +1078,7 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   receive({ jsonrpc: "2.0", id: chromeRequest.id, result: chromeResult });
   await new Promise(resolve => setImmediate(resolve));
   assert.match(elements.get("chrome-status").textContent, /Настройка сохранена/u);
-  assert.match(elements.get("status").textContent, /Подтвердите привязку/u);
+  assert.match(elements.get("status").textContent, /Проверяем привязку/u);
   assert.equal(fixture.puts, 1);
   assert.equal(elements.get("browser-actions").hidden, false);
   assert.equal(elements.get("confirm-browser").disabled, true);
@@ -1036,7 +1089,8 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal(messages.filter(message => message.method === "tools/call").at(-1).id, bindRequest.id,
     "The pending browser exchange prevents a duplicate confirmation");
   const expired = await handleCodexConnectionAction(fixture.origin, structuredClone(bindRequest.params.arguments), {
-    bridge: fixture.bridge, confirmBrowser: async () => {
+    bridge: fixture.bridge, confirmBrowser: async (_origin, input) => {
+      assert.equal(input.reuseBrowser, true);
       throw Object.assign(new Error("timeout"), { code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
     },
   });
@@ -1053,7 +1107,10 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.notEqual(retry.id, bindRequest.id);
   const bound = await handleCodexConnectionAction(fixture.origin, structuredClone(retry.params.arguments), {
     bridge: fixture.bridge,
-    confirmBrowser: async (_origin, input) => assert.equal(input.provider, "codex"),
+    confirmBrowser: async (_origin, input) => {
+      assert.equal(input.provider, "codex");
+      assert.equal(input.reuseBrowser, true);
+    },
   });
   receive({ jsonrpc: "2.0", id: retry.id, result: bound }); await retryBinding;
   assert.equal(elements.get("done").hidden, false);

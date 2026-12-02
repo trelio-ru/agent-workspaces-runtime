@@ -1429,6 +1429,16 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
     filesystem,
     path.join(rootPath, instructionTarget),
   );
+  if (dependencies.preserveExistingBinding) {
+    // This automatic route may fill a missing binding. Check the same bytes
+    // that the planner hashes, so a concurrent setup cannot be overwritten.
+    const current = readManagedBinding(instructionSnapshot.text);
+    if (current && (current.company.slug !== binding.company.slug
+      || (current.project?.slug ?? null) !== (binding.project?.slug ?? null))) {
+      throw new TrelioFolderOnboardingError("CODEX_CONNECTION_BINDING_CONFLICT",
+        "The chosen folder already has a different Trelio scope.");
+    }
+  }
   const managedBlockOnly = refreshOnly;
   if ((managedBlockOnly || clientKind === "codex") && instructionSnapshot.exists
     && sha256(Buffer.from(instructionSnapshot.text, "utf8")) !== instructionSnapshot.sha256) {
