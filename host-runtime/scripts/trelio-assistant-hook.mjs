@@ -148,6 +148,15 @@ export const matchesAssistantRetiredPass = (pass,live) => Boolean(pass.retiredPa
   && live.leaseRevision===pass.retiredPass.expectedLeaseRevision
   && ['passId','deliveryId','threadId','bindingId','bindingRevision'].every(key=>live[key]===pass[key]);
 
+// A closed inspection pins its own receipt. A scheduled pass retains its
+// former reconciliation links as history, while its inspection has no live
+// reconciliation profile. Only an active writer must match those links.
+export const matchesAssistantPassProfile = (pass,live) => pass.retiredPass
+  ? matchesAssistantRetiredPass(pass,live)
+  : sameAssistantReconcile(pass.retiredReconcile,live.retiredReconcile)
+    && sameAssistantScheduledLink(pass.retiredScheduled,live.retiredScheduled)
+    && (!pass.retiredReconcile||pass.notificationId===live.notificationId);
+
 const intakeKeys=['schemaVersion','kind','assistantId','deviceId','companyId','sourceId','sourceRevision','passId','deliveryId','eventId','threadId'];
 export const validateAssistantActivePass=(value,identity)=>{
   const intake=value?.kind==='source_intake',routing=intake&&value.intakeKind==='route_existing',keys=intake?[...intakeKeys,...(routing?['intakeKind','eventIds']:[])]:
@@ -186,8 +195,9 @@ export const createAssistantTaskHook=({identity,client,store,readActivePass,lock
       if(JSON.stringify(active)!==JSON.stringify(pass)) fail('ASSISTANT_HOOK_TASK_MISMATCH');
       const live=await client[intake?'readSourceIntake':'readTaskPass'](locator,runtimeHookSignal());
       const ending=event.hook_event_name==='SessionEnd';
-      if((pass.retiredPass?!matchesAssistantRetiredPass(pass,live):live.state!=='leased' && !(ending && (intake?['ignored','created','routed','waiting_owner','redirected','cancelled','reply_pending','replied'].includes(live.state):live.state==='closed')))
-        || !sameAssistantReconcile(pass.retiredReconcile,live.retiredReconcile) || !sameAssistantScheduledLink(pass.retiredScheduled,live.retiredScheduled) || pass.retiredReconcile&&pass.notificationId!==live.notificationId || live.threadId!==pass.threadId || (intake?live.eventId!==pass.eventId || live.sourceRevision!==pass.sourceRevision
+      if(!matchesAssistantPassProfile(pass,live)
+        || !pass.retiredPass && live.state!=='leased' && !(ending && (intake?['ignored','created','routed','waiting_owner','redirected','cancelled','reply_pending','replied'].includes(live.state):live.state==='closed'))
+        || live.threadId!==pass.threadId || (intake?live.eventId!==pass.eventId || live.sourceRevision!==pass.sourceRevision
           ||pass.intakeKind==='route_existing'&&(live.kind!=='route_existing'||JSON.stringify(live.eventIds)!==JSON.stringify(pass.eventIds))
           :live.deliveryId!==pass.deliveryId || live.bindingId!==pass.bindingId || live.bindingRevision!==pass.bindingRevision)
         || !Number.isFinite(Date.parse(live.leaseExpiresAt)) || live.state==='leased' && Date.parse(live.leaseExpiresAt)<=now())

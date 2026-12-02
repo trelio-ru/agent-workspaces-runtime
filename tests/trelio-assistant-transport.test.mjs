@@ -2810,7 +2810,7 @@ test('content mode composes the real device client identity with the versioned h
   await store.put({origin:stored.origin,kind:'device',id:stored.assistantId},{assistantId:stored.assistantId,deviceId:stored.deviceId,credential,expiresAt:1});
   const pass={schemaVersion:1,assistantId:stored.assistantId,deviceId:stored.deviceId,companyId,taskId:randomUUID(),
     passId:randomUUID(),deliveryId:randomUUID(),threadId:randomUUID(),bindingId:randomUUID(),bindingRevision:2};
-  let current=stored,active=pass,mode='plain',state='leased',afterInventory=()=>{},reads=0,inventories=0;
+  let current=stored,active=pass,mode='plain',state='leased',history,afterInventory=()=>{},reads=0,inventories=0;
   const host={readIdentity:async()=>current,readActivePass:async()=>active};
   const client=createAssistantDeviceClient({...stored,store,http:async(operation,input,token)=>{
     assert.equal(token,credential);
@@ -2821,7 +2821,7 @@ test('content mode composes the real device client identity with the versioned h
     }
     assert.equal(operation,'passRead');reads++;
     assert.deepEqual(input,{companyId,taskId:pass.taskId,passId:pass.passId});
-    return {...pass,state,leaseRevision:1,leaseExpiresAt:new Date(Date.now()+600000).toISOString(),
+    return {...pass,state,leaseRevision:1,leaseExpiresAt:new Date(Date.now()+600000).toISOString(),...history,
       execution:{modelId:'gpt-6.1-sol',effortLevel:'xhigh',revision:1}};
   }});
   assert.deepEqual(Object.keys(client.identity),['origin','assistantId','deviceId']);
@@ -2838,6 +2838,15 @@ test('content mode composes the real device client identity with the versioned h
   current=stored;afterInventory=()=>{active={...pass,bindingRevision:3};};
   await assert.rejects(readAssistantCompanyContentMode({identity:client.identity,host,client}),{code:'ASSISTANT_WORKSPACE_BINDING_CHANGED'});
   active=pass;afterInventory=()=>{state='closed';};
+  await assert.rejects(readAssistantCompanyContentMode({identity:client.identity,host,client}),{code:'ASSISTANT_PASS_REVIEW_REQUIRED'});
+  const writerRetirementReceiptId=randomUUID();
+  history={workMode:'task',
+    retiredReconcile:{passId:randomUUID(),writerRetirementReceiptId,expectedLeaseRevision:4},
+    retiredScheduled:{writerRetirementReceiptId,dueAt:Date.now()-60_000}};
+  active={...pass,retiredPass:{writerRetirementReceiptId:randomUUID(),expectedLeaseRevision:1}};
+  afterInventory=()=>{};
+  assert.equal((await readAssistantCompanyContentMode({identity:client.identity,host,client})).encryptionState,'encrypted');
+  afterInventory=()=>{history={...history,leaseRevision:2};};
   await assert.rejects(readAssistantCompanyContentMode({identity:client.identity,host,client}),{code:'ASSISTANT_PASS_REVIEW_REQUIRED'});
 });
 

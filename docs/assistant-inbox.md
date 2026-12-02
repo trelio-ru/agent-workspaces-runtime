@@ -209,6 +209,11 @@ unchanged. On restart, the trusted host proves the writer has released before
 clearing its protected inspection key. A consumed marker does not launch again
 after a lost native response. The first inspection start commits v33 with the bit.
 
+A stopped scheduled successor retains its historical calendar links. Its
+read-only inspection matches the successor's own closed pass and lease
+revision. The old links still constrain a live writer and are not an active
+profile for the inspection.
+
 
 ## Owner answer after a retired scheduled pass (schema v36)
 

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { setTimeout as waitForTimer } from 'node:timers/promises';
 import { getHostRuntimeVersion } from './trelio-component-versions.mjs';
-import { validateAssistantRetiredReconcile, sameAssistantReconcile, validateAssistantScheduledLink, sameAssistantScheduledLink, matchesAssistantRetiredPass, validateAssistantRetiredPass, validateAssistantActivePass, validateAssistantActivationAuthorization } from './trelio-assistant-hook.mjs';
+import { validateAssistantRetiredReconcile, sameAssistantReconcile, validateAssistantScheduledLink, sameAssistantScheduledLink, matchesAssistantPassProfile, validateAssistantRetiredPass, validateAssistantActivePass, validateAssistantActivationAuthorization } from './trelio-assistant-hook.mjs';
 import { buildRuntimeSessionProof, withRuntimeStateLock } from './trelio-runtime-session.mjs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ASSISTANT_CADENCES, assistantPassContinuation } from './trelio-assistant-scheduler.mjs';
@@ -624,7 +624,8 @@ export const readAssistantCompanyContentMode=async({identity,host,client,signal}
       || JSON.stringify(validateAssistantActivePass(await host.readActivePass(),identity))!==JSON.stringify(pass))
       fail('ASSISTANT_WORKSPACE_BINDING_CHANGED');
     const live=intake?await client.readSourceIntake(locator,signal):await client.readTaskPass(locator,signal);
-    if(!sameAssistantReconcile(pass.retiredReconcile,live.retiredReconcile) || !sameAssistantScheduledLink(pass.retiredScheduled,live.retiredScheduled) || pass.retiredReconcile&&pass.notificationId!==live.notificationId || (pass.retiredPass?!matchesAssistantRetiredPass(pass,live):live.state!=='leased'||Date.parse(live.leaseExpiresAt)<=Date.now())
+    if(!matchesAssistantPassProfile(pass,live)
+      || !pass.retiredPass && (live.state!=='leased'||Date.parse(live.leaseExpiresAt)<=Date.now())
       ||live.threadId!==pass.threadId||!Number.isFinite(Date.parse(live.leaseExpiresAt))
       || (intake ? live.eventId!==pass.eventId||live.sourceRevision!==pass.sourceRevision
           ||pass.intakeKind==='route_existing'&&(live.kind!=='route_existing'||JSON.stringify(live.eventIds)!==JSON.stringify(pass.eventIds))
@@ -1508,7 +1509,8 @@ export const createAssistantWorkspaceProfile = async ({identity,client,store,hos
     await assertIdentity();
     const live=ownerReadOrigin?await client.readSourceIntake({companyId:pass.companyId,sourceId:pass.sourceId,intakeId:pass.passId},signal)
       :await client.readTaskPass(locator,signal);
-    if(!sameAssistantReconcile(pass.retiredReconcile,live.retiredReconcile) || !sameAssistantScheduledLink(pass.retiredScheduled,live.retiredScheduled) || pass.retiredReconcile&&pass.notificationId!==live.notificationId || (pass.retiredPass?!matchesAssistantRetiredPass(pass,live):live.state!=='leased'||Date.parse(live.leaseExpiresAt)<=now())
+    if(!matchesAssistantPassProfile(pass,live)
+      || !pass.retiredPass && (live.state!=='leased'||Date.parse(live.leaseExpiresAt)<=now())
       ||live.threadId!==pass.threadId
       ||(ownerReadOrigin?live.kind==='route_existing'||live.eventId!==pass.eventId||live.sourceRevision!==pass.sourceRevision
         ||(companyRead||plainSourceFile)&&(!live.ownerPrivateRead||!live.readConfirmed)

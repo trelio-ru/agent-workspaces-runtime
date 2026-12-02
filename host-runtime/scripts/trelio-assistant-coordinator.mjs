@@ -2589,7 +2589,11 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         continue;
       }
       if(!context)continue;
-      const draft=context.draftEvidence?.intermediateDraft;
+      // The retired calendar pass can expose its own checkpoint coordinates
+      // for inspection. Its closed signer is read-only, even if a checkpoint
+      // exists. An ordinary retired writer retains the pinned-draft route.
+      const draft=inbox.readReconciliation(job.deliveryId)?.retiredScheduled
+        ?undefined:context.draftEvidence?.intermediateDraft;
       const retiredPass={writerRetirementReceiptId:receipt.receiptId,expectedLeaseRevision:receipt.leaseRevision,
         ...(draft?{run:{workspaceId:draft.workspaceId,runId:draft.runId,draftHead:draft.draftHead}}:{})};
       const pass=validateAssistantActivePass({schemaVersion:1,assistantId:identity.assistantId,deviceId:identity.deviceId,

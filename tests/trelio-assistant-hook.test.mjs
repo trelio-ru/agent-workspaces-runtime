@@ -102,6 +102,28 @@ test('retirement signs only the permitted native reads and the pinned draft afte
   await assert.rejects(f.hook(event({}), 'get_task'),/PASS_REVIEW_REQUIRED/);
 });
 
+test('a stopped scheduled pass keeps its historical links while the hook signs only its inspection',async()=>{
+  const f=fixture(),writerRetirementReceiptId=crypto.randomUUID();
+  const retiredPass={writerRetirementReceiptId:crypto.randomUUID(),expectedLeaseRevision:7};
+  f.setActive({...f.pass,retiredPass});
+  const closed={...f.pass,state:'closed',workMode:'task',leaseRevision:7,leaseExpiresAt:new Date(0).toISOString(),
+    retiredReconcile:{passId:crypto.randomUUID(),writerRetirementReceiptId,expectedLeaseRevision:2},
+    retiredScheduled:{writerRetirementReceiptId,dueAt:Date.now()-60_000}};
+  f.client.readTaskPass=async()=>closed;
+  const register=f.client.registerRuntime;
+  f.client.registerRuntime=async input=>{
+    assert.deepEqual(input.retiredPass,retiredPass);
+    assert.equal(input.retiredScheduled,undefined);
+    assert.equal(input.retiredReconcile,undefined);
+    return {...await register(input),retiredInspection:true};
+  };
+  verifyProof(f,await f.hook(f.event(),'get_task'),'get_task');
+  await assert.rejects(f.hook(f.event(),'prepare_assistant_workspace_run'),/CAPABILITY_UNAVAILABLE/);
+  closed.leaseRevision++;
+  await assert.rejects(f.hook(f.event(),'get_task'),/PASS_REVIEW_REQUIRED/);
+  assert.equal(f.calls(),1);
+});
+
 test('native SessionEnd does not clear a pass or claim business completion',async()=>{
   const f=fixture();await f.hook(f.event(),'get_assistant_task');
   await f.hook({hook_event_name:'SessionEnd',session_id:f.pass.threadId});
