@@ -592,19 +592,37 @@ test('all signing and version discovery shares one non-sliding deadline', () => 
   assert.equal(probes, 1);
 });
 
-test('standalone browser opens a real page, hands off manual input and isolates another chat', {
+test('standalone headless browser restores its manual profile and delivers a file to its owner only', {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-standalone-')));
   const seen = [];
+  const original = Buffer.from('%PDF-1.4\nSynthetic standalone browser original\n%%EOF\n');
   let restoredCookie;
+  let downloadCount = 0;
   const server = http.createServer((req, res) => {
+    if (req.url === '/original') {
+      downloadCount++;
+      // The new MCP operation must reuse the restored session for this exact
+      // file. The endpoint refuses a fresh profile or an unauthenticated GET.
+      if (req.headers.cookie !== 'browser_fixture=kept') {
+        res.writeHead(403).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': original.length,
+        'Content-Disposition': 'attachment; filename="external-name.pdf"' }).end(original);
+      return;
+    }
     res.setHeader('Content-Type', 'text/html');
     if (req.url === '/proof') {
       seen.push(req.url);
       res.setHeader('Set-Cookie', 'browser_fixture=kept; Path=/; HttpOnly');
     }
-    if (req.url === '/restored') restoredCookie = req.headers.cookie;
+    if (req.url === '/restored') {
+      restoredCookie = req.headers.cookie;
+      res.end('<!doctype html><a href="/original" style="position:absolute;left:10px;top:10px;width:180px;height:45px">Download original</a>');
+      return;
+    }
     res.end('<!doctype html><main style="height:1800px"><a href="/proof">Fixture link</a></main>');
   });
   const listener = ownFixtureHttpServer(server, t.signal);
@@ -635,8 +653,11 @@ test('standalone browser opens a real page, hands off manual input and isolates 
     throw new Error('Standalone fixture worker did not release its own claim');
   });
 
-  assert.equal((await call('navigate', { url: origin })).state, 'preparing');
-  assert.equal((await call('wait')).state, 'ready');
+  const started = await call('navigate', { url: origin });
+  assert.equal(started.state, 'preparing', JSON.stringify({ reason: started.reason, diagnostic: started.diagnostic }));
+  const ready = await call('wait');
+  assert.equal(ready.state, 'ready', JSON.stringify({ reason: ready.reason, diagnostic: ready.diagnostic }));
+  assert.equal((await readVisualOwner(path.join(active, 'owner.json'))).presentation, 'hidden');
   assert.equal((await call('status', {}, sibling)).state, 'not_configured');
   assert.equal((await call('screenshot', {}, sibling)).reason, 'session_closed');
   const frame = await call('screenshot');
@@ -650,8 +671,21 @@ test('standalone browser opens a real page, hands off manual input and isolates 
   assert.equal(manual.reason, 'manual_control_active');
   assert.equal(manual.image, undefined);
   assert.equal((await call('ready')).state, 'saved_unverified');
-  assert.equal((await call('navigate', { url: origin + '/restored' })).state, 'ready');
+  const restored = await call('navigate', { url: origin + '/restored' });
+  assert.equal(restored.state, 'ready', restored.reason);
   assert.equal(restoredCookie, 'browser_fixture=kept');
+  const coordinates = { frameId: restored.frameId, x: 24, y: 16 };
+  assert.equal((await call('download-attachment', coordinates, sibling)).reason, 'session_closed');
+  const downloaded = await call('download-attachment', coordinates);
+  assert.equal(downloaded.state, 'ready', downloaded.reason);
+  assert.equal(downloaded.mimeType, 'application/pdf');
+  assert.equal(downloaded.sizeBytes, original.length);
+  assert.equal(downloaded.sha256, createHash('sha256').update(original).digest('hex'));
+  assert.deepEqual(await fs.readFile(downloaded.filePath), original);
+  assert.equal(path.dirname(downloaded.filePath), path.join(path.dirname(active), 'attachments'));
+  assert.equal(downloaded.image, undefined);
+  assert.equal((await call('download-attachment', coordinates)).reason, 'stale_frame');
+  assert.equal(downloadCount, 1);
 });
 
 test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {

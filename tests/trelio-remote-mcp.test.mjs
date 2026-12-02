@@ -350,6 +350,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
+  assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.deepEqual(tool.inputSchema.required, ["operation"]);
   assert.equal(tool.inputSchema.additionalProperties, false);
 
@@ -362,12 +363,18 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.deepEqual(JSON.parse(navigation.result.content[0].text), { state: "ready", reason: "none" });
   assert.equal((await dispatch(threadId, click)).result.isError, undefined);
   await dispatch(otherThread, { operation: "status" });
+  const download = { operation: "download-attachment", args: click.args };
+  assert.equal((await dispatch(threadId, download)).result.isError, undefined);
 
   assert.equal(calls[0].standaloneScope, calls[1].standaloneScope);
   assert.notEqual(calls[0].standaloneScope, calls[2].standaloneScope);
   assert.deepEqual(calls[0].origins, [origin]);
   assert.equal(calls[0].externalNavigation, true);
   assert.equal(calls[0].profileAuthentication, true);
+  assert.equal(calls[0].presentation, "hidden");
+  assert.equal(calls[3].standaloneScope, calls[0].standaloneScope);
+  assert.equal(calls[3].attachmentDownloads, true);
+  assert.deepEqual(calls[3].args, download.args);
   assert.deepEqual(calls[1].args, click.args);
   assert.match((await dispatch(undefined, click)).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   assert.match((await dispatch(threadId, click, { clientInfo: { name: "foreign-client" } })).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
@@ -377,8 +384,13 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     { operation: "click", args: { frameId, x: 10 } },
     { operation: "navigate", args: { url: origin, expectedDocumentUrl: origin } },
     { operation: "upload-files", args: { files: ["/tmp/unapproved"] } },
+    { ...download, args: { ...download.args, url: origin } },
+    { ...download, args: { ...download.args, inlineMimeType: "text/csv" } },
+    { ...download, args: { ...download.args, filePath: "/tmp/unapproved" } },
+    { ...download, args: { ...download.args, x: -1 } },
+    { ...download, presentation: "windowed" },
   ]) assert.match((await dispatch(threadId, input)).result.content[0].text, /invalid_input/u);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 4);
   assert.ok(diagnostics.every(event => event.tool === name && event.args === undefined));
 
   const generic = { codexMcpRuntime: false, clientInfo: { name: "claude-code" } };
@@ -386,9 +398,9 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   await dispatch(otherThread, { operation: "close" }, generic);
   await dispatch(threadId, { operation: "status" }, { ...generic, browserConnectionId: frameId });
   // A non-Codex client cannot select its owner through Codex's metadata.
-  assert.equal(calls[3].standaloneScope, calls[4].standaloneScope);
-  assert.notEqual(calls[3].standaloneScope, calls[5].standaloneScope);
-  assert.notEqual(calls[3].standaloneScope, calls[0].standaloneScope);
+  assert.equal(calls[4].standaloneScope, calls[5].standaloneScope);
+  assert.notEqual(calls[4].standaloneScope, calls[6].standaloneScope);
+  assert.notEqual(calls[4].standaloneScope, calls[0].standaloneScope);
 });
 
 test("parallel Codex open calls pass only their own native thread IDs to the bridge pipe", async () => {

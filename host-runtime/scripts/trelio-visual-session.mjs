@@ -390,7 +390,7 @@ export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = 
 }
 
 const standaloneEmptyCommands = new Set(['wait', 'status', 'screenshot', 'show-login', 'ready', 'close']);
-const standaloneInputCommands = new Set(['click', 'scroll', 'type-text', 'key']);
+const standaloneInputCommands = new Set(['click', 'scroll', 'type-text', 'key', 'download-attachment']);
 
 function validStandaloneVisualCommand(operation, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
@@ -402,12 +402,15 @@ function validStandaloneVisualCommand(operation, args) {
   }
   if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
     return false;
+  // The provider-only inline CSV result has a different delivery boundary.
+  // The standalone command returns a private local file receipt only.
+  if (operation === 'download-attachment' && Object.hasOwn(args, 'inlineMimeType')) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
   const coordinate = value => Number.isSafeInteger(value) && value >= 0;
   const delta = value => Number.isInteger(value) && Math.abs(value) <= 1600;
   return coordinate(args.x) && coordinate(args.y)
-    && (operation === 'click' || (delta(args.deltaY) && (args.deltaX === undefined || delta(args.deltaX))));
+    && (operation !== 'scroll' || (delta(args.deltaY) && (args.deltaX === undefined || delta(args.deltaX))));
 }
 
 /** Native MCP owns the session identity. The model supplies a browser command
@@ -421,11 +424,14 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
 
   signal?.throwIfAborted();
   const scope = visualStandaloneStorageScope({ origin, ...owner });
-  // The browser starts with an ordinary web policy. Full-profile persistence
-  // applies only to this isolated browser and supports sign-in redirects across
-  // sites. Its scope, policy and clock are host-owned, never tool arguments.
+  // Use the ordinary hidden browser and the existing file receiver. The caller
+  // can select a visible file control by frame and coordinates, but cannot
+  // supply a download URL, file path, MIME override or presentation flag.
+  // Setup still opens a visible window; ready saves that exact private profile
+  // before the next navigation starts hidden. None of these switches changes
+  // the scope or imports another browser's authentication.
   const result = await run({ origins: [origin], externalNavigation: true, profileAuthentication: true,
-    standaloneScope: scope, operation, args, signal });
+    presentation: 'hidden', attachmentDownloads: true, standaloneScope: scope, operation, args, signal });
   signal?.throwIfAborted();
   return visualMcpResult(result);
 }
@@ -473,9 +479,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       || Object.hasOwn(args, 'offset') && (!Number.isInteger(args.offset) || args.offset < 0 || args.offset > 100_000)))) return visualStatus('error', 'invalid_input');
   // A standalone scope already identifies one local MCP session and carries
   // no company/member or provider identity. Keep skill binding and storage
-  // derivation untouched; standalone commands cannot activate those features.
+  // derivation untouched. The generic file receiver is available, but its
+  // signed-provider extensions still require a provider identity.
   if (standaloneScope !== undefined && (!/^[0-9a-f]{64}$/u.test(standaloneScope)
-    || assistantBrowserSecrets || authentication || manualCompletion || attachmentDownloads || audioDownloads || fileUploads))
+    || assistantBrowserSecrets || authentication || manualCompletion || attachmentFilePolicy
+    || attachmentRedirectDomains.length || audioDownloads || fileUploads))
     return visualStatus('error', 'invalid_input');
   const binding = standaloneScope
     ? { scope: standaloneScope, bindingHash: hash(['standalone-browser/v1', standaloneScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS }

@@ -1953,8 +1953,12 @@ Exact legacy template bytes для распознавания при мигра�
   source directory. Runtime не предполагает совместное source tree.
 - [Standalone browser MCP](docs/visual-browser.md#standalone-browser) reuses
   the visual engine with a native chat/connection owner and its own encrypted
-  profile. Test ordinary catalogue/call dispatch, cross-owner isolation and
-  the real manual handoff. No skill selection or business Run for this tool.
+  profile. Ordinary work is headless. Visible setup uses the same profile and
+  stops before `ready` saves it. File downloads consume one fresh coordinate
+  frame and reuse the private receipt, without accepting a URL, destination
+  path or inline CSV. Test ordinary catalogue/call dispatch, cross-owner
+  isolation, real manual handoff, restored access and original file bytes.
+  No skill selection or business Run for this tool.
   Keep the public-page fallback in local MCP initialize instructions and
   verify its delivery in unified Codex within the existing context budget.
 - Caller browser continuation stays lazy inside `trelio-browser-session.mjs`;
