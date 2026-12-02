@@ -614,9 +614,14 @@ test('standalone headless browser restores its manual profile and delivers a fil
       return;
     }
     res.setHeader('Content-Type', 'text/html');
-    if (req.url === '/proof') {
-      seen.push(req.url);
+    if (req.url === '/proof') seen.push(req.url);
+    if (req.url === '/fixture-login') {
+      // Only the visible setup response establishes the synthetic login.
+      // Authentication inherited from the earlier headless page would not
+      // prove that this manual profile was saved and restored.
       res.setHeader('Set-Cookie', 'browser_fixture=kept; Path=/; HttpOnly');
+      res.end('<!doctype html><main>Fixture signed in</main>');
+      return;
     }
     if (req.url === '/restored') {
       restoredCookie = req.headers.cookie;
@@ -666,7 +671,7 @@ test('standalone headless browser restores its manual profile and delivers a fil
   assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).state, 'ready');
   assert.deepEqual(seen, ['/proof']);
   assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).reason, 'stale_frame');
-  assert.equal((await call('setup', { url: origin })).state, 'manual_input_required');
+  assert.equal((await call('setup', { url: origin + '/fixture-login' })).state, 'manual_input_required');
   const manual = await call('screenshot');
   assert.equal(manual.reason, 'manual_control_active');
   assert.equal(manual.image, undefined);

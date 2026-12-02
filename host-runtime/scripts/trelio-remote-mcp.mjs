@@ -4491,7 +4491,7 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Use the local Trelio browser directly. Navigate headless with args.url, wait if preparing, then screenshot. Use its fresh frameId for click, scroll, type-text, key or download-attachment at a visible file control. For manual sign-in use visible setup with args.url, show-login if needed, then ready after the user finishes. Status and close take no action arguments.",
+  description: "Navigate headless with args.url and wait if preparing. Screenshot supplies a fresh frameId for click, scroll, type-text, key or download-attachment on a file control. For sign-in use visible setup with args.url, show-login if needed, then ready when the user finishes.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
