@@ -59,10 +59,7 @@ export const ASSISTANT_RETIRED_OUTCOME_TOOLS = Object.freeze(['complete_assistan
 // the check: profile discovery and a past installation are not capabilities.
 export const ASSISTANT_RECONCILE_TASK_TOOLS = Object.freeze([
   ...ASSISTANT_RETIRED_TASK_TOOLS, 'get_assistant_status', 'get_assistant_operation_contract', 'get_agent_skill',
-  'prepare_assistant_workspace_read', 'get_assistant_owner_question', 'complete_assistant_pass',
-]);
-export const ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS = Object.freeze([
-  ...ASSISTANT_RECONCILE_TASK_TOOLS, 'use_assistant_browser',
+  'prepare_assistant_workspace_read', 'get_assistant_owner_question', 'complete_assistant_pass', 'use_assistant_browser',
 ]);
 export const ASSISTANT_BROWSER_READ_OPERATIONS = Object.freeze(['navigate','screenshot','status','close','scroll']);
 export const validateAssistantRetiredReconcile=value=>{
@@ -83,12 +80,15 @@ export const validateAssistantScheduledLink=(value,reconciliation)=>{
 };
 export const sameAssistantScheduledLink=(left,right)=>left?.dueAt===right?.dueAt
   &&left?.writerRetirementReceiptId===right?.writerRetirementReceiptId;
-export const assertAssistantReconcileTool=(name,args,scheduled=false)=>{
-  // The calendar browser can follow a visible link by coordinate. Under its
+export const assertAssistantReconcileTool=(name,args)=>{
+  // The read-only browser can follow a visible link by coordinate. Under its
   // native read-only grant the materializer maps click to link navigation,
   // never mouse input. Buttons, forms and the ordinary click path stay out.
-  if(scheduled&&name==='use_assistant_browser'
-    &&(ASSISTANT_BROWSER_READ_OPERATIONS.includes(args.command?.operation)||args.command?.operation==='click'))return;
+  if(name==='use_assistant_browser'){
+    if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(args.command?.operation)&&args.command?.operation!=='click')
+      fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
+    return;
+  }
   if(!ASSISTANT_RECONCILE_TASK_TOOLS.includes(name)
     ||name==='get_assistant_status'&&args.view!==undefined&&args.view!=='task'
     ||['prepare_assistant_workspace_read','prepare_assistant_workspace_run'].includes(name)&&
@@ -220,7 +220,7 @@ export const createAssistantTaskHook=({identity,client,store,readActivePass,lock
         ? {hookSpecificOutput:{hookEventName:'SessionStart',additionalContext:TRELIO_COMPACTION_RECOVERY_CONTEXT}} : {};
       if(event.hook_event_name!=='PreToolUse' || !/^[a-z][a-z0-9_]{0,159}$/u.test(toolName??'')) fail('ASSISTANT_HOOK_INVALID_INPUT');
       if(!event.tool_input || Object.getPrototypeOf(event.tool_input)!==Object.prototype) fail('ASSISTANT_HOOK_INVALID_INPUT');
-      if(pass.retiredReconcile)assertAssistantReconcileTool(toolName,event.tool_input,Boolean(pass.retiredScheduled));
+      if(pass.retiredReconcile)assertAssistantReconcileTool(toolName,event.tool_input);
       if(pass.retiredPass) {
         assertAssistantRetiredPassTool(pass.retiredPass,toolName,event.tool_input);
         if(record?.ended||record?.state&&Date.parse(record.state.expiresAt)<=now()) fail('ASSISTANT_PASS_REVIEW_REQUIRED');

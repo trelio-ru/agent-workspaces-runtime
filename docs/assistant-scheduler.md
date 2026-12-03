@@ -1077,12 +1077,14 @@ pinned reads. Ordinary task material and native completion still settle the pass
 
 ### Answer delivered after scheduled writer retirement
 
-The same restricted checkpoint profile also accepts an earlier ordinary
-owner mention. The inbox offers the existing wake event as a candidate.
-Native recovery verifies the canonical comment, current owner and recipient
-before returning its authoritative timestamp. Begin reserves that exact
-event and time as a separate slot. The existing journal keeps the event
-until its new pass settles, and the original calendar remains in place.
+An owner mention starts a restricted reread after the old writer releases
+its slot. The inbox offers the existing wake and native recovery verifies the
+canonical comment, current owner and recipient before reserving it. Use a
+checkpoint when the native reader admits its carry. Otherwise read from the
+accepted bookmark in the same chat using the signed read-only source commands
+and managed browser. Previously attempted external mutations retain their
+receipts. Completion of an early mention preserves the normal calendar slot,
+including when the reread runs past it.
 
 After ordinary ready events and scheduled work, the coordinator can admit an
 existing owner-answer notification for the same task. It verifies the complete

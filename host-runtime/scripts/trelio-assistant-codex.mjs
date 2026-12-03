@@ -16,7 +16,7 @@ import { ASSISTANT_WORKSPACE_DRAFT_TOOLS, ASSISTANT_WORKSPACE_ACCEPTED_TOOLS, AS
   validateAssistantWorkspaceCheckpoint, validateAssistantIntermediateDraft, validateAssistantRecoveredOutcomeEvidence,
   assistantWorkspaceCheckpointLocator, assistantRecoveredOutcomeCompletion,
   validateAssistantRetiredOutcomeEvidence, assistantRetiredOutcomeCompletion } from './trelio-assistant-inbox.mjs';
-import { ASSISTANT_RECONCILE_TASK_TOOLS, ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS, validateAssistantRetiredReconcile, ASSISTANT_RETIRED_TASK_READ_TOOLS, ASSISTANT_RETIRED_TASK_TOOLS, ASSISTANT_RETIRED_OUTCOME_TOOLS, validateAssistantRetiredPass } from './trelio-assistant-hook.mjs';
+import { ASSISTANT_RECONCILE_TASK_TOOLS, validateAssistantRetiredReconcile, ASSISTANT_RETIRED_TASK_READ_TOOLS, ASSISTANT_RETIRED_TASK_TOOLS, ASSISTANT_RETIRED_OUTCOME_TOOLS, validateAssistantRetiredPass } from './trelio-assistant-hook.mjs';
 import { ASSISTANT_PINNED_AUTHORITY_FILES, parseAssistantRunFileCommand, validateWorkspaceFileLocator } from './trelio-workspace-files.mjs';
 import { readAssistantHookComponentRequirement, verifyAssistantHookComponentIntegrity, assistantSkillGuideSelection, isAssistantSkillGuidePage, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
 import { parseAccountCommand, splitAccountArguments } from './trelio-skill-accounts.mjs';
@@ -58,8 +58,8 @@ export const assistantCodexExecutionArguments = () => ['app-server','--listen','
  * disabled; the sole permitted server must come from the verified assistant
  * plugin. A user server with the same name must never impersonate that plugin.
  * No config file, enabled setting or native hook trust is changed on disk. */
-const workspaceRecoveryTools=mode=>mode==='retired_calendar'?ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS
-  :mode==='retired_reconcile'?ASSISTANT_RECONCILE_TASK_TOOLS:mode==='retired_draft'?ASSISTANT_RETIRED_TASK_TOOLS:mode==='retired_read'?ASSISTANT_RETIRED_TASK_READ_TOOLS
+const workspaceRecoveryTools=mode=>mode==='retired_calendar'||mode==='retired_reconcile'?ASSISTANT_RECONCILE_TASK_TOOLS
+  :mode==='retired_draft'?ASSISTANT_RETIRED_TASK_TOOLS:mode==='retired_read'?ASSISTANT_RETIRED_TASK_READ_TOOLS
   :mode==='retired_outcome'?ASSISTANT_RETIRED_OUTCOME_TOOLS
   :mode==='recovered_outcome'?ASSISTANT_RECOVERED_OUTCOME_TOOLS:mode==='accepted'?ASSISTANT_WORKSPACE_ACCEPTED_TOOLS
   :mode==='named_archive'?ASSISTANT_NAMED_ARCHIVE_RECOVERY_TOOLS:ASSISTANT_WORKSPACE_DRAFT_TOOLS;
@@ -4438,8 +4438,12 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
     fail('ASSISTANT_CODEX_MODEL_UNAVAILABLE');
   await(options.readHookReadiness??readAssistantCodexHookReadiness)(cwd,preflight);
   const workflow=await(options.readWorkflow??readAssistantWorkflow)(options.environment??process.env);
-  const developerInstructions=options.retiredAnswerCheck?answeredTaskInstructions(workflow):workflow;
   const reconcile=options.retiredReconcile===undefined?null:validateAssistantRetiredReconcile(options.retiredReconcile);
+  // Keep the persisted turn marker and prompt stable for historical read-back.
+  // The trusted workflow can explicitly allow a new read of the same source
+  // without allowing repetition of an external mutation with unknown outcome.
+  const developerInstructions=reconcile&&options.scheduledMaterial===undefined?workflow+'\n\nFor this new check, you may reread the same source from the current accepted bookmark. Use an existing signed-in account in the read-only managed browser or a signed read-only skill. Save the verified result in the current task. A previous external write remains subject to its own read-back.'
+    :options.retiredAnswerCheck?answeredTaskInstructions(workflow):workflow;
   if(reconcile&&(options.retiredAnswerCheck||intakeContext!==undefined||!scope.scheduled||scope.workMode==='discussion'||scope.ownerQuestionIds?.length>1
     ||scope.sourceReferences||!options.startState))fail('ASSISTANT_CODEX_INVALID_INPUT');
   const text=reconcile?assistantReconciliationPrompt(deliveryId,scope,undefined,options.scheduledMaterial):assistantFreshPrompt(deliveryId,scope);

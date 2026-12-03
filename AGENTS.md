@@ -2536,15 +2536,16 @@ For a terminal reconciliation turn, re-read the protected pass by value and veri
 Resume that calendar check's own draft or accepted Run and preserve later edits to its WORK.
 Calendar work keeps its own native input, marker and scope header. Signed read-only
 commands check new source intervals with existing accounts. The old action stays fenced.
-  Calendar browser clicks resolve a visible same-origin link on the fresh native
+  Reconciliation browser clicks resolve a visible same-origin link on the fresh native
   frame and navigate without calling page input. Buttons, downloads and protected
   forms retain their ordinary authority requirements.
   The existing Gmail profile can open the official Google Chat entry point
-  for a restricted calendar read. Keep its saved browser identity, check the
+  for a restricted reread. Keep its saved browser identity, check the
   displayed account and retain same-origin links and the form/input fence.
   See the [calendar browser contract](docs/assistant-scheduler.md).
-An authenticated owner mention may wake the same restricted profile early.
-Use its native notification and separate time. Leave the normal calendar slot intact.
+An authenticated owner mention may wake the same restricted profile after writer
+release. Rereading uses the accepted bookmark when no checkpoint is carried.
+The early notification has its own receipt and preserves the calendar slot.
 After a stopped continuation, bind its last start, marker and stored turn under
 the exclusive native writer before retiring its lease. Keep its business fence.
 After another interrupted owner-answer, verify the closed pass, original

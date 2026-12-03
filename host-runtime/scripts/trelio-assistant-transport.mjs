@@ -3527,7 +3527,7 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
         reconcile=context.reconcile;
         if(reconcile!==null&&(!object(reconcile)||reconcile.eligible!==true
           ||Object.keys(reconcile).some(key=>!['eligible','previousReceiptId','notificationId','ownerQuestionId'].includes(key))
-          ||reconcile.notificationId!==input.notificationId||Boolean(reconcile.notificationId)!==Boolean(reconcile.ownerQuestionId)))
+          ||reconcile.notificationId!==input.notificationId||reconcile.ownerQuestionId&&!reconcile.notificationId))
           fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
         if(reconcile?.previousReceiptId!==undefined)id(reconcile.previousReceiptId);
         if(reconcile?.ownerQuestionId!==undefined)id(reconcile.ownerQuestionId);

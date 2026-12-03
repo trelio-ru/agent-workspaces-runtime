@@ -3017,9 +3017,12 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
     pendingReconciliationTasks(){
       return all(`SELECT w.delivery_id FROM assistant_retired_task_writers w
         JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
-        WHERE w.released=1 AND w.read_only_settlement_receipt_id IS NULL AND d.state='uncertain' AND (d.scheduled=1 OR EXISTS
-          (SELECT 1 FROM assistant_retired_answer_deliveries a WHERE a.delivery_id=d.delivery_id AND d.native_started=1 AND a.draft_basis_json IS NOT NULL)
-          OR (${ordinaryAnswerDelivery}))
+        WHERE w.released=1 AND w.read_only_settlement_receipt_id IS NULL AND d.state='uncertain'
+          AND (d.scheduled=1 OR EXISTS
+            (SELECT 1 FROM assistant_retired_answer_deliveries a WHERE a.delivery_id=d.delivery_id AND d.native_started=1 AND a.draft_basis_json IS NOT NULL)
+            OR (${ordinaryAnswerDelivery}) OR EXISTS (
+              SELECT 1 FROM assistant_inbox_events e WHERE e.source_key=d.source_key AND e.task_id=d.task_id
+                AND e.wake=1 AND e.processed=0 AND e.dispatched=0 AND e.owner_question_id IS NULL AND e.conversation_key IS NULL))
           AND NOT ${establishedAnswer} AND NOT EXISTS(SELECT 1 FROM assistant_reconciliation_deliveries h WHERE h.delivery_id=d.delivery_id)
         ORDER BY d.expires_at,w.delivery_id`).map(row=>this.readDelivery(row.delivery_id));
     },
@@ -3113,7 +3116,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       if(!released||successor.kind!=='task'||!successor.scheduled||successor.task_id!==original.task_id
         ||successor.source_key!==original.source_key||others.length||(link.notification_id===null?event:
           event?.event_id!==link.notification_id||event.conversation_key
-          ||(link.scheduled_material_json===null?!UUID.test(event.owner_question_id??''):event.owner_question_id!==null)))
+          ||event.owner_question_id!==null&&(link.scheduled_material_json!==null||!UUID.test(event.owner_question_id))))
         fail('ASSISTANT_INBOX_CONFLICT');
       const retiredReconcile={passId:receipt.passId,writerRetirementReceiptId:receipt.receiptId,expectedLeaseRevision:receipt.leaseRevision};
       const material=link.scheduled_material_json===null?null:JSON.parse(link.scheduled_material_json);
@@ -3126,7 +3129,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
             :!ordinaryAnswerSource(original.delivery_id)))
           fail('ASSISTANT_INBOX_CONFLICT');
         validateAssistantScheduledMaterial(material,receipt.assistantId);
-      }else if(!original.scheduled)fail('ASSISTANT_INBOX_CONFLICT');
+      }else if(!original.scheduled&&(!event||event.owner_question_id!==null))fail('ASSISTANT_INBOX_CONFLICT');
       return {retiredReconcile,...(material?{retiredScheduled:{...retiredReconcile,review:material.review},scheduledMaterial:material,
         carriesCheckpoint:link.carries_checkpoint===1}:{}),...(event?{notificationId:uuid(link.notification_id)}:{}),
         ...(link.previous_receipt_id?{previousReceiptId:uuid(link.previous_receipt_id)}:{})};
@@ -3172,8 +3175,9 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
     claimReconciliation(id,retirementId,previousReceiptId=null,ownerWake=null,scheduledMaterial=null){
       return transaction(()=>{
         const original=delivery(id), retired=readRetiredWriter(original);
+        const ownerMention=ownerWake!==null&&ownerWake.questionId===undefined;
         if(!retired?.released||retired.receipt.receiptId!==uuid(retirementId)||original.state!=='uncertain'
-          ||(!original.scheduled)!==Boolean(scheduledMaterial)||hasActiveDelivery()
+          ||original.scheduled&&scheduledMaterial||!original.scheduled&&!scheduledMaterial&&!ownerMention||hasActiveDelivery()
           ||get(`SELECT 1 FROM assistant_inbox_deliveries d WHERE d.delivery_id=? AND ${establishedAnswer}`,id))return null;
         if(scheduledMaterial){
           const source=this.readRetiredAnswer(id);
@@ -3204,7 +3208,9 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         const task=get("SELECT revision FROM assistant_inbox_tasks WHERE source_key=? AND task_id=? AND state='accepted'",original.source_key,original.task_id);
         if(!task||!get("SELECT 1 FROM assistant_inbox_sources WHERE source_key=? AND state='active'",original.source_key))return null;
         if(deferred&&scheduledMaterial&&!isDeepStrictEqual(JSON.parse(last.scheduled_material_json),scheduledMaterial))return null;
-        const wake=scheduledMaterial&&ownerWake
+        // A fresh mention need not carry the stopped Run. Keep this event
+        // separate from the historical answer and use its existing start edge.
+        const wake=ownerMention
           ?this.reconciliationMentionCandidates(id).find(event=>event.notificationId===ownerWake.notificationId)
           :this.reconciliationWake(id);
         if(!isDeepStrictEqual(wake??null,ownerWake))return null;
@@ -3442,7 +3448,14 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           // existing closed validator still rejects unexpected input.
           const scheduleCompletion=completion===null?null:Object.fromEntries(Object.entries(completion)
             .filter(([key])=>key!=='processedSourceReferences'));
-          const result = onDeliveryCompleted({ scope, taskId: row.task_id, deliveryId: id, receipt, completedAt: time(), scheduled: Boolean(row.scheduled), completion:scheduleCompletion });
+          // A reconciliation may use the scheduled execution profile while
+          // handling an owner wake. That delivery does not consume a cycle,
+          // even if its native completion arrives after the calendar time.
+          const ownerWake=row.scheduled&&get(`SELECT 1 FROM assistant_reconciliation_deliveries h
+            JOIN assistant_inbox_delivery_events de ON de.delivery_id=h.delivery_id
+            JOIN assistant_inbox_events e ON e.event_key=de.event_key AND e.event_id=h.notification_id
+            WHERE h.delivery_id=? AND e.owner_question_id IS NULL`,id);
+          const result = onDeliveryCompleted({ scope, taskId: row.task_id, deliveryId: id, receipt, completedAt: time(), scheduled: Boolean(row.scheduled)&&!ownerWake, completion:scheduleCompletion });
           if (result && typeof result.then === 'function') fail('ASSISTANT_INBOX_ASYNC_COMPLETION');
         }
         run("UPDATE assistant_inbox_deliveries SET state='complete',external_receipt=? WHERE delivery_id=?", receipt, id);

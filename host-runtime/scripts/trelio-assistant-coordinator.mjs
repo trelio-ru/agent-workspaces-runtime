@@ -2466,11 +2466,11 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       const source=candidate.scheduled?null:inbox.readRetiredAnswer(deliveryId);
       const ordinary=candidate.scheduled||source?null:inbox.ordinaryAnswerSource(deliveryId);
       const wake=inbox.reconciliationWake(deliveryId);
-      if(!candidate.scheduled&&(!(source?.localDraft||ordinary)||wake))continue;
       if(blockedCompanies.has(scope.companyId)||!plan)continue;
       const activeSchedule=plan.state==='active'&&Number.isSafeInteger(plan.nextRunAt);
       const due=activeSchedule&&plan.nextRunAt<=now();
       const mentions=activeSchedule&&!wake?inbox.reconciliationMentionCandidates(deliveryId):[];
+      if(!candidate.scheduled&&(wake||!source?.localDraft&&!ordinary&&!mentions.length))continue;
       // Settling old technical evidence is independent of the calendar. A
       // future timer stays where it is, and an ordinary wake can use the
       // released task slot without waiting for the next day.
@@ -2481,12 +2481,25 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       let job;
       try {
         let retained=null;
-        if(ordinary){
+        let selectedWake=wake,current;
+        const readContext=(event,material)=>client.readTaskRecoveryContext({...receipt,expectedLeaseRevision:receipt.leaseRevision,
+          writerRetirement:receipt,...(material?{scheduled:material.review}:{reconcile:true}),
+          ...(event?{notificationId:event.notificationId}:{})},signal);
+        // A genuine new owner request can start fresh reading after retirement.
+        // The native scheduler still owns the original effect and its place
+        // in history. A checkpoint only supplies material for an optional carry.
+        for(const mention of mentions){
+          const observed=await readContext(mention,null);
+          if(observed?.reconcile?.eligible!==true||observed.reconcile.notificationId!==mention.notificationId
+            ||observed.reconcile.ownerQuestionId!==undefined)continue;
+          selectedWake=mention;current=observed;break;
+        }
+        if(!current&&ordinary){
           const material=inbox.firstScheduledMaterial(deliveryId)??await observeOrdinaryCheckpoint(receipt,ordinary,signal);
           if(!material)continue;
           retained={...material,review:{...material.review,dueAt:plan.nextRunAt}};
         }
-        if(source){
+        if(!current&&source?.localDraft){
           retained=carried?.material??inbox.firstScheduledMaterial(deliveryId);
           if(!retained){
             const prior=source.request.review.pendingOwnerCheck;
@@ -2530,26 +2543,23 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
             }
           }
         }
-        const readContext=event=>client.readTaskRecoveryContext({...receipt,expectedLeaseRevision:receipt.leaseRevision,
-          writerRetirement:receipt,...(retained?{scheduled:retained.review}:{reconcile:true}),...(event?{notificationId:event.notificationId}:{})},signal);
-        let selectedWake=wake,current;
         // A genuine owner mention can wake this task without consuming its
         // calendar slot. It uses the same restricted checkpoint and native
         // writer grant. The backend, not the inbox, resolves the actor.
         if(retained)for(const mention of mentions){
-          const observed=await readContext(mention);
+          const observed=await readContext(mention,retained);
           if(observed?.scheduled?.eligible!==true)continue;
           selectedWake=mention;current=observed;
           retained={...retained,review:{...retained.review,dueAt:observed.scheduled.dueAt}};
           break;
         }
-        if(!selectedWake&&!due)continue;
-        current??=await readContext(selectedWake);
+        if(!selectedWake&&(!due||!candidate.scheduled&&!retained))continue;
+        current??=await readContext(selectedWake,retained);
         // An applicable owner decision, missing authority, or an unfinished
         // Workspace stays on its existing path. Never classify old provider
         // effects by parsing model prose or infer undo from the new read.
         const permission=retained?current?.scheduled:current?.reconcile;
-        if(permission?.eligible!==true||!retained&&(permission.notificationId!==wake?.notificationId||permission.ownerQuestionId!==wake?.questionId)
+        if(permission?.eligible!==true||!retained&&(permission.notificationId!==selectedWake?.notificationId||permission.ownerQuestionId!==selectedWake?.questionId)
           ||!retained&&(current.draftEvidence?.intermediateDraft||current.draftEvidence?.portableFinish))continue;
         if(retained)retained={...retained,baseHead:permission.baseHead};
         const cwd=await workspaceForTask(scopeFor(scope,taskId));

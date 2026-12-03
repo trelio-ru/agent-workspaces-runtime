@@ -9,7 +9,7 @@ import { createAssistantInbox, readAssistantScheduledSource, readAssistantWorksp
 import { createAssistantCoordinator } from '../host-runtime/scripts/trelio-assistant-coordinator.mjs';
 import { assistantTaskStorageDirectory, createAssistantDeviceClient, createAssistantHttp, createAssistantOutgoingConversationObserver } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownedRpc } from './fixtures/assistant-native-rpc.mjs';
-import { ASSISTANT_RECONCILE_TASK_TOOLS, ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS } from '../host-runtime/scripts/trelio-assistant-hook.mjs';
+import { ASSISTANT_RECONCILE_TASK_TOOLS } from '../host-runtime/scripts/trelio-assistant-hook.mjs';
 import { assistantInterruptedAcceptedWorkspace, assistantDeliveryMarker, assistantFreshPrompt, assistantWorkStateContext,
   runAssistantTurn, runAssistantCodexPass } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
 import { createAssistantRuntimeHost } from '../host-runtime/scripts/trelio-assistant-entry.mjs';
@@ -5803,11 +5803,12 @@ test(`a closed owner-answer writer releases the device while both task outcomes 
   }finally{await coordinator.close();}
 });
 
-for(const history of ['same','changed','interrupted calendar','early owner mention'])
+for(const history of ['same','changed','interrupted calendar','early owner mention','early repeat without task draft'])
 test(`a due slot carries a stopped ordinary owner answer only while its native checkpoint agrees (${history})`,async t=>{
   const changedHistory=history==='changed';
   const interruptedCalendar=history==='interrupted calendar';
-  const early=history==='early owner mention';
+  const repeatRead=history==='early repeat without task draft';
+  const early=history==='early owner mention'||repeatRead;
   const f=fixture(t),inbox=createAssistantInbox({database:f.database,now:f.options.now});
   const {client,native,passHost}=f.options;
   f.authority.workMode='task';
@@ -5851,6 +5852,12 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
   client.readBusinessOutcome=input=>input.deliveryId===deliveryId?{schemaVersion:1,state:'pending'}:readOutcome(input);
   client.readTaskRecoveryContext=async input=>{
     assert.deepEqual(input.writerRetirement,retirement);
+    if(repeatRead){
+      assert.equal(input.scheduled,undefined);
+      assert.equal(input.ordinaryDraft,undefined);
+      return input.reconcile&&allowEarly?{reconcile:{eligible:true,notificationId:earlyNotice}}
+        :{reconcile:null,materialBasis:basis,draftEvidence:null};
+    }
     if(input.scheduled){
       assert.deepEqual(input.scheduled,selected);
       assert.equal(input.notificationId,earlyNotice);
@@ -5881,17 +5888,21 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
     claims++;
     assert.notEqual(input.deliveryId,deliveryId);
     assert.equal(input.notificationId,earlyNotice);
-    assert.deepEqual(input.retiredScheduled,{...retiredReconcile,review:admittedReview});
-    return Object.assign(await begin(input),{retiredReconcile,retiredScheduled,startState:'created'});
+    assert.deepEqual(input.retiredScheduled,repeatRead?undefined:{...retiredReconcile,review:admittedReview});
+    return Object.assign(await begin(input),{retiredReconcile,retiredScheduled:repeatRead?undefined:retiredScheduled,startState:'created'});
   };
   native.run=async(input,options)=>{
     assert.equal(input.taskContext.scheduled,true);
     assert.equal(input.taskContext.ownerQuestionIds,undefined);
-    assert.equal(options.scheduledMaterial,early?'early_carry':'carry');
-    await options.beforeInvocation(options.signal);
+    assert.equal(options.scheduledMaterial,repeatRead?undefined:early?'early_carry':'carry');
+    await options.beforeInvocation?.(options.signal);
     starts++;
     options.startInvocation();
-    assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:admittedReview,baseHead,path:material.path,
+    if(repeatRead){
+      // The owner wake remains independent even when reading runs past the
+      // next normal cycle. The old delivery and its event remain unresolved.
+      f.advance(plan.nextRunAt-f.options.now()+1);
+    }else assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:admittedReview,baseHead,path:material.path,
       beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
     if(interruptedCalendar)throw Object.assign(new Error('calendar turn interrupted after native start'),
       {code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
@@ -5913,6 +5924,7 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
       assert.equal(claims,1);
       assert.equal(starts,1);
       assert.equal(inbox.readDelivery(deliveryId).state,'uncertain');
+      assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events WHERE event_id=?').get(notificationId).processed,0);
       assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events WHERE event_id=?').get(earlyNotice).processed,1);
       assert.equal(coordinator.status()[0].nextRunAt,plan.nextRunAt);
       return;
@@ -6076,7 +6088,7 @@ test(`the due calendar after a stopped owner answer uses its frozen file and lea
       readExecutionAvailability:async()=>true,readHookReadiness:async()=>{},readWorkflow:async()=>'Installed task workflow',
       spawnProcess:ownedRpc({threadId:input.threadId,cwd:input.cwd,onInput:()=>starts++,
         executionPolicy:(request,reply)=>{
-          if(request.method==='mcpServerStatus/list')reply.result.data[0].tools=Object.fromEntries(ASSISTANT_SCHEDULED_RECONCILE_TASK_TOOLS.map(name=>[name,{name}]));
+          if(request.method==='mcpServerStatus/list')reply.result.data[0].tools=Object.fromEntries(ASSISTANT_RECONCILE_TASK_TOOLS.map(name=>[name,{name}]));
           return reply;
         }})});
     if(ownReceipt)assert.throws(()=>readAssistantScheduledSource(f.database,f.activePass()));

@@ -1014,8 +1014,8 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   const admissionIsFresh=()=>{const elapsed=monotonic()-admissionStartedAt;
     return Number.isFinite(admissionStartedAt)&&Number.isFinite(elapsed)&&elapsed>=0&&elapsed<5000;};
   const ownerInputAllowed=pass.kind==='source_intake'&&ownerInputVersion===1&&grant?.ownerInputAllowed===true;
-  const scheduledRead=Boolean(pass.retiredScheduled);
-  const readOnly=pass.kind==='source_intake'||scheduledRead;
+  const reconcileRead=Boolean(pass.retiredReconcile);
+  const readOnly=pass.kind==='source_intake'||reconcileRead;
   const grantKeys=['assistantUserId','companyId','deviceId','expiresAt','kind','memberId','readOnly','runtimeSessionId','schemaVersion','scopeId'];
   if(ownerInputAllowed)grantKeys.push('ownerInputAllowed');
   if(!grant||Object.keys(grant).sort().join(',')!==grantKeys.sort().join(',')
@@ -1023,7 +1023,6 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     ||grant.deviceId!==identity.deviceId||grant.companyId!==pass.companyId||grant.scopeId!==pass.passId
     ||!uuid.test(grant.memberId??'')||!uuid.test(grant.runtimeSessionId??'')
     ||grant.runtimeSessionId!==args.runtimeSessionProof?.runtimeSessionId||grant.readOnly!==readOnly
-    ||pass.retiredReconcile&&!scheduledRead
     ||!Number.isFinite(Date.parse(grant.expiresAt))||!admissionIsFresh()||pass.intakeKind==='route_existing')failBrowser();
   if(Object.keys(args).some(key=>!['siteOrigin','command','taskPass','intakePass','runtimeSessionProof'].includes(key))
     ||!args.command||Object.keys(args.command).sort().join(',')!=='args,operation')failBrowser();
@@ -1033,7 +1032,7 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     ||JSON.stringify(await host.readActivePass())!==JSON.stringify(pass)
     ||!admissionIsFresh())failBrowser();
   const {operation,args:input}=args.command;
-  const linkNavigation=scheduledRead&&operation==='click';
+  const linkNavigation=reconcileRead&&operation==='click';
   if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(operation)&&!linkNavigation
     &&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
     throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
@@ -1043,14 +1042,14 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     if(site.origin!==args.siteOrigin||site.protocol!=='https:'||site.username||site.password)failBrowser();
     // Google moved Chat from mail.google.com/chat to its own host. Reuse
     // the already authorized Gmail profile when that is the selected site.
-    // The calendar carry may open only the public Chat entry point across
+    // The read-only review may open only the public Chat entry point across
     // that boundary. Links inside either document still follow its own
     // origin and the read-only profile cannot start sign-in or send input.
-    if(scheduledRead&&site.origin==='https://mail.google.com')standaloneChat='https://chat.google.com/';
+    if(reconcileRead&&site.origin==='https://mail.google.com')standaloneChat='https://chat.google.com/';
     if(operation==='navigate'){
       const target=new URL(input.url);
       if(target.protocol!=='https:'||target.username||target.password
-        ||scheduledRead&&target.origin!==site.origin&&target.href!==standaloneChat)failBrowser();
+        ||reconcileRead&&target.origin!==site.origin&&target.href!==standaloneChat)failBrowser();
     }
   }catch{failBrowser();}
   signal?.throwIfAborted();
@@ -1074,7 +1073,7 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   // A verified owner's browser input and task-only protected Secret fill
   // are independently admitted. Only a task pass binds Secret observations.
   const origins=standaloneChat?[site.origin,new URL(standaloneChat).origin]:[site.origin];
-  const visual=await (run??runVisualSession)({origins,externalNavigation:!scheduledRead,presentation:'hidden',
+  const visual=await (run??runVisualSession)({origins,externalNavigation:!reconcileRead,presentation:'hidden',
     // Reuse the public point schema. Only the trusted host chooses the
     // internal command, so no task argument can opt into ordinary input.
     ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),operation:linkNavigation?'follow-link':operation,args:input,env:environment});
@@ -3310,7 +3309,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       const draft=await readDraftRecovery(client.identity,host);
       if(draft?.retiredReconcile){
         const {assertAssistantReconcileTool}=await import('./trelio-assistant-hook.mjs');
-        assertAssistantReconcileTool(request.name,request.arguments,Boolean(draft.retiredScheduled));
+        assertAssistantReconcileTool(request.name,request.arguments);
         if(draft.workspaceId)await assertWorkspaceDraftRecoveryCall(request,draft);
       }else if(draft?.retiredPass){
         const {assertAssistantRetiredPassTool}=await import('./trelio-assistant-hook.mjs');

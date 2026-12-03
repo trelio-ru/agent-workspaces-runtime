@@ -237,7 +237,7 @@ test('managed browser binds owner input to negotiated native admission and keeps
  const save=()=>store.put({origin:identity.origin,kind:'runtime',id:pass.passId},{passId:pass.passId,threadId:pass.threadId,state:{runtimeSessionId,expiresAt:new Date(clock+3600000).toISOString()}});
  await save();
  const grant=()=>({schemaVersion:1,kind:'assistant_browser',companyId:pass.companyId,memberId,scopeId:pass.passId,runtimeSessionId,
-  assistantUserId:identity.assistantId,deviceId:identity.deviceId,readOnly:pass.kind==='source_intake'||Boolean(pass.retiredScheduled),
+  assistantUserId:identity.assistantId,deviceId:identity.deviceId,readOnly:pass.kind==='source_intake'||Boolean(pass.retiredReconcile),
   expiresAt:new Date(clock+5000).toISOString()});
  const invoke=(command,patch={},local={})=>materializeAssistantBrowser({identity,host,store,now:()=>clock,
   admissionStartedAt:monotonicClock,monotonic:()=>monotonicClock,
@@ -285,7 +285,9 @@ test('managed browser binds owner input to negotiated native admission and keeps
  pass={...ordinary,passId:randomUUID(),deliveryId:randomUUID(),
   retiredReconcile:{passId:ordinary.passId,writerRetirementReceiptId,expectedLeaseRevision:0}};
  await save();
- await assert.rejects(invoke({operation:'screenshot',args:{}}),/ADMISSION_CHANGED/);
+ await invoke({operation:'screenshot',args:{}});
+ assert.equal(selected.externalNavigation,false);
+ await assert.rejects(invoke(ownerCommands[1]),/READ_ONLY/);
  pass={...pass,retiredScheduled:{writerRetirementReceiptId,dueAt:clock-60000}};
  await invoke({operation:'navigate',args:{url:'https://example.test/article'}});
  assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,originalAccount);
@@ -299,7 +301,7 @@ test('managed browser binds owner input to negotiated native admission and keeps
  await assert.rejects(invoke({operation:'screenshot',args:{}},{readOnly:false}),/ADMISSION_CHANGED/);
  await assert.rejects(invoke({operation:'screenshot',args:{}},{ownerInputAllowed:true},{ownerInputVersion:1}),/ADMISSION_CHANGED/);
  await assert.rejects(invoke({operation:'navigate',args:{url:'https://elsewhere.test/'} }),/ADMISSION_CHANGED/);
- assert.equal(ran,10,'only same-origin read commands reached the worker');
+ assert.equal(ran,11,'only same-origin read commands reached the worker');
 
  const gmail='https://mail.google.com',chat='https://chat.google.com';
  const google=(command,patch={},worker)=>invoke(command,{},{
@@ -1708,10 +1710,11 @@ test('recovery context selects the original expired or retired pass without infe
   value={...value,recoveryContext:context};
   const questionId=randomUUID(),previousReceiptId=randomUUID();
   const baseSelector=expectedSelector,baseResponse=value;
-  for(const wake of [false,true]){
+  for(const wake of [null,'answer','mention']){
     const selection={...readRetired,reconcile:true,...(wake?{notificationId}:{})};
     expectedSelector={...baseSelector,reconcile:true,...(wake?{notificationId}:{})};
-    const admitted={eligible:true,previousReceiptId,...(wake?{notificationId,ownerQuestionId:questionId}:{})};
+    const admitted={eligible:true,previousReceiptId,...(wake?{notificationId}:{}),
+      ...(wake==='answer'?{ownerQuestionId:questionId}:{})};
     value={...baseResponse,recoveryContext:{...context,reconcile:admitted}};
     assert.deepEqual((await client.readTaskRecoveryContext(selection)).reconcile,admitted);
     value={...baseResponse,recoveryContext:{...context,reconcile:{...admitted,notificationId:randomUUID()}}};
