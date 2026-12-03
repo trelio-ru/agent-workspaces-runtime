@@ -1461,6 +1461,8 @@ publication tooling также остаются вне этого публичн
   provider credential code остаётся вне host. `account remove` требует signed
   erasure marker, точный provider receipt и CAS; foreign binding — explicit
   all-companies. Provider cleanup/locks/tombstones не заменяются host rm.
+  `--local-guest` требует signed visual opt-in, не читает личный каталог и
+  сохраняет отдельный guest scope даже при привязанных аккаунтах.
   Private `monitor` capture использует тот же materialized executor: bounded
   pipes/deadline, EOF, без inherited chat, setup/grants или нового admission.
   Explicit private exit DTO не переносится в Error/log и не принимает partial pipes.

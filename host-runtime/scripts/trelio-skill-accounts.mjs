@@ -246,17 +246,21 @@ function validateState(value) {
 export function splitAccountArguments(args) {
   requireThat(Array.isArray(args) && args.every(v => typeof v === 'string'), 'ACCOUNT_ARGUMENTS_INVALID');
   let accountId = null;
+  let guest = false;
   const providerArguments = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--local-account') {
-      requireThat(accountId === null && UUID.test(args[i + 1] || ''), 'ACCOUNT_SELECTOR_INVALID');
+      requireThat(!guest && accountId === null && UUID.test(args[i + 1] || ''), 'ACCOUNT_SELECTOR_INVALID');
       accountId = args[++i];
+    } else if (args[i] === '--local-guest') {
+      requireThat(!guest && accountId === null, 'ACCOUNT_SELECTOR_INVALID');
+      guest = true;
     } else {
-      requireThat(!args[i].startsWith('--local-account='), 'ACCOUNT_SELECTOR_INVALID');
+      requireThat(!/^--local-(?:account|guest)=/u.test(args[i]), 'ACCOUNT_SELECTOR_INVALID');
       providerArguments.push(args[i]);
     }
   }
-  return { accountId, providerArguments };
+  return { accountId, providerArguments, ...(guest ? { guest } : {}) };
 }
 
 /** All I/O uses the host's existing owner/ACL-checked primitives. A lock never

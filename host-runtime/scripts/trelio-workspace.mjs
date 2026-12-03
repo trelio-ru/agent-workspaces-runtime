@@ -11500,6 +11500,15 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   if (command?.operation === 'remove' && !supportsSkillAccountRemoval(artifact))
     throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
   const parsed = command ? null : splitAccountArguments(runtimeArguments);
+  const allowUnboundGuest = !profile && !executionContext.companyConnection
+    && supportsSkillVisualGuestProfile(artifact);
+  if (parsed?.guest) {
+    // The guest uses the same signed opt-in and membership-scoped browser as
+    // implicit guest selection. Skip account import and lookup entirely:
+    // this request must never receive a personal session, even if bound.
+    if (!allowUnboundGuest) throw new SkillAccountSelectionError('ACCOUNT_GUEST_UNAVAILABLE');
+    return { handled: false, account: null, runtimeArguments: parsed.providerArguments, visualGuestProfile: true };
+  }
   const scope = accountScope({ origin, skillId: artifact.skillId, companyId: executionContext.companyId,
     memberId: executionContext.localIdentity?.memberId,
     connectionId: executionContext.localIdentity?.connectionId ?? null });
@@ -11521,8 +11530,6 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
     && profile.interactiveLocal !== true && command?.operation === 'list';
   if (!taskInventory && !profile?.retiredReconcile)
     await catalogue.importOnce(assistant ? async () => [] : () => discover({ artifact, runtimeDirectory, executionContext }));
-  const allowUnboundGuest = !profile && !executionContext.companyConnection
-    && supportsSkillVisualGuestProfile(artifact);
   if (command?.operation === 'list') {
     // Managed identities retain their bound-only view and native setup route.
     // The ordinary device inventory describes choices, never authority to bind.

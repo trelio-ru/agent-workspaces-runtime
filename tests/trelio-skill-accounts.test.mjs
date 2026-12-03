@@ -347,6 +347,22 @@ test('signed guest browser opens with an empty binding and preserves the normal 
   assert.equal(accountEnvironment.TRELIO_SKILL_VISUAL_GUEST_PROFILE, undefined);
   assert.notEqual(visualSessionBinding(accountEnvironment).scope, guestBinding.scope);
   assert.throws(() => visualSessionBinding({ ...accountEnvironment, ...guestMarker }), /VISUAL_IDENTITY_INVALID/u);
+
+  // An explicit guest read never receives the account selected by default,
+  // and it has no dependency on the local account catalogue or legacy import.
+  const explicit = { ...base, catalogueDirectory: '',
+    runtimeArguments: [...runtimeArguments, '--local-guest'] };
+  assert.deepEqual(await prepareSkillAccount(explicit), guest);
+  await assert.rejects(prepareSkillAccount({ ...explicit, artifact: unmarked }), { code: 'ACCOUNT_GUEST_UNAVAILABLE' });
+  await assert.rejects(prepareSkillAccount({ ...explicit, executionContext: { ...executionContext, companyConnection: {} } }),
+    { code: 'ACCOUNT_GUEST_UNAVAILABLE' });
+  for (const selectors of [
+    ['--local-guest', '--local-guest'], ['--local-guest=true'],
+    ['--local-guest', '--local-account', id], ['--local-account', id, '--local-guest'],
+  ]) {
+    await assert.rejects(prepareSkillAccount({ ...explicit, runtimeArguments: [...runtimeArguments, ...selectors] }),
+      { code: 'ACCOUNT_SELECTOR_INVALID' });
+  }
 });
 
 test('account help is static and never imports, creates a catalogue or reads an existing path', async t => {

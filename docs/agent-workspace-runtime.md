@@ -4161,6 +4161,11 @@ UUID между списками без `bound=true` в source scope. Managed ta
 аргументы и provider selector до создания каталога и legacy import: справка и
 некорректный ввод не читают аккаунты, не создают каталоги/markers и не запускают
 provider. Live admission, scope и signature перед host dispatch сохраняются.
+Для подписанного opt-in visual guest profile явный `--local-guest` выбирает
+гостевую сессию текущей компании и пользователя даже при наличии привязок.
+Команда не читает каталог аккаунтов и не получает личную сессию. Селектор
+снимается до provider argv и взаимоисключается с `--local-account`.
+Managed profile, company connection и пакет без opt-in получают отказ.
 Неизвестная операция возвращает `ACCOUNT_OPERATION_INVALID`, неверные аргументы –
 `ACCOUNT_ARGUMENTS_INVALID`; только распознанная mutation требует
 `ACCOUNT_REVISION_REQUIRED` при отсутствующей/некорректной ревизии. Синтаксические
