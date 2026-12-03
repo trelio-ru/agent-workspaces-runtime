@@ -7388,6 +7388,15 @@ const nativeOAuthTimeoutDetails = error => (
     : {}
 );
 
+// Only these native methods are known skill reads. Project the message at
+// the response boundary so nested HTTP and outer deadlines both keep their
+// original cancellation, diagnostic evidence, and no-replay semantics.
+const skillReadTimeoutPayload = (error, nativeTool) =>
+  error instanceof TrelioCallTimeoutError && !error.idle
+    && (nativeTool === "list_agent_skills" || nativeTool === "get_agent_skill")
+    ? { ...error.toJSON(), message: `Trelio не завершил чтение навыков за ${error.timeoutMs / 1000} секунд.` }
+    : null;
+
 // Preserve known structural codes without exposing arbitrary backend payloads.
 // Serialization alone never authorizes replaying the original tool operation.
 const safeErrorPayload = (error) => {
@@ -7768,7 +7777,12 @@ export const handleLocalMcpMessage = async (
       };
     } catch (error) {
       const effectiveError = error;
-      const errorPayload = safeErrorPayload(effectiveError);
+      const { name, arguments: args } = message.params ?? {};
+      // Only the action route dispatches these native methods. Other routes
+      // may carry a nativeTool field while executing a different operation.
+      const actionTool = name === TRELIO_LOCAL_ACTION_TOOL.name
+        && args?.schemaVersion === 1 && args.route === "action" ? args.parameters?.nativeTool : undefined;
+      const errorPayload = skillReadTimeoutPayload(effectiveError, actionTool) ?? safeErrorPayload(effectiveError);
       // Preserve the App's response contract and report the exact local guard
       // outcome separately. Generic errors and provider code properties cannot
       // select this bucket.
@@ -10138,7 +10152,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       }
       const approvalTimeout = message.params?.name === CAPTCHA_APPROVAL_TOOL
         && error instanceof TrelioCallTimeoutError && error.timeoutMs === CAPTCHA_APPROVAL_BUDGET_MS;
-      const reason = approvalTimeout ? CAPTCHA_APPROVAL_TIMEOUT_MESSAGE
+      // diagnosticName also retains the resolved native method of a
+      // trelio_read execution, after the wrapper's input is validated.
+      const skillReadTimeout = isCodex ? skillReadTimeoutPayload(error, diagnosticName) : null;
+      const reason = skillReadTimeout ? skillReadTimeout.message
+        : approvalTimeout ? CAPTCHA_APPROVAL_TIMEOUT_MESSAGE
         : preparationTimeout ? preparationTimeout.message
         : pairing ? CODEX_PAIRING_REQUIRED_MESSAGE
         : authFailure(error) ? (code === authRequired
@@ -10148,7 +10166,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           || (error instanceof TrelioCallTimeoutError && error.timeoutMs === TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS) ? error.message
         : "Trelio не смог подготовить или завершить вызов. Для записи сначала проверьте состояние.";
       const details = { code, message: reason,
-        ...(approvalTimeout ? { details: error.toJSON().details } : {}),
+        ...(skillReadTimeout ? { details: skillReadTimeout.details }
+          : approvalTimeout ? { details: error.toJSON().details } : {}),
         ...(preparationTimeout ? { stage: "keychain_preparation" } : {}),
         ...pairing,
         ...nativeOAuthTimeoutDetails(error),

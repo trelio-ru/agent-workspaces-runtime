@@ -741,6 +741,44 @@ test("Codex uses one 140-second budget for exact native search and its recovery 
   }
 });
 
+test("Codex native skill reads report a read deadline for direct and recovery calls", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tools = ["list_agent_skills", "get_agent_skill"].map(name => ({
+    name, inputSchema: { type: "object" },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+    _meta: { "trelio/readRecovery": 1 },
+  }));
+  let started;
+  const handler = createCodexMcpHandler({ connect: () => ({
+    listTools: async (_signal, { toolNames } = {}) => toolNames ? tools.filter(tool => toolNames.includes(tool.name)) : tools,
+    call: async (name, _input, signal) => {
+      started.resolve({ name, signal });
+      return new Promise(() => {});
+    },
+  }), prepare: async ({ input }) => input });
+  await handler(frame("initialize"), { clientInfo });
+  await handler(frame("tools/list"), { clientInfo });
+
+  for (const [params, expectedTool] of [
+    [{ name: "list_agent_skills", arguments: { companySlug: "fixture" } }, "list_agent_skills"],
+    [{ name: "trelio_read", arguments: { name: "get_agent_skill", arguments: { companySlug: "fixture", skillId: "demo" } } }, "get_agent_skill"],
+  ]) {
+    started = Promise.withResolvers();
+    const pending = handler(frame("tools/call", params), { clientInfo });
+    const { name, signal } = await started.promise;
+    assert.equal(name, expectedTool);
+    t.mock.timers.tick(60_000);
+    const response = await pending;
+    assert.equal(response.result.isError, true);
+    assert.equal(signal.aborted, true);
+    assert.deepEqual(readResult(response), {
+      code: "TRELIO_CALL_TIMEOUT",
+      message: "Trelio не завершил чтение навыков за 60 секунд.",
+      details: { timeoutMs: 60_000, automaticRetry: false },
+    });
+  }
+});
+
 test("CAPTCHA approval has one 60-second deadline and requests handoff of the original tab", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const preparationStarted = Promise.withResolvers();

@@ -1860,6 +1860,9 @@ Exact legacy template bytes для распознавания при мигра�
 - Тайм-аут `request_user_approval` – 60 секунд от начала локального вызова.
   При тайм-ауте агент передаёт ту же вкладку пользователю без повтора запроса.
   [Контракт](docs/agent-workspace-runtime.md#call-time-budget).
+- Тайм-аут чтения `list_agent_skills` и `get_agent_skill` описывает чтение
+  в прямом MCP Codex и локальном action. Формулировка выбирается по exact методу
+  при выдаче ответа, сохраняя исходный срок, диагностику и запрет автоповтора.
 
 - Human Codex main и его immutable hook-компонент используют тот же verifier и
   retention по [контракту](docs/agent-workspace-runtime.md#human-codex-hook-component).

@@ -140,6 +140,13 @@ assistant сохраняет свой исходный deadline и право н
 записи. Exact read-back/CAS и immutable журнал загруженных частей используются
 перед повтором. Telemetry сохраняет bucket `REMOTE_MCP_TRELIO_TIMEOUT`.
 
+При тайм-ауте `list_agent_skills` и `get_agent_skill` ответ описывает
+задержку чтения навыков. Это относится к прямому MCP Codex, его
+`trelio_read` и локальному продолжению `continue_trelio_local_action/action`
+для этих методов. Код, срок и `automaticRetry=false` сохраняются.
+Для операций записи действует предупреждение о неизвестном результате
+и проверке состояния перед повтором.
+
 Для точного `continue_trelio_local_action/action` рантайм сохраняет фазу
 на момент дедлайна как дополнительный `kind=timeout`. По умолчанию это локальная
 работа (`local`), отдельно отмечаются подготовка bridge-сессии (`bridge`),

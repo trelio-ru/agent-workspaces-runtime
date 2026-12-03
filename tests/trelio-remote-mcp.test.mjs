@@ -119,6 +119,39 @@ test("ordinary MCP calls share one 60s budget and a timed-out stdio call does no
   } finally { await harness.close(); }
 });
 
+test("local skill reads report the deadline without the unknown-write warning", async () => {
+  for (const [nativeTool, expectedMessage] of [
+    ["list_agent_skills", /^Trelio не завершил чтение навыков за 60 секунд\.$/u],
+    ["get_agent_skill", /^Trelio не завершил чтение навыков за 60 секунд\.$/u],
+    ["update_task_title", /Результат записи может быть неизвестен/u],
+  ]) {
+    let attempts = 0;
+    const response = await handleLocalMcpMessageProduction({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "continue_trelio_local_action", arguments: {
+        schemaVersion: 1, route: "action",
+        parameters: { companySlug: "fixture", nativeTool, arguments: { companySlug: "fixture" } },
+      } },
+    }, {
+      toolCallBudgetMs: 30,
+      codexMcpRuntime: true,
+      // Exercise the common response boundary without requiring a live
+      // encrypted company, network connection or one-use admission proof.
+      callTool: async () => {
+        attempts++;
+        if (nativeTool === "get_agent_skill") throw new TrelioCallTimeoutError();
+        return new Promise(() => {});
+      },
+    });
+    const error = response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
+    assert.equal(response.result.isError, true);
+    assert.equal(error.code, "TRELIO_CALL_TIMEOUT");
+    assert.deepEqual(error.details, { timeoutMs: 60_000, automaticRetry: false });
+    assert.match(error.message, expectedMessage, nativeTool);
+    assert.equal(attempts, 1, nativeTool);
+  }
+});
+
 test("only the exact protected browser operation receives its own MCP time budget", async () => {
   for (const [name, args, expectedCode] of [
     ["continue_trelio_workspace_action", { operation: "secret_browser_fill" }, "READY"],
