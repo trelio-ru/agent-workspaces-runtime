@@ -14,15 +14,17 @@ export const HOST_RUNTIME_UPGRADE_REQUIRED_CODES = new Set([
   "AGENT_SKILL_RUNTIME_HOST_UPGRADE_REQUIRED",
 ]);
 
+// The standalone MCP and plugin profiles share these loader failures.
+// Existing action readers use the original codes and reasons.
 const FAILURES = {
   loaded_plugin_unavailable: ["TRELIO_PLUGIN_RESTART_REQUIRED", "restart_client",
-    "Файлы загруженной оболочки Trelio больше недоступны. Полностью перезапустите Codex/ChatGPT или Claude Code, чтобы загрузить установленный плагин."],
+    "Файлы загрузчика Trelio больше недоступны. Полностью перезапустите Codex/ChatGPT или Claude Code, чтобы заново загрузить рантайм."],
   shell_identity_unavailable: ["TRELIO_HOST_RUNTIME_RECOVERY_FAILED", "check_plugin_launch",
-    "Не задан точный каталог оболочки Trelio. Проверьте штатный запуск установленного плагина."],
+    "Не задан точный каталог загрузчика Trelio. Проверьте, как текущее подключение запускает рантайм."],
   loader_access_denied: ["TRELIO_HOST_RUNTIME_RECOVERY_FAILED", "check_local_permissions",
-    "Нет доступа к загрузчику Trelio. Проверьте права доступа; повторный вход и обновление плагина не устраняют этот отказ."],
+    "Нет доступа к загрузчику Trelio. Проверьте права доступа к его файлам."],
   loader_invalid: ["TRELIO_HOST_RUNTIME_RECOVERY_FAILED", "repair_plugin_installation",
-    "Загрузчик Trelio не является обычным файлом. Восстановите целостность установки через штатный менеджер плагинов."],
+    "Загрузчик Trelio не является обычным файлом. Восстановите загрузчик способом, которым подключён Trelio на этом компьютере."],
   loader_inspection_failed: ["TRELIO_HOST_RUNTIME_RECOVERY_FAILED", "check_local_files",
     "Не удалось проверить файлы загрузчика Trelio. Устраните локальную ошибку файловой системы."],
   update_transport_failed: ["TRELIO_HOST_RUNTIME_RECOVERY_FAILED", "retry_runtime_update",

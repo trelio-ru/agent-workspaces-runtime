@@ -345,7 +345,7 @@ const mirrorSearchIndexCache = new WeakMap();
 const mirrorDetailCache = new WeakMap();
 const execFileAsync = promisify(execFile);
 const WORKSPACE_BRIDGE_ENTRYPOINT = fileURLToPath(new URL("./trelio-workspace.mjs", import.meta.url));
-const WORKSPACE_BRIDGE_PLUGIN_DIRECTORY = path.dirname(path.dirname(WORKSPACE_BRIDGE_ENTRYPOINT));
+const WORKSPACE_BRIDGE_RUNTIME_DIRECTORY = path.dirname(path.dirname(WORKSPACE_BRIDGE_ENTRYPOINT));
 
 const cacheDecryptedMirror = (sessionKey, mirror) => {
   const entry = {
@@ -10596,9 +10596,9 @@ export const buildWorkspaceBridgeProcessArguments = (origin, argumentsList) => {
 const assertWorkspaceBridgeFilesAvailable = async () => {
   let available;
   try {
-    const plugin = await fs.stat(WORKSPACE_BRIDGE_PLUGIN_DIRECTORY);
+    const runtimeDirectory = await fs.stat(WORKSPACE_BRIDGE_RUNTIME_DIRECTORY);
     const entrypoint = await fs.stat(WORKSPACE_BRIDGE_ENTRYPOINT);
-    available = plugin.isDirectory() && entrypoint.isFile();
+    available = runtimeDirectory.isDirectory() && entrypoint.isFile();
   } catch (error) {
     // Only missing paths prove that this loaded version is no longer usable.
     // Permissions and other filesystem failures must keep their own meaning.
@@ -10606,9 +10606,11 @@ const assertWorkspaceBridgeFilesAvailable = async () => {
     available = false;
   }
   if (!available) {
+    // Both the standalone MCP and installed plugins use these runtime files.
+    // Keep the recovery code for existing hosts while describing the shared failure.
     throw new TrelioLocalContextError(
       "TRELIO_PLUGIN_RESTART_REQUIRED",
-      "The loaded Trelio plugin files are no longer available. Fully restart Codex or Claude Code to load the installed plugin, then retry the action.",
+      "The loaded Trelio runtime files are no longer available. Fully restart Codex or Claude Code to reload the runtime, then retry the action.",
       { requiredAction: "restart_client", reason: "loaded_plugin_unavailable" },
     );
   }
@@ -10637,7 +10639,7 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
         ...(options.onProgress && { env: { ...environment,
           ...(options.multiToolSkillOwner && { TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner }),
           TRELIO_BRIDGE_TRANSFER_PROGRESS: "1" } }),
-        cwd: options.cwd ?? WORKSPACE_BRIDGE_PLUGIN_DIRECTORY,
+        cwd: options.cwd ?? WORKSPACE_BRIDGE_RUNTIME_DIRECTORY,
       },
     );
   } catch (error) {

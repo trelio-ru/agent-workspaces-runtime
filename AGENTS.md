@@ -1942,6 +1942,8 @@ Exact legacy template bytes для распознавания при мигра�
   При сбое старта используйте `diagnosticCommand` из установщика. Terminal doctor
   сверяет настройки того же профиля локально через signed loader. На Windows
   привязка загрузчика использует native realpath обеих сторон, включая junction.
+  Общие ошибки файлов загрузчика и рантайма сохраняют recovery ABI и описывают
+  отказ для действующего подключения.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Legacy hooks и assistant

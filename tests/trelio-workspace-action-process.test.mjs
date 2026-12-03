@@ -363,6 +363,7 @@ for (const removal of ["plugin", "plugin_replaced_by_file", "entrypoint", "entry
     const outcome = await fixture.run({ removal });
     assert.equal(outcome.error?.code, "TRELIO_PLUGIN_RESTART_REQUIRED");
     assert.match(outcome.error.message, /restart.*Codex.*Claude Code/iu);
+    assert.match(outcome.error.message, /reload the runtime/u);
     assert.deepEqual(outcome.error.details, {
       requiredAction: "restart_client", reason: "loaded_plugin_unavailable",
     });
@@ -539,6 +540,7 @@ test("Workspace bridge preserves runtime recovery through the subprocess boundar
   const fixture = await createFixture(t);
   const outcome = await fixture.run({ runtimeRecoveryFailure: true });
   assert.equal(outcome.error.code, "TRELIO_PLUGIN_RESTART_REQUIRED");
+  assert.match(outcome.error.message, /заново загрузить рантайм/u);
   assert.deepEqual(outcome.error.details, {
     reason: "loaded_plugin_unavailable", requiredAction: "restart_client",
     originalCode: "AGENT_WORKSPACE_HOST_RUNTIME_UPGRADE_REQUIRED",
