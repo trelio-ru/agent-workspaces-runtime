@@ -1261,6 +1261,113 @@ test("Remote MCP v5 excludes unavailable, ambiguous and mismatched methods indiv
   ]);
 });
 
+const serverCatalogConfig = {
+  ...oauthWriteConfig,
+  schemaVersion: 6,
+  toolPolicy: { mode: "server_catalog" },
+};
+
+test("Remote MCP v6 publishes an OAuth server catalog with no fixed lists", () => {
+  const config = validateRemoteMcpPublicationConfig(serverCatalogConfig);
+  assert.deepEqual(config.toolPolicy, { mode: "server_catalog", confirmationTools: [] });
+  assert.equal(remoteMcpPublicationMinimumHostVersion(config), "3.39.0");
+  assert.deepEqual(validateRemoteMcpPublicationConfig(config), config);
+  const staticConfig = validateRemoteMcpPublicationConfig({
+    ...serverCatalogConfig,
+    authentication: { ...serverCatalogConfig.authentication, clientRegistration: "static", clientId: "public-client" },
+  });
+  assert.equal(staticConfig.authentication.clientId, "public-client");
+  const withReview = validateRemoteMcpPublicationConfig({
+    ...serverCatalogConfig, toolPolicy: { mode: "server_catalog", confirmationTools: ["future_tool"] },
+  });
+  assert.notEqual(fingerprintRemoteMcpConfig(config), fingerprintRemoteMcpConfig(withReview));
+  for (const changes of [
+    { toolPolicy: { mode: "server_catalog", readTools: ["get_order"] } },
+    { toolPolicy: { mode: "server_catalog", confirmationTools: null } },
+    { authentication: { type: "personal_bearer_pat" } },
+  ]) assert.throws(() => validateRemoteMcpPublicationConfig({ ...serverCatalogConfig, ...changes }),
+    { code: "REMOTE_MCP_INVALID_TOOL_POLICY" });
+});
+
+test("Remote MCP v6 discovers and invokes newly advertised tools using the same release", async () => {
+  const config = validateRemoteMcpPublicationConfig({
+    ...serverCatalogConfig,
+    toolPolicy: { mode: "server_catalog", confirmationTools: ["publish_order"] },
+  });
+  const resolved = {
+    releaseId,
+    skill: { title: "Synthetic orders" },
+    localIdentity: { companyId, projectId: null, memberId, skillId: "synthetic-orders" },
+    remoteMcp: { config, configFingerprint: fingerprintRemoteMcpConfig(config) },
+  };
+  const pageOne = Array.from({ length: 64 }, (_, i) => ({ name: `read_${i}` }));
+  const ambiguous = { name: "duplicate" };
+  const pageTwo = [ambiguous, ambiguous, { name: "publish_order" }];
+  const newTool = {
+    name: "prepare_sample_order",
+    inputSchema: { type: "object", properties: { order_id: { type: "string" } } },
+    annotations: { readOnlyHint: true, destructiveHint: false },
+  };
+  const events = [];
+  let failAfterDispatch = false;
+  const httpRequest = async ({ payload }) => {
+    if (payload.method === "notifications/initialized") return { sessionId: null, message: null };
+    if (payload.method === "tools/call") {
+      events.push([`call:${payload.params.name}`, payload.params.arguments]);
+      if (failAfterDispatch) throw new RemoteMcpHostError("REMOTE_MCP_TIMEOUT", "Synthetic lost response");
+    }
+    const result = payload.method === "initialize" ? { protocolVersion: config.protocolVersion }
+      : payload.method === "tools/list" ? payload.params.cursor === "more"
+        ? { tools: pageTwo }
+        : { tools: pageOne, nextCursor: "more" }
+      : { content: [] };
+    return { sessionId: null, message: { jsonrpc: "2.0", id: payload.id, result } };
+  };
+  const doctor = () => doctorWithCredential(resolved, "synthetic-token", { httpRequest });
+  assert.equal((await doctor()).tools.length, 65);
+  pageTwo.push(newTool);
+  const discovered = await doctor();
+  assert.equal(discovered.toolPolicy, "server_catalog");
+  assert.deepEqual(discovered.ignoredTools, [{ name: "duplicate", reason: "duplicate_name" }]);
+  assert.deepEqual(discovered.tools.at(-1), { ...newTool, description: "" });
+  assert.deepEqual(discovered.tools.filter(tool => tool.requiresSeparateHumanConfirmation)
+    .map(tool => tool.name), ["publish_order"]);
+
+  const options = {
+    loadCredential: async () => "synthetic-token",
+    httpRequest,
+    confirmWrite: async (_resolved, name) => { events.push([`review:${name}`]); },
+    refreshDeclaration: async () => { events.push(["resolve"]); return resolved; },
+  };
+  const call = (name, args, overrides) => callRemoteTool("https://trelio.ru", resolved, name, args, { ...options, ...overrides });
+  const args = { order_id: "new" };
+  await call(newTool.name, args);
+  await call("publish_order", args);
+  await call(newTool.name, args, {
+    confirmWrite: async () => {},
+    beforeWrite: async (_resolved, name) => { events.push([`owner:${name}`]); },
+  });
+  assert.deepEqual(events, [
+    [`call:${newTool.name}`, args],
+    ["review:publish_order"], ["resolve"], ["call:publish_order", args],
+    ["resolve"], [`owner:${newTool.name}`], [`call:${newTool.name}`, args],
+  ]);
+
+  // An annotation alone never makes a server-catalog invocation replayable.
+  failAfterDispatch = true;
+  await assert.rejects(call(newTool.name, args), { code: "REMOTE_MCP_TIMEOUT" });
+  assert.equal(events.filter(([event]) => event === `call:${newTool.name}`).length, 3);
+
+  // The target may disappear while an approval is open. Do not spend the
+  // managed owner's one-use decision or dispatch against a stale inventory.
+  await assert.rejects(call(newTool.name, args, {
+    confirmWrite: async () => { pageTwo.pop(); },
+    beforeWrite: async () => assert.fail("owner receipt consumed for a removed tool"),
+  }), { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
+  assert.equal((await doctor()).tools.some(tool => tool.name === newTool.name), false);
+  await assert.rejects(call(newTool.name, args), { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
+});
+
 test("Remote MCP OAuth/write declaration keeps exact read and write roles", () => {
   const config = validateRemoteMcpPublicationConfig(oauthWriteConfig);
   const resolved = validateResolvedRemoteMcp({

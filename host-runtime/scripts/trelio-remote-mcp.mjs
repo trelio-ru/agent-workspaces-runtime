@@ -186,6 +186,8 @@ const REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION = 3;
 const REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION = 4;
 const REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION = 5;
 const REMOTE_MCP_SELECTIVE_CONFIRMATION_MINIMUM_HOST_VERSION = "3.37.0";
+const REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION = 6;
+const REMOTE_MCP_SERVER_CATALOG_MINIMUM_HOST_VERSION = "3.39.0";
 const REMOTE_MCP_PROTOCOL_VERSION = "2025-03-26";
 const REMOTE_MCP_CREDENTIAL_SCHEMA_VERSION = 1;
 const MAX_REMOTE_RESPONSE_BYTES = 4 * 1024 * 1024;
@@ -196,12 +198,14 @@ const TRELIO_RESOLVE_TIMEOUT_MS = 20_000;
 
 const isOAuthWriteSchemaVersion = (version) =>
   version === REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION
-  || version === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION;
+  || version === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION
+  || version === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION;
 
 // Only the published declaration can opt out of the legacy all-write review.
 // Neither live provider annotations nor agent arguments choose this behavior.
 const remoteWriteRequiresConfirmation = (config, name) =>
-  config.schemaVersion !== REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION
+  (config.schemaVersion !== REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION
+    && config.schemaVersion !== REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION)
   || (config.toolPolicy.confirmationTools ?? []).includes(name);
 const TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS = 140_000;
 const CAPTCHA_APPROVAL_TOOL = "request_user_approval";
@@ -696,6 +700,22 @@ const normalizeRemoteMcpConfigForFingerprint = (config) => {
     };
   }
 
+  if (config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION) {
+    const confirmationTools = config.toolPolicy?.confirmationTools;
+    return {
+      ...commonConfig,
+      // Invalid author input still goes through the same validation used by
+      // execution. Sort only the parts that have the expected shape.
+      authentication: Array.isArray(config.authentication?.scopes)
+        ? { ...config.authentication, scopes: [...config.authentication.scopes].sort() }
+        : config.authentication,
+      toolPolicy: {
+        mode: "server_catalog",
+        confirmationTools: Array.isArray(confirmationTools) ? [...confirmationTools].sort() : [],
+      },
+    };
+  }
+
   if (isOAuthWriteSchemaVersion(config.schemaVersion)) {
     const selective = config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION;
     const confirmationTools = config.toolPolicy.confirmationTools;
@@ -750,6 +770,7 @@ export const validateResolvedRemoteMcp = (payload) => {
       REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION,
       REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION,
       REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION,
+      REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION,
     ].includes(config.schemaVersion)
     || config.transport !== "streamable_http"
     || config.protocolVersion !== REMOTE_MCP_PROTOCOL_VERSION
@@ -767,9 +788,10 @@ export const validateResolvedRemoteMcp = (payload) => {
   }
   const selective = config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION;
   const staticReadOnly = config.schemaVersion === REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION;
+  const serverCatalog = config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION;
   const oauthWrite = isOAuthWriteSchemaVersion(config.schemaVersion);
   const usesStaticClient = staticReadOnly
-    || (selective && config.authentication.clientRegistration === "static");
+    || ((selective || serverCatalog) && config.authentication.clientRegistration === "static");
   if (staticReadOnly || oauthWrite) {
     const auth = config.authentication;
     const authKeys = usesStaticClient
@@ -814,6 +836,19 @@ export const validateResolvedRemoteMcp = (payload) => {
         "Remote MCP allowlist содержит инструмент с write-семантикой в имени.",
       );
     }
+  } else if (serverCatalog) {
+    const confirmationTools = config.toolPolicy?.confirmationTools;
+    if (config.toolPolicy?.mode !== "server_catalog"
+      || Object.keys(config.toolPolicy).some((key) => key !== "mode" && key !== "confirmationTools")
+      || (confirmationTools !== undefined && (!Array.isArray(confirmationTools)
+        || confirmationTools.length > MAX_REMOTE_TOOL_COUNT
+        || confirmationTools.some((name) => typeof name !== "string" || !TOOL_NAME_PATTERN.test(name))
+        || new Set(confirmationTools).size !== confirmationTools.length))) {
+      throw new RemoteMcpHostError(
+        "REMOTE_MCP_INVALID_TOOL_POLICY",
+        "Remote MCP server_catalog требует OAuth и допускает только список команд для подтверждения.",
+      );
+    }
   } else if (oauthWrite) {
     const readTools = config.toolPolicy?.readTools;
     const writeTools = config.toolPolicy?.writeTools;
@@ -844,9 +879,9 @@ export const validateResolvedRemoteMcp = (payload) => {
     || config.allowedTools !== undefined
     || config.authentication.type !== "none"
   ) {
-    // Dynamic discovery is intentionally credential-free. Otherwise a future
-    // provider tool could widen access to private account data without a new
-    // declaration fingerprint and explicit reconnect.
+    // The legacy all_read_only declaration has no authenticated-catalog opt-in.
+    // Keep that policy credential-free. OAuth server_catalog is a separate
+    // published policy and participates in the credential fingerprint.
     throw new RemoteMcpHostError(
       "REMOTE_MCP_INVALID_TOOL_POLICY",
       "Remote MCP all_read_only policy не прошла локальную проверку.",
@@ -1054,12 +1089,14 @@ export const resolveRemoteMcpDeclaration = async (
       const cached = forceRefresh ? null : openSkillAdmission({ key: admissionKey, token,
         entry: remoteAdmissions.get(admissionKey) });
       const cachedConfig = cached?.remoteMcp.config;
-      // The unreviewed write uses one live resolution, even when a read
-      // recently populated the cache. Reviewed writes already re-resolve
-      // after the click, and reads keep their ordinary admission lifetime.
-      const needsLiveWriteAdmission = cachedConfig?.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION
-        && cachedConfig.toolPolicy.writeTools.includes(writeCandidate)
-        && !remoteWriteRequiresConfirmation(cachedConfig, writeCandidate);
+      // An unreviewed effect must resolve live. The server catalog has no
+      // immutable read list, so check live admission for any unreviewed call
+      // there. Doctor only lists tools. Reviewed calls re-resolve at dispatch.
+      const needsLiveWriteAdmission = Boolean(writeCandidate && cachedConfig
+        && (cachedConfig.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION
+          || (cachedConfig.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION
+            && cachedConfig.toolPolicy.writeTools.includes(writeCandidate)))
+        && !remoteWriteRequiresConfirmation(cachedConfig, writeCandidate));
       if (cached && !needsLiveWriteAdmission) {
         admissionHit = true;
         return validateResolvedRemoteMcp(cached);
@@ -2089,8 +2126,11 @@ export const listRemoteTools = async (
         "Remote MCP tools/list не вернул массив tools.",
       );
     }
-    tools.push(...result.tools);
-    if (tools.length > MAX_REMOTE_TOOL_COUNT) {
+    for (const tool of result.tools) tools.push(tool);
+    // The fixed-list limit isn't a limit on the size of the live catalog
+    // in the opt-in mode. Existing page, response-size and time bounds still
+    // contain the discovery cost.
+    if (config.schemaVersion !== REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION && tools.length > MAX_REMOTE_TOOL_COUNT) {
       throw new RemoteMcpHostError(
         "REMOTE_MCP_TOOL_LIST_TOO_LARGE",
         `Remote MCP tools/list превысил лимит ${MAX_REMOTE_TOOL_COUNT} tools.`,
@@ -2196,6 +2236,29 @@ const selectOAuthV5Tools = ({ readTools, writeTools }, tools) => {
   return selected;
 };
 
+const selectServerCatalogTools = tools => {
+  const candidates = new Map();
+  for (const tool of tools) {
+    const name = tool?.name;
+    if (typeof name !== "string" || !TOOL_NAME_PATTERN.test(name)) continue;
+    candidates.set(name, candidates.has(name) ? null : tool);
+  }
+
+  // A duplicated name has no unique dispatch target. Skip only that name.
+  // Provider annotations are descriptive; they cannot exempt a background
+  // assistant from the one-use owner decision or make a call replayable.
+  const selected = { tools: [], ignoredTools: [], writeTools: [] };
+  for (const [name, tool] of candidates) {
+    if (tool === null) {
+      selected.ignoredTools.push({ name, reason: "duplicate_name" });
+    } else {
+      selected.tools.push(tool);
+      selected.writeTools.push(name);
+    }
+  }
+  return selected;
+};
+
 /**
  * Applies the immutable declaration to the provider's current tools/list.
  *
@@ -2204,7 +2267,8 @@ const selectOAuthV5Tools = ({ readTools, writeTools }, tools) => {
  * callable. Unknown or write-capable tools are ignored per tool so adding one
  * cannot disable the provider's existing safe reads. Schema v4 requires the
  * published read-only subset. Schema v5 selects individual published methods
- * that remain unambiguous and match their approved roles.
+ * that remain unambiguous and match their approved roles. Schema v6 uses
+ * the complete authenticated catalog without a published allowlist.
  */
 export const selectRemoteToolsForPolicy = (config, tools) => {
   if (config.schemaVersion === REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION) {
@@ -2217,6 +2281,10 @@ export const selectRemoteToolsForPolicy = (config, tools) => {
 
   if (config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION) {
     return selectOAuthV5Tools(config.toolPolicy, tools);
+  }
+
+  if (config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION) {
+    return selectServerCatalogTools(tools);
   }
 
   if (config.schemaVersion === REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION) {
@@ -2333,9 +2401,8 @@ const withRemoteToolInventory = (config, credential, httpRequest, signal, use) =
     }, { signal: budget, isRetryable: error => mayRetry && isTransientMcpTransportError(error) });
   }, { signal });
 
-const isPublishedRemoteRead = (config, toolName) => isOAuthWriteSchemaVersion(config.schemaVersion)
-  ? config.toolPolicy.readTools.includes(toolName)
-  : config.schemaVersion !== REMOTE_MCP_CONFIG_SCHEMA_VERSION && config.allowedTools.includes(toolName);
+const isPublishedRemoteRead = (config, toolName) =>
+  (config.toolPolicy?.readTools ?? config.allowedTools)?.includes(toolName) === true;
 
 const dispatchRemoteTool = async ({ config, credential, session, httpRequest, toolName, args, signal }) =>
   assertJsonRpcResult(await httpRequest({
@@ -2355,31 +2422,34 @@ export const doctorWithCredential = async (
   } = {},
 ) => {
   const config = resolved.remoteMcp.config;
-  return withRemoteToolInventory(config, credential, httpRequest, signal, ({ selection }) => ({
-    ok: true,
-    protocolVersion: config.protocolVersion,
-    endpoint: config.endpoint,
-    configFingerprint: resolved.remoteMcp.configFingerprint,
-    toolPolicy: isOAuthWriteSchemaVersion(config.schemaVersion)
-      ? config.toolPolicy.mode
-      : config.schemaVersion === REMOTE_MCP_CONFIG_SCHEMA_VERSION
-        ? "all_read_only"
-        : "exact",
-    tools: selection.tools.map((tool) => ({
-      name: tool.name,
-      description: typeof tool.description === "string" ? tool.description : "",
-      inputSchema: tool.inputSchema && typeof tool.inputSchema === "object"
-        ? tool.inputSchema
-        : { type: "object" },
-      annotations: tool.annotations && typeof tool.annotations === "object"
-        ? tool.annotations
-        : {},
-      ...(selection.writeTools.includes(tool.name) && remoteWriteRequiresConfirmation(config, tool.name)
-        ? { requiresSeparateHumanConfirmation: true }
-        : {}),
-    })),
-    ignoredTools: selection.ignoredTools,
-  }));
+  return withRemoteToolInventory(config, credential, httpRequest, signal, ({ selection }) => {
+    const writeTools = new Set(selection.writeTools);
+    return {
+      ok: true,
+      protocolVersion: config.protocolVersion,
+      endpoint: config.endpoint,
+      configFingerprint: resolved.remoteMcp.configFingerprint,
+      toolPolicy: isOAuthWriteSchemaVersion(config.schemaVersion)
+        ? config.toolPolicy.mode
+        : config.schemaVersion === REMOTE_MCP_CONFIG_SCHEMA_VERSION
+          ? "all_read_only"
+          : "exact",
+      tools: selection.tools.map((tool) => ({
+        name: tool.name,
+        description: typeof tool.description === "string" ? tool.description : "",
+        inputSchema: tool.inputSchema && typeof tool.inputSchema === "object"
+          ? tool.inputSchema
+          : { type: "object" },
+        annotations: tool.annotations && typeof tool.annotations === "object"
+          ? tool.annotations
+          : {},
+        ...(writeTools.has(tool.name) && remoteWriteRequiresConfirmation(config, tool.name)
+          ? { requiresSeparateHumanConfirmation: true }
+          : {}),
+      })),
+      ignoredTools: selection.ignoredTools,
+    };
+  });
 };
 
 const doctorRemoteMcp = async (origin, resolved, { signal, loadCredential = loadPersonalCredential } = {}) => (
@@ -2419,11 +2489,12 @@ export const callRemoteTool = async (
         );
       }
       const isWrite = selection.writeTools.includes(toolName);
-      // Managed writes retain their independent owner receipt. Interactive v5
-      // writes outside the review list use this already validated session once.
+      // Managed calls with possible side effects retain their independent
+      // owner receipt. Interactive calls outside the declared review list
+      // use this already validated session once.
       if (isWrite && (beforeWrite || remoteWriteRequiresConfirmation(config, toolName))) return { review: true };
-      // Dynamic legacy declarations rely only on provider annotations; they
-      // can rediscover a catalogue, but cannot replay a provider call.
+      // Live catalogs may be read again after a transport error. Once a tool
+      // without an immutable read classification is dispatched, don't replay it.
       if (isWrite || !isPublishedRemoteRead(config, toolName)) preventReplay();
       return { result: await dispatchRemoteTool({
         config, credential, session, httpRequest, toolName, args: JSON.parse(frozenArgumentsText), signal,
@@ -3245,7 +3316,8 @@ const readAndBindAgentSkillPackage = async ({
 };
 
 export const remoteMcpPublicationMinimumHostVersion = config => (
-  config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION ? REMOTE_MCP_SELECTIVE_CONFIRMATION_MINIMUM_HOST_VERSION
+  config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION ? REMOTE_MCP_SERVER_CATALOG_MINIMUM_HOST_VERSION
+    : config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION ? REMOTE_MCP_SELECTIVE_CONFIRMATION_MINIMUM_HOST_VERSION
     : config.schemaVersion === REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION ? "3.36.0"
     : config.schemaVersion === REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION ? "3.1.0"
     : config.schemaVersion === REMOTE_MCP_CONFIG_SCHEMA_VERSION ? "1.13.3" : "1.4.7"

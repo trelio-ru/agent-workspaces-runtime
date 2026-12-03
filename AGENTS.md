@@ -2278,6 +2278,9 @@ Exact legacy template bytes для распознавания при мигра�
   Отдельное подтверждение определяется `confirmationTools` (по умолчанию `[]`).
   После него хост заново проверяет допуск выбранной команды перед вызовом.
   Управляемый ассистент использует отдельное решение владельца для записи.
+  Remote MCP v6 выбирает весь живой OAuth-каталог вместо fixed allowlist.
+  Provider annotations не разрешают replay и не заменяют решение владельца
+  фонового ассистента. Интерактивные подтверждения задаёт издатель.
   See [Remote MCP](docs/agent-skills-and-secrets.md#remote-mcp).
   OAuth refresh joins only the SAME canonical vault-account/declaration promise
   and native cross-process transaction, including company/skill/device namespace;
