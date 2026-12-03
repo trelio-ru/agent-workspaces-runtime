@@ -382,7 +382,7 @@ const USE_MACOS_KEYCHAIN = process.platform === "darwin"
 export const workspaceBridgeClientProfile = (environment = process.env) => {
   const value = environment.TRELIO_WORKSPACE_CLIENT_PROFILE;
   if (value === undefined) return null;
-  if (!["kimi-work", "multitool", "mimo-desktop"].includes(value)) throw new Error("TRELIO_WORKSPACE_CLIENT_PROFILE_INVALID");
+  if (!["kimi-work", "multitool", "mimo-desktop", "generic"].includes(value)) throw new Error("TRELIO_WORKSPACE_CLIENT_PROFILE_INVALID");
   return value;
 };
 const WORKSPACE_CLIENT_PROFILE = workspaceBridgeClientProfile();

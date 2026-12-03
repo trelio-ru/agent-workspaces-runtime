@@ -7,6 +7,7 @@
 Устанавливаемый плагин находится в отдельном репозитории
 [`trelio-ru/agent-workspaces`](https://github.com/trelio-ru/agent-workspaces).
 Для Codex доступна [прямая регистрация MCP без плагина](docs/agent-workspace-runtime.md#codex-standalone-mcp).
+Для сторонних клиентов доступна [регистрация обоих MCP-серверов по stdio](docs/agent-workspace-runtime.md#generic-stdio-mcp).
 Подписанный content-addressed runtime загружается одним и тем же проверяющим
 загрузчиком на обоих маршрутах.
 

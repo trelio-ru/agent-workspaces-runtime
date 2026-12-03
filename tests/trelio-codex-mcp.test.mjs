@@ -1777,7 +1777,7 @@ test("the native OAuth tool tells agents whether to retry, wait for a new consen
 });
 
 test("desktop OAuth leaves approvals, Apps and exact Claude hook proof with the original tool", async () => {
-  for (const nativeClient of ["claude-code", "cursor", "antigravity"]) {
+  for (const nativeClient of ["claude-code", "cursor", "antigravity", "generic"]) {
     const forwarded = [];
     const tool = { name: "get_task", description: "Approved PreToolUse hook", _meta: { ui: { resourceUri: "ui://fixture" } } };
     const admissionFailure = { isError: true, structuredContent: { code: "TRELIO_RUNTIME_HOOK_REQUIRED", reason: "missing" } };

@@ -75,6 +75,13 @@ const desktopOAuthProfiles = Object.freeze({
     name: "Trelio – Cursor Desktop",
     authRequired: "TRELIO_CURSOR_AUTH_REQUIRED",
   }),
+  generic: Object.freeze({
+    // The shared profile uses the ordinary OAuth registration and does not
+    // inherit the runtime-policy exemptions of a pre-registered client.
+    id: null,
+    name: "Trelio – локальный MCP",
+    authRequired: "TRELIO_GENERIC_AUTH_REQUIRED",
+  }),
   antigravity: Object.freeze({
     id: "trelio_antigravity_local_agent_workspaces_v1",
     name: "Trelio – Antigravity",
@@ -85,4 +92,7 @@ const desktopOAuthProfiles = Object.freeze({
 export const getDesktopOAuthProfile = client => Object.hasOwn(desktopOAuthProfiles, client)
   ? desktopOAuthProfiles[client] : null;
 export const isDesktopOAuthInvocation = args =>
-  args.length === 2 && args[0] === "--desktop-oauth" && Boolean(getDesktopOAuthProfile(args[1]));
+  args.length === 2 && args[0] === "--desktop-oauth" && Boolean(getDesktopOAuthProfile(args[1])?.id);
+
+export const isGenericMcpInvocation = args =>
+  args.length === 2 && args[0] === "--generic" && ["remote", "local"].includes(args[1]);

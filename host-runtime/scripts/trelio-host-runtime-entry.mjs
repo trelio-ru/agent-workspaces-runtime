@@ -12,7 +12,7 @@ import { startMirrorCacheMaintenance } from "./trelio-mirror-retention.mjs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDesktopOAuthInvocation, requireTrelioComponentVersions } from "./trelio-component-versions.mjs";
+import { isDesktopOAuthInvocation, isGenericMcpInvocation, requireTrelioComponentVersions } from "./trelio-component-versions.mjs";
 import { isDirectModuleInvocation } from "./trelio-local-path.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
 import { RUNTIME_HOOK_START_TIME_ENV, resolveRuntimeHookStartedAt } from "./trelio-runtime-session-limits.mjs";
@@ -46,8 +46,9 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
     && ["remote", "local"].includes(argumentsAfterMode[1]);
   const multiToolProfile = mode === "mcp" && argumentsAfterMode.length === 1
     && argumentsAfterMode[0] === "--multitool";
+  const genericProfile = mode === "mcp" && isGenericMcpInvocation(argumentsAfterMode);
   if (mode === "mcp" && argumentsAfterMode.length && !kimiProfile && !mimoProfile && !multiToolProfile && !codexProfile
-    && !isDesktopOAuthInvocation(argumentsAfterMode)) {
+    && !genericProfile && !isDesktopOAuthInvocation(argumentsAfterMode)) {
     throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED");
   }
 
@@ -72,7 +73,7 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
 
   return {
     mode,
-    ...(kimiProfile ? { profile: "kimi-work" } : mimoProfile ? { profile: "mimo-desktop" } : multiToolProfile ? { profile: "multitool" } : {}),
+    ...(kimiProfile ? { profile: "kimi-work" } : mimoProfile ? { profile: "mimo-desktop" } : multiToolProfile ? { profile: "multitool" } : genericProfile ? { profile: "generic" } : {}),
     entrypointPath: path.join(SCRIPT_DIRECTORY, entrypointName),
     arguments: argumentsAfterMode,
   };
@@ -126,6 +127,11 @@ export const runHostRuntime = async ({
   }
   const childEnvironment = { ...environment };
   delete childEnvironment.TRELIO_HOST_RUNTIME_BRIDGE_CWD;
+  if (invocation.profile === "generic") {
+    // Both halves of this connection must see the same local namespace.
+    // The signed entry selects it before the child reads any credentials.
+    childEnvironment.TRELIO_WORKSPACE_CLIENT_PROFILE = "generic";
+  }
   if (isHook) {
     // This process also spends time importing runtime modules before spawning
     // the hook. Start at its Node bootstrap, rather than granting the child a

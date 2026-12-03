@@ -69,6 +69,7 @@ import {
   getDesktopOAuthProfile,
   getHostRuntimeVersion,
   isDesktopOAuthInvocation,
+  isGenericMcpInvocation,
 } from "./trelio-component-versions.mjs";
 
 import {
@@ -9784,7 +9785,7 @@ const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Trelio checks the model and reasoning
 // Codex receives these workflows even when no Marketplace skill directory is
 // installed. Effective rules, tool-specific approvals and the bridge remain
 // authoritative. Inline only the missing workflow, never another tool schema.
-const CODEX_CONTEXT_REVIEW = "Before final after substantive Trelio work, including external research without a Run, use exact effective or pinned rules. Compare new facts, decisions and deliverables with accepted context under its own ACL. Respect manual/capture/maintain. If there is authorized new context, choose the exact readable destination and finish its Run through verified acceptance; inspect the accepted result before claiming it saved. Report a real blocker if the destination or authorization cannot be established. No empty Runs or audit files. Pure setup and maintainer work do not require a business Run.";
+const WORKSPACE_CONTEXT_REVIEW = "Before final after substantive Trelio work, including external research without a Run, use exact effective or pinned rules. Compare new facts, decisions and deliverables with accepted context under its own ACL. Respect manual/capture/maintain. If there is authorized new context, choose the exact readable destination and finish its Run through verified acceptance; inspect the accepted result before claiming it saved. Report a real blocker if the destination or authorization cannot be established. No empty Runs or audit files. Pure setup and maintainer work do not require a business Run.";
 const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_connection and follow its presentationCheck. After the user's update in a presented wizard, call check_codex_connection_presentation({}) for the card's result. If unconfirmed, use diagnose_trelio_installation with intent=folder_onboarding and the exact selected persistent folder; review and execute the plan, then intent=onboarding for registration and browser confirmation. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
 
 const codexInstructions = (upstream, unified) => {
@@ -9807,7 +9808,7 @@ const codexInstructions = (upstream, unified) => {
     .replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
     .replace(`Перед итогом работы/внешнего поиска без Run выполни ${reviewReference} по effective rules.\n\n`, "")
     .replace(" See the selected skill and external-services.md.", " Follow the selected skill's exact signed instructions and declared route.");
-  return [remoteInstructions, CODEX_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
+  return [remoteInstructions, WORKSPACE_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
 };
 
 const readNativeRuntimeAdmissionError = result => {
@@ -9848,11 +9849,22 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const desktopProfile = getDesktopOAuthProfile(nativeClient);
   if (!isCodex && !desktopProfile) throw new Error("TRELIO_NATIVE_CLIENT_INVALID");
   const isClaude = nativeClient === "claude-code";
+  const isGeneric = nativeClient === "generic";
   const authRequired = desktopProfile?.authRequired ?? "TRELIO_CODEX_AUTH_REQUIRED";
   const authFailure = error => [authRequired, "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(error?.code);
-  const instructions = upstream => isCodex ? codexInstructions(upstream, unified)
-    : "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. "
-      + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "");
+  const instructions = upstream => {
+    if (isCodex) return codexInstructions(upstream, unified);
+    const remoteInstructions = upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "");
+    const login = "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. ";
+    if (!isGeneric) return login + remoteInstructions;
+    return login + "This client uses ordinary company policy without a verified model. "
+      + "Never supply runtimeSessionProof. Execute exact bridge actions on trelio-remote-skills. "
+      + "When pairing is required, approve the exact request with approve_agent_workspace_bridge_pairing and retry the original local action. "
+      + "Read every file in authorityReadPlan in order through EOF before opening Workspace files. "
+      + WORKSPACE_CONTEXT_REVIEW + " "
+      + remoteInstructions.replaceAll("trelio-workspace-worker/references/workspace-context-review.md",
+        "the context review in these instructions");
+  };
   let connection;
   let toolsByName = null;
   let catalogGeneration = 0;
@@ -10348,6 +10360,31 @@ const runDesktopOAuthStdioHost = nativeClient => runStdioHost({
   runtimeArguments: ["--desktop-oauth", nativeClient],
 });
 
+const runGenericMcpStdioHost = lane => {
+  if (workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE !== "generic") {
+    throw new Error("TRELIO_GENERIC_PROFILE_REQUIRED");
+  }
+  return runStdioHost({
+    origin: DEFAULT_ORIGIN,
+    // A client name from initialize is descriptive on this route. Do not
+    // enable Codex-only local session binding from a caller-authored name.
+    handleMessage: lane === "remote" ? createDesktopOAuthMcpHandler("generic")
+      : async (message, context) => {
+        const response = await handleLocalMcpMessage(message, { ...context, clientInfo: null });
+        if (message?.method === "initialize" && response?.result?.instructions) {
+          response.result.instructions = response.result.instructions
+            .replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
+            .replace("Перед итогом работы/внешнего поиска без Run выполни trelio-workspace-worker/references/workspace-context-review.md по effective rules.",
+              WORKSPACE_CONTEXT_REVIEW);
+        }
+        return response;
+      },
+    migrateClientConfiguration: async () => null,
+    preservePlugin: () => null,
+    runtimeArguments: ["--generic", lane],
+  });
+};
+
 export const runMultiToolStdioHost = (options = {}) => {
   if (workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE !== "multitool") {
     throw new Error("TRELIO_MULTITOOL_PROFILE_REQUIRED");
@@ -10369,9 +10406,10 @@ if (isDirectModuleInvocation(import.meta.url)) {
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "remote" ? runKimiStdioHost
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost
       : args.length === 2 && args[0] === "--mimo-desktop" && ["remote", "local"].includes(args[1]) ? () => runMimoDesktopStdioHost({ lane: args[1] })
-        : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
-          : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost
-          : async () => { throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED"); };
+        : isGenericMcpInvocation(args) ? () => runGenericMcpStdioHost(args[1])
+          : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
+            : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost
+              : async () => { throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED"); };
   Promise.resolve().then(() => start()).catch((error) => {
     process.stderr.write(`Remote MCP host failed: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

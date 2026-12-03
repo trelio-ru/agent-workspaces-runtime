@@ -189,12 +189,18 @@ for (const { nativeClient, clientId } of [
   { nativeClient: "claude-code", clientId: "trelio_agent_workspaces_v1" },
   { nativeClient: "cursor", clientId: "trelio_cursor_local_agent_workspaces_v1" },
   { nativeClient: "antigravity", clientId: "trelio_antigravity_local_agent_workspaces_v1" },
+  { nativeClient: "generic", clientId: "synthetic-dynamic-client" },
 ]) {
   test(`${nativeClient} connects through the real S256/state/loopback OAuth engine and its own vault cell`, async () => {
-    let credential, authorize, exchange, writes = 0, dcrCalls = 0;
+    let credential, authorize, exchange, registered, writes = 0, dcrCalls = 0;
     const httpJson = async (url, options = {}) => {
       if (url.includes(".well-known")) return { body: metadata };
-      if (url === metadata.registration_endpoint) { dcrCalls++; throw new Error("fixed profile must not use DCR"); }
+      if (url === metadata.registration_endpoint) {
+        dcrCalls++;
+        assert.equal(nativeClient, "generic", "a fixed profile must not use DCR");
+        registered = JSON.parse(options.body);
+        return { body: { client_id: clientId, token_endpoint_auth_method: "none", redirect_uris: registered.redirect_uris } };
+      }
       assert.equal(url, metadata.token_endpoint);
       exchange = new URLSearchParams(options.body);
       return { body: { access_token: `synthetic-${nativeClient}-oauth`, token_type: "Bearer", expires_in: 3600,
@@ -221,7 +227,7 @@ for (const { nativeClient, clientId } of [
             : payload.method === "tools/list" ? { tools: [{ name: "list_companies", inputSchema: { type: "object" } }] }
               : { content: [{ type: "text", text: "synthetic company catalogue" }] } } };
       } });
-    const desktop = ["claude-code", "cursor", "antigravity"].includes(nativeClient);
+    const desktop = ["claude-code", "cursor", "antigravity", "generic"].includes(nativeClient);
     const handler = desktop ? createDesktopOAuthMcpHandler(nativeClient, { connect: () => connection })
       : createKimiMcpHandler({ connection, nativeClient, multiTool: nativeClient === "multitool" });
     if (desktop) {
@@ -241,7 +247,9 @@ for (const { nativeClient, clientId } of [
       const read = await handler(call("list_companies"), { signal: signal() });
       assert.equal(read.result.content[0].text, "synthetic company catalogue");
     }
-    assert.equal(dcrCalls, 0); assert.equal(writes, 1);
+    assert.equal(dcrCalls, nativeClient === "generic" ? 1 : 0);
+    if (nativeClient === "generic") assert.deepEqual(registered.redirect_uris, [authorize.searchParams.get("redirect_uri")]);
+    assert.equal(writes, 1);
     assert.equal(exchange.get("client_id"), clientId);
     assert.equal(exchange.get("resource"), `${origin}/mcp`);
     assert.equal(exchange.get("redirect_uri"), authorize.searchParams.get("redirect_uri"));
@@ -251,7 +259,7 @@ for (const { nativeClient, clientId } of [
     const resolved = { remoteMcp: { configFingerprint: "synthetic" } };
     const account = remoteMcpOAuthSessionAccount(origin, resolved, "native", nativeClient);
     for (const otherClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "deepseek-harness",
-      "claude-code", "cursor", "antigravity"].filter(client => client !== nativeClient)) {
+      "claude-code", "cursor", "antigravity", "generic"].filter(client => client !== nativeClient)) {
       assert.notEqual(account, remoteMcpOAuthSessionAccount(origin, resolved, "native", otherClient));
     }
   });

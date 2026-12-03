@@ -66,6 +66,27 @@ test("desktop OAuth startup accepts only the three assigned native selectors", (
   }
 });
 
+test("generic remote and local MCP use one isolated namespace at the signed entry", async () => {
+  for (const lane of ["remote", "local"]) {
+    const rawArguments = ["mcp", "--generic", lane];
+    assert.equal(resolveHostRuntimeInvocation(rawArguments).profile, "generic");
+    await runHostRuntime({ rawArguments, environment: {
+      TRELIO_PLUGIN_VERSION: "3.3.2", TRELIO_HOST_RUNTIME_VERSION: "3.31.4",
+      TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work",
+    }, spawnProcess: (_command, args, { env }) => {
+      assert.deepEqual(args.slice(1), ["--generic", lane]);
+      assert.equal(env.TRELIO_WORKSPACE_CLIENT_PROFILE, "generic");
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 0));
+      return child;
+    } });
+  }
+  for (const args of [["--generic"], ["--generic", "codex"], ["--generic", "remote", "other"],
+    ["--desktop-oauth", "generic"]]) {
+    assert.throws(() => resolveHostRuntimeInvocation(["mcp", ...args]), /TRELIO_MCP_ARGUMENTS_UNSUPPORTED/u);
+  }
+});
+
 test("assistant bridge profile selects its own entrypoint and rejects unknown commands before spawn", () => {
   for (const command of ["mcp", "hook", "request", "background", "background-install", "background-status", "background-start", "background-remove"]) {
     const invocation = resolveHostRuntimeInvocation(["bridge", "assistant", command]);
