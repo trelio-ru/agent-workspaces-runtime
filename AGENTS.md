@@ -2528,6 +2528,10 @@ commands check new source intervals with existing accounts. The old action stays
   Calendar browser clicks resolve a visible same-origin link on the fresh native
   frame and navigate without calling page input. Buttons, downloads and protected
   forms retain their ordinary authority requirements.
+  The existing Gmail profile can open the official Google Chat entry point
+  for a restricted calendar read. Keep its saved browser identity, check the
+  displayed account and retain same-origin links and the form/input fence.
+  See the [calendar browser contract](docs/assistant-scheduler.md).
 An authenticated owner mention may wake the same restricted profile early.
 Use its native notification and separate time. Leave the normal calendar slot intact.
 After a stopped continuation, bind its last start, marker and stored turn under

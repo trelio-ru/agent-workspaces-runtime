@@ -1038,11 +1038,19 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     &&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
     throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
   let site;
+  let standaloneChat;
   try {site=new URL(args.siteOrigin);
     if(site.origin!==args.siteOrigin||site.protocol!=='https:'||site.username||site.password)failBrowser();
+    // Google moved Chat from mail.google.com/chat to its own host. Reuse
+    // the already authorized Gmail profile when that is the selected site.
+    // The calendar carry may open only the public Chat entry point across
+    // that boundary. Links inside either document still follow its own
+    // origin and the read-only profile cannot start sign-in or send input.
+    if(scheduledRead&&site.origin==='https://mail.google.com')standaloneChat='https://chat.google.com/';
     if(operation==='navigate'){
       const target=new URL(input.url);
-      if(target.protocol!=='https:'||target.username||target.password||scheduledRead&&target.origin!==site.origin)failBrowser();
+      if(target.protocol!=='https:'||target.username||target.password
+        ||scheduledRead&&target.origin!==site.origin&&target.href!==standaloneChat)failBrowser();
     }
   }catch{failBrowser();}
   signal?.throwIfAborted();
@@ -1065,11 +1073,17 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   // policy, never a model flag or a fallback from another live presentation.
   // A verified owner's browser input and task-only protected Secret fill
   // are independently admitted. Only a task pass binds Secret observations.
-  const visual=await (run??runVisualSession)({origins:[site.origin],externalNavigation:!scheduledRead,presentation:'hidden',
+  const origins=standaloneChat?[site.origin,new URL(standaloneChat).origin]:[site.origin];
+  const visual=await (run??runVisualSession)({origins,externalNavigation:!scheduledRead,presentation:'hidden',
     // Reuse the public point schema. Only the trusted host chooses the
     // internal command, so no task argument can opt into ordinary input.
     ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),operation:linkNavigation?'follow-link':operation,args:input,env:environment});
   const viewed=visualMcpResult(visual);
+  if(standaloneChat&&visual.reason==='navigation_frame_unavailable'){
+    const metadata=JSON.parse(viewed.content[0].text);
+    viewed.content[0].text=JSON.stringify({...metadata,
+      instruction:`For Google Chat, navigate to ${standaloneChat} with the same siteOrigin (${site.origin}) to reuse this profile. Verify the signed-in account before reading. Stop if the site asks to sign in.`});
+  }
   if(!grant.readOnly&&(visual.state==='ready'||visual.reason==='protected_password_ready')&&visual.sessionId&&visual.frameId){
     // Only the exact managed observation can supply the form origin. Keep
     // URL path/query and hashes off the model-facing visual result. Missing

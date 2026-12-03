@@ -300,6 +300,30 @@ test('managed browser binds owner input to negotiated native admission and keeps
  await assert.rejects(invoke({operation:'screenshot',args:{}},{ownerInputAllowed:true},{ownerInputVersion:1}),/ADMISSION_CHANGED/);
  await assert.rejects(invoke({operation:'navigate',args:{url:'https://elsewhere.test/'} }),/ADMISSION_CHANGED/);
  assert.equal(ran,10,'only same-origin read commands reached the worker');
+
+ const gmail='https://mail.google.com',chat='https://chat.google.com';
+ const google=(command,patch={},worker)=>invoke(command,{},{
+  arguments:{siteOrigin:gmail,command,runtimeSessionProof:{runtimeSessionId},...patch},
+  ...(worker?{run:worker}:{}),
+ });
+ await google({operation:'status',args:{}});
+ const gmailAccount=selected.env.TRELIO_SKILL_ACCOUNT_JSON;
+ await google({operation:'navigate',args:{url:chat+'/'}});
+ assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,gmailAccount,'standalone Chat restores the original Gmail profile');
+ assert.deepEqual(selected.origins,[gmail,chat]);
+ assert.equal(selected.externalNavigation,false);
+ assert.equal(selected.assistantBrowserSecrets,undefined);
+ for(const url of [chat+'/room/synthetic',chat+'/?authuser=1','https://accounts.google.com/','https://chat.google.com.example.test/'])
+  await assert.rejects(google({operation:'navigate',args:{url}}),/ADMISSION_CHANGED/);
+ await assert.rejects(google({operation:'navigate',args:{url:gmail+'/'}},{siteOrigin:chat}),/ADMISSION_CHANGED/);
+ await assert.rejects(google(ownerCommands[1]),/READ_ONLY/);
+ const iframeRefusal=await google(ownerCommands[0],{},async value=>{
+  assert.equal(value.operation,'follow-link');
+  return visualStatus('error','navigation_frame_unavailable');
+ });
+ const guidance=JSON.parse(iframeRefusal.content[0].text);
+ assert.equal(guidance.reason,'navigation_frame_unavailable');
+ assert.match(guidance.instruction,/https:\/\/chat\.google\.com\/.*https:\/\/mail\.google\.com/);
 });
 
 test('prepared reply device wire is structural, closed and never retries an unknown outcome',async()=>{

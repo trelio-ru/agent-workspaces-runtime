@@ -183,6 +183,13 @@ handing the URL to the model. Distinct refusals identify an unavailable
 embedded frame, a missing anchor, a download link or a foreign destination.
 These reasons carry no frame or destination details. Ordinary browser input
 and Secret fill require ordinary task authority.
+When Google Chat is embedded in an inaccessible Gmail frame, navigate to
+`https://chat.google.com/` with the original `siteOrigin=https://mail.google.com`
+to restore the existing Google session in the official standalone client.
+Check the account displayed by Chat before reading. The direct cross-origin
+command accepts only the Chat entry point. The browser guards subsequent
+documents on the two exact origins and still resolves links in the current
+top-level origin, with no keyboard, form submission or Secret delivery.
 The old external action stays fenced. If the restricted calendar writer
 stops, its own verified retirement releases the device. Native admission may
 select that exact receipt for the same outstanding slot. The new restricted
