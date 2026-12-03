@@ -817,6 +817,9 @@ publication tooling также остаются вне этого публичн
 - Запуск новых чатов Codex в общем `trelio-codex-conversation.mjs` – [личная привязка папки](docs/agent-workspace-runtime.md#codex-new-chat); company задачи не определяет launch root. Без existing managed binding hook молчит: чтение задачи не запускает onboarding и не просит выбрать или привязать папку.
 - [Формат черновика запуска DeepSeek Harness](docs/agent-workspace-runtime.md#native-deepseek-harness-connection) согласован с запуском из карточки задачи в Codex и Claude Code.
 - Явный setup Codex использует [локальный мастер](docs/agent-workspace-runtime.md#codex-connection-wizard). Точный native thread/project read подставляет корень проекта. Без него мастер требует явный выбор проекта или папки. На macOS новая папка проходит системное открытие, нативное доверие и проверку в каталоге Codex до записи AGENTS/CLAUDE и регистрации. Хуки не нужны; название остаётся локальным.
+  Продолжение после показа мастера читает квитанцию той же карточки по native
+  чату. Выбор папки, подтверждённая регистрация и браузерный обмен читаются
+  отдельно без раскрытия пути и повтора записи.
 - Привязка браузера повторяется отдельно от настройки папки. Подтверждение
   открывает браузер, а локальный listener держит verifier до одноразового
   обмена. Team/Run access и срок браузерной привязки принадлежат backend.

@@ -559,6 +559,7 @@ test("wizard preparation gives a text-only client the same-chat recovery without
   const opened = await fixture.open();
   const text = opened.content[0].text;
   assert.match(text, /wizard prepared.*Execute presentationCheck immediately if returned/u);
+  assert.match(text, /If presented, leave setup in the card.*check_codex_connection_presentation\(\{\}\)/u);
   assert.match(text, /continue in this chat with the same company, OAuth and pairing/u);
   assert.match(text, /selected permanent folder or ask the user to choose one/u);
   assert.match(text, /trelio-project-onboarding.*diagnose_trelio_installation.*folderOnboarding=\{companySlug,folderPath,confirmBrowser:true\}/u);
@@ -571,20 +572,34 @@ test("wizard preparation gives a text-only client the same-chat recovery without
 });
 
 test("the presentation check accepts only the App receipt from this wizard and native chat", async t => {
-  const fixture = await wizardFixture(t, true);
-  const threadId = "33333333-3333-7333-8333-333333333333";
-  const opened = await fixture.open({ trackPresentation: true, codexThreadId: threadId, readProjectFolder: async () => null });
+  const fixture = await wizardFixture(t, true, { openWizard: false });
+  const threadId = randomUUID();
+  const options = { trackPresentation: true, codexThreadId: threadId, readProjectFolder: async () => null };
+  const opened = await fixture.open(options);
   const { checkId } = opened.structuredContent.presentationCheck.arguments;
   const { capabilityToken } = opened._meta["trelio/codexConnection"];
-  const appAction = (action) => handleCodexConnectionAction(fixture.origin, { capabilityToken, action }, { bridge: fixture.bridge });
+  const appAction = (action, dependencies = {}) => handleCodexConnectionAction(fixture.origin,
+    { capabilityToken, action }, { bridge: fixture.bridge, ...dependencies });
   assert.notEqual(checkId, capabilityToken);
   await assert.rejects(checkCodexConnectionPresentation(fixture.origin, checkId, {
     codexThreadId: "44444444-4444-7444-8444-444444444444", waitMs: 0,
   }), /CODEX_CONNECTION_PRESENTATION_UNAVAILABLE/u);
+  await assert.rejects(checkCodexConnectionPresentation(fixture.origin, undefined, {
+    codexThreadId: randomUUID(), waitMs: 0,
+  }), /CODEX_CONNECTION_PRESENTATION_UNAVAILABLE/u);
   await assert.rejects(appAction("connect"), /CODEX_CONNECTION_CONTINUE_IN_CHAT/u);
   const pending = checkCodexConnectionPresentation(fixture.origin, checkId, { codexThreadId: threadId, waitMs: 1000 });
   assert.deepEqual((await appAction("presented")).structuredContent, { presentation: "presented" });
-  assert.deepEqual(await pending, { presentation: "presented" });
+  const presented = { presentation: "presented", folderSelected: false, folderRegistered: false, browserConfirmed: false };
+  assert.deepEqual(await pending, presented);
+  await appAction("pick", { chooseFolder: async () => fixture.root });
+  const selected = { ...presented, folderSelected: true };
+  assert.deepEqual(await checkCodexConnectionPresentation(fixture.origin, undefined, { codexThreadId: threadId }), selected);
+  await fixture.open(options);
+  await assert.rejects(checkCodexConnectionPresentation(fixture.origin, undefined, {
+    codexThreadId: threadId, waitMs: 0,
+  }), /CODEX_CONNECTION_PRESENTATION_AMBIGUOUS/u);
+  assert.deepEqual(await checkCodexConnectionPresentation(fixture.origin, checkId, { codexThreadId: threadId }), selected);
   assert.equal(fixture.puts, 0);
 });
 
@@ -1015,8 +1030,17 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   const receive = data => listeners.message({ source: parent, data });
   receive({ jsonrpc: "2.0", id: messages[0].id, result: { hostCapabilities: { openLinks: {} } } });
   await new Promise(resolve => setImmediate(resolve));
+  const codexThreadId = randomUUID();
   const opened = await fixture.open({ trackPresentation: true, platform: "darwin",
-    codexThreadId: "33333333-3333-7333-8333-333333333333", readProjectFolder: async () => null });
+    codexThreadId, readProjectFolder: async () => null });
+  const checkReceipt = async (args = {}) => {
+    const response = await handleLocalMcpMessage({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "check_codex_connection_presentation", arguments: args, _meta: { threadId: codexThreadId } },
+    }, { origin: fixture.origin, clientInfo: { name: "codex-mcp-client" }, codexMcpRuntime: true });
+    assert.equal(response.result._meta, undefined);
+    return response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
+  };
   receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: opened });
   assert.equal(elements.get("setup").hidden, false);
   assert.equal(elements.get("connect").hidden, true);
@@ -1100,6 +1124,9 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal(elements.get("browser-actions").hidden, false);
   assert.equal(elements.get("confirm-browser").disabled, false);
   assert.doesNotMatch(elements.get("browser-help").textContent, /Привязка подтверждена/u);
+  assert.deepEqual(await checkReceipt(), {
+    presentation: "presented", folderSelected: true, folderRegistered: true, browserConfirmed: false,
+  });
 
   const retryBinding = elements.get("confirm-browser").onclick();
   const retry = messages.filter(message => message.method === "tools/call").at(-1);
@@ -1116,6 +1143,13 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
   assert.equal(elements.get("done").hidden, false);
   assert.equal(elements.get("browser-actions").hidden, true);
   assert.match(elements.get("browser-help").textContent, /Привязка подтверждена/u);
+  // Reproduce the follow-up after the user finished in the App. A mistyped
+  // check ID can fail, yet the same chat can read the finished receipt.
+  const { checkId } = opened.structuredContent.presentationCheck.arguments;
+  assert.equal((await checkReceipt({ checkId: checkId.slice(0, -1) })).code, "CODEX_CONNECTION_PRESENTATION_UNAVAILABLE");
+  assert.deepEqual(await checkReceipt(), {
+    presentation: "presented", folderSelected: true, folderRegistered: true, browserConfirmed: true,
+  });
   assert.equal(fixture.puts, 1, "Browser retry never repeats folder registration");
 
   const retryChrome = elements.get("recover-chrome").onclick();

@@ -4568,8 +4568,8 @@ const LOCAL_TOOLS = [
         memberId: { type: "string", format: "uuid" }, runtimeSessionId: { type: "string", format: "uuid" } } },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     _meta: { ui: { resourceUri: CODEX_CONNECTION_RESOURCE }, "openai/outputTemplate": CODEX_CONNECTION_RESOURCE } },
-  { name: CODEX_CONNECTION_PRESENTATION, description: "Check the wizard's App receipt in this chat. On unconfirmed, continue setup in chat.",
-    inputSchema: { type: "object", additionalProperties: false, required: ["checkId"],
+  { name: CODEX_CONNECTION_PRESENTATION, description: "Read this chat's wizard receipt. Omit checkId after folder choice. On unconfirmed, continue setup in chat.",
+    inputSchema: { type: "object", additionalProperties: false,
       properties: { checkId: { type: "string", format: "uuid" } } },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
   { name: CODEX_CONNECTION_ACTION,
@@ -6624,8 +6624,13 @@ const handleToolCallWithoutSkillHints = async (
     try {
       return buildTextResult(await checkCodexConnectionPresentation(origin, rawArguments.checkId, { signal, codexThreadId }));
     } catch (error) {
+      if (error?.code === "CODEX_CONNECTION_PRESENTATION_AMBIGUOUS") {
+        throw new RemoteMcpHostError(error.code, "Use the exact presentationCheck returned by the relevant wizard in this chat.");
+      }
       if (error?.code !== "CODEX_CONNECTION_PRESENTATION_UNAVAILABLE") throw error;
-      throw new RemoteMcpHostError(error.code, "Use the local route and chat that prepared this wizard.");
+      throw new RemoteMcpHostError(error.code, rawArguments.checkId === undefined
+        ? "No active wizard receipt on this route in this chat. If the card was shown, check its result or reopen the wizard with its saved choice."
+        : "In the chat that opened the wizard, call check_codex_connection_presentation with {} to read its receipt.");
     }
   }
   if (name === "open_codex_connection_wizard") {
@@ -9694,7 +9699,7 @@ const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Trelio checks the model and reasoning
 // installed. Effective rules, tool-specific approvals and the bridge remain
 // authoritative. Inline only the missing workflow, never another tool schema.
 const CODEX_CONTEXT_REVIEW = "Before final after substantive Trelio work, including external research without a Run, use exact effective or pinned rules. Compare new facts, decisions and deliverables with accepted context under its own ACL. Respect manual/capture/maintain. If there is authorized new context, choose the exact readable destination and finish its Run through verified acceptance; inspect the accepted result before claiming it saved. Report a real blocker if the destination or authorization cannot be established. No empty Runs or audit files. Pure setup and maintainer work do not require a business Run.";
-const CODEX_SETUP_GUIDANCE = "For folder setup use diagnose_trelio_installation with intent=folder_onboarding and the exact selected persistent folder; review and execute the returned plan, then intent=onboarding for registration and browser confirmation. Alternatively execute prepare_codex_connection's wizard action and its presentation check; if the App did not present, continue in this chat. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
+const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_connection and follow its presentationCheck. After the user's update in a presented wizard, call check_codex_connection_presentation({}) for the card's result. If unconfirmed, use diagnose_trelio_installation with intent=folder_onboarding and the exact selected persistent folder; review and execute the plan, then intent=onboarding for registration and browser confirmation. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
 
 const codexInstructions = (upstream, unified) => {
   const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)

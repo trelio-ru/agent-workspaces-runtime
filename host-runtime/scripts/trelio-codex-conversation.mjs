@@ -1021,7 +1021,8 @@ export const confirmMultiToolBrowser = async (origin, { companySlug, projectSlug
 // it. Keep the chat continuation in the ordinary result so a client that drops
 // App metadata can still complete the same setup on a user-selected folder.
 const wizardPreparedText = [
-  "Codex connection wizard prepared. Execute presentationCheck immediately if returned. If the card is unconfirmed, continue in this chat with the same company, OAuth and pairing. Use the selected permanent folder or ask the user to choose one.",
+  "Codex connection wizard prepared. Execute presentationCheck immediately if returned. If presented, leave setup in the card. After the user's update call check_codex_connection_presentation({}) for the folder and browser receipts. The selected path stays in the card.",
+  "If the card is unconfirmed, continue in this chat with the same company, OAuth and pairing. Use the selected permanent folder or ask the user to choose one.",
   "Follow trelio-project-onboarding, preserving a valid existing binding. Finish with local diagnose_trelio_installation (clientKind=codex, intent=onboarding, folderOnboarding={companySlug,folderPath,confirmBrowser:true}).",
   "Folder registration requires server read-back. If folderRegistered=true and connected=false, keep the folder and retry only browser confirmation on request.",
 ].join(" ");
@@ -1039,9 +1040,13 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
   codexThreadId, signal, waitMs = WIZARD_PRESENTATION_WAIT_MS,
 } = {}) => {
   const threadId = normalizeCodexNavigationThreadId(codexThreadId);
-  const cap = threadId && UUID.test(checkId ?? "") && [...wizardCapabilities.values()].find(candidate =>
+  const candidates = threadId ? [...wizardCapabilities.values()].filter(candidate =>
     candidate.origin === origin && candidate.expiresAt > Date.now()
-    && candidate.presentation?.id === checkId && candidate.presentation.threadId === threadId);
+    && candidate.presentation?.threadId === threadId) : [];
+  // The trusted thread identifies a single active card across turns. An
+  // explicit ID still selects only its own card and cannot fall back to another.
+  if (checkId === undefined && candidates.length > 1) throw wizardError("CODEX_CONNECTION_PRESENTATION_AMBIGUOUS");
+  const cap = checkId === undefined ? candidates[0] : candidates.find(candidate => candidate.presentation.id === checkId);
   if (!cap) throw wizardError("CODEX_CONNECTION_PRESENTATION_UNAVAILABLE");
   signal?.throwIfAborted();
   const presentation = cap.presentation;
@@ -1053,7 +1058,16 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
     signal?.throwIfAborted();
     settleWizardPresentation(presentation, "unconfirmed");
   }
-  return { presentation: presentation.state };
+  if (presentation.state !== "presented") return { presentation: presentation.state };
+  // Project only facts the App already established. "ready" follows folder
+  // read-back and the local binding check. Browser confirmation is independent.
+  const folderRegistered = cap.state.stage === "ready";
+  return {
+    presentation: presentation.state,
+    folderSelected: cap.state.selection != null,
+    folderRegistered,
+    browserConfirmed: folderRegistered && cap.state.browserConfirmed === true,
+  };
 };
 
 const wizardResult = (capabilityToken, capability, state, mount = false) => ({
