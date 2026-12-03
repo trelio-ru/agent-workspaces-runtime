@@ -948,8 +948,11 @@ Fixed isolated adapter локально разрешает href exact hit-tested
 Для карточки-кнопки fixed MAIN router на один trusted click тех же координат
 перенаправляет `window.open` в private worker без создания popup. Router не читает
 DOM/source/site state и не исполняет model-selected JS. В остальных вызовах
-остаётся native window.open. Временное разрешение ограничено nonce, frame,
-координатами и 5 секундами; blank-window/proxy-location и произвольные popups
+остаётся native window.open. Свойство с `configurable: true` допускает временную
+замену при `writable: false`; после операции восстанавливается исходный
+дескриптор целиком. Если замена невозможна или MAIN не ответил, локальный
+канал завершает ожидание без клика. Временное разрешение ограничено nonce,
+frame, координатами и 5 секундами; blank-window/proxy-location и произвольные popups
 не считаются поддержанными. Page messages – недоверенные кандидаты, не authority.
 Нельзя обещать отсутствие focus для сайта, который заменил этот router.
 

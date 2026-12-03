@@ -160,6 +160,42 @@ test('attachment preflight returns only the exact coordinate anchor and dispatch
   assert.equal(replies[0].url, 'https://example.test/incoming'); assert.deepEqual(Object.keys(replies[0]), ['url']);
 });
 
+test('attachment arming settles the native reply on refusal, silence or cancellation', () => {
+  let receive, onMessage, expire;
+  const window = {
+    addEventListener(_type, listener) { onMessage = listener; },
+    removeEventListener() { onMessage = undefined; },
+    postMessage() {},
+  };
+  vm.runInNewContext(`(${visualLinkRouter.toString()})();`, {
+    window, document: { addEventListener() {} },
+    chrome: { runtime: { onMessage: { addListener(listener) { receive = listener; } } } },
+    setTimeout(callback) { expire = callback; return 1; }, clearTimeout() { expire = undefined; },
+  });
+  const nonce = '00000000-0000-4000-8000-000000000001', replies = [];
+  const arm = () => receive({ kind: 'arm_attachment_click', nonce, x: 10, y: 20 }, {}, value => replies.push(value.ready));
+  const result = ready => onMessage({ source: window, data: { kind: 'trelio_attachment_armed', nonce, ready } });
+  assert.equal(arm(), true);
+  result(false);
+  assert.deepEqual(replies, [false]);
+  assert.equal(onMessage, undefined);
+  assert.equal(expire, undefined);
+
+  arm();
+  expire();
+  assert.deepEqual(replies, [false, false], 'an absent MAIN listener must release the native message');
+  assert.equal(onMessage, undefined);
+
+  arm();
+  result(true);
+  receive({ kind: 'cancel_attachment_click' });
+  assert.deepEqual(replies, [false, false, true], 'cleanup cannot send a second reply after success');
+
+  arm();
+  receive({ kind: 'cancel_attachment_click' });
+  assert.deepEqual(replies, [false, false, true, false]);
+});
+
 test('popup router changes window.open only during one explicit trusted file click and restores it', () => {
   const messages = [], timers = []; let message, click, calls = 0, now = 1000;
   const nativeOpen = () => { calls++; return 'native'; }, window = { open: nativeOpen, addEventListener(_type, fn) { message = fn; }, postMessage(value) { messages.push(value); } };
@@ -174,4 +210,18 @@ test('popup router changes window.open only during one explicit trusted file cli
   assert.equal(cached('https://example.test/later'), 'native'); assert.equal(calls,2, 'cached temporary wrapper keeps the exact native function after disarm');
   arm(); message({source:window,data:{kind:'trelio_attachment_cancel',nonce}}); assert.equal(window.open,nativeOpen);
   arm(); now += 5001; timers.at(-1)(); assert.equal(window.open,nativeOpen, 'expiry restores the same original');
+
+  const readOnly = { value: nativeOpen, writable: false, configurable: true, enumerable: true };
+  Object.defineProperty(window, 'open', readOnly);
+  arm();
+  assert.equal(messages.at(-1).ready, true, 'a configurable property does not have to support assignment');
+  assert.notEqual(window.open, nativeOpen);
+  click({ isTrusted: true, clientX: 10, clientY: 20 });
+  assert.equal(window.open('https://example.test/configurable'), null);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(window, 'open'), readOnly);
+
+  Object.defineProperty(window, 'open', { configurable: false });
+  arm();
+  assert.equal(messages.at(-1).ready, false, 'a genuinely frozen function is never overwritten');
+  assert.equal(window.open, nativeOpen);
 });

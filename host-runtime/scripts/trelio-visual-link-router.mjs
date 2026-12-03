@@ -11,10 +11,18 @@ export function visualLinkRouter() {
       cancelAttachment?.();
       const nonce = message.nonce;
       if (typeof nonce !== 'string' || nonce.length !== 36) return;
-      let timer;
+      let timer, awaitingArm = true;
+      const acknowledge = ready => {
+        if (!awaitingArm) return;
+        awaitingArm = false;
+        reply({ ready });
+      };
       const listener = event => {
         if (event.source !== window || event.data?.nonce !== nonce) return;
-        if (event.data.kind === 'trelio_attachment_armed') reply({ ready: true });
+        if (event.data.kind === 'trelio_attachment_armed') {
+          if (event.data.ready === true) acknowledge(true);
+          else cancelAttachment();
+        }
         if (event.data.kind === 'trelio_attachment_open') {
           const url = event.data.url; cancelAttachment();
           void chrome.runtime.sendMessage({ kind: 'route_attachment_open', nonce, url });
@@ -23,10 +31,13 @@ export function visualLinkRouter() {
       cancelAttachment = () => {
         clearTimeout(timer); window.removeEventListener('message', listener);
         window.postMessage({ kind: 'trelio_attachment_cancel', nonce }, '*'); cancelAttachment = undefined;
+        // Settle Chrome's message channel even if MAIN was unavailable. The
+        // worker otherwise waits on this ack until the host command expires.
+        acknowledge(false);
       };
       window.addEventListener('message', listener);
+      timer = setTimeout(cancelAttachment, 5000);
       window.postMessage({ kind: 'trelio_attachment_arm', nonce, x: message.x, y: message.y }, '*');
-      timer = setTimeout(() => { cancelAttachment?.(); }, 5000);
       return true; // Only the acknowledgement waits on a browser-local message.
     }
     if (message?.kind === 'resolve_attachment_link' || message?.kind === 'resolve_navigation_link') {
@@ -67,34 +78,44 @@ export function visualLinkRouter() {
  * origin, MIME, size and bytes. No message can authorize sending or execution.
  */
 export function visualAttachmentRouter() {
-  let armed, previousOpen, routeOpen;
-  const disarm = () => { armed = undefined; if (window.open === routeOpen) window.open = previousOpen; previousOpen = undefined; routeOpen = undefined; };
+  let armed;
+  const disarm = () => {
+    const pending = armed;
+    armed = undefined;
+    if (pending && Object.getOwnPropertyDescriptor(window, 'open')?.value === pending.routeOpen) {
+      Object.defineProperty(window, 'open', pending.originalDescriptor);
+    }
+  };
   window.addEventListener('message', event => {
     const data = event.data;
     if (event.source !== window || typeof data?.nonce !== 'string' || data.nonce.length !== 36) return;
     if (data.kind === 'trelio_attachment_cancel' && data.nonce === armed?.nonce) { disarm(); return; }
     if (data.kind !== 'trelio_attachment_arm' || !Number.isFinite(data.x) || !Number.isFinite(data.y)) return;
-    // Leave window.open entirely untouched during page load/ordinary work.
-    // Install only after an explicit file operation; restore the exact current
-    // site value on success/cancel. Never replace a nonwritable page property.
+    // A configurable data property can be replaced even when assignment
+    // would fail. Preserve its flags and restore the whole descriptor when
+    // this operation ends, unless the page has replaced the wrapper itself.
     disarm();
     const descriptor = Object.getOwnPropertyDescriptor(window, 'open');
-    if (!descriptor?.writable || typeof descriptor.value !== 'function') return;
-    const original = descriptor.value, pending = { nonce: data.nonce, x: data.x, y: data.y, until: Date.now() + 5000, trusted: false };
-    // Retain the exact original in this invocation's closure: if page code
-    // caches the temporary wrapper, a later call still has native behavior and
-    // cannot capture a future operation's URL or reuse its arm.
-    previousOpen = original;
-    routeOpen = function(...args) {
+    if (typeof descriptor?.value !== 'function' || !(descriptor.writable || descriptor.configurable)) {
+      window.postMessage({ kind: 'trelio_attachment_armed', nonce: data.nonce, ready: false }, '*');
+      return;
+    }
+    const original = descriptor.value;
+    const pending = { nonce: data.nonce, x: data.x, y: data.y, until: Date.now() + 5000, trusted: false,
+      originalDescriptor: descriptor, routeOpen: null };
+    // A wrapper cached by the page retains its own original. It cannot
+    // capture a later operation or reuse its own arm after disarm.
+    pending.routeOpen = function(...args) {
       if (armed !== pending || !pending.trusted || Date.now() >= pending.until) { if (armed === pending) disarm(); return Reflect.apply(original, window, args); }
       disarm();
       const url = typeof args[0] === 'string' && args[0].length <= 4096 ? args[0] : '';
       window.postMessage({ kind: 'trelio_attachment_open', nonce: pending.nonce, url }, '*');
       return null;
     };
-    window.open = routeOpen; armed = pending;
-    setTimeout(() => { if (armed?.nonce === data.nonce) disarm(); }, 5000);
-    window.postMessage({ kind: 'trelio_attachment_armed', nonce: data.nonce }, '*');
+    Object.defineProperty(window, 'open', { ...descriptor, value: pending.routeOpen });
+    armed = pending;
+    setTimeout(() => { if (armed === pending) disarm(); }, 5000);
+    window.postMessage({ kind: 'trelio_attachment_armed', nonce: data.nonce, ready: true }, '*');
   });
   document.addEventListener('click', event => {
     if (armed && event.isTrusted && Date.now() < armed.until && Math.abs(event.clientX - armed.x) <= 2 && Math.abs(event.clientY - armed.y) <= 2) armed.trusted = true;
