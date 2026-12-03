@@ -256,13 +256,13 @@ export async function recover(cwd, id) {
     fs.unlinkSync(ticketFile(cwd, id, entry.deferredRelease));
   });
 }
-const FETCH_RETRY_DELAYS_MS = [500, 1500];
-const FETCH_DIAGNOSTIC_LIMIT = 16 * 1024;
-const TRANSIENT_FETCH_FAILURE = 'GIT_FETCH_TRANSIENT_TRANSPORT';
+const ORIGIN_READ_DELAYS_MS = [500, 1500];
+const ORIGIN_DIAGNOSTIC_LIMIT = 16 * 1024;
+const TRANSIENT_ORIGIN_READ_FAILURE = 'GIT_ORIGIN_READ_TRANSIENT_TRANSPORT';
 
-function fetchFailure(code, signal, stderr) {
-  const operation = `git fetch --prune origin failed (${signal ?? code})`;
-  if (code !== 128) return Error(operation);
+function originReadFailure(operation, code, signal, stderr) {
+  const failure = `${operation} failed (${signal ?? code})`;
+  if (code !== 128) return Error(failure);
 
   const accessDenied = [
     /^fatal: Authentication failed for /mu,
@@ -270,8 +270,8 @@ function fetchFailure(code, signal, stderr) {
     /^fatal: repository '[^\r\n]+' not found\r?$/mu,
     /^fatal: unable to access '[^\r\n]+': The requested URL returned error: (?:401|403)\r?$/mu,
   ].some(pattern => pattern.test(stderr));
-  if (accessDenied) return Error(`${operation}: authentication or repository access denied`);
-  if (/^Host key verification failed\.\r?$/mu.test(stderr)) return Error(`${operation}: host key verification failed`);
+  if (accessDenied) return Error(`${failure}: authentication or repository access denied`);
+  if (/^Host key verification failed\.\r?$/mu.test(stderr)) return Error(`${failure}: host key verification failed`);
 
   // Match transport diagnostics from SSH/Git, not a generic exit code,
   // remote-side prose, or Git's generic "Could not read" error.
@@ -285,63 +285,83 @@ function fetchFailure(code, signal, stderr) {
     /^fatal: unable to access '[^\r\n]+': The requested URL returned error: (?:502|503|504)\r?$/mu,
     /^error: RPC failed; HTTP (?:502|503|504) curl 22\b/mu,
   ].some(pattern => pattern.test(stderr));
-  if (!interruptedSsh && !temporaryHttp) return Error(operation);
+  if (!interruptedSsh && !temporaryHttp) return Error(failure);
   // Only the closed reason leaves this function. Git and credential helpers
   // can include a private remote or account details in their diagnostics.
   const reason = interruptedSsh ? 'SSH transport interrupted' : 'temporary HTTP transport failure';
-  return Object.assign(Error(`${operation}: ${reason}`), {code: TRANSIENT_FETCH_FAILURE});
+  return Object.assign(Error(`${failure}: ${reason}`), {code: TRANSIENT_ORIGIN_READ_FAILURE});
 }
 
-function run(command, args, cwd, {inspectFetch = false} = {}) {
+function run(command, args, cwd, {inspectOrigin = false, refTimeoutMs} = {}) {
+  const exactRef = refTimeoutMs !== undefined;
+  const stdoutLimit = 8192;
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {cwd, stdio: inspectFetch ? ['inherit', 'inherit', 'pipe'] : 'inherit', shell: false,
+    const child = spawn(command, args, {cwd, shell: false,
+      stdio: exactRef ? ['ignore', 'pipe', 'pipe'] : inspectOrigin ? ['inherit', 'inherit', 'pipe'] : 'inherit',
+      ...(exactRef ? {timeout: refTimeoutMs} : {}),
       env: {...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ''}`,
-        ...(inspectFetch ? {LC_ALL: 'C'} : {})}});
-    let stderr = '';
-    if (inspectFetch) {
+        ...(inspectOrigin ? {LC_ALL: 'C'} : {})}});
+    const output = {stdout: '', stderr: ''};
+    for (const [channel, limit] of [['stdout', stdoutLimit], ['stderr', ORIGIN_DIAGNOSTIC_LIMIT]]) {
+      const stream = child[channel];
+      if (!stream) continue;
       // Drain the entire pipe. A truncated prefix cannot establish eligibility
       // because a later line may report a permanent rejection.
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => { stderr += chunk.slice(0, FETCH_DIAGNOSTIC_LIMIT + 1 - stderr.length); });
+      stream.setEncoding('utf8');
+      stream.on('data', chunk => { output[channel] += chunk.slice(0, limit + 1 - output[channel].length); });
     }
     child.once('error', reject);
     child.once('close', (code, signal) => {
-      if (code === 0) return resolve();
-      reject(inspectFetch
-        ? fetchFailure(code, signal, stderr.length > FETCH_DIAGNOSTIC_LIMIT ? '' : stderr)
+      if (code === 0) {
+        if (exactRef && (output.stderr || output.stdout.length > stdoutLimit)) {
+          return reject(Error('Incomplete git ls-remote metadata'));
+        }
+        return resolve(output.stdout);
+      }
+      const operation = exactRef ? 'git ls-remote' : 'git fetch --prune origin';
+      reject(inspectOrigin
+        ? originReadFailure(operation, code, signal, output.stderr.length <= ORIGIN_DIAGNOSTIC_LIMIT ? output.stderr : '')
         : Error(`${command} failed (${signal ?? code})`));
     });
   });
 }
 
-async function fetchOrigin(cwd, command, isCancelled) {
-  // The caller already owns the FIFO. Keep the same ticket and rerun only
-  // fetch, so ref discovery and CI use the base from the successful attempt.
+async function retryOriginRead(cwd, args, {cancelled = () => false, command = run, refTimeoutMs} = {}) {
+  // Retain the caller's FIFO admission. Only a recognized read failure is
+  // repeated, with the same argv. Writes and CI never enter this loop.
   for (let attempt = 0; ; attempt++) {
-    if (isCancelled()) throw Error('Coordination interrupted');
+    if (cancelled()) throw Error('Coordination interrupted');
+    let observation;
     try {
-      await command('git', ['fetch', '--prune', 'origin'], cwd, {inspectFetch: true});
+      observation = await command('git', args, cwd, {inspectOrigin: true, refTimeoutMs});
     } catch (error) {
-      const pause = FETCH_RETRY_DELAYS_MS[attempt];
-      if (isCancelled() || error.code !== TRANSIENT_FETCH_FAILURE || pause === undefined) throw error;
-      console.error(`${error.message}. Retrying fetch (${attempt + 2}/${FETCH_RETRY_DELAYS_MS.length + 1}).`);
+      const pause = ORIGIN_READ_DELAYS_MS[attempt];
+      if (cancelled() || error.code !== TRANSIENT_ORIGIN_READ_FAILURE || pause === undefined) throw error;
+      console.error(`${error.message}. Retrying ${args[0]} (${attempt + 2}/${ORIGIN_READ_DELAYS_MS.length + 1}).`);
       await delay(pause);
       continue;
     }
-    if (isCancelled()) throw Error('Coordination interrupted');
-    return;
+    if (cancelled()) throw Error('Coordination interrupted');
+    return observation;
   }
 }
 
-function remoteRefSha(cwd, ref) {
-  const observation = git(cwd, 'ls-remote', '--refs', 'origin', ref);
-  if (!observation) return '';
+// The product queue has its own admission and CI but shares both origin read
+// commands with this coordinator. Neither export accepts arbitrary Git argv.
+export function fetchGitOrigin(cwd, {cancelled, command} = {}) {
+  return retryOriginRead(cwd, ['fetch', '--prune', 'origin'], {cancelled, command});
+}
+
+export async function readGitOriginRef(cwd, ref, {cancelled, timeoutMs = 120_000} = {}) {
+  const stdout = await retryOriginRead(cwd, ['ls-remote', '--refs', 'origin', ref], {cancelled, refTimeoutMs: timeoutMs});
+  if (stdout === '') return '';
+  const observation = stdout.replace(/\n$/u, '');
   const sha = observation.split('\t')[0];
   if (!SHA.test(sha) || observation !== `${sha}\t${ref}`) throw Error('Incomplete remote Git ref');
   return sha;
 }
 
-function cleanPublishedBranch(cwd, {branch, sha, remoteCleanupSha}) {
+async function cleanPublishedBranch(cwd, {branch, sha, remoteCleanupSha}, cancelled) {
   if (!TASK_BRANCH.test(branch) || !SHA.test(sha) || !SHA.test(remoteCleanupSha)) {
     throw Error('Invalid recorded branch cleanup');
   }
@@ -351,14 +371,14 @@ function cleanPublishedBranch(cwd, {branch, sha, remoteCleanupSha}) {
   if (!origin || origin.includes('\n') || origin !== git(cwd, 'remote', 'get-url', '--push', '--all', 'origin')) {
     throw Error('Remote cleanup requires one matching origin read and push URL');
   }
-  const main = remoteRefSha(cwd, 'refs/heads/main');
+  const main = await readGitOriginRef(cwd, 'refs/heads/main', {cancelled});
   // This also covers recovery after a lost push response. A recorded cleanup
   // plan on its own never proves the rebased commit reached main.
   if (!main) throw Error('Cannot confirm origin/main');
   try { git(cwd, 'merge-base', '--is-ancestor', sha, main); }
   catch { throw Error('Cannot confirm the integrated commit on origin/main'); }
 
-  const before = remoteRefSha(cwd, ref);
+  const before = await readGitOriginRef(cwd, ref, {cancelled});
   if (!before) return 'complete';
   if (before !== remoteCleanupSha) return 'changed';
   // Git checks the expected remote SHA at mutation time. A separate fresh
@@ -366,16 +386,16 @@ function cleanPublishedBranch(cwd, {branch, sha, remoteCleanupSha}) {
   spawnSync('git', ['push', `--force-with-lease=${ref}:${remoteCleanupSha}`, 'origin', `:${ref}`], {
     cwd, stdio: 'ignore', timeout: 30_000,
   });
-  const after = remoteRefSha(cwd, ref);
+  const after = await readGitOriginRef(cwd, ref, {cancelled});
   if (!after) return 'complete';
   if (after !== remoteCleanupSha) return 'changed';
   throw Error('Remote task branch is still present at the expected SHA');
 }
 
-function finishRemoteCleanup(cwd, entry) {
+async function finishRemoteCleanup(cwd, entry, cancelled) {
   if (!entry.remoteCleanupSha) return {};
   try {
-    const remoteCleanupState = cleanPublishedBranch(cwd, entry);
+    const remoteCleanupState = await cleanPublishedBranch(cwd, entry, cancelled);
     if (remoteCleanupState === 'changed') console.log(`Remote branch ${entry.branch} changed and was kept.`);
     return {remoteCleanupState};
   } catch (error) {
@@ -397,7 +417,7 @@ async function retryRemoteCleanup(cwd, id) {
   }
   // Network I/O does not hold the main mutex. The exact remote lease fences
   // concurrent writers, and the short lock below preserves terminal receipts.
-  const observed = cleanPublishedBranch(cwd, receipt);
+  const observed = await cleanPublishedBranch(cwd, receipt);
   return mutex(cwd, config, () => {
     const current = result(cwd, id);
     if (!current || current.branch !== receipt.branch || current.sha !== receipt.sha
@@ -486,13 +506,13 @@ export async function coordinate(cwd, tag = '', actions = {}) {
       await delay(250);
     }
     candidate(cwd, entry);
-    await fetchOrigin(cwd, command, () => cancelled);
+    await fetchGitOrigin(cwd, {command, cancelled: () => cancelled});
     // Reserve the exact tag BEFORE CI. A stale proposed version fails here,
     // rather than spending another full gate and discovering the collision later.
-    if (tag && git(cwd, 'ls-remote', '--refs', 'origin', `refs/tags/${tag}`)) throw Error('Release version already exists; choose a fresh version before CI');
+    if (tag && await readGitOriginRef(cwd, `refs/tags/${tag}`, {cancelled: () => cancelled})) throw Error('Release version already exists; choose a fresh version before CI');
     if (git(cwd, 'rev-list', '--merges', 'refs/remotes/origin/main..HEAD')) throw Error('Resolve merge history explicitly before integration');
     const remoteRef = `refs/heads/${entry.branch}`;
-    const remoteSha = remoteRefSha(cwd, remoteRef);
+    const remoteSha = await readGitOriginRef(cwd, remoteRef, {cancelled: () => cancelled});
     if (remoteSha) git(cwd, 'merge-base', '--is-ancestor', remoteSha, initial.sha);
     await command('git', ['rebase', '--no-autostash', 'refs/remotes/origin/main'], cwd);
     entry.sha = git(cwd, 'rev-parse', 'HEAD');
@@ -501,7 +521,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
     candidate(cwd, entry);
     if (!tag && entry.sha === git(cwd, 'rev-parse', 'refs/remotes/origin/main')) {
       await command('git', ['merge', '--ff-only', entry.sha], canonical);
-      observation = {state: 'succeeded', outcome: 'already_integrated', ...finishRemoteCleanup(cwd, entry)}; return;
+      observation = {state: 'succeeded', outcome: 'already_integrated', ...(await finishRemoteCleanup(cwd, entry, () => cancelled))}; return;
     }
     const base = git(cwd, 'rev-parse', 'refs/remotes/origin/main');
     if (!tag && config.verifyLocal) {
@@ -529,7 +549,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
     assertPush(cwd, entry.sha, tag);
     await command(config.transport[0], [...config.transport.slice(1), ...(tag ? ['--tag', tag] : [])], cwd);
     if (!entry.finishWorktree) console.log(`FIFO ${entry.id} complete; finish this worktree from canonical main`);
-    observation = {state: 'succeeded', outcome: 'integrated', ...finishRemoteCleanup(cwd, entry)};
+    observation = {state: 'succeeded', outcome: 'integrated', ...(await finishRemoteCleanup(cwd, entry, () => cancelled))};
   } catch (error) {
     observation = {state: cancelled ? 'interrupted' : 'failed', error: error.message.slice(0, 2000)};
     throw error;
@@ -544,7 +564,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
         try {
           // Refresh ancestry outside the mutex. The live FIFO ticket still
           // excludes a new main integration while the network read runs.
-          await fetchOrigin(canonical, command, () => cancelled);
+          await fetchGitOrigin(canonical, {command, cancelled: () => cancelled});
           await mutex(canonical, config, () => finishIntegratedWorktree(canonical, entry, git, candidate), () => cancelled);
           observation.localCleanupState = 'complete';
         } catch (error) {

@@ -2139,7 +2139,8 @@ Exact legacy template bytes для распознавания при мигра�
   Временная занятость CI и TCP dial timeout точного GitHub GET до HTTP-ответа
   сохраняют тикет в исходном бюджете. Повтор снова проверяет полный exact
   attempt. Допустимые наблюдения описаны в контракте координации.
-  `git fetch` повторяется при временном транспортном сбое в том же тикете.
+  `git fetch` и точный `git ls-remote` повторяются при временном транспортном
+  сбое в том же тикете по контракту чтения origin.
   Повтор `push` требует read-back текущих remote refs.
   В Codex обычная задача: `npm run git:integrate -- --finish-worktree`.
   В macOS Codex launcher до worker сохраняет сопровождение исходного чата через

@@ -73,37 +73,43 @@ execFileSync('git',['-C',${JSON.stringify(main)},'merge','--ff-only',sha],{stdio
     events: () => fs.existsSync(path.join(root, 'events')) ? fs.readFileSync(path.join(root, 'events'), 'utf8').trim().split('\n') : []};
 }
 
-// Inject transport stderr only at the origin fetch boundary. All other
+// Inject transport stderr at one exact origin read boundary. All other
 // operations use the real Git binary and the fixture's guarded transport.
-function fetchFixture(t, failures) {
+function originReadFixture(t, failures, ref = "") {
   const gitEnv = {};
   const f = fixture(t, {gitEnv});
-  const bin = path.join(f.root, 'bin'), calls = path.join(f.root, 'fetch-calls');
+  const bin = path.join(f.root, 'bin'), calls = path.join(f.root, 'origin-read-calls');
   fs.mkdirSync(bin);
   const git = spawnSync('which', ['git'], {encoding: 'utf8'});
   assert.equal(git.status, 0, git.stderr);
   const gitPath = git.stdout.trim();
   Object.assign(gitEnv, {PATH: bin + path.delimiter + process.env.PATH,
-    TRELIO_TEST_FETCH_NODE: process.execPath, TRELIO_TEST_FETCH_SCRIPT: path.join(bin, 'fetch.mjs'),
-    TRELIO_TEST_FETCH_GIT: gitPath});
+    TRELIO_TEST_ORIGIN_NODE: process.execPath, TRELIO_TEST_ORIGIN_SCRIPT: path.join(bin, 'read.mjs'),
+    TRELIO_TEST_ORIGIN_GIT: gitPath, TRELIO_TEST_ORIGIN_REF: ref});
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
-if [ "$#" = 3 ] && [ "$1" = fetch ] && [ "$2" = --prune ] && [ "$3" = origin ]; then
-  exec "$TRELIO_TEST_FETCH_NODE" "$TRELIO_TEST_FETCH_SCRIPT" "$@"
+if { [ -z "$TRELIO_TEST_ORIGIN_REF" ] && [ "$#" = 3 ] && [ "$1" = fetch ] && [ "$2" = --prune ] && [ "$3" = origin ]; } \
+  || { [ -n "$TRELIO_TEST_ORIGIN_REF" ] && [ "$#" = 4 ] && [ "$1" = ls-remote ] && [ "$2" = --refs ] && [ "$3" = origin ] && [ "$4" = "$TRELIO_TEST_ORIGIN_REF" ]; }; then
+  exec "$TRELIO_TEST_ORIGIN_NODE" "$TRELIO_TEST_ORIGIN_SCRIPT" "$@"
 fi
-exec "$TRELIO_TEST_FETCH_GIT" "$@"
+exec "$TRELIO_TEST_ORIGIN_GIT" "$@"
 `, {mode: 0o700});
   const readCalls = () => fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trimEnd().split('\n') : [];
-  fs.writeFileSync(path.join(bin, 'fetch.mjs'), `import fs from 'node:fs';
+  fs.writeFileSync(path.join(bin, 'read.mjs'), `import fs from 'node:fs';
 import {spawnSync} from 'node:child_process';
 const calls = ${JSON.stringify(calls)};
 const attempt = fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trimEnd().split('\\n').length : 0;
 fs.appendFileSync(calls, process.cwd() + '\\n');
 const error = ${JSON.stringify(failures)}[attempt];
 if (error) {
-  process.stderr.write(error + '\\n');
-  process.exitCode = 128;
+  if (typeof error === 'string') {
+    process.stderr.write(error + '\\n');
+    process.exitCode = 128;
+  } else {
+    process.stdout.write(error.stdout ?? '');
+    process.stderr.write(error.stderr ?? '');
+  }
 } else {
-  process.exitCode = spawnSync(process.env.TRELIO_TEST_FETCH_GIT, process.argv.slice(2), {stdio: 'inherit'}).status ?? 1;
+  process.exitCode = spawnSync(process.env.TRELIO_TEST_ORIGIN_GIT, process.argv.slice(2), {stdio: 'inherit'}).status ?? 1;
 }
 `);
   return {...f, readCalls};
@@ -115,7 +121,7 @@ const interruptedSsh = 'Connection closed by 140.82.121.36 port 443\r\n'
 const temporaryHttp = "fatal: unable to access 'https://fixture-secret@example.invalid/': The requested URL returned error: 503";
 
 test('release fetch recovers within its original ticket before CI and tag publication', async t => {
-  const f = fetchFixture(t, [interruptedSsh, temporaryHttp]), cwd = f.branch('release');
+  const f = originReadFixture(t, [interruptedSsh, temporaryHttp]), cwd = f.branch('release');
   const source = command(cwd, 'rev-parse', 'HEAD');
   const worker = f.start(cwd, '--tag', 'v9.9.9');
   await until(() => worker.output().includes('Retrying fetch (2/3)'));
@@ -136,7 +142,7 @@ test('release fetch recovers within its original ticket before CI and tag public
 });
 
 test('ordinary integration retries both its initial fetch and the read for worktree cleanup', async t => {
-  const f = fetchFixture(t, [interruptedSsh, null, interruptedSsh]), cwd = f.branch('task');
+  const f = originReadFixture(t, [interruptedSsh, null, interruptedSsh]), cwd = f.branch('task');
   const launched = await f.launch(cwd, '--finish-worktree').done;
   assert.equal(launched.code, 0, launched.output);
   const {id} = JSON.parse(launched.output);
@@ -157,7 +163,7 @@ test('fetch failure preserves the source and never starts CI or a push', async t
     ['exhausted network repeats', [interruptedSsh, interruptedSsh, interruptedSsh], 3, /SSH transport interrupted/u],
   ]) {
     await t.test(label, async t => {
-      const f = fetchFixture(t, failures), cwd = f.branch('task');
+      const f = originReadFixture(t, failures), cwd = f.branch('task');
       const source = command(cwd, 'rev-parse', 'HEAD');
       const base = command(f.remote, 'rev-parse', 'refs/heads/main');
       const result = await f.launch(cwd, '--wait', '--tag', 'v9.9.9').done;
@@ -177,7 +183,7 @@ test('fetch failure preserves the source and never starts CI or a push', async t
 });
 
 test('interrupting the owner during fetch backoff leaves the original source without another fetch', async t => {
-  const f = fetchFixture(t, [interruptedSsh]), cwd = f.branch('task');
+  const f = originReadFixture(t, [interruptedSsh]), cwd = f.branch('task');
   const worker = f.start(cwd);
   await until(() => worker.output().includes('Retrying fetch (2/3)'));
   const [active] = queue(f.main);
@@ -186,6 +192,49 @@ test('interrupting the owner during fetch backoff leaves the original source wit
   assert.equal(status(f.main, active.id).state, 'interrupted');
   assert.deepEqual(f.readCalls(), [cwd]);
   assert.deepEqual(f.events(), []);
+});
+
+test('a failed tag read retries the exact ref and does not mistake a reserved tag for an empty response', async t => {
+  const ref = 'refs/tags/v9.9.9';
+  const f = originReadFixture(t, [interruptedSsh], ref), cwd = f.branch('release');
+  command(f.main, 'tag', 'v9.9.9');
+  command(f.main, 'push', 'origin', ref);
+  const completed = await f.start(cwd, '--tag', 'v9.9.9').done;
+  assert.equal(completed.code, 1, completed.output);
+  assert.match(completed.output, /Retrying ls-remote \(2\/3\)/u);
+  assert.match(completed.output, /Release version already exists/u);
+  assert.deepEqual(f.readCalls(), [cwd, cwd]);
+  assert.deepEqual(f.events(), []);
+});
+
+test('ref cleanup retries read-back after a guarded deletion while preserving its exact lease', async t => {
+  const ref = 'refs/heads/codex/published';
+  const f = originReadFixture(t, [interruptedSsh, null, null, temporaryHttp], ref), cwd = f.branch('published');
+  command(cwd, 'push', 'origin', `HEAD:${ref}`);
+  const result = await f.launch(cwd, '--wait').done;
+  assert.equal(result.code, 0, result.output);
+  const receipt = JSON.parse(result.output.trim().split('\n').at(-1));
+  assert.equal(receipt.remoteCleanupState, 'complete');
+  assert.deepEqual(f.readCalls(), [cwd, cwd, cwd, cwd, cwd]);
+  assert.deepEqual(f.events(), ['codex/published']);
+  assert.equal(command(f.main, 'ls-remote', '--refs', 'origin', ref), '');
+});
+
+test('a successful ref command with warnings or malformed output fails exact admission', async t => {
+  for (const [label, injected, reason] of [
+    ['warning', {stderr: 'warning: incomplete inventory'}, /Incomplete git ls-remote metadata/u],
+    ['extra record', {stdout: 'first\nsecond\n'}, /Incomplete remote Git ref/u],
+    ['empty line', {stdout: '\n'}, /Incomplete remote Git ref/u],
+  ]) {
+    await t.test(label, async t => {
+      const f = originReadFixture(t, [injected], 'refs/tags/v9.9.9'), cwd = f.branch('release');
+      const completed = await f.start(cwd, '--tag', 'v9.9.9').done;
+      assert.equal(completed.code, 1, completed.output);
+      assert.match(completed.output, reason);
+      assert.deepEqual(f.readCalls(), [cwd]);
+      assert.deepEqual(f.events(), []);
+    });
+  }
 });
 
 test('default admission detaches and the background alias reuses one owner through FIFO completion', async t => {

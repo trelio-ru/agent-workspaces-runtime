@@ -84,17 +84,19 @@ Repository-specific local gates can use it after observing a live owner of the
 same resource. Lock ownership, cleanup and recovery remain with the resource
 adapter. A missing or unknown owner does not authorize takeover.
 
-Within an ordinary or release ticket, the initial `git fetch --prune origin`
-retries known SSH interruption or timeout diagnostics and Git HTTP 502, 503 or
-504 responses. It makes at most three attempts with pauses of 500 and 1500 ms.
+Within an ordinary or release ticket, the shared origin read policy covers
+`git fetch --prune origin` and `git ls-remote --refs origin <exact-ref>`.
+It retries known SSH interruption or timeout diagnostics and Git HTTP 502, 503
+or 504 responses, with at most three attempts and pauses of 500 and 1500 ms.
 Authentication and host-key failures, unknown errors and cancellation stop the
-fetch. The worker keeps the same FIFO admission and uses the successful fetch's
-base for version checks, rebase and CI. The same read policy applies when
-refreshing refs for local worktree cleanup after a confirmed integration.
-Retry diagnostics expose only the classified failure, without Git's raw
-stderr or remote URLs. The fetch retry never resumes CI or replays a push.
-The guarded main and tag transport still verifies remote state before retrying
-an ambiguous push.
+read. The worker keeps its FIFO admission and uses the successful fetch's base
+for rebase and CI. A clean successful ref query with empty stdout proves
+absence. A warning, wrong ref or duplicate record fails exact admission.
+The same policy covers reads before or after a SHA-guarded task branch deletion
+and the fetch before removing a confirmed integrated worktree. Retry diagnostics
+contain the classified failure without raw Git stderr or remote URLs. Only
+reads enter this retry loop. The guarded main and tag transport verifies remote
+state before retrying an ambiguous push.
 
 An active hosted preparation treats HTTP 502, 503 and 504 on a GitHub metadata
 GET as pending. It also treats a GitHub CLI TCP dial timeout as pending when
