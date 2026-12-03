@@ -439,8 +439,22 @@ test('credential ciphertext survives restart, is separate from sessions and cann
   const def = definition('https://auth.example.test'), first = make();
   try {
     await first.writeCredentials(credential(def)); first.close();
+    // Both forms opened after a worker restart. Preparing the winning form
+    // must let it replace the existing pair without a separate status call.
+    // The form already opened in another worker must still lose the CAS.
+    const replacement = make(), stale = make();
+    try {
+      await replacement.prepare();
+      await stale.prepare();
+      await replacement.writeCredentials({ ...credential(def), login: 'SYNTHETIC_REPLACEMENT' });
+      await assert.rejects(stale.writeCredentials(credential(def)), { code: 'VISUAL_STORAGE_CONFLICT' });
+    } finally { replacement.close(); stale.close(); }
     assert.doesNotMatch(await fs.readFile(first.credentialsFile, 'utf8'), /SYNTHETIC|GEZDGNBV/);
-    const next = make(); assert.equal((await next.readCredentials()).password, 'SYNTHETIC_PASSWORD'); await next.write({ schemaVersion: 2, files: [] }); next.close();
+    const next = make();
+    const saved = await next.readCredentials();
+    assert.equal(saved.login, 'SYNTHETIC_REPLACEMENT');
+    assert.equal(saved.password, 'SYNTHETIC_PASSWORD');
+    await next.write({ schemaVersion: 2, files: [] }); next.close();
     const swapped = await fs.readFile(first.credentialsFile); await fs.writeFile(first.file, swapped);
     await assert.rejects(make().read(), { code: 'VISUAL_STORAGE_CORRUPT' });
     await fs.unlink(first.file); const savedKeys = new Map(keys); keys.clear();

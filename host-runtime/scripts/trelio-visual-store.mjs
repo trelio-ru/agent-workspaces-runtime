@@ -8,6 +8,7 @@ const FORMAT = 'trelio.protected-browser-state/v1';
 const CREDENTIAL_FORMAT = 'trelio.protected-browser-credentials/v1';
 const MAX_STATE = 16 * 1024 * 1024;
 const invalid = code => Object.assign(new Error(code), { code });
+const envelopeRevision = envelope => Object.keys(envelope).length ? browserSnapshotRevision(JSON.stringify(envelope)) : null;
 
 /** Native Keychain calls can remain inside an OS dialog after a N-API abort.
  * Enforce the same original deadline at the JS boundary instead of assuming
@@ -208,7 +209,7 @@ export class ProtectedVisualStore {
   async #readRecord(file, format) {
     await this.#init();
     const envelope = await readPrivateJsonFile(file, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
-    this.#revisions.set(file, Object.keys(envelope).length ? browserSnapshotRevision(JSON.stringify(envelope)) : null);
+    this.#revisions.set(file, envelopeRevision(envelope));
     if (Object.keys(envelope).length === 0) return null;
     let plain;
     try {
@@ -259,6 +260,12 @@ export class ProtectedVisualStore {
       await this.#init();
       const exists = await this.#hasEncryptedRecord();
       await this.#keyBytes(!exists);
+      // Pin the encrypted pair the human is replacing before opening the
+      // form. A fresh worker has never read it. Reading only the envelope
+      // avoids decrypting the old pair and preserves CAS if another worker
+      // changes or deletes it while the form is open.
+      const current = await readPrivateJsonFile(this.credentialsFile, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
+      this.#revisions.set(this.credentialsFile, envelopeRevision(current));
     });
   }
 
@@ -276,7 +283,7 @@ export class ProtectedVisualStore {
         const data = Buffer.concat([cipher.update(plain), cipher.final()]);
         const envelope = { format, scope: this.scope, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
         const current = await readPrivateJsonFile(file, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
-        const revision = Object.keys(current).length ? browserSnapshotRevision(JSON.stringify(current)) : null;
+        const revision = envelopeRevision(current);
         if ((this.#revisions.get(file) ?? null) !== revision) {
           // Browser state is an opaque archive: merging it could resurrect an
           // explicit logout or corrupt IndexedDB. Retain this stopped session's
@@ -304,7 +311,7 @@ export class ProtectedVisualStore {
       // Deletion shares the same CAS boundary as pending credential delivery.
       // A stale setup/fence writer cannot resurrect a forgotten credential.
       const current = await readPrivateJsonFile(this.credentialsFile, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
-      const revision = Object.keys(current).length ? browserSnapshotRevision(JSON.stringify(current)) : null;
+      const revision = envelopeRevision(current);
       if (this.#revisions.has(this.credentialsFile) && this.#revisions.get(this.credentialsFile) !== revision) throw invalid('VISUAL_STORAGE_CONFLICT');
       try { await assertPrivatePathKind(this.credentialsFile, 'file'); await fs.unlink(this.credentialsFile); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }

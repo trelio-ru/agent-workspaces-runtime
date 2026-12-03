@@ -925,6 +925,9 @@ publication tooling также остаются вне этого публичн
   Signed setup guidance uses `trelio.protected-browser-auth-setup/v1` and the
   common local-form renderer. Static paragraphs/approved-origin links never
   change credential/fence fingerprints or trigger account-setting navigation.
+  The setup worker pins the existing encrypted credential revision before
+  presenting the form. It can replace that pair without decrypting the old
+  values or requiring a separate status call. CAS rejects a concurrent change.
   Compatible authentication updates use `trelio.protected-browser-auth-compatibility/v1`:
   bind reusable secrets to exact delivery forms; legacy migration requires full
   signed previous recipes matching the encrypted hash, never a hash exception.
