@@ -256,13 +256,81 @@ export async function recover(cwd, id) {
     fs.unlinkSync(ticketFile(cwd, id, entry.deferredRelease));
   });
 }
-function run(command, args, cwd) {
+const FETCH_RETRY_DELAYS_MS = [500, 1500];
+const FETCH_DIAGNOSTIC_LIMIT = 16 * 1024;
+const TRANSIENT_FETCH_FAILURE = 'GIT_FETCH_TRANSIENT_TRANSPORT';
+
+function fetchFailure(code, signal, stderr) {
+  const operation = `git fetch --prune origin failed (${signal ?? code})`;
+  if (code !== 128) return Error(operation);
+
+  const accessDenied = [
+    /^fatal: Authentication failed for /mu,
+    /^\S+@\S+: Permission denied \(/mu,
+    /^fatal: repository '[^\r\n]+' not found\r?$/mu,
+    /^fatal: unable to access '[^\r\n]+': The requested URL returned error: (?:401|403)\r?$/mu,
+  ].some(pattern => pattern.test(stderr));
+  if (accessDenied) return Error(`${operation}: authentication or repository access denied`);
+  if (/^Host key verification failed\.\r?$/mu.test(stderr)) return Error(`${operation}: host key verification failed`);
+
+  // Match transport diagnostics from SSH/Git, not a generic exit code,
+  // remote-side prose, or Git's generic "Could not read" error.
+  const interruptedSsh = [
+    /^Connection (?:closed|reset) by [a-f0-9:.]+ port \d+\r?$/imu,
+    /^ssh: connect to host \S+ port \d+: Connection timed out\r?$/mu,
+    /^Connection timed out during banner exchange\r?$/mu,
+    /^kex_exchange_identification: (?:Connection closed by remote host|read: Connection reset by peer)\r?$/mu,
+  ].some(pattern => pattern.test(stderr));
+  const temporaryHttp = [
+    /^fatal: unable to access '[^\r\n]+': The requested URL returned error: (?:502|503|504)\r?$/mu,
+    /^error: RPC failed; HTTP (?:502|503|504) curl 22\b/mu,
+  ].some(pattern => pattern.test(stderr));
+  if (!interruptedSsh && !temporaryHttp) return Error(operation);
+  // Only the closed reason leaves this function. Git and credential helpers
+  // can include a private remote or account details in their diagnostics.
+  const reason = interruptedSsh ? 'SSH transport interrupted' : 'temporary HTTP transport failure';
+  return Object.assign(Error(`${operation}: ${reason}`), {code: TRANSIENT_FETCH_FAILURE});
+}
+
+function run(command, args, cwd, {inspectFetch = false} = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {cwd, stdio: 'inherit', shell: false,
-      env: {...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ''}`}});
+    const child = spawn(command, args, {cwd, stdio: inspectFetch ? ['inherit', 'inherit', 'pipe'] : 'inherit', shell: false,
+      env: {...process.env, PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ''}`,
+        ...(inspectFetch ? {LC_ALL: 'C'} : {})}});
+    let stderr = '';
+    if (inspectFetch) {
+      // Drain the entire pipe. A truncated prefix cannot establish eligibility
+      // because a later line may report a permanent rejection.
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { stderr += chunk.slice(0, FETCH_DIAGNOSTIC_LIMIT + 1 - stderr.length); });
+    }
     child.once('error', reject);
-    child.once('close', (code, signal) => code === 0 ? resolve() : reject(Error(`${command} failed (${signal ?? code})`)));
+    child.once('close', (code, signal) => {
+      if (code === 0) return resolve();
+      reject(inspectFetch
+        ? fetchFailure(code, signal, stderr.length > FETCH_DIAGNOSTIC_LIMIT ? '' : stderr)
+        : Error(`${command} failed (${signal ?? code})`));
+    });
   });
+}
+
+async function fetchOrigin(cwd, command, isCancelled) {
+  // The caller already owns the FIFO. Keep the same ticket and rerun only
+  // fetch, so ref discovery and CI use the base from the successful attempt.
+  for (let attempt = 0; ; attempt++) {
+    if (isCancelled()) throw Error('Coordination interrupted');
+    try {
+      await command('git', ['fetch', '--prune', 'origin'], cwd, {inspectFetch: true});
+    } catch (error) {
+      const pause = FETCH_RETRY_DELAYS_MS[attempt];
+      if (isCancelled() || error.code !== TRANSIENT_FETCH_FAILURE || pause === undefined) throw error;
+      console.error(`${error.message}. Retrying fetch (${attempt + 2}/${FETCH_RETRY_DELAYS_MS.length + 1}).`);
+      await delay(pause);
+      continue;
+    }
+    if (isCancelled()) throw Error('Coordination interrupted');
+    return;
+  }
 }
 
 function remoteRefSha(cwd, ref) {
@@ -418,7 +486,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
       await delay(250);
     }
     candidate(cwd, entry);
-    await command('git', ['fetch', '--prune', 'origin'], cwd);
+    await fetchOrigin(cwd, command, () => cancelled);
     // Reserve the exact tag BEFORE CI. A stale proposed version fails here,
     // rather than spending another full gate and discovering the collision later.
     if (tag && git(cwd, 'ls-remote', '--refs', 'origin', `refs/tags/${tag}`)) throw Error('Release version already exists; choose a fresh version before CI');
@@ -474,10 +542,9 @@ export async function coordinate(cwd, tag = '', actions = {}) {
       }
       if (entry.finishWorktree && observation.state === 'succeeded') {
         try {
-          if (cancelled) throw Error('Coordination interrupted');
           // Refresh ancestry outside the mutex. The live FIFO ticket still
           // excludes a new main integration while the network read runs.
-          await command('git', ['fetch', '--prune', 'origin'], canonical);
+          await fetchOrigin(canonical, command, () => cancelled);
           await mutex(canonical, config, () => finishIntegratedWorktree(canonical, entry, git, candidate), () => cancelled);
           observation.localCleanupState = 'complete';
         } catch (error) {

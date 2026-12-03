@@ -20,8 +20,8 @@ const until = async predicate => {
   const deadline = Date.now() + 25_000;
   while (!predicate()) { assert.ok(Date.now() < deadline, 'fixture progress deadline'); await delay(50); }
 };
-function fixture(t, {remoteBranchCleanup = true} = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'git-coordination-'));
+function fixture(t, {remoteBranchCleanup = true, gitEnv = {}} = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-coordination-')));
   const main = path.join(root, 'main'), remote = path.join(root, 'remote.git');
   fs.mkdirSync(main);
   command(root, 'init', '--bare', '--initial-branch=main', remote);
@@ -62,7 +62,7 @@ execFileSync('git',['-C',${JSON.stringify(main)},'merge','--ff-only',sha],{stdio
     return cwd;
   };
   const launch = (cwd, ...args) => {
-    const env = {...process.env}; delete env.CODEX_THREAD_ID; delete env.CODEX_APP_RUNTIME_CLI_PATH;
+    const env = {...process.env, ...gitEnv}; delete env.CODEX_THREAD_ID; delete env.CODEX_APP_RUNTIME_CLI_PATH;
     const child = spawn(process.execPath, [path.join(source, 'git-coordinator.mjs'), ...args], {cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe']});
     processes.push(child); let output = '';
     child.stdout.on('data', value => { output += value; }); child.stderr.on('data', value => { output += value; });
@@ -72,6 +72,121 @@ execFileSync('git',['-C',${JSON.stringify(main)},'merge','--ff-only',sha],{stdio
   return {root, main, remote, branch, launch, start: (cwd, ...args) => launch(cwd, '--worker', ...args),
     events: () => fs.existsSync(path.join(root, 'events')) ? fs.readFileSync(path.join(root, 'events'), 'utf8').trim().split('\n') : []};
 }
+
+// Inject transport stderr only at the origin fetch boundary. All other
+// operations use the real Git binary and the fixture's guarded transport.
+function fetchFixture(t, failures) {
+  const gitEnv = {};
+  const f = fixture(t, {gitEnv});
+  const bin = path.join(f.root, 'bin'), calls = path.join(f.root, 'fetch-calls');
+  fs.mkdirSync(bin);
+  const git = spawnSync('which', ['git'], {encoding: 'utf8'});
+  assert.equal(git.status, 0, git.stderr);
+  const gitPath = git.stdout.trim();
+  Object.assign(gitEnv, {PATH: bin + path.delimiter + process.env.PATH,
+    TRELIO_TEST_FETCH_NODE: process.execPath, TRELIO_TEST_FETCH_SCRIPT: path.join(bin, 'fetch.mjs'),
+    TRELIO_TEST_FETCH_GIT: gitPath});
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh
+if [ "$#" = 3 ] && [ "$1" = fetch ] && [ "$2" = --prune ] && [ "$3" = origin ]; then
+  exec "$TRELIO_TEST_FETCH_NODE" "$TRELIO_TEST_FETCH_SCRIPT" "$@"
+fi
+exec "$TRELIO_TEST_FETCH_GIT" "$@"
+`, {mode: 0o700});
+  const readCalls = () => fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trimEnd().split('\n') : [];
+  fs.writeFileSync(path.join(bin, 'fetch.mjs'), `import fs from 'node:fs';
+import {spawnSync} from 'node:child_process';
+const calls = ${JSON.stringify(calls)};
+const attempt = fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').trimEnd().split('\\n').length : 0;
+fs.appendFileSync(calls, process.cwd() + '\\n');
+const error = ${JSON.stringify(failures)}[attempt];
+if (error) {
+  process.stderr.write(error + '\\n');
+  process.exitCode = 128;
+} else {
+  process.exitCode = spawnSync(process.env.TRELIO_TEST_FETCH_GIT, process.argv.slice(2), {stdio: 'inherit'}).status ?? 1;
+}
+`);
+  return {...f, readCalls};
+}
+
+const interruptedSsh = 'Connection closed by 140.82.121.36 port 443\r\n'
+  + 'fatal: Could not read from remote repository.\n\n'
+  + 'Please make sure you have the correct access rights\nand the repository exists.';
+const temporaryHttp = "fatal: unable to access 'https://fixture-secret@example.invalid/': The requested URL returned error: 503";
+
+test('release fetch recovers within its original ticket before CI and tag publication', async t => {
+  const f = fetchFixture(t, [interruptedSsh, temporaryHttp]), cwd = f.branch('release');
+  const source = command(cwd, 'rev-parse', 'HEAD');
+  const worker = f.start(cwd, '--tag', 'v9.9.9');
+  await until(() => worker.output().includes('Retrying fetch (2/3)'));
+  const [active] = queue(f.main);
+  assert.equal(active.state, 'running');
+  assert.equal(active.sourceSha, source);
+  assert.equal(command(f.main, 'ls-remote', '--tags', 'origin'), '');
+  assert.deepEqual(f.events(), []);
+  const result = await worker.done;
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /temporary HTTP transport failure/u);
+  assert.doesNotMatch(result.output, /fixture-secret/u);
+  assert.deepEqual(f.readCalls(), [cwd, cwd, cwd]);
+  assert.deepEqual(f.events(), ['codex/release']);
+  assert.equal(status(f.main, active.id).state, 'succeeded');
+  assert.equal(command(f.remote, 'rev-parse', 'refs/heads/main'), source);
+  assert.equal(command(f.remote, 'rev-parse', 'refs/tags/v9.9.9^{}'), source);
+});
+
+test('ordinary integration retries both its initial fetch and the read for worktree cleanup', async t => {
+  const f = fetchFixture(t, [interruptedSsh, null, interruptedSsh]), cwd = f.branch('task');
+  const launched = await f.launch(cwd, '--finish-worktree').done;
+  assert.equal(launched.code, 0, launched.output);
+  const {id} = JSON.parse(launched.output);
+  const finished = await f.launch(f.main, '--wait', id).done;
+  assert.equal(finished.code, 0, finished.output);
+  assert.equal(status(f.main, id).localCleanupState, 'complete');
+  assert.deepEqual(f.readCalls(), [cwd, cwd, f.main, f.main]);
+  assert.deepEqual(f.events(), ['codex/task']);
+  assert.equal(fs.existsSync(cwd), false);
+});
+
+test('fetch failure preserves the source and never starts CI or a push', async t => {
+  const authentication = interruptedSsh + "\n"
+    + "fatal: Authentication failed for 'https://fixture-secret@example.invalid/'";
+  for (const [label, failures, count, reason] of [
+    ['access refusal', [authentication], 1, /authentication or repository access denied/u],
+    ['unknown failure', ['fatal: Could not read from remote repository.'], 1, /git fetch --prune origin failed/u],
+    ['exhausted network repeats', [interruptedSsh, interruptedSsh, interruptedSsh], 3, /SSH transport interrupted/u],
+  ]) {
+    await t.test(label, async t => {
+      const f = fetchFixture(t, failures), cwd = f.branch('task');
+      const source = command(cwd, 'rev-parse', 'HEAD');
+      const base = command(f.remote, 'rev-parse', 'refs/heads/main');
+      const result = await f.launch(cwd, '--wait', '--tag', 'v9.9.9').done;
+      assert.equal(result.code, 1, result.output);
+      const receipt = JSON.parse(result.output.trim().split('\n').at(-1));
+      assert.equal(receipt.state, 'failed');
+      assert.match(receipt.error, reason);
+      assert.doesNotMatch(result.output, /fixture-secret/u);
+      assert.equal(f.readCalls().length, count);
+      assert.deepEqual(f.events(), []);
+      assert.equal(command(cwd, 'rev-parse', 'HEAD'), source);
+      assert.equal(command(f.remote, 'rev-parse', 'refs/heads/main'), base);
+      assert.equal(command(f.main, 'ls-remote', '--tags', 'origin'), '');
+      assert.equal(command(f.main, 'ls-remote', '--refs', 'origin', 'refs/heads/codex/task'), '');
+    });
+  }
+});
+
+test('interrupting the owner during fetch backoff leaves the original source without another fetch', async t => {
+  const f = fetchFixture(t, [interruptedSsh]), cwd = f.branch('task');
+  const worker = f.start(cwd);
+  await until(() => worker.output().includes('Retrying fetch (2/3)'));
+  const [active] = queue(f.main);
+  assert.equal(worker.child.kill('SIGTERM'), true);
+  assert.notEqual((await worker.done).code, 0);
+  assert.equal(status(f.main, active.id).state, 'interrupted');
+  assert.deepEqual(f.readCalls(), [cwd]);
+  assert.deepEqual(f.events(), []);
+});
 
 test('default admission detaches and the background alias reuses one owner through FIFO completion', async t => {
   const f = fixture(t), one = f.branch('one'), two = f.branch('two');
