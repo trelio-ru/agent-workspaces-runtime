@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /** Maintainer infrastructure, deliberately outside host-runtime and plugin payloads.
  * One implementation is consumed as an exact Git-pinned development dependency.
- * The lease covers preparation, version reservation, CI and publication, rather
- * than just the short Git transport. It coordinates linked worktrees of a clone;
- * remote fast-forward/tag checks still fence writers from other clones.
+ * Integration owns the main FIFO. Repositories with a tag-only transport can
+ * reserve an integrated release source while other worktrees advance main.
+ * Remote fast-forward and immutable tag checks still fence other clones.
  */
 import {spawn, spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
@@ -17,6 +17,7 @@ import {acknowledgeAdmission, attachChatFollowUp, finishIntegratedWorktree, inte
 const SHA = /^[a-f0-9]{40}$/u;
 const ID = /^\d{12}$/u;
 const TASK_BRANCH = /^codex\/[a-z0-9][a-z0-9._-]*$/u;
+const RELEASE_TAG = /^(?:v|skill-[a-z0-9-]+-v|codex-hooks-source-v)\d+\.\d+\.\d+$/u;
 const startHost = os.hostname();
 const localName = process.platform === 'darwin'
   ? spawnSync('/usr/sbin/scutil', ['--get', 'LocalHostName'], {encoding: 'utf8', timeout: 1000}) : null;
@@ -71,28 +72,72 @@ export function policy(cwd) {
     || (value.verifyLocal !== undefined && (!Array.isArray(value.verifyLocal) || !value.verifyLocal.length
       || value.verifyLocal.some(item => typeof item !== 'string')))
     || (value.remoteBranchCleanup !== undefined && typeof value.remoteBranchCleanup !== 'boolean')
+    || (value.releaseTagOnly !== undefined && typeof value.releaseTagOnly !== 'boolean')
     || !Array.isArray(value.transport) || !value.transport.length || value.transport.some(item => typeof item !== 'string')) {
     throw Error('Invalid repository coordination policy');
   }
   return value;
 }
-function ticketFile(cwd, id, deferredRelease = false) {
-  return path.join(root(cwd), deferredRelease ? id + '.release.json' : id + '.json');
+function ticketFile(cwd, id, {deferredRelease, tagOnly} = {}) {
+  const suffix = tagOnly ? '.tag' : deferredRelease ? '.release' : '';
+  return path.join(root(cwd), id + suffix + '.json');
+}
+
+function releaseFile(cwd, tag) {
+  if (!RELEASE_TAG.test(tag)) throw Error('Invalid immutable release tag');
+  return path.join(root(cwd), 'releases', tag + '.json');
+}
+
+export function readPinnedRelease(cwd, tag) {
+  const filename = releaseFile(cwd, tag);
+  if (!fs.existsSync(path.dirname(filename))) return null;
+  privatePath(path.dirname(filename), true);
+  if (!fs.existsSync(filename)) return null;
+  privatePath(filename);
+  const release = JSON.parse(fs.readFileSync(filename, 'utf8'));
+  if (release.tag !== tag || !SHA.test(release.sha) || !SHA.test(release.baseSha)
+    || (release.dispatchRequested !== undefined && release.dispatchRequested !== true)
+    || (release.runId !== undefined && (!Number.isSafeInteger(release.runId) || release.runId < 1))) {
+    throw Error('Invalid pinned release state');
+  }
+  return release;
+}
+
+export function recordReleaseCi(cwd, tag, change) {
+  // The verifier runs as a child of the tag ticket. Persist the dispatch marker
+  // before making the request and record the selected run as soon as it appears.
+  // A new local worker can then observe the same hosted run after interruption.
+  const ticket = queue(cwd).find(row => row.tagOnly && row.tag === tag);
+  const release = readPinnedRelease(cwd, tag);
+  if (!ticket || !release || ticket.sha !== release.sha || ticket.state !== 'running'
+    || ticket.cwd !== fs.realpathSync(cwd) || !local(ticket) || !descendant(process.pid, ticket.pid)) {
+    throw Error('Recording CI requires the live pinned release owner');
+  }
+  if (change.dispatchRequested === true && !release.dispatchRequested && !release.runId) {
+    release.dispatchRequested = true;
+  } else if (Number.isSafeInteger(change.runId) && change.runId > 0 && !release.runId) {
+    release.runId = change.runId;
+  } else {
+    throw Error('Pinned release CI would change an existing selection');
+  }
+  save(releaseFile(cwd, tag), release);
 }
 
 export function queue(cwd, attempt = 0) {
   if (!fs.existsSync(root(cwd))) return [];
   privatePath(root(cwd), true);
   try {
-    const ordinary = [], deferred = [], ids = new Set();
+    const ordinary = [], deferred = [], tags = [], ids = new Set();
     for (const name of fs.readdirSync(root(cwd)).sort()) {
-      const match = /^(\d{12})(\.release)?\.json$/u.exec(name);
+      const match = /^(\d{12})(\.release|\.tag)?\.json$/u.exec(name);
       if (!match) continue;
       const [, id, suffix] = match;
       const filename = path.join(root(cwd), name); privatePath(filename);
       const row = JSON.parse(fs.readFileSync(filename, 'utf8'));
       if (row.schemaVersion !== 1 || row.id !== id || ids.has(id) || row.deferredRelease !== undefined
-        || (suffix && (!row.tag || row.state !== 'waiting' || row.sourceSha !== row.sha))
+        || (suffix === '.release' && (!row.tag || row.state !== 'waiting' || row.sourceSha !== row.sha))
+        || (suffix === '.tag' ? row.tagOnly !== true || !RELEASE_TAG.test(row.tag)
+          || row.sourceSha !== row.sha : row.tagOnly !== undefined)
         || !Number.isSafeInteger(row.pid) || row.pid < 1
         || row.pgid !== row.pid || typeof row.host !== 'string' || typeof row.cwd !== 'string'
         || !TASK_BRANCH.test(row.branch ?? '') || !SHA.test(row.sha ?? '')
@@ -100,12 +145,13 @@ export function queue(cwd, attempt = 0) {
         || (row.remoteCleanupSha !== undefined && !SHA.test(row.remoteCleanupSha))
         || !['waiting', 'running', 'verified'].includes(row.state) || typeof row.tag !== 'string') throw Error('Invalid coordination ticket');
       ids.add(id);
-      if (suffix) deferred.push({...row, deferredRelease: true});
+      if (suffix === '.tag') tags.push(row);
+      else if (suffix === '.release') deferred.push({...row, deferredRelease: true});
       else ordinary.push(row);
     }
     // Older pins see only numeric tickets. A release enters that inventory
     // only at claim, with an ID earlier than every later ordinary admission.
-    return [...ordinary, ...deferred];
+    return [...ordinary, ...deferred, ...tags];
   } catch (error) {
     // A predecessor may finish between readdir and read. Retry the inventory,
     // never interpret disappearing/malformed state as an empty queue.
@@ -152,8 +198,10 @@ export function status(cwd, id) {
   if (index >= 0) {
     const entry = rows[index];
     const live = local(entry) && inventory().some(row => row.pid === entry.pid && row.live);
-    value = {...entry, state: live ? entry.state : 'recovery_required', position: index + 1};
+    value = {...entry, state: live ? entry.state : 'recovery_required', ...(entry.tagOnly ? {} : {position: index + 1})};
   } else value = result(cwd, id) ?? {id, state: 'unknown'};
+  const release = value.tagOnly && readPinnedRelease(cwd, value.tag);
+  if (release?.runId && release.sha === value.sha) value = {...value, ciRunId: release.runId};
   if (value.logFile !== undefined) {
     if (!/^[a-f0-9]{32}\.log$/u.test(value.logFile)) throw Error('Invalid coordination log');
     value.logPath = path.join(root(cwd), 'logs', value.logFile);
@@ -227,13 +275,20 @@ function candidate(cwd, entry) {
   if (entry && (entry.branch !== branch || entry.sha !== sha)) throw Error('Queued source changed; prepare and enqueue again');
   return {branch, sha};
 }
+function pushOwner(cwd, tag, scope) {
+  const rows = queue(cwd);
+  const pinned = tag && rows.find(row => row.tagOnly && row.tag === tag);
+  if (pinned) return scope === 'tag' ? pinned : undefined;
+  return rows.find(row => !row.tagOnly);
+}
+
 function owned(cwd, entry) {
-  const first = queue(cwd)[0];
+  const first = pushOwner(cwd, entry.tag, entry.tagOnly ? 'tag' : 'main');
   if (first?.id !== entry.id || first.pid !== process.pid || !local(first)) throw Error('FIFO ownership changed');
   return first;
 }
-export function assertPush(cwd, sha, tag = '') {
-  const entry = queue(cwd)[0];
+export function assertPush(cwd, sha, tag = '', scope = 'main') {
+  const entry = pushOwner(cwd, tag, scope);
   if (!SHA.test(sha) || !entry || !local(entry) || entry.state !== 'verified' || entry.cwd !== fs.realpathSync(cwd)
     || entry.sha !== sha || entry.tag !== tag || !descendant(process.pid, entry.pid)) {
     throw Error('Protected push requires the verified live FIFO owner; use git:integrate');
@@ -243,6 +298,19 @@ export function assertPush(cwd, sha, tag = '') {
     throw Error('Local checks must match the published base');
   }
 }
+const releaseWorktreeReason = entry => `Trelio runtime release ${entry.id}`;
+
+function unlockReleaseWorktree(entry) {
+  if (!entry.tagOnly || !fs.existsSync(entry.cwd)) return;
+  const lock = path.resolve(entry.cwd, git(entry.cwd, 'rev-parse', '--git-path', 'locked'));
+  // An integrated release checkout otherwise looks like a cleanup candidate.
+  // Unlock this ticket's native worktree lock, including after exact dead-owner
+  // recovery. A pre-existing/manual lock belongs to its original owner.
+  if (fs.existsSync(lock) && fs.readFileSync(lock, 'utf8').trimEnd() === releaseWorktreeReason(entry)) {
+    git(entry.cwd, 'worktree', 'unlock', '--', entry.cwd);
+  }
+}
+
 export async function recover(cwd, id) {
   if (!ID.test(id)) throw Error('Recovery requires one exact ticket');
   return mutex(cwd, policy(cwd), () => {
@@ -252,8 +320,9 @@ export async function recover(cwd, id) {
     if (!entry || !local(entry) || inventory().some(row => row.live && (row.pid === entry.pid || row.pgid === entry.pgid))) {
       throw Error('Cannot recover an unknown or live owner/process group');
     }
+    unlockReleaseWorktree(entry);
     if (!result(cwd, id)) settle(cwd, entry, {state: 'recovered'});
-    fs.unlinkSync(ticketFile(cwd, id, entry.deferredRelease));
+    fs.unlinkSync(ticketFile(cwd, id, entry));
   });
 }
 const ORIGIN_READ_DELAYS_MS = [500, 1500];
@@ -432,11 +501,84 @@ async function retryRemoteCleanup(cwd, id) {
  * belongs to the repository: runtime's exact native plan, plugin's OS matrix,
  * provider selection and product CI are never replaced by a generic green flag.
  */
+async function publishPinnedRelease(cwd, config, entry, command, cancelled) {
+  const {sha, tag, branch} = entry;
+  const tagRef = `refs/tags/${tag}`;
+  const branchRef = `refs/heads/${branch}`;
+  const origin = git(cwd, 'remote', 'get-url', '--all', 'origin');
+  if (origin.includes('\n') || origin !== git(cwd, 'remote', 'get-url', '--push', '--all', 'origin')) {
+    throw Error('Release requires one matching origin read and push URL');
+  }
+  const readOrigin = ref => readGitOriginRef(cwd, ref, {cancelled});
+  const confirmIntegrated = async () => {
+    await fetchGitOrigin(cwd, {command, cancelled});
+    try { git(cwd, 'merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main'); }
+    catch { throw Error('Release source must be in origin/main; integrate it before starting the release'); }
+  };
+
+  await confirmIntegrated();
+  if (await readOrigin(tagRef)) throw Error('Release version already exists; inspect its published tag before continuing');
+  let release = readPinnedRelease(cwd, tag);
+  if (!release) {
+    const directory = path.dirname(releaseFile(cwd, tag));
+    fs.mkdirSync(directory, {mode: 0o700, recursive: true});
+    privatePath(directory, true);
+    // Full CI tests the exact tree. Its plan uses a fixed ancestor, even
+    // when an already-integrated source is older than today's tip of main.
+    const [, parent] = git(cwd, 'rev-list', '--parents', '-1', sha).split(' ');
+    release = {tag, sha, baseSha: parent ?? sha};
+    save(releaseFile(cwd, tag), release);
+  }
+  if (release.sha !== sha) throw Error(`Release ${tag} is pinned to ${release.sha}`);
+
+  const remoteBranch = await readOrigin(branchRef);
+  if (!release.runId && !release.dispatchRequested) {
+    // Publishing the worktree ref makes an exact workflow dispatch possible.
+    // Once requested or observed, the run can be followed by SHA and run ID
+    // even if the temporary ref has since been deleted.
+    if (remoteBranch && remoteBranch !== sha) throw Error('Release branch changed on origin');
+    if (!remoteBranch) await command('git', ['push', 'origin', `${sha}:${branchRef}`], cwd);
+  }
+  if (config.remoteBranchCleanup && (remoteBranch === sha || !release.runId && !release.dispatchRequested)) {
+    entry.remoteCleanupSha = sha;
+    save(ticketFile(cwd, entry.id, entry), entry);
+  }
+  await command(config.verify[0], [...config.verify.slice(1), '--prepare', sha, tag], cwd);
+  release = readPinnedRelease(cwd, tag);
+  if (!release?.runId) throw Error('Release verification did not record its CI run');
+
+  // Refresh containment immediately before pushing the tag. A fast-forward
+  // of main while CI was running preserves this ancestry and the exact proof.
+  await confirmIntegrated();
+  candidate(cwd, entry);
+  owned(cwd, entry);
+  entry.state = 'verified';
+  save(ticketFile(cwd, entry.id, entry), entry);
+  const proof = `Trelio-CI-Run: ${release.runId}`;
+  const localTag = spawnSync('git', ['rev-parse', '--verify', tagRef], {cwd, encoding: 'utf8'});
+  if (localTag.status !== 0) await command('git', ['tag', '-a', tag, '-m', tag, '-m', proof, sha], cwd);
+  if (git(cwd, 'rev-parse', '--verify', `${tagRef}^{commit}`) !== sha
+    || git(cwd, 'for-each-ref', '--format=%(contents:trailers:key=Trelio-CI-Run)', tagRef).trim() !== proof) {
+    throw Error('Local tag does not match the pinned release source and CI run');
+  }
+
+  const tagObject = git(cwd, 'rev-parse', '--verify', tagRef);
+  assertPush(cwd, sha, tag, 'tag');
+  try { await command('git', ['push', 'origin', `${tagRef}:${tagRef}`], cwd); }
+  catch (error) {
+    // A lost push response must be reconciled against the exact annotated
+    // tag object. Matching only its peeled commit would lose the CI binding.
+    if (await readOrigin(tagRef) !== tagObject) throw error;
+  }
+  if (await readOrigin(tagRef) !== tagObject) throw Error('Remote tag read-back does not match the pinned release');
+  await confirmIntegrated();
+}
+
 export async function coordinate(cwd, tag = '', actions = {}) {
   const config = policy(cwd), initial = candidate(cwd);
   if (tag && actions.finishWorktree) throw Error('Release worktrees remain available for release finalization');
   if (actions.expected) candidate(cwd, actions.expected);
-  if (tag && !/^(?:v|skill-[a-z0-9-]+-v|codex-hooks-source-v)\d+\.\d+\.\d+$/u.test(tag)) throw Error('Invalid immutable release tag');
+  if (tag && !RELEASE_TAG.test(tag)) throw Error('Invalid immutable release tag');
   const canonical = fs.realpathSync(git(cwd, 'config', '--get', config.canonicalKey));
   if (common(canonical) !== common(cwd) || git(canonical, 'branch', '--show-current') !== 'main'
     || git(canonical, 'status', '--porcelain=v1', '-z', '--untracked-files=all')) throw Error('Canonical main must be configured and clean');
@@ -446,6 +588,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
   const stop = () => { if (!cancelled) { cancelled = true; process.kill(-process.pid, 'SIGTERM'); } };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   const command = actions.run ?? run;
+  const tagOnly = Boolean(tag && config.releaseTagOnly);
   try {
     const admission = await mutex(cwd, config, () => {
       if (!fs.existsSync(root(cwd))) fs.mkdirSync(root(cwd), {mode: 0o700});
@@ -460,16 +603,23 @@ export async function coordinate(cwd, tag = '', actions = {}) {
       if (release && (!duplicate || duplicate.id === release.id)) {
         // A join grants access to the existing result only. Do not discard a
         // different source, replace its version, or attach after claim.
-        if (release.deferredRelease && release.sourceSha === initial.sha) return {joinedRelease: release.id};
+        if ((release.deferredRelease || release.tagOnly) && release.sourceSha === initial.sha) {
+          return {joinedRelease: release.id};
+        }
         if (!duplicate) throw Error(`Release ${tag} already has candidate ${release.id}; inspect its status before CI`);
       }
       if (duplicate) throw Object.assign(Error(`FIFO ${duplicate.id} already owns this task; inspect its status`), {code: 'INTEGRATION_ALREADY_QUEUED'});
+      // A pinned release owns its version and worktree, but never a place in
+      // the main FIFO. Ordinary pushes can proceed while its CI runs.
+      const pinned = tagOnly && readPinnedRelease(cwd, tag);
+      if (pinned && pinned.sha !== initial.sha) throw Error(`Release ${tag} is pinned to ${pinned.sha}`);
       const row = {schemaVersion: 1, id: String(next).padStart(12, '0'), pid: process.pid, pgid: process.pid,
-        host: startHost, stableHost, cwd: fs.realpathSync(cwd), ...initial, sourceSha: initial.sha, tag, state: 'waiting',
+        host: startHost, stableHost, cwd: fs.realpathSync(cwd), ...initial, sourceSha: initial.sha, tag,
+        ...(tagOnly ? {tagOnly: true} : {}), state: tagOnly ? 'running' : 'waiting',
         createdAt: new Date().toISOString(), ...(actions.logFile ? {logFile: actions.logFile} : {}),
         ...(actions.finishWorktree ? {finishWorktree: true} : {})};
       save(counter, next + 1);
-      save(ticketFile(cwd, row.id, Boolean(tag)), row);
+      save(ticketFile(cwd, row.id, {tagOnly, deferredRelease: Boolean(tag)}), row);
       return row;
     }, () => cancelled);
     if (admission.joinedRelease) {
@@ -477,8 +627,14 @@ export async function coordinate(cwd, tag = '', actions = {}) {
       return await waitForReleaseObserver(canonical, admission.joinedRelease);
     }
     entry = admission;
-    console.log(`FIFO ${entry.id}: ${entry.branch}${tag ? ' / ' + tag : ''}`);
+    console.log(`${tagOnly ? 'Release' : 'FIFO'} ${entry.id}: ${entry.branch}${tag ? ' / ' + tag : ''}`);
     await acknowledgeAdmission({id: entry.id});
+    if (tagOnly) {
+      await command('git', ['worktree', 'lock', '--reason', releaseWorktreeReason(entry), '--', entry.cwd], cwd);
+      await publishPinnedRelease(cwd, config, entry, command, () => cancelled);
+      observation = {state: 'succeeded', outcome: 'tag_published', ...(await finishRemoteCleanup(cwd, entry, () => cancelled))};
+      return;
+    }
     for (;;) {
       if (cancelled) throw Error('Coordination interrupted');
       // Normal completion removes a ticket under this same short mutex before
@@ -487,7 +643,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
       // falsely demand dead-owner recovery. A crashed owner retains its ticket
       // and is still refused; no age/takeover or unknown-child rule changes.
       const entered = await mutex(cwd, config, () => {
-        const first = queue(cwd)[0];
+        const first = queue(cwd).find(row => !row.tagOnly);
         if (!first || !local(first) || !inventory().some(row => row.pid === first.pid && row.live)) {
           throw Error('First FIFO owner is not live; inspect --status and --recover TICKET');
         }
@@ -496,7 +652,7 @@ export async function coordinate(cwd, tag = '', actions = {}) {
         if (first.deferredRelease) {
           // Admission and promotion share the mutex. An ordinary ticket is
           // either visible first or waits behind the already claimed release.
-          fs.renameSync(ticketFile(cwd, entry.id, true), ticketFile(cwd, entry.id));
+          fs.renameSync(ticketFile(cwd, entry.id, first), ticketFile(cwd, entry.id));
         }
         entry.state = 'running';
         save(ticketFile(cwd, entry.id), entry);
@@ -580,8 +736,9 @@ export async function coordinate(cwd, tag = '', actions = {}) {
         const current = queue(canonical).find(row => row.id === entry.id);
         if (current && (current.pid !== process.pid || !local(current))) throw Error('Cannot remove another ticket');
         if (current) {
+          unlockReleaseWorktree(entry);
           settle(canonical, entry, observation);
-          fs.unlinkSync(ticketFile(canonical, entry.id, current.deferredRelease));
+          fs.unlinkSync(ticketFile(canonical, entry.id, current));
         }
       });
     }
@@ -628,7 +785,7 @@ async function background(cwd, canonical, tag, finishWorktree, followUp) {
 
 export async function main(args = process.argv.slice(2)) {
   const cwd = fs.realpathSync(process.cwd());
-  if (args[0] === '--assert-push' && args.length >= 2 && args.length <= 3) return assertPush(cwd, args[1], args[2]);
+  if (args[0] === '--assert-push' && args.length >= 2 && args.length <= 4) return assertPush(cwd, args[1], args[2], args[3]);
   if (args[0] === '--status' && args.length === 1) return console.log(JSON.stringify(queue(cwd), null, 2));
   if (args[0] === '--status' && args.length === 2) return console.log(JSON.stringify(status(cwd, args[1])));
   if (args[0] === '--wait' && args.length === 2) return waitForIntegration(args[1], id => status(cwd, id));

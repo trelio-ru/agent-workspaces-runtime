@@ -136,7 +136,7 @@ function pages(readApi, cwd, endpoint, key) {
   throw Error('Hosted pagination exceeded bound');
 }
 export async function verifyHosted(cwd, sha, requirements, {prepare = false, validate, timeoutMs = 3_600_000, pollMs = 15_000,
-  event = 'pull_request', dispatch} = {}) {
+  event = 'pull_request', dispatch, pinnedRelease} = {}) {
   if (!['pull_request', 'workflow_dispatch'].includes(event)) throw Error('Unsupported hosted CI event');
   const config = policy(cwd), repo = config.repository;
   const origin = read('git', ['config', '--get', 'remote.origin.url'], cwd);
@@ -150,7 +150,12 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
   // attempt, jobs and repository-specific proof below are still verified in
   // full. Equality is not CI evidence and never admits a missing/failed gate.
   let checkPull = prepare && event === 'pull_request' && sha !== read('git', ['rev-parse', 'refs/remotes/origin/main'], cwd);
+  if (pinnedRelease && (event !== 'workflow_dispatch' || requirements.length !== 1)) {
+    throw Error('A pinned release follows one exact dispatched workflow');
+  }
+  let pinnedRunId = pinnedRelease?.runId;
   const dispatched = new Set();
+  if (pinnedRelease?.dispatchRequested) dispatched.add(requirements[0].file);
   function readApi(...args) {
     try { return api(...args); } catch (error) {
       if (!(error instanceof TemporaryHostedRead) || !prepare) throw error;
@@ -171,21 +176,37 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
     }
     let pending = false;
     for (const requirement of requirements) {
-      const all = pages(readApi, cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}`, 'workflow_runs');
-      if (all === undefined) return 'pending';
-      const matching = all.flatMap(page => page.workflow_runs).filter(run => run.head_sha === sha && run.event === event)
-        .sort((a, b) => b.id - a.id);
-      if (!matching.length && prepare && dispatch && !dispatched.has(requirement.file)) {
-        // Empty exact inventory is the only automatic dispatch path. A failed
-        // or still-discovering run is never replaced by a new attempt here.
-        await dispatch(requirement.file);
-        dispatched.add(requirement.file);
+      let runId = pinnedRunId;
+      if (!runId) {
+        const all = pages(readApi, cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}`, 'workflow_runs');
+        if (all === undefined) return 'pending';
+        const matching = all.flatMap(page => page.workflow_runs).filter(run => run.head_sha === sha && run.event === event)
+          .sort((a, b) => b.id - a.id);
+        if (!matching.length && prepare && dispatch && !dispatched.has(requirement.file)) {
+          // A lost response after dispatch is an unknown write. Record the
+          // request before dispatch so a resumed release searches the same SHA
+          // rather than starting another matrix while GitHub is indexing it.
+          pinnedRelease?.record({dispatchRequested: true});
+          dispatched.add(requirement.file);
+          await dispatch(requirement.file);
+        }
+        if (!matching.length || !pinnedRelease && matching[0].status !== 'completed') {
+          pending = true; continue;
+        }
+        runId = matching[0].id;
       }
-      if (!matching.length || matching[0].status !== 'completed') { pending = true; continue; }
-      const run = readApi(cwd, `repos/${repo}/actions/runs/${matching[0].id}`);
+      const run = readApi(cwd, `repos/${repo}/actions/runs/${runId}`);
       if (run === undefined) return 'pending';
-      if (run.repository?.full_name !== repo || run.head_sha !== sha || run.event !== event
-        || run.path !== `.github/workflows/${requirement.file}` || run.conclusion !== 'success' || run.status !== 'completed') throw Error(`Exact PR gate failed: ${requirement.file}`);
+      if (run.id !== runId || run.repository?.full_name !== repo || run.head_sha !== sha || run.event !== event
+        || run.path !== `.github/workflows/${requirement.file}`) throw Error(`Wrong hosted CI run: ${requirement.file}`);
+      if (pinnedRelease && !pinnedRunId) {
+        pinnedRelease.record({runId});
+        pinnedRunId = runId;
+      }
+      if (run.status !== 'completed') { pending = true; continue; }
+      if (run.conclusion !== 'success') {
+        throw Error(`Exact hosted gate failed: ${requirement.file} (run ${runId}); rerun the failed jobs on that run`);
+      }
       const jobsPages = pages(readApi, cwd, `repos/${repo}/actions/runs/${run.id}/jobs?filter=all`, 'jobs');
       if (jobsPages === undefined) return 'pending';
       validateJobs(run, jobsPages, requirement.jobs);

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
-import {queue, assertPush, recover, status} from './git-coordinator.mjs';
+import {queue, assertPush, recover, status, readPinnedRelease} from './git-coordinator.mjs';
 import {validateJobs, verifyHosted, waitForCi} from './git-hosted-ci.mjs';
 import {integrationLaunchResult} from './git-background.mjs';
 
@@ -20,7 +20,7 @@ const until = async predicate => {
   const deadline = Date.now() + 25_000;
   while (!predicate()) { assert.ok(Date.now() < deadline, 'fixture progress deadline'); await delay(50); }
 };
-function fixture(t, {remoteBranchCleanup = true, gitEnv = {}} = {}) {
+function fixture(t, {remoteBranchCleanup = true, releaseTagOnly = false, gitEnv = {}} = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'git-coordination-')));
   const main = path.join(root, 'main'), remote = path.join(root, 'remote.git');
   fs.mkdirSync(main);
@@ -31,8 +31,20 @@ function fixture(t, {remoteBranchCleanup = true, gitEnv = {}} = {}) {
   fs.mkdirSync(path.join(main, 'scripts'));
   for (const name of ['git-coordinator.mjs', 'git-background.mjs', 'git-follow-up.mjs', 'assert-coordination.mjs']) fs.copyFileSync(path.join(source, name), path.join(main, 'scripts', name));
   fs.writeFileSync(path.join(main, 'git-coordination.json'), JSON.stringify({schemaVersion: 1, repository: 'fixture/runtime',
-    canonicalKey: 'trelio.canonicalMainWorktree', mainMutex: 'main.lock', remoteBranchCleanup, verify: ['node', 'scripts/ci.mjs'], verifyLocal: ['node', 'scripts/ci.mjs'], transport: ['node', 'scripts/push.mjs']}));
+    canonicalKey: 'trelio.canonicalMainWorktree', mainMutex: 'main.lock', remoteBranchCleanup, releaseTagOnly, verify: ['node', 'scripts/ci.mjs'], verifyLocal: ['node', 'scripts/ci.mjs'], transport: ['node', 'scripts/push.mjs']}));
   fs.writeFileSync(path.join(main, 'scripts/ci.mjs'), `import fs from 'node:fs'; import {execFileSync} from 'node:child_process';
+import {readPinnedRelease, recordReleaseCi} from './git-coordinator.mjs';
+const tag=process.argv[2]==='--prepare' && process.argv[4];
+if(tag) {
+  const cwd=process.cwd();
+  const release=readPinnedRelease(cwd, tag);
+  if (!release.dispatchRequested) {
+    recordReleaseCi(cwd, tag, {dispatchRequested:true});
+    fs.appendFileSync(${JSON.stringify(path.join(root, 'release-dispatches'))}, tag+'\\n');
+  }
+  if(fs.existsSync(${JSON.stringify(path.join(root, 'lost-dispatch-response'))})) throw Error('Synthetic lost CI response');
+  if(!release.runId) recordReleaseCi(cwd, tag, {runId: 12345});
+}
 const branch=execFileSync('git',['branch','--show-current'],{encoding:'utf8'}).trim();
 fs.appendFileSync(${JSON.stringify(path.join(root, 'events'))},branch+'\\n');
 if(fs.existsSync(${JSON.stringify(path.join(root, 'fail'))}))throw Error('Synthetic executed CI failure');
@@ -45,6 +57,17 @@ execFileSync('git',['-C',${JSON.stringify(main)},'merge','--ff-only',sha],{stdio
   command(main, 'add', '.'); command(main, 'commit', '-m', 'Основа');
   command(main, 'remote', 'add', 'origin', remote); command(main, 'push', '-u', 'origin', 'main');
   command(main, 'config', 'trelio.canonicalMainWorktree', main);
+  if (releaseTagOnly) {
+    // Exercise the real protected ref hook during both ordinary and tag-only
+    // pushes. The synthetic CI never contacts a real GitHub repository.
+    const hooks = path.join(main, '.githooks');
+    fs.mkdirSync(hooks);
+    fs.copyFileSync(path.join(source, '../.githooks/pre-push'), path.join(hooks, 'pre-push'));
+    fs.chmodSync(path.join(hooks, 'pre-push'), 0o755);
+    command(main, 'config', 'core.hooksPath', hooks);
+    // Keep the fixture hooks outside committed changes to the task.
+    fs.writeFileSync(path.join(main, '.git/info/exclude'), '\n/.githooks/\n', {flag: 'a'});
+  }
   const processes = [];
   t.after(async () => {
     // These are only process groups created by this synthetic fixture.
@@ -557,6 +580,59 @@ test('only an unclaimed release yields to new main work and shares its exact res
   assert.deepEqual(f.events(), ['codex/one', 'codex/two', 'codex/release-task', 'codex/other']);
 });
 
+test('an integrated release resumes the same CI and tags the fixed source while main advances', async t => {
+  const f = fixture(t, {releaseTagOnly: true}), release = f.branch('release-task');
+  const tag = 'v9.9.9', sha = command(release, 'rev-parse', 'HEAD');
+  const premature = await f.start(release, '--tag', tag).done;
+  assert.equal(premature.code, 1, premature.output);
+  assert.match(premature.output, /integrate it before starting the release/);
+  assert.deepEqual(f.events(), []);
+  const integrated = await f.start(release).done;
+  assert.equal(integrated.code, 0, integrated.output);
+
+  const lostResponse = path.join(f.root, 'lost-dispatch-response');
+  fs.writeFileSync(lostResponse, '');
+  const interrupted = await f.start(release, '--tag', tag).done;
+  assert.equal(interrupted.code, 1, interrupted.output);
+  assert.match(interrupted.output, /lost CI response/);
+  const pinned = readPinnedRelease(release, tag);
+  assert.equal(pinned.sha, sha);
+  assert.equal(pinned.dispatchRequested, true);
+  assert.equal(pinned.runId, undefined);
+  fs.rmSync(lostResponse);
+
+  const hold = path.join(f.root, 'hold-release');
+  fs.writeFileSync(hold, '');
+  const resumed = f.start(release, '--tag', tag);
+  await until(() => f.events().length === 2);
+  assert.equal(readPinnedRelease(release, tag).runId, 12345);
+  const cleanup = (...args) => spawnSync(process.execPath, [path.join(source, 'git-finish-worktree.mjs'), ...args],
+    {cwd: f.main, encoding: 'utf8'});
+  const audit = cleanup('--check', '--no-fetch');
+  assert.equal(audit.status, 0, audit.stderr);
+  const cleanupRelease = cleanup('--dry-run', '--no-fetch', release);
+  assert.notEqual(cleanupRelease.status, 0);
+  assert.match(cleanupRelease.stderr, /worktree удерживается Git lock/u);
+  const next = f.branch('next');
+  const nextSha = command(next, 'rev-parse', 'HEAD');
+  const advanced = f.start(next);
+  await until(() => command(f.main, 'rev-parse', 'HEAD') === nextSha);
+  const advancedResult = await advanced.done;
+  assert.equal(advancedResult.code, 0, advancedResult.output);
+  assert.equal(queue(f.main)[0].tagOnly, true);
+  fs.rmSync(hold);
+  const published = await resumed.done;
+  assert.equal(published.code, 0, published.output);
+  assert.equal(command(f.remote, 'rev-parse', 'main'), nextSha);
+  assert.equal(command(f.remote, 'rev-parse', `refs/tags/${tag}^{}`), sha);
+  assert.equal(command(f.remote, 'for-each-ref', '--format=%(contents:trailers:key=Trelio-CI-Run,valueonly)', `refs/tags/${tag}`).trim(), '12345');
+  assert.equal(fs.readFileSync(path.join(f.root, 'release-dispatches'), 'utf8'), tag + '\n');
+  assert.equal(command(release, 'rev-parse', 'HEAD'), sha);
+  const after = cleanup('--dry-run', '--no-fetch', release);
+  assert.equal(after.status, 0, after.stderr);
+  assert.deepEqual(queue(f.main), []);
+});
+
 test('exact recovery releases a dead waiting release without skipping ordinary work', async t => {
   const f = fixture(t), one = f.branch('one'), release = f.branch('waiting-release');
   const first = f.start(one);
@@ -698,12 +774,14 @@ const fs = require('node:fs');
 const s = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, 'utf8'));
 const [verb, endpoint] = process.argv.slice(2);
 if (verb !== 'api' || endpoint.includes('/pulls?')) process.exit(90);
-const run = {id: 5, run_attempt: 2, head_sha: ${JSON.stringify(sha)}, event: 'pull_request',
+const run = {id: 5, run_attempt: 2, head_sha: ${JSON.stringify(sha)}, event: s.event ?? 'pull_request',
   repository: {full_name: 'fixture/runtime'}, path: '.github/workflows/check.yml',
   status: 'completed', conclusion: s.mode === 'failed' ? 'failure' : 'success'};
 let result;
-if (endpoint.includes('/workflows/')) result = {total_count: s.mode === 'missing' ? 0 : 1,
-  workflow_runs: s.mode === 'missing' ? [] : [run]};
+if (endpoint.includes('/workflows/')) {
+  const runs = s.mode === 'missing' ? [] : s.mode === 'newer' ? [run, {...run, id: 6}] : [run];
+  result = {total_count: runs.length, workflow_runs: runs};
+}
 else if (endpoint.includes('/jobs?')) {
   const params = new URLSearchParams(endpoint.split('?')[1]);
   if (params.get('per_page') !== '25') process.exit(92);
@@ -761,6 +839,22 @@ process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
     fs.writeFileSync(state, JSON.stringify({mode: 'dial-timeout'}));
     await verify(5000);
     assert.equal(validated, 3, 'a socket timeout still requires complete evidence');
+    // A lost workflow-dispatch response keeps the original marker, and a
+    // resumed exact run is read by ID even if a newer one now exists.
+    const releaseEvent = 'workflow_dispatch';
+    const pinned = {record: change => Object.assign(pinned, change)};
+    const releaseGate = dispatch => verifyHosted(cwd, sha, [{file: 'check.yml', jobs: ['Required']}],
+      {prepare: true, timeoutMs: 0, event: releaseEvent, pinnedRelease: pinned, dispatch});
+    fs.writeFileSync(state, JSON.stringify({mode: 'missing', event: releaseEvent}));
+    await assert.rejects(releaseGate(() => { throw Error('Synthetic dispatch response lost'); }), /response lost/);
+    assert.equal(pinned.dispatchRequested, true);
+    await assert.rejects(releaseGate(() => assert.fail('would dispatch twice')), /incomplete/);
+    fs.writeFileSync(state, JSON.stringify({mode: 'success', event: releaseEvent}));
+    await releaseGate();
+    assert.equal(pinned.runId, 5);
+    fs.writeFileSync(state, JSON.stringify({mode: 'newer', event: releaseEvent}));
+    await releaseGate();
+
     for (const mode of ['other-dial-timeout', 'partial-dial-timeout']) {
       fs.writeFileSync(state, JSON.stringify({mode}));
       await assert.rejects(verify(5000), /Incomplete GitHub CI metadata/);

@@ -19,7 +19,7 @@ const maintainerDocument = file => /^(?:(?:AGENTS|README|SECURITY)\.md|docs\/.+\
 const gitInputs = new Set(['git-coordination.json', '.gitattributes',
   '.githooks/pre-commit', '.githooks/pre-push', ...[
     'git-coordinator.mjs', 'git-background.mjs', 'git-follow-up.mjs', 'git-hosted-ci.mjs', 'git-finish-worktree.mjs',
-    'git-main-guard.sh', 'assert-coordination.mjs', 'push-main.sh', 'assert-clean-worktree.sh',
+    'git-main-guard.sh', 'assert-coordination.mjs', 'push-main.sh', 'assert-clean-worktree.sh', 'verify-integration-ci.mjs',
     'configure-canonical-main.sh', 'create-task-worktree.sh',
   ].map(file => `scripts/${file}`)]);
 

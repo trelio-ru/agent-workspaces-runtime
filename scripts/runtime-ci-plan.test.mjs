@@ -201,6 +201,10 @@ test('run selection needs exact successful PR source and repository even when me
   assert.equal(selectRuntimeCiRun([{workflow_runs: [dispatched]}], releaseTarget).runId, run.id);
   assert.throws(() => selectRuntimeCiRun([{workflow_runs: [dispatched,
     {...dispatched, id: run.id + 1, conclusion: 'failure'}]}], releaseTarget), /successful hosted gate/u);
+  const withNewerRun = [{workflow_runs: [dispatched, {...dispatched, id: run.id + 1, conclusion: 'failure'}]}];
+  assert.equal(selectRuntimeCiRun(withNewerRun, {...releaseTarget, runId: run.id}).runId, run.id);
+  assert.throws(() => selectRuntimeCiRun(withNewerRun, {...releaseTarget, runId: run.id + 1}), /successful hosted gate/u);
+  assert.throws(() => selectRuntimeCiRun(withNewerRun, {...releaseTarget, runId: run.id + 2}), /successful hosted gate/u);
   for (const changed of [{head_sha: baseSha}, {event: 'push'}, {status: 'in_progress'}, {conclusion: 'failure'},
     {repository: {full_name: 'other/repository'}}, {run_attempt: 0}, {id: 0}])
     assert.throws(() => selectRuntimeCiRun([{workflow_runs: [{...run, ...changed}]}], target));

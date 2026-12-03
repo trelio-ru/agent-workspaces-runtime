@@ -142,12 +142,14 @@ export const readRuntimeCiPlan = ({repository = ROOT, baseSha, headSha, full = f
 };
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
-export const selectRuntimeCiRun = (pages, {headSha, repository, event = 'pull_request'}) => {
-  if (!SHA.test(headSha ?? '') || typeof repository !== 'string') throw Error('Invalid CI run target');
+export const selectRuntimeCiRun = (pages, {headSha, repository, event = 'pull_request', runId}) => {
+  if (!SHA.test(headSha ?? '') || typeof repository !== 'string'
+    || (runId !== undefined && !positive(runId))) throw Error('Invalid CI run target');
   if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page.workflow_runs))) throw Error('Incomplete CI runs');
   const candidates = pages.flatMap(page => page.workflow_runs).filter(run => run.head_sha === headSha
     && run.event === event
-    && run.repository?.full_name === repository && positive(run.id) && positive(run.run_attempt));
+    && run.repository?.full_name === repository && positive(run.id) && positive(run.run_attempt)
+    && (runId === undefined || run.id === runId));
   const run = candidates.sort((a, b) => b.id - a.id)[0];
   if (!run || run.status !== 'completed' || run.conclusion !== 'success') throw Error('Exact successful hosted gate is required');
   return {runId: run.id, runAttempt: run.run_attempt, headSha, event: run.event};
@@ -224,7 +226,10 @@ const main = () => {
     if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `profile=${plan.profile}\n`);
     console.log(`Runtime CI profile: ${plan.profile} (${plan.reason})`);
   } else if (command === 'select-run') {
-    const selection = selectRuntimeCiRun(json(args.runs), {headSha: args.head, repository: process.env.GITHUB_REPOSITORY, event: 'workflow_dispatch'});
+    // The release annotation selects a run, not the authority to publish it.
+    // Revalidate the exact source, workflow inventory, result and job proofs.
+    const selection = selectRuntimeCiRun(json(args.runs), {headSha: args.head, repository: process.env.GITHUB_REPOSITORY,
+      event: 'workflow_dispatch', runId: Number(args['run-id'])});
     write(args.output, selection);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `run-id=${selection.runId}\nrun-attempt=${selection.runAttempt}\n`);
   } else if (command === 'select-inputs') {

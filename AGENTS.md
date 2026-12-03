@@ -2123,11 +2123,11 @@ Exact legacy template bytes для распознавания при мигра�
   Worktree с локальными изменениями или невлитой работой сохраняй.
 - Завершённая правка получает commit на русском, затем `npm run git:integrate`.
   Общая очередь linked worktree удерживает место до fresh fetch/rebase, локальных
-  проверок diff и guarded main push/read-back. Обычные вливания идут FIFO перед
-  ожидающим выпуском до его захвата. Релиз отдельно публикует ветку
-  и запускает full hosted CI. Не менять HEAD
-  или files ожидающей/работающей ветки. Старые wrappers и boolean-флаги не
-  заменяют live owner ancestry и verified exact SHA в canonical pre-push.
+  проверок diff и guarded main push/read-back. Runtime release принимает
+  уже влитый SHA, резервирует версию и фиксирует hosted run. Пока CI идёт,
+  обычные вливания продолжаются. Не менять HEAD или files ожидающей/работающей
+  ветки. Canonical pre-push проверяет live owner, exact SHA и scope ref:
+  release-ticket разрешает только свой tag.
   Waiter ticket/process observation shares the same short mutex as predecessor removal; dead/unknown owners still refuse. A disappeared/replaced mutex is freshly reacquired after owner exit; unchanged dead claims are never stolen.
   The bounded unpublished-owner allowance belongs to the SAME directory's ownerless observation, never the preceding live-owner wait; unchanged empty claims still refuse without removal.
   Shell transport retries only natural live-FIFO mutex acquisition under one fixed bound; never delete an unchanged dead/foreign claim, borrow authority or replay a push.
@@ -2137,8 +2137,8 @@ Exact legacy template bytes для распознавания при мигра�
   попытка в том же run и SHA. Успех сохраняется при выборочном повторе
   с тем же планом и неизменными входными артефактами.
   Временная занятость CI и TCP dial timeout точного GitHub GET до HTTP-ответа
-  сохраняют тикет в исходном бюджете. Повтор снова проверяет полный exact
-  attempt. Допустимые наблюдения описаны в контракте координации.
+  сохраняют тикет в исходном бюджете. После прерывания продолжай тот же hosted
+  run. Допустимые наблюдения описаны в контракте координации.
   `git fetch` и точный `git ls-remote` повторяются при временном транспортном
   сбое в том же тикете по контракту чтения origin.
   Повтор `push` требует read-back текущих remote refs.
@@ -2170,11 +2170,11 @@ Exact legacy template bytes для распознавания при мигра�
   Только подтверждённый terminal legacy Run без всего `workspace/` может
   уступить существующей привязанной копии. Обычные проверки local Git и native
   Run идут до claim; старые каталоги не удаляются.
-- Stable runtime tag создаётся только по явной команде на runtime release и
-  резервируется до CI через `npm run git:integrate -- --wait --tag vX.Y.Z` в Codex.
-  Низкоуровневый `git:push-main` доступен только verified владельцу очереди.
-  Для уже влитого exact main SHA release-ticket публикует свою ветку для
-  явного dispatch full. Пустой PR не нужен.
+- Для явно порученного runtime release сначала влей исходники через
+  `npm run git:integrate -- --wait`. Из чистого worktree этого SHA продолжи
+  `npm run git:integrate -- --wait --tag vX.Y.Z`. Тег фиксирует проверенный
+  hosted run. Рост main допускается, пока он содержит этот SHA.
+  Низкоуровневый `git:push-main` остаётся транспортом вливания.
 
 ## Проверки
 

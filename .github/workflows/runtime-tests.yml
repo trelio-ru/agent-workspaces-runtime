@@ -821,8 +821,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          run_id="$(git for-each-ref --format='%(contents:trailers:key=Trelio-CI-Run,valueonly)' "$GITHUB_REF")"
+          [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/workflows/runtime-tests.yml/runs?head_sha=$GITHUB_SHA&event=workflow_dispatch&per_page=100" > "$RUNNER_TEMP/runs.json"
-          node scripts/runtime-ci-plan.mjs select-run --runs "$RUNNER_TEMP/runs.json" --head "$GITHUB_SHA" --output "$RUNNER_TEMP/selection.json"
+          node scripts/runtime-ci-plan.mjs select-run --runs "$RUNNER_TEMP/runs.json" --head "$GITHUB_SHA" --run-id "$run_id" --output "$RUNNER_TEMP/selection.json"
       - name: Resolve immutable artifacts from effective producer jobs
         id: inputs
         env:

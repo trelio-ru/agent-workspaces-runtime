@@ -299,7 +299,8 @@ if (!currentEntry || currentEntry.branch !== MAIN_BRANCH_REF) {
 if (checkOnly) {
   const cleanupCandidates = [];
   for (const entry of worktrees) {
-    if (!entry.branch?.startsWith(CODEX_BRANCH_PREFIX)) continue;
+    // An integrated checkout can still be actively verifying a pinned tag.
+    if (entry.locked || !entry.branch?.startsWith(CODEX_BRANCH_PREFIX)) continue;
 
     const branchTipResult = runGit(
       ["rev-parse", "--verify", `${entry.branch}^{commit}`],
@@ -367,6 +368,7 @@ const targetEntry = worktrees.find(
 if (!targetEntry) {
   fail(`путь не является зарегистрированным worktree этого репозитория: ${targetPath}`);
 }
+if (targetEntry.locked) fail("целевой worktree удерживается Git lock");
 if (!targetEntry.branch) fail("detached worktree автоматически не удаляется");
 if (!targetEntry.branch.startsWith(CODEX_BRANCH_PREFIX)) {
   fail("автоматически удаляются только task-ветки codex/*");

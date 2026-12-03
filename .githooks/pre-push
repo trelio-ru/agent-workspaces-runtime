@@ -3,10 +3,13 @@ set -euo pipefail
 source_sha=""
 release_tag=""
 protected=0
+scope="tag"
 while read -r local_ref local_oid remote_ref remote_oid; do
   if [[ "${remote_ref}" == "refs/heads/main" ]]; then
     protected=1
+    if [[ -n "${source_sha}" && "${source_sha}" != "${local_oid}" ]]; then exit 1; fi
     source_sha="${local_oid}"
+    scope="main"
   elif [[ "${remote_ref}" =~ ^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+|codex-hooks-source-v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
     if [[ -n "${release_tag}" ]]; then echo 'One release tag per queued operation is required' >&2; exit 1; fi
     protected=1
@@ -19,5 +22,5 @@ while read -r local_ref local_oid remote_ref remote_oid; do
 done
 if [[ "${protected}" == 1 ]]; then
   hook_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  node "${hook_directory}/../scripts/assert-coordination.mjs" "${source_sha}" "${release_tag}"
+  node "${hook_directory}/../scripts/assert-coordination.mjs" "${source_sha}" "${release_tag}" "${scope}"
 fi

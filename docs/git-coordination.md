@@ -1,41 +1,58 @@
 # Maintainer Git coordination
 
-`npm run git:integrate` coordinates all linked worktrees of one clone.
-Ordinary tickets run in admission order. They take priority over releases
-until a release claims the empty ordinary queue under the main mutex.
-Release tickets claim in admission order with no extra collection delay.
-After claim, later arrivals wait behind the release. The owner fetches and
-rebases the final candidate, runs CI, pushes main and reads it back. Release
-tickets publish their branch and run the repository's release CI.
-Do not edit a queued branch, HEAD or files. Another clone remains an external
-writer: remote advance stops transport and requires a deliberate new enqueue.
+`npm run git:integrate` coordinates ordinary integration across linked
+worktrees of one clone. Integration takes the main FIFO, fetches and rebases
+the task source, runs the repository's ordinary gate and verifies the main push.
+Keep a queued branch and worktree unchanged while its owner is active.
 
-For an explicitly authorized release use
-`npm run git:integrate -- --tag vX.Y.Z`. Prepare the intended source/manifest
-version before enqueue. The ticket checks that exact version against remote tags
-BEFORE CI. A collision stops before the expensive gate; it never overwrites or
-silently renumbers a release. Tag creation follows verified CI and main+tag push
-is atomic. Artifact signing/activation and their CAS/read-back remain separate
-existing release steps. This command alone is not a product/runtime release.
+## Host runtime releases
 
-A second request for the same tag and original SHA can join a waiting release
-across worktrees. It acquires no ticket and leaves its worktree available for
-normal cleanup. A different source for the same tag is refused before CI.
-Different tags keep independent tickets. A caller marked `releaseRole=observer`
-sees the same integration result, with exit 3 for a successful observation so
-that shell chains cannot start a second publication. With a detached launch it
-gets the ticket immediately. Only the original launch continues the release.
-Reading `--wait TICKET` reports outcome without transferring ownership.
+A runtime release publishes one already integrated commit. Keep its worktree
+available and run the two commands in this order:
 
-For an already integrated exact main SHA the release ticket publishes its branch
-and uses the same full dispatch. It reuses successful evidence for the exact SHA
-and verifies the latest run, effective required jobs and native receipt.
+```sh
+npm run git:integrate -- --wait
+npm run git:integrate -- --wait --tag vX.Y.Z
+```
 
-The short existing main mutex serializes ordinary admission and release claim.
-A deferred release starts as `<ticket>.release.json`. The claim atomically
-renames it to the numeric filename used by existing guards with the same ticket
-ID. Older workers therefore see the release in their FIFO only after claim.
-A durable ticket protects CI. Worktree creation remains available.
+To release a previously integrated commit, run only the second command from a
+clean task worktree at that commit. The release verifies that the commit is
+reachable from a fresh `origin/main`. The first release preparation reserves
+the version and source together, with the source's first parent as the default
+base for a new full CI plan. Ordinary work can advance main throughout CI.
+The release owns its version and worktree without occupying the main FIFO.
+Its native worktree lock keeps automatic cleanup from removing the integrated
+checkout during CI. Normal completion and exact dead-owner recovery release
+that ticket's lock.
+
+The verifier records a CI request before dispatching it and retains the exact
+run ID as soon as GitHub reports it. A resumed release follows that run and
+reuses its successful job results. For a known failed job, use
+`gh run rerun RUN_ID --job JOB_ID` on the same workflow run, then resume the
+same version from its pinned source. An unresolved dispatch response keeps
+its request marker. Look up the run for the pinned SHA before making another
+dispatch decision. `--status TICKET` exposes the recorded CI run ID.
+
+Publication pushes only the annotated tag after verifying the complete hosted
+gate and fresh ancestry. The annotation pins the CI run for the tag builder,
+which verifies the authenticated jobs and builds the exact artifact.
+Signing and production activation keep their independent CAS and read-back.
+A version collision fails before CI. An interrupted push can be checked
+against the exact annotated tag on origin.
+
+A concurrent call for the same version and source may observe the existing
+ticket. It returns exit 3 on shared success so only the original worker
+continues publication. `--wait TICKET` reads that outcome. A different
+source requires a different version.
+
+## Shared coordinator
+
+Other repository policies keep their existing main-and-tag transport unless
+they opt into integrated tag publication. The short existing main mutex
+serializes FIFO admission and promotion. Tag-only releases use separate
+ticket files inside the same private repository state. The original owner
+and process-group checks apply to both ticket types. Ordinary transport
+still checks the current origin base before a main push.
 Waiting workers read the first ticket and its process inventory under that same
 mutex, so normal predecessor removal/exit is an atomic handoff rather than a
 false dead-owner failure. An unchanged dead ticket still requires exact recovery. An occupied mutex may also
@@ -56,8 +73,9 @@ borrows ownership, repeats a push or renews CI/admission. The normal pre-transpo
 and pre-push owner/SHA/tag checks remain mandatory. Refused owner-file prose is
 never dumped to the diagnostic stream. Real Git fixtures cover the live-FIFO
 overlap and preserve unrelated/dead claims before ordinary guarded tag transport.
-Canonical pre-push checks live process ancestry, exact worktree/branch/SHA/tag
-and verified ticket state. A caller-authored boolean, direct main/tag push or
+Canonical pre-push checks live process ancestry, exact worktree/branch/SHA/tag,
+ref scope and verified ticket state. An integrated tag ticket authorizes its
+one tag ref. A caller-authored boolean, direct main/tag push or
 old transport wrapper cannot borrow the slot. Required CI remains repository
 owned: ordinary runtime checks bind the live ticket to the published base and
 source. For releases, the verifier recomputes the full plan and checks each required job
@@ -89,8 +107,8 @@ Within an ordinary or release ticket, the shared origin read policy covers
 It retries known SSH interruption or timeout diagnostics and Git HTTP 502, 503
 or 504 responses, with at most three attempts and pauses of 500 and 1500 ms.
 Authentication and host-key failures, unknown errors and cancellation stop the
-read. The worker keeps its FIFO admission and uses the successful fetch's base
-for rebase and CI. A clean successful ref query with empty stdout proves
+read. The worker keeps its admission. Ordinary integration uses the successful fetch
+for rebase. Runtime release uses it to check containment of the pinned source. A clean successful ref query with empty stdout proves
 absence. A warning, wrong ref or duplicate record fails exact admission.
 The same policy covers reads before or after a SHA-guarded task branch deletion
 and the fetch before removing a confirmed integrated worktree. Retry diagnostics
@@ -102,8 +120,9 @@ An active hosted preparation treats HTTP 502, 503 and 504 on a GitHub metadata
 GET as pending. It also treats a GitHub CLI TCP dial timeout as pending when
 the diagnostic identifies the exact API URL and no HTTP bytes were received.
 The next read checks the exact workflow and attempt again, including all job
-pages. Other failures, partial or invalid data, and a failed check still stop
-the ticket. Reads never replay a dispatch, PR creation or transport.
+pages. Other failures, partial or invalid data, and a failed check stop the current
+invocation. The source and CI identity remain available for release resume.
+Reads never replay a dispatch, PR creation or transport.
 Exhausting the original time budget leaves the candidate available for
 inspection.
 
