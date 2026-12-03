@@ -36,6 +36,12 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- Native exports from an observed file action use Chromium’s launch-private
+  download directory and the existing attachment receipt. Match the top frame
+  or direct child and the native download item for that one click. Import the
+  bytes without replaying the provider request or using its filename. See
+  [original attachments](docs/visual-browser.md#входящие-вложения).
+
 - Path-bound protected password forms may enable their own submit on input.
   Recheck the same button and POST destination while filling. Require native
   enablement before clicking, and keep the original attempt fence if it never

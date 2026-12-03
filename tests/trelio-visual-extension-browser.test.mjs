@@ -1474,6 +1474,68 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
 });
 
 
+test('a native export from a hidden child frame returns the exact downloaded original',
+  { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-native-original-')));
+    const original = Buffer.from('%PDF-1.7\nSYNTHETIC_NATIVE_ORIGINAL\n%%EOF\n');
+    const events = [];
+    const server = http.createServer((request, response) => {
+      events.push(request.url);
+      if (request.url === '/original') {
+        response.writeHead(200, { 'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="synthetic-provider-name.pdf"', 'Content-Length': original.length });
+        response.end(original);
+        return;
+      }
+      response.writeHead(200, { 'Content-Type': 'text/html' });
+      response.end(`<!doctype html><body>Export fixture
+        <button style="position:absolute;left:30px;top:60px" onclick="exportFile(true)">Blob</button>
+        <button style="position:absolute;left:30px;top:120px" onclick="exportFile(false)">Link</button>
+        <script>
+          async function exportFile(asBlob) {
+            // Mirror a file menu that starts a single native download using
+            // a new, same-origin frame. The Blob has no interceptable body.
+            const url = asBlob ? URL.createObjectURL(await (await fetch('/original')).blob()) : '/original';
+            const frame = document.createElement('iframe');
+            frame.hidden = true;
+            document.body.append(frame);
+            const link = frame.contentDocument.createElement('a');
+            link.href = url;
+            link.download = 'synthetic-provider-name.pdf';
+            frame.contentDocument.body.append(link);
+            link.click();
+          }
+        </script>`);
+    });
+    const fixture = ownFixtureHttpServer(server, t.signal);
+    let browser;
+    try {
+      await fixture.listen();
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+      browser = new ExtensionVisualBrowser({ dependencies, store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} },
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], observationMode: 'text',
+        attachmentDownloads: true, lease: { deadlineAt: Date.now() + 105_000 }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
+      assert.equal((await browser.call('navigate', { url: origin + '/' })).state, 'ready');
+      for (const y of [70, 130]) {
+        const frame = await browser.call('read-text');
+        assert.match(frame.text, /Export fixture/u);
+        const file = await browser.call('download-attachment', { frameId: frame.frameId, x: 50, y });
+        assert.equal(file.kind, 'trelio.browser-file/v1', file.reason);
+        assert.deepEqual(await fs.readFile(file.filePath), original);
+        assert.equal(file.sha256, createHash('sha256').update(original).digest('hex'));
+        assert.equal(file.mimeType, 'application/pdf');
+        assert.doesNotMatch(JSON.stringify(file), /synthetic-provider-name|dataBase64|nativeDownloadId/u);
+      }
+      assert.equal(events.filter(url => url === '/original').length, 2, 'each selected export requests the original once');
+    } finally {
+      try { await browser?.close(); } finally {
+        await fixture.stop();
+        await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      }
+    }
+  });
+
 test('signed attachment policy downloads opaque originals without rendering them in Chromium',
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-opaque-original-')));

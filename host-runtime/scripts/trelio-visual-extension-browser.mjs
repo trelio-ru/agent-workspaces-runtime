@@ -181,7 +181,7 @@ export function visualExtensionManifest(matches, port, observationMode = 'image'
   // scoped to the current pass. The extension cannot connect to another host.
   const cookieHosts = profileAuthentication ? ['http://*/*', 'https://*/*'] : [];
   return { manifest_version: 3, name: 'Trelio Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
-    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads ? ['scripting'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
+    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads ? ['scripting', 'downloads'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
     background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', ...(observationMode === 'text' ? ['text-observer.js'] : []), ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' }, ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],
   };
@@ -277,6 +277,44 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
       return receipt;
     } catch (error) { if (created) await fs.unlink(filePath).catch(() => {}); throw error; }
   } finally { bytes.fill(0); }
+}
+
+/** Import a completed Chromium file from this launch only. The worker sends a
+ * numeric Chrome ID, never a site filename or a path into the user's files.
+ * The same attachment validator checks the recovered bytes and makes a receipt.
+ */
+async function readNativeVisualAttachment(launchDirectory, file, allowed, allowOpaque) {
+  if (!allowed || Object.keys(file).sort().join() !== 'mimeType,nativeDownloadId,sizeBytes'
+    || !Number.isSafeInteger(file.nativeDownloadId) || file.nativeDownloadId < 0
+    || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 || file.sizeBytes > MAX_ATTACHMENT_BYTES
+    || typeof file.mimeType !== 'string') throw fault('attachment_unsupported');
+  const nativeDirectory = path.join(launchDirectory, 'native-downloads');
+  const target = path.join(nativeDirectory, `native-${file.nativeDownloadId}`);
+  // The launch creates the parent as private before starting Chrome. Chrome
+  // owns the staging file's mode. Its bytes never leave that directory until
+  // the existing receipt writer creates a new owner-only file.
+  if (!(await fs.lstat(target)).isFile()) throw fault('attachment_unsupported');
+  const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+  const bytes = Buffer.alloc(file.sizeBytes + 1);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== file.sizeBytes) throw fault('attachment_unsupported');
+    // Read through the open descriptor, with room for one extra byte to catch
+    // growth without reading an unbounded file or following a changed path.
+    let size = 0;
+    while (size < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size !== file.sizeBytes) throw fault('attachment_unsupported');
+    return { dataBase64: bytes.subarray(0, size).toString('base64'), mimeType: file.mimeType,
+      ...(allowOpaque ? { explicitFile: true } : {}) };
+  } finally {
+    bytes.fill(0);
+    await handle.close();
+    await fs.unlink(target);
+  }
 }
 
 // Outgoing copies share the existing attachment lifecycle and private storage
@@ -612,7 +650,9 @@ export class ExtensionVisualBrowser {
     await restoreVisualProfile(snapshot, this.#profile);
     this.#startupStage = 'profile_prepare';
     const inactiveWindowsStartup = process.platform === 'win32' && !this.#headless;
-    await prepareVisualProfileStartup(this.#profile, { inactiveWindowsStartup });
+    const downloadDirectory = path.join(this.#directory, 'native-downloads');
+    await prepareVisualPrivateDirectory(downloadDirectory);
+    await prepareVisualProfileStartup(this.#profile, { inactiveWindowsStartup, downloadDirectory });
     this.#startupStage = 'extension_prepare';
     const extension = path.join(this.#directory, 'extension'); await prepareVisualPrivateDirectory(extension);
     const token = crypto.randomBytes(32).toString('hex');
@@ -1352,8 +1392,12 @@ export class ExtensionVisualBrowser {
         && !(value.kind === TEXT_KIND || value.image)) {
         if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
         if (Object.keys(value).sort().join() !== 'file,state') throw fault('attachment_unsupported');
-        return await saveVisualAttachment(this.store.directory, value.file, this.sessionId, { audioOnly: (completedOperation || operation) === 'download-audio',
-          allowOpaque: this.attachmentFilePolicy !== null, inlineMimeType: args.inlineMimeType });
+        const audioOnly = (completedOperation || operation) === 'download-audio';
+        const allowOpaque = this.attachmentFilePolicy !== null;
+        const file = value.file && Object.hasOwn(value.file, 'nativeDownloadId')
+          ? await readNativeVisualAttachment(this.#directory, value.file, !audioOnly && this.attachmentDownloads, allowOpaque)
+          : value.file;
+        return await saveVisualAttachment(this.store.directory, file, this.sessionId, { audioOnly, allowOpaque, inlineMimeType: args.inlineMimeType });
       }
       const response = { kind: value.kind || VISUAL_RESULT_KIND, sessionId: this.sessionId, reason: 'none', ...value };
       return value.kind === TEXT_KIND ? validateTextResult(response) : normalizeBrowserVisualResult(response);

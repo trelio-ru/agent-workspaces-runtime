@@ -1159,6 +1159,7 @@ test('one file-menu click routes only a fresh native GET without querying a paus
   const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
       runtime: { id: 'fixture', onMessage: events },
+      downloads: { onCreated: events, onDeterminingFilename: events },
       scripting: { async executeScript({ target, world, func, args }) {
         assert.equal(target.tabId, 1);
         assert.equal(target.frameIds.join(','), '0');

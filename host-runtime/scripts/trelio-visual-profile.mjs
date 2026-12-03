@@ -24,13 +24,17 @@ const directories = new Set(['Default/Local Storage', 'Default/LocalStorage', 'D
  * setting only `allowed` does not actually enforce this isolation. Persistent
  * callers keep their prior startup behavior: only visual snapshots need the
  * new-profile session-restore preference for native session cookies. */
-export async function prepareVisualProfileStartup(directory, { restoreSessionOnFirstLaunch = true, inactiveWindowsStartup = false } = {}) {
+export async function prepareVisualProfileStartup(directory, { restoreSessionOnFirstLaunch = true, inactiveWindowsStartup = false, downloadDirectory } = {}) {
   if (typeof restoreSessionOnFirstLaunch !== 'boolean' || typeof inactiveWindowsStartup !== 'boolean') throw invalid();
   const target = path.join(directory, 'Default');
   await prepareVisualPrivateDirectory(target);
   const preferences = path.join(target, 'Preferences');
+  // A native download can finish without a Fetch interception. A managed
+  // launch always replaces the destination with its own disposable directory,
+  // so even an unmatched download cannot land in the user's Downloads.
+  const download = downloadDirectory ? { default_directory: downloadDirectory, prompt_for_download: false } : undefined;
   try { await fs.writeFile(preferences, JSON.stringify({ ...(restoreSessionOnFirstLaunch ? { session: { restore_on_startup: 1 } } : {}),
-    signin: { allowed: false, allowed_on_next_startup: false } }), { flag: 'wx', mode: 0o600 }); }
+    signin: { allowed: false, allowed_on_next_startup: false }, ...(download ? { download } : {}) }), { flag: 'wx', mode: 0o600 }); }
   catch (error) {
     if (error.code !== 'EEXIST') throw error;
     const previous = await fs.lstat(preferences);
@@ -47,9 +51,10 @@ export async function prepareVisualProfileStartup(directory, { restoreSessionOnF
     const placement = value.browser?.window_placement;
     const resetMaximized = inactiveWindowsStartup && placement?.maximized === true;
     if (resetMaximized) placement.maximized = false;
-    if (resetMaximized || value.signin?.allowed !== false || value.signin?.allowed_on_next_startup !== false) {
+    if (download || resetMaximized || value.signin?.allowed !== false || value.signin?.allowed_on_next_startup !== false) {
       await writePrivateJsonFile(preferences,
-        { ...value, signin: { ...value.signin, allowed: false, allowed_on_next_startup: false } });
+        { ...value, signin: { ...value.signin, allowed: false, allowed_on_next_startup: false },
+          ...(download ? { download: { ...value.download, ...download } } : {}) });
     }
   }
 }

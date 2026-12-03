@@ -326,6 +326,28 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // further observation/input runs while that policy write is unresolved.
     guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
   });
+  const attachmentByteLimit = 20 * 1024 * 1024;
+  function nativeAttachmentUrl(raw, origin) {
+    try {
+      const url = new URL(raw);
+      return url.origin === origin && !url.username && !url.password
+        && (url.protocol === 'blob:' || allowed(url.href));
+    } catch { return false; }
+  }
+  if (config.attachmentDownloads === true) {
+    // Chrome chooses the ID. Derive a leaf within the managed profile's
+    // private download directory, independent of the site's suggested name.
+    chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+      suggest({ filename: `native-${item.id}`, conflictAction: 'uniquify' });
+    });
+    chrome.downloads.onCreated.addListener(item => {
+      const pending = pendingFileLink;
+      if (!pending?.inputAt || !nativeAttachmentUrl(item.url, pending.origin)
+        || Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > attachmentByteLimit) {
+        void chrome.downloads.cancel(item.id).catch(() => {});
+      }
+    });
+  }
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (method === 'Target.detachedFromTarget' && frameSessions.get(params.sessionId) === source.tabId) {
       frameSessions.delete(params.sessionId);
@@ -373,6 +395,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       } else if (method === 'Page.frameDetached') {
         childFrames.get(source.tabId)?.delete(params.frameId);
       }
+    }
+    if (method === 'Page.downloadWillBegin' && !source.sessionId) {
+      // A native download (including a browser Blob) can start without a
+      // Fetch Document event. This receipt belongs to the reviewed click only
+      // when Chrome names its original attached top frame or direct child.
+      const pending = pendingFileLink;
+      if (pending?.inputAt && !pending.claimed && source.tabId === pending.tabId
+        && pending.generation === navigationGeneration(source.tabId) && Date.now() < pending.until
+        && (params.frameId === pending.mainFrameId || childFrames.get(source.tabId)?.get(params.frameId) === pending.mainFrameId)
+        && nativeAttachmentUrl(params.url, pending.origin)) {
+        pending.claimed = true;
+        pending.resolve({ nativeUrl: params.url });
+      }
+      return;
     }
     if (method === 'Page.javascriptDialogOpening') {
       if (!attached.has(source.tabId)) return;
@@ -627,7 +663,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // The only body-reading path belongs to one explicit coordinate-selected
     // incoming attachment. It cannot read an HTML page/source, take a URL from
     // the model, intercept XHR/subresources, or continue into native Save As.
-    const maximum = 20 * 1024 * 1024, headers = new Map();
+    const maximum = attachmentByteLimit, headers = new Map();
     // Preserve the original refusal and all transfer bounds. Diagnostics name
     // only a fixed observation stage/family, never raw headers or a URL/body.
     // In particular, observing 206 does NOT permit a partial original export.
@@ -712,7 +748,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       } finally { bytes.fill(0); }
       check();
       // 204 cancels document replacement while preserving the current chat.
-      // Browser-native downloads never receive the original attachment body.
+      // This intercepted response never reaches Chromium’s native download path.
       // This local cancellation must never become a cached empty original:
       // the next explicit download still needs the real source response.
       await command(download.tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 204,
@@ -722,6 +758,52 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     } finally {
       for (const chunk of chunks) chunk.fill(0);
       await command(download.tabId, 'IO.close', { handle: stream }).catch(() => {});
+    }
+  }
+  async function receiveNativeAttachment(pending, url, signal) {
+    let itemId, received = 0, finished = false;
+    let until = Math.min(config.deadlineAt, Date.now() + 30_000);
+    const startedAfter = new Date(pending.inputAt - 1).toISOString();
+    const current = () => {
+      signal?.throwIfAborted();
+      if (pendingFileLink !== pending || manual || authenticating || guardFailed || !attached.has(pending.tabId)
+        || navigationGeneration(pending.tabId) !== pending.generation) throw Error('stale_frame');
+      if (Date.now() >= until) throw Error('operation_failed');
+    };
+    try {
+      for (;;) {
+        current();
+        // Page supplies the chosen frame and URL but never the file identity.
+        // Match that exact URL with Chrome's download item from after this
+        // click. Reading Chrome state never resubmits the provider request.
+        const items = await chrome.downloads.search({ startedAfter });
+        current();
+        const matches = items.filter(item => (item.url === url || item.finalUrl === url)
+          && Date.parse(item.startTime) >= pending.inputAt);
+        if (matches.length > 1) throw Error('attachment_unsupported');
+        const [item] = matches;
+        if (item) {
+          itemId = item.id;
+          if (!nativeAttachmentUrl(item.url, pending.origin) || item.finalUrl && !nativeAttachmentUrl(item.finalUrl, pending.origin))
+            throw Error('attachment_unsupported');
+          if (Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > attachmentByteLimit)
+            throw Error('attachment_too_large');
+          if (item.state === 'interrupted') throw Error('operation_failed');
+          if (item.state === 'complete') {
+            if (!item.exists || !Number.isSafeInteger(item.fileSize) || item.fileSize < 0) throw Error('attachment_unsupported');
+            finished = true;
+            const mimeType = item.mime?.split(';', 1)[0].trim().toLowerCase() || 'application/octet-stream';
+            return { state: 'ready', file: { nativeDownloadId: item.id, sizeBytes: item.fileSize, mimeType } };
+          }
+          if (item.bytesReceived > received) {
+            received = item.bytesReceived;
+            until = Math.min(config.deadlineAt, Date.now() + 30_000);
+          }
+        }
+        await pause(Math.min(150, Math.max(1, until - Date.now())));
+      }
+    } finally {
+      if (!finished && itemId !== undefined) await chrome.downloads.cancel(itemId).catch(() => {});
     }
   }
   async function downloadOriginal(f, candidate, audioOnly, until, signal) {
@@ -1792,13 +1874,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const generation = navigationGeneration(f.tabId);
       const link = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
       signal?.throwIfAborted();
+      // A visible Blob link has no network body for Fetch to receive.
+      // Let the exact requested click start the native browser transfer.
+      const origin = new URL(tab.url).origin;
       let candidate = link?.url;
+      if (candidate?.startsWith('blob:') && nativeAttachmentUrl(candidate, origin)) candidate = undefined;
       if (!candidate) {
         // Some attachment cards are buttons calling window.open, without an
         // anchor href. A fixed one-click MAIN router captures that destination
         // locally before Chrome can activate a popup. No site code is read or
         // evaluated, and a timeout never falls back to opening a native window.
-        const nonce = crypto.randomUUID(); let linkTimer, abort;
+        const nonce = crypto.randomUUID(); let linkTimer, abort, intercepting = false;
         const tree = await command(f.tabId, 'Page.getFrameTree');
         signal?.throwIfAborted();
         const until = Math.min(Date.now() + 5000, config.deadlineAt);
@@ -1806,7 +1892,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
-            generation, nonce, resolve, reject, claimed: false, until };
+            generation, nonce, resolve, reject, claimed: false, until, origin };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
         });
         destination.catch(() => {});
@@ -1828,6 +1914,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             func: armAttachmentButton, args: [nonce, x, y, until],
           });
           if (installed?.result !== true) throw Error('attachment_link_required');
+          intercepting = true;
           await command(f.tabId, 'Fetch.enable', { patterns: [
             { resourceType: 'Document', requestStage: 'Request' },
             { resourceType: 'Document', requestStage: 'Response' },
@@ -1839,13 +1926,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           assertInputCurrent(f);
           // No native click after the temporary popup route has expired.
           if (Date.now() >= until) throw Error('attachment_link_required');
+          pendingFileLink.inputAt = Date.now();
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
           candidate = await destination;
+          if (candidate?.nativeUrl) {
+            await command(f.tabId, 'Fetch.enable', documentResponses);
+            intercepting = false;
+            return await receiveNativeAttachment(pendingFileLink, candidate.nativeUrl, signal);
+          }
         } finally {
           clearTimeout(linkTimer); pendingFileLink = undefined;
           signal?.removeEventListener('abort', abort);
-          await command(f.tabId, 'Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] });
+          if (intercepting) await command(f.tabId, 'Fetch.enable', documentResponses);
           await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
         }
       }
