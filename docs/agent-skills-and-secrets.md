@@ -241,13 +241,20 @@ read-only allowlist, schema v2 `all_read_only` для credential-free provider-�
 `>=3.1.0`. Schema v4 требует host `>=3.36.0`, зарегистрированный
 публичный `clientId` и exact read-only allowlist. Schema v5 требует host
 `>=3.37.0` и поддерживает OAuth с динамической регистрацией либо фиксированным
-публичным клиентом. OAuth-схемы используют same-origin
-OAuth metadata/endpoints и локальный
-loopback callback; токены остаются в системном защищённом хранилище и не
-попадают в Trelio либо model context.
-Для v4 exact MCP endpoint привязывает OAuth `resource` при входе, обмене и
-refresh. Fixed client ID входит в fingerprint декларации. Host требует
-опубликованные PKCE S256 и public client auth method `none`.
+публичным клиентом. Для стороннего провайдера host сначала проверяет OAuth
+metadata на MCP origin. При HTTP-отказе или отсутствии документа host ищет
+protected resource metadata по RFC 9728 на MCP origin, сначала для пути
+endpoint, затем в корне. Документ должен назвать тот же MCP endpoint, а
+OAuth issuer может быть на отдельном HTTPS origin. Адреса входа, регистрации
+и обмена кодов принадлежат найденному issuer. Для native OAuth Трелио действует
+фиксированный issuer.
+
+Host использует локальный loopback callback и системное защищённое хранилище.
+Для OAuth по метаданным ресурса host привязывает `resource` к точному MCP
+endpoint при входе, обмене и refresh. Refresh использует того же issuer, пока
+его объявляет ресурс. Та же привязка `resource` действует для фиксированного
+клиента. Fixed client ID входит в fingerprint декларации. Host требует для
+него опубликованные PKCE S256 и public client auth method `none`.
 Bundled `trelio-remote-skills` host:
 
 - повторяет live resolve перед каждым действием;

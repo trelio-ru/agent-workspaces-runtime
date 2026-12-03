@@ -446,6 +446,79 @@ test("OAuth metadata cannot move the host to another authorization origin", asyn
   }), (error) => error.code === "REMOTE_MCP_OAUTH_ORIGIN_BLOCKED");
 });
 
+test("Remote MCP connects and refreshes with the separate issuer advertised for its resource", async () => {
+  const providerIssuer = "https://login.example.com/tenant";
+  const authorizationEndpoint = "https://login.example.com/authorize";
+  const tokenEndpoint = "https://login.example.com/token";
+  const providerConfig = {
+    ...config,
+    authentication: { type: "oauth2_pkce", clientRegistration: "static", clientId: "provider-client", scopes: ["catalog:read"] },
+  };
+  const resourceMetadata = `${issuer}/.well-known/oauth-protected-resource/mcp`;
+  const grants = [];
+  let advertisedIssuers = [providerIssuer];
+  const httpJson = async (url, request) => {
+    if (url === `${issuer}/.well-known/oauth-authorization-server`) {
+      throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_REJECTED", "HTTP 403");
+    }
+    if (url === resourceMetadata) return { statusCode: 200, body: {
+      resource: config.endpoint, authorization_servers: advertisedIssuers,
+    } };
+    if (url === "https://login.example.com/.well-known/oauth-authorization-server/tenant") {
+      return { statusCode: 200, body: {
+        issuer: providerIssuer, authorization_endpoint: authorizationEndpoint, token_endpoint: tokenEndpoint,
+        code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
+      } };
+    }
+    assert.equal(url, tokenEndpoint, "token requests must stay with the advertised issuer");
+    const form = new URLSearchParams(request.body);
+    assert.equal(form.get("resource"), config.endpoint);
+    assert.equal(form.get("client_id"), providerConfig.authentication.clientId);
+    grants.push(form.get("grant_type"));
+    return { statusCode: 200, body: {
+      token_type: "Bearer", access_token: "synthetic-cross-origin", refresh_token: "synthetic-refresh", expires_in: 3600,
+    } };
+  };
+  const session = await connectRemoteMcpOAuth(providerConfig, {
+    httpJson, resourceDiscovery: true,
+    openBrowserFn: async (url) => {
+      const authorize = new URL(url);
+      assert.equal(authorize.origin + authorize.pathname, authorizationEndpoint);
+      assert.equal(authorize.searchParams.get("resource"), config.endpoint);
+      const callback = new URL(authorize.searchParams.get("redirect_uri"));
+      callback.searchParams.set("state", authorize.searchParams.get("state"));
+      callback.searchParams.set("code", "synthetic-authorization-code");
+      callback.searchParams.set("iss", providerIssuer);
+      assert.equal(await requestCallback(callback), 200);
+    },
+  });
+  assert.equal(session.issuer, providerIssuer);
+  assert.equal(session.resource, config.endpoint);
+  advertisedIssuers = ["https://new-login.example.com", providerIssuer];
+  await refreshRemoteMcpOAuth(providerConfig, session, { httpJson });
+  advertisedIssuers = ["https://new-login.example.com"];
+  await assert.rejects(refreshRemoteMcpOAuth(providerConfig, session, { httpJson }),
+    { code: "REMOTE_MCP_OAUTH_ISSUER_MISMATCH" });
+  assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
+});
+
+test("protected resource metadata for a different MCP endpoint cannot select an issuer", async () => {
+  const requests = [];
+  const httpJson = async (url) => {
+    requests.push(url);
+    if (requests.length === 1) return { statusCode: 404 };
+    return { statusCode: 200, body: {
+      resource: `${issuer}/another-resource`, authorization_servers: ["https://login.example.com"],
+    } };
+  };
+  await assert.rejects(discoverRemoteMcpOAuth(config, { httpJson, resourceDiscovery: true }),
+    { code: "REMOTE_MCP_OAUTH_METADATA_INVALID" });
+  assert.deepEqual(requests, [
+    `${issuer}/.well-known/oauth-authorization-server`,
+    `${issuer}/.well-known/oauth-protected-resource/mcp`,
+  ]);
+});
+
 test("OAuth metadata falls back only after explicit 404", async () => {
   const metadata = await discoverRemoteMcpOAuth(config, {
     httpJson: async () => ({ statusCode: 404, body: null }),
@@ -787,6 +860,20 @@ test("OAuth issuer changed between reads refuses before returning a replacement 
     refreshOAuth: async () => { refreshes++; assert.fail("changed issuer cannot rotate"); },
   }), error => error.code === "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED");
   assert.equal(writes, 0); assert.equal(refreshes, 0);
+});
+
+test("Remote MCP accepts a protected-resource session for the exact published endpoint", async () => {
+  const { createVault, declaration, session } = refreshFixture();
+  const origin = "https://trelio.ru";
+  const vault = createVault({ credentialFile: "/unused/cross-origin.json" });
+  const external = { ...session("external"), issuer: "https://login.example.com",
+    resource: config.endpoint, expiresAt: Date.now() + 3600000 };
+  const options = { createOAuthVault: () => vault, withCredentialState: withSyntheticCredentialState };
+  await vault.write(origin, declaration, external);
+  assert.equal(await loadPersonalCredential(origin, declaration, options), external.accessToken);
+  await vault.write(origin, declaration, { ...external, resource: `${config.endpoint}/other` });
+  await assert.rejects(loadPersonalCredential(origin, declaration, options),
+    { code: "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED" });
 });
 
 test("OAuth cancelled joiner cannot receive another caller's eventual token", async () => {

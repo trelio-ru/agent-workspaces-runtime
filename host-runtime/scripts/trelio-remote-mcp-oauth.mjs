@@ -1,9 +1,9 @@
 /**
  * OAuth 2.1 public-client flow for the fixed MCP 2025-03-26 transport.
  *
- * Registration, metadata and token traffic use the connection's pinned DNS
- * result and TLS for its original hostname. Only the selected service origin
- * is accepted as issuer. Dodo IS credentials never enter this client.
+ * Registration, metadata and token traffic use pinned public DNS and TLS.
+ * Third-party MCP resources can name a separate issuer in their protected
+ * resource metadata. Native Trelio OAuth keeps its fixed issuer.
  */
 import crypto from "node:crypto";
 import http from "node:http";
@@ -78,7 +78,7 @@ const sameOriginUrl = (candidate, origin) => {
     || url.password
     || url.hash
   ) {
-    throw fail("REMOTE_MCP_OAUTH_ORIGIN_BLOCKED", "OAuth endpoint не совпал с origin Remote MCP.");
+    throw fail("REMOTE_MCP_OAUTH_ORIGIN_BLOCKED", "OAuth endpoint не совпал с origin сервера авторизации.");
   }
   return url.toString();
 };
@@ -228,17 +228,83 @@ export const readRemoteMcpOAuthMetadata = (url, { httpJson = oauthHttpJson, sign
   ), { signal, timeoutMs: OAUTH_TIMEOUT_MS, timeoutError: timeout });
 };
 
-export const discoverRemoteMcpOAuth = async (config, options) => {
-  const origin = baseOrigin(config.endpoint);
+const authorizationMetadataUrl = (issuer) => {
+  let url;
+  try { url = new URL(issuer); } catch {
+    throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "Некорректный OAuth issuer.");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
+    throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth issuer должен быть HTTPS URL без query и fragment.");
+  }
+  // RFC 8414 inserts the well-known prefix before a tenant path.
+  return `${url.origin}/.well-known/oauth-authorization-server${url.pathname === "/" ? "" : url.pathname}`;
+};
+
+const isMetadataAccessRefusal = (error) => error instanceof RemoteMcpOAuthError
+  && error.code === "REMOTE_MCP_OAUTH_REJECTED";
+
+const readProtectedResourceIssuer = async (resource, readMetadata, previousIssuer) => {
+  const { origin, pathname } = new URL(resource);
+  const root = `${origin}/.well-known/oauth-protected-resource`;
+  // RFC 9728 publishes a path-specific document before the host-wide fallback.
+  // Both requests target the declared MCP host and carry no credentials.
+  for (const url of pathname === "/" ? [root] : [`${root}${pathname}`, root]) {
+    let response;
+    try { response = await readMetadata(url); } catch (error) {
+      if (!isMetadataAccessRefusal(error)) throw error;
+      continue;
+    }
+    if (response.statusCode === 404) continue;
+    const metadata = response.body;
+    if (metadata?.resource !== resource || !Array.isArray(metadata.authorization_servers)
+      || typeof metadata.authorization_servers[0] !== "string") {
+      throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth-метаданные не совпали с объявленным MCP-ресурсом.");
+    }
+    // Keep an existing session on the issuer that issued its token even when
+    // the provider advertises more issuers or changes their order.
+    if (previousIssuer && !metadata.authorization_servers.includes(previousIssuer)) {
+      throw fail("REMOTE_MCP_OAUTH_ISSUER_MISMATCH", "OAuth issuer изменился. Подключите Remote MCP заново.");
+    }
+    return previousIssuer ?? metadata.authorization_servers[0];
+  }
+  return null;
+};
+
+export const discoverRemoteMcpOAuth = async (config, {
+  resourceDiscovery = false, previousResourceIssuer = null, ...options
+} = {}) => {
   const usesStaticClient = config.authentication?.clientRegistration === "static";
-  const metadataUrl = `${origin}/.well-known/oauth-authorization-server`;
-  const metadata = await readRemoteMcpOAuthMetadata(metadataUrl, {
+  const readMetadata = (url) => readRemoteMcpOAuthMetadata(url, {
     ...options,
     identifyNodeClient: usesStaticClient,
   });
+  let issuer = baseOrigin(config.endpoint);
+  let metadata;
+  let legacyRefusal;
+  let resource;
+  if (!previousResourceIssuer) {
+    // Existing providers keep their successful same-origin flow. A conclusive
+    // HTTP refusal can mean their OAuth server is only advertised by the MCP.
+    try { metadata = await readMetadata(authorizationMetadataUrl(issuer)); } catch (error) {
+      if (!resourceDiscovery || !isMetadataAccessRefusal(error)) throw error;
+      legacyRefusal = error;
+    }
+  }
+  if (previousResourceIssuer || (resourceDiscovery && (!metadata || metadata.statusCode === 404))) {
+    const resourceIssuer = await readProtectedResourceIssuer(config.endpoint, readMetadata, previousResourceIssuer);
+    if (resourceIssuer !== null) {
+      issuer = resourceIssuer;
+      resource = config.endpoint;
+      metadata = await readMetadata(authorizationMetadataUrl(issuer));
+    } else if (previousResourceIssuer) {
+      throw fail("REMOTE_MCP_OAUTH_ISSUER_MISMATCH", "MCP-ресурс больше не объявляет OAuth issuer сохранённой сессии.");
+    }
+  }
+  if (!metadata) throw legacyRefusal;
+  const origin = baseOrigin(issuer);
   if (metadata.statusCode === 404) {
-    if (usesStaticClient) {
-      throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth server не опубликовал метаданные для фиксированного клиента.");
+    if (usesStaticClient || resource) {
+      throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth server не опубликовал метаданные.");
     }
     // The pinned protocol explicitly defines these fallback paths. A timeout,
     // 5xx or malformed document never causes this fallback.
@@ -250,7 +316,7 @@ export const discoverRemoteMcpOAuth = async (config, options) => {
     };
   }
   const value = metadata.body;
-  if (value?.issuer !== origin || (!usesStaticClient && !value.registration_endpoint)) {
+  if (value?.issuer !== issuer || (!usesStaticClient && !value.registration_endpoint)) {
     throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth issuer или registration endpoint не прошёл проверку.");
   }
   if (
@@ -265,7 +331,8 @@ export const discoverRemoteMcpOAuth = async (config, options) => {
     throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth server должен объявить PKCE S256 и поддержку публичного клиента.");
   }
   return {
-    issuer: origin,
+    issuer,
+    ...(resource ? { resource } : {}),
     authorizationEndpoint: sameOriginUrl(value.authorization_endpoint, origin),
     tokenEndpoint: sameOriginUrl(value.token_endpoint, origin),
     // A published public client is bound to this issuer. Never use a provider's
@@ -410,6 +477,7 @@ export const connectRemoteMcpOAuth = async (
     // Host-only options: the native Trelio client shares this SAME S256/state/
     // origin-bound callback engine. External skill declarations cannot set them.
     clientName = "Trelio Remote MCP host", resource = null, maximumLifetimeSeconds = 86_400,
+    resourceDiscovery = false,
     publicClientId = null, onManualAuthorization, onAuthorizationReceived } = {},
 ) => {
   const expiresAt = Date.now() + CALLBACK_TIMEOUT_MS;
@@ -421,14 +489,14 @@ export const connectRemoteMcpOAuth = async (
     throw fail("REMOTE_MCP_OAUTH_PROFILE_INVALID", "Недопустимый public OAuth profile.");
   }
   const metadata = await withOAuthTimeoutStage("metadata", () =>
-    discoverRemoteMcpOAuth(config, { resolveEndpoint, httpJson, signal }));
+    discoverRemoteMcpOAuth(config, { resolveEndpoint, httpJson, signal, resourceDiscovery }));
   const verifier = crypto.randomBytes(32).toString("base64url");
   const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const scopes = config.authentication.scopes.join(" ");
   const fixedClientId = usesStaticClient
     ? config.authentication.clientId
     : publicClientId;
-  const oauthResource = usesStaticClient ? config.endpoint : resource;
+  const oauthResource = metadata.resource ?? (usesStaticClient ? config.endpoint : resource);
   let clientId = fixedClientId;
   const { code, redirectUri } = await waitForOAuthCallback({
     issuer: metadata.issuer,
@@ -498,6 +566,7 @@ export const connectRemoteMcpOAuth = async (
   }
   return {
     issuer: metadata.issuer,
+    ...(metadata.resource ? { resource: metadata.resource } : {}),
     clientId,
     ...tokenFromResponse(tokenResponse.body, null, maximumLifetimeSeconds),
   };
@@ -515,7 +584,10 @@ export const refreshRemoteMcpOAuth = async (
   if (usesStaticClient && session.clientId !== config.authentication.clientId) {
     throw fail("REMOTE_MCP_OAUTH_RECONNECT_REQUIRED", "OAuth клиент изменился. Подключите Remote MCP заново.");
   }
-  const metadata = await discoverRemoteMcpOAuth(config, { resolveEndpoint, httpJson, signal });
+  const metadata = await discoverRemoteMcpOAuth(config, {
+    resolveEndpoint, httpJson, signal,
+    previousResourceIssuer: session.resource === config.endpoint ? session.issuer : null,
+  });
   if (metadata.issuer !== session.issuer) {
     throw fail("REMOTE_MCP_OAUTH_ISSUER_MISMATCH", "OAuth issuer изменился. Подключите Remote MCP заново.");
   }
@@ -526,7 +598,7 @@ export const refreshRemoteMcpOAuth = async (
       grant_type: "refresh_token",
       client_id: session.clientId,
       refresh_token: session.refreshToken,
-      ...(usesStaticClient ? { resource: config.endpoint } : {}),
+      ...(metadata.resource || usesStaticClient ? { resource: config.endpoint } : {}),
     }).toString(),
     signal,
   }, { resolveEndpoint, identifyNodeClient: usesStaticClient });

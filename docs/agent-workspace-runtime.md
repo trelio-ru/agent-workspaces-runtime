@@ -1036,11 +1036,14 @@ Callback/state/PKCE и очистка дополнительно проверя�
 
 ### OAuth-сессии Remote MCP
 
-Только GET к закреплённому `/.well-known/oauth-authorization-server`
-использует общие сетевые повторы. Каждая попытка ограничена 6 секундами,
+Только GET к OAuth metadata и protected resource metadata использует общие
+сетевые повторы. Каждая попытка ограничена 6 секундами,
 до трёх попыток в исходных 20 секундах. Сетевой тайм-аут, подтверждённый
 временный сбой соединения или gateway 502/503/504 допускают новую попытку.
-Перенаправление, TLS/issuer, валидация и отказ в доступе завершают чтение.
+Перенаправление, TLS/issuer, валидация и отказ в доступе завершают этот GET.
+Отказ или отсутствие legacy metadata может открыть штатный поиск issuer
+через [protected resource metadata](agent-skills-and-secrets.md#remote-mcp)
+для стороннего навыка.
 DCR, OAuth code/refresh exchange и подтверждение в браузере не повторяются.
 
 Вызовы независимых local hosts объединяют обновление только для одной exact ячейки
@@ -1048,8 +1051,9 @@ OS vault и неизменной декларации. Identity берётся �
 hash, что macOS Keychain/libsecret/DPAPI: origin, company, member, skill и
 managed namespace. Config fingerprint дополнительно разделяет декларации.
 Совпадение provider endpoint, config и member не разрешает вернуть токен
-другого навыка, human-профиля или managed device. Алгоритм account hash и
-формат сохранённой сессии не меняются; миграция и новый login не требуются.
+другого навыка, human-профиля или managed device. Сессия, полученная через
+protected resource metadata, дополнительно хранит точный MCP `resource`.
+Прежние сессии сохраняют свою привязку к MCP origin и не требуют миграции.
 
 In-process promise объединяет callers одного процесса. Между процессами та же
 native account transaction сериализует чтение/rotation exact vault cell. После

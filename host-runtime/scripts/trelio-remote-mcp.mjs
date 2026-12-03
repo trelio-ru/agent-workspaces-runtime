@@ -1326,6 +1326,7 @@ export const loadPersonalCredential = async (origin, resolved, {
   }
 
   if (resolved.remoteMcp.config.authentication.type === "oauth2_pkce") {
+    const { endpoint } = resolved.remoteMcp.config;
     const namespace = currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null;
     const credentialFile = resolveRemoteMcpCredentialFile(resolved.localIdentity);
     const vault = createOAuthVault({
@@ -1339,11 +1340,16 @@ export const loadPersonalCredential = async (origin, resolved, {
     // neither keys nor credentials are exposed outside this in-process map.
     const key = JSON.stringify([remoteMcpOAuthSessionAccount(origin, resolved, namespace),
       resolved.remoteMcp.configFingerprint]);
-    const assertSession = (session, activeRefresh = false) => {
+    const assertSession = (session, activeRefresh = false, previousIssuer) => {
       if (!session) {
         throw new RemoteMcpOAuthSetupRequiredError();
       }
-      if (session.issuer !== new URL(resolved.remoteMcp.config.endpoint).origin) {
+      // Only a session created through protected resource discovery can use
+      // an external issuer. The vault also binds it to the published config.
+      const bindingMatches = session.resource === undefined
+        ? session.issuer === new URL(endpoint).origin
+        : session.resource === endpoint;
+      if (!bindingMatches || (previousIssuer && session.issuer !== previousIssuer)) {
         throw new RemoteMcpHostError(
           "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED",
           "OAuth issuer изменился. Подключите Remote MCP заново.",
@@ -1380,7 +1386,7 @@ export const loadPersonalCredential = async (origin, resolved, {
         // Forget/reconnect can change the vault after the first read. Repeat
         // every session guard before returning a token or fencing a POST; null
         // must be a closed reconnect result, never a TypeError/generic host error.
-        assertSession(current);
+        assertSession(current, false, session?.issuer);
         if (current.expiresAt > Date.now() + 60_000) return current.accessToken;
         // Persist before the one rotation POST. Failure/cancellation keeps this
         // fence: no later caller may replay a token with an unknown outcome.
@@ -6895,6 +6901,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
       }
       const session = await authorizeOAuth(resolved.remoteMcp.config, {
         resolveEndpoint: resolveSafeRemoteMcpEndpoint,
+        resourceDiscovery: true,
         signal,
       });
       await doctorWithCredential(resolved, session.accessToken, { signal });
