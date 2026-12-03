@@ -25,7 +25,8 @@ import {
 import { handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createKimiLocalMcpHandler, createKimiMcpHandler, createMultiToolConnection,
   handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt, ensurePrivateDirectory } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt, ensurePrivateDirectory,
+  withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { browserExecutionDirectory } from "../host-runtime/scripts/trelio-browser-session.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -213,6 +214,37 @@ test("MultiTool extension gates the first tool until the exact encrypted project
     company: { slug: scope.companySlug }, project: { slug: scope.projectSlug }, effective: { compiledMarkdown: "# Rules" },
   } });
   await before({ ...read, tool: "task" }, { args: {} });
+});
+
+test("Managed assistant open and inspect preserve the closed subprocess receipt", async () => {
+  const materialized = await makeRoot();
+  const workspaceDirectory = path.join(materialized, "workspace");
+  const context = path.join(materialized, "context");
+  await fs.mkdir(workspaceDirectory);
+  await fs.mkdir(context);
+  const stdout = workspaceDirectory + "\n";
+  const workspaceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const runId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  await Promise.all(["agent-instructions.md", "user-profile.md"].map(file =>
+    fs.writeFile(path.join(context, file), "Pinned authority\n")));
+
+  // Use the exact shared action handler the assistant child calls. The
+  // materialized files would produce a human authority plan on this path.
+  const profile = { kind: "digital_assistant", requireToken() {}, prepareRequest() {} };
+  for (const [operation, parameters] of [
+    ["open", { workspaceId, runId }],
+    ["inspect", { workspaceId }],
+  ]) {
+    const input = { schemaVersion: 1, operation, parameters };
+    const options = { runBridge: async () => ({ stdout }) };
+    const assistant = await withWorkspaceExecutionProfile(profile, () =>
+      handleTrelioWorkspaceActionOperation("https://trelio.example", input, options));
+    assert.deepEqual(assistant, { schemaVersion: 1, operation, stdout });
+
+    const human = await handleTrelioWorkspaceActionOperation("https://trelio.example", input, options);
+    assert.equal(human.workspaceDirectory, workspaceDirectory);
+    assert.equal(human.authorityReadPlan.state, "ready");
+  }
 });
 
 test("MultiTool takes the exact native session and directory through a private, one-use Run-open receipt", async () => {

@@ -2607,11 +2607,13 @@ loads only the selected signed module and exact managed scope. The extension
 uses MultiTool's original MCP and enforces first-read tool ordering in a fresh
 top-level chat. The original native rules read completes its exact encrypted
 hop before delivering authority. Exact MultiTool open/inspect routes omit chat
-cwd. The shared Workspace action handler builds one `authorityReadPlan` for all
+cwd. The shared Workspace action handler builds one `authorityReadPlan` for human
 MCP clients from locally materialized rules and profile, using the same bounds
 as the snapshot writer. Preserve stdout and the completed action when the plan
-is unavailable. The adapter only projects the result and handles optional
-navigation. Read through EOF before using the Workspace.
+is unavailable. The managed assistant keeps its closed subprocess receipt and
+reads pinned rules through the assistant file tool. The MultiTool adapter only
+projects the result and handles optional navigation. Read through EOF before
+using the Workspace.
 MultiTool's signed extension observes the native chat on each skill call.
 The local MCP consumes a one-use receipt for the exact call. This separates
 live browser state while preserving account authentication and admission.

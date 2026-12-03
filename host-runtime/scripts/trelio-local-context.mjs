@@ -11921,10 +11921,14 @@ const executeTrelioWorkspaceActionOperation = async (
       ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
     });
     const openingRun = invocation.operation === "open";
-    const materialized = openingRun || invocation.operation === "inspect";
+    // The managed assistant's child-process receipt has a closed schema. Its
+    // facade issues logical authority reads after open, so the human MCP plan
+    // and its local paths belong only to the ordinary client response.
+    const includeAuthorityReadPlan = (openingRun || invocation.operation === "inspect")
+      && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant";
     const needsRunIdentity = openingRun && (heartbeatManager || runBridge === runWorkspaceBridge);
     let workspaceDirectory;
-    if (materialized) {
+    if (needsRunIdentity || includeAuthorityReadPlan) {
       const resolved = resolveOpenedWorkspaceDirectory(result.stdout);
       // A real open already needs its exact directory for Run bookkeeping.
       // An inspect has completed even if its reading plan cannot be built.
@@ -11985,8 +11989,8 @@ const executeTrelioWorkspaceActionOperation = async (
     return {
       schemaVersion: TRELIO_WORKSPACE_ACTION_SCHEMA_VERSION,
       operation: invocation.operation,
-      ...(workspaceDirectory ? { workspaceDirectory } : {}),
-      ...(materialized ? { authorityReadPlan: await buildWorkspaceAuthorityReadPlan(workspaceDirectory) } : {}),
+      ...(includeAuthorityReadPlan && workspaceDirectory ? { workspaceDirectory } : {}),
+      ...(includeAuthorityReadPlan ? { authorityReadPlan: await buildWorkspaceAuthorityReadPlan(workspaceDirectory) } : {}),
       ...(skillConnections ? { skillConnections } : {}),
       ...(visual ? { visual } : {
         stdout: truncateWorkspaceActionOutput(result.stdout),
