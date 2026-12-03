@@ -956,8 +956,11 @@ DOM/source/site state и не исполняет model-selected JS. В оста�
 В ту же однократную file-button операцию входит native Document GET,
 инициированный текущим документом либо его прямым iframe. Только на время
 reviewed click Fetch дополнительно останавливает Document на Request stage:
-проверяет прежний main frame/generation, parent loader для iframe, GET и signed
-URL policy; XHR/subresources, headers/body и POST не читаются и не переигрываются.
+проверяет прежний main frame/generation, нативный ID родителя для прямого
+iframe, GET и signed URL policy. Дерево читается до клика, а созданный при клике
+iframe привязывается по событию Chromium. Запрос дерева после остановки GET
+может ждать завершения этого же GET. XHR/subresources, headers/body и POST
+не читаются и не переигрываются.
 Локальный пустой 204 отменяет исходный запрос до сети, сохраняет viewer и
 передаёт destination тому же main-document receiver. Request interception
 отзывается до единственного фактического GET и при любом выходе. Синтетические

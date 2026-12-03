@@ -92,6 +92,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const guardedTabs = new Set(), documentFailures = new Map(), childFrames = new Map();
   const frameSessions = new Map();
   const rootFrames = new Map();
+  function rememberChildFrame(tabId, id, parent) {
+    if (typeof id !== 'string' || !id || typeof parent !== 'string' || !parent || id === parent) return;
+    const known = childFrames.get(tabId) ?? new Map();
+    // Bound the native inventory without losing updated parent identities for
+    // frames already tracked. An unobserved frame cannot authorize a download.
+    if (known.has(id) || known.size < 2048) known.set(id, parent);
+    childFrames.set(tabId, known);
+  }
   let guardUpdate = Promise.resolve(), guardFailed = false;
   let guardDiagnostic;
   const recordGuardFailure = (stage, evidence) => {
@@ -353,13 +361,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (method === 'Page.frameAttached' || method === 'Page.frameNavigated' && params.frame?.parentId) {
         const id = method === 'Page.frameAttached' ? params.frameId : params.frame.id;
         const parent = method === 'Page.frameAttached' ? params.parentFrameId : params.frame.parentId;
-        if (typeof id === 'string' && id && typeof parent === 'string' && parent && id !== parent) {
-          const known = childFrames.get(source.tabId) ?? new Set();
-          // Keep this inventory bounded even if the page creates many frames.
-          // An ID beyond the bound is unknown and remains fail-closed.
-          if (known.size < 2048) known.add(id);
-          childFrames.set(source.tabId, known);
-        }
+        rememberChildFrame(source.tabId, id, parent);
       } else if (method === 'Page.frameNavigated') {
         childFrames.delete(source.tabId);
         // Back/forward may restore a credential-bearing renderer even if a
@@ -442,26 +444,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
           }
           const main = params.frameId === pending.mainFrameId;
-          // Chromium may defer Page.getFrameTree while this very main-frame
-          // request is paused. Its native frame ID and the pre-click generation
-          // already bind it to the selected document; do not deadlock the GET
-          // behind a layout read. A child request needs a fresh parent tree.
-          const tree = main ? null : await command(source.tabId, 'Page.getFrameTree');
-          const directChild = !main && (tree.frameTree.childFrames || []).some(child => child.frame.id === params.frameId);
+          // Chromium can wait for either frame's provisional navigation
+          // before returning Page.getFrameTree. Fetch is holding that very GET.
+          // Match the native parent ID of the child (including an iframe
+          // created by this click) against the root proved before dispatch.
+          const directChild = childFrames.get(source.tabId)?.get(params.frameId) === pending.mainFrameId;
           if (!main && !directChild) {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
           }
-          if (pendingFileLink !== pending) {
-            await command(source.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' }); return;
-          }
           pending.claimed = true;
-          // A paused main-frame GET already owns a provisional loader. Its
-          // frame/generation must still be the clicked document, but comparing
-          // that new loader with the pre-click loader would reject every real
-          // location-based download. A child-frame request cannot replace the
-          // parent loader and retains the stronger unchanged-loader check.
+          // The pre-click loader was exact. A committed root navigation
+          // advances its generation, so even a reused frame ID cannot admit
+          // the new document while the old click is pending.
           const stale = Date.now() >= pending.until || pending.generation !== navigationGeneration(pending.tabId)
-            || !main && (tree.frameTree.frame.id !== pending.mainFrameId || tree.frameTree.frame.loaderId !== pending.loaderId)
             || manual || authenticating;
           const url = new URL(params.request?.url);
           if (stale || params.request?.method !== 'GET' || (!allowed(url.href) && !fileOnlyOrigin(url))) {
@@ -1789,7 +1784,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const destination = new Promise((resolve, reject) => {
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
-          pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId, loaderId: f.loaderId,
+          pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
             generation, nonce, resolve, reject, claimed: false,
             until: Math.min(Date.now() + 5000, config.deadlineAt) };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), 5000);
@@ -1797,6 +1792,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         destination.catch(() => {});
         try {
           if (tree.frameTree.frame.id !== f.mainFrameId || tree.frameTree.frame.loaderId !== f.loaderId) throw Error('stale_frame');
+          // Include frames that existed before debugger attachment. Later
+          // frame events update this same inventory during the click.
+          for (const { frame: child } of tree.frameTree.childFrames || []) {
+            rememberChildFrame(f.tabId, child.id, f.mainFrameId);
+          }
           const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, x, y }, { frameId: 0 });
           if (!ack?.ready) throw Error('attachment_link_required');
           await command(f.tabId, 'Fetch.enable', { patterns: [

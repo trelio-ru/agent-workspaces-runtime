@@ -1108,7 +1108,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
   assert.equal(JSON.stringify(sent).includes('PRIVATE_NATIVE_LOST_REPLY'), false);
 });
 
-test('one file-menu click routes only a fresh native GET and never queries a paused main frame', async () => {
+test('one file-menu click routes only a fresh native GET without querying a paused frame', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
@@ -1131,15 +1131,19 @@ test('one file-menu click routes only a fresh native GET and never queries a pau
       debugger: { onDetach: events, onEvent: { addListener(fn) { nativeEvent = fn; } }, async attach() {},
         async sendCommand(_source, method, args) {
           if (method === 'Page.getFrameTree') {
-            assert.ok(!paused || mode !== 'main', 'native main-frame metadata can wait on the paused GET itself');
-            return { frameTree: { frame: { id: 'main', loaderId: 'original', mimeType: 'text/html', url: currentUrl },
-              childFrames: [{ frame: { id: 'child' } }] } };
+            assert.ok(!paused, 'a provisional child or main frame can wait on the paused GET');
+            return { frameTree: { frame: { id: 'main', loaderId: 'original', mimeType: 'text/html', url: currentUrl } } };
           }
           if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600, pageX: 0, pageY: 0 },
             cssContentSize: { x: 0, y: 0, width: 800, height: 600 } };
           if (method === 'Fetch.enable') stages.push(args.patterns.map(p => p.requestStage).join(','));
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
             clicks++; paused = true;
+            if (mode === 'iframe') {
+              // 1C creates the hidden iframe during the save action, after the
+              // original tree was read and before the browser pauses its GET.
+              nativeEvent({ tabId: 1 }, 'Page.frameAttached', { frameId: 'child', parentFrameId: 'main' });
+            }
             if (mode === 'navigate') nativeEvent({ tabId: 1 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
             queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
               requestId: 'original-click', frameId: mode === 'iframe' ? 'child' : 'main', resourceType: 'Document',
