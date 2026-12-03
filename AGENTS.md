@@ -1217,6 +1217,10 @@ publication tooling также остаются вне этого публичн
   linkTargetsLimited. Ссылка не передаёт session/credentials или mutation authority.
   Точный адрес документа при чтении подтверждает браузер до и после извлечения
   текста по [контракту](docs/visual-browser.md#ссылки-на-открытые-документы).
+  Read-only recovery follows the real anchor at the observed point, including
+  accessible embedded documents. Keep target URLs in the browser worker.
+  A missing anchor, inaccessible frame, download or foreign destination
+  returns its fixed reason without dispatching mouse input.
   Один completion-based pacing controller живёт в browser worker: те же 2–15с
   от готового результата, что в поисковых навыках, с зачётом размышлений.
   Учёт пяти вкладок включает blank/login popups, не сбрасывается tool calls

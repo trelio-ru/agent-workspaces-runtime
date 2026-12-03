@@ -29,18 +29,32 @@ export function visualLinkRouter() {
       reply({ ready: true });
       return;
     }
-    if (message?.kind === 'resolve_attachment_link' || message?.kind === 'resolve_navigation_link') {
-      // Fixed coordinate-only preflight, not a selector or a synthetic page
-      // click. This anchor preflight dispatches no page input; only the
-      // separately armed button route can dispatch a reviewed file click.
-      // Only the exact hit-tested
-      // anchor's URL travels to the trusted worker, never to the model.
-      const hit = document.elementFromPoint(message.x, message.y);
+    if (message?.kind === 'resolve_attachment_link') {
+      const anchor = document.elementFromPoint(message.x, message.y)?.closest('a[href]');
+      reply(anchor ? { url: anchor.href } : null);
+      return;
+    }
+    if (message?.kind === 'resolve_navigation_link') {
+      // The screenshot uses top-document coordinates. Hit-test each embedded
+      // viewport at the corresponding point, including its border and scale.
+      // The browser's contentDocument boundary prevents inspecting a foreign
+      // or sandboxed frame. Frame identities and document text stay private.
+      let { x, y } = message;
+      let hit = document.elementFromPoint(x, y);
+      while (hit?.localName === 'iframe') {
+        const embedded = hit.contentDocument;
+        if (!embedded) { reply({ reason: 'navigation_frame_unavailable' }); return; }
+        const rect = hit.getBoundingClientRect();
+        x = (x - rect.left) * hit.offsetWidth / rect.width - hit.clientLeft;
+        y = (y - rect.top) * hit.offsetHeight / rect.height - hit.clientTop;
+        hit = embedded.elementFromPoint(x, y);
+      }
+      // Only an actual link under the point yields a destination. A scripted
+      // button never gets a synthesized click, and a download stays on its
+      // separate admitted path. The destination goes only to the same worker.
       const anchor = hit?.closest('a[href]');
-      // Link-only navigation must not start a download or a click handler.
-      // Ordinary signed attachment resolution retains its original behaviour.
-      reply(anchor && (message.kind !== 'resolve_navigation_link' || !anchor.hasAttribute('download'))
-        ? { url: anchor.href } : null);
+      if (!anchor) { reply({ reason: 'navigation_link_missing' }); return; }
+      reply(anchor.hasAttribute('download') ? { reason: 'navigation_download_link' } : { url: anchor.href });
       return;
     }
     if (message?.kind !== 'arm_link_click') return;

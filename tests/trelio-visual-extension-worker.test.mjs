@@ -206,11 +206,12 @@ test('calendar link navigation reaches a visible same-origin conversation withou
   const openLink = () => worker.dispatch('follow-link', { frameId: observed.frameId, x: 25, y: 30 });
   assert.equal((await openLink()).state, 'ready');
   assert.deepEqual(worker.navigation, [...before, conversation]);
-  // Neither a button nor a cross-origin anchor may invoke native input.
-  for (const link of [null, 'https://other.test/conversation', 'javascript:void(0)']) {
+  // Neither a missing link nor a foreign target may invoke native input.
+  for (const [link, reason] of [[null, 'navigation_blocked'], ['https://other.test/conversation', 'navigation_origin_mismatch'],
+    ['javascript:void(0)', 'navigation_origin_mismatch']]) {
     destination = link;
     observed = await worker.dispatch('screenshot');
-    assert.equal((await openLink()).reason, 'navigation_blocked');
+    assert.equal((await openLink()).reason, reason);
   }
   destination = conversation;
   observed = await worker.dispatch('screenshot');

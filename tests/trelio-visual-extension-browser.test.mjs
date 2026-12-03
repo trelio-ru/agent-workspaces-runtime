@@ -1267,6 +1267,15 @@ test('document guard follows headerless redirects, blocks final files and isolat
   const linkRequests = [];
   const children = new Set();
   const server = http.createServer((request, response) => {
+    if (request.url === '/embedded-link-fixture') {
+      response.setHeader('Content-Type', 'text/html');
+      const otherOrigin = `http://localhost:${server.address().port}`;
+      response.end(`<!doctype html><body>
+        <iframe style="position:absolute;left:40px;top:50px;border:4px solid" src="/link-fixture"></iframe>
+        <iframe style="position:absolute;left:440px;top:50px;border:4px solid" src="${otherOrigin}/link-fixture"></iframe>
+        </body>`);
+      return;
+    }
     if (['/link-fixture', '/chat-detail', '/unexpected-click', '/unexpected-download'].includes(request.url)) {
       linkRequests.push(request.url);
       response.setHeader('Content-Type', 'text/html');
@@ -1275,6 +1284,8 @@ test('document guard follows headerless redirects, blocks final files and isolat
           <a style="position:absolute;left:20px;top:20px" href="/chat-detail"
              onclick="fetch('/unexpected-click');return false">Open conversation</a>
           <a style="position:absolute;left:20px;top:70px" href="/unexpected-download" download>Download file</a>
+          <button style="position:absolute;left:20px;top:110px"
+            onclick="fetch('/unexpected-click')">Script control</button>
           </body>`
         : '<!doctype html><body>Verified conversation</body>');
       return;
@@ -1341,12 +1352,28 @@ test('document guard follows headerless redirects, blocks final files and isolat
     }
     let linkFrame = await browser.call('navigate', { url: origin + '/link-fixture' });
     const refusedDownload = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 25, y: 76 });
-    assert.equal(refusedDownload.reason, 'navigation_blocked');
+    assert.equal(refusedDownload.reason, 'navigation_download_link');
+    linkFrame = await browser.call('screenshot');
+    const refusedScript = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 25, y: 116 });
+    assert.equal(refusedScript.reason, 'navigation_link_missing');
     linkFrame = await browser.call('screenshot');
     const openedLink = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 25, y: 26 });
     assert.equal(openedLink.state, 'ready', JSON.stringify({ state: openedLink.state, reason: openedLink.reason }));
     assert.match(openedLink.text, /Verified conversation/);
     assert.deepEqual(linkRequests, ['/link-fixture', '/chat-detail']);
+
+    // The target is inside a rendered embedded document with a nonzero
+    // offset and border. The same coordinates in the foreign frame must
+    // disclose no destination and must not invoke its page handler.
+    linkFrame = await browser.call('navigate', { url: origin + '/embedded-link-fixture' });
+    const foreignLink = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 469, y: 80 });
+    assert.equal(foreignLink.reason, 'navigation_frame_unavailable');
+    linkFrame = await browser.call('screenshot');
+    const framedLink = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 69, y: 80 });
+    assert.equal(framedLink.state, 'ready', JSON.stringify({ state: framedLink.state, reason: framedLink.reason }));
+    assert.match(framedLink.text, /Verified conversation/);
+    assert.deepEqual(linkRequests, ['/link-fixture', '/chat-detail', '/link-fixture', '/link-fixture', '/chat-detail']);
+
     const parent = await browser.call('navigate', { url: origin + '/parent' });
     assert.equal(childRequests, 1, 'Chromium requested the embedded document');
     assert.equal(parent.state, 'ready', JSON.stringify({ state: parent.state, reason: parent.reason }));

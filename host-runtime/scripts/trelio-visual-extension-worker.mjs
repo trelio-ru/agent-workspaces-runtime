@@ -1688,9 +1688,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const link = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_navigation_link', x, y }, { frameId: 0 });
       signal?.throwIfAborted();
       assertInputCurrent(f);
-      if (!link?.url) throw Error('navigation_blocked');
+      if (!link?.url) {
+        const reason = ['navigation_frame_unavailable', 'navigation_link_missing', 'navigation_download_link'].includes(link?.reason)
+          ? link.reason : 'navigation_blocked';
+        return { state: 'error', reason };
+      }
+      // Check the browser-resolved destination against the observed top-level
+      // origin before calling the shared document guard. A frame cannot widen
+      // the original task's origin, and the refusal does not expose the URL.
+      if (new URL(link.url).origin !== new URL(tab.url).origin) return { state: 'error', reason: 'navigation_origin_mismatch' };
       const url = allowedNavigation(link.url);
-      if (new URL(url).origin !== new URL(tab.url).origin) throw Error('navigation_blocked');
       await chrome.tabs.update(f.tabId, { url });
       await pause(1000);
       return captureDefault(navigationStage);

@@ -177,10 +177,12 @@ allow same-origin navigation, screenshots, scroll, status and close. Restoring
 the protected profile keeps its session cookies, including the identity host's
 cookies, while the browser stays within the requested origin. A click at a
 visible link's coordinates on a fresh frame follows its actual same-origin
-anchor in the same tab. The browser resolves the destination without dispatching
-a mouse event or handing the URL to the model. Download links, buttons and
-script-only actions do not qualify. Ordinary browser input and Secret fill
-require ordinary task authority.
+anchor in the same tab, including links inside accessible embedded documents.
+The browser resolves the destination without dispatching a mouse event or
+handing the URL to the model. Distinct refusals identify an unavailable
+embedded frame, a missing anchor, a download link or a foreign destination.
+These reasons carry no frame or destination details. Ordinary browser input
+and Secret fill require ordinary task authority.
 The old external action stays fenced. If the restricted calendar writer
 stops, its own verified retirement releases the device. Native admission may
 select that exact receipt for the same outstanding slot. The new restricted
