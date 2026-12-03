@@ -2254,9 +2254,11 @@ Exact legacy template bytes для распознавания при мигра�
   Keep the original MCP resource and discovered issuer bound through login
   and refresh, using the existing public HTTPS transport. Native Trelio OAuth
   keeps its fixed issuer.
-  Remote MCP v5 keeps exact read/write roles and selects interactive reviews
-  with immutable `confirmationTools`. Omission is equivalent to an empty list.
-  Unreviewed writes resolve live once and never skip managed owner receipts.
+  Remote MCP v5 проверяет доступность и роль каждой объявленной команды
+  отдельно. Изменение каталога провайдера не должно блокировать другие команды.
+  Отдельное подтверждение определяется `confirmationTools` (по умолчанию `[]`).
+  После него хост заново проверяет допуск выбранной команды перед вызовом.
+  Управляемый ассистент использует отдельное решение владельца для записи.
   See [Remote MCP](docs/agent-skills-and-secrets.md#remote-mcp).
   OAuth refresh joins only the SAME canonical vault-account/declaration promise
   and native cross-process transaction, including company/skill/device namespace;

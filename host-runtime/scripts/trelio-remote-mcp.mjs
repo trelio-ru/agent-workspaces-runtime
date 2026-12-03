@@ -2156,6 +2156,46 @@ const getDynamicToolRejectionReason = (tool) => {
   return null;
 };
 
+const matchesPublishedToolRole = (tool, isWrite) => isWrite
+  ? tool.annotations?.readOnlyHint === false
+  : !WRITE_TOOL_NAME_PATTERN.test(tool.name)
+    && tool.annotations?.readOnlyHint === true
+    && tool.annotations?.destructiveHint === false;
+
+const selectOAuthV5Tools = ({ readTools, writeTools }, tools) => {
+  const reads = new Set(readTools);
+  const writes = new Set(writeTools);
+  const candidates = new Map();
+
+  // An OAuth account may expose more methods than the release permits. Ignore
+  // those entries before looking at annotations or duplicates. Only two
+  // definitions of the same published name make dispatch of that name unsafe.
+  for (const tool of tools) {
+    const name = tool?.name;
+    if (reads.has(name) || writes.has(name)) {
+      candidates.set(name, candidates.has(name) ? null : tool);
+    }
+  }
+
+  const selected = { tools: [], ignoredTools: [], writeTools: [] };
+  for (const [name, tool] of candidates) {
+    if (tool === null) {
+      selected.ignoredTools.push({ name, reason: "duplicate_name" });
+      continue;
+    }
+    const isWrite = writes.has(name);
+    if (!matchesPublishedToolRole(tool, isWrite)) {
+      selected.ignoredTools.push({ name, reason: "published_role_mismatch" });
+      continue;
+    }
+    selected.tools.push(tool);
+    // Post-review dispatch uses this live subset, so an unavailable or
+    // mismatched write cannot consume the owner receipt or reach the provider.
+    if (isWrite) selected.writeTools.push(name);
+  }
+  return selected;
+};
+
 /**
  * Applies the immutable declaration to the provider's current tools/list.
  *
@@ -2163,7 +2203,8 @@ const getDynamicToolRejectionReason = (tool) => {
  * discovers new tools at runtime, but only a strict read-only subset becomes
  * callable. Unknown or write-capable tools are ignored per tool so adding one
  * cannot disable the provider's existing safe reads. Schema v4 requires the
- * published read-only subset and leaves additional tools inaccessible.
+ * published read-only subset. Schema v5 selects individual published methods
+ * that remain unambiguous and match their approved roles.
  */
 export const selectRemoteToolsForPolicy = (config, tools) => {
   if (config.schemaVersion === REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION) {
@@ -2174,7 +2215,11 @@ export const selectRemoteToolsForPolicy = (config, tools) => {
     };
   }
 
-  if (isOAuthWriteSchemaVersion(config.schemaVersion)) {
+  if (config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION) {
+    return selectOAuthV5Tools(config.toolPolicy, tools);
+  }
+
+  if (config.schemaVersion === REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION) {
     const readTools = config.toolPolicy.readTools;
     const writeTools = config.toolPolicy.writeTools;
     const expected = [...readTools, ...writeTools].sort();
@@ -2192,13 +2237,7 @@ export const selectRemoteToolsForPolicy = (config, tools) => {
     }
     for (const tool of tools) {
       const isWrite = writeTools.includes(tool.name);
-      if (
-        isWrite
-          ? tool.annotations?.readOnlyHint !== false
-          : WRITE_TOOL_NAME_PATTERN.test(tool.name)
-            || tool.annotations?.readOnlyHint !== true
-            || tool.annotations?.destructiveHint !== false
-      ) {
+      if (!matchesPublishedToolRole(tool, isWrite)) {
         throw new RemoteMcpHostError(
           "REMOTE_MCP_TOOL_POLICY_MISMATCH",
           `Remote MCP tool ${tool.name} не совпал с опубликованной ролью.`,

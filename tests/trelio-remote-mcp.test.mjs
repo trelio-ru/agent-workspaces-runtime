@@ -1159,6 +1159,10 @@ test("Remote MCP v5 presents only marked writes and retains the managed owner fe
     { name: "get_order", annotations: { readOnlyHint: true, destructiveHint: false } },
     { name: "update_order", annotations: { readOnlyHint: false, destructiveHint: false } },
     { name: "publish_order", annotations: { readOnlyHint: false, destructiveHint: false } },
+    // The provider can add reads and writes to the same OAuth account without
+    // changing the release's authority over its existing methods.
+    { name: "get_invoice", annotations: { readOnlyHint: true, destructiveHint: false } },
+    { name: "create_sample_order", annotations: { readOnlyHint: false, destructiveHint: false } },
   ];
   const events = [];
   const httpRequest = async ({ payload }) => {
@@ -1175,9 +1179,12 @@ test("Remote MCP v5 presents only marked writes and retains the managed owner fe
     refreshDeclaration: async () => { events.push("resolve"); return resolved; },
   };
   const doctor = await doctorWithCredential(resolved, "synthetic-token", { httpRequest });
+  assert.deepEqual(doctor.tools.map((tool) => tool.name), ["get_order", "update_order", "publish_order"]);
   assert.deepEqual(doctor.tools.filter((tool) => tool.requiresSeparateHumanConfirmation)
     .map((tool) => tool.name), ["publish_order"]);
 
+  await assert.rejects(callRemoteTool("https://trelio.ru", resolved, "create_sample_order", {}, options),
+    { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
   await callRemoteTool("https://trelio.ru", resolved, "update_order", {}, options);
   await callRemoteTool("https://trelio.ru", resolved, "publish_order", {}, options);
   await callRemoteTool("https://trelio.ru", resolved, "update_order", {}, {
@@ -1187,6 +1194,38 @@ test("Remote MCP v5 presents only marked writes and retains the managed owner fe
   });
   assert.deepEqual(events, ["call:update_order", "review:publish_order", "resolve", "call:publish_order",
     "resolve", "owner:update_order", "call:update_order"]);
+
+  // A role change during review must prevent dispatch even with valid consent
+  // for the original arguments and an unchanged release.
+  await assert.rejects(callRemoteTool("https://trelio.ru", resolved, "publish_order", {}, {
+    ...options,
+    confirmWrite: async () => { tools[2].annotations.readOnlyHint = true; },
+  }), { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
+  assert.equal(events.filter((event) => event === "call:publish_order").length, 1);
+});
+
+test("Remote MCP v5 excludes unavailable, ambiguous and mismatched methods individually", () => {
+  const config = validateRemoteMcpPublicationConfig({
+    ...selectiveWriteConfig,
+    toolPolicy: {
+      ...selectiveWriteConfig.toolPolicy,
+      readTools: ["get_order", "get_invoice", "get_missing_order"],
+      writeTools: ["update_order", "publish_order"],
+    },
+  });
+  const read = { name: "get_order", annotations: { readOnlyHint: true, destructiveHint: false } };
+  const duplicate = { ...read, name: "get_invoice" };
+  const write = { name: "publish_order", annotations: { readOnlyHint: false } };
+  const selection = selectRemoteToolsForPolicy(config, [
+    read, duplicate, write, duplicate,
+    { name: "update_order", annotations: { readOnlyHint: true } },
+  ]);
+  assert.deepEqual(selection.tools, [read, write]);
+  assert.deepEqual(selection.writeTools, ["publish_order"]);
+  assert.deepEqual(selection.ignoredTools, [
+    { name: "get_invoice", reason: "duplicate_name" },
+    { name: "update_order", reason: "published_role_mismatch" },
+  ]);
 });
 
 test("Remote MCP OAuth/write declaration keeps exact read and write roles", () => {
