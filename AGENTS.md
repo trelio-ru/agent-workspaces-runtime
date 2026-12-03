@@ -39,7 +39,9 @@ publication tooling также остаются вне этого публичн
 - Native exports from an observed file action use Chromium’s launch-private
   download directory and the existing attachment receipt. Match the top frame
   or direct child and the native download item for that one click. Import the
-  bytes without replaying the provider request or using its filename. See
+  bytes without replaying the provider request. Retain the safe final extension
+  from the observed name and use a UUID for the basename. Both receivers infer
+  the format from bytes when the site supplies no usable extension. See
   [original attachments](docs/visual-browser.md#входящие-вложения).
 
 - Path-bound protected password forms may enable their own submit on input.
@@ -1169,7 +1171,8 @@ publication tooling также остаются вне этого публичн
   Signed attachment CDN redirects use a temporary exact top-frame GET rule,
   revoked before other navigation. Signed `attachmentFilePolicy` also admits an exact
   file-only origin for the direct GET. Site-declared unsupported formats use
-  inert originals under a separate rollback-safe directory and the same quota.
+  data under separate rollback-safe directories and the same quota. Known active
+  suffixes cannot override the verified type or the `.bin` fallback.
   No new browsing, cookie or execution access. Closed navigation diagnostics
   carry the refusal stage and supported fixed codes. Only an origin-policy refusal
   can carry SHA-256 of the canonical origin for comparison with an independently

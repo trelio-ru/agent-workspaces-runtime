@@ -55,6 +55,13 @@ test('explicit unknown formats are stored as inert originals and legacy scopes c
   assert.equal(path.extname(result.filePath), '.bin');
   assert.deepEqual(await fs.readFile(result.filePath), bytes);
   assert.equal(result.sha256, createHash('sha256').update(bytes).digest('hex'));
+  const providerFile = await saveVisualAttachment(directory, { mimeType: 'application/x-mxl',
+    dataBase64: Buffer.from('synthetic provider bytes').toString('base64'), explicitFile: true, sourceExtension: 'MXL' }, session,
+  { allowOpaque: true });
+  assert.equal(providerFile.mimeType, 'application/octet-stream');
+  assert.equal(path.extname(providerFile.filePath), '.MXL');
+  const active = await saveVisualAttachment(directory, { ...file, sourceExtension: 'svg' }, session, { allowOpaque: true });
+  assert.equal(path.extname(active.filePath), '.bin');
   const typed = await saveVisualAttachment(directory, { ...file, mimeType: 'text/plain',
     dataBase64: Buffer.from('Полный оригинал').toString('base64') }, session, { allowOpaque: true });
   assert.equal(typed.mimeType, 'text/plain');
@@ -207,7 +214,8 @@ test('audio originals require complete containers/frames and a compatible MIME, 
 function zip(names) {
   const local = [], central = []; let offset = 0;
   for (const name of names) {
-    const filename = Buffer.from(name), body = Buffer.from('synthetic data');
+    const [leaf, contents] = Array.isArray(name) ? name : [name, 'synthetic data'];
+    const filename = Buffer.from(leaf), body = Buffer.from(contents);
     const head = Buffer.alloc(30); head.writeUInt32LE(0x04034b50); head.writeUInt16LE(20, 4); head.writeUInt32LE(crc32(body), 14); head.writeUInt32LE(body.length, 18); head.writeUInt32LE(body.length, 22); head.writeUInt16LE(filename.length, 26);
     const entry = Buffer.alloc(46); entry.writeUInt32LE(0x02014b50); entry.writeUInt16LE(20, 4); entry.writeUInt16LE(20, 6); entry.writeUInt32LE(crc32(body), 16); entry.writeUInt32LE(body.length, 20); entry.writeUInt32LE(body.length, 24); entry.writeUInt16LE(filename.length, 28); entry.writeUInt32LE(offset, 42);
     local.push(head, filename, body); central.push(entry, filename); offset += head.length + filename.length + body.length;
@@ -229,6 +237,21 @@ test('file validation recognizes documents from bytes and never treats a filenam
   assert.throws(() => visualAttachmentFormat(Buffer.alloc(MAX_ATTACHMENT_BYTES + 1), 'application/pdf'), { code: 'attachment_too_large' });
 });
 
+test('a generic ZIP resolves Office extensions from the package descriptor', () => {
+  const manifest = (part, type) => `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override ContentType="${type}" PartName="/${part}" /></Types>`;
+  const excelType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const workbook = zip([['[Content_Types].xml', manifest('xl/workbook.xml', excelType + '.main+xml')], 'xl/workbook.xml']);
+  const macro = zip([['[Content_Types].xml', manifest('xl/workbook.xml', 'application/vnd.ms-excel.sheet.macroEnabled.main+xml')], 'xl/workbook.xml']);
+  const decoy = zip(['[Content_Types].xml', 'xl/workbook.xml']);
+  const ods = zip([['mimetype', 'application/vnd.oasis.opendocument.spreadsheet'], 'content.xml']);
+  for (const type of ['application/zip', 'application/octet-stream']) {
+    assert.deepEqual(visualAttachmentFormat(workbook, type), { mimeType: excelType, extension: 'xlsx' });
+    assert.equal(visualAttachmentFormat(macro, type).extension, 'zip');
+    assert.equal(visualAttachmentFormat(decoy, type).extension, 'zip');
+    assert.equal(visualAttachmentFormat(ods, type).extension, 'ods');
+  }
+});
+
 test('private delivery retains original bytes and MCP projects only a bounded local receipt', async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-attachment-receipt-'))), sessionId = randomUUID();
   const bytes = Buffer.from('%PDF-1.7\nSYNTHETIC_PRIVATE_FILE_CONTENT\n%%EOF\n');
@@ -236,6 +259,14 @@ test('private delivery retains original bytes and MCP projects only a bounded lo
     const receipt = await saveVisualAttachment(directory, { mimeType: 'application/pdf', dataBase64: bytes.toString('base64') }, sessionId);
     assert.deepEqual(await fs.readFile(receipt.filePath), bytes); assert.equal(receipt.sha256, createHash('sha256').update(bytes).digest('hex'));
     assert.equal(path.basename(receipt.filePath).endsWith('.pdf'), true);
+    const source = { mimeType: 'application/pdf', dataBase64: bytes.toString('base64') };
+    const kept = await saveVisualAttachment(directory, { ...source, sourceExtension: 'PDF' }, sessionId);
+    assert.match(path.basename(kept.filePath), /^[a-f0-9-]{36}\.PDF$/u);
+    assert.equal(kept.sha256, receipt.sha256);
+    for (const sourceExtension of ['../xlsx', 'cmd', 'pdf:payload']) {
+      const safe = await saveVisualAttachment(directory, { ...source, sourceExtension }, sessionId);
+      assert.equal(path.extname(safe.filePath), '.pdf');
+    }
     const result = visualMcpResult(parseVisualSkillOutput(JSON.stringify(receipt)));
     assert.equal(result.content.length, 1); assert.equal(result.content[0].type, 'text');
     assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC_PRIVATE|dataBase64|Content-Type|http:/);

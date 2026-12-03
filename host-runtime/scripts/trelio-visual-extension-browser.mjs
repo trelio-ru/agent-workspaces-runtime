@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { visualExtensionWorker, visualDocumentResponsePolicy } from './trelio-visual-extension-worker.mjs';
+import { visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix } from './trelio-visual-extension-worker.mjs';
 import { visualLinkRouter, visualAttachmentRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
 import { visualCookieState } from './trelio-visual-cookie-state.mjs';
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
@@ -210,6 +210,17 @@ export function visualNativeStartupEvidence(text) {
   };
 }
 
+/** The browser may suggest a name for any payload. A local extension can
+ * launch native code, scripts, shortcuts or browser documents on open, so
+ * these suffixes never override the existing data-only delivery format.
+ * Ordinary data suffixes, including provider formats, keep their exact case.
+ */
+function retainedDownloadExtension(extension) {
+  const active = /^(?:action|app|application|appref-ms|appx|bat|bash|cmd|com|command|cpl|desktop|dll|dmg|exe|hta|htm|html|inf|inetloc|ins|iso|jar|js|jse|lnk|mht|mhtml|msi|msix|msp|pif|pkg|php|pl|ps1|psm1|py|pyw|rb|reg|scf|scr|scpt|sct|sh|svg|svgz|terminal|url|vb|vbe|vbs|webarchive|webloc|website|workflow|ws|wsc|wsf|wsh|xht|xhtml|xml|xsl)$/iu;
+  return typeof extension === 'string' && visualDownloadSuffix(`original.${extension}`) === extension
+    && !active.test(extension) ? extension : undefined;
+}
+
 /** Private bounded delivery, independent of auth snapshots and browser close.
  * No server filename/path, raw HTTP header or URL becomes a local path. Fresh
  * files last 24h, at most 32/200 MiB per personal account; cleanup never follows
@@ -218,7 +229,7 @@ export function visualNativeStartupEvidence(text) {
 export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType } = {}) {
   const opaque = allowOpaque && !audioOnly && file?.explicitFile === true;
   const expectedFields = opaque ? 'dataBase64,explicitFile,mimeType' : 'dataBase64,mimeType';
-  if (!file || Object.keys(file).sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
+  if (!file || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
   const bytes = Buffer.from(file.dataBase64, 'base64');
   try {
     // Canonical round-trip rejects whitespace/invalid alphabet/padding without
@@ -244,13 +255,18 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     }
     const typedRoot = path.join(directory, 'attachments');
     const opaqueRoot = path.join(directory, 'opaque-attachments');
-    const root = format.extension === 'bin' ? opaqueRoot : typedRoot;
+    const namedRoot = path.join(directory, 'attachments-by-extension');
+    const browserExtension = retainedDownloadExtension(file.browserExtension);
+    const selectedExtension = retainedDownloadExtension(file.sourceExtension)
+      ?? (browserExtension?.toLowerCase() === 'zip' && format.extension !== 'zip' ? undefined : browserExtension);
+    const extension = (!audioOnly && selectedExtension) || format.extension;
+    const root = extension !== format.extension ? namedRoot : format.extension === 'bin' ? opaqueRoot : typedRoot;
     await prepareVisualPrivateDirectory(root);
     let count = 0, total = 0;
     const now = Date.now(), ttl = 24 * 60 * 60 * 1000;
-    // Separate storage keeps a downgraded host from rejecting a cache entry it
-    // cannot recognize. This host still shares one quota across both stores.
-    for (const cache of [typedRoot, opaqueRoot]) {
+    // Legacy hosts only recognize the old fixed suffixes. Keep newly named
+    // leaves separate for rollback, whilst applying one TTL and quota.
+    for (const cache of [typedRoot, opaqueRoot, namedRoot]) {
       try { await assertPrivatePathKind(cache, 'directory'); }
       catch (error) { if (error.code === 'ENOENT') continue; throw error; }
       const entries = await fs.readdir(cache);
@@ -258,7 +274,8 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
       for (const entry of entries) {
         const knownName = cache === opaqueRoot ? /^[0-9a-f-]{36}\.bin$/u
           : /^[0-9a-f-]{36}\.(?:pdf|png|jpg|gif|webp|tiff|bmp|doc|xls|ppt|docx|xlsx|pptx|odt|ods|odp|zip|txt|csv|rtf|wav|mp3|ogg|opus|m4a|aac|flac)$/u;
-        if (!knownName.test(entry)) throw fault('storage_unavailable');
+        const named = /^[0-9a-f-]{36}\.(.+)$/u.exec(entry);
+        if (cache === namedRoot ? !retainedDownloadExtension(named?.[1]) : !knownName.test(entry)) throw fault('storage_unavailable');
         const target = path.join(cache, entry); await assertPrivatePathKind(target, 'file');
         const stat = await fs.lstat(target);
         if (!stat.isFile() || stat.nlink !== 1) throw fault('storage_unavailable');
@@ -267,7 +284,7 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
       }
     }
     if (count >= 32 || total + bytes.length > 200 * 1024 * 1024) throw fault('attachment_limit_reached');
-    const filePath = path.join(root, `${crypto.randomUUID()}.${format.extension}`);
+    const filePath = path.join(root, `${crypto.randomUUID()}.${extension}`);
     const receipt = validateVisualResult({ kind: BROWSER_FILE_KIND, state: 'ready', reason: 'none', sessionId, filePath, sizeBytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), mimeType: format.mimeType, expiresAt: now + ttl });
     let created = false;
     try {
@@ -284,7 +301,7 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
  * The same attachment validator checks the recovered bytes and makes a receipt.
  */
 async function readNativeVisualAttachment(launchDirectory, file, allowed, allowOpaque) {
-  if (!allowed || Object.keys(file).sort().join() !== 'mimeType,nativeDownloadId,sizeBytes'
+  if (!allowed || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== 'mimeType,nativeDownloadId,sizeBytes'
     || !Number.isSafeInteger(file.nativeDownloadId) || file.nativeDownloadId < 0
     || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 || file.sizeBytes > MAX_ATTACHMENT_BYTES
     || typeof file.mimeType !== 'string') throw fault('attachment_unsupported');
@@ -309,7 +326,9 @@ async function readNativeVisualAttachment(launchDirectory, file, allowed, allowO
     }
     if (size !== file.sizeBytes) throw fault('attachment_unsupported');
     return { dataBase64: bytes.subarray(0, size).toString('base64'), mimeType: file.mimeType,
-      ...(allowOpaque ? { explicitFile: true } : {}) };
+      ...(allowOpaque ? { explicitFile: true } : {}),
+      ...(file.sourceExtension ? { sourceExtension: file.sourceExtension } : {}),
+      ...(file.browserExtension ? { browserExtension: file.browserExtension } : {}) };
   } finally {
     bytes.fill(0);
     await handle.close();
@@ -798,7 +817,7 @@ export class ExtensionVisualBrowser {
     }
     // Only the ephemeral transport token is materialized here. Cookie values
     // stay in host/extension RAM and the AEAD snapshot, never in worker source.
-    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'});`, { mode: 0o600 });
+    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()});`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.

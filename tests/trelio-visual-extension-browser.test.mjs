@@ -1411,7 +1411,7 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
   const server = http.createServer((request, response) => {
     received.push(request.url);
     if (request.url === '/redirect') { response.writeHead(302, { Location: '/file' }); response.end(); return; }
-    if (request.url === '/file') { response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename=untrusted-name.pdf', 'Content-Length': pdf.length }); response.end(pdf); return; }
+    if (request.url === '/file') { response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename=untrusted-name.pdf; filename*=UTF-8\'\'%D0%A1%D0%BF%D0%B8%D1%81%D0%BE%D0%BA.PDF', 'Content-Length': pdf.length }); response.end(pdf); return; }
     if (request.url === '/csv') { response.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment' }); response.end('id,city\r\n1,Test'); return; }
     if (request.url === '/text') { response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment', 'Content-Length': text.length }); response.end(text); return; }
     if (request.url === '/html') { response.writeHead(200, { 'Content-Type': 'text/html', 'Content-Disposition': 'attachment; filename=pretend.pdf' }); response.end('<html>SYNTHETIC_SOURCE_MUST_NOT_EXPORT</html>'); return; }
@@ -1443,6 +1443,7 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
     const file = await browser.call('download-attachment', { frameId: f.frameId, x: 50, y: 75 });
     assert.equal(file.state, 'ready', JSON.stringify({ reason: file.reason })); assert.equal(file.kind, 'trelio.browser-file/v1');
     assert.deepEqual(await fs.readFile(file.filePath), pdf); assert.equal(file.sha256, createHash('sha256').update(pdf).digest('hex')); assert.equal(file.mimeType, 'application/pdf');
+    assert.match(path.basename(file.filePath), /^[a-f0-9-]{36}\.PDF$/u, 'the extended filename overrides the legacy filename');
     assert.doesNotMatch(JSON.stringify(file), /SYNTHETIC_ATTACHMENT|untrusted-name|\/redirect|dataBase64/);
     f = await browser.call('read-text'); assert.equal(f.state, 'ready'); assert.match(f.text, /Original synthetic chat/);
     // Test a non-link inside the document. Background Windows browsers can
@@ -1478,30 +1479,39 @@ test('a native export from a hidden child frame returns the exact downloaded ori
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-native-original-')));
     const original = Buffer.from('%PDF-1.7\nSYNTHETIC_NATIVE_ORIGINAL\n%%EOF\n');
+    const packageBytes = syntheticDocx();
     const events = [];
     const server = http.createServer((request, response) => {
       events.push(request.url);
       if (request.url === '/original') {
         response.writeHead(200, { 'Content-Type': 'application/pdf',
-          'Content-Disposition': 'attachment; filename="synthetic-provider-name.pdf"', 'Content-Length': original.length });
+          'Content-Disposition': 'attachment; filename="synthetic-provider-name.PDF"', 'Content-Length': original.length });
         response.end(original);
+        return;
+      }
+      if (request.url === '/package' || request.url === '/declared-package') {
+        response.writeHead(200, { 'Content-Type': 'application/zip', ...(request.url === '/declared-package'
+          ? { 'Content-Disposition': 'attachment; filename="synthetic-provider-name.ZIP"' } : {}) });
+        response.end(packageBytes);
         return;
       }
       response.writeHead(200, { 'Content-Type': 'text/html' });
       response.end(`<!doctype html><body>Export fixture
         <button style="position:absolute;left:30px;top:60px" onclick="exportFile(true)">Blob</button>
         <button style="position:absolute;left:30px;top:120px" onclick="exportFile(false)">Link</button>
+        <button style="position:absolute;left:30px;top:180px" onclick="exportFile(true, true)">Unnamed</button>
+        <button style="position:absolute;left:30px;top:240px" onclick="exportFile(false, false, true)">Archive</button>
         <script>
-          async function exportFile(asBlob) {
+          async function exportFile(asBlob, unnamed = false, declaredArchive = false) {
             // Mirror a file menu that starts a single native download using
             // a new, same-origin frame. The Blob has no interceptable body.
-            const url = asBlob ? URL.createObjectURL(await (await fetch('/original')).blob()) : '/original';
+            const url = asBlob ? URL.createObjectURL(await (await fetch(unnamed ? '/package' : '/original')).blob()) : declaredArchive ? '/declared-package' : '/original';
             const frame = document.createElement('iframe');
             frame.hidden = true;
             document.body.append(frame);
             const link = frame.contentDocument.createElement('a');
             link.href = url;
-            link.download = 'synthetic-provider-name.pdf';
+            link.download = unnamed ? 'synthetic-provider-name' : 'synthetic-provider-name.PDF';
             frame.contentDocument.body.append(link);
             link.click();
           }
@@ -1517,17 +1527,23 @@ test('a native export from a hidden child frame returns the exact downloaded ori
         policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], observationMode: 'text',
         attachmentDownloads: true, lease: { deadlineAt: Date.now() + 105_000 }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
       assert.equal((await browser.call('navigate', { url: origin + '/' })).state, 'ready');
-      for (const y of [70, 130]) {
+      for (const [y, bytes, extension, mime] of [[70, original, '.PDF', 'application/pdf'], [130, original, '.PDF', 'application/pdf'],
+        [190, packageBytes, '.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+        [250, packageBytes, '.ZIP', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']]) {
         const frame = await browser.call('read-text');
         assert.match(frame.text, /Export fixture/u);
         const file = await browser.call('download-attachment', { frameId: frame.frameId, x: 50, y });
         assert.equal(file.kind, 'trelio.browser-file/v1', file.reason);
-        assert.deepEqual(await fs.readFile(file.filePath), original);
-        assert.equal(file.sha256, createHash('sha256').update(original).digest('hex'));
-        assert.equal(file.mimeType, 'application/pdf');
+        assert.deepEqual(await fs.readFile(file.filePath), bytes);
+        assert.equal(file.sha256, createHash('sha256').update(bytes).digest('hex'));
+        assert.equal(file.mimeType, mime);
+        assert.match(path.basename(file.filePath), /^[a-f0-9-]{36}\./u);
+        assert.equal(path.extname(file.filePath), extension);
         assert.doesNotMatch(JSON.stringify(file), /synthetic-provider-name|dataBase64|nativeDownloadId/u);
       }
-      assert.equal(events.filter(url => url === '/original').length, 2, 'each selected export requests the original once');
+      assert.deepEqual(events.filter(url => ['/original', '/package', '/declared-package'].includes(url)),
+        ['/original', '/original', '/package', '/declared-package'],
+        'each selected export requests the original once');
     } finally {
       try { await browser?.close(); } finally {
         await fixture.stop();

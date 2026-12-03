@@ -31,7 +31,8 @@ export function visualLinkRouter() {
     }
     if (message?.kind === 'resolve_attachment_link') {
       const anchor = document.elementFromPoint(message.x, message.y)?.closest('a[href]');
-      reply(anchor ? { url: anchor.href } : null);
+      const suggestedName = anchor?.download;
+      reply(anchor ? { url: anchor.href, ...(suggestedName ? { suggestedName } : {}) } : null);
       return;
     }
     if (message?.kind === 'resolve_navigation_link') {

@@ -24,7 +24,16 @@ export function visualDocumentResponsePolicy(status, headers) {
   return (fields.get('content-type') || '').split(';', 1)[0].trim().toLowerCase() === 'text/html' ? 'html' : 'block';
 }
 
-export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton) {
+/** Copy only the final suffix from a browser name. A UUID plus the dot leaves
+ * 218 bytes in the portable 255-byte filename component. The suffix contains
+ * only ASCII filename characters, so it never supplies a path or Windows ADS.
+ */
+export function visualDownloadSuffix(name) {
+  const leaf = name?.split(/[\\/]/u).at(-1);
+  return /^.+\.([a-z0-9][a-z0-9_+-]{0,217})$/iu.exec(leaf ?? '')?.[1];
+}
+
+export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
   const secretBrowserOperations = new Set([
@@ -338,8 +347,23 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Chrome chooses the ID. Derive a leaf within the managed profile's
     // private download directory, independent of the site's suggested name.
     chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+      const pending = pendingFileLink;
+      if (pending?.inputAt && nativeAttachmentUrl(item.url, pending.origin)) {
+        const extension = downloadSuffix(item.filename);
+        if (extension) pending.nativeExtensions.set(item.id, extension);
+      }
       suggest({ filename: `native-${item.id}`, conflictAction: 'uniquify' });
     });
+    // Native HTTP downloads can bypass Fetch. Retain the presence and suffix
+    // of their actual header name, bound to this click's tab and response URL.
+    // Chromium may add a MIME-derived extension to an otherwise nameless file.
+    chrome.webRequest.onHeadersReceived.addListener(details => {
+      const pending = pendingFileLink;
+      if (!pending?.inputAt || pending.tabId !== details.tabId || !nativeAttachmentUrl(details.url, pending.origin)) return;
+      const header = details.responseHeaders?.find(field => field.name.toLowerCase() === 'content-disposition');
+      const name = dispositionFilename(header?.value);
+      if (name) pending.responseExtensions.set(details.url, downloadSuffix(name));
+    }, { urls: config.matches, types: ['main_frame', 'sub_frame', 'other'] }, ['responseHeaders']);
     chrome.downloads.onCreated.addListener(item => {
       const pending = pendingFileLink;
       if (!pending?.inputAt || !nativeAttachmentUrl(item.url, pending.origin)
@@ -659,6 +683,26 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (pendingAttachment !== download || guardFailed || Date.now() >= download.until) throw Error('operation_failed');
     }
   }
+  function dispositionFilename(disposition) {
+    let filename, extended;
+    for (const [, name, quoted, token] of (disposition ?? '').matchAll(/;\s*([\w*-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;\s"]+))/gu)) {
+      if (name.toLowerCase() === 'filename') filename = quoted?.replace(/\\(["\\])/gu, '$1') ?? token;
+      if (name.toLowerCase() === 'filename*' && token) {
+        const parts = /^([^']+)'[^']*'(.*)$/u.exec(token);
+        if (!parts) continue;
+        try {
+          if (/^utf-8$/iu.test(parts[1])) extended = decodeURIComponent(parts[2]);
+          if (/^iso-8859-1$/iu.test(parts[1])) extended = parts[2].replace(/%([a-f0-9]{2})/giu, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+        } catch { /* An invalid extended parameter leaves the ordinary filename usable. */ }
+      }
+    }
+    return extended || filename;
+  }
+  function urlDownloadSuffix(rawUrl) {
+    // Chromium uses the final URL leaf when the response suggests no name.
+    const leaf = new URL(rawUrl).pathname.split('/').at(-1);
+    try { return downloadSuffix(decodeURIComponent(leaf)); } catch { return downloadSuffix(leaf); }
+  }
   async function receiveAttachment(download, params) {
     // The only body-reading path belongs to one explicit coordinate-selected
     // incoming attachment. It cannot read an HTML page/source, take a URL from
@@ -754,7 +798,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(download.tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 204,
         responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' });
       check();
-      download.resolve({ state: 'ready', file: { mimeType, dataBase64, ...(explicitFile ? { explicitFile: true } : {}) } });
+      const suggestedName = dispositionFilename(headers.get('content-disposition')) || download.suggestedName;
+      const sourceExtension = !download.audioOnly && (suggestedName ? downloadSuffix(suggestedName) : urlDownloadSuffix(params.request.url));
+      download.resolve({ state: 'ready', file: { mimeType, dataBase64, ...(explicitFile ? { explicitFile: true } : {}),
+        ...(sourceExtension ? { sourceExtension } : {}) } });
     } finally {
       for (const chunk of chunks) chunk.fill(0);
       await command(download.tabId, 'IO.close', { handle: stream }).catch(() => {});
@@ -793,7 +840,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             if (!item.exists || !Number.isSafeInteger(item.fileSize) || item.fileSize < 0) throw Error('attachment_unsupported');
             finished = true;
             const mimeType = item.mime?.split(';', 1)[0].trim().toLowerCase() || 'application/octet-stream';
-            return { state: 'ready', file: { nativeDownloadId: item.id, sizeBytes: item.fileSize, mimeType } };
+            const responseUrl = item.finalUrl || item.url;
+            const sourceExtension = pending.responseExtensions.has(responseUrl)
+              ? pending.responseExtensions.get(responseUrl)
+              : pending.suggestedName ? downloadSuffix(pending.suggestedName) : urlDownloadSuffix(responseUrl);
+            // Chrome's tentative extension alone cannot establish that the
+            // site supplied a suffix. The host resolves generic ZIP names
+            // against the original's verified package metadata.
+            const browserExtension = pending.nativeExtensions.get(item.id);
+            return { state: 'ready', file: { nativeDownloadId: item.id, sizeBytes: item.fileSize, mimeType,
+              ...(sourceExtension ? { sourceExtension } : {}),
+              ...(browserExtension && !pending.responseExtensions.has(responseUrl) && !pending.suggestedName ? { browserExtension } : {}) } };
           }
           if (item.bytesReceived > received) {
             received = item.bytesReceived;
@@ -806,7 +863,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!finished && itemId !== undefined) await chrome.downloads.cancel(itemId).catch(() => {});
     }
   }
-  async function downloadOriginal(f, candidate, audioOnly, until, signal) {
+  async function downloadOriginal(f, candidate, audioOnly, until, signal, suggestedName) {
     signal?.throwIfAborted();
     if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
     let url, explicitRequired;
@@ -830,7 +887,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     let timer, abort;
     const promise = new Promise((resolve, reject) => {
       const download = { tabId: f.tabId, mainFrameId: f.mainFrameId, audioOnly, until, resolve, reject, signal,
-        expectedUrl: url.href, explicitRequired, downloadOnlyUrl, redirectCount: 0 };
+        expectedUrl: url.href, explicitRequired, downloadOnlyUrl, redirectCount: 0, suggestedName };
       const arm = () => {
         clearTimeout(timer);
         timer = setTimeout(() => reject(Error('operation_failed')), Math.max(1, download.until - Date.now()));
@@ -1892,7 +1949,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
-            generation, nonce, resolve, reject, claimed: false, until, origin };
+            generation, nonce, resolve, reject, claimed: false, until, origin, suggestedName: link?.suggestedName,
+            nativeExtensions: new Map(), responseExtensions: new Map() };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
         });
         destination.catch(() => {});
@@ -1945,7 +2003,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
       let href;
       try { href = new URL(candidate, tab.url).href; } catch { throw attachmentNavigationBlocked('initial_url'); }
-      return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal);
+      return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal, link?.suggestedName);
     }
     if (op === 'click') {
       // Arm a fixed, isolated content adapter before this exact trusted click.

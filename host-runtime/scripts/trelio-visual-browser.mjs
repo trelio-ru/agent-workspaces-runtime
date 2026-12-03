@@ -1,3 +1,5 @@
+import { crc32, inflateRawSync } from 'node:zlib';
+
 const fault = code => Object.assign(new Error(code), { code });
 const sourcePath = /\.(?:js|mjs|css|json|map|xml|txt|pdf|wasm|zip|exe|dmg)$/iu;
 
@@ -149,6 +151,53 @@ export function visualAudioFormat(bytes, mimeType) {
   return reject();
 }
 
+const officeZipTypes = [
+  ['word/document.xml', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml', 'docx'],
+  ['xl/workbook.xml', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml', 'xlsx'],
+  ['ppt/presentation.xml', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml', 'pptx'],
+];
+const openDocumentTypes = { 'application/vnd.oasis.opendocument.text': 'odt',
+  'application/vnd.oasis.opendocument.spreadsheet': 'ods', 'application/vnd.oasis.opendocument.presentation': 'odp' };
+
+/** Read only a small format descriptor in memory. An invalid or oversized
+ * descriptor leaves a valid ZIP unclassified. No paths or parts are extracted.
+ */
+function readZipFormatDescriptor(bytes, entry) {
+  if (!entry || entry.unpacked > 256 * 1024) return '';
+  try {
+    const packed = bytes.subarray(entry.data, entry.data + entry.packed);
+    const body = entry.method === 0 ? packed : inflateRawSync(packed, { maxOutputLength: 256 * 1024 });
+    if (body.length === entry.unpacked && crc32(body) === entry.crc) return body.toString('utf8');
+  } catch { /* The format descriptor is optional evidence for a generic ZIP. */ }
+  return '';
+}
+
+function formatGenericZip(bytes, entries) {
+  if (entries.has('content.xml')) {
+    const mimeType = readZipFormatDescriptor(bytes, entries.get('mimetype'));
+    if (Object.hasOwn(openDocumentTypes, mimeType)) return { mimeType, extension: openDocumentTypes[mimeType] };
+  }
+  const manifest = readZipFormatDescriptor(bytes, entries.get('[Content_Types].xml'))
+    .replace(/<!--[\s\S]*?-->/gu, '');
+  // Match the OPC content-types document, then compare complete attribute
+  // values. A workbook-like ZIP entry or a macro-enabled main type alone is
+  // insufficient to classify a generic ZIP as an ordinary Excel workbook.
+  const types = /^(?:\ufeff)?\s*(?:<\?xml[^?]*\?>\s*)?<((?:[\w.-]+:)?Types)\b([^<>]*)>([\s\S]*)<\/\1>\s*$/u.exec(manifest);
+  if (types && /["']http:\/\/schemas\.openxmlformats\.org\/package\/2006\/content-types["']/u.test(types[2])) {
+    const overrides = new Map();
+    for (const [, attributes] of types[3].matchAll(/<(?:[\w.-]+:)?Override\b((?:[^<>"']|"[^"]*"|'[^']*')*)\/>/gu)) {
+      const values = new Map([...attributes.matchAll(/\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2/gsu)]
+        .map(([, key, , value]) => [key, value]));
+      const part = values.get('PartName');
+      if (overrides.has(part)) return { mimeType: 'application/zip', extension: 'zip' };
+      overrides.set(part, values.get('ContentType'));
+    }
+    const candidates = officeZipTypes.filter(([part, , declared]) => entries.has(part) && overrides.get('/' + part) === declared);
+    if (candidates.length === 1) return { mimeType: candidates[0][1], extension: candidates[0][3] };
+  }
+  return { mimeType: 'application/zip', extension: 'zip' };
+}
+
 /** Classify received attachment bytes locally, never from a suggested name.
  * No file is executed, extracted, parsed by Office or rendered as HTML here.
  * Original bytes remain intact; the model receives a local file receipt only.
@@ -175,15 +224,15 @@ export function visualAttachmentFormat(bytes, mimeType) {
     if (extension) return { mimeType, extension };
   }
   if (starts('504b0304')) {
-    // Validate bounded ZIP directory metadata without decompressing a single
-    // entry. Reject traversal, encryption, symlinks, ZIP64 and bomb-sized
-    // declarations even though this API never extracts the archive itself.
+    // Validate the ZIP directory before using any metadata-bearing entry.
+    // Traversal, encryption, symlinks, ZIP64 and oversized declarations stay
+    // outside this reader. The download never extracts the archive itself.
     let end = -1;
     for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) if (bytes.readUInt32LE(i) === 0x06054b50 && i + 22 + bytes.readUInt16LE(i + 20) === bytes.length) { end = i; break; }
     if (end < 0 || bytes.readUInt16LE(end + 4) || bytes.readUInt16LE(end + 6)) throw fault('attachment_unsupported');
     const count = bytes.readUInt16LE(end + 10), size = bytes.readUInt32LE(end + 12), start = bytes.readUInt32LE(end + 16);
     if (!count || count > 5000 || bytes.readUInt16LE(end + 8) !== count || start + size !== end) throw fault('attachment_unsupported');
-    const names = new Set(); let offset = start, expanded = 0;
+    const entries = new Map(); let offset = start, expanded = 0;
     for (let i = 0; i < count; i++) {
       if (offset + 46 > end || bytes.readUInt32LE(offset) !== 0x02014b50) throw fault('attachment_unsupported');
       const flags = bytes.readUInt16LE(offset + 8), method = bytes.readUInt16LE(offset + 10), packed = bytes.readUInt32LE(offset + 20), unpacked = bytes.readUInt32LE(offset + 24);
@@ -191,21 +240,19 @@ export function visualAttachmentFormat(bytes, mimeType) {
       const next = offset + 46 + length + extra + comment;
       if (next > end || flags & 1 || ![0, 8].includes(method) || packed === 0xffffffff || unpacked === 0xffffffff || (expanded += unpacked) > 200 * 1024 * 1024 || local + 30 > start || bytes.readUInt32LE(local) !== 0x04034b50 || ((attrs >>> 16) & 0xf000) === 0xa000) throw fault('attachment_unsupported');
       const nameBytes = bytes.subarray(offset + 46, offset + 46 + length), name = nameBytes.toString('utf8');
-      if (!length || length > 1024 || !Buffer.from(name).equals(nameBytes) || /[\x00-\x1f\\:]/u.test(name) || name.startsWith('/') || name.split('/').some(part => part === '..' || part === '.') || names.has(name)) throw fault('attachment_unsupported');
+      if (!length || length > 1024 || !Buffer.from(name).equals(nameBytes) || /[\x00-\x1f\\:]/u.test(name) || name.startsWith('/') || name.split('/').some(part => part === '..' || part === '.') || entries.has(name)) throw fault('attachment_unsupported');
       const localLength = bytes.readUInt16LE(local + 26), localExtra = bytes.readUInt16LE(local + 28);
       if (local + 30 + localLength + localExtra + packed > start || !bytes.subarray(local + 30, local + 30 + localLength).equals(nameBytes)) throw fault('attachment_unsupported');
-      names.add(name); offset = next;
+      const data = local + 30 + localLength + localExtra;
+      entries.set(name, { data, packed, unpacked, method, crc: bytes.readUInt32LE(offset + 16) });
+      offset = next;
     }
     if (offset !== end) throw fault('attachment_unsupported');
-    const office = {
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['word/document.xml', 'docx'],
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['xl/workbook.xml', 'xlsx'],
-      'application/vnd.openxmlformats-officedocument.presentationml.presentation': ['ppt/presentation.xml', 'pptx'],
-    }[mimeType];
-    if (office && names.has('[Content_Types].xml') && names.has(office[0])) return { mimeType, extension: office[1] };
-    const odf = { 'application/vnd.oasis.opendocument.text': 'odt', 'application/vnd.oasis.opendocument.spreadsheet': 'ods', 'application/vnd.oasis.opendocument.presentation': 'odp' }[mimeType];
-    if (odf && names.has('mimetype') && names.has('content.xml')) return { mimeType, extension: odf };
-    if (generic || ['application/zip', 'application/x-zip-compressed'].includes(mimeType)) return { mimeType: 'application/zip', extension: 'zip' };
+    const office = officeZipTypes.find(([, mime]) => mime === mimeType);
+    if (office && entries.has('[Content_Types].xml') && entries.has(office[0])) return { mimeType, extension: office[3] };
+    const odf = openDocumentTypes[mimeType];
+    if (odf && entries.has('mimetype') && entries.has('content.xml')) return { mimeType, extension: odf };
+    if (generic || ['application/zip', 'application/x-zip-compressed'].includes(mimeType)) return formatGenericZip(bytes, entries);
   }
   if (['text/plain', 'text/csv', 'application/rtf', 'text/rtf'].includes(mimeType) && bytes.length <= 2 * 1024 * 1024) {
     const text = bytes.toString('utf8');

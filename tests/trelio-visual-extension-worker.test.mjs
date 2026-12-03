@@ -2,7 +2,7 @@ import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabB
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { visualExtensionWorker, visualDocumentResponsePolicy } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
+import { visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 import { visualAttachmentRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
@@ -11,7 +11,7 @@ import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthent
 const startWorker = (config, context) => {
   context.AbortController ??= AbortController;
   context.chrome.contentSettings ??= { notifications: { async set() {}, async get() { return { setting: 'block' }; } } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()});`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()});`, context);
 };
 
 /** Execute the actual materialised worker with a native input whose reply is
