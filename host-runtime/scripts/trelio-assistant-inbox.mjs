@@ -197,14 +197,15 @@ const carriesScheduledCheckpointSql = `(h.previous_receipt_id='' OR EXISTS (
 // The retained turn stays the same when a later due slot reads the last
 // accepted material. Only file carry requires the first-checkpoint SQL.
 const readScheduledRetirement=(db,pass,carryCheckpoint)=>{
-  if(!pass.retiredScheduled||pass.notificationId)fail('ASSISTANT_INBOX_CONFLICT');
+  if(!pass.retiredScheduled)fail('ASSISTANT_INBOX_CONFLICT');
   const row=db.prepare(`SELECT h.scheduled_material_json,w.receipt_json
     FROM assistant_reconciliation_deliveries h
     JOIN assistant_inbox_deliveries d ON d.delivery_id=h.delivery_id
     JOIN assistant_retired_task_writers w ON w.delivery_id=h.original_id
-    WHERE h.delivery_id=? ${carryCheckpoint?`AND ${carriesScheduledCheckpointSql}`:''} AND h.notification_id IS NULL
+    WHERE h.delivery_id=? ${carryCheckpoint?`AND ${carriesScheduledCheckpointSql}`:''} AND h.notification_id IS ?
       AND h.scheduled_material_json IS NOT NULL AND d.task_id=? AND d.scheduled=1
-      AND d.native_started=1 AND d.state IN ('started','uncertain') AND w.released=1`).get(uuid(pass.deliveryId),uuid(pass.taskId));
+      AND d.native_started=1 AND d.state IN ('started','uncertain') AND w.released=1`)
+    .get(uuid(pass.deliveryId),pass.notificationId??null,uuid(pass.taskId));
   if(!row)fail('ASSISTANT_INBOX_CONFLICT');
   const source=validateAssistantTaskWriterRetirement(JSON.parse(row.receipt_json));
   const material=JSON.parse(row.scheduled_material_json);
@@ -3084,6 +3085,24 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       return events.length?{questionId:uuid(events[0].owner_question_id),notificationId:uuid(events[0].event_id),
         eventKey:events[0].event_key}:null;
     },
+    reconciliationMentionCandidates(id){
+      const row=delivery(id);
+      // These pending native events are only candidates. The backend checks
+      // the canonical task mention, owner and notification timestamp before
+      // any new pass can be reserved. Nothing in SQLite grants that authority.
+      return all(`SELECT e.event_id,e.event_key FROM assistant_inbox_events e
+        JOIN assistant_inbox_sources s ON s.source_key=e.source_key
+        WHERE e.source_key=? AND e.task_id=? AND e.original_task_id=e.task_id
+          AND s.state='active' AND json_extract(s.scope_json,'$.provider')='trelio'
+          AND e.wake=1 AND e.processed=0 AND e.owner_question_id IS NULL AND e.conversation_key IS NULL
+          AND NOT EXISTS(SELECT 1 FROM assistant_inbox_delivery_events de WHERE de.event_key=e.event_key
+            AND NOT EXISTS(SELECT 1 FROM assistant_reconciliation_deliveries h
+              JOIN assistant_inbox_deliveries d ON d.delivery_id=h.delivery_id
+              WHERE h.original_id=? AND h.delivery_id=de.delivery_id AND d.state='not_accepted'
+                AND d.native_started=0 AND d.external_receipt='host:reconcile-not-admitted'))
+        ORDER BY e.rowid`,row.source_key,row.task_id,row.delivery_id)
+        .map(event=>({notificationId:uuid(event.event_id),eventKey:event.event_key}));
+    },
     readReconciliation(id){
       const link=get(`SELECT h.*, ${carriesScheduledCheckpointSql} AS carries_checkpoint
         FROM assistant_reconciliation_deliveries h WHERE h.delivery_id=?`,uuid(id));
@@ -3093,12 +3112,14 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       const [event,...others]=deliveryEvents(id);
       if(!released||successor.kind!=='task'||!successor.scheduled||successor.task_id!==original.task_id
         ||successor.source_key!==original.source_key||others.length||(link.notification_id===null?event:
-          event?.event_id!==link.notification_id||!UUID.test(event?.owner_question_id??'')||event.conversation_key))fail('ASSISTANT_INBOX_CONFLICT');
+          event?.event_id!==link.notification_id||event.conversation_key
+          ||(link.scheduled_material_json===null?!UUID.test(event.owner_question_id??''):event.owner_question_id!==null)))
+        fail('ASSISTANT_INBOX_CONFLICT');
       const retiredReconcile={passId:receipt.passId,writerRetirementReceiptId:receipt.receiptId,expectedLeaseRevision:receipt.leaseRevision};
       const material=link.scheduled_material_json===null?null:JSON.parse(link.scheduled_material_json);
       if(material){
         const source=this.readRetiredAnswer(link.original_id);
-        if(event||original.scheduled||!original.native_started||material.review.sourceMarkerId!==original.delivery_id
+        if(original.scheduled||!original.native_started||material.review.sourceMarkerId!==original.delivery_id
           ||(source?source.request.review.pendingOwnerCheck.priorReceiptId!==material.review.previousReceiptId
             ||material.review.workspaceId!==source.localDraft?.workspaceId||material.review.runId!==source.localDraft.runId
             ||link.carries_checkpoint===1&&material.baseHead!==source.localDraft.baseHead
@@ -3157,7 +3178,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if(scheduledMaterial){
           const source=this.readRetiredAnswer(id);
           validateAssistantScheduledMaterial(scheduledMaterial,retired.receipt.assistantId);
-          if(!original.native_started||ownerWake||scheduledMaterial.review.sourceMarkerId!==id
+          if(!original.native_started||ownerWake?.questionId||scheduledMaterial.review.sourceMarkerId!==id
             ||(source?source.request.review.pendingOwnerCheck.priorReceiptId!==scheduledMaterial.review.previousReceiptId
               ||scheduledMaterial.review.workspaceId!==source.localDraft?.workspaceId||scheduledMaterial.review.runId!==source.localDraft.runId
               ||previousReceiptId===null&&scheduledMaterial.baseHead!==source.localDraft.baseHead
@@ -3183,8 +3204,10 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         const task=get("SELECT revision FROM assistant_inbox_tasks WHERE source_key=? AND task_id=? AND state='accepted'",original.source_key,original.task_id);
         if(!task||!get("SELECT 1 FROM assistant_inbox_sources WHERE source_key=? AND state='active'",original.source_key))return null;
         if(deferred&&scheduledMaterial&&!isDeepStrictEqual(JSON.parse(last.scheduled_material_json),scheduledMaterial))return null;
-        const wake=this.reconciliationWake(id);
-        if(wake?.questionId!==ownerWake?.questionId||wake?.notificationId!==ownerWake?.notificationId)return null;
+        const wake=scheduledMaterial&&ownerWake
+          ?this.reconciliationMentionCandidates(id).find(event=>event.notificationId===ownerWake.notificationId)
+          :this.reconciliationWake(id);
+        if(!isDeepStrictEqual(wake??null,ownerWake))return null;
         if(get('SELECT count(*) AS total FROM assistant_inbox_deliveries').total>=MAX_EVENTS)fail('ASSISTANT_INBOX_FULL');
         if(deferred){
           run("UPDATE assistant_inbox_deliveries SET state='started',external_receipt=NULL,expires_at=? WHERE delivery_id=?",

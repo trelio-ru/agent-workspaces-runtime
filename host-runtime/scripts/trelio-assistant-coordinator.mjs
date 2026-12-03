@@ -2470,11 +2470,12 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       if(blockedCompanies.has(scope.companyId)||!plan)continue;
       const activeSchedule=plan.state==='active'&&Number.isSafeInteger(plan.nextRunAt);
       const due=activeSchedule&&plan.nextRunAt<=now();
+      const mentions=activeSchedule&&!wake?inbox.reconciliationMentionCandidates(deliveryId):[];
       // Settling old technical evidence is independent of the calendar. A
       // future timer stays where it is, and an ordinary wake can use the
       // released task slot without waiting for the next day.
       const carried=source&&activeSchedule&&typeof client.settleCarriedAnswer==='function'?inbox.carriedAnswerBasis(deliveryId):null;
-      if(!wake&&!due&&!carried)continue;
+      if(!wake&&!due&&!carried&&!mentions.length)continue;
       const {receipt}=inbox.readRetiredTaskWriter(deliveryId);
       if(plan.threadId!==receipt.threadId)continue;
       let job;
@@ -2529,14 +2530,26 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
             }
           }
         }
-        if(!wake&&!due)continue;
-        const current=await client.readTaskRecoveryContext({...receipt,expectedLeaseRevision:receipt.leaseRevision,
-          writerRetirement:receipt,...(retained?{scheduled:retained.review}:{reconcile:true}),...(wake?{notificationId:wake.notificationId}:{})},signal);
+        const readContext=event=>client.readTaskRecoveryContext({...receipt,expectedLeaseRevision:receipt.leaseRevision,
+          writerRetirement:receipt,...(retained?{scheduled:retained.review}:{reconcile:true}),...(event?{notificationId:event.notificationId}:{})},signal);
+        let selectedWake=wake,current;
+        // A genuine owner mention can wake this task without consuming its
+        // calendar slot. It uses the same restricted checkpoint and native
+        // writer grant. The backend, not the inbox, resolves the actor.
+        if(retained)for(const mention of mentions){
+          const observed=await readContext(mention);
+          if(observed?.scheduled?.eligible!==true)continue;
+          selectedWake=mention;current=observed;
+          retained={...retained,review:{...retained.review,dueAt:observed.scheduled.dueAt}};
+          break;
+        }
+        if(!selectedWake&&!due)continue;
+        current??=await readContext(selectedWake);
         // An applicable owner decision, missing authority, or an unfinished
         // Workspace stays on its existing path. Never classify old provider
         // effects by parsing model prose or infer undo from the new read.
         const permission=retained?current?.scheduled:current?.reconcile;
-        if(permission?.eligible!==true||permission.notificationId!==wake?.notificationId||permission.ownerQuestionId!==wake?.questionId
+        if(permission?.eligible!==true||!retained&&(permission.notificationId!==wake?.notificationId||permission.ownerQuestionId!==wake?.questionId)
           ||!retained&&(current.draftEvidence?.intermediateDraft||current.draftEvidence?.portableFinish))continue;
         if(retained)retained={...retained,baseHead:permission.baseHead};
         const cwd=await workspaceForTask(scopeFor(scope,taskId));
@@ -2547,8 +2560,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(!retained&&draft&&(draft.checkpointId!==null||draft.anchorHead!==draft.baseHead||draft.baseHead!==current.materialBasis?.workspaceHead
           ||draft.workspaceId!==current.materialBasis?.workspaceId||await verifyReadOnlyPrelude?.(receipt,draft,signal)!==true))continue;
         lease();signal.throwIfAborted();
-        if(retained&&findSchedule(scope,taskId)?.nextRunAt!==retained.review.dueAt)continue;
-        job=inbox.claimReconciliation(deliveryId,receipt.receiptId,permission.previousReceiptId??null,wake,retained);
+        if(retained&&findSchedule(scope,taskId)?.nextRunAt!==plan.nextRunAt)continue;
+        job=inbox.claimReconciliation(deliveryId,receipt.receiptId,permission.previousReceiptId??null,selectedWake,retained);
       } catch(error){
         signal.throwIfAborted();lease();
         if(scopedRetirementReadRefusal(error))continue;
@@ -3069,7 +3082,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         const reconciliation=inbox.readReconciliation(job.deliveryId);
         if(retiredAnswer&&reconciliation)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
         const calendar=reconciliation?.retiredScheduled;
-        const selector=calendar?{retiredScheduled:calendar,...(reconciliation.previousReceiptId?{previousReceiptId:reconciliation.previousReceiptId}:{})}:reconciliation;
+        const selector=calendar?{retiredScheduled:calendar,...(reconciliation.previousReceiptId?{previousReceiptId:reconciliation.previousReceiptId}:{}),
+          ...(reconciliation.notificationId?{notificationId:reconciliation.notificationId}:{})}:reconciliation;
         const calendarLink=calendar?{writerRetirementReceiptId:calendar.writerRetirementReceiptId,dueAt:calendar.review.dueAt}:undefined;
         let admitted;
         beforeBegin=false;
@@ -3096,7 +3110,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
           passId:admitted.passId,deliveryId:job.deliveryId,threadId:plan.threadId,bindingId:authority.bindingId,bindingRevision:authority.revision,
           ...(reconciliation?{retiredReconcile:reconciliation.retiredReconcile,...(calendarLink?{retiredScheduled:calendarLink}:{}),
             ...(reconciliation.notificationId?{notificationId:reconciliation.notificationId}:{})}:{})},identity);
-        if(calendar)options.scheduledMaterial=reconciliation.carriesCheckpoint?'carry':'current';
+        if(calendar)options.scheduledMaterial=(reconciliation.notificationId?'early_':'')+(reconciliation.carriesCheckpoint?'carry':'current');
         if(reconciliation)options.retiredReconcile=reconciliation.retiredReconcile;
         const samePass=value=>isDeepStrictEqual(value,expectedPass);
         if(!continuation&&admitted.state==='closed'){
@@ -3269,14 +3283,19 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
           options.beforeInvocation=async ownedSignal=>{
             if(previous)await previous(ownedSignal);
             const current=await client.readTaskPass({companyId:job.scope.companyId,taskId:job.taskId,passId:expectedPass.passId},ownedSignal);
+            const currentSchedule=findSchedule(job.scope,job.taskId);
+            const clockMatches=reconciliation.notificationId
+              ?currentSchedule?.state==='active'&&currentSchedule.nextRunAt>calendarLink.dueAt
+              :currentSchedule?.nextRunAt===calendarLink.dueAt;
             // The native reservation bound the immutable checkpoint and calendar
             // under CAS. Re-read that reservation under the exclusive thread
             // writer. An expired/replaced pass or changed clock cannot start.
             if(current.state!=='leased'||!(Date.parse(current.leaseExpiresAt)>now())||current.workMode!=='task'
               ||!['passId','bindingId','bindingRevision','threadId','deliveryId'].every(key=>current[key]===expectedPass[key])
               ||!isDeepStrictEqual(current.retiredScheduled,calendarLink)||!isDeepStrictEqual(current.retiredReconcile,expectedPass.retiredReconcile)
+              ||current.notificationId!==expectedPass.notificationId
               ||!samePass(await passHost.readActivePass())||!isDeepStrictEqual(inbox.readReconciliation(job.deliveryId),reconciliation)
-              ||findSchedule(job.scope,job.taskId)?.nextRunAt!==calendarLink.dueAt)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
+              ||!clockMatches)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
             // Verify the live source history before its first carry. A
             // same-slot successor already has the exact frozen checkpoint
             // proven at its predecessor's native start. The calendar turn

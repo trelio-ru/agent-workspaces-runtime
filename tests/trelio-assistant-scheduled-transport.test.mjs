@@ -61,8 +61,25 @@ test('closed owner pass review uses its exact original receipt and a separate du
     f.setReply({ ...projection, recoveryContext: { ...context, scheduled } });
     await assert.rejects(f.client.readTaskRecoveryContext(request), /INVALID_RESPONSE/);
   }
+
+  // An early owner mention still selects the same closed pass and supplies an
+  // earlier time from the server. The calendar time stays in the request.
+  const notificationId = randomUUID();
+  const earlyRequest = { ...request, notificationId };
+  const early = { ...eligible, dueAt: f.review.dueAt - 1000 };
+  const checkEarly = f.exchange('task-pass/read', { ...f.old, recoveryContext: { ...selection, notificationId } },
+    { ...projection, recoveryContext: { ...context, scheduled: early } });
+  assert.deepEqual((await f.client.readTaskRecoveryContext(earlyRequest)).scheduled, early);
+  checkEarly();
+  for (const scheduled of [eligible, { ...early, dueAt: 0 }, { ...early, dueAt: f.review.dueAt }]) {
+    f.setReply({ ...projection, recoveryContext: { ...context, scheduled } });
+    await assert.rejects(f.client.readTaskRecoveryContext(earlyRequest), /INVALID_RESPONSE/);
+  }
+  f.setReply({ ...projection, deliveryId: randomUUID(), recoveryContext: { ...context, scheduled: early } });
+  await assert.rejects(f.client.readTaskRecoveryContext(earlyRequest), /INVALID_RESPONSE/);
+
   const calls = f.requests.length;
-  for (const foreign of [{ scheduled: { ...f.review, sourceMarkerId: randomUUID() } }, { reconcile: true }, { notificationId: randomUUID() }]) {
+  for (const foreign of [{ scheduled: { ...f.review, sourceMarkerId: randomUUID() } }, { reconcile: true }, { notificationId: 'not-a-uuid' }]) {
     await assert.rejects(f.client.readTaskRecoveryContext({ ...request, ...foreign }));
   }
   assert.equal(f.requests.length, calls);
@@ -80,6 +97,33 @@ test('scheduled begin, read, renewal and runtime registration preserve both sele
     const check = f.exchange('task-pass/begin', f.begin, { ...f.response, startState });
     received(await f.client.beginTaskPass(f.begin)); check();
   }
+  const notificationId = randomUUID();
+  const dueAt = f.review.dueAt - 1000;
+  const earlyBegin = { ...f.begin, notificationId, retiredScheduled: { ...f.begin.retiredScheduled, review: { ...f.review, dueAt } } };
+  const earlyResponse = { ...f.response, notificationId, startState: 'created', retiredScheduled: { ...f.links.retiredScheduled, dueAt } };
+  const checkEarly = f.exchange('task-pass/begin', earlyBegin, earlyResponse);
+  const earlyPass = await f.client.beginTaskPass(earlyBegin);
+  assert.deepEqual(earlyPass.retiredReconcile, f.links.retiredReconcile);
+  assert.deepEqual(earlyPass.retiredScheduled, earlyResponse.retiredScheduled);
+  checkEarly();
+  for (const change of [{ notificationId: randomUUID() }, { retiredScheduled: f.links.retiredScheduled }]) {
+    f.setReply({ ...earlyResponse, ...change });
+    await assert.rejects(f.client.beginTaskPass(earlyBegin), /INVALID_RESPONSE/);
+  }
+
+  // Later calls read the persisted mention and scheduled time for this pass.
+  const earlyRegistration = { ...f.registration, notificationId, retiredScheduled: earlyResponse.retiredScheduled };
+  const earlyRegister = { ...f.register, retiredScheduled: earlyResponse.retiredScheduled };
+  const checkEarlyRegister = f.exchange('session/register', earlyRegister, earlyRegistration);
+  assert.equal((await f.client.registerRuntime(earlyRegister)).notificationId, notificationId);
+  checkEarlyRegister();
+  const checkEarlyRead = f.exchange('task-pass/read', f.current, earlyResponse);
+  assert.equal((await f.client.readTaskPass(f.current)).notificationId, notificationId);
+  checkEarlyRead();
+  const checkEarlyRenew = f.exchange('task-pass/renew', renew, { ...earlyResponse, leaseRevision: 1 });
+  assert.equal((await f.client.renewTaskPass(renew)).notificationId, notificationId);
+  checkEarlyRenew();
+
   let check = f.exchange('task-pass/read', f.current, f.response);
   received(await f.client.readTaskPass(f.current)); check();
   check = f.exchange('task-pass/renew', renew, { ...f.response, leaseRevision: 1 });
@@ -94,13 +138,13 @@ test('scheduled begin, read, renewal and runtime registration preserve both sele
     { retiredReconcile: { ...f.links.retiredReconcile, passId: randomUUID() } },
     { retiredScheduled: { ...f.links.retiredScheduled, dueAt: f.review.dueAt + 1 } },
     { retiredScheduled: { ...f.links.retiredScheduled, writerRetirementReceiptId: randomUUID() } },
-    { notificationId: randomUUID() }]) {
+    { notificationId: 'not-a-uuid' }]) {
     f.setReply({ ...f.response, startState: 'created', ...change });
     await assert.rejects(f.client.beginTaskPass(f.begin), /INVALID_RESPONSE/);
     f.setReply({ ...f.registration, ...change });
     await assert.rejects(f.client.registerRuntime(f.register), /INVALID_RESPONSE/);
   }
-  for (const change of [{ retiredReconcile: undefined }, { notificationId: randomUUID() },
+  for (const change of [{ retiredReconcile: undefined }, { notificationId: 'not-a-uuid' },
     { retiredScheduled: { ...f.links.retiredScheduled, writerRetirementReceiptId: randomUUID() } }]) {
     f.setReply({ ...f.response, ...change });
     await assert.rejects(f.client.readTaskPass(f.current), /INVALID_RESPONSE/);

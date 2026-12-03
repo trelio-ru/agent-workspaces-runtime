@@ -6007,7 +6007,8 @@ test('device-only terminal continuation uses SAME renew route, exact owner recei
   // another marker. No client-supplied link is sent as renewal authority.
   const retiredReconcile={passId:randomUUID(),writerRetirementReceiptId:randomUUID(),expectedLeaseRevision:2};
   const retiredScheduled={writerRetirementReceiptId:retiredReconcile.writerRetirementReceiptId,dueAt:Date.now()};
-  for(const links of [{retiredReconcile},{retiredReconcile,notificationId:randomUUID()},{retiredReconcile,retiredScheduled}]){
+  for(const links of [{retiredReconcile},{retiredReconcile,notificationId:randomUUID()},{retiredReconcile,retiredScheduled},
+    {retiredReconcile,retiredScheduled,notificationId:randomUUID()}]){
     corrupt=v=>({...v,schemaVersion:2,questionPath:null,pass:{...v.pass,workMode:'task',...structuredClone(links)}});
     for(const continuation of ['review','read','resume']){
       state=continuation==='resume'?'resumed':'approved';
@@ -6020,7 +6021,7 @@ test('device-only terminal continuation uses SAME renew route, exact owner recei
   }
   for(const malformed of [{retiredScheduled},{retiredReconcile:{...retiredReconcile,extra:true}},
     {retiredReconcile,retiredScheduled:{...retiredScheduled,writerRetirementReceiptId:randomUUID()}},
-    {retiredReconcile,retiredScheduled,notificationId:randomUUID()}]){
+    {retiredReconcile,retiredScheduled,notificationId:'invalid'}]){
     corrupt=v=>({...v,schemaVersion:2,questionPath:null,pass:{...v.pass,workMode:'task',...malformed}});
     await assert.rejects(client.continueTaskPass({...base,reviewId,continuation:'read',automatic:true}),{code:'ASSISTANT_TRANSPORT_INVALID_RESPONSE'});
   }

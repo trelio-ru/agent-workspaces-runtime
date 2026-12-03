@@ -2498,6 +2498,8 @@ For a terminal reconciliation turn, re-read the protected pass by value and veri
 Resume that calendar check's own draft or accepted Run and preserve later edits to its WORK.
 Calendar work keeps its own native input, marker and scope header. Signed read-only
 commands check new source intervals with existing accounts. The old action stays fenced.
+An authenticated owner mention may wake the same restricted profile early.
+Use its native notification and separate time. Leave the normal calendar slot intact.
 After a stopped continuation, bind its last start, marker and stored turn under
 the exclusive native writer before retiring its lease. Keep its business fence.
 After another interrupted owner-answer, verify the closed pass, original

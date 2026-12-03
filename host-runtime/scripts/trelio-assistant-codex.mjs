@@ -4423,7 +4423,7 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
     ||intakeContext!==undefined&&options.startState!==undefined
     // Only the native begin for a single answered task supplies this check.
     // The original evidence is read while holding the thread before start.
-    ||options.scheduledMaterial!==undefined&&(!['carry','current'].includes(options.scheduledMaterial)||!options.retiredReconcile||!scope.scheduled||scope.ownerQuestionIds?.length)
+    ||options.scheduledMaterial!==undefined&&(!['carry','current','early_carry','early_current'].includes(options.scheduledMaterial)||!options.retiredReconcile||!scope.scheduled||scope.ownerQuestionIds?.length)
     ||options.retiredAnswerCheck!==undefined&&(!plainRecord(options.retiredAnswerCheck)||!options.startState
       ||intakeContext!==undefined||scope.scheduled||scope.ownerQuestionIds?.length!==1||scope.workMode==='discussion'
       ||scope.sourceReferences||options.retiredReconcile!==undefined||typeof options.beforeInvocation!=='function')
@@ -4659,9 +4659,10 @@ const telegramTriageSenderGuidance = 'For each Telegram original, use telegram.s
 // The earlier Run is the checkpoint source, never the destination. The
 // marker and scope stay identical, including across signed worker upgrades.
 const calendarReconciliationInstructions=(material,continuation)=>{
+  const early=material.startsWith('early_');
   const phase=continuation
     ? `Continue the same scheduled check after terminal turn ${continuation.priorTurnId}.`
-    : 'Perform the new scheduled check.';
+    : early?'The owner mentioned you in the task before the next scheduled check. Read the owner’s latest task comment and act on the current request.':'Perform the new scheduled check.';
   const carry=[
     continuation
       ? 'Use a Run from this scheduled check only if its own earlier tool results identify it. Reopen that exact Run if open. If already accepted, verify and reuse that revision. Preserve its later edits.'
@@ -4671,7 +4672,7 @@ const calendarReconciliationInstructions=(material,continuation)=>{
   ];
   return [
     phase,
-    material==='carry'?carry.join(' '):'Read the current accepted WORK and follow the ordinary scheduled noChange rules.',
+    material.endsWith('carry')?carry.join(' '):'Read the current accepted WORK and follow the ordinary scheduled noChange rules.',
     'Keep the previous unverified external action on hold. Read the latest task and canonical material, then check the new interval with verified read-only skills or observe an existing managed website profile using read-only browser commands. Reuse its signed-in account; stop on an unexpected account or expired login. Browser input, protected form submission, account setup and marking sources are unavailable. Do not replay the old invocation.',
     'If this assignment already authorizes one Telegram report and you verified the entire new interval, save the original report operation UUID, existing approved destination, and exact draft in your own WORK before sending. Use the existing bound Telegram account and signed send command with --confirm and --delivery-id. Use the same UUID and arguments only to obtain its existing receipt after interruption. Never repeat an earlier report, choose a new UUID for this slot, switch accounts after an uncertain send or mark the report delivered without its confirmed message ID. If this path refuses, preserve the draft and report the exact blocker.',
     'After verifying the accepted result, use complete_assistant_pass to confirm the actual goal state and the existing cadence.',

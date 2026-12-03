@@ -307,8 +307,7 @@ const reconcileField = value => {
     if(Object.hasOwn(value,'retiredScheduled'))fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
     return {};
   }
-  if(Object.hasOwn(value,'retiredAnswer')||value.retiredScheduled!==undefined&&value.notificationId!==undefined)
-    fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+  if(Object.hasOwn(value,'retiredAnswer'))fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
   try{return {retiredReconcile:validateAssistantRetiredReconcile(value.retiredReconcile),
     ...(value.retiredScheduled===undefined?{}:{retiredScheduled:validateAssistantScheduledLink(value.retiredScheduled,value.retiredReconcile)}),
     ...(value.notificationId===undefined?{}:{notificationId:id(value.notificationId)})};}
@@ -3321,13 +3320,13 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
       if(input.retiredScheduled!==undefined){
         const r=input.retiredScheduled;
         if(!object(r)||Object.keys(r).sort().join(',')!=='expectedLeaseRevision,passId,review,writerRetirementReceiptId'
-          ||answer||input.retiredReconcile||input.notificationId!==undefined)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+          ||answer||input.retiredReconcile)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
         const {review,...selector}=r;
         scheduled={...validateAssistantRetiredReconcile(selector),review:validateAssistantScheduledReview(review)};
         if(scheduled.review.sourceMarkerId===input.deliveryId)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
       }
       const reconcile=input.retiredReconcile===undefined?null:validateAssistantRetiredReconcile(input.retiredReconcile);
-      if((input.previousReceiptId!==undefined&&!scheduled||input.notificationId!==undefined)&&!reconcile)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+      if((input.previousReceiptId!==undefined||input.notificationId!==undefined)&&!scheduled&&!reconcile)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
       if(answer&&reconcile)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
       const value=await call('passBegin',{companyId:id(input.companyId),taskId:id(input.taskId),bindingId:id(input.bindingId),
         bindingRevision:revision(input.bindingRevision),deliveryId:id(input.deliveryId),threadId:id(input.threadId),
@@ -3466,11 +3465,12 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
         body.recoveryContext.ordinaryDraft=true;
       }
       if(input.scheduled!==undefined){
-        if(input.review!==undefined||input.reconcile!==undefined||input.notificationId!==undefined||!input.writerRetirement)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+        if(input.review!==undefined||input.reconcile!==undefined||!input.writerRetirement)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
         body.recoveryContext.scheduled=validateAssistantScheduledReview(input.scheduled);
         if(body.recoveryContext.scheduled.sourceMarkerId!==expected.deliveryId)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+        if(input.notificationId!==undefined)body.recoveryContext.notificationId=id(input.notificationId);
       }
-      if(input.review!==undefined&&input.reconcile!==undefined||input.notificationId!==undefined&&input.review===undefined&&input.reconcile!==true)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+      if(input.review!==undefined&&input.reconcile!==undefined||input.notificationId!==undefined&&input.review===undefined&&input.reconcile!==true&&!input.scheduled)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
       if(input.review!==undefined){
         try{review=validateAssistantRetiredOwnerReview(input.review);}catch{fail('ASSISTANT_TRANSPORT_INVALID_INPUT');}
         if(!input.writerRetirement||review.pendingOwnerCheck.sourceMarkerId!==expected.deliveryId)fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
@@ -3513,9 +3513,14 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
         ||!object(context)||Object.keys(context).sort().join(',')!==projection.sort().join(',')
         ||context.schemaVersion!==1)fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       const scheduled=context.scheduled;
-      if(input.scheduled&&scheduled!==null&&(!object(scheduled)||scheduled.eligible!==true
-        ||!['baseHead,eligible','baseHead,eligible,previousReceiptId'].includes(Object.keys(scheduled).sort().join(','))||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(scheduled.baseHead??'')))
-        fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+      if(input.scheduled&&scheduled!==null){
+        const early=input.notificationId!==undefined;
+        if(!object(scheduled)||scheduled.eligible!==true
+          ||Object.keys(scheduled).some(key=>!['baseHead','eligible','previousReceiptId',...(early?['dueAt']:[])].includes(key))
+          ||!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(scheduled.baseHead??'')
+          ||early&&(!Number.isSafeInteger(scheduled.dueAt)||scheduled.dueAt<1||scheduled.dueAt>=input.scheduled.dueAt))
+          fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
+      }
       if(scheduled?.previousReceiptId!==undefined)id(scheduled.previousReceiptId);
       let reconcile;
       if(input.reconcile){

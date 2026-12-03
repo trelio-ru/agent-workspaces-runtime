@@ -5803,10 +5803,11 @@ test(`a closed owner-answer writer releases the device while both task outcomes 
   }finally{await coordinator.close();}
 });
 
-for(const history of ['same','changed','interrupted calendar'])
+for(const history of ['same','changed','interrupted calendar','early owner mention'])
 test(`a due slot carries a stopped ordinary owner answer only while its native checkpoint agrees (${history})`,async t=>{
   const changedHistory=history==='changed';
   const interruptedCalendar=history==='interrupted calendar';
+  const early=history==='early owner mention';
   const f=fixture(t),inbox=createAssistantInbox({database:f.database,now:f.options.now});
   const {client,native,passHost}=f.options;
   f.authority.workMode='task';
@@ -5833,11 +5834,18 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
   const {draftHead,...anchor}=draft,baseHead='a'.repeat(40),previousReceiptId=randomUUID(),sourceTurnId=randomUUID();
   const basis={receiptId:previousReceiptId,workspaceId:draft.workspaceId,workspaceHead:baseHead};
   const selected={sourceMarkerId:deliveryId,sourceTurnId,previousReceiptId,dueAt:plan.nextRunAt,...draft};
+  const earlyNotice=early?randomUUID():undefined,earlyTime=f.options.now();
+  const admittedReview={...selected,dueAt:early?earlyTime:selected.dueAt};
+  if(early){
+    f.events.push({id:earlyNotice,revision:'owner-mention',taskId:f.taskId,wake:true});
+    await f.coordinator.pollOnce();
+    assert.ok(f.options.now()<plan.nextRunAt);
+  }
   const material={sourceTurnId,...draft,path:`assistants/${f.identity.assistantId}/WORK.md`,beforeSha256:'a'.repeat(64),afterSha256:'b'.repeat(64)};
-  let claims=0,starts=0,observations=0,authenticAnswer=false;
+  let claims=0,starts=0,observations=0,authenticAnswer=false,allowEarly=false;
   const begin=client.beginTaskPass, readNative=native.readDelivery,readOutcome=client.readBusinessOutcome;
   const retiredReconcile={passId:original.passId,expectedLeaseRevision:0,writerRetirementReceiptId:retirement.receiptId};
-  const retiredScheduled={writerRetirementReceiptId:retirement.receiptId,dueAt:plan.nextRunAt};
+  const retiredScheduled={writerRetirementReceiptId:retirement.receiptId,dueAt:admittedReview.dueAt};
   passHost.releaseRetiredTaskPass=value=>passHost.releasePass(value);
   native.readWriterReleased=async()=>true;
   client.readBusinessOutcome=input=>input.deliveryId===deliveryId?{schemaVersion:1,state:'pending'}:readOutcome(input);
@@ -5845,7 +5853,8 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
     assert.deepEqual(input.writerRetirement,retirement);
     if(input.scheduled){
       assert.deepEqual(input.scheduled,selected);
-      return {scheduled:{eligible:true,baseHead}};
+      assert.equal(input.notificationId,earlyNotice);
+      return {scheduled:early&&!allowEarly?null:{eligible:true,baseHead,...(early?{dueAt:earlyTime}:{})}};
     }
     if(input.ordinaryDraft){
       assert.equal(input.notificationId,notificationId);
@@ -5871,18 +5880,18 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
   client.beginTaskPass=async input=>{
     claims++;
     assert.notEqual(input.deliveryId,deliveryId);
-    assert.equal(input.notificationId,undefined);
-    assert.deepEqual(input.retiredScheduled,{...retiredReconcile,review:selected});
+    assert.equal(input.notificationId,earlyNotice);
+    assert.deepEqual(input.retiredScheduled,{...retiredReconcile,review:admittedReview});
     return Object.assign(await begin(input),{retiredReconcile,retiredScheduled,startState:'created'});
   };
   native.run=async(input,options)=>{
     assert.equal(input.taskContext.scheduled,true);
     assert.equal(input.taskContext.ownerQuestionIds,undefined);
-    assert.equal(options.scheduledMaterial,'carry');
+    assert.equal(options.scheduledMaterial,early?'early_carry':'carry');
     await options.beforeInvocation(options.signal);
     starts++;
     options.startInvocation();
-    assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:selected,baseHead,path:material.path,
+    assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:admittedReview,baseHead,path:material.path,
       beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
     if(interruptedCalendar)throw Object.assign(new Error('calendar turn interrupted after native start'),
       {code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
@@ -5892,10 +5901,22 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
   };
   await f.coordinator.close();const coordinator=createAssistantCoordinator(f.options);
   try{
-    f.advance(Math.max(0,plan.nextRunAt-f.options.now()));
+    if(!early)f.advance(Math.max(0,plan.nextRunAt-f.options.now()));
     await coordinator.workOnce();
     assert.equal(claims,0,'a frozen file without the exact native owner event cannot start work');
     authenticAnswer=true;
+    if(early){
+      await coordinator.workOnce();
+      assert.equal(claims,0,'a pending mention is only a hint until native owner admission');
+      allowEarly=true;
+      assert.equal((await coordinator.workOnce()).state,'completed');
+      assert.equal(claims,1);
+      assert.equal(starts,1);
+      assert.equal(inbox.readDelivery(deliveryId).state,'uncertain');
+      assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events WHERE event_id=?').get(earlyNotice).processed,1);
+      assert.equal(coordinator.status()[0].nextRunAt,plan.nextRunAt);
+      return;
+    }
     if(changedHistory){
       await assert.rejects(coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
       assert.equal(claims,1);assert.equal(starts,0);assert.equal(observations,3);

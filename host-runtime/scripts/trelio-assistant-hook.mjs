@@ -165,7 +165,6 @@ export const validateAssistantActivePass=(value,identity)=>{
   if(!exactObject(value,keys) || value.schemaVersion!==1 || value.assistantId!==identity.assistantId || value.deviceId!==identity.deviceId
     || keys.filter(key=>key.endsWith('Id')).some(key=>!uuid.test(value[key]??''))
     || !Number.isSafeInteger(intake?value.sourceRevision:value.bindingRevision) || (intake?value.sourceRevision:value.bindingRevision)<0
-    ||value.retiredScheduled!==undefined&&value.notificationId!==undefined
     ||routing&&(!Array.isArray(value.eventIds)||!value.eventIds.length||value.eventIds.length>100||value.eventIds[0]!==value.eventId
       ||new Set(value.eventIds).size!==value.eventIds.length||value.eventIds.some(id=>!uuid.test(id??''))))
     fail('ASSISTANT_ACTIVE_PASS_REQUIRED');

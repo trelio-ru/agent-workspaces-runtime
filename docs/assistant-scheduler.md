@@ -1064,6 +1064,13 @@ pinned reads. Ordinary task material and native completion still settle the pass
 
 ### Answer delivered after scheduled writer retirement
 
+The same restricted checkpoint profile also accepts an earlier ordinary
+owner mention. The inbox offers the existing wake event as a candidate.
+Native recovery verifies the canonical comment, current owner and recipient
+before returning its authoritative timestamp. Begin reserves that exact
+event and time as a separate slot. The existing journal keeps the event
+until its new pass settles, and the original calendar remains in place.
+
 After ordinary ready events and scheduled work, the coordinator can admit an
 existing owner-answer notification for the same task. It verifies the complete
 old turn, its observed owner question, accepted material and the exact current
