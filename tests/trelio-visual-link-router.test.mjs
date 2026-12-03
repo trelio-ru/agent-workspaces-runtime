@@ -160,49 +160,51 @@ test('attachment preflight returns only the exact coordinate anchor and dispatch
   assert.equal(replies[0].url, 'https://example.test/incoming'); assert.deepEqual(Object.keys(replies[0]), ['url']);
 });
 
-test('attachment arming settles the native reply on refusal, silence or cancellation', () => {
+test('attachment receiver registers synchronously and forwards only the active nonce once', () => {
   let receive, onMessage, expire;
+  const replies = [], routed = [];
   const window = {
     addEventListener(_type, listener) { onMessage = listener; },
     removeEventListener() { onMessage = undefined; },
     postMessage() {},
   };
   vm.runInNewContext(`(${visualLinkRouter.toString()})();`, {
-    window, document: { addEventListener() {} },
-    chrome: { runtime: { onMessage: { addListener(listener) { receive = listener; } } } },
+    window, document: { addEventListener() {} }, Date,
+    chrome: { runtime: { onMessage: { addListener(listener) { receive = listener; } },
+      sendMessage(value) { routed.push(value); } } },
     setTimeout(callback) { expire = callback; return 1; }, clearTimeout() { expire = undefined; },
   });
-  const nonce = '00000000-0000-4000-8000-000000000001', replies = [];
-  const arm = () => receive({ kind: 'arm_attachment_click', nonce, x: 10, y: 20 }, {}, value => replies.push(value.ready));
-  const result = ready => onMessage({ source: window, data: { kind: 'trelio_attachment_armed', nonce, ready } });
-  assert.equal(arm(), true);
-  result(false);
-  assert.deepEqual(replies, [false]);
+  const nonce = '00000000-0000-4000-8000-000000000001';
+  const arm = () => receive({ kind: 'arm_attachment_click', nonce, until: Date.now() + 5000 }, {}, value => replies.push(value.ready));
+  const open = match => onMessage({ source: window, data: { kind: 'trelio_attachment_open', nonce: match, url: 'https://example.test/file' } });
+  arm();
+  assert.deepEqual(replies, [true], 'registration does not depend on a page-start listener');
+  open('another nonce');
+  assert.equal(routed.length, 0);
+  open(nonce);
+  assert.equal(routed.length, 1);
   assert.equal(onMessage, undefined);
   assert.equal(expire, undefined);
 
   arm();
   expire();
-  assert.deepEqual(replies, [false, false], 'an absent MAIN listener must release the native message');
   assert.equal(onMessage, undefined);
-
-  arm();
-  result(true);
-  receive({ kind: 'cancel_attachment_click' });
-  assert.deepEqual(replies, [false, false, true], 'cleanup cannot send a second reply after success');
-
   arm();
   receive({ kind: 'cancel_attachment_click' });
-  assert.deepEqual(replies, [false, false, true, false]);
+  assert.equal(onMessage, undefined);
 });
 
 test('popup router changes window.open only during one explicit trusted file click and restores it', () => {
   const messages = [], timers = []; let message, click, calls = 0, now = 1000;
-  const nativeOpen = () => { calls++; return 'native'; }, window = { open: nativeOpen, addEventListener(_type, fn) { message = fn; }, postMessage(value) { messages.push(value); } };
-  vm.runInNewContext(`(${visualAttachmentRouter.toString()})();`, { window, document: { addEventListener(_type, fn) { click = fn; } }, Date: class extends Date { static now() { return now; } }, setTimeout(fn) { timers.push(fn); } });
+  const nativeOpen = () => { calls++; return 'native'; };
+  const window = { open: nativeOpen, addEventListener(_type, fn) { message = fn; },
+    removeEventListener() { message = undefined; }, postMessage(value) { messages.push(value); } };
+  const document = { addEventListener(_type, fn) { click = fn; }, removeEventListener() { click = undefined; } };
+  const start = vm.runInNewContext(`(${visualAttachmentRouter.toString()})`, { window, document,
+    Date: class extends Date { static now() { return now; } }, setTimeout(fn) { timers.push(fn); }, clearTimeout() {} });
   assert.equal(window.open, nativeOpen, 'ordinary page startup is untouched');
   const nonce = '00000000-0000-4000-8000-000000000001';
-  const arm = () => message({ source: window, data: { kind:'trelio_attachment_arm',nonce,x:10,y:20 } });
+  const arm = () => start(nonce, 10, 20, now + 5000);
   arm(); click({isTrusted:false,clientX:10,clientY:20}); assert.equal(window.open('https://example.test/untrusted'), 'native');
   arm(); const cached = window.open; click({isTrusted:true,clientX:10,clientY:20}); assert.equal(window.open('https://example.test/incoming'), null);
   assert.equal(calls, 1); assert.equal(window.open, nativeOpen);
@@ -213,15 +215,13 @@ test('popup router changes window.open only during one explicit trusted file cli
 
   const readOnly = { value: nativeOpen, writable: false, configurable: true, enumerable: true };
   Object.defineProperty(window, 'open', readOnly);
-  arm();
-  assert.equal(messages.at(-1).ready, true, 'a configurable property does not have to support assignment');
+  assert.equal(arm(), true, 'a configurable property does not have to support assignment');
   assert.notEqual(window.open, nativeOpen);
   click({ isTrusted: true, clientX: 10, clientY: 20 });
   assert.equal(window.open('https://example.test/configurable'), null);
   assert.deepEqual(Object.getOwnPropertyDescriptor(window, 'open'), readOnly);
 
   Object.defineProperty(window, 'open', { configurable: false });
-  arm();
-  assert.equal(messages.at(-1).ready, false, 'a genuinely frozen function is never overwritten');
+  assert.equal(arm(), false, 'a genuinely frozen function is never overwritten');
   assert.equal(window.open, nativeOpen);
 });

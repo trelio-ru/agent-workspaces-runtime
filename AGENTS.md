@@ -1149,8 +1149,10 @@ publication tooling также остаются вне этого публичн
   дерево фреймов, пока Fetch держит их навигацию. Корневое поколение, signed
   URL policy и один исходный клик остаются общей границей.
   Для `window.open` достаточно возможности заменить дескриптор. Поддерживай
-  configurable-функцию без writable и восстанавливай исходные флаги. При
-  отказе, отмене или молчании MAIN заверши ожидающий ответ Chrome без клика.
+  configurable-функцию без writable и восстанавливай исходные флаги.
+  Chrome устанавливает fixed MAIN router по подписанному opt-in прямо перед
+  file-button click. `document.open()` может удалить ранний listener при том
+  же URL. Используй прямой результат установки в текущем верхнем фрейме.
   Обычные non-HTML navigate остаются запрещены; native fixtures проверяют
   anchor/button, bytes, сохранение чата и отсутствие focus на всех OS.
   HTML viewer возвращает обычную observation, никогда file receipt. Внешний

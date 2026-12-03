@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { visualExtensionWorker, visualDocumentResponsePolicy } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
+import { visualAttachmentRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
@@ -10,7 +11,7 @@ import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthent
 const startWorker = (config, context) => {
   context.AbortController ??= AbortController;
   context.chrome.contentSettings ??= { notifications: { async set() {}, async get() { return { setting: 'block' }; } } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()});`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()});`, context);
 };
 
 /** Execute the actual materialised worker with a native input whose reply is
@@ -1157,6 +1158,14 @@ test('one file-menu click routes only a fresh native GET without querying a paus
   const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
       runtime: { id: 'fixture', onMessage: events },
+      scripting: { async executeScript({ target, world, func, args }) {
+        assert.equal(target.tabId, 1);
+        assert.equal(target.frameIds.join(','), '0');
+        assert.equal(world, 'MAIN');
+        assert.equal(func.name, 'visualAttachmentRouter');
+        assert.equal(args.length, 4);
+        return [{ result: mode !== 'locked-popup' }];
+      } },
       debugger: { onDetach: events, onEvent: { addListener(fn) { nativeEvent = fn; } }, async attach() {},
         async sendCommand(_source, method, args) {
           if (method === 'Page.getFrameTree') {
@@ -1331,6 +1340,10 @@ test('one file-menu click routes only a fresh native GET without querying a paus
     assert.equal(rules.some(rule => rule.condition.tabIds), false, 'transient destination authority is revoked after the request');
     assert.equal((await dispatch('download-attachment', args)).reason, 'stale_frame', 'the original click token cannot replay');
   }
+  mode = 'locked-popup';
+  const lockedFrame = await dispatch('read-text');
+  assert.equal((await dispatch('download-attachment', { frameId: lockedFrame.frameId, x: 10, y: 20 })).reason,
+    'attachment_link_required', 'a genuinely frozen popup router refuses before the native click');
   assert.equal(clicks, 9); assert.equal(reads, 4); assert.equal(routed.length, 6, 'POST/foreign/stale clicks never reach the receiver');
   assert.equal(continuations, 3);
   assert.equal((await dispatch('navigate', { url: cdn })).reason, 'navigation_blocked');

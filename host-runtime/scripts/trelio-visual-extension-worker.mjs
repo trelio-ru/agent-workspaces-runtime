@@ -24,7 +24,7 @@ export function visualDocumentResponsePolicy(status, headers) {
   return (fields.get('content-type') || '').split(';', 1)[0].trim().toLowerCase() === 'text/html' ? 'html' : 'block';
 }
 
-export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl) {
+export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
   const secretBrowserOperations = new Set([
@@ -1794,13 +1794,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const nonce = crypto.randomUUID(); let linkTimer, abort;
         const tree = await command(f.tabId, 'Page.getFrameTree');
         signal?.throwIfAborted();
+        const until = Math.min(Date.now() + 5000, config.deadlineAt);
         const destination = new Promise((resolve, reject) => {
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
-            generation, nonce, resolve, reject, claimed: false,
-            until: Math.min(Date.now() + 5000, config.deadlineAt) };
-          linkTimer = setTimeout(() => reject(Error('attachment_link_required')), 5000);
+            generation, nonce, resolve, reject, claimed: false, until };
+          linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
         });
         destination.catch(() => {});
         try {
@@ -1810,8 +1810,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           for (const { frame: child } of tree.frameTree.childFrames || []) {
             rememberChildFrame(f.tabId, child.id, f.mainFrameId);
           }
-          const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, x, y }, { frameId: 0 });
+          const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, { frameId: 0 });
           if (!ack?.ready) throw Error('attachment_link_required');
+          assertInputCurrent(f);
+          // Install into the live top document at the point of use. The
+          // startup listener may have been destroyed by document.open().
+          // Chrome returns the result of this fixed function directly.
+          const [installed] = await chrome.scripting.executeScript({
+            target: { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
+            func: armAttachmentButton, args: [nonce, x, y, until],
+          });
+          if (installed?.result !== true) throw Error('attachment_link_required');
           await command(f.tabId, 'Fetch.enable', { patterns: [
             { resourceType: 'Document', requestStage: 'Request' },
             { resourceType: 'Document', requestStage: 'Response' },
@@ -1821,6 +1830,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
           signal?.throwIfAborted();
           assertInputCurrent(f);
+          // No native click after the temporary popup route has expired.
+          if (Date.now() >= until) throw Error('attachment_link_required');
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
           candidate = await destination;

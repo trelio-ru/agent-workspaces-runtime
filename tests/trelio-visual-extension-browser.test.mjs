@@ -1390,7 +1390,14 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
     if (request.url === '/html') { response.writeHead(200, { 'Content-Type': 'text/html', 'Content-Disposition': 'attachment; filename=pretend.pdf' }); response.end('<html>SYNTHETIC_SOURCE_MUST_NOT_EXPORT</html>'); return; }
     if (request.url === '/fake') { response.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment' }); response.end('SYNTHETIC_NOT_PDF'); return; }
     if (request.url === '/large') { response.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment', 'Content-Length': 30 * 1024 * 1024 }); response.end(); return; }
-    response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><body style="font:25px sans-serif">Original synthetic chat<a target="_blank" download href="/redirect" style="position:absolute;left:30px;top:60px">PDF</a><a href="/csv" style="position:absolute;left:210px;top:120px">CSV</a><a href="/text" style="position:absolute;left:30px;top:120px">Text</a><a href="/html" style="position:absolute;left:30px;top:180px">HTML</a><a href="/fake" style="position:absolute;left:30px;top:240px">Invalid PDF</a><a href="/large" style="position:absolute;left:30px;top:300px">Large</a><button style="position:absolute;left:200px;top:60px" onclick="setTimeout(() =&gt; window.open(&quot;/file&quot;, &quot;_blank&quot;), 20)">Button file</button><script>Object.defineProperty(window,"open",{writable:false})</script>');
+    const page = '<!doctype html><body style="font:25px sans-serif">Original synthetic chat<a target="_blank" download href="/redirect" style="position:absolute;left:30px;top:60px">PDF</a><a href="/csv" style="position:absolute;left:210px;top:120px">CSV</a><a href="/text" style="position:absolute;left:30px;top:120px">Text</a><a href="/html" style="position:absolute;left:30px;top:180px">HTML</a><a href="/fake" style="position:absolute;left:30px;top:240px">Invalid PDF</a><a href="/large" style="position:absolute;left:30px;top:300px">Large</a><button style="position:absolute;left:200px;top:60px" onclick="setTimeout(() =&gt; window.open(&quot;/file&quot;, &quot;_blank&quot;), 20)">Button file</button><script>Object.defineProperty(window,"open",{writable:false})</script>';
+    response.setHeader('Content-Type', 'text/html');
+    if (request.url === '/rebuild-document') {
+      // document.open removes startup page listeners without a fresh browser
+      // navigation. Only an attachment router installed on demand can work.
+      const content = JSON.stringify(page).replaceAll('<', '\\u003c');
+      response.end(`<!doctype html><script>setTimeout(() => {document.open();document.write(${content});document.close()},40)</script>`);
+    } else response.end(page);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -1425,7 +1432,9 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
       await browser.call('navigate', { url: origin + '/' });
     }
     if (before) assert.equal(focus(), before, 'attachment receipt never creates/activates a tab or native Save As');
+    await browser.call('navigate', { url: origin + '/rebuild-document' });
     f = await browser.call('read-text');
+    assert.match(f.text, /Original synthetic chat/, 'the rebuilt document is the one shown to the user');
     const button = await browser.call('download-attachment', {frameId:f.frameId,x:230,y:70});
     assert.equal(button.state, 'ready', JSON.stringify({reason:button.reason})); assert.deepEqual(await fs.readFile(button.filePath), pdf);
     if (before) assert.equal(focus(), before, 'script-open attachment never activates a popup');
