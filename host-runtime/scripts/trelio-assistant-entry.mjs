@@ -1033,7 +1033,9 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     ||JSON.stringify(await host.readActivePass())!==JSON.stringify(pass)
     ||!admissionIsFresh())failBrowser();
   const {operation,args:input}=args.command;
-  if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(operation)&&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
+  const linkNavigation=scheduledRead&&operation==='click';
+  if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(operation)&&!linkNavigation
+    &&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
     throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
   let site;
   try {site=new URL(args.siteOrigin);
@@ -1064,7 +1066,9 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   // A verified owner's browser input and task-only protected Secret fill
   // are independently admitted. Only a task pass binds Secret observations.
   const visual=await (run??runVisualSession)({origins:[site.origin],externalNavigation:!scheduledRead,presentation:'hidden',
-    ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),operation,args:input,env:environment});
+    // Reuse the public point schema. Only the trusted host chooses the
+    // internal command, so no task argument can opt into ordinary input.
+    ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),operation:linkNavigation?'follow-link':operation,args:input,env:environment});
   const viewed=visualMcpResult(visual);
   if(!grant.readOnly&&(visual.state==='ready'||visual.reason==='protected_password_ready')&&visual.sessionId&&visual.frameId){
     // Only the exact managed observation can supply the form origin. Keep

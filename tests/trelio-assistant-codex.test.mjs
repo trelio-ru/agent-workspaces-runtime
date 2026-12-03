@@ -4225,6 +4225,7 @@ test('a fresh calendar carry prepares its own Run before reading pinned authorit
       assert.match(text,/prepare_assistant_workspace_run with a clientRequestId and without runId or workspaceId.+returned open, then read both pinned authority files.+authorityReads/);
       assert.match(text,/authorityReads[\s\S]+carry_forward[\s\S]+complete_assistant_pass/);
       assert.match(text,/new interval with verified read-only skills or observe an existing managed website profile/);
+      assert.match(text,/coordinates of a visible link to open that link on the same origin/);
       assert.ok(!text.includes(retiredReconcile.passId));
       assert.ok(!text.includes(retiredReconcile.writerRetirementReceiptId));
     },executionPolicy(request,response){

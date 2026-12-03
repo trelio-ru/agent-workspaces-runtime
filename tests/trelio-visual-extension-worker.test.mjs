@@ -17,7 +17,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -113,6 +113,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
           if (message.kind.startsWith('protected-password-')) return protectedFormProbe?.(message.kind);
           if (message.kind === 'arm_link_click') await armLink?.();
+          if (message.kind === 'resolve_navigation_link') return resolveNavigationLink?.(message);
           if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
           if (message.kind === 'read_rendered_text' && (await textObservation?.(message)) === true)
             return { error: 'manual_control_active' };
@@ -188,6 +189,34 @@ test('a signed editor route projects only the top document ID and its valid sele
     assert.equal(result.documentReference, expected && 'https://example.test' + expected);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE/u);
   }
+});
+
+test('calendar link navigation reaches a visible same-origin conversation without sending page input', async () => {
+  const home = 'https://example.test/mail/#chat/home';
+  const conversation = 'https://example.test/mail/#chat/space/conversation';
+  let destination = conversation, changeDocument = false;
+  const worker = await dialogWorker({ image: true, resolveNavigationLink(message) {
+    assert.deepEqual({ x: message.x, y: message.y }, { x: 25, y: 30 });
+    if (changeDocument) worker.restoreDocument('replacement');
+    return destination ? { url: destination } : null;
+  } });
+  let observed = await worker.dispatch('navigate', { url: home });
+  const before = [...worker.navigation];
+  const openLink = () => worker.dispatch('follow-link', { frameId: observed.frameId, x: 25, y: 30 });
+  assert.equal((await openLink()).state, 'ready');
+  assert.deepEqual(worker.navigation, [...before, conversation]);
+  // Neither a button nor a cross-origin anchor may invoke native input.
+  for (const link of [null, 'https://other.test/conversation', 'javascript:void(0)']) {
+    destination = link;
+    observed = await worker.dispatch('screenshot');
+    assert.equal((await openLink()).reason, 'navigation_blocked');
+  }
+  destination = conversation;
+  observed = await worker.dispatch('screenshot');
+  changeDocument = true;
+  assert.equal((await openLink()).reason, 'stale_frame');
+  assert.deepEqual(worker.navigation, [...before, conversation]);
+  assert.ok(worker.nativeCommands.every(({ method }) => !method.startsWith('Input.')));
 });
 
 test('exact read binds the canonical main document before and after extraction without a second navigation', async () => {

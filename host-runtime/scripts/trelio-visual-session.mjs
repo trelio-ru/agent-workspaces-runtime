@@ -48,7 +48,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   if (typeof onIdle !== 'function') throw new Error('VISUAL_IDENTITY_INVALID');
   let timer, stopped = false, pending = 0, lastActivity = now();
   const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text',
-    'click', 'type-text', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
+    'click', 'follow-link', 'type-text', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
     'download-attachment', 'download-audio', 'upload-files', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
   const arm = () => {

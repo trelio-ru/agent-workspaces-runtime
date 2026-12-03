@@ -84,10 +84,11 @@ export const validateAssistantScheduledLink=(value,reconciliation)=>{
 export const sameAssistantScheduledLink=(left,right)=>left?.dueAt===right?.dueAt
   &&left?.writerRetirementReceiptId===right?.writerRetirementReceiptId;
 export const assertAssistantReconcileTool=(name,args,scheduled=false)=>{
-  // The due successor may inspect the existing browser profile. Model input
-  // cannot spend a protected form, click or provider command in this mode.
-  // The materializer repeats the restriction against the live native grant.
-  if(scheduled&&name==='use_assistant_browser'&&ASSISTANT_BROWSER_READ_OPERATIONS.includes(args.command?.operation))return;
+  // The calendar browser can follow a visible link by coordinate. Under its
+  // native read-only grant the materializer maps click to link navigation,
+  // never mouse input. Buttons, forms and the ordinary click path stay out.
+  if(scheduled&&name==='use_assistant_browser'
+    &&(ASSISTANT_BROWSER_READ_OPERATIONS.includes(args.command?.operation)||args.command?.operation==='click'))return;
   if(!ASSISTANT_RECONCILE_TASK_TOOLS.includes(name)
     ||name==='get_assistant_status'&&args.view!==undefined&&args.view!=='task'
     ||['prepare_assistant_workspace_read','prepare_assistant_workspace_run'].includes(name)&&

@@ -1264,8 +1264,21 @@ test('manual window close and ready save once before unlocking images; crash pre
 test('document guard follows headerless redirects, blocks final files and isolates rejected subframes', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-redirect-')));
   let childRequests = 0;
+  const linkRequests = [];
   const children = new Set();
   const server = http.createServer((request, response) => {
+    if (['/link-fixture', '/chat-detail', '/unexpected-click', '/unexpected-download'].includes(request.url)) {
+      linkRequests.push(request.url);
+      response.setHeader('Content-Type', 'text/html');
+      response.end(request.url === '/link-fixture'
+        ? `<!doctype html><body>
+          <a style="position:absolute;left:20px;top:20px" href="/chat-detail"
+             onclick="fetch('/unexpected-click');return false">Open conversation</a>
+          <a style="position:absolute;left:20px;top:70px" href="/unexpected-download" download>Download file</a>
+          </body>`
+        : '<!doctype html><body>Verified conversation</body>');
+      return;
+    }
     if (request.url === '/short' || request.url === '/chain') {
       response.writeHead(request.url === '/short' ? 301 : 302, { Location: request.url === '/short' ? '/detail' : '/short' }); response.end(); return;
     }
@@ -1326,6 +1339,14 @@ test('document guard follows headerless redirects, blocks final files and isolat
       assert.equal(result.state, 'ready', JSON.stringify({ state: result.state, reason: result.reason }));
       assert.match(result.text, /Completed synthetic redirect/);
     }
+    let linkFrame = await browser.call('navigate', { url: origin + '/link-fixture' });
+    const refusedDownload = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 25, y: 76 });
+    assert.equal(refusedDownload.reason, 'navigation_blocked');
+    linkFrame = await browser.call('screenshot');
+    const openedLink = await browser.call('follow-link', { frameId: linkFrame.frameId, x: 25, y: 26 });
+    assert.equal(openedLink.state, 'ready', JSON.stringify({ state: openedLink.state, reason: openedLink.reason }));
+    assert.match(openedLink.text, /Verified conversation/);
+    assert.deepEqual(linkRequests, ['/link-fixture', '/chat-detail']);
     const parent = await browser.call('navigate', { url: origin + '/parent' });
     assert.equal(childRequests, 1, 'Chromium requested the embedded document');
     assert.equal(parent.state, 'ready', JSON.stringify({ state: parent.state, reason: parent.reason }));

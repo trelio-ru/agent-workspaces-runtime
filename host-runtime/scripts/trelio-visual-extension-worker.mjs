@@ -1680,8 +1680,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     assertInputCurrent(f);
     frame = undefined; // consume before any input, including an unknown outcome
     const integer = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
-    if (['click', 'scroll', 'download-attachment', 'download-audio', 'upload-files'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
+    if (['click', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
     const x = args.x * f.cssWidth / f.width, y = args.y * f.cssHeight / f.height;
+    if (op === 'follow-link') {
+      // Resolve the anchor on the observed document without dispatching
+      // mouse input. A button or script-only action has no safe destination.
+      const link = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_navigation_link', x, y }, { frameId: 0 });
+      signal?.throwIfAborted();
+      assertInputCurrent(f);
+      if (!link?.url) throw Error('navigation_blocked');
+      const url = allowedNavigation(link.url);
+      if (new URL(url).origin !== new URL(tab.url).origin) throw Error('navigation_blocked');
+      await chrome.tabs.update(f.tabId, { url });
+      await pause(1000);
+      return captureDefault(navigationStage);
+    }
     if (op === 'download-audio') {
       if (config.audioDownloads !== true || pendingAudio || pendingAttachment) throw Error('invalid_input');
       const until = Math.min(Date.now() + 30_000, config.deadlineAt), generation = navigationGeneration(f.tabId);

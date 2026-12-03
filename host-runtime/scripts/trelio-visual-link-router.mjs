@@ -29,7 +29,7 @@ export function visualLinkRouter() {
       timer = setTimeout(() => { cancelAttachment?.(); }, 5000);
       return true; // Only the acknowledgement waits on a browser-local message.
     }
-    if (message?.kind === 'resolve_attachment_link') {
+    if (message?.kind === 'resolve_attachment_link' || message?.kind === 'resolve_navigation_link') {
       // Fixed coordinate-only preflight, not a selector or a synthetic page
       // click. This anchor preflight dispatches no page input; only the
       // separately armed button route can dispatch a reviewed file click.
@@ -37,7 +37,10 @@ export function visualLinkRouter() {
       // anchor's URL travels to the trusted worker, never to the model.
       const hit = document.elementFromPoint(message.x, message.y);
       const anchor = hit?.closest('a[href]');
-      reply(anchor ? { url: anchor.href } : null);
+      // Link-only navigation must not start a download or a click handler.
+      // Ordinary signed attachment resolution retains its original behaviour.
+      reply(anchor && (message.kind !== 'resolve_navigation_link' || !anchor.hasAttribute('download'))
+        ? { url: anchor.href } : null);
       return;
     }
     if (message?.kind !== 'arm_link_click') return;

@@ -292,11 +292,14 @@ test('managed browser binds owner input to negotiated native admission and keeps
  assert.equal(selected.externalNavigation,false);
  assert.equal(selected.assistantBrowserSecrets,undefined);
  await invoke({operation:'screenshot',args:{}});
- for(const command of ownerCommands)await assert.rejects(invoke(command),/READ_ONLY/);
+ await invoke(ownerCommands[0]);
+ assert.equal(selected.operation,'follow-link','the read-only scheduled grant cannot dispatch a mouse click');
+ assert.deepEqual(selected.args,ownerCommands[0].args);
+ for(const command of ownerCommands.slice(1))await assert.rejects(invoke(command),/READ_ONLY/);
  await assert.rejects(invoke({operation:'screenshot',args:{}},{readOnly:false}),/ADMISSION_CHANGED/);
  await assert.rejects(invoke({operation:'screenshot',args:{}},{ownerInputAllowed:true},{ownerInputVersion:1}),/ADMISSION_CHANGED/);
  await assert.rejects(invoke({operation:'navigate',args:{url:'https://elsewhere.test/'} }),/ADMISSION_CHANGED/);
- assert.equal(ran,9,'only same-origin read commands reached the worker');
+ assert.equal(ran,10,'only same-origin read commands reached the worker');
 });
 
 test('prepared reply device wire is structural, closed and never retries an unknown outcome',async()=>{
