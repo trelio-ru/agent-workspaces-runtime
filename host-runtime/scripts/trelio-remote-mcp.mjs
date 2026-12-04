@@ -4611,30 +4611,26 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Navigate args.url and wait if preparing. If profile_selection_required, repeat with the intended profileId and keep it on later calls. Use screenshot or read-text for a fresh frameId. File actions use x and y. upload-files also takes absolute local paths in files. Manual login uses setup, show-login and ready. List or create profiles on request. Close when finished.",
+  description: "Navigate and wait. Reuse the chosen profileId. Read text or take a screenshot for a fresh frameId. File actions use x and y. Uploads take absolute paths. Manual login: setup, show-login, ready.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
       operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "click", "follow-link", "scroll",
         "type-text", "key", "download-attachment", "download-audio", "upload-files", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
       profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
+      // The standalone dispatcher validates the fields and bounds for each
+      // operation. The shared catalogue only needs to describe their types.
       args: {
         type: "object", additionalProperties: false,
         properties: {
-          name: { type: "string", minLength: 1, maxLength: 120 },
-          url: { type: "string", minLength: 1, maxLength: 4096 },
-          frameId: { type: "string", format: "uuid" },
-          x: { type: "integer", minimum: 0 }, y: { type: "integer", minimum: 0 },
-          deltaY: { type: "integer", minimum: -1600, maximum: 1600 },
-          deltaX: { type: "integer", minimum: -1600, maximum: 1600 },
-          text: { type: "string", minLength: 1, maxLength: 4000 },
-          key: { type: "string", minLength: 1, maxLength: 32 },
-          query: { type: "string", maxLength: 120 },
-          offset: { type: "integer", minimum: 0, maximum: 100000 },
+          name: { type: "string" }, url: { type: "string" }, frameId: { type: "string" },
+          x: { type: "integer" }, y: { type: "integer" },
+          deltaY: { type: "integer" }, deltaX: { type: "integer" },
+          text: { type: "string" }, key: { type: "string" },
+          query: { type: "string" }, offset: { type: "integer" },
           includeControls: { type: "boolean" },
-          controlQuery: { type: "string", maxLength: 120 },
-          controlOffset: { type: "integer", minimum: 0, maximum: 1200 },
-          files: { type: "array", minItems: 1, maxItems: 32, items: { type: "string", minLength: 1, maxLength: 4096 } },
+          controlQuery: { type: "string" }, controlOffset: { type: "integer" },
+          files: { type: "array", items: { type: "string" } },
         },
       },
     },
