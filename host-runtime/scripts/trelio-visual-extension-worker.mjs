@@ -154,7 +154,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     tabCleanup = tabCleanup.then(() => chrome.tabs.remove(tab.id)).catch(() => { tabCleanupFailed = true; });
   };
   chrome.tabs.onCreated.addListener(admitTab);
-  const httpFailures = new Map();
+  const httpFailures = new Map(), blockedRedirects = new Set();
   const allowed = raw => {
     try {
       const u = new URL(raw);
@@ -258,7 +258,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     windowDiagnostic('created');
   });
   chrome.tabs.onRemoved.addListener((tabId, info) => {
-    tabBudget.removed(tabId); httpFailures.delete(tabId); documentFailures.delete(tabId); childFrames.delete(tabId);
+    tabBudget.removed(tabId); httpFailures.delete(tabId); documentFailures.delete(tabId); blockedRedirects.delete(tabId); childFrames.delete(tabId);
     navigationGenerations.delete(tabId);
     rootFrames.delete(tabId);
     secretDocumentMasks.delete(tabId);
@@ -269,7 +269,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   });
   // Numeric main-document evidence only: no request/response headers or body,
   // and no URL path/query leaves this adapter. Transport errors have no status.
-  chrome.webRequest.onBeforeRequest.addListener(details => { httpFailures.delete(details.tabId); documentFailures.delete(details.tabId); }, { urls: config.matches, types: ['main_frame'] });
+  const mainDocuments = { urls: config.matches, types: ['main_frame'] };
+  chrome.webRequest.onBeforeRequest.addListener(details => {
+    httpFailures.delete(details.tabId); documentFailures.delete(details.tabId);
+    // The following out-of-policy request may be blocked before Chrome
+    // delivers it. Reset only on a new permitted document in this tab.
+    if (allowed(details.url)) blockedRedirects.delete(details.tabId);
+  }, mainDocuments);
+  chrome.webRequest.onBeforeRedirect.addListener(details => {
+    // The redirected document may never commit. Remember only that an
+    // owned tab crossed its navigation policy, never the destination URL.
+    if (tabBudget.contains(details.tabId) && allowed(details.url) && !allowed(details.redirectUrl))
+      blockedRedirects.add(details.tabId);
+  }, mainDocuments);
   chrome.webRequest.onHeadersReceived.addListener(details => {
     const url = new URL(details.url);
     if (url.protocol === 'https:' && allowed(details.url) && details.statusCode >= 400 && details.statusCode <= 599) httpFailures.set(details.tabId, { origin: url.origin, httpStatus: details.statusCode });
@@ -968,9 +980,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (guardFailed) throw documentBlocked(guardDiagnostic);
     await tabCleanup;
     if (tabCleanupFailed) throw Error('tab_limit_reached');
-    const tabs = (await chrome.tabs.query({ windowType: 'normal' })).filter(t => tabBudget.contains(t.id) && allowed(t.url));
-    const tab = preferredTab(tabs);
-    if (!tab) throw Error('session_closed');
+    const tabs = (await chrome.tabs.query({ windowType: 'normal' })).filter(t => tabBudget.contains(t.id));
+    const tab = preferredTab(tabs.filter(t => allowed(t.url)));
+    if (!tab) throw Error(tabs.some(t => blockedRedirects.has(t.id)) ? 'navigation_origin_mismatch' : 'session_closed');
     allowedNavigation(tab.url);
     return tab;
   }
@@ -2174,7 +2186,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         catch (error) {
           if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
-          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'document_blocked', 'manual_control_active', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
+          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
             ...(reason === 'document_blocked' && error.documentDiagnostic
               ? { documentDiagnostic: error.documentDiagnostic } : {}),

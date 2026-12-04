@@ -20,6 +20,57 @@ import { syntheticDocx } from './fixtures/visual-docx.mjs';
 import { observeVisualForeground } from './fixtures/visual-foreground.mjs';
 import vm from 'node:vm';
 
+test('a blocked redirect leaves the browser open for a permitted read', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-blocked-redirect-')));
+  let browser, entry, outside;
+  let outsideRequests = 0;
+  try {
+    const outsideServer = http.createServer((_request, response) => {
+      outsideRequests++;
+      response.end('Outside the browser policy');
+    });
+    outside = ownFixtureHttpServer(outsideServer, t.signal);
+    await outside.listen();
+    const externalUrl = `http://127.0.0.1:${outsideServer.address().port}/`;
+    const server = http.createServer((request, response) => {
+      if (request.url === '/redirect') {
+        response.writeHead(302, { Location: externalUrl });
+        response.end();
+        return;
+      }
+      response.setHeader('Content-Type', 'text/html');
+      response.end('<!doctype html><p>Allowed recovery page</p>');
+    });
+    entry = ownFixtureHttpServer(server, t.signal);
+    await entry.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({
+      root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false,
+    });
+    const store = { directory, async read() {}, async prepare() {}, async write() {}, close() {} };
+    browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], presentation: 'hidden',
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), lease: { deadlineAt: Date.now() + 100_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+
+    // Chromium blocks the new destination before it can commit a document.
+    // The failed observation must identify that policy refusal, while the
+    // existing worker still accepts the next permitted read.
+    const blocked = await browser.call('navigate', { url: origin + '/redirect' });
+    assert.equal(blocked.state, 'error');
+    assert.equal(blocked.reason, 'navigation_origin_mismatch');
+    const recovered = await browser.call('navigate', { url: origin + '/home' });
+    assert.equal(recovered.state, 'ready');
+    assert.equal(recovered.sessionId, blocked.sessionId);
+    assert.equal(outsideRequests, 0);
+  } finally {
+    await browser?.close();
+    await Promise.all([entry?.stop(), outside?.stop()]);
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 for (const afterPassword of ['signed-in', 'verification-code']) test(
   'native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks: ' + afterPassword,
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {

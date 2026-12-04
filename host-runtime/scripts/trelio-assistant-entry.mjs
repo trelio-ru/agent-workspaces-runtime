@@ -1091,6 +1091,14 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     viewed.content[0].text=JSON.stringify({...metadata,
       instruction:`For Google Chat, navigate to ${standaloneChat} with the same siteOrigin (${site.origin}) to reuse this profile. Verify the signed-in account before reading. Stop if the site asks to sign in.`});
   }
+  if(standaloneChat&&operation==='navigate'&&input.url===standaloneChat&&visual.reason==='navigation_origin_mismatch'){
+    const metadata=JSON.parse(viewed.content[0].text);
+    // The standalone page redirected outside the read-only policy. Gmail's
+    // existing Chat entry is a distinct, permitted read in the same profile.
+    // Do not reopen the browser, follow the refused origin or switch accounts.
+    viewed.content[0].text=JSON.stringify({...metadata,
+      instruction:`Open ${site.origin}/mail/u/0/#chat/home once with the same siteOrigin (${site.origin}). Verify the signed-in account before reading. If this also redirects outside the allowed origins, record the browser access blocker without attempting sign-in in this pass.`});
+  }
   if(!grant.readOnly&&(visual.state==='ready'||visual.reason==='protected_password_ready')&&visual.sessionId&&visual.frameId){
     // Only the exact managed observation can supply the form origin. Keep
     // URL path/query and hashes off the model-facing visual result. Missing

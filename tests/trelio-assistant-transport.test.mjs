@@ -341,6 +341,17 @@ test('managed browser binds owner input to negotiated native admission and keeps
  ]);
  assert.deepEqual(opening[1].env,opening[0].env);
  assert.deepEqual(opening[1].origins,opening[0].origins);
+
+ const blockedChat=await google({operation:'navigate',args:{url:chat+'/'}},{},async value=>{
+  assert.equal(value.operation,'navigate');
+  return visualStatus('error','navigation_origin_mismatch');
+ });
+ const recovery=JSON.parse(blockedChat.content[0].text);
+ assert.equal(recovery.reason,'navigation_origin_mismatch');
+ assert.match(recovery.instruction,/https:\/\/mail\.google\.com\/mail\/u\/0\/#chat\/home once/);
+ await google({operation:'navigate',args:{url:gmail+'/mail/u/0/#chat/home'}});
+ assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,gmailAccount);
+ assert.equal(selected.externalNavigation,false);
 });
 
 test('prepared reply device wire is structural, closed and never retries an unknown outcome',async()=>{

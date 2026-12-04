@@ -107,7 +107,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           }
           return {};
         } },
-      webRequest: { onBeforeRequest: events, onHeadersReceived: { addListener(fn) { headersReceived = fn; } } },
+      webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: { addListener(fn) { headersReceived = fn; } } },
       cookies: { onChanged: events, async getAll() { return []; } },
       declarativeNetRequest: { async getSessionRules() { await policyRead?.(); return []; }, async updateSessionRules(value) { networkRules.push(JSON.parse(JSON.stringify(value))); } },
       windows: { onCreated: {addListener(fn){windowCreated=fn;}}, onRemoved: {addListener(fn){windowRemoved=fn;}},
@@ -1158,7 +1158,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
         if (method === 'DOM.setFileInputFiles') { selections++; throw Error('PRIVATE_NATIVE_LOST_REPLY'); }
         return {};
       } },
-    webRequest: { onBeforeRequest: events, onHeadersReceived: events },
+    webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events },
     cookies: { onChanged: events, async getAll() { return []; } },
     declarativeNetRequest: { async getSessionRules() { return []; }, async updateSessionRules() {} },
     windows: { onCreated: events, onRemoved: events, async getAll() { return [{ id: 1 }]; } },
@@ -1286,7 +1286,7 @@ test('one file-menu click routes only a fresh native GET without querying a paus
           }
           return {};
         } },
-      webRequest: { onBeforeRequest: events, onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
+      webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
       declarativeNetRequest: {
         async getSessionRules() { return rules; },
         async updateSessionRules(update) { rules = update.addRules; },
@@ -1505,7 +1505,7 @@ for (const fixtureOnly of [false, true]) test(`audio source delivery rechecks na
         assert.notEqual(method, 'Fetch.takeResponseBodyAsStream', 'no test case grants a network body');
         return {};
       } },
-    webRequest: { onBeforeRequest: events, onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
+    webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
     declarativeNetRequest: { async getSessionRules() { return []; }, async updateSessionRules() {} },
     windows: { onCreated: events, onRemoved: events, async getAll() { return [{ id: 1 }]; } },
     tabs: { onCreated: events, onRemoved: events,
@@ -1571,7 +1571,7 @@ for (const externalNavigation of [false, true]) test(`extension applies signed n
     URL, Date, TextEncoder, setTimeout, clearTimeout,
     chrome: {
       runtime: { id: 'fixture', onMessage: events }, debugger: { onDetach: { addListener(fn) { detach = fn; } }, onEvent: events, async attach() {}, async sendCommand(_source, method) { guardCommands.push(method); return {}; } },
-      webRequest: { onBeforeRequest: events, onHeadersReceived: events },
+      webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events },
       windows: { onCreated: events, onRemoved: events, async getAll() { assert.ok(rules, 'navigation policy precedes window discovery'); return [{ id: 1 }]; } },
       tabs: { onCreated: events, onRemoved: events, async query() { assert.ok(rules); return [{ id: 1, url: 'chrome://newtab/' }]; }, async update(_id, value) {
         if (value.url === 'about:blank') assert.equal(guardCommands.includes('Fetch.enable'), false, 'privileged new-tab commits inert blank before attachment');
@@ -1645,7 +1645,7 @@ test('bootstrap reports only a closed policy failure before accepting input', as
   const sent = [], events = { addListener() {} }; let socket;
   const context = { URL, Date, TextEncoder, setTimeout, clearTimeout, chrome: {
     runtime: { id: 'fixture', onMessage: events }, debugger: { onDetach: events, onEvent: events, async attach() {}, async sendCommand() { return {}; } },
-    webRequest: { onBeforeRequest: events, onHeadersReceived: events }, windows: { onCreated: events, onRemoved: events },
+    webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events }, windows: { onCreated: events, onRemoved: events },
     tabs: { onCreated: events, onRemoved: events }, cookies: { onChanged: events },
     declarativeNetRequest: { async getSessionRules() { throw Error('PRIVATE native detail'); } },
   }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } } };
@@ -1664,7 +1664,7 @@ test('private auth observes logout but freezes before last-window cleanup and ne
   let socket, cookieChanged, tabRemoved, windowRemoved, windowCreated, live = [cookie], windows = [{ id: 1 }];
   const context = { URL, Date, TextEncoder, setTimeout, clearTimeout, chrome: {
     runtime: { id: 'fixture', onMessage: events }, debugger: { onDetach: events, onEvent: events, async attach() {}, async sendCommand() { return {}; } },
-    webRequest: { onBeforeRequest: events, onHeadersReceived: events },
+    webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events },
     declarativeNetRequest: { async getSessionRules() { return []; }, async updateSessionRules() {} },
     windows: { onCreated: { addListener(fn) { windowCreated = fn; } }, onRemoved: { addListener(fn) { windowRemoved = fn; } }, async getAll() { assert.ok(windows.length, 'no async window API after final profile close'); return windows; } },
     tabs: { onCreated: events, onRemoved: { addListener(fn) { tabRemoved = fn; } }, async query() { return [{ id: 1, url: 'about:blank' }]; }, async update() { return { id: 1, status: 'complete' }; } },
@@ -1712,7 +1712,7 @@ test('lease expiry during private cookie restore cannot open a late provider win
   // An expired host lease must still block the continuation after that await.
   const context = { URL, Date: class extends Date { static now() { return now; } }, TextEncoder, setTimeout, clearTimeout, chrome: {
     runtime: { id: 'fixture', onMessage: events }, debugger: { onDetach: events, onEvent: events, async attach() {}, async sendCommand() { return {}; } },
-    webRequest: { onBeforeRequest: events, onHeadersReceived: events },
+    webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events },
     declarativeNetRequest: { async getSessionRules() { return []; }, async updateSessionRules() {} },
     windows: { onCreated: events, onRemoved: events, async getAll() { return []; }, async create() { navigations++; } },
     tabs: { onCreated: events, onRemoved: events, async query() { return []; }, async create() { navigations++; } },

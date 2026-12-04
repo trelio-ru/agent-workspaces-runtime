@@ -27,7 +27,7 @@ test('native extension events remove popup overflow; close removes every owned w
     // the ordinary ready boundary, rather than fail on an absent stub method.
     contentSettings: { notifications: { async set(value) { notificationPolicy.push(JSON.parse(JSON.stringify(value))); },
       async get({ primaryUrl }) { assert.equal(primaryUrl, config.initialUrl); return { setting: 'block' }; } } },
-    webRequest: { onBeforeRequest: noop, onHeadersReceived: noop },
+    webRequest: { onBeforeRequest: noop, onBeforeRedirect: noop, onHeadersReceived: noop },
     cookies: { onChanged: noop, async getAll() { return []; } },
     declarativeNetRequest: { async getSessionRules() { return []; }, async updateSessionRules() {} },
     windows: { onCreated: noop, onRemoved: noop, async getAll() { return [{ id: 1, type: 'normal' }, { id: 2, type: 'popup' }]; }, async remove(id) { closedWindows.push(id); } },

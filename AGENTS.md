@@ -904,6 +904,9 @@ publication tooling также остаются вне этого публичн
   Production startup failures carry the SAME closed stage/code result through
   worker HTTP/MCP and later status/wait. Never forward exception prose, enable
   native logs, guess a root cause or retry startup from diagnostic evidence.
+  An observed main-document redirect outside the allowed origins returns
+  `navigation_origin_mismatch` without closing the browser or exposing its URL.
+  Restricted Google Chat can then read its known Gmail entry in the same profile.
   Windows visual profiles and extensions use an exclusive short, owner-only
   staging directory separate from the encrypted account snapshot. Validate the
   Chromium path budget before reading that snapshot. An authenticated upgrade,

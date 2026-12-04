@@ -190,6 +190,10 @@ Check the account displayed by Chat before reading. The direct cross-origin
 command accepts only the Chat entry point. The browser guards subsequent
 documents on the two exact origins and still resolves links in the current
 top-level origin, with no keyboard, form submission or Secret delivery.
+If the standalone entry redirects outside those two origins, the native
+browser reports `navigation_origin_mismatch` while keeping the session open.
+Use the existing Gmail Chat entry in that same profile once. If it also
+requires access outside the allowed origins, record the access blocker.
 The old external action stays fenced. If the restricted calendar writer
 stops, its own verified retirement releases the device. Native admission may
 select that exact receipt for the same outstanding slot. The new restricted
@@ -767,6 +771,10 @@ When an assistant navigation starts a detached worker, the host uses the
 existing wait to observe that opening in the same MCP call and browser lease.
 The observation can return the original navigation failure before the
 assistant requests a screenshot. The host does not issue another navigation.
+An observed redirect beyond the browser's allowed origins is a navigation
+refusal even if Chromium never commits its target. The worker keeps that
+fact for the owned tab until its next permitted document or closure. It
+does not pass the blocked destination to the assistant.
 
 The common outgoing message self-check uses the same native `source_intake`
 metadata view from ordinary task or owner-intake work, including when a skill
