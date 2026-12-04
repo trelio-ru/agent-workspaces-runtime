@@ -2129,7 +2129,8 @@ Exact legacy template bytes для распознавания при мигра�
   encrypted publication: [совместимость и повтор finish](docs/agent-workspace-runtime.md#workspace-context-size).
 - Optional proposal `preparationRef` подставляет только structural CAS fields:
   [контракт](docs/agent-workspace-runtime.md#подстановка-служебных-полей-предложений).
-  Stale требует нового чтения, без auto-refresh/save; legacy fields сохраняются.
+  pr2/tr2 отправляют только выбранные ID/код статуса. Stale относится к карточке;
+  legacy refs сохраняют ABI. Без auto-refresh либо replay записи.
 - Сохранённый start и итоговые task proposals собирает общий generated assembler по
   [контракту completion](docs/agent-workspace-runtime.md#машинная-подготовка-итоговых-task-proposals).
   Решения остаются локально; stale/использованный план не повторять автоматически.

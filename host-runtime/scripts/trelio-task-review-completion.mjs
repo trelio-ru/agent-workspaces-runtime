@@ -5,7 +5,7 @@
  * this module dependency-free: the signed runtime uses its generated copy before
  * encrypting prose. Preparation never publishes, applies or dismisses a card.
  */
-export const TASK_REVIEW_COMPLETION_REF_PATTERN = /^tr1_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+export const TASK_REVIEW_COMPLETION_REF_PATTERN = /^tr[12]_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 export const TASK_REVIEW_COMPLETION_KINDS = ["comment", "checklist", "status", "control"];
 /** Native and local renderers receive companions only from fresh server reads.
  * Carry the existing start draft into this single App result; do not translate

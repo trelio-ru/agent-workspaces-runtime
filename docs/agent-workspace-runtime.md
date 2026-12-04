@@ -2733,6 +2733,9 @@ fields и сохраняет exact target; ручные `expected*` поля в�
 `proposals/preparation` с `{kind,target,preparationRef}` на выбранном data plane.
 Из ответа берутся только state revision, comment basis hash либо current status
 ID. Content, target, reasons и authority flags из ответа не подставляются.
+При заголовке `x-trelio-proposal-review-selection: 1` новая ссылка `pr2_`
+добавляет только выбранные ID или код статуса. Ссылка `pr1_` сохраняет прежний
+запрос, в том числе к backend без поддержки selection.
 Обычный save затем сохраняет свои validation/ACL/CAS и human decision boundary.
 
 Header `x-trelio-proposal-preparation: 1` объявляет только поддержку этого
@@ -2741,8 +2744,8 @@ optional контракта для context/native action. Старый backend �
 не выдаёт ref старому host. Дополнительной версии minimum/plugin ABI нет.
 
 Ref привязана backend-ом к user/source OAuth grant, kind и canonical task/Run
-context. Срок 15 минут абсолютный, process-local store bounded: 2048 записей,
-64 на user/grant. Потеря после restart/eviction/другого worker либо изменение
+context. Свежее чтение продлевает срок идентичной ссылки на 15 минут. Process-local
+store bounded: 2048 записей, 64 на user/grant. Потеря после restart/eviction/другого worker либо изменение
 снимка возвращает `PROPOSAL_PREPARATION_STALE`. Host сохраняет ошибку, не
 подставляет актуальные revisions и не повторяет save; агент должен перечитать
 и оценить context. Неверный/mixed input – `PROPOSAL_PREPARATION_INVALID`.
@@ -4052,10 +4055,13 @@ runtime сохраняет прежний flow и получает явный о
 предложения. Оценка доказательств, публичной дельты и готовности всей задачи
 остаётся модели, поскольку её нельзя вывести из технических permissions.
 
-До любого encrypt/upload `prepareLocalTaskReviewCompletions` отправляет только
-`completionRefs` на server-selected `/proposals/completion`. Backend повторяет
-source-grant/runtime policy/company/task/Run ACL и full-review freshness, расходует
-планы и отдаёт descriptors. Optional saved-start projection сохраняет
+До любого encrypt/upload `prepareLocalTaskReviewCompletions` отправляет
+`completionRefs` на server-selected `/proposals/completion`. Для `tr2_` запрос
+также несёт структурный выбор вида, ID и кода статуса. Сервер расходует планы
+и возвращает descriptors и устаревшие виды. Для недоступной ссылки сервер
+возвращает только её и виды устаревших карточек. Локальный bundle сохраняет
+остальные карточки и показывает stale на исходном месте. `tr1_` сохраняет
+исходный формат и проверку всей выборки. Optional saved-start projection сохраняет
 исходные protected markers и гидратируется локально перед presentation. Тексты/причины/пути остаются в local RAM.
 Ответ связывается с exact refs, компанией и разными задачами; assembler переносит
 только allowlisted target/CAS fields, валидирует все decisions до первой записи

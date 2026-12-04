@@ -9,7 +9,7 @@ import {
   MIRROR_SCHEMA_VERSION, pruneMirrorSchema, withCompanyMirrorRetentionLock as withMirrorRetentionLock,
   withMirrorRetentionLock as withLegacyMirrorRetentionLock, withCompanyMirrorWriterLock,
 } from "./trelio-mirror-retention.mjs";
-import { appendAutomaticWorkStartCards, assembleTaskReviewCompletion, TASK_REVIEW_COMPLETION_REF_PATTERN, TaskReviewCompletionError } from "./trelio-task-review-completion.mjs";
+import { appendAutomaticWorkStartCards, assembleTaskReviewCompletion, TASK_REVIEW_COMPLETION_KINDS, TASK_REVIEW_COMPLETION_REF_PATTERN, TaskReviewCompletionError } from "./trelio-task-review-completion.mjs";
 import { createWorkspaceTextChunkSearchPlan } from "./trelio-workspace-text-chunks.mjs";
 import { buildLocalTaskReadToolResult, buildMcpTaskBatchContinuation, buildMcpWorkspaceFilePage,
   fitsMcpTaskReadResult, isMcpWorkspaceFilesPage, selectMcpTaskReadBatch } from "./trelio-task-read-budget.mjs";
@@ -7821,7 +7821,7 @@ const postProposalRequest = async ({
   `/api/agent-workspaces/company-context/${encodeURIComponent(companySlug)}/proposals/${endpoint}`,
   {
     method: "POST",
-    headers: { "content-type": "application/json", "x-trelio-proposal-preparation": "1", "x-trelio-task-review-completion": "1", "x-trelio-work-start-presentation": "1" },
+    headers: { "content-type": "application/json", "x-trelio-proposal-preparation": "1", "x-trelio-task-review-completion": "1", "x-trelio-proposal-review-selection": "1", "x-trelio-work-start-presentation": "1" },
     body: JSON.stringify(body),
     signal,
   },
@@ -8178,8 +8178,9 @@ export const prepareLocalProposalBundle = async ({
   canonicalizeTarget,
   saveProposal,
   automaticStarts = [],
+  staleCards = [],
 }) => {
-  const blocks = normalizeProposalBundleBlocks(companySlug, rawBlocks);
+  const blocks = staleCards.length && !rawBlocks.length ? [] : normalizeProposalBundleBlocks(companySlug, rawBlocks);
   const preparedBlocks = [];
   const seenTargets = new Set();
   let proposalOrdinal = 0;
@@ -8235,6 +8236,18 @@ export const prepareLocalProposalBundle = async ({
     }
   }
 
+  // Stale outcomes are produced only by the verified completion response.
+  // They occupy their reviewed positions without encrypting or saving a draft.
+  for (const { index, type } of staleCards) {
+    preparedBlocks.splice(index, 0, { type, status: "error", error: {
+      code: "TASK_REVIEW_COMPLETION_STALE",
+      message: "The reviewed card changed. Read its exact context again before preparing it.",
+    } });
+  }
+  if (staleCards.length) {
+    preparedBlocks.forEach((card, index) => { card.itemId = "proposal-" + (index + 1); });
+  }
+
   return {
     schemaVersion: 1,
     provider: "local_company_context",
@@ -8247,10 +8260,12 @@ export const prepareLocalProposalBundle = async ({
 };
 
 /** All semantic decisions stay in local memory. The read-only server request
- * carries only opaque refs; returned descriptors are bound to the selected
+ * carries opaque refs and structural selectors. Returned descriptors are bound to the selected
  * company, and every decision is validated before the first encrypted upload.
  * A lost preparation response consumes the plan and is never blindly retried. */
-export const prepareLocalTaskReviewCompletions = async ({ companySlug, payload, resolve, onAutomaticStart = () => {} }) => {
+export const prepareLocalTaskReviewCompletions = async ({
+  companySlug, payload, resolve, onAutomaticStart = () => {}, onStaleCard = () => {},
+}) => {
   if (!Array.isArray(payload?.completions) || !payload.completions.length || payload.completions.length > 5
     || Object.keys(payload).some((key) => key !== "completions")) {
     throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Use completions without blocks or other bundle fields.");
@@ -8264,19 +8279,64 @@ export const prepareLocalTaskReviewCompletions = async ({ companySlug, payload, 
     return entry.completionRef;
   });
   if (new Set(refs).size !== refs.length) throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Duplicate completion reference.");
-  const response = await resolve({ completionRefs: refs });
+  const selectedIds = (items, field) => {
+    if (!Array.isArray(items) || items.some((item) => typeof item?.[field] !== "string")) {
+      throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Invalid structural selection.");
+    }
+    return items.map((item) => item[field]);
+  };
+  // Only opaque IDs and the structural status code travel to the server.
+  // A v1 reference still uses its original request against an older backend.
+  const selections = refs.some((ref) => ref.startsWith("tr2_"))
+    ? payload.completions.map(({ decisions }) => ({
+      ...(decisions?.comment ? { comment: true } : {}),
+      ...(decisions?.checklist ? { checklist: selectedIds(decisions.checklist.changes, "itemId") } : {}),
+      ...(decisions?.status && typeof decisions.status.targetStatusCode === "string" ? { status: decisions.status.targetStatusCode } : {}),
+      ...(decisions?.control ? { control: selectedIds(decisions.control.controls, "controlId") } : {}),
+    })) : undefined;
+  const response = await resolve({ completionRefs: refs, ...(selections ? { selections } : {}) });
   if (response?.schemaVersion !== 1 || !Array.isArray(response.descriptors) || response.descriptors.length !== refs.length) {
     throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Invalid completion descriptors.");
   }
   const seen = new Set();
+  const types = { comment: "commentProposal", checklist: "checklistProposal",
+    status: "statusProposal", control: "controlClearProposal" };
+  let ordinal = 0;
   const blocks = response.descriptors.flatMap((entry, index) => {
-    if (entry?.completionRef !== refs[index] || entry?.companySlug !== companySlug || seen.has(entry.taskId)) {
+    if (entry?.completionRef !== refs[index] || entry?.companySlug !== companySlug) {
       throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Completion descriptor target mismatch.");
     }
-    seen.add(entry.taskId);
-    const { completionRef: _ref, ...descriptor } = entry;
+    const { completionRef: _ref, staleKinds = [], ...descriptor } = entry;
+    const decisions = payload.completions[index].decisions;
+    if (!Array.isArray(staleKinds) || staleKinds.some((kind) =>
+      !refs[index].startsWith("tr2_") || !TASK_REVIEW_COMPLETION_KINDS.includes(kind) || !decisions?.[kind])) {
+      throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Invalid completion card outcome.");
+    }
+    // An expired or already used reference has no task binding on the server.
+    // It may produce only stale outcomes for all requested cards, never a save.
+    if (descriptor.taskId === undefined) {
+      const requested = TASK_REVIEW_COMPLETION_KINDS.filter((kind) => decisions?.[kind]);
+      if (!requested.length || requested.some((kind) => !staleKinds.includes(kind))) {
+        throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "An unbound review cannot prepare any card.");
+      }
+      for (const kind of requested) onStaleCard({ index: ordinal++, type: types[kind] });
+      return [];
+    }
+    if (seen.has(descriptor.taskId)) {
+      throw new TrelioLocalContextError("TASK_REVIEW_COMPLETION_INVALID", "Completion descriptor target mismatch.");
+    }
+    seen.add(descriptor.taskId);
+    const selected = { ...decisions };
+    for (const kind of TASK_REVIEW_COMPLETION_KINDS) {
+      if (!decisions?.[kind]) continue;
+      if (staleKinds.includes(kind)) {
+        onStaleCard({ index: ordinal, type: types[kind] });
+        selected[kind] = null;
+      }
+      ordinal++;
+    }
     try {
-      return assembleTaskReviewCompletion(descriptor, payload.completions[index].decisions);
+      return assembleTaskReviewCompletion(descriptor, selected);
     } catch (error) {
       // Preserve the exact recovery code at the MCP boundary without allowing
       // arbitrary foreign errors to opt into the host-owned error serializer.
@@ -8305,13 +8365,19 @@ export const prepareLocalTaskReviewCompletions = async ({ companySlug, payload, 
 export const resolveLocalProposalPreparation = async ({ kind, target, payload, resolve }) => {
   if (payload?.preparationRef === undefined) return payload;
   if (typeof payload.preparationRef !== "string"
-    || !/^pr1_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(payload.preparationRef)
+    || !/^pr[12]_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(payload.preparationRef)
     || ["expectedStateRevision", "expectedStatusId", "expectedPublicCommentsSnapshotHash"]
       .some((field) => payload[field] !== undefined)) {
     throw new TrelioLocalContextError("PROPOSAL_PREPARATION_INVALID",
       "Use preparationRef without manual snapshot fields.");
   }
-  const snapshot = await resolve({ kind, target, preparationRef: payload.preparationRef });
+  const selected = payload.preparationRef.startsWith("pr2_")
+    ? kind === "status" ? [payload.targetStatusCode]
+      : kind === "checklist" ? (payload.changes ?? []).map((item) => item.itemId)
+        : kind === "control_clear" ? (payload.controls ?? []).map((item) => item.controlId) : []
+    : undefined;
+  const snapshot = await resolve({ kind, target, preparationRef: payload.preparationRef,
+    ...(selected ? { selected } : {}) });
   const fields = {
     expectedStateRevision: normalizeInteger(snapshot?.expectedStateRevision, "preparation.expectedStateRevision", 0),
   };
@@ -9765,20 +9831,22 @@ export const handleTrelioLocalProposalOperation = async (
     }
     let ready = null;
     const rawAutomaticStarts = [];
+    const staleCards = [];
     const rawBlocks = rawPayload.completions === undefined ? rawPayload.blocks
       : await prepareLocalTaskReviewCompletions({ companySlug, payload: rawPayload,
         onAutomaticStart: (start) => rawAutomaticStarts.push(start),
+        onStaleCard: (card) => staleCards.push(card),
         resolve: (body) => postProposalRequest({ origin: provider.requestOrigin, token: provider.token,
           companySlug, endpoint: "completion", body, signal }) });
     const automaticStarts = await Promise.all(rawAutomaticStarts.map((value) => hydrateAgentCompanyEncryptedJson({
       value, origin: provider.requestOrigin, token: provider.token, companyEncryption: provider.companyEncryption, signal,
     })));
-    if (!rawBlocks.length && automaticStarts.length) {
+    if (!rawBlocks?.length && automaticStarts.length && !staleCards.length) {
       return { schemaVersion: 1, provider: "local_company_context", proposalBundle: {
         schemaVersion: 1, kind: "taskProposalBlocks", blocks: appendAutomaticWorkStartCards([], [], automaticStarts),
       } };
     }
-    if (rawPayload.completions !== undefined && rawBlocks.length === 0) {
+    if (rawPayload.completions !== undefined && rawBlocks.length === 0 && !staleCards.length) {
       return { schemaVersion: 1, provider: "local_company_context", proposalBundle: {
         schemaVersion: 1, kind: "taskProposalBlocks", blocks: [{ type: "text",
           markdown: "No proposals selected. Existing drafts and task state are unchanged." }],
@@ -9788,6 +9856,7 @@ export const handleTrelioLocalProposalOperation = async (
       companySlug,
       rawBlocks,
       automaticStarts,
+      staleCards,
       canonicalizeTarget: target => canonicalizeLocalProposalTarget(target, async () => {
         // Only actual historical aliases share one mirror in this bundle.
         ready ??= await getReadyMirror({ origin, companySlug, signal });
@@ -10500,7 +10569,7 @@ const executeTrelioLocalActionOperation = async (
       `/api/agent-workspaces/company-context/${encodeURIComponent(companySlug)}/actions/execute`,
       {
         method: "POST",
-        headers: { "content-type": "application/json", "x-trelio-proposal-preparation": "1", "x-trelio-task-review-completion": "1", "x-trelio-work-start-presentation": "1" },
+        headers: { "content-type": "application/json", "x-trelio-proposal-preparation": "1", "x-trelio-task-review-completion": "1", "x-trelio-proposal-review-selection": "1", "x-trelio-work-start-presentation": "1" },
         body: JSON.stringify({
           nativeTool,
           arguments: protectedRequest.value,

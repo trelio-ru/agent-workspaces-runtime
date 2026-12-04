@@ -5691,6 +5691,53 @@ test("completion preparation sends only refs, keeps decisions local and supplies
     payload: { completions: [{ completionRef, decisions: { ...decisions, comment: null } }] } }), []);
 });
 
+test("selection-aware encrypted review saves only fresh cards and keeps their original order", async () => {
+  const completionRef = "tr2_" + crypto.randomUUID();
+  const consumedRef = "tr2_" + crypto.randomUUID();
+  const control = crypto.randomUUID();
+  const target = { companySlug: "acme", projectSlug: "mobile", taskNumber: 7 };
+  const staleCards = [];
+  const rawBlocks = await prepareLocalTaskReviewCompletions({ companySlug: "acme",
+    payload: { completions: [{ completionRef: consumedRef, decisions: {
+      comment: null, checklist: null, status: { targetStatusCode: "review", reason: "PRIVATE_REASON" }, control: null,
+    } }, { completionRef, decisions: {
+      comment: { proposalText: "LOCAL_PRIVATE_RESULT" }, checklist: null, status: null,
+      control: { controls: [{ controlId: control, reason: "PRIVATE_REASON" }] },
+    } }] },
+    resolve: async (body) => {
+      assert.deepEqual(body, { completionRefs: [consumedRef, completionRef], selections: [{ status: "review" }, { comment: true, control: [control] }] });
+      return { schemaVersion: 1, descriptors: [{ completionRef: consumedRef, companySlug: "acme", staleKinds: ["status"] },
+        { schemaVersion: 1, completionRef, companySlug: "acme", taskId: "task",
+        target, staleKinds: ["control"],
+        cards: { comment: { expectedStateRevision: 1, expectedPublicCommentsSnapshotHash: "a".repeat(64) } },
+        candidates: { checklist: [], status: [], control: [] } }] };
+    },
+    onStaleCard: (card) => staleCards.push(card),
+  });
+  const result = await prepareLocalProposalBundle({ companySlug: "acme", rawBlocks, staleCards,
+    canonicalizeTarget: async (scope) => scope,
+    saveProposal: async ({ kind, rawPayload }) => {
+      assert.equal(kind, "comment");
+      assert.equal(rawPayload.proposalText, "LOCAL_PRIVATE_RESULT");
+      return { task: { id: "task" } };
+    },
+  });
+  assert.deepEqual(result.proposalBundle.blocks.map(({ type, status, itemId }) => [type, status, itemId]),
+    [["statusProposal", "error", "proposal-1"], ["commentProposal", "ready", "proposal-2"],
+      ["controlClearProposal", "error", "proposal-3"]]);
+  assert.equal(result.proposalBundle.blocks[0].error.code, "TASK_REVIEW_COMPLETION_STALE");
+  assert.equal(result.proposalBundle.blocks[2].error.code, "TASK_REVIEW_COMPLETION_STALE");
+
+  const preparationRef = "pr2_" + crypto.randomUUID();
+  await resolveLocalProposalPreparation({ kind: "control_clear", target,
+    payload: { preparationRef, controls: [{ controlId: control, reason: "PRIVATE_REASON" }] },
+    resolve: async (body) => {
+      assert.deepEqual(body, { kind: "control_clear", target, preparationRef, selected: [control] });
+      return { expectedStateRevision: 2 };
+    },
+  });
+});
+
 test("completion rejects mixed input, wrong company, duplicate tasks and late invalid decisions before upload", async () => {
   const first = `tr1_${crypto.randomUUID()}`;
   const second = `tr1_${crypto.randomUUID()}`;
