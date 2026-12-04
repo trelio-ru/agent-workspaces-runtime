@@ -6630,6 +6630,7 @@ test("Codex installation checks the loaded transport before starter onboarding",
 
   const manifest = JSON.parse(await readFile(path.join(pluginDirectory, ".codex-plugin", "plugin.json"), "utf8"));
   const mcpRuntime = Object.hasOwn(manifest.mcpServers, "trelio-runtime");
+  const legacyInstallCommand = "codex plugin add trelio-agent-workspaces@trelio-plugins";
   for (const instructionPath of instructionPaths) {
     const instructions = await readFile(instructionPath, "utf8");
     // Hosted CI checks the current plugin source, while the shipped shell
@@ -6638,23 +6639,25 @@ test("Codex installation checks the loaded transport before starter onboarding",
     const directSetup = instructions.includes("#codex-standalone-mcp");
     const installIndex = instructions.indexOf(directSetup
       ? "«Подключить Codex»"
-      : "codex plugin add trelio-agent-workspaces@trelio-plugins");
+      : legacyInstallCommand);
     const liveProbeIndex = instructions.indexOf("get_agent_instructions");
     const starterIndex = instructions.search(/starter prompt|готовый запрос/u);
 
-    assert.ok(installIndex >= 0, `${instructionPath} must include plugin installation`);
+    assert.ok(installIndex >= 0, `${instructionPath} must include the supported setup entry point`);
     assert.ok(
       liveProbeIndex > installIndex,
-      `${instructionPath} must describe the live hook probe after plugin installation`,
+      `${instructionPath} must describe the protected read after setup`,
     );
     assert.ok(
       starterIndex > liveProbeIndex,
-      `${instructionPath} must describe the live hook probe before the starter prompt`,
+      `${instructionPath} must describe the protected read before the starter prompt`,
     );
     if (directSetup) {
       const installerIndex = instructions.indexOf("#codex-standalone-mcp", installIndex);
       assert.ok(installerIndex > installIndex && installerIndex < liveProbeIndex);
       assert.match(instructions.slice(installerIndex, liveProbeIndex), /OAuth|trelio_connect/u);
+      assert.ok(!instructions.slice(installIndex, liveProbeIndex).includes(legacyInstallCommand),
+        `${instructionPath} must keep plugin installation out of direct MCP setup`);
     } else if (mcpRuntime) {
       const connectIndex = instructions.indexOf("trelio_connect", installIndex);
       assert.ok(connectIndex > installIndex && connectIndex < liveProbeIndex);
@@ -6891,7 +6894,10 @@ test("workspace setup keeps initial OAuth in one browser flow and retries the cu
     assert.match(workspaceSkill, /прямого MCP проверь доступность `trelio-runtime` в текущем чате/u);
     assert.match(workspaceSkill, /подтверждённом запросе OAuth используй `trelio_connect`/u);
     assert.match(workspaceSkill, /Если\s+подключение ещё не настроено, открой «Работа с агентом» → «Подключить Codex»/u);
-    assert.match(workspaceSkill, /окно OAuth ещё не открыто, выполни\s+`codex mcp login trelio` один раз/u);
+    // CLI login belongs to the confirmed legacy server. Direct MCP uses trelio_connect.
+    assert.match(workspaceSkill, /Прежняя схема с удалённым `trelio` и локальным `trelio-remote-skills`\s+проверяется через `codex mcp list --json`/u);
+    assert.match(workspaceSkill, /Если именно этот удалённый\s+сервер требует входа и окно OAuth ещё не открыто, выполни\s+`codex mcp login trelio` один раз/u);
+    assert.doesNotMatch(workspaceSkill, /codex plugin add trelio-agent-workspaces@trelio-plugins/u);
     assert.match(workspaceSkill, /В любом маршруте дождись открытого окна OAuth/u);
     assert.match(workspaceSkill, /Ввод credentials\s+остаётся за пользователем/u);
   } else {
@@ -6927,9 +6933,13 @@ test("workspace recovery installs missing Git through the native macOS or Window
 test("workspace OAuth recovery distinguishes configured OAuth from a missing process bearer", async () => {
   const workspaceSkill = await readSkillBundle("trelio-workspace-worker");
 
-  assert.match(workspaceSkill, /`auth_status: "o_auth"` описывает\s+(?:только настроенную )?схему\s+авторизации/u);
-  assert.match(workspaceSkill,
-    /HTTP 401 или required\/missing-bearer|после\s+завершённого OAuth этот повтор снова сообщает об отсутствии bearer/u);
+  if (workspaceSkill.includes("#codex-standalone-mcp")) {
+    assert.match(workspaceSkill, /`auth_status: "o_auth"` описывает схему\s+авторизации, а фактическую передачу credentials подтверждает защищённое\s+чтение/u);
+    assert.match(workspaceSkill, /после\s+завершённого OAuth этот повтор снова сообщает об отсутствии bearer/u);
+  } else {
+    assert.match(workspaceSkill, /`auth_status: "o_auth"` описывает\s+только настроенную схему авторизации/u);
+    assert.match(workspaceSkill, /HTTP 401 или required\/missing-bearer/u);
+  }
   assert.match(workspaceSkill, /не\s+запускай `codex mcp login trelio` ещё раз/u);
   assert.match(workspaceSkill, /не исправляет передачу bearer уже открытым процессом/u);
   assert.match(workspaceSkill, /Используй новую\s+задачу\/процесс с сохранением завершённой авторизации/u);
