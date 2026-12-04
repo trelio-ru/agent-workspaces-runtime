@@ -202,6 +202,9 @@ export function planMainChecks(paths, {before, after}) {
     if (file === 'package.json' || file === 'package-lock.json') {
       dependencies = true;
       select('tests/context-budget.test.mjs', `dependency:${file}`);
+      // The lock supplies the offline company-encryption module in the signed
+      // host package as well as ordinary test-only tooling.
+      select(signedChainSuite, `bundled-dependency:${file}`);
       // The package also defines the guarded commands. Only script changes
       // require Git transport fixtures; a tokenizer lock update does not.
       if (file === 'package.json' && JSON.stringify(JSON.parse(before.get(file) ?? '{}').scripts)

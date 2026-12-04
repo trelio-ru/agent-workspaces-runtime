@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildAgentSkillPackage } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { bundleHostRuntimeCrypto } from "./bundle-host-runtime-crypto.mjs";
 import { validateWindowsPrivateWorker } from "./validate-windows-private-worker.mjs";
 import {
   hostRuntimeScripts, includesHostRuntimeScript, nativeSourceDirectories, visualDependencyFiles, windowsWorkerFiles,
@@ -62,6 +63,11 @@ const copyRuntimeSource = async (stagingDirectory) => {
   }
 
   for (const entry of entries) {
+    if (entry.name === "trelio-company-encryption-v2.mjs") continue;
+    if (entry.name === "trelio-company-encryption.mjs") {
+      await fs.writeFile(path.join(targetScripts, entry.name), await bundleHostRuntimeCrypto());
+      continue;
+    }
     if (entry.isFile() && includesHostRuntimeScript(entry.name)) {
       await fs.copyFile(
         path.join(SCRIPT_SOURCE, entry.name),

@@ -13,6 +13,7 @@ export const includesHostRuntimeScript = name => !name.includes('/') && name !==
   && (name.endsWith('.mjs') || name === 'trelio-agent-diagnostics-contract.json');
 
 export const isHostRuntimePackageInput = file => {
+  if (file === 'package.json' || file === 'package-lock.json') return true;
   if (!file.startsWith(hostRuntimeScripts + '/')) return false;
   const name = file.slice(hostRuntimeScripts.length + 1);
   return includesHostRuntimeScript(name)

@@ -646,6 +646,7 @@ const publishMirrorGeneration = async ({
     payload,
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -931,13 +932,14 @@ const protectProposalValues = async ({ companyEncryption, values, source }) => {
   const entityId = crypto.randomUUID();
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       version: 1,
       source,
       values,
     },
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -2073,13 +2075,14 @@ const buildLocalActionEncryptedPayload = async ({
 }) => {
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       version: 1,
       source,
       values,
     },
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -2126,7 +2129,7 @@ const resolveLocalActionRegistryDocument = (mirror, rawArguments) => {
 };
 
 const deriveLocalRegistryRowEntityId = (companyEncryption, registryId, rowKey) => {
-  const privateScalar = String(companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.d || "");
+  const privateScalar = String(companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.d ?? companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.priv ?? "");
   if (!privateScalar || !UUID_PATTERN.test(String(registryId || ""))) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_REGISTRY_CONTEXT_INVALID",
@@ -2149,7 +2152,7 @@ const deriveLocalRegistryRowEntityId = (companyEncryption, registryId, rowKey) =
 };
 
 const deriveLocalActionEntityId = (companyEncryption, namespace) => {
-  const privateScalar = String(companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.d || "");
+  const privateScalar = String(companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.d ?? companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.priv ?? "");
   if (!privateScalar) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_ENCRYPTION_CONTEXT_INVALID",
@@ -2866,6 +2869,7 @@ const protectLocalActionUpload = async ({
       destinationPath,
       scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
       aad: {
+        suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
         companyId: companyEncryption.runtime.company.id,
         scopeId: companyEncryption.runtime.scope.id,
         scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -2995,7 +2999,7 @@ export const buildLocalTaskAttachmentStreamRequest = async ({
     original_name: originalName,
     mime_type: mimeType,
   };
-  const privateScalar = String(companyEncryption.scopePrivateEncryptionKey?.privateJwk?.d || "");
+  const privateScalar = String(companyEncryption.scopePrivateEncryptionKey?.privateJwk?.d ?? companyEncryption.scopePrivateEncryptionKey?.privateJwk?.priv ?? "");
   if (!privateScalar) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_ENCRYPTION_CONTEXT_INVALID",
@@ -3025,6 +3029,7 @@ export const buildLocalTaskAttachmentStreamRequest = async ({
     destinationPath: encryptedFilePath,
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,

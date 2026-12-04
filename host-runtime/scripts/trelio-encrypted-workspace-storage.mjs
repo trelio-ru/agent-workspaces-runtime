@@ -22,7 +22,7 @@ const ensure = (condition, message) => { if (!condition) throw new Error(message
 // These clear records must stay byte-identical to the backend protocol. In
 // particular, paths/MIME/plaintext digests must never be spread into them.
 export const buildEncryptedWorkspaceUploadRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE, purpose: "agent-workspace-encrypted-upload",
+  suite: input.suite ?? COMPANY_ENCRYPTION_SUITE, purpose: "agent-workspace-encrypted-upload",
   companyId: input.companyId, workspaceId: input.workspaceId, runId: input.runId,
   uploadId: input.uploadId, kind: input.kind, scopeId: input.scopeId, scopeEpoch: input.scopeEpoch,
   writerDeviceId: input.writerDeviceId, fencingToken: input.fencingToken,
@@ -31,7 +31,7 @@ export const buildEncryptedWorkspaceUploadRecord = (input) => ({
 });
 
 export const buildEncryptedWorkspaceProjectionRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE, purpose: "agent-workspace-browser-projection-v2",
+  suite: input.suite ?? COMPANY_ENCRYPTION_SUITE, purpose: "agent-workspace-browser-projection-v2",
   companyId: input.companyId, workspaceId: input.workspaceId, runId: input.runId,
   projectionId: input.projectionId, baseHead: input.baseHead, workspaceHead: input.workspaceHead,
   scopeId: input.scopeId, scopeEpoch: input.scopeEpoch, writerDeviceId: input.writerDeviceId,
@@ -197,7 +197,7 @@ export const prepareCachedEncryptedWorkspaceFile = async ({
   const sourceStat = await fs.stat(sourcePath);
   const encrypted = await encryptFileToCompanyContainer({ sourcePath, destinationPath: encryptedPath,
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
-    aad: { companyId: companyEncryption.runtime.company.id, scopeId: companyEncryption.runtime.scope.id,
+    aad: { suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE, companyId: companyEncryption.runtime.company.id, scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
       entityType: kind === "revision" ? "agent_workspace_revision"
         : kind === "manifest" ? "agent_workspace_browser_manifest" : "agent_workspace_browser_file",
@@ -207,6 +207,7 @@ export const prepareCachedEncryptedWorkspaceFile = async ({
     signingPrivateKey: companyEncryption.device.privateKeys.signingPrivateKey,
   });
   const descriptor = { schemaVersion: 1, cacheKey, uploadId, kind,
+    suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
     companyId: companyEncryption.runtime.company.id, workspaceId: metadata.workspaceId, runId: metadata.runId,
     scopeId: companyEncryption.runtime.scope.id, scopeEpoch: companyEncryption.runtime.scope.epoch,
     writerDeviceId: companyEncryption.runtime.device.id, fencingToken: Number(metadata.fencingToken),

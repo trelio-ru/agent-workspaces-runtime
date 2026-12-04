@@ -1380,6 +1380,9 @@ publication tooling также остаются вне этого публичн
   and the fixed observer's self-contained script; see the runtime Unicode contract.
   Проверяй native/local parity, большие файлы, границы UTF-8/слов,
   crypto binding и очистку staging по [контракту](docs/agent-workspace-runtime.md).
+  Company E2EE suite comes from the native runtime. Preserve v1 bytes and keep
+  v2 ML-KEM/ML-DSA dependencies pinned and bundled into the signed host. The
+  encryption suite is independent of the Workspace storage protocol version.
   Modern projection reads use at most four <=1-MiB files; large streams remain
   exclusive/serial, and all started workers settle before mirror lock release.
   Chunk/batch bounds не являются лимитом полного индексируемого текста.
@@ -2260,6 +2263,8 @@ Exact legacy template bytes для распознавания при мигра�
   The local gate exercises the actual signed hook chain on each addition or
   removal in the builder's shared source layout. Keep the 100-file bound and
   the behavior/consumer checks independent.
+  Isolated subprocess fixtures use the same bundled company codec as the
+  signed package. Developer npm dependencies stay in the checkout.
 - Search pacing parity executes the actual provider controllers from one immutable public revision; all CI lanes pin that same source, and controller names follow its declared API. Never skip parity or copy snippets after provider drift.
 - `git:integrate` сам находит соседний plugin checkout от канонического main.
   Для отдельной ветки или прямого запуска проверок из task worktree передавай

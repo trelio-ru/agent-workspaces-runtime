@@ -116,7 +116,7 @@ export const normalizeGeneratedAgentSecretInput = (input) => {
 
 const buildGenerationKey = ({ context, companyEncryption, token }) => {
   const key = context.storageMode === "company_e2ee"
-    ? Buffer.from(companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.d || "", "base64url")
+    ? Buffer.from(companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.d ?? companyEncryption?.scopePrivateEncryptionKey?.privateJwk?.priv ?? "", "base64url")
     : Buffer.from(token || "", "utf8");
   if (!key.length) invalid();
   return key;
@@ -436,7 +436,9 @@ export const handleAssistantNewSecretCreation = async ({origin,input,scope,token
     ||context.metadata.name!==(personal?'Personal secret':'Company secret')||personal&&context.secretId!==input.clientRequestId||typeof withGenerationKey!=='function')invalid();
   await onContext(context);
   const endpoint=`/api/agent-secrets/secrets/${context.secretId}/value-from-bridge`;
-  const post=async body=>(await sendRequest(origin,token,endpoint,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)})).json();
+  const headers = { 'content-type': 'application/json' };
+  if (companyEncryption?.runtime?.suite) headers['x-trelio-e2ee'] = companyEncryption.runtime.suite;
+  const post=async body=>(await sendRequest(origin,token,endpoint,{method:'PUT',headers,body:JSON.stringify(body)})).json();
   const newSecret={...context.metadata,scopeType:'task',scopeId:scope.taskId};
   const save=async(values,key)=>{
     if(personal){

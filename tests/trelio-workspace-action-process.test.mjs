@@ -3,9 +3,10 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { bundleHostRuntimeCrypto } from "../scripts/bundle-host-runtime-crypto.mjs";
 import { workspaceActionFailureCode } from "../host-runtime/scripts/trelio-local-context.mjs";
 import {
   bridgeHttpDiagnosticCode, buildBridgeHttpErrorFrame, parseBridgeHttpDiagnostic, projectRuntimeAdmissionFailure, runtimeAdmissionRecovery,
@@ -13,6 +14,8 @@ import {
 
 const execFileAsync = promisify(execFile);
 const scriptsDirectory = fileURLToPath(new URL("../host-runtime/scripts/", import.meta.url));
+let installedCrypto;
+before(async () => { installedCrypto = await bundleHostRuntimeCrypto(); });
 const origin = "https://example.test";
 const workspaceId = "33333333-3333-4333-8333-333333333333";
 const runId = "44444444-4444-4444-8444-444444444444";
@@ -198,7 +201,15 @@ const createFixture = async (t) => {
   const pluginDirectory = path.join(root, "loaded plugin");
   const hostDirectory = path.join(root, "host");
   const workspaceDirectory = path.join(root, "task workspace");
-  await fs.cp(scriptsDirectory, path.join(pluginDirectory, "scripts"), { recursive: true });
+  const installedScripts = path.join(pluginDirectory, "scripts");
+  // The subprocess loads the deployed layout from a temporary directory
+  // outside the checkout. Use the same offline codec as the signed package
+  // so the fixture cannot accidentally resolve developer node_modules.
+  await fs.cp(scriptsDirectory, installedScripts, {
+    recursive: true,
+    filter: source => !["trelio-company-encryption.mjs", "trelio-company-encryption-v2.mjs"].includes(path.basename(source)),
+  });
+  await fs.writeFile(path.join(installedScripts, "trelio-company-encryption.mjs"), installedCrypto);
   await fs.mkdir(hostDirectory);
   await fs.mkdir(workspaceDirectory);
   const hostPath = path.join(root, "host.mjs");

@@ -3422,13 +3422,14 @@ const encryptPublicationPayload = async ({
 }) => {
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       version: 1,
       source,
       values,
     },
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -3470,6 +3471,7 @@ const encryptRuntimePackage = async ({
       destinationPath,
       scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
       aad: {
+        suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
         companyId: companyEncryption.runtime.company.id,
         scopeId: companyEncryption.runtime.scope.id,
         scopeEpoch: companyEncryption.runtime.scope.epoch,

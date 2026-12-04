@@ -19,7 +19,23 @@ import {
 import { open as openFile, rm, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 
+import {
+  COMPANY_ENCRYPTION_PQ_SUITE, companyEncryptionPqHpke, generateCompanyPqEncryptionKeys,
+  generateCompanyPqSigningKeys, importCompanyPqEncryptionKey, importCompanyPqSigningKey,
+  normalizeCompanyPqPublicKey, signCompanyPqRecord, verifyCompanyPqRecord,
+} from "./trelio-company-encryption-v2.mjs";
+
 export const COMPANY_ENCRYPTION_SUITE = "trelio-e2ee-v1";
+export { COMPANY_ENCRYPTION_PQ_SUITE };
+export const requireCompanyEncryptionSuite = (suite = COMPANY_ENCRYPTION_SUITE) => {
+  if (suite !== COMPANY_ENCRYPTION_SUITE && suite !== COMPANY_ENCRYPTION_PQ_SUITE) {
+    throw new Error("Company encryption suite is unsupported.");
+  }
+  return suite;
+};
+const normalizeCompanyPublicKey = (key, purpose, suite) => suite === COMPANY_ENCRYPTION_PQ_SUITE
+  ? normalizeCompanyPqPublicKey(key, purpose) : normalizePublicP256Jwk(key, purpose);
+
 export const COMPANY_ENCRYPTION_FILE_CHUNK_BYTES = 4 * 1024 * 1024;
 export const COMPANY_ENCRYPTED_FILE_MAGIC = Buffer.from("TRELIOE1", "ascii");
 
@@ -137,29 +153,29 @@ const publicJwkFromPrivate = (jwk, usage) => normalizePublicP256Jwk({
   y: jwk.y,
 }, usage);
 
-export const calculateKeyFingerprint = ({ publicEncryptionJwk, publicSigningJwk }) => (
+export const calculateKeyFingerprint = ({ publicEncryptionJwk, publicSigningJwk, suite = COMPANY_ENCRYPTION_SUITE }) => (
   createHash("sha256")
     .update(canonicalBytes({
-      suite: COMPANY_ENCRYPTION_SUITE,
-      publicEncryptionJwk: normalizePublicP256Jwk(publicEncryptionJwk, "encryption"),
-      publicSigningJwk: normalizePublicP256Jwk(publicSigningJwk, "signing"),
+      suite: requireCompanyEncryptionSuite(suite),
+      publicEncryptionJwk: normalizeCompanyPublicKey(publicEncryptionJwk, "encryption", suite),
+      publicSigningJwk: normalizeCompanyPublicKey(publicSigningJwk, "signing", suite),
     }))
     .digest("base64url")
 );
 
 export const buildAgentDeviceRegistrationRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE,
+  suite: requireCompanyEncryptionSuite(input.suite),
   purpose: "agent-device-registration",
   companyId: String(input.companyId),
   userId: String(input.userId),
   fingerprint: String(input.fingerprint),
-  publicEncryptionJwk: normalizePublicP256Jwk(input.publicEncryptionJwk, "encryption"),
-  publicSigningJwk: normalizePublicP256Jwk(input.publicSigningJwk, "signing"),
+  publicEncryptionJwk: normalizeCompanyPublicKey(input.publicEncryptionJwk, "encryption", input.suite),
+  publicSigningJwk: normalizeCompanyPublicKey(input.publicSigningJwk, "signing", input.suite),
 });
 
 /** Exact transport manifest verified by the Trelio backend before CAS. */
 export const buildEncryptedAgentWorkspaceRevisionRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE,
+  suite: requireCompanyEncryptionSuite(input.suite),
   purpose: "agent-workspace-revision",
   companyId: String(input.companyId),
   workspaceId: String(input.workspaceId),
@@ -188,7 +204,7 @@ export const buildEncryptedAgentWorkspaceRevisionRecord = (input) => ({
  * the server receives only the exact ciphertext-bound set and Run fence.
  */
 export const buildEncryptedAgentWorkspaceDerivedArtifactsRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE,
+  suite: requireCompanyEncryptionSuite(input.suite),
   purpose: "agent-workspace-derived-artifacts",
   companyId: String(input.companyId),
   workspaceId: String(input.workspaceId),
@@ -204,7 +220,7 @@ export const buildEncryptedAgentWorkspaceDerivedArtifactsRecord = (input) => ({
 
 /** Exact transport manifest for the browser-addressable encrypted file pack. */
 export const buildEncryptedAgentWorkspaceBrowserProjectionRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE,
+  suite: requireCompanyEncryptionSuite(input.suite),
   purpose: "agent-workspace-browser-projection",
   companyId: String(input.companyId),
   workspaceId: String(input.workspaceId),
@@ -227,7 +243,7 @@ export const buildEncryptedAgentWorkspaceBrowserProjectionRecord = (input) => ({
  * exact accepted head that the authorized bridge downloaded and opened.
  */
 export const buildEncryptedAgentWorkspaceBrowserProjectionMigrationRecord = (input) => ({
-  suite: COMPANY_ENCRYPTION_SUITE,
+  suite: requireCompanyEncryptionSuite(input.suite),
   purpose: "agent-workspace-browser-projection-migration",
   companyId: String(input.companyId),
   workspaceId: String(input.workspaceId),
@@ -244,6 +260,9 @@ export const buildEncryptedAgentWorkspaceBrowserProjectionMigrationRecord = (inp
 });
 
 export const signCompanyEncryptionRecord = async (signingPrivateKey, record) => {
+  if (requireCompanyEncryptionSuite(record?.suite) === COMPANY_ENCRYPTION_PQ_SUITE) {
+    return encodeBase64Url(signCompanyPqRecord(canonicalBytes(record), signingPrivateKey));
+  }
   const signature = await webcrypto.subtle.sign(
     { name: "ECDSA", hash: "SHA-256" },
     signingPrivateKey,
@@ -253,6 +272,9 @@ export const signCompanyEncryptionRecord = async (signingPrivateKey, record) => 
 };
 
 export const verifyCompanyEncryptionRecord = async (publicSigningJwk, record, signature) => {
+  if (requireCompanyEncryptionSuite(record?.suite) === COMPANY_ENCRYPTION_PQ_SUITE) {
+    return verifyCompanyPqRecord(canonicalBytes(record), decodeBase64Url(signature, "signature"), publicSigningJwk);
+  }
   const key = await webcrypto.subtle.importKey(
     "jwk",
     normalizePublicP256Jwk(publicSigningJwk, "signing"),
@@ -268,14 +290,20 @@ export const verifyCompanyEncryptionRecord = async (publicSigningJwk, record, si
   );
 };
 
-const importPrivateKeys = async (privateBundle) => {
+const importPrivateKeys = async (privateBundle, suite) => {
   if (
-    privateBundle?.suite !== COMPANY_ENCRYPTION_SUITE
+    privateBundle?.suite !== suite
     || privateBundle?.version !== 1
   ) {
     throw new Error("Agent encryption device has an unsupported private bundle.");
   }
 
+  if (requireCompanyEncryptionSuite(suite) === COMPANY_ENCRYPTION_PQ_SUITE) {
+    return {
+      encryptionPrivateKey: await importCompanyPqEncryptionKey(privateBundle.encryptionPrivateJwk, false),
+      signingPrivateKey: importCompanyPqSigningKey(privateBundle.signingPrivateJwk),
+    };
+  }
   const [encryptionPrivateKey, signingPrivateKey] = await Promise.all([
     webcrypto.subtle.importKey(
       "jwk",
@@ -295,7 +323,17 @@ const importPrivateKeys = async (privateBundle) => {
   return { encryptionPrivateKey, signingPrivateKey };
 };
 
-export const createAgentEncryptionDevice = async () => {
+export const createAgentEncryptionDevice = async (suite = COMPANY_ENCRYPTION_SUITE) => {
+  if (requireCompanyEncryptionSuite(suite) === COMPANY_ENCRYPTION_PQ_SUITE) {
+    const encryption = await generateCompanyPqEncryptionKeys();
+    const signing = generateCompanyPqSigningKeys();
+    const publicKeys = { publicEncryptionJwk: encryption.publicJwk, publicSigningJwk: signing.publicJwk };
+    return {
+      suite, ...publicKeys, fingerprint: calculateKeyFingerprint({ suite, ...publicKeys }),
+      privateBundle: { suite, version: 1, encryptionPrivateJwk: encryption.privateJwk, signingPrivateJwk: signing.privateJwk },
+      privateKeys: { encryptionPrivateKey: encryption.privateKey, signingPrivateKey: signing.privateKey },
+    };
+  }
   const [encryptionKeyPair, signingKeyPair] = await Promise.all([
     webcrypto.subtle.generateKey(
       { name: "ECDH", namedCurve: "P-256" },
@@ -381,7 +419,7 @@ export const wrapAndRememberAgentEncryptionDevice = async ({
     ["encrypt"],
   );
   const aad = {
-    suite: COMPANY_ENCRYPTION_SUITE,
+    suite: requireCompanyEncryptionSuite(device.suite),
     purpose: "agent-device-private-bundle",
     companyId: String(companyId),
     fingerprint: device.fingerprint,
@@ -405,7 +443,7 @@ export const wrapAndRememberAgentEncryptionDevice = async ({
       record: {
         format: "trelio-agent-encryption-device",
         version: 1,
-        suite: COMPANY_ENCRYPTION_SUITE,
+        suite: requireCompanyEncryptionSuite(device.suite),
         companyId: String(companyId),
         fingerprint: device.fingerprint,
         publicEncryptionJwk: device.publicEncryptionJwk,
@@ -429,11 +467,12 @@ export const unlockRememberedAgentEncryptionDevice = async ({ record, trustedUnl
   if (
     record?.format !== "trelio-agent-encryption-device"
     || record?.version !== 1
-    || record?.suite !== COMPANY_ENCRYPTION_SUITE
+    || !record?.suite
   ) {
     throw new Error("Saved agent encryption device has an unsupported format.");
   }
 
+  const suite = requireCompanyEncryptionSuite(record.suite);
   const keyBytes = decodeBase64Url(trustedUnlockKey, "trusted device unlock key");
 
   if (keyBytes.byteLength !== 32) {
@@ -443,7 +482,7 @@ export const unlockRememberedAgentEncryptionDevice = async ({ record, trustedUnl
   const kdfWithSalt = record.wrappedPrivateBundle?.kdf ?? {};
   const { salt: _salt, ...kdf } = kdfWithSalt;
   const aad = {
-    suite: COMPANY_ENCRYPTION_SUITE,
+    suite,
     purpose: "agent-device-private-bundle",
     companyId: String(record.companyId),
     fingerprint: String(record.fingerprint),
@@ -474,11 +513,16 @@ export const unlockRememberedAgentEncryptionDevice = async ({ record, trustedUnl
       )),
     ));
     const privateBundle = JSON.parse(textDecoder.decode(plaintext));
-    const publicEncryptionJwk = publicJwkFromPrivate(
+    const publicKeyFromPrivate = (key, purpose) => {
+      if (suite === COMPANY_ENCRYPTION_SUITE) return publicJwkFromPrivate(key, purpose);
+      const { priv: _priv, ...publicKey } = key;
+      return normalizeCompanyPqPublicKey(publicKey, purpose);
+    };
+    const publicEncryptionJwk = publicKeyFromPrivate(
       privateBundle.encryptionPrivateJwk,
       "encryption",
     );
-    const publicSigningJwk = publicJwkFromPrivate(
+    const publicSigningJwk = publicKeyFromPrivate(
       privateBundle.signingPrivateJwk,
       "signing",
     );
@@ -492,9 +536,9 @@ export const unlockRememberedAgentEncryptionDevice = async ({ record, trustedUnl
       ...record,
       publicEncryptionJwk,
       publicSigningJwk,
-      fingerprint: calculateKeyFingerprint({ publicEncryptionJwk, publicSigningJwk }),
+      fingerprint: calculateKeyFingerprint({ suite, publicEncryptionJwk, publicSigningJwk }),
       privateBundle,
-      privateKeys: await importPrivateKeys(privateBundle),
+      privateKeys: await importPrivateKeys(privateBundle, suite),
     };
   } catch (error) {
     throw new Error("Не удалось открыть локальный ключ агента.", { cause: error });
@@ -628,6 +672,15 @@ const deriveHpkeAeadContext = async (sharedSecret, info = HPKE_INFO ?? canonical
 };
 
 export const hpkeSeal = async ({ recipientPublicEncryptionJwk, plaintext, aad }) => {
+  const suite = requireCompanyEncryptionSuite(aad?.suite);
+  if (suite === COMPANY_ENCRYPTION_PQ_SUITE) {
+    const recipientPublicKey = await importCompanyPqEncryptionKey(recipientPublicEncryptionJwk, true);
+    const sealed = await companyEncryptionPqHpke.seal(
+      { recipientPublicKey, info: canonicalBytes({ suite, purpose: "hpke-envelope" }) },
+      toBytes(plaintext), canonicalBytes(aad),
+    );
+    return { enc: encodeBase64Url(sealed.enc), ciphertext: encodeBase64Url(sealed.ct) };
+  }
   const recipientJwk = normalizePublicP256Jwk(recipientPublicEncryptionJwk, "encryption");
   const recipientPublicKey = await webcrypto.subtle.importKey(
     "jwk",
@@ -681,7 +734,14 @@ export const hpkeSeal = async ({ recipientPublicEncryptionJwk, plaintext, aad })
 };
 
 export const hpkeOpen = async ({ recipientPrivateKey, recipientPrivateJwk, envelope, aad }) => {
+  const suite = requireCompanyEncryptionSuite(aad?.suite);
   const encapsulatedPublicKey = decodeBase64Url(envelope?.enc ?? "", "HPKE encapsulated key");
+  if (suite === COMPANY_ENCRYPTION_PQ_SUITE) {
+    return Buffer.from(await companyEncryptionPqHpke.open({
+      recipientKey: recipientPrivateKey, enc: encapsulatedPublicKey,
+      info: canonicalBytes({ suite, purpose: "hpke-envelope" }),
+    }, decodeBase64Url(envelope?.ciphertext ?? "", "HPKE ciphertext"), canonicalBytes(aad)));
+  }
 
   if (encapsulatedPublicKey.byteLength !== 65 || encapsulatedPublicKey[0] !== 0x04) {
     throw new Error("HPKE encapsulated P-256 key is invalid.");
@@ -721,6 +781,8 @@ export const hpkeOpen = async ({ recipientPrivateKey, recipientPrivateJwk, envel
 };
 
 export const openScopePrivateKey = async ({ device, envelope }) => {
+  const suite = requireCompanyEncryptionSuite(device.suite);
+  if (requireCompanyEncryptionSuite(envelope?.aad?.suite) !== suite) throw new Error("Company envelope suite does not match the device.");
   const plaintext = await hpkeOpen({
     recipientPrivateKey: device.privateKeys.encryptionPrivateKey,
     recipientPrivateJwk: device.privateBundle.encryptionPrivateJwk,
@@ -731,11 +793,15 @@ export const openScopePrivateKey = async ({ device, envelope }) => {
   try {
     const parsed = JSON.parse(textDecoder.decode(plaintext));
     if (
-      parsed?.suite !== COMPANY_ENCRYPTION_SUITE
+      parsed?.suite !== suite
       || parsed?.version !== 1
       || !parsed.scopePrivateEncryptionJwk
     ) {
       throw new Error("Company scope envelope has an unsupported format.");
+    }
+    if (suite === COMPANY_ENCRYPTION_PQ_SUITE) {
+      const privateJwk = parsed.scopePrivateEncryptionJwk;
+      return { privateJwk, privateKey: await importCompanyPqEncryptionKey(privateJwk, false) };
     }
     const privateJwk = normalizePrivateP256Jwk(parsed.scopePrivateEncryptionJwk, "encryption");
     return {
@@ -765,7 +831,7 @@ export const buildCompanyEncryptionAad = (input) => {
     return value;
   };
   return {
-    suite: COMPANY_ENCRYPTION_SUITE,
+    suite: requireCompanyEncryptionSuite(input.suite),
     companyId: protocolString(input.companyId, "companyId"),
     scopeId: protocolString(input.scopeId, "scopeId"),
     scopeEpoch: positiveInteger(input.scopeEpoch, "scopeEpoch"),
@@ -812,7 +878,7 @@ export const encryptCompanyPayload = async ({
       }),
     ]);
     return {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: aad.suite,
       schemaVersion: 1,
       aad,
       nonce: encodeBase64Url(nonce),
@@ -832,7 +898,8 @@ export const decryptCompanyPayload = async ({
   scopePrivateJwk,
 }) => {
   if (
-    encryptedPayload?.suite !== COMPANY_ENCRYPTION_SUITE
+    !encryptedPayload?.suite
+    || requireCompanyEncryptionSuite(encryptedPayload.suite) !== requireCompanyEncryptionSuite(encryptedPayload.aad?.suite)
     || encryptedPayload?.schemaVersion !== 1
   ) {
     throw new Error("Encrypted payload uses an unsupported protocol version.");
@@ -1001,7 +1068,7 @@ export const encryptFileToCompanyContainer = async ({
   metadataPlaintext.fill(0);
   const chunkCount = Math.max(1, Math.ceil(sourceStat.size / COMPANY_ENCRYPTION_FILE_CHUNK_BYTES));
   const unsignedHeader = {
-    suite: COMPANY_ENCRYPTION_SUITE,
+    suite: aad.suite,
     version: 1,
     kind: "chunked-file",
     aad,
@@ -1140,7 +1207,8 @@ export const decryptFileFromCompanyContainer = async ({
       COMPANY_ENCRYPTED_FILE_MAGIC.byteLength + 4,
     )));
     if (
-      header?.suite !== COMPANY_ENCRYPTION_SUITE
+      !header?.suite
+      || requireCompanyEncryptionSuite(header.suite) !== requireCompanyEncryptionSuite(header.aad?.suite)
       || header?.version !== 1
       || header?.kind !== "chunked-file"
       || header.chunkSizeBytes !== COMPANY_ENCRYPTION_FILE_CHUNK_BYTES
@@ -1289,7 +1357,8 @@ export const decryptFileFromCompanyContainerBytes = async ({
     const header = JSON.parse(source.subarray(headerLengthOffset + 4, payloadOffset).toString("utf8"));
 
     if (
-      header?.suite !== COMPANY_ENCRYPTION_SUITE
+      !header?.suite
+      || requireCompanyEncryptionSuite(header.suite) !== requireCompanyEncryptionSuite(header.aad?.suite)
       || header?.version !== 1
       || header?.kind !== "chunked-file"
       || header.chunkSizeBytes !== COMPANY_ENCRYPTION_FILE_CHUNK_BYTES

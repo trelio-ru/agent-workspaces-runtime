@@ -98,7 +98,7 @@ export const createAssistantPrivateStore = ({ directory, platform = process.plat
 
 /** The assistant owns its encryption identity; it never imports the interactive
  * user's remembered device or asks the model for an unlock phrase. Reuse the
- * SAME P-256/wrapping codec, and store its wrapped record plus derived unlock
+ * same company key profile and wrapping codec, and store its wrapped record plus derived unlock
  * key together in the existing OS-protected store. No company scope key is
  * persisted here, and a local identity cannot grant a company envelope.
  *
@@ -107,7 +107,7 @@ export const createAssistantPrivateStore = ({ directory, platform = process.plat
  * registration/envelope/data-plane flow, which can still refuse independently.
  */
 export const resolveAssistantCompanyEncryptionDevice = async ({ identity, companyId, store,
-  lockDirectory, assertCurrent, allowCreate = true, lock = withRuntimeStateLock }) => {
+  lockDirectory, assertCurrent, suite, allowCreate = true, lock = withRuntimeStateLock }) => {
   if (!identity || !UUID.test(identity.assistantId ?? '') || !UUID.test(identity.deviceId ?? '')
     || !path.isAbsolute(lockDirectory ?? '') || typeof assertCurrent !== 'function'
     || typeof allowCreate !== 'boolean' || typeof store?.get !== 'function' || typeof store?.put !== 'function') fail('ASSISTANT_PRIVATE_INVALID_INPUT');
@@ -133,7 +133,7 @@ export const resolveAssistantCompanyEncryptionDevice = async ({ identity, compan
         // Enrollment may create its initial identity. A passive reader that
         // already sent an enrolled fingerprint must never replace a lost slot.
         if(!allowCreate)fail('ASSISTANT_PRIVATE_CORRUPT');
-        const generated = await createAgentEncryptionDevice();
+        const generated = await createAgentEncryptionDevice(suite);
         const entropy = randomBytes(48);let phrase,wrapped;
         try {
           phrase = entropy.toString('base64url');
@@ -155,7 +155,7 @@ export const resolveAssistantCompanyEncryptionDevice = async ({ identity, compan
       if (!entry || Object.entries(binding).some(([field, value]) => entry[field] !== value)
         || entry.record?.companyId !== binding.companyId || typeof entry.trustedUnlockKey !== 'string') fail('ASSISTANT_PRIVATE_CORRUPT');
       const device = await unlockRememberedAgentEncryptionDevice(entry);
-      if (device.fingerprint !== entry.record.fingerprint) fail('ASSISTANT_PRIVATE_CORRUPT');
+      if ((suite && device.suite !== suite) || device.fingerprint !== entry.record.fingerprint) fail('ASSISTANT_PRIVATE_CORRUPT');
       await assertLive();
       return device;
     };

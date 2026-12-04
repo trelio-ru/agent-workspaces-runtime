@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  COMPANY_ENCRYPTION_PQ_SUITE,
   COMPANY_ENCRYPTION_SUITE,
   buildAgentDeviceRegistrationRecord,
   buildEncryptedAgentWorkspaceBrowserProjectionMigrationRecord,
@@ -21,6 +22,8 @@ import {
   hpkeOpen,
   hpkeSeal,
   readExact,
+  signCompanyEncryptionRecord,
+  verifyCompanyEncryptionRecord,
   unlockRememberedAgentEncryptionDevice,
   writeAll,
   wrapAndRememberAgentEncryptionDevice,
@@ -304,4 +307,50 @@ test("bridge streams a browser-compatible multi-chunk TRELIOE1 file", async () =
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("v2 bridge remembers its device and binds envelopes, signatures and file containers to the suite", async (t) => {
+  const suite = COMPANY_ENCRYPTION_PQ_SUITE;
+  const device = await createAgentEncryptionDevice(suite);
+  const wrapped = await wrapAndRememberAgentEncryptionDevice({
+    device, companyId: "726a8efe-a186-4513-b9e3-1ed5cad6cd46",
+    encryptionSecret: "synthetic local unlock phrase",
+  });
+  const restored = await unlockRememberedAgentEncryptionDevice(wrapped);
+  assert.equal(restored.suite, suite);
+  assert.equal(restored.fingerprint, device.fingerprint);
+  const aad = { suite, companyId: "726a8efe-a186-4513-b9e3-1ed5cad6cd46",
+    scopeId: "775a9969-cdeb-462e-9f48-0e50095c0d0f", scopeEpoch: 1,
+    entityId: "3eb9db32-933d-47dc-9a4d-b44c691b8b34", entityRevision: 1, entityType: "test.file" };
+  const plaintext = Buffer.from("synthetic post-quantum round trip");
+  const envelope = await hpkeSeal({ recipientPublicEncryptionJwk: device.publicEncryptionJwk, plaintext, aad });
+  assert.equal(Buffer.from(envelope.enc, "base64url").length, 1088);
+  const authority = {
+    recipientPrivateKey: restored.privateKeys.encryptionPrivateKey,
+    recipientPrivateJwk: restored.privateBundle.encryptionPrivateJwk, envelope,
+  };
+  assert.deepEqual(await hpkeOpen({ ...authority, aad }), plaintext);
+  await assert.rejects(hpkeOpen({ ...authority, aad: { ...aad, suite: COMPANY_ENCRYPTION_SUITE } }));
+  const proof = await signCompanyEncryptionRecord(restored.privateKeys.signingPrivateKey, aad);
+  assert.equal(Buffer.from(proof, "base64url").length, 3309);
+  assert.equal(await verifyCompanyEncryptionRecord(restored.publicSigningJwk, aad, proof), true);
+  assert.equal(await verifyCompanyEncryptionRecord(restored.publicSigningJwk, { ...aad, entityRevision: 2 }, proof), false);
+
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "trelio-pq-host-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const sourcePath = path.join(tmp, "source");
+  const destinationPath = path.join(tmp, "sealed");
+  await writeFile(sourcePath, plaintext);
+  const file = await encryptFileToCompanyContainer({
+    sourcePath, destinationPath, scopePublicEncryptionJwk: restored.publicEncryptionJwk,
+    aad, originalName: "result.txt", mimeType: "text/plain", writerDeviceId: aad.entityId,
+    signingPrivateKey: restored.privateKeys.signingPrivateKey,
+  });
+  const opened = await decryptFileFromCompanyContainerBytes({
+    bytes: await readFile(destinationPath), expectedCiphertextSha256: file.ciphertextSha256,
+    scopePrivateKey: restored.privateKeys.encryptionPrivateKey,
+    scopePrivateJwk: restored.privateBundle.encryptionPrivateJwk,
+  });
+  assert.equal(opened.header.aad.suite, suite);
+  assert.deepEqual(opened.bytes, plaintext);
 });

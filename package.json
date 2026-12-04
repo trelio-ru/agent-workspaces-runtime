@@ -20,6 +20,10 @@
     "test:git-coordination": "node --test scripts/git-coordinator.test.mjs scripts/git-follow-up.test.mjs"
   },
   "devDependencies": {
+    "@hpke/core": "1.10.1",
+    "@hpke/ml-kem": "0.3.1",
+    "@noble/post-quantum": "0.7.1",
+    "esbuild": "0.28.2",
     "tiktoken": "1.0.22"
   },
   "files": [

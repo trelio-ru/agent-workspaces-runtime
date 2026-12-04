@@ -151,11 +151,12 @@ export const protectNewSecretMetadata = async (card, context, companyEncryption)
   const entityType = "agent_secret.metadata";
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE, version: 1,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE, version: 1,
       source: { kind: "agent_secret_metadata" }, values: metadata,
     },
     scopePublicEncryptionJwk: scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: context.companyId, scopeId: scope.id, scopeEpoch: scope.epoch,
       entityType, entityId, entityRevision: 1, purpose: "content",
     },
@@ -229,7 +230,7 @@ export const buildLocalAgentSecretWrite = async ({
   // never sent to Trelio, so a persisted replay row is not a password oracle.
   // Scope-key derivation also keeps an E2EE retry stable across paired devices.
   const key = encrypted
-    ? Buffer.from(companyEncryption.scopePrivateEncryptionKey?.privateJwk?.d || "", "base64url")
+    ? Buffer.from(companyEncryption.scopePrivateEncryptionKey?.privateJwk?.d ?? companyEncryption.scopePrivateEncryptionKey?.privateJwk?.priv ?? "", "base64url")
     // Genuine device auth uses an opaque token handle, never its string as
     // secret material. A trusted caller supplies the SAME OS-protected key;
     // clone it so our cleanup cannot corrupt the caller's native key copy.

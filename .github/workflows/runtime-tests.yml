@@ -791,6 +791,8 @@ jobs:
           path: host-runtime/scripts/native-private-process/bin
           run-id: ${{ needs.verified-source.outputs.run-id }}
           github-token: ${{ github.token }}
+      - name: Install locked host build dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Build exact tagged runtime
         shell: bash
         run: node scripts/build-host-runtime-package.mjs --runtime-version "${GITHUB_REF_NAME#v}" --output "$RUNNER_TEMP/host-runtime.skillpkg"

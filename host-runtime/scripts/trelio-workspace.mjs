@@ -120,6 +120,8 @@ import {
 } from "./trelio-secret-browser-native.mjs";
 import {
   COMPANY_ENCRYPTION_SUITE,
+  COMPANY_ENCRYPTION_PQ_SUITE,
+  requireCompanyEncryptionSuite,
   buildAgentDeviceRegistrationRecord,
   buildCompanyEncryptedJsonMarker,
   buildCompanyEncryptedTextMarker,
@@ -1608,7 +1610,7 @@ export const buildBridgeRequestHeaders = (token, initialHeaders = {}) => {
   // The bridge is a crypto-aware client for the entire encrypted data plane.
   // This shared protocol header keeps Agent Secret mutations inside the same
   // fail-closed plaintext guard used by the browser.
-  headers.set("x-trelio-e2ee", COMPANY_ENCRYPTION_SUITE);
+  if (!headers.has("x-trelio-e2ee")) headers.set("x-trelio-e2ee", COMPANY_ENCRYPTION_SUITE);
 
   if (token) {
     headers.set("authorization", `Bearer ${token}`);
@@ -7424,12 +7426,13 @@ export const collectCompanyEncryptionKeyThroughLoopback = async ({
   }
 };
 
-const resolveCompanyEncryptionDevicePaths = ({ origin, companyId }) => {
+const resolveCompanyEncryptionDevicePaths = ({ origin, companyId, suite = COMPANY_ENCRYPTION_SUITE }) => {
   const originHash = crypto.createHash("sha256").update(origin).digest("hex").slice(0, 32);
   const companyDirectory = path.join(
     COMPANY_ENCRYPTION_DEVICE_DIRECTORY,
     originHash,
     requireUuid(companyId, "company"),
+    ...(requireCompanyEncryptionSuite(suite) === COMPANY_ENCRYPTION_PQ_SUITE ? ["v2"] : []),
   );
 
   return {
@@ -7439,8 +7442,8 @@ const resolveCompanyEncryptionDevicePaths = ({ origin, companyId }) => {
   };
 };
 
-const loadRememberedCompanyEncryptionDevice = async ({ origin, companyId }) => {
-  const paths = resolveCompanyEncryptionDevicePaths({ origin, companyId });
+const loadRememberedCompanyEncryptionDevice = async ({ origin, companyId, suite }) => {
+  const paths = resolveCompanyEncryptionDevicePaths({ origin, companyId, suite });
   const [record, unlockRecord] = await Promise.all([
     readPrivateJsonFile(paths.deviceFile),
     readPrivateJsonFile(paths.trustedUnlockFile),
@@ -7509,6 +7512,7 @@ const registerCompanyEncryptionDevice = async ({
   device,
 }) => {
   const record = buildAgentDeviceRegistrationRecord({
+    suite: runtime.suite,
     companyId: runtime.company.id,
     userId: runtime.viewer.userId,
     fingerprint: device.fingerprint,
@@ -7528,7 +7532,7 @@ const registerCompanyEncryptionDevice = async ({
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         companySlug: runtime.company.slug,
-        suite: COMPANY_ENCRYPTION_SUITE,
+        suite: device.suite,
         name: sliceUtf16CodePoints(`Agent Workspaces – ${os.hostname()}`, 0, 255),
         platform: `${process.platform}/${process.arch}`.slice(0, 64),
         publicEncryptionJwk: device.publicEncryptionJwk,
@@ -7559,12 +7563,13 @@ const readCompanyEncryptionRuntime = async ({
 
   if (
     !runtime
-    || runtime.suite !== COMPANY_ENCRYPTION_SUITE
+    || !runtime.suite
     || runtime.company?.slug !== companySlug
     || !UUID_PATTERN.test(String(runtime.company?.id || ""))
   ) {
     throw new Error("Trelio вернул некорректный encryption runtime компании.");
   }
+  requireCompanyEncryptionSuite(runtime.suite);
   return runtime;
 };
 
@@ -7686,7 +7691,7 @@ export const ensureCompanyEncryptionContext = async ({
   let paths, device;
   if (executionProfile) {
     device = await executionProfile.resolveCompanyEncryptionDevice({
-      origin, companyId: initialRuntime.company.id,
+      origin, companyId: initialRuntime.company.id, suite: initialRuntime.suite,
     });
     // Explicitly refuse an incomplete managed provider. Falling through to
     // the ordinary remembered file/form here would cross device ownership.
@@ -7695,7 +7700,7 @@ export const ensureCompanyEncryptionContext = async ({
     }
   } else {
     ({ paths, device } = await loadRememberedCompanyEncryptionDevice({
-      origin, companyId: initialRuntime.company.id,
+      origin, companyId: initialRuntime.company.id, suite: initialRuntime.suite,
     }));
   }
 
@@ -7708,7 +7713,7 @@ export const ensureCompanyEncryptionContext = async ({
     let encryptionSecret = initialRuntime.selfEnrollmentSupported === true
       ? crypto.randomBytes(32).toString("base64url")
       : await collectEncryptionKey({ companyName: initialRuntime.company.name });
-    const generatedDevice = await createAgentEncryptionDevice();
+    const generatedDevice = await createAgentEncryptionDevice(initialRuntime.suite);
     const wrapped = await wrapAndRememberAgentEncryptionDevice({
       device: generatedDevice,
       encryptionSecret,
@@ -7849,6 +7854,7 @@ export const runCompanyEncryptionSelfTest = async (companyEncryption) => {
       destinationPath: encryptedPath,
       scopePublicEncryptionJwk: runtime.scope.publicEncryptionJwk,
       aad: {
+        suite: runtime.scope.suite,
         companyId: requireUuid(runtime.company.id, "company"),
         scopeId: requireUuid(runtime.scope.id, "scope"),
         scopeEpoch: runtime.scope.epoch,
@@ -12239,7 +12245,7 @@ const buildEncryptedDerivedArtifactPayload = async ({ manifest, metadata, compan
   const entityId = crypto.randomUUID();
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       version: 1,
       source: {
         kind: "agent_workspace_derived_artifact",
@@ -12257,6 +12263,7 @@ const buildEncryptedDerivedArtifactPayload = async ({ manifest, metadata, compan
     },
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -12357,6 +12364,7 @@ const stageEncryptedDerivedArtifactInventory = async ({
   const requestOrigin = resolveCompanyEncryptionRequestOrigin(origin, companyEncryption);
   const record = buildEncryptedAgentWorkspaceDerivedArtifactsRecord({
     companyId: companyEncryption.runtime.company.id,
+    suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
     workspaceId: requireUuid(metadata.workspaceId, "workspace"),
     runId: requireUuid(metadata.runId, "run"),
     baseHead: metadata.baseHead,
@@ -16688,6 +16696,7 @@ const migrateEncryptedWorkspaceBrowserFiles = async (origin, options) => {
   }, async (projection) => {
     const record = buildEncryptedAgentWorkspaceBrowserProjectionMigrationRecord({
       companyId: companyEncryption.runtime.company.id,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       workspaceId,
       workspaceHead: acceptedHead,
       encryptedRevisionId: inspection.encryptedRevisionId,
@@ -17810,13 +17819,14 @@ export const protectAgentWorkspaceCheckpoint = async ({
   };
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       version: 1,
       source: { kind: "agent_workspace_checkpoint", runId: metadata.runId },
       values,
     },
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -19285,6 +19295,7 @@ export const withEncryptedWorkspaceBrowserProjection = async ({
         destinationPath: encryptedPath,
         scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
         aad: {
+          suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
           companyId: companyEncryption.runtime.company.id,
           scopeId: companyEncryption.runtime.scope.id,
           scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -19335,6 +19346,7 @@ export const withEncryptedWorkspaceBrowserProjection = async ({
       destinationPath: encryptedManifestPath,
       scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
       aad: {
+        suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
         companyId: companyEncryption.runtime.company.id,
         scopeId: companyEncryption.runtime.scope.id,
         scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -19477,6 +19489,7 @@ const encryptedWorkspaceCacheDirectory = (metadataPath, metadata) =>
   path.join(path.dirname(metadataPath), ".encrypted-uploads", requireUuid(metadata.runId, "run"));
 
 const encryptedWorkspaceLocalBinding = (metadata, companyEncryption) => ({
+  suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
   companyId: companyEncryption.runtime.company.id, workspaceId: metadata.workspaceId, runId: metadata.runId,
   baseHead: metadata.baseHead, scopeId: companyEncryption.runtime.scope.id,
   scopeEpoch: companyEncryption.runtime.scope.epoch, writerDeviceId: companyEncryption.runtime.device.id,
@@ -19782,6 +19795,7 @@ const promoteEncryptedAgentWorkspaceDraft = async ({
 }) => {
   const manifest = buildEncryptedAgentWorkspaceRevisionRecord({
     companyId: companyEncryption.runtime.company.id,
+    suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
     workspaceId: requireUuid(metadata.workspaceId, "workspace"),
     runId: requireUuid(metadata.runId, "run"),
     revisionKind: "accepted",
@@ -20623,7 +20637,7 @@ export const buildCompanyE2eeAgentSecretWrite = async ({
   const entityType = "agent_secret.value";
   const encrypted = await encryptCompanyPayload({
     payload: {
-      suite: COMPANY_ENCRYPTION_SUITE,
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       version: 1,
       source: {
         kind: "agent_secret_value",
@@ -20638,6 +20652,7 @@ export const buildCompanyE2eeAgentSecretWrite = async ({
     },
     scopePublicEncryptionJwk: companyEncryption.runtime.scope.publicEncryptionJwk,
     aad: {
+      suite: companyEncryption.runtime.suite ?? COMPANY_ENCRYPTION_SUITE,
       companyId: context.companyId,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
@@ -20771,7 +20786,10 @@ const setSecretValue = async (options, positional) => withRun(async ({
     : valuePayload;
   const response = await request(workspaceOrigin, token, `/api/agent-secrets/secrets/${secretId}/value-from-bridge`, {
     method: "PUT",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...(companyEncryption ? { "x-trelio-e2ee": requireCompanyEncryptionSuite(companyEncryption.runtime.suite) } : {}),
+    },
     body: JSON.stringify({ runId: metadata.runId, ...protectedValue }),
   });
   await response.json();
@@ -20956,7 +20974,7 @@ export const openCompanyE2eeAgentSecretCheckout = async ({
     || new Set(fieldKeys).size !== fieldKeys.length
     || fieldKeys.some((key) => !AGENT_SECRET_FIELD_KEY_PATTERN.test(key) || !fieldByKey.has(key))
     || fields.some((field) => !fieldKeys.includes(field.key))
-    || encryptedPayload.suite !== COMPANY_ENCRYPTION_SUITE
+    || encryptedPayload.suite !== requireCompanyEncryptionSuite(scope.suite)
     || encryptedPayload.schemaVersion !== 1
     || encryptedPayload.scopeId !== scope.id
     || encryptedPayload.scopeEpoch !== scope.epoch
@@ -20970,7 +20988,7 @@ export const openCompanyE2eeAgentSecretCheckout = async ({
     || !hasExactWriter
     || typeof encryptedPayload.signature !== "string"
     || encryptedPayload.signature.length === 0
-    || encryptedPayload.aad?.suite !== COMPANY_ENCRYPTION_SUITE
+    || encryptedPayload.aad?.suite !== encryptedPayload.suite
     || encryptedPayload.aad?.companyId !== payload.companyId
     || encryptedPayload.aad?.scopeId !== scope.id
     || encryptedPayload.aad?.scopeEpoch !== scope.epoch
@@ -20991,7 +21009,7 @@ export const openCompanyE2eeAgentSecretCheckout = async ({
   const rawValues = opened?.values?.values_json;
   if (
     !hasExactJsonKeys(opened, ["source", "suite", "values", "version"])
-    || opened.suite !== COMPANY_ENCRYPTION_SUITE
+    || opened.suite !== encryptedPayload.suite
     || opened.version !== 1
     || !hasExactJsonKeys(opened.source, ["kind", "secretId", "version"])
     || opened.source.kind !== "agent_secret_value"

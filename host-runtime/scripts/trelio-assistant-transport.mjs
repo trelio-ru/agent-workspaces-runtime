@@ -669,10 +669,10 @@ export const prepareAssistantCompanyEncryption = async ({identity,host,client,st
   if(managedContentOperation!==null && typeof managedContentOperation!=='function')fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
   const profile=Object.freeze({kind:'digital_assistant_enrollment',companyEncryptionUserId:assistantId,
     async requireToken(requestOrigin){if(requestOrigin!==origin && (!activePreparation || requestOrigin!==contentOrigin))fail('ASSISTANT_WORKSPACE_ORIGIN_DENIED');await assertCurrent();return handle;},
-    async resolveCompanyEncryptionDevice({origin:requestOrigin,companyId:requestedCompany}){
+    async resolveCompanyEncryptionDevice({origin:requestOrigin,companyId:requestedCompany,suite}){
       if(requestOrigin!==origin||requestedCompany!==companyId)fail('ASSISTANT_WORKSPACE_BINDING_CHANGED');
       const {resolveAssistantCompanyEncryptionDevice}=await import('./trelio-assistant-private.mjs');
-      owned=await resolveAssistantCompanyEncryptionDevice({identity:expected,companyId,store,lockDirectory,lock,assertCurrent,allowCreate:managedContentOperation===null});
+      owned=await resolveAssistantCompanyEncryptionDevice({identity:expected,companyId,store,lockDirectory,lock,assertCurrent,suite,allowCreate:managedContentOperation===null});
       return owned;
     },
     async prepareRequest({origin:requestOrigin,token,pathname,options,buildHeaders}){
@@ -1921,7 +1921,7 @@ export const createAssistantWorkspaceProfile = async ({identity,client,store,hos
       if(!encryptedRead)fail('ASSISTANT_WORKSPACE_PROFILE_DENIED');
       await assertLivePass(signal);
     },
-    async resolveCompanyEncryptionDevice({origin:requestOrigin,companyId}){
+    async resolveCompanyEncryptionDevice({origin:requestOrigin,companyId,suite}){
       // Local keys and their company envelopes belong to this exact managed
       // device, never the ambient human's remembered encryption identity. The
       // common native HTTP policy still decides whether encrypted transport is
@@ -1929,7 +1929,7 @@ export const createAssistantWorkspaceProfile = async ({identity,client,store,hos
       if(requestOrigin!==identity.origin || companyId!==pass.companyId)fail('ASSISTANT_WORKSPACE_BINDING_CHANGED');
       const {resolveAssistantCompanyEncryptionDevice}=await import('./trelio-assistant-private.mjs');
       managedEncryptionDevice=await resolveAssistantCompanyEncryptionDevice({identity,companyId,store,
-        lockDirectory,assertCurrent:()=>assertLivePass(),allowCreate:!encryptedSkillCompany&&!privateRun&&!attachmentSelection&&!companyRead&&!sourceAttachmentSelection,lock});
+        lockDirectory,assertCurrent:()=>assertLivePass(),suite,allowCreate:!encryptedSkillCompany&&!privateRun&&!attachmentSelection&&!companyRead&&!sourceAttachmentSelection,lock});
       return managedEncryptionDevice;
     },
     async collectSkillRuntimeConsent({companyId}){
@@ -4818,7 +4818,7 @@ export const validateAssistantEncryptedAttachment = async (value,origin) => {
     ||!Number.isSafeInteger(value.sizeBytes)||value.sizeBytes<12||value.sizeBytes>25*1024*1024+108
     ||!(/^[a-f0-9]{64}$/u).test(value.sha256??'')||!(/^[a-f0-9]{64}$/u).test(value.revision??'')
     ||!object(aad)||Object.keys(aad).sort().join(',')!=='companyId,entityId,entityRevision,entityType,purpose,schemaVersion,scopeEpoch,scopeId,suite'
-    ||aad.suite!=='trelio-e2ee-v1'||aad.companyId!==value.companyId||!UUID.test(aad.scopeId??'')||!UUID.test(aad.entityId??'')
+    ||!['trelio-e2ee-v1','trelio-e2ee-v2'].includes(aad.suite)||aad.companyId!==value.companyId||!UUID.test(aad.scopeId??'')||!UUID.test(aad.entityId??'')
     ||!Number.isSafeInteger(aad.scopeEpoch)||aad.scopeEpoch<1||aad.entityRevision!==1||aad.schemaVersion!==1||aad.purpose!=='file'
     ||!(knowledge?aad.entityType==='file.company_page_attachments':['file.task_attachments','agent_workspace_browser_file'].includes(aad.entityType)))fail('ASSISTANT_ATTACHMENT_DESCRIPTOR_INVALID');
   const common=await import('./trelio-workspace.mjs');
@@ -5811,12 +5811,12 @@ export const createAssistantSourceRuntimeProfile = async ({identity,host,store,s
     kind:'digital_assistant_source',
     sourceIntakeInputKind:intakeExecution?.kind==='conversation_history'?'telegram-conversation-history/v1':sourceProcessor?'assistant-source-audio/v1':'source-original-audio/v1',
     companyEncryptionUserId:assistantId,
-    async resolveCompanyEncryptionDevice({origin:requestOrigin,companyId}){
+    async resolveCompanyEncryptionDevice({origin:requestOrigin,companyId,suite}){
       if(!encryptedCompany||requestOrigin!==origin||companyId!==scope.companyId)fail('ASSISTANT_SOURCE_BINDING_CHANGED');
       const common=await import('./trelio-workspace.mjs');
       const {resolveAssistantCompanyEncryptionDevice}=await import('./trelio-assistant-private.mjs');
       managedEncryptionDevice=await resolveAssistantCompanyEncryptionDevice({identity:expected,companyId,store,
-        lockDirectory:path.join(host.configurationDirectory??common.resolveWorkspaceBridgeConfigDirectory(),'digital-assistants','encryption-locks'),assertCurrent,allowCreate:false});
+        lockDirectory:path.join(host.configurationDirectory??common.resolveWorkspaceBridgeConfigDirectory(),'digital-assistants','encryption-locks'),assertCurrent,suite,allowCreate:false});
       if(managedEncryptionDevice.fingerprint!==encryptionFingerprint)fail('ASSISTANT_SOURCE_BINDING_CHANGED');
       return managedEncryptionDevice;
     },
