@@ -2050,10 +2050,13 @@ Exact legacy template bytes для распознавания при мигра�
   source directory. Runtime не предполагает совместное source tree.
 - [Standalone browser MCP](docs/visual-browser.md#standalone-browser) reuses
   the visual engine with a native chat/connection owner and its own encrypted
-  profile by default. Named profiles reuse the protected snapshot across chats
-  on the same device and Trelio origin. Keep the current window bound to its
-  native owner and select a named profile for each call. Catalogue metadata
-  never imports or shares skill/assistant state.
+  chat profile. Before a fresh unselected launch, the host returns available
+  named profiles without starting Chromium. Reuse an active or saved chat
+  session. An explicit `profileId: "chat"` selects the native owner's chat profile.
+  Named profiles reuse the protected snapshot across chats on the same device
+  and Trelio origin. Keep the current window bound to its native owner and
+  pass the selected named profile on each call. Catalogue metadata stays local
+  to the browser tool and never imports or shares skill/assistant state.
   Ordinary work is headless. Visible setup uses the same profile and
   stops before `ready` saves it. File downloads consume one fresh coordinate
   frame and reuse the private receipt, without accepting a URL, destination

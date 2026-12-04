@@ -454,6 +454,25 @@ function validStandaloneVisualCommand(operation, args) {
     && (operation !== 'scroll' || (delta(args.deltaY) && (args.deltaX === undefined || delta(args.deltaX))));
 }
 
+const STANDALONE_CHAT_PROFILE = 'chat';
+
+async function readStandaloneProfiles({ origin, directory, name, signal }) {
+  try {
+    const catalogue = await standaloneProfileCatalogue({
+      origin, directory: directory ?? resolveWorkspaceBridgeConfigDirectory(), name, signal,
+    });
+    return { catalogue };
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (name !== undefined && error?.code === 'VISUAL_PROFILE_CATALOGUE_FULL') return { reason: 'profile_catalogue_full' };
+    const reasons = {
+      VISUAL_STORAGE_CORRUPT: 'storage_corrupt',
+      BROWSER_SESSION_STATE_BUSY: 'session_busy',
+    };
+    return { reason: Object.hasOwn(reasons, error?.code) ? reasons[error.code] : 'storage_unavailable' };
+  }
+}
+
 const standaloneProfileResult = metadata => ({
   ...(metadata.state === 'error' ? { isError: true } : {}),
   content: [{ type: 'text', text: JSON.stringify(metadata) }],
@@ -464,8 +483,9 @@ const standaloneProfileResult = metadata => ({
  */
 export async function runStandaloneVisualBrowser({ origin, owner, input, signal, directory, run = runVisualSession }) {
   const { operation, args = {}, profileId } = input ?? {};
+  const chatProfile = profileId === STANDALONE_CHAT_PROFILE;
   if (!exact(input, ['operation', 'args', 'profileId']) || typeof operation !== 'string'
-      || (profileId !== undefined && (typeof profileId !== 'string' || !uuid.test(profileId)))) {
+      || (profileId !== undefined && !chatProfile && (typeof profileId !== 'string' || !uuid.test(profileId)))) {
     return visualMcpResult(visualStatus('error', 'invalid_input'));
   }
   const listing = operation === 'list-profiles';
@@ -479,22 +499,9 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   signal?.throwIfAborted();
   const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
   let scope = ownerScope;
-  if (listing || creating || profileId !== undefined) {
-    let catalogue;
-    try {
-      catalogue = await standaloneProfileCatalogue({
-        origin, directory: directory ?? resolveWorkspaceBridgeConfigDirectory(), name, signal,
-      });
-    } catch (error) {
-      signal?.throwIfAborted();
-      const reasons = {
-        VISUAL_STORAGE_CORRUPT: 'storage_corrupt',
-        VISUAL_PROFILE_CATALOGUE_FULL: 'profile_catalogue_full',
-        BROWSER_SESSION_STATE_BUSY: 'session_busy',
-      };
-      return standaloneProfileResult({ state: 'error',
-        reason: Object.hasOwn(reasons, error?.code) ? reasons[error.code] : 'storage_unavailable' });
-    }
+  if (listing || creating || (profileId !== undefined && !chatProfile)) {
+    const { catalogue, reason } = await readStandaloneProfiles({ origin, directory, name, signal });
+    if (reason) return standaloneProfileResult({ state: 'error', reason });
     if (listing) return standaloneProfileResult({ state: 'ready', profiles: catalogue });
     if (creating) return standaloneProfileResult({ state: 'ready', profile: catalogue });
     const selected = catalogue.find(profile => profile.id === profileId.toLowerCase());
@@ -507,10 +514,19 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   // Setup still opens a visible window; ready saves that exact private profile
   // before the next navigation starts hidden. None of these switches changes
   // the scope or imports another browser's authentication.
+  const discoverStandaloneProfiles = profileId === undefined && (operation === 'navigate' || operation === 'setup');
   const result = await run({ origins: [origin], externalNavigation: true, profileAuthentication: true,
     presentation: 'hidden', attachmentDownloads: true, standaloneScope: scope,
-    ...(scope === ownerScope ? {} : { standaloneOwnerScope: ownerScope }), operation, args, signal });
+    ...(scope === ownerScope ? {} : { standaloneOwnerScope: ownerScope }),
+    discoverStandaloneProfiles, operation, args, signal });
   signal?.throwIfAborted();
+  // Profile choices are host catalogue metadata. The worker's visual protocol
+  // never accepts or returns them, and no credentials or URL are echoed here.
+  if (result.state === 'profile_selection_required') return standaloneProfileResult({
+    ...result,
+    chatProfileId: STANDALONE_CHAT_PROFILE,
+    instruction: 'Repeat the same operation with the intended saved profile id, or profileId="chat" for the chat profile. Keep the chosen profileId on subsequent calls.',
+  });
   return visualMcpResult(result);
 }
 
@@ -519,7 +535,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, discoverStandaloneProfiles = false, signal }) {
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
   // policy from an older signed caller remains a choice for that caller.
@@ -694,12 +710,26 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       try { await store.remove(); } finally { store.close(); }
       return visualStatus('not_configured', 'none', { hasStoredSession: false });
     }
-    if (operation === 'status' || operation === 'wait' || operation === 'close') {
+    const reportStoredSession = operation === 'status' || operation === 'wait' || operation === 'close';
+    if (reportStoredSession || discoverStandaloneProfiles) {
+      let hasStoredSession = true;
       try {
         await assertPrivatePathKind(path.join(accountDirectory, 'state.enc'), 'file');
-        return visualStatus('saved_unverified', 'none', { hasStoredSession: true });
       } catch (error) {
-        return error.code === 'ENOENT' ? visualStatus('not_configured') : visualStatus('error', 'storage_unavailable', { diagnostic: visualStartupDiagnostic('storage_read', undefined, error) });
+        if (error.code !== 'ENOENT') return visualStatus('error', 'storage_unavailable', { diagnostic: visualStartupDiagnostic('storage_read', undefined, error) });
+        hasStoredSession = false;
+      }
+      if (reportStoredSession) return hasStoredSession
+        ? visualStatus('saved_unverified', 'none', { hasStoredSession: true })
+        : visualStatus('not_configured');
+
+      // Reuse a live or previously saved chat profile without asking again.
+      // An omitted selector is ambiguous only before launching a fresh
+      // browser, so discover names here, before claiming or spawning it.
+      if (!hasStoredSession) {
+        const { catalogue, reason } = await readStandaloneProfiles({ origin: origins[0], directory: configDirectory, signal });
+        if (reason) return visualStatus('error', reason);
+        if (catalogue.length) return { state: 'profile_selection_required', profiles: catalogue };
       }
     }
     if (!['setup', 'navigate', 'credentials-setup', 'credentials-status', 'credentials-forget'].includes(operation)) return visualStatus('error', 'session_closed');

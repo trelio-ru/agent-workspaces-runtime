@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { runVisualSession } from "../host-runtime/scripts/trelio-visual-session.mjs";
 
 import {
   AGENT_SKILL_ROUTING_INSTRUCTIONS,
@@ -532,9 +533,10 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
 test("standalone MCP lists reusable profiles and selects one per call across chats", async t => {
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-mcp-browser-profiles-")));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-  const origin = "https://trelio.test";
+  const origin = "http://127.0.0.1:32123";
   const firstChat = "33333333-3333-7333-8333-333333333333";
   const secondChat = "44444444-4444-7444-8444-444444444444";
+  const freshChat = "55555555-5555-7555-8555-555555555555";
   const calls = [];
   const shared = { origin, codexMcpRuntime: true, clientInfo: { name: "codex-mcp-client" },
     browserProfileDirectory: directory,
@@ -549,7 +551,7 @@ test("standalone MCP lists reusable profiles and selects one per call across cha
   const { properties } = catalogue.result.tools.find(tool => tool.name === "use_trelio_browser").inputSchema;
   assert.ok(properties.operation.enum.includes("list-profiles"));
   assert.ok(properties.operation.enum.includes("create-profile"));
-  assert.equal(properties.profileId.format, "uuid");
+  assert.deepEqual(properties.profileId.anyOf, [{ type: "string", format: "uuid" }, { const: "chat" }]);
   assert.equal(properties.args.properties.name.type, "string");
   const dispatch = async (input, threadId = firstChat, override = {}) => {
     const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/call",
@@ -576,13 +578,26 @@ test("standalone MCP lists reusable profiles and selects one per call across cha
   assert.equal((await dispatch({ ...list, profileId: personal.profile.id })).reason, "invalid_input");
   assert.equal(calls.length, 0, "metadata and invalid selectors must not dispatch Chromium");
 
-  const navigate = { operation: "navigate", args: { url: "https://site.test" } };
-  await dispatch(navigate);
+  const navigate = { operation: "navigate", args: { url: origin + "/dashboard" } };
+  // Exercise the real cold-start check through MCP. The tool catalogue was
+  // loaded before either profile existed, and no list call is part of this chat.
+  const realBrowser = { runBrowser: options => runVisualSession({ ...options, fixture: { directory } }) };
+  for (const operation of ["navigate", "setup"]) {
+    const selection = await dispatch({ ...navigate, operation }, freshChat, realBrowser);
+    assert.equal(selection.state, "profile_selection_required");
+    assert.deepEqual(new Set(selection.profiles.map(profile => JSON.stringify(profile))),
+      new Set([personal.profile, work.profile].map(profile => JSON.stringify(profile))));
+    assert.equal(selection.chatProfileId, "chat");
+    assert.equal(selection.sessionId, undefined);
+    assert.doesNotMatch(JSON.stringify(selection), /dashboard/u);
+  }
+
+  await dispatch({ ...navigate, profileId: "chat" });
   await dispatch({ ...navigate, profileId: personal.profile.id });
   await dispatch({ ...navigate, profileId: work.profile.id });
   await dispatch({ operation: "screenshot", profileId: personal.profile.id });
   await dispatch({ ...navigate, profileId: personal.profile.id }, secondChat);
-  await dispatch(navigate);
+  await dispatch({ ...navigate, profileId: "chat" });
   const [defaultFirst, personalFirst, workFirst, personalAgain, personalSecond, defaultAgain] = calls;
   assert.equal(defaultAgain.standaloneScope, defaultFirst.standaloneScope);
   assert.equal(defaultFirst.standaloneOwnerScope, undefined);

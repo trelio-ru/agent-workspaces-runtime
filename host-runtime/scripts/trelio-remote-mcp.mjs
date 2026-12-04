@@ -4611,13 +4611,13 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Navigate args.url; wait if preparing. Use a fresh screenshot frameId for input/download. Manual login: setup (args.url), show-login, ready. Use list-profiles or create-profile (args.name) on request. Pass profileId on every named-profile call; omission uses the chat profile. Close when finished.",
+  description: "Navigate args.url; wait if preparing. If profile_selection_required, repeat with a profileId. Keep it on later calls. Use a fresh screenshot frameId for input/download. Manual login: setup, show-login, ready. List/create profiles on request. Close when finished.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
       operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "click", "scroll",
         "type-text", "key", "download-attachment", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
-      profileId: { type: "string", format: "uuid" },
+      profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
       args: {
         type: "object", additionalProperties: false,
         properties: {

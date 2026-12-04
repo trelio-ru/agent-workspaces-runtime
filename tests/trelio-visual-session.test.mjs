@@ -693,6 +693,13 @@ test('standalone headless browser restores its manual profile and delivers a fil
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
+  const createProfile = async name => {
+    const { profile } = await call('create-profile', { name });
+    const scope = visualNamedProfileStorageScope({ origin, profileId: profile.id });
+    const claim = { active: path.join(directory, 'visual-browser', scope, 'active'), owner, profileId: profile.id };
+    claims.push(claim);
+    return { profile, claim };
+  };
   const started = await call('navigate', { url: origin });
   assert.equal(started.state, 'preparing', JSON.stringify({ reason: started.reason, diagnostic: started.diagnostic }));
   const ready = await call('wait');
@@ -706,6 +713,15 @@ test('standalone headless browser restores its manual profile and delivers a fil
   assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).state, 'ready');
   assert.deepEqual(seen, ['/proof']);
   assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).reason, 'stale_frame');
+
+  const { profile, claim: personal } = await createProfile('Personal');
+  const siblingStart = await call('navigate', { url: origin + '/account-check' }, sibling);
+  assert.equal(siblingStart.state, 'profile_selection_required');
+  assert.deepEqual(siblingStart.profiles, [profile]);
+  assert.deepEqual(accountChecks, [], 'Discovery does not make a request to the destination');
+  assert.equal((await call('status', {}, sibling)).state, 'not_configured');
+
+  // A named entry created during this chat must not interrupt its live session.
   assert.equal((await call('setup', { url: origin + '/fixture-login' })).state, 'manual_input_required');
   const manual = await call('screenshot');
   assert.equal(manual.reason, 'manual_control_active');
@@ -729,15 +745,16 @@ test('standalone headless browser restores its manual profile and delivers a fil
   assert.equal((await call('close')).state, 'closed');
   await waitForRelease(active);
 
-  const createProfile = async name => {
-    const { profile } = await call('create-profile', { name });
-    const scope = visualNamedProfileStorageScope({ origin, profileId: profile.id });
-    const claim = { active: path.join(directory, 'visual-browser', scope, 'active'), owner, profileId: profile.id };
-    claims.push(claim);
-    return claim;
-  };
-  const personal = await createProfile('Personal');
-  const team = await createProfile('Team');
+  // After the worker closes, an established unnamed chat profile can still be
+  // restored without choosing from the named catalogue again.
+  const resumedChat = await call('navigate', { url: origin + '/restored' });
+  assert.equal(resumedChat.state, 'preparing', JSON.stringify(resumedChat));
+  assert.equal((await call('wait')).state, 'ready');
+  assert.equal(restoredCookie, 'browser_fixture=kept');
+  assert.equal((await call('close')).state, 'closed');
+  await waitForRelease(active);
+
+  const { claim: team } = await createProfile('Team');
   const inProfile = (claim, operation, args) => call(operation, args, claim.owner, t.signal, claim.profileId);
   const login = async (claim, endpoint) => {
     assert.equal((await inProfile(claim, 'setup', { url: origin + endpoint })).state, 'preparing');
