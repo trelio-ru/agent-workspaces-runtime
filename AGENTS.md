@@ -2571,6 +2571,9 @@ commands check new source intervals with existing accounts. The old action stays
   Reconciliation browser clicks resolve a visible same-origin link on the fresh native
   frame and navigate without calling page input. Buttons, downloads and protected
   forms retain their ordinary authority requirements.
+  Assistant navigation observes a preparing worker through its existing wait
+  within the original call and lease. The caller gets the first navigation's
+  result without repeating navigation or racing it with a screenshot.
   The existing Gmail profile can open the official Google Chat entry point
   for a restricted reread. Keep its saved browser identity, check the
   displayed account and retain same-origin links and the form/input fence.

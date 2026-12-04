@@ -1073,10 +1073,18 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   // A verified owner's browser input and task-only protected Secret fill
   // are independently admitted. Only a task pass binds Secret observations.
   const origins=standaloneChat?[site.origin,new URL(standaloneChat).origin]:[site.origin];
-  const visual=await (run??runVisualSession)({origins,externalNavigation:!reconcileRead,presentation:'hidden',
+  const browser={origins,externalNavigation:!reconcileRead,presentation:'hidden',
     // Reuse the public point schema. Only the trusted host chooses the
     // internal command, so no task argument can opt into ordinary input.
-    ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),operation:linkNavigation?'follow-link':operation,args:input,env:environment});
+    ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),env:environment};
+  const runBrowser=run??runVisualSession;
+  const observed=await runBrowser({...browser,operation:linkNavigation?'follow-link':operation,args:input});
+  // Cold navigation starts in the detached worker. Use its existing wait
+  // to observe that opening under the same lease and MCP call. Dispatching
+  // a screenshot while it starts can obscure the original navigation result.
+  const visual=operation==='navigate'&&observed.state==='preparing'
+    ? await runBrowser({...browser,operation:'wait',args:{},signal})
+    : observed;
   const viewed=visualMcpResult(visual);
   if(standaloneChat&&visual.reason==='navigation_frame_unavailable'){
     const metadata=JSON.parse(viewed.content[0].text);

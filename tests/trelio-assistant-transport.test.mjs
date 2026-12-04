@@ -326,6 +326,21 @@ test('managed browser binds owner input to negotiated native admission and keeps
  const guidance=JSON.parse(iframeRefusal.content[0].text);
  assert.equal(guidance.reason,'navigation_frame_unavailable');
  assert.match(guidance.instruction,/https:\/\/chat\.google\.com\/.*https:\/\/mail\.google\.com/);
+
+ // The detached worker may still be opening the same restricted profile.
+ // The original command must report its actual refusal, without asking the
+ // model to race startup with a screenshot or reissue the navigation.
+ const opening=[];
+ const opened=await google({operation:'navigate',args:{url:chat+'/'}},{},async value=>{
+  opening.push(value);
+  return value.operation==='navigate'?visualStatus('preparing'):visualStatus('error','document_blocked');
+ });
+ assert.equal(JSON.parse(opened.content[0].text).reason,'document_blocked');
+ assert.deepEqual(opening.map(value=>[value.operation,value.args]),[
+  ['navigate',{url:chat+'/'}],['wait',{}],
+ ]);
+ assert.deepEqual(opening[1].env,opening[0].env);
+ assert.deepEqual(opening[1].origins,opening[0].origins);
 });
 
 test('prepared reply device wire is structural, closed and never retries an unknown outcome',async()=>{

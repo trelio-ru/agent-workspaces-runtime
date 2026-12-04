@@ -763,6 +763,11 @@ native JS confirmations stay observable without raising a window over the
 person's desktop. Models cannot select presentation; signed provider defaults
 and independently authorized visible human setup retain their existing policy.
 
+When an assistant navigation starts a detached worker, the host uses the
+existing wait to observe that opening in the same MCP call and browser lease.
+The observation can return the original navigation failure before the
+assistant requests a screenshot. The host does not issue another navigation.
+
 The common outgoing message self-check uses the same native `source_intake`
 metadata view from ordinary task or owner-intake work, including when a skill
 or browser is selected. The host advertises `review_outgoing_message` only when
