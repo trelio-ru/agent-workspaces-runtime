@@ -774,7 +774,8 @@ assistant requests a screenshot. The host does not issue another navigation.
 An observed redirect beyond the browser's allowed origins is a navigation
 refusal even if Chromium never commits its target. The worker keeps that
 fact for the owned tab until its next permitted document or closure. It
-does not pass the blocked destination to the assistant.
+uses that refusal before read-back even when Chromium still reports the
+previous allowed URL. The blocked destination stays inside the browser.
 
 The common outgoing message self-check uses the same native `source_intake`
 metadata view from ordinary task or owner-intake work, including when a skill

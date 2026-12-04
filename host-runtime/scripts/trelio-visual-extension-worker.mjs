@@ -982,6 +982,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (tabCleanupFailed) throw Error('tab_limit_reached');
     const tabs = (await chrome.tabs.query({ windowType: 'normal' })).filter(t => tabBudget.contains(t.id));
     const tab = preferredTab(tabs.filter(t => allowed(t.url)));
+    // Chromium can keep reporting the permitted request URL until the error
+    // document commits. A redirect already refused for this tab takes priority
+    // over that old URL, so we never wait for pixels from the rejected load.
+    if (tab && blockedRedirects.has(tab.id)) throw Error('navigation_origin_mismatch');
     if (!tab) throw Error(tabs.some(t => blockedRedirects.has(t.id)) ? 'navigation_origin_mismatch' : 'session_closed');
     allowedNavigation(tab.url);
     return tab;

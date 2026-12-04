@@ -27,7 +27,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
   const openTabs = new Set([1]);
-  let windowCreated, windowRemoved, tabCreated, headersReceived, detached, runtimeMessage, connections = 0, selectedTab = 1;
+  let windowCreated, windowRemoved, tabCreated, beforeRequest, beforeRedirect, headersReceived, detached, runtimeMessage, connections = 0, selectedTab = 1;
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
   const open = (type = nextType, message = 'Send the reviewed message?', extra = {}) => nativeEvent({ tabId: 1 }, 'Page.javascriptDialogOpening',
     { type, message, url: currentUrl, ...extra });
@@ -107,7 +107,9 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           }
           return {};
         } },
-      webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: { addListener(fn) { headersReceived = fn; } } },
+      webRequest: { onBeforeRequest: { addListener(fn) { beforeRequest = fn; } },
+        onBeforeRedirect: { addListener(fn) { beforeRedirect = fn; } },
+        onHeadersReceived: { addListener(fn) { headersReceived = fn; } } },
       cookies: { onChanged: events, async getAll() { return []; } },
       declarativeNetRequest: { async getSessionRules() { await policyRead?.(); return []; }, async updateSessionRules(value) { networkRules.push(JSON.parse(JSON.stringify(value))); } },
       windows: { onCreated: {addListener(fn){windowCreated=fn;}}, onRemoved: {addListener(fn){windowRemoved=fn;}},
@@ -181,6 +183,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       }
       selectedTab = tabId;
     },
+    reportRedirect(redirectUrl) { beforeRedirect({ tabId: 1, url: currentUrl, redirectUrl }); },
+    reportDocumentRequest(url) { beforeRequest({ tabId: 1, url }); },
     reportHttpError(statusCode) { headersReceived({ tabId: 1, url: currentUrl, statusCode }); },
     rejectDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html-invalid', tabId),
     allowDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html', tabId),
@@ -275,6 +279,19 @@ test('calendar link navigation reaches a visible same-origin conversation withou
   assert.equal((await openLink()).reason, 'stale_frame');
   assert.deepEqual(worker.navigation, [...before, conversation]);
   assert.ok(worker.nativeCommands.every(({ method }) => !method.startsWith('Input.')));
+});
+
+test('a refused redirect takes priority over an old allowed tab URL before capture', async () => {
+  const worker = await dialogWorker({ image: true });
+  worker.reportRedirect('https://outside.test/');
+  // Chromium still advertises the previous URL. The policy refusal must be
+  // returned before the worker asks that document for pixels.
+  assert.deepEqual(await worker.dispatch('screenshot'), { state: 'error', reason: 'navigation_origin_mismatch' });
+  assert.ok(worker.nativeCommands.every(({ method }) => method !== 'Page.captureScreenshot'));
+
+  const recovery = 'https://example.test/allowed';
+  worker.reportDocumentRequest(recovery);
+  assert.equal((await worker.dispatch('navigate', { url: recovery })).state, 'ready');
 });
 
 test('exact read binds the canonical main document before and after extraction without a second navigation', async () => {

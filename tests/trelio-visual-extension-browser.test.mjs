@@ -50,7 +50,9 @@ test('a blocked redirect leaves the browser open for a permitted read', {
       root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false,
     });
     const store = { directory, async read() {}, async prepare() {}, async write() {}, close() {} };
-    browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], presentation: 'hidden',
+    // The test covers navigation policy and the next committed document. Text
+    // uses the same tab selection without depending on the host's compositor.
+    browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], presentation: 'hidden', observationMode: 'text',
       policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), lease: { deadlineAt: Date.now() + 100_000 } });
     t.signal.addEventListener('abort', () => browser.abort(), { once: true });
 
@@ -58,16 +60,18 @@ test('a blocked redirect leaves the browser open for a permitted read', {
     // The failed observation must identify that policy refusal, while the
     // existing worker still accepts the next permitted read.
     const blocked = await browser.call('navigate', { url: origin + '/redirect' });
-    assert.equal(blocked.state, 'error');
+    assert.equal(blocked.state, 'error', 'the original redirect is refused');
     assert.equal(blocked.reason, 'navigation_origin_mismatch');
     const recovered = await browser.call('navigate', { url: origin + '/home' });
-    assert.equal(recovered.state, 'ready');
+    assert.equal(recovered.state, 'ready', 'the permitted page loads in the original browser');
     assert.equal(recovered.sessionId, blocked.sessionId);
     assert.equal(outsideRequests, 0);
   } finally {
-    await browser?.close();
-    await Promise.all([entry?.stop(), outside?.stop()]);
-    await fs.rm(directory, { recursive: true, force: true });
+    try { await browser?.close(); }
+    finally {
+      await Promise.all([entry?.stop(), outside?.stop()]);
+      await fs.rm(directory, { recursive: true, force: true });
+    }
   }
 });
 
