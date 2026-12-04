@@ -2607,6 +2607,9 @@ fixed OAuth client and private bridge namespace. The installer stages launchers
 only. Keep complete authority and local continuations in text delivery.
 MiMo uses canonical local tool names in returned routes and wrong-server
 recovery; Kimi's short aliases belong to Kimi only.
+[MiniMax Code](docs/agent-workspace-runtime.md#minimax-code) shares these two
+stdio lanes with standard MCP JSON, its own OAuth/bridge namespace, and the
+common native folder planner.
 [MultiTool](docs/agent-workspace-runtime.md#мультитул) uses the same signed loader
 and an independent OAuth/bridge namespace. The Windows/macOS installer
 returns one config entry. MiMo returns two entries on the same platforms.

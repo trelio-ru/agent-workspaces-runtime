@@ -4667,7 +4667,7 @@ const LOCAL_TOOLS = [
       properties: {
         clientKind: {
           type: "string",
-          enum: ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop"],
+          enum: ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"],
           description: "Точный текущий клиент; не выводите его только из CLAUDE_PLUGIN_ROOT.",
         },
         intent: {
@@ -6744,7 +6744,7 @@ const handleToolCallWithoutSkillHints = async (
     if (rawArguments?.intent === "onboarding" && rawArguments?.folderOnboarding?.confirmBrowser === true) {
       const { clientKind, folderOnboarding } = rawArguments;
       const providers = { codex: "codex", "claude-code": "claude", cursor: "cursor-grok", antigravity: "antigravity",
-        "deepseek-harness": "deepseek", "kimi-work": "kimi-work", multitool: "multitool", "mimo-desktop": "mimo-desktop" };
+        "deepseek-harness": "deepseek", "kimi-work": "kimi-work", multitool: "multitool", "mimo-desktop": "mimo-desktop", "minimax-code": "minimax-code" };
       const registerFolder = Object.hasOwn(folderOnboarding, "folderPath");
       const registerMultiToolFolder = registerFolder && clientKind === "multitool"
         && workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE === "multitool";
@@ -6793,7 +6793,7 @@ const handleToolCallWithoutSkillHints = async (
       || typeof rawArguments !== "object"
       || Array.isArray(rawArguments)
       || Object.keys(rawArguments).some((key) => !["clientKind", "intent", "folderOnboarding", "readTarget"].includes(key))
-      || !["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop"].includes(rawArguments.clientKind)
+      || !["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(rawArguments.clientKind)
       || !["diagnostics", "onboarding", "folder_onboarding"].includes(rawArguments.intent)
       || (folderOnboardingIntent && !rawArguments.folderOnboarding)
       || (rawArguments.intent === "onboarding" && rawArguments.folderOnboarding !== undefined)
@@ -6822,7 +6822,7 @@ const handleToolCallWithoutSkillHints = async (
       clientKind: rawArguments.clientKind,
       includeHookStartup: diagnostics
         && !codexMcpRuntime
-        && !["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop"].includes(rawArguments.clientKind),
+        && !["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(rawArguments.clientKind),
       signal: stageSignal,
     });
     const inspectLegacyCodex = async (stageSignal) => {
@@ -8342,6 +8342,13 @@ export const runStdioHost = async ({
  * it performs no OAuth, filesystem or tool registration until apply is called.
  * The generated Cordis wrapper exports only deepseekHarnessPlugin.
  */
+// These clients use the same two stdio lanes and the actual native tool names.
+// A separate profile binds OAuth consent and private bridge state to each client.
+const textDesktopMcpProfiles = new Map([
+  ["mimo-desktop", { label: "Xiaomi MiMo Desktop", errorPrefix: "TRELIO_MIMO" }],
+  ["minimax-code", { label: "MiniMax Code", errorPrefix: "TRELIO_MINIMAX_CODE" }],
+]);
+
 export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
   createHarnessContinuations, createHarnessConnection, applyHarnessAdapter, deepseekHarnessPlugin } = (() => {
   const name = "trelio-deepseek-harness";
@@ -8564,17 +8571,17 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     observeAccounts = observeSkillAccount, standaloneReadRecovery = false,
   } = {}) => {
     const desktopProfile = getDesktopOAuthProfile(nativeClient);
-    if (!desktopProfile && !["deepseek-harness", "kimi-work", "mimo-desktop", "multitool", "codex"].includes(nativeClient)) {
+    const textDesktopProfile = textDesktopMcpProfiles.get(nativeClient);
+    if (!desktopProfile && !textDesktopProfile && !["deepseek-harness", "kimi-work", "multitool", "codex"].includes(nativeClient)) {
       throw fail("TRELIO_NATIVE_CLIENT_INVALID", "Неизвестный native OAuth client.");
     }
     const isKimi = nativeClient === "kimi-work";
-    const isMimo = nativeClient === "mimo-desktop";
     const isMultiTool = nativeClient === "multitool";
     const isCodex = nativeClient === "codex";
     const publicProfile = desktopProfile ?? (isCodex
       ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS.codex, name: "Trelio – Codex", authRequired: "TRELIO_CODEX_AUTH_REQUIRED" }
-      : isMimo
-      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS["mimo-desktop"], name: "Trelio – Xiaomi MiMo Desktop", authRequired: "TRELIO_MIMO_AUTH_REQUIRED" }
+      : textDesktopProfile
+      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS[nativeClient], name: `Trelio – ${textDesktopProfile.label}`, authRequired: `${textDesktopProfile.errorPrefix}_AUTH_REQUIRED` }
       : isMultiTool
       ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS.multitool, name: "Trelio – Мультитул", authRequired: "TRELIO_MULTITOOL_AUTH_REQUIRED" }
       : isKimi
@@ -9128,7 +9135,7 @@ const projectDesktopLocalResult = (result, client, { workspaceToolName = TRELIO_
   return { ...result, structuredContent: payload, content };
 };
 
-/** Kimi Work and MiMo Desktop share the native OAuth/HTTP/session engine above.
+/** Kimi Work and the text-compatible desktop clients share the native OAuth/HTTP engine above.
  * Its separate, explicitly consented public profile is model-independent:
  * Kimi hooks, authored arguments and inherited Codex/Claude state never mint
  * runtime proofs. Object ACL, current company policy and the paired data plane
@@ -9138,9 +9145,9 @@ export const createKimiMcpHandler = ({
   nativeClient = "kimi-work", multiTool = false,
   connection = createHarnessConnection({ nativeClient }),
 } = {}) => {
-  const isMimo = nativeClient === "mimo-desktop";
-  const clientLabel = multiTool ? "Мультитул" : isMimo ? "Xiaomi MiMo Desktop" : "Kimi Work";
-  const errorPrefix = multiTool ? "TRELIO_MULTITOOL" : isMimo ? "TRELIO_MIMO" : "TRELIO_KIMI";
+  const textDesktopProfile = textDesktopMcpProfiles.get(nativeClient);
+  const clientLabel = multiTool ? "Мультитул" : textDesktopProfile?.label ?? "Kimi Work";
+  const errorPrefix = multiTool ? "TRELIO_MULTITOOL" : textDesktopProfile?.errorPrefix ?? "TRELIO_KIMI";
   const authRequired = errorPrefix + "_AUTH_REQUIRED";
   const connectTool = { name: "trelio_connect", description:
     `Connect Trelio in ${clientLabel} using browser OAuth. If awaiting_authorization, show authorizationUrl and expiresAt, then call again after consent to check the same attempt. Set reauthorize only to replace a revoked or insufficient grant. Never supply codes or tokens.`,
@@ -9191,17 +9198,17 @@ export const createKimiMcpHandler = ({
     const args = structuredClone(input);
     for (const key of privateArgumentKeys) delete args[key];
     const nativeResult = await connection.call(name, args, signal);
-    // Short local tool names belong to Kimi's host constraints. MiMo's
-    // separate local catalogue exposes the canonical names returned by Trelio.
-    const result = multiTool || isMimo ? nativeResult : projectDesktopLocalResult(nativeResult, "kimi-work");
+    // Short local tool names belong to Kimi. The other desktop clients
+    // register the canonical names returned by Trelio.
+    const result = multiTool || textDesktopProfile ? nativeResult : projectDesktopLocalResult(nativeResult, "kimi-work");
     // Keep native structured results and media, but never pass App metadata
     // through either invocation route.
     const publicResult = { content: result.content,
       ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
       ...(result.isError === true ? { isError: true } : {}) };
-    // MiMo's model can use TextContent even if the chat only shows the text
-    // projection. Use the existing single-copy delivery and size guards.
-    return isMimo ? deliverLocalMcpResult(publicResult, true, name) : publicResult;
+    // Mirror complete authority and routing for text-only consumption without
+    // duplicating the same payload. Keep the existing size guards.
+    return textDesktopProfile ? deliverLocalMcpResult(publicResult, true, name) : publicResult;
   };
   const findNative = async (query, signal) => {
     const names = isToolName(query) && query !== searchName ? [query, searchName] : [searchName];
@@ -9209,7 +9216,7 @@ export const createKimiMcpHandler = ({
     const exact = tools.find(tool => tool.name === query);
     if (exact) {
       const value = { tool: publicTool(exact) };
-      return textResult(multiTool || isMimo ? JSON.stringify(value) : `Native schema for ${exact.name} is in structuredContent.`, value);
+      return textResult(multiTool || textDesktopProfile ? JSON.stringify(value) : `Native schema for ${exact.name} is in structuredContent.`, value);
     }
     // The ranked search lacks App visibility metadata. Verify only its
     // bounded set of candidates against fresh definitions before exposing it.
@@ -9223,12 +9230,12 @@ export const createKimiMcpHandler = ({
     const visible = candidates.length ? await nativeCatalogue(signal, candidates) : [];
     const available = new Set(visible.map(tool => tool.name));
     const value = { tools: matches.filter(tool => available.has(tool?.name)) };
-    return textResult(multiTool || isMimo ? JSON.stringify(value) : "Use an exact result name with trelio_find_tools to read its schema.", value);
+    return textResult(multiTool || textDesktopProfile ? JSON.stringify(value) : "Use an exact result name with trelio_find_tools to read its schema.", value);
   };
   const instructions = multiTool
     ? "This is the MultiTool OAuth channel for Trelio. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. For missing tools use trelio_find_tools and trelio_call_tool. MCP Apps and browser-fill are unavailable. "
-    : isMimo
-    ? "This is the Xiaomi MiMo Desktop OAuth channel. Use clientKind=mimo-desktop for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. MCP Apps and secret browser-fill are unavailable. "
+    : textDesktopProfile
+    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. MCP Apps and secret browser-fill are unavailable. `
     : "This is the Kimi Work OAuth channel. Use clientKind=kimi-work for local diagnostics and folder onboarding. Company client policy applies without model/effort verification or hooks. Never author runtimeSessionProof. OAUTH_CLIENT_DENIED needs an administrator decision. Call trelio_connect before using Trelio when disconnected. After connecting, continue the original request in the same chat. For missing remote tools use trelio_find_tools and trelio_call_tool. MCP Apps and secret browser-fill are unavailable; ordinary exact text decisions use their native guarded tools. " + KIMI_LOCAL_INSTRUCTIONS;
   const handler = async (message, { signal, notifyClient } = {}) => {
     if (message?.jsonrpc !== "2.0" || message.id === undefined || message.id === null) return null;
@@ -9273,14 +9280,14 @@ export const createKimiMcpHandler = ({
         ({ name, arguments: args } = input);
       }
       const requestedName = isFind ? query : name;
-      // MiMo shares the remote transport, but its local catalogue registers
-      // canonical names. A recovery hint must point to a tool it can load.
-      const localName = isMimo
+      // These desktop hosts register canonical local names. Recovery must
+      // point to a tool exposed on the actual local lane.
+      const localName = textDesktopProfile
         ? (Object.hasOwn(KIMI_LOCAL_NAMES, requestedName) ? requestedName : undefined)
         : kimiLocalName(requestedName);
       if (!multiTool && localName) {
         const code = errorPrefix + "_LOCAL_TOOL_REQUIRED";
-        const catalogue = isMimo ? "the MiMo local MCP catalogue" : "the Kimi catalogue (select_tools if deferred)";
+        const catalogue = textDesktopProfile ? `the ${clientLabel} local MCP catalogue` : "the Kimi catalogue (select_tools if deferred)";
         return reply({ ...textResult(
           `${code}: Use ${DESKTOP_LOCAL_SERVER}.${localName} through ${catalogue}, with the original arguments.`,
           { code, server: DESKTOP_LOCAL_SERVER, tool: localName },
@@ -9330,9 +9337,9 @@ export const runKimiStdioHost = (options = {}) => {
 export const createKimiLocalMcpHandler = ({
   localMessage = handleLocalMcpMessage, nativeClient = "kimi-work", kimiRoutes = nativeClient === "kimi-work",
 } = {}) => async (message, options) => {
-  const isMimo = nativeClient === "mimo-desktop";
-  const clientLabel = isMimo ? "Xiaomi MiMo Desktop" : "Kimi Work";
-  const unsupportedCode = isMimo ? "TRELIO_MIMO_UNSUPPORTED_OPERATION" : "TRELIO_KIMI_UNSUPPORTED_OPERATION";
+  const textDesktopProfile = textDesktopMcpProfiles.get(nativeClient);
+  const clientLabel = textDesktopProfile?.label ?? "Kimi Work";
+  const unsupportedCode = `${textDesktopProfile?.errorPrefix ?? "TRELIO_KIMI"}_UNSUPPORTED_OPERATION`;
   if (!message || message.jsonrpc !== "2.0") return null;
   const input = message.params?.arguments;
   // The shared dispatcher must not accidentally grant a browser fill through
@@ -9357,7 +9364,7 @@ export const createKimiLocalMcpHandler = ({
   // Work profile's guards. An upgrade therefore keeps its exact refusal and
   // waits for a new signed-loader startup instead of switching profiles.
   const response = await localMessage(sanitized, { ...options, runtimeUpgradeRecovery: null,
-    ...(isMimo ? { textCompatibility: true } : {}),
+    ...(textDesktopProfile ? { textCompatibility: true } : {}),
   });
   if (kimiRoutes && message.method === "initialize" && response?.result) {
     response.result.instructions = KIMI_LOCAL_INSTRUCTIONS + (response.result.instructions ?? "");
@@ -9384,20 +9391,22 @@ export const runKimiLocalStdioHost = (options = {}) => {
   });
 };
 
-export const runMimoDesktopStdioHost = ({ lane, ...options }) => {
-  const nativeClient = "mimo-desktop";
+const runTextDesktopStdioHost = (nativeClient, { lane, ...options }) => {
+  const profile = textDesktopMcpProfiles.get(nativeClient);
   if (!["remote", "local"].includes(lane)
     || workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE !== nativeClient) {
-    throw new Error("TRELIO_MIMO_PROFILE_REQUIRED");
+    throw new Error(`${profile.errorPrefix}_PROFILE_REQUIRED`);
   }
-  // Both lanes share MiMo's private state. As in Kimi, keep any inherited
-  // Codex migration/preservation behavior out of this native startup.
+  // Keep the paired state shared by the two lanes of this host and isolated
+  // from other clients. This startup never migrates Codex configuration.
   const handleMessage = lane === "remote" ? createKimiMcpHandler({ ...options, nativeClient })
     : createKimiLocalMcpHandler({ ...options, nativeClient });
   return runStdioHost({ ...options, origin: DEFAULT_ORIGIN, handleMessage,
     migrateClientConfiguration: async () => null, preservePlugin: () => null,
   });
 };
+
+export const runMimoDesktopStdioHost = options => runTextDesktopStdioHost("mimo-desktop", options);
 
 const multiToolRoutes = {
   open: { name: "trelio_workspace_open", fields: ["workspaceId", "runId"],
@@ -10406,6 +10415,7 @@ if (isDirectModuleInvocation(import.meta.url)) {
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "remote" ? runKimiStdioHost
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost
       : args.length === 2 && args[0] === "--mimo-desktop" && ["remote", "local"].includes(args[1]) ? () => runMimoDesktopStdioHost({ lane: args[1] })
+      : args.length === 2 && args[0] === "--minimax-code" && ["remote", "local"].includes(args[1]) ? () => runTextDesktopStdioHost("minimax-code", { lane: args[1] })
         : isGenericMcpInvocation(args) ? () => runGenericMcpStdioHost(args[1])
           : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
             : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost

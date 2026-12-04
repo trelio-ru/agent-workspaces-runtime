@@ -236,7 +236,7 @@ test("only the pinned OAuth metadata GET is retried and stops after three attemp
   assert.deepEqual(requests, [expected, expected, expected]);
 });
 
-for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness", "mimo-desktop",
+for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness", "mimo-desktop", "minimax-code",
   "claude-code", "cursor", "antigravity"]) {
   test(`${nativeClient}: manual fallback survives the tool result and resumes the exact OAuth attempt`, async t => {
     let stored, authorization, opens = 0, exchanges = 0, writes = 0;

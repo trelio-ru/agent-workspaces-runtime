@@ -5101,6 +5101,29 @@ secret browser-fill закрыты прежними ограничениями. 
 привязки папки проверяют `clientKind=mimo-desktop` и существующий `AGENTS.md`.
 Изоляция процессов и защищённый доступ проверяются раздельно.
 
+## MiniMax Code
+
+`bridge minimax install` stages an immutable bootstrap for macOS and Windows.
+Its `mcpServers` contains two `stdio` entries with an exact Node executable,
+bootstrap path and lane. Add them through MiniMax Code's native `Add server →
+JSON` editor. The installer writes its own private bootstrap directory. MiniMax
+Code owns the active MCP settings file.
+
+The bootstrap selects the signed loader with `mcp --minimax-code remote|local`.
+Both startup boundaries require the matching client namespace. The remote lane
+uses `trelio_minimax_code_agent_workspaces_v1` with the shared S256 browser
+consent and a separate OAuth vault entry. Paired bridge, Run registry and
+E2EE device state share that namespace across the two lanes. The host does not
+attest model or reasoning effort. Strict company policy grants this channel
+separately from MiMo and the other clients.
+
+The two lanes keep canonical tool names, native scope/ACL and complete authority
+and continuation payloads in the shared TextContent projection. The local lane
+preserves the host's App and browser-fill restrictions. Use `clientKind=minimax-code`
+for the native folder planner, protected-read diagnostics and browser binding.
+The folder plan updates the managed `AGENTS.md` range. MiniMax Code reads task
+and folder materials through the existing bridge.
+
 ## Мультитул
 
 `bridge multitool install` готовит неизменяемый bootstrap для локального MCP

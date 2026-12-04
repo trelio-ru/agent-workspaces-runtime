@@ -28,6 +28,7 @@ export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
   codex: "trelio_agent_workspaces_v1",
   "kimi-work": "trelio_kimi_work_agent_workspaces_v1",
   "mimo-desktop": "trelio_mimo_desktop_agent_workspaces_v1",
+  "minimax-code": "trelio_minimax_code_agent_workspaces_v1",
   cursor: getDesktopOAuthProfile("cursor").id,
   antigravity: getDesktopOAuthProfile("antigravity").id,
   multitool: "trelio_multitool_agent_workspaces_v1",

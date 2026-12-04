@@ -44,10 +44,13 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
   const mimoProfile = mode === "mcp" && argumentsAfterMode.length === 2
     && argumentsAfterMode[0] === "--mimo-desktop"
     && ["remote", "local"].includes(argumentsAfterMode[1]);
+  const miniMaxProfile = mode === "mcp" && argumentsAfterMode.length === 2
+    && argumentsAfterMode[0] === "--minimax-code"
+    && ["remote", "local"].includes(argumentsAfterMode[1]);
   const multiToolProfile = mode === "mcp" && argumentsAfterMode.length === 1
     && argumentsAfterMode[0] === "--multitool";
   const genericProfile = mode === "mcp" && isGenericMcpInvocation(argumentsAfterMode);
-  if (mode === "mcp" && argumentsAfterMode.length && !kimiProfile && !mimoProfile && !multiToolProfile && !codexProfile
+  if (mode === "mcp" && argumentsAfterMode.length && !kimiProfile && !mimoProfile && !miniMaxProfile && !multiToolProfile && !codexProfile
     && !genericProfile && !isDesktopOAuthInvocation(argumentsAfterMode)) {
     throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED");
   }
@@ -73,7 +76,9 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
 
   return {
     mode,
-    ...(kimiProfile ? { profile: "kimi-work" } : mimoProfile ? { profile: "mimo-desktop" } : multiToolProfile ? { profile: "multitool" } : genericProfile ? { profile: "generic" } : {}),
+    ...(kimiProfile ? { profile: "kimi-work" } : mimoProfile ? { profile: "mimo-desktop" }
+      : miniMaxProfile ? { profile: "minimax-code" } : multiToolProfile ? { profile: "multitool" }
+        : genericProfile ? { profile: "generic" } : {}),
     entrypointPath: path.join(SCRIPT_DIRECTORY, entrypointName),
     arguments: argumentsAfterMode,
   };
@@ -91,6 +96,9 @@ const assertHostRuntimeNamespace = (invocation, environment) => {
   }
   if (invocation.profile === "mimo-desktop" && environment.TRELIO_WORKSPACE_CLIENT_PROFILE !== "mimo-desktop") {
     throw new Error("TRELIO_MIMO_PROFILE_REQUIRED");
+  }
+  if (invocation.profile === "minimax-code" && environment.TRELIO_WORKSPACE_CLIENT_PROFILE !== "minimax-code") {
+    throw new Error("TRELIO_MINIMAX_CODE_PROFILE_REQUIRED");
   }
 };
 

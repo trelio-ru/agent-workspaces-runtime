@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallation, prepareMultiToolInstallation, workspaceBridgeCredentialAccount } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallation, prepareMiniMaxCodeInstallation, prepareMultiToolInstallation, workspaceBridgeCredentialAccount } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createHarnessConnection, createDesktopOAuthMcpHandler, createKimiMcpHandler, createKimiLocalMcpHandler, remoteMcpHttpRequest, runKimiStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { connectRemoteMcpOAuth } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
 import { remoteMcpOAuthSessionAccount } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
@@ -25,7 +25,7 @@ const output = value => ({ content: [{ type: "text", text: "routing summary" }],
   _meta: { privateAppGrant: "must-never-be-serialized" } });
 
 test("all fixed native profiles negotiate gzip only for catalog reads", async () => {
-  for (const nativeClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "deepseek-harness"]) {
+  for (const nativeClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "deepseek-harness"]) {
     const methods = [];
     const connection = createHarnessConnection({ nativeClient, httpJson: async () => ({ body: metadata }),
       vault: { read: async () => ({ accessToken: "synthetic", expiresAt: Date.now() + 120_000 }) },
@@ -186,6 +186,7 @@ for (const { nativeClient, clientId } of [
   { nativeClient: "kimi-work", clientId: "trelio_kimi_work_agent_workspaces_v1" },
   { nativeClient: "multitool", clientId: "trelio_multitool_agent_workspaces_v1" },
   { nativeClient: "mimo-desktop", clientId: "trelio_mimo_desktop_agent_workspaces_v1" },
+  { nativeClient: "minimax-code", clientId: "trelio_minimax_code_agent_workspaces_v1" },
   { nativeClient: "claude-code", clientId: "trelio_agent_workspaces_v1" },
   { nativeClient: "cursor", clientId: "trelio_cursor_local_agent_workspaces_v1" },
   { nativeClient: "antigravity", clientId: "trelio_antigravity_local_agent_workspaces_v1" },
@@ -258,7 +259,7 @@ for (const { nativeClient, clientId } of [
     assert.equal(writes, 1, "valid existing authorization is reused");
     const resolved = { remoteMcp: { configFingerprint: "synthetic" } };
     const account = remoteMcpOAuthSessionAccount(origin, resolved, "native", nativeClient);
-    for (const otherClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "deepseek-harness",
+    for (const otherClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "deepseek-harness",
       "claude-code", "cursor", "antigravity", "generic"].filter(client => client !== nativeClient)) {
       assert.notEqual(account, remoteMcpOAuthSessionAccount(origin, resolved, "native", otherClient));
     }
@@ -334,61 +335,118 @@ test("MiMo installer generates both JSONC entries and starts each through the si
   await assert.rejects(fs.stat(env.CODEX_HOME), { code: "ENOENT" });
 });
 
-test("MiMo projects exact remote authority and routes in MCP text while keeping the Kimi guards", async () => {
-  const tools = [{ name: "get_task", inputSchema: { properties: { runtimeSessionProof: {} } } },
-    { name: "prepare_agent_secret_browser_fill" },
-    { name: "app_only", _meta: { ui: { visibility: ["app"] } } }];
-  const authority = { effectiveInstructions: { markdown: "Exact task authority" },
-    bridge: { action: { server: "trelio-remote-skills", tool: "continue_trelio_workspace_action" } } };
-  const connection = { instructions: () => "", listTools: async () => tools,
-    call: async (name, args) => { assert.equal(name, "get_task"); assert.deepEqual(args, { taskNumber: 1 }); return output(authority); } };
-  const remote = createKimiMcpHandler({ nativeClient: "mimo-desktop", connection });
-  const result = await remote(call("trelio_call_tool", { name: "get_task", arguments: { taskNumber: 1, runtimeSessionProof: {} } }));
-  assert.ok(result.result.content.some(block => block.text.includes("Exact task authority")));
-  assert.deepEqual(result.result.structuredContent.bridge.action, authority.bridge.action,
-    "MiMo must receive the canonical local action, not Kimi's short alias");
-  assert.doesNotMatch(JSON.stringify(result), /privateAppGrant/u);
-  for (const name of ["prepare_agent_secret_browser_fill", "app_only"]) {
-    const denied = await remote(call(name));
-    assert.equal(denied.result.structuredContent.code, "TRELIO_MIMO_TOOL_UNAVAILABLE");
+test("MiniMax Code produces two standard stdio entries and starts both in its own namespace", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-minimax-entry-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const root = await writeLocalRuntimeLoaderFixture(directory);
+  const options = { pluginRoot: root, configDirectory: path.join(directory, "bridge"),
+    platform: process.platform === "linux" ? "darwin" : process.platform };
+  const result = await prepareMiniMaxCodeInstallation(options);
+  assert.deepEqual(await prepareMiniMaxCodeInstallation(options), result);
+  assert.equal(result.installedInMiniMaxCode, false);
+  assert.deepEqual(Object.keys(result.mcpServers), ["trelio", "trelio-remote-skills"]);
+  const env = { ...process.env, HOME: directory, USERPROFILE: directory, LOCALAPPDATA: path.join(directory, "local"),
+    XDG_CACHE_HOME: path.join(directory, "cache"), CODEX_HOME: path.join(directory, "foreign-codex"),
+    TRELIO_PLUGIN_VERSION: "3.3.2", TRELIO_HOST_RUNTIME_VERSION: "3.36.0" };
+  if (process.platform !== "linux") {
+    // Use the ordinary bridge command on platforms where MiniMax Desktop is
+    // available. The private config lives under this test's home directory.
+    const entry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
+    const install = spawnSync(process.execPath, [entry, "bridge", "minimax", "install"], {
+      env: { ...env, TRELIO_PLUGIN_ROOT: root },
+      encoding: "utf8", timeout: 20_000,
+    });
+    assert.equal(install.status, 0, install.stderr);
+    const cliResult = JSON.parse(install.stdout);
+    assert.equal(cliResult.mcpServers.trelio.type, "stdio");
+    assert.equal(cliResult.mcpServers["trelio-remote-skills"].args[1], "local");
   }
-  const local = createKimiLocalMcpHandler({ nativeClient: "mimo-desktop", localMessage: async (message, options) => {
-    assert.equal(options.textCompatibility, true);
-    assert.equal(options.runtimeUpgradeRecovery, null);
-    if (message.method === "tools/list") return { result: { tools: [
-      { name: "continue_trelio_workspace_action" },
-      { name: "app_only", _meta: { ui: { visibility: ["app"] } } },
-    ] } };
-    assert.equal(message.params.name, "continue_trelio_local_action");
-    return { result: output(authority) };
-  } });
-  const listed = await local({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-  assert.deepEqual(listed.result.tools.map(tool => tool.name), ["continue_trelio_workspace_action"]);
-  await local(call("continue_trelio_local_action", { route: "context" }));
-  const denied = await local(call("continue_trelio_workspace_action", { operation: "secret_browser_fill" }));
-  assert.match(denied.result.content[0].text, /TRELIO_MIMO_UNSUPPORTED_OPERATION/u);
+  const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-03-26" } }) + "\n";
+  for (const [serverName, lane] of [["trelio", "remote"], ["trelio-remote-skills", "local"]]) {
+    const { type, command, args, enabled } = result.mcpServers[serverName];
+    assert.equal(type, "stdio");
+    assert.equal(enabled, true);
+    assert.equal(command, process.execPath);
+    assert.deepEqual(args, [path.join(result.bundleDirectory, "bootstrap.mjs"), lane]);
+    const child = spawnSync(command, args, { env, input, encoding: "utf8", timeout: 20_000 });
+    assert.equal(child.status, 0, child.stderr);
+    const initialize = JSON.parse(child.stdout).result;
+    assert.equal(initialize.serverInfo.name, lane === "remote" ? "trelio-minimax-code" : serverName);
+    if (lane === "remote") assert.match(initialize.instructions, /clientKind=minimax-code/u);
+  }
+  for (const script of ["trelio-host-runtime-entry.mjs", "trelio-remote-mcp.mjs"]) {
+    const executable = fileURLToPath(new URL("../host-runtime/scripts/" + script, import.meta.url));
+    const flags = script.includes("entry") ? ["mcp"] : [];
+    const child = spawnSync(process.execPath, [executable, ...flags, "--minimax-code", "local"], {
+      env: { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }, input, encoding: "utf8", timeout: 20_000,
+    });
+    assert.notEqual(child.status, 0);
+    assert.equal(child.stdout, "");
+    assert.match(child.stderr, /TRELIO_MINIMAX_CODE_PROFILE_REQUIRED/u);
+  }
+  assert.notEqual(workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "minimax-code" }),
+    workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }));
+  await assert.rejects(fs.stat(env.CODEX_HOME), { code: "ENOENT" });
 });
 
-test("MiMo returns its canonical local tool when a request is sent to the remote server", async () => {
-  let remoteCalls = 0;
-  const remote = createKimiMcpHandler({ nativeClient: "mimo-desktop", connection: {
-    listTools: async () => { remoteCalls++; return []; },
-    call: async () => { remoteCalls++; return output({}); },
-  } });
-  const name = "diagnose_trelio_installation";
-  const args = { clientKind: "mimo-desktop", intent: "diagnostics" };
-  for (const request of [call(name, args), call("trelio_find_tools", { query: name }),
-    call("trelio_call_tool", { name, arguments: args })]) {
-    const { result } = await remote(request);
-    assert.equal(result.isError, true);
-    assert.deepEqual(result.structuredContent, {
-      code: "TRELIO_MIMO_LOCAL_TOOL_REQUIRED", server: "trelio-remote-skills", tool: name,
-    });
-    assert.match(result.content[0].text, /trelio-remote-skills\.diagnose_trelio_installation/u);
-    assert.doesNotMatch(result.content[0].text, /Kimi|select_tools/u);
-  }
-  assert.equal(remoteCalls, 0, "Local arguments and lookups must stay off the remote MCP connection");
-});
+for (const [nativeClient, errorPrefix] of [["mimo-desktop", "TRELIO_MIMO"], ["minimax-code", "TRELIO_MINIMAX_CODE"]]) {
+  test(`${nativeClient} projects exact remote authority and routes in MCP text while keeping the Kimi guards`, async () => {
+    const tools = [{ name: "get_task", inputSchema: { properties: { runtimeSessionProof: {} } } },
+      { name: "prepare_agent_secret_browser_fill" },
+      { name: "app_only", _meta: { ui: { visibility: ["app"] } } }];
+    const authority = { effectiveInstructions: { markdown: "Exact task authority" },
+      bridge: { action: { server: "trelio-remote-skills", tool: "continue_trelio_workspace_action" } } };
+    const connection = { instructions: () => "", listTools: async () => tools,
+      call: async (name, args) => { assert.equal(name, "get_task"); assert.deepEqual(args, { taskNumber: 1 }); return output(authority); } };
+    const remote = createKimiMcpHandler({ nativeClient, connection });
+    const result = await remote(call("trelio_call_tool", { name: "get_task", arguments: { taskNumber: 1, runtimeSessionProof: {} } }));
+    assert.ok(result.result.content.some(block => block.text.includes("Exact task authority")));
+    assert.deepEqual(result.result.structuredContent.bridge.action, authority.bridge.action,
+      "The desktop host needs the canonical local action");
+    assert.doesNotMatch(JSON.stringify(result), /privateAppGrant/u);
+    for (const name of ["prepare_agent_secret_browser_fill", "app_only"]) {
+      const denied = await remote(call(name));
+      assert.equal(denied.result.structuredContent.code, `${errorPrefix}_TOOL_UNAVAILABLE`);
+    }
+    const local = createKimiLocalMcpHandler({ nativeClient, localMessage: async (message, options) => {
+      assert.equal(options.textCompatibility, true);
+      assert.equal(options.runtimeUpgradeRecovery, null);
+      if (message.method === "tools/list") return { result: { tools: [
+        { name: "continue_trelio_workspace_action" },
+        { name: "app_only", _meta: { ui: { visibility: ["app"] } } },
+      ] } };
+      assert.equal(message.params.name, "continue_trelio_local_action");
+      return { result: output(authority) };
+    } });
+    const listed = await local({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.deepEqual(listed.result.tools.map(tool => tool.name), ["continue_trelio_workspace_action"]);
+    await local(call("continue_trelio_local_action", { route: "context" }));
+    const denied = await local(call("continue_trelio_workspace_action", { operation: "secret_browser_fill" }));
+    assert.match(denied.result.content[0].text, new RegExp(`${errorPrefix}_UNSUPPORTED_OPERATION`, "u"));
+  });
+
+  test(`${nativeClient} returns its canonical local tool when a request is sent to the remote server`, async () => {
+    let remoteCalls = 0;
+    const remote = createKimiMcpHandler({ nativeClient, connection: {
+      listTools: async () => { remoteCalls++; return []; },
+      call: async () => { remoteCalls++; return output({}); },
+    } });
+    const name = "diagnose_trelio_installation";
+    const args = { clientKind: nativeClient, intent: "diagnostics" };
+    for (const request of [call(name, args), call("trelio_find_tools", { query: name }),
+      call("trelio_call_tool", { name, arguments: args })]) {
+      const { result } = await remote(request);
+      assert.equal(result.isError, true);
+      assert.deepEqual(result.structuredContent, {
+        code: `${errorPrefix}_LOCAL_TOOL_REQUIRED`, server: "trelio-remote-skills", tool: name,
+      });
+      assert.match(result.content[0].text, /trelio-remote-skills\.diagnose_trelio_installation/u);
+      assert.doesNotMatch(result.content[0].text, /Kimi|select_tools/u);
+    }
+    assert.equal(remoteCalls, 0, "Local arguments and lookups must stay off the remote MCP connection");
+  });
+}
 
 test("Kimi reads tasks in the first and later chats using a cached startup catalogue", async () => {
   const input = new PassThrough(), stream = new PassThrough();
