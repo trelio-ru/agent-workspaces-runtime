@@ -175,8 +175,10 @@ Windows keeps all eleven assistant suites, the shared Workspace process/finish/
 directory/files boundaries, local context/policy/proof, signed hook chain,
 hash-pinned real Codex CLI → synthetic CMD MCP startup, runtime entry and plugin
 preservation. Native ACL/DPAPI/private session still execute on Node22/24 and
-under the existing standard-user fixture; ARM64 retains its native tests. Human
-diagnostics/onboarding/accounts/Python, unrelated browser/OAuth/Remote MCP and
+under the existing standard-user fixture. ARM64 installs the committed root
+lock before its native tests because the shared source imports locked crypto
+packages. Human diagnostics/onboarding/accounts/Python, unrelated
+browser/OAuth/Remote MCP and
 slow shared cache/timeout groups run only in full. No production deadline,
 assertion, security admission or native fixture is relaxed.
 

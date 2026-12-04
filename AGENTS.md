@@ -2209,6 +2209,7 @@ Exact legacy template bytes для распознавания при мигра�
   без повторной публикации.
   GitHub-hosted профиль сохраняется: unknown/shared/native/crypto/hook/transport/
   CI требуют полной матрицы Windows, ARM64, macOS и browser jobs при релизе.
+  Windows ARM64 ставит exact корневые зависимости перед тестами общего runtime.
   При обычном вливании их проверяет локальный план. [Контракт CI](docs/runtime-ci.md).
 - После read-back очередь удаляет свою опубликованную origin-ветку по SHA.
   Pending cleanup повторяется через `git:integrate -- --retry-cleanup <ticket>`.

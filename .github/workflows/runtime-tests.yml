@@ -254,6 +254,10 @@ jobs:
         with:
           node-version: 24.21.0
           architecture: arm64
+      # The private worker fixtures import the shared source runtime, including
+      # its locked crypto packages. The native worker artifact has only binaries.
+      - name: Install exact ARM64 test dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Verify native ARM64 ACL and DPAPI
         run: node tests/trelio-windows-native-private.test.mjs
       - name: Verify native ARM64 caller browser continuation
