@@ -768,6 +768,7 @@ test('already integrated release skips empty PR creation but still requires late
   // SHA; the actual verifier still performs its complete CLI/API state machine.
   command(cwd, 'remote', 'set-url', 'origin', 'https://github.com/fixture/runtime.git');
   const bin = path.join(f.root, 'bin'), state = path.join(f.root, 'api-state.json');
+  const jobQueries = path.join(f.root, 'job-queries');
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, 'gh'), `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -784,8 +785,21 @@ if (endpoint.includes('/workflows/')) {
 }
 else if (endpoint.includes('/jobs?')) {
   const params = new URLSearchParams(endpoint.split('?')[1]);
-  if (params.get('per_page') !== '25') process.exit(92);
+  const pageSize = Number(params.get('per_page'));
+  if (params.get('filter') !== 'all') process.exit(92);
   const page = Number(params.get('page'));
+  const offset = (page - 1) * pageSize;
+  const split = ['split-job-pages', 'split-job-pages-failed'].includes(s.mode);
+  if (split) {
+    fs.appendFileSync(${JSON.stringify(jobQueries)}, pageSize + ':' + page + '\\n');
+    // Both larger requests fail for the same unread offset. Page 1 was
+    // received already and must not be discarded or requested again.
+    if (offset >= 25 && pageSize > 1) {
+      process.stdout.write('HTTP/2.0 502 Bad Gateway\\r\\n\\r\\n{}');
+      process.exitCode = 1;
+      return;
+    }
+  }
   if (page === 2 && ['temporary-jobs', 'denied-jobs'].includes(s.mode)) {
     const temporary = s.mode === 'temporary-jobs';
     fs.writeFileSync(${JSON.stringify(state)}, JSON.stringify({mode: 'success'}));
@@ -805,9 +819,10 @@ else if (endpoint.includes('/jobs?')) {
   // substitute for the complete exact attempt, even if the workflow is green.
   const jobs = Array.from({length: 26}, (_, index) => ({id: 9 + index, run_id: 5,
     run_attempt: 2, head_sha: run.head_sha, name: index === 25 ? 'Required' : 'Other ' + index,
-    status: 'completed', conclusion: 'success', runner_group_name: 'GitHub Actions'}));
+    status: 'completed', conclusion: s.mode === 'split-job-pages-failed' && index === 25 ? 'failure' : 'success',
+    runner_group_name: 'GitHub Actions'}));
   result = {total_count: jobs.length,
-    jobs: s.mode === 'truncated-jobs' && page === 2 ? [] : jobs.slice((page - 1) * 25, page * 25)};
+    jobs: s.mode === 'truncated-jobs' && page === 2 ? [] : jobs.slice(offset, offset + pageSize)};
 }
 else if (endpoint.endsWith('/actions/runs/5')) result = run;
 else process.exit(91);
@@ -861,6 +876,13 @@ process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
     }
     assert.equal(validated, 3, 'unrelated errors and partial responses stay closed');
     assert.equal(dispatched, 1, 'only the confirmed empty inventory can dispatch');
+    fs.writeFileSync(state, JSON.stringify({mode: 'split-job-pages'}));
+    await verify();
+    assert.deepEqual(fs.readFileSync(jobQueries, 'utf8').trim().split('\n'), ['25:1', '25:2', '5:6', '1:26']);
+    assert.equal(validated, 4, 'smaller pages still supply the complete exact attempt');
+    fs.writeFileSync(state, JSON.stringify({mode: 'split-job-pages-failed'}));
+    await assert.rejects(verify(), /Unsuccessful exact hosted job/);
+    assert.equal(validated, 4, 'a failed required job on a smaller page still blocks publication');
   } finally { process.env.PATH = originalPath; }
 });
 

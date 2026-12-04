@@ -2177,7 +2177,9 @@ Exact legacy template bytes для распознавания при мигра�
   Shell transport retries only natural live-FIFO mutex acquisition under one fixed bound; never delete an unchanged dead/foreign claim, borrow authority or replay a push.
   Правила версии, восстановления и общего maintainer dependency –
   [контракт координации](docs/git-coordination.md).
-  GitHub jobs читаются страницами по 25. Для каждого имени берётся последняя
+  GitHub jobs читаются страницами по 25. При HTTP 502 повторяй с того же
+  непрочитанного места страницами по пять и при необходимости по одному.
+  Для каждого имени берётся последняя
   попытка в том же run и SHA. Успех сохраняется при выборочном повторе
   с тем же планом и неизменными входными артефактами.
   Временная занятость CI и TCP dial timeout точного GitHub GET до HTTP-ответа

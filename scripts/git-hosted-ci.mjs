@@ -30,7 +30,12 @@ export async function waitForCi({observe, timeoutMs, pollMs, onPending = () => {
   }
 }
 
-class TemporaryHostedRead extends Error {}
+class TemporaryHostedRead extends Error {
+  constructor(httpStatus) {
+    super('GitHub CI metadata is temporarily unavailable');
+    this.httpStatus = httpStatus;
+  }
+}
 
 function isGitHubDialTimeout(endpoint, result) {
   // gh reports this exact Go transport error before it receives any HTTP
@@ -53,7 +58,7 @@ export function api(cwd, endpoint) {
   const status = /^HTTP\/\S+ (\d{3})(?: [^\r\n]*)?\r?\n/u.exec(result.stdout ?? '')?.[1];
   if ((!result.error && result.status === 1 && ['502', '503', '504'].includes(status))
     || isGitHubDialTimeout(endpoint, result)) {
-    throw new TemporaryHostedRead('GitHub CI metadata is temporarily unavailable');
+    throw new TemporaryHostedRead(status);
   }
   const separator = /\r?\n\r?\n/u.exec(result.stdout ?? '');
   if (result.error || result.status !== 0 || result.stderr || status !== '200' || !separator) {
@@ -118,19 +123,29 @@ export function validateJobs(run, pages, names) {
   }
   return jobs;
 }
-function pages(readApi, cwd, endpoint, key) {
-  // Job inventories contain full step arrays. Large workflow matrices can
-  // trigger GitHub 502 responses for pages of 100 even after a successful run.
-  // Read smaller job pages and retain the original 2,000-entry safety bound.
-  const pageSize = key === 'jobs' ? 25 : 100;
-  const maximumPageCount = 2_000 / pageSize;
+function pages(cwd, endpoint, key) {
+  let pageSize = key === 'jobs' ? 25 : 100;
+  let offset = 0;
   const result = [];
-  for (let page = 1; page <= maximumPageCount; page++) {
-    const value = readApi(cwd, `${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=${pageSize}&page=${page}`);
-    if (value === undefined) return undefined;
+  while (offset < 2_000) {
+    const page = offset / pageSize + 1;
+    let value;
+    try {
+      value = api(cwd, `${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=${pageSize}&page=${page}`);
+    } catch (error) {
+      // GitHub has returned 502 for job pages of 25 and 5 while still
+      // serving individual entries. Each smaller size
+      // divides the previous one, so resume at the same unread offset. Never
+      // skip a failed page or switch away from the original filter and run.
+      if (key !== 'jobs' || !(error instanceof TemporaryHostedRead)
+        || error.httpStatus !== '502' || pageSize === 1) throw error;
+      pageSize /= 5;
+      continue;
+    }
     if (!Array.isArray(value[key]) || !Number.isSafeInteger(value.total_count)) throw Error('Incomplete hosted pagination');
     result.push(value);
-    if (result.flatMap(item => item[key]).length === value.total_count) return result;
+    offset += value[key].length;
+    if (offset === value.total_count) return result;
     if (value[key].length < pageSize) throw Error('Truncated hosted pagination');
   }
   throw Error('Hosted pagination exceeded bound');
@@ -156,16 +171,9 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
   let pinnedRunId = pinnedRelease?.runId;
   const dispatched = new Set();
   if (pinnedRelease?.dispatchRequested) dispatched.add(requirements[0].file);
-  function readApi(...args) {
-    try { return api(...args); } catch (error) {
-      if (!(error instanceof TemporaryHostedRead) || !prepare) throw error;
-      return undefined;
-    }
-  }
   async function observe() {
     if (checkPull) {
-      const pulls = readApi(cwd, `repos/${repo}/pulls?head=${encodeURIComponent(repo.split('/')[0] + ':' + branch)}&base=main&state=open&per_page=100`);
-      if (pulls === undefined) return 'pending';
+      const pulls = api(cwd, `repos/${repo}/pulls?head=${encodeURIComponent(repo.split('/')[0] + ':' + branch)}&base=main&state=open&per_page=100`);
       if (!Array.isArray(pulls) || pulls.length > 1) throw Error('Ambiguous pull-request inventory');
       if (!pulls.length) {
         const result = spawnSync('gh', ['pr', 'create', '--repo', repo, '--base', 'main', '--head', branch,
@@ -178,8 +186,7 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
     for (const requirement of requirements) {
       let runId = pinnedRunId;
       if (!runId) {
-        const all = pages(readApi, cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}`, 'workflow_runs');
-        if (all === undefined) return 'pending';
+        const all = pages(cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}`, 'workflow_runs');
         const matching = all.flatMap(page => page.workflow_runs).filter(run => run.head_sha === sha && run.event === event)
           .sort((a, b) => b.id - a.id);
         if (!matching.length && prepare && dispatch && !dispatched.has(requirement.file)) {
@@ -195,8 +202,7 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
         }
         runId = matching[0].id;
       }
-      const run = readApi(cwd, `repos/${repo}/actions/runs/${runId}`);
-      if (run === undefined) return 'pending';
+      const run = api(cwd, `repos/${repo}/actions/runs/${runId}`);
       if (run.id !== runId || run.repository?.full_name !== repo || run.head_sha !== sha || run.event !== event
         || run.path !== `.github/workflows/${requirement.file}`) throw Error(`Wrong hosted CI run: ${requirement.file}`);
       if (pinnedRelease && !pinnedRunId) {
@@ -207,17 +213,20 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
       if (run.conclusion !== 'success') {
         throw Error(`Exact hosted gate failed: ${requirement.file} (run ${runId}); rerun the failed jobs on that run`);
       }
-      const jobsPages = pages(readApi, cwd, `repos/${repo}/actions/runs/${run.id}/jobs?filter=all`, 'jobs');
-      if (jobsPages === undefined) return 'pending';
+      const jobsPages = pages(cwd, `repos/${repo}/actions/runs/${run.id}/jobs?filter=all`, 'jobs');
       validateJobs(run, jobsPages, requirement.jobs);
       await validate?.({run, jobsPages, requirement});
-      const current = readApi(cwd, `repos/${repo}/actions/runs/${run.id}`);
-      if (current === undefined) return 'pending';
+      const current = api(cwd, `repos/${repo}/actions/runs/${run.id}`);
       if (current.run_attempt !== run.run_attempt || current.status !== 'completed' || current.conclusion !== 'success') throw Error('Hosted attempt changed while verifying');
     }
     return pending ? 'pending' : 'ready';
   }
-  await waitForCi({observe, timeoutMs: prepare ? timeoutMs : 0, pollMs,
+  await waitForCi({observe: async () => {
+    try { return await observe(); } catch (error) {
+      if (!(error instanceof TemporaryHostedRead) || !prepare) throw error;
+      return 'pending';
+    }
+  }, timeoutMs: prepare ? timeoutMs : 0, pollMs,
     onPending: () => console.log(`Waiting for exact hosted PR gate: ${sha}`),
     timeoutMessage: 'Exact hosted PR gate is incomplete; source retained'});
 }

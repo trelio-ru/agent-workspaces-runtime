@@ -93,8 +93,10 @@ The runtime tag verifier reads the effective producer names and rejects an
 older consumer of a superseded planner or worker. It rechecks the run
 after loading the evidence so a concurrent retry cannot admit old results.
 
-Hosted verification reads jobs in pages of 25. Truncated and duplicate
-inventories fail verification.
+Hosted verification starts with 25 jobs per page. If GitHub returns HTTP 502
+for a job page, retry at the same offset with pages of five, then one if
+necessary. Keep the same run and complete attempt history. Truncated and
+duplicate inventories fail verification.
 
 A CI adapter waits inside its existing ticket only for an explicit pending
 observation. The shared `waitForCi` helper in `./hosted-ci` has one time budget.
@@ -116,9 +118,10 @@ contain the classified failure without raw Git stderr or remote URLs. Only
 reads enter this retry loop. The guarded main and tag transport verifies remote
 state before retrying an ambiguous push.
 
-An active hosted preparation treats HTTP 502, 503 and 504 on a GitHub metadata
-GET as pending. It also treats a GitHub CLI TCP dial timeout as pending when
-the diagnostic identifies the exact API URL and no HTTP bytes were received.
+An active hosted preparation treats unresolved HTTP 502, 503 and 504 on a
+GitHub metadata GET as pending. It also treats a GitHub CLI TCP dial timeout
+as pending when the diagnostic identifies the exact API URL and no HTTP
+bytes were received.
 The next read checks the exact workflow and attempt again, including all job
 pages. Other failures, partial or invalid data, and a failed check stop the current
 invocation. The source and CI identity remain available for release resume.
