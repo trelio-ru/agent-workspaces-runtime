@@ -11,14 +11,18 @@ import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthent
 const startWorker = (config, context) => {
   context.AbortController ??= AbortController;
   context.chrome.contentSettings ??= { notifications: { async set() {}, async get() { return { setting: 'block' }; } } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()});`, context);
+  // Keep the worker's actual policy in the VM with a controlled pacing clock.
+  // Each test preserves its own timers for native replies, leases and cleanup.
+  let time = 0;
+  context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()});`, context);
 };
 
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -27,9 +31,13 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
   const open = (type = nextType, message = 'Send the reviewed message?', extra = {}) => nativeEvent({ tabId: 1 }, 'Page.javascriptDialogOpening',
     { type, message, url: currentUrl, ...extra });
+  let monotonicTime = 0;
+  const dispatchTimes = [];
   const context = { URL, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID, subtle: webcrypto.subtle },
-    // Real event-loop yields, without the unrelated post-input animation wait.
-    setTimeout(fn) { return setTimeout(fn, 0); }, clearTimeout,
+    testPacing: { now: () => monotonicTime, random: () => 0, async sleep(ms) { await onPacingWait?.(ms); monotonicTime += ms; } },
+    // Keep real event-loop yields. Advance the monotonic timer by the actual
+    // requested duration so the production pacing loop runs without wall time.
+    setTimeout(fn, ms) { return setTimeout(() => { monotonicTime += ms; fn(); }, 0); }, clearTimeout,
     OffscreenCanvas: class {
       getContext() { return { fillRect() {}, fillText(value) { raster.push(value); } }; }
       async convertToBlob() { return { async arrayBuffer() { return Uint8Array.of(1, 2, 3).buffer; } }; }
@@ -62,12 +70,14 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
             return { data: pngHeader.toString('base64') };
           }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseWheel') await mouseWheel?.();
+          if (method === 'Input.dispatchMouseEvent' && args.type === 'mousePressed') dispatchTimes.push(['click', monotonicTime]);
           if (assistantBrowserSecrets && method === 'Runtime.evaluate') {
             if (args.expression.startsWith('globalThis.__trelioSecretBrowserApply(')) return { result: { value: { outcome: 'succeeded' } } };
             if (args.expression.startsWith('globalThis.__trelioSecretBrowserCheckFollowingClick')) return { result: { value: secretHit } };
           }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
             clicks++;
+            if (plainInput) return {};
             if (uploadChooser) {
               nativeEvent({ tabId: 1, ...(uploadChooser.outOfProcess ? { sessionId: 'foreign' } : {}) }, 'Page.fileChooserOpened',
                 { frameId: 'picker', backendNodeId: 3, mode: 'selectSingle' });
@@ -82,7 +92,10 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
             return new Promise((resolve, reject) => { release = resolve; rejectInput = reject; queueMicrotask(() => open()); });
           }
           if (method === 'Input.dispatchKeyEvent' && args.type === 'keyDown') {
-            keys++; return new Promise(resolve => { release = resolve; queueMicrotask(() => open()); });
+            keys++;
+            dispatchTimes.push(['Enter', monotonicTime]);
+            if (plainInput) return {};
+            return new Promise(resolve => { release = resolve; queueMicrotask(() => open()); });
           }
           if (method === 'Input.dispatchKeyEvent' && args.type === 'keyUp') keyUps++;
           if (method === 'Page.handleJavaScriptDialog') {
@@ -109,7 +122,16 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       tabs: { onCreated: { addListener(fn) { tabCreated = fn; } }, onRemoved: events,
         async query() { return [...openTabs].map(id => ({ id, windowId: 1, url: currentUrl, status: 'complete', active: id === selectedTab })); },
         async get(id) { return { id, url: currentUrl, status: 'complete' }; },
-        async update(_id, input) { assert.equal(policy.length, 1, 'notification policy precedes provider navigation'); tabUpdates.push(JSON.parse(JSON.stringify(input))); if(input.url)navigation.push(input.url);currentUrl = input.url || currentUrl; return { id: 1, url: currentUrl, status: 'complete' }; },
+        async update(_id, input) {
+          assert.equal(policy.length, 1, 'notification policy precedes provider navigation');
+          tabUpdates.push(JSON.parse(JSON.stringify(input)));
+          if (input.url) {
+            navigation.push(input.url);
+            if (input.url.startsWith('https:')) dispatchTimes.push(['navigate', monotonicTime]);
+          }
+          currentUrl = input.url || currentUrl;
+          return { id: 1, url: currentUrl, status: 'complete' };
+        },
         async sendMessage(_id, message, target) {
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
           if (message.kind.startsWith('protected-password-')) return protectedFormProbe?.(message.kind);
@@ -144,7 +166,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       responseStatusCode: 200, responseHeaders: [{ name: 'Content-Type', value: contentType }] });
     await tick();
   };
-  return { dispatch, open, sent, answers, policy, raster, navigation, transport, nativeCommands, windowUpdates, tabUpdates, networkRules, runtimeMessage,
+  return { dispatch, dispatchTimes, open, sent, answers, policy, raster, navigation, transport, nativeCommands, windowUpdates, tabUpdates, networkRules, runtimeMessage,
     frameEvent: (method, params, tabId = 1, sessionId) =>
       nativeEvent(sessionId ? { tabId, sessionId } : { tabId }, method, params),
     restoreDocument(id) {
@@ -171,6 +193,40 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     failInput() { rejectInput?.(Error('PRIVATE_INPUT_FAILURE')); },
   };
 }
+
+test('one managed worker spaces mixed navigation, clicks, Enter and submit with the same dispatch clock', async () => {
+  const worker = await dialogWorker({ plainInput: true, resolveNavigationLink: () => ({ url: 'https://example.test/source' }) });
+  const ready = value => { assert.equal(value.state, 'ready'); return value; };
+  const point = view => ({ frameId: view.frameId, x: 25, y: 25 });
+  let view = ready(await worker.dispatch('read-text'));
+  view = ready(await worker.dispatch('click', point(view)));
+  view = ready(await worker.dispatch('key', { frameId: view.frameId, key: 'Enter' }));
+  view = ready(await worker.dispatch('submit', { action: 'click', ...point(view) }));
+  view = ready(await worker.dispatch('request-ready', { frameId: view.frameId }));
+  view = ready(await worker.dispatch('submit', { action: 'key', frameId: view.frameId, key: 'Enter' }));
+  view = ready(await worker.dispatch('follow-link', point(view)));
+  ready(await worker.dispatch('navigate', { url: 'https://example.test/next' }));
+  assert.deepEqual(worker.dispatchTimes.map(([action]) => action), ['navigate', 'click', 'Enter', 'click', 'Enter', 'navigate', 'navigate']);
+  for (const [index, [, time]] of worker.dispatchTimes.entries()) {
+    if (index) assert.equal(time - worker.dispatchTimes[index - 1][1], index === 4 ? 2600 : 2000);
+  }
+});
+
+test('a frame that expires during the pacing wait cannot dispatch native input', async () => {
+  let wallTime = 100_000;
+  const clock = class extends Date { static now() { return wallTime; } };
+  const worker = await dialogWorker({ plainInput: true, leaseMs: 120_000, clock,
+    onPacingWait: ms => { wallTime += ms; } });
+  const view = await worker.dispatch('read-text');
+  assert.equal(view.state, 'ready');
+  wallTime += 59_000;
+  const point = { frameId: view.frameId, x: 25, y: 25 };
+  assert.equal((await worker.dispatch('click', point)).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 0);
+  const renewed = await worker.dispatch('read-text');
+  assert.equal((await worker.dispatch('click', { ...point, frameId: renewed.frameId })).state, 'ready');
+  assert.equal(worker.counts().clicks, 1);
+});
 
 test('a signed editor route projects only the top document ID and its valid selected tab', async () => {
   const worker = await dialogWorker({ referenceRoutes: [

@@ -2069,6 +2069,11 @@ Exact legacy template bytes для распознавания при мигра�
   same-origin frame. Signed embedded pickers retain their route policy.
   Standalone `read-text` uses the rendered controls and issues the same frame
   tokens as a screenshot. Navigation and input still return images by default.
+  The shared worker paces agent navigation, link follow, clicks and Enter with
+  one monotonic 2–15s interval across its tabs. Native file-action clicks share
+  that interval. Explicit `submit` retains its existing result-review contract.
+  Wait before validating input for dispatch and keep read, scroll, typing,
+  native dialog answers and manual work immediate. Test mixed input paths.
   Ordinary file and audio downloads use the existing private receipt; explicit
   opaque attachments preserve bytes without adding a file-only origin.
   No skill selection or business Run for this tool.

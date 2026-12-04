@@ -51,9 +51,9 @@ export function selectProtectedPasswordContinuation(form) {
  * and Google AI Search skills. The owning browser worker keeps ONE controller
  * for the logical search session; short CLI calls must not reset its clock.
  *
- * Only the model can decide whether a fresh observation contains the completed
- * result of the new request. Everything else (serialization, random interval,
- * remaining wait and ambiguous-outcome fence) is enforced here, not by a prompt.
+ * Explicit searches also retain their result-review contract. Ordinary browser
+ * actions share a dispatch deadline without needing to identify a site's search
+ * controls or teach every caller to use submit.
  * Injected clocks/timers are test dependencies, never browser/model arguments.
  */
 export function createBrowserRequestPacing({
@@ -61,9 +61,21 @@ export function createBrowserRequestPacing({
   random = () => Math.random(),
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
 } = {}) {
-  let state = 'initial', observedAt = null, nextRequestAt = 0;
+  let state = 'initial', observedAt = null, nextRequestAt = 0, nextDispatchAt = 0;
+  // Inclusive integer range [2000, 15000]. A monotonic deadline handles early
+  // timers and lets time already spent reading or thinking count toward the wait.
+  const interval = () => 2000 + Math.floor(random() * 13001);
+  async function waitUntil(deadline) {
+    let remainingMs = deadline - now();
+    while (remainingMs > 0) {
+      await sleep(Math.ceil(remainingMs));
+      remainingMs = deadline - now();
+    }
+  }
   return Object.freeze({
     get state() { return state; },
+    waitForDispatch() { return waitUntil(nextDispatchAt); },
+    recordDispatch() { nextDispatchAt = now() + interval(); },
     async submit(sendOnce) {
       if (state !== 'initial' && state !== 'ready') throw new Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
       const needsPause = state === 'ready';
@@ -71,15 +83,7 @@ export function createBrowserRequestPacing({
       // not race the same ready state or obtain its own independent timer.
       state = 'waiting';
       try {
-        if (needsPause) {
-          let remainingMs = nextRequestAt - now();
-          while (remainingMs > 0) {
-            await sleep(Math.ceil(remainingMs));
-            // Timers can fire early. A monotonic deadline, not a single sleep,
-            // owns the interval. Thinking/reading time already counts toward it.
-            remainingMs = nextRequestAt - now();
-          }
-        }
+        if (needsPause) await waitUntil(nextRequestAt);
         observedAt = null;
         state = 'submitting';
         const result = await sendOnce();
@@ -100,9 +104,8 @@ export function createBrowserRequestPacing({
     },
     resultsReady() {
       if (!['awaiting-results', 'unknown'].includes(state) || observedAt === null) throw new Error('BROWSER_REQUEST_NO_RESULT_TO_REVIEW');
-      // Inclusive integer range [2000, 15000], selected once per reviewed new
-      // result. Timestamp is the observation time, before semantic model review.
-      nextRequestAt = observedAt + 2000 + Math.floor(random() * 13001);
+      // Timestamp is the fresh observation time, before semantic model review.
+      nextRequestAt = observedAt + interval();
       state = 'ready';
     },
   });

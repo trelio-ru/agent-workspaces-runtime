@@ -329,7 +329,11 @@ test('lifecycle failure callbacks contain closed original errno/syscall only, ne
   assert.doesNotMatch(JSON.stringify(visualLifecycleFailureEvidence(error)), /PRIVATE|SECRET|path|cookie|message|stack/u);
 });
 
-test('native site dialogs recover without replay in text/image modes and restored profiles deny notifications', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
+// Seven paced transitions per mode. Dialog answers remain part of the original
+// action. Budget the production sampler's full range without changing the
+// individual input, native-dialog, read-back or cleanup deadlines.
+const dialogPacingBudgetMs = 7 * 15_000;
+test('native site dialogs recover without replay in text/image modes and restored profiles deny notifications', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 + 2 * dialogPacingBudgetMs }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-dialog-')));
   const effects = [], promptAnswers = [], oversizedAnswers = [], pagedAnswers = [];
   let snapshot, browser, clickStarts = 0, unwantedNavigation = 0;
@@ -397,7 +401,7 @@ test('native site dialogs recover without replay in text/image modes and restore
     for (const observationMode of ['text', 'image']) {
       browser = new ExtensionVisualBrowser({ dependencies, store, observationMode,
         policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin],
-        lease: { deadlineAt: Date.now() + 75_000 }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
+        lease: { deadlineAt: Date.now() + 75_000 + dialogPacingBudgetMs }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
       const url = observationMode === 'text' ? origin + '/?layout=offset' : origin;
       let view = ready(await browser.call('navigate', { url }));
       if (observationMode === 'text') assert.match(view.text, /Notification state:\s+denied/);
@@ -1261,7 +1265,10 @@ test('manual window close and ready save once before unlocking images; crash pre
   }
 });
 
-test('document guard follows headerless redirects, blocks final files and isolates rejected subframes', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async () => {
+// Eleven dispatched navigations after startup, including accepted link
+// follows and refused documents. Rejected link lookups send no request.
+const documentPacingBudgetMs = 11 * 15_000;
+test('document guard follows headerless redirects, blocks final files and isolates rejected subframes', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 + documentPacingBudgetMs }, async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-redirect-')));
   let childRequests = 0;
   const linkRequests = [];
@@ -1343,7 +1350,7 @@ test('document guard follows headerless redirects, blocks final files and isolat
   const origin = `http://127.0.0.1:${server.address().port}`;
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
   const store = { directory, async read() {}, async prepare() {}, async write() {}, close() {} };
-  const browser = new ExtensionVisualBrowser({ dependencies, store, policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], observationMode: 'text', lease: { deadlineAt: Date.now() + 110_000 }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
+  const browser = new ExtensionVisualBrowser({ dependencies, store, policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], observationMode: 'text', lease: { deadlineAt: Date.now() + 110_000 + documentPacingBudgetMs }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
   try {
     for (const suffix of ['/short', '/chain']) {
       const result = await browser.call('navigate', { url: origin + suffix });

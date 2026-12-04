@@ -999,7 +999,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (Date.now() >= config.deadlineAt) throw Error('lease_expired');
     if (manual || authenticating) throw Error('manual_control_active');
     if (guardFailed) throw documentBlocked(guardDiagnostic);
-    if (observation.generation !== navigationGeneration(observation.tabId)) throw Error('stale_frame');
+    if (observation && observation.generation !== navigationGeneration(observation.tabId)) throw Error('stale_frame');
+  }
+  async function waitForAgentDispatch(signal, observation) {
+    await requestPacing.waitForDispatch();
+    signal?.throwIfAborted();
+    if (stopping) throw Error('session_closed');
+    if (currentDialog()) throw Error('stale_frame');
+    // The serial worker uses one interval for native activation. Check the
+    // same document again after waiting, including a frame spent by a file
+    // or link resolver. An unframed navigation still uses the original lease.
+    assertInputCurrent(observation);
+    if (observation && Date.now() - observation.at > 60_000) throw Error('stale_frame');
   }
   function dialogRefusal(dialog) {
     // A renderer blocked by a dialog cannot answer the credential guard. Only
@@ -1717,6 +1728,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (guardFailed) throw documentBlocked(guardDiagnostic);
     if (op === 'navigate') {
       const url = allowedNavigation(args.url);
+      await waitForAgentDispatch(signal);
       submittedLogin = undefined;
       submittedPassword = undefined;
       frame = undefined;
@@ -1732,6 +1744,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       navigationStage?.('navigate_attach');
       await attach(target.id);
       navigationStage?.('navigate_update');
+      assertInputCurrent();
+      requestPacing.recordDispatch();
       await chrome.tabs.update(target.id, { url });
       navigationStage?.('navigate_settle');
       await pause(1000);
@@ -1754,6 +1768,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Spend before inspecting the hit or dispatching anything. A lost
       // response, changed button or stale frame cannot authorize another click.
       followingSecretClick = undefined;
+      await waitForAgentDispatch(signal);
       const tab = await selected();
       const { frameTree } = await command(tab.id, 'Page.getFrameTree');
       assertInputCurrent(original);
@@ -1774,6 +1789,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (hit?.result?.value !== true || currentDialog() || Date.now() >= binding.followingClickExpiresAt)
         throw Error('stale_frame');
       frame = undefined; observedFrameId = undefined;
+      requestPacing.recordDispatch();
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
       assertInputCurrent(original);
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
@@ -1809,11 +1825,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!['navigate', 'click', 'key'].includes(action) || (action === 'key' && input.key !== 'Enter')) throw Error('invalid_input');
       // Re-enter the normal input path AFTER the remaining wait. Its frame,
       // manual gate, origin and original lease must still be valid then.
-      return requestPacing.submit(() => execute(action, input));
+      return requestPacing.submit(() => execute(action, input, navigationStage, signal));
     }
     navigationStage?.('input_frame');
     const f = frame;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
+    // Ordinary clicks and Enter can invoke native forms or site handlers.
+    // Apply the shared slot before further input checks, even outside submit.
+    if (op === 'click' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
     navigationStage?.('input_credential_guard');
@@ -1844,6 +1863,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!config.standaloneBrowser && new URL(link.url).origin !== new URL(tab.url).origin)
         return { state: 'error', reason: 'navigation_origin_mismatch' };
       const url = allowedNavigation(link.url);
+      await waitForAgentDispatch(signal, f);
+      requestPacing.recordDispatch();
       await chrome.tabs.update(f.tabId, { url });
       await pause(1000);
       return captureDefault(navigationStage);
@@ -1861,6 +1882,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       let value = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_audio_link', x, y }, { frameId: 0 });
       current();
       if (!value?.url) {
+        // The fallback really clicks the page, so it uses the same slot as a
+        // normal click. The link-only read takes neither the slot nor a wait.
+        await waitForAgentDispatch(signal, f);
+        current();
         const nonce = crypto.randomUUID(); let timer, abort;
         const source = new Promise((resolve, reject) => {
           abort = () => reject(signal.reason);
@@ -1873,6 +1898,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_audio_click', nonce, x, y, until }, { frameId: 0 });
           current();
           if (ack?.ready !== true) throw Error('attachment_link_required');
+          requestPacing.recordDispatch();
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
           current();
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
@@ -1911,6 +1937,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (config.fileUploads !== true || pendingUpload || !Array.isArray(args.files)
         || args.files.length < 1 || args.files.length > 32
         || args.files.some(file => typeof file !== 'string' || !file || file.length > 4096 || /[\u0000-\u001f]/u.test(file))) throw Error('invalid_input');
+      await waitForAgentDispatch(signal, f);
       const until = Math.min(Date.now() + 10_000, config.deadlineAt);
       let timer;
       const selectedFiles = new Promise((resolve, reject) => {
@@ -1924,6 +1951,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         // This is one normal trusted click, not selector lookup or a synthetic
         // change event. The native chooser supplies the exact input identity.
         assertInputCurrent(f);
+        requestPacing.recordDispatch();
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
         assertInputCurrent(f);
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
@@ -1948,6 +1976,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         // anchor href. A fixed one-click MAIN router captures that destination
         // locally before Chrome can activate a popup. No site code is read or
         // evaluated, and a timeout never falls back to opening a native window.
+        await waitForAgentDispatch(signal, f);
         const nonce = crypto.randomUUID(); let linkTimer, abort, intercepting = false;
         const tree = await command(f.tabId, 'Page.getFrameTree');
         signal?.throwIfAborted();
@@ -1986,6 +2015,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           ] });
           signal?.throwIfAborted();
           assertInputCurrent(f);
+          requestPacing.recordDispatch();
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
           signal?.throwIfAborted();
           assertInputCurrent(f);
@@ -2022,6 +2052,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       let routed, routeFailure;
       pendingLink = { tabId: f.tabId, resolve: value => { routed = value; }, reject: error => { routeFailure = error; } };
       try {
+        // A page can act on mousemove or mousedown before the click ACK. Start
+        // the interval before the first native input, even if its reply is lost.
+        requestPacing.recordDispatch();
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
         assertInputCurrent(f);
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
@@ -2080,6 +2113,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       }
       const keys = { Enter: [13, 'Enter', 'Enter'], Tab: [9, 'Tab', 'Tab'], Escape: [27, 'Escape', 'Escape'], Backspace: [8, 'Backspace', 'Backspace'], Delete: [46, 'Delete', 'Delete'], ArrowUp: [38, 'ArrowUp', 'ArrowUp'], ArrowDown: [40, 'ArrowDown', 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft', 'ArrowLeft'], ArrowRight: [39, 'ArrowRight', 'ArrowRight'], Home: [36, 'Home', 'Home'], End: [35, 'End', 'End'], PageUp: [33, 'PageUp', 'PageUp'], PageDown: [34, 'PageDown', 'PageDown'], 'Control+A': [65, 'a', 'KeyA', 2], 'Meta+A': [65, 'a', 'KeyA', 4], 'Shift+Tab': [9, 'Tab', 'Tab', 8] };
       const spec = keys[args.key]; if (!spec) throw Error('invalid_input');
+      if (args.key === 'Enter') requestPacing.recordDispatch();
       await command(f.tabId, 'Input.dispatchKeyEvent', { type: args.key === 'Enter' ? 'keyDown' : 'rawKeyDown', windowsVirtualKeyCode: spec[0], key: spec[1], code: spec[2], modifiers: spec[3] || 0,
         ...(args.key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),
         ...(['Meta+A', 'Control+A'].includes(args.key) ? { commands: ['selectAll'] } : {}),
@@ -2296,7 +2330,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       startupProgress('debugger_attach');
       await attach(initial.id);
       startupProgress('initial_navigation');
-      initial = await chrome.tabs.update(initial.id, { url: allowedNavigation(config.initialUrl) });
+      const url = allowedNavigation(config.initialUrl);
+      if (!manual) requestPacing.recordDispatch();
+      initial = await chrome.tabs.update(initial.id, { url });
       // Manual setup must not announce its window before the first document has
       // loaded: a fast ready/close otherwise snapshots an unopened login page.
       // Read only browser tab metadata, under the original absolute deadline.
