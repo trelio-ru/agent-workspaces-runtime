@@ -248,7 +248,10 @@ test('both closed variants cross MCP; default image mode rejects text commands b
   assert.deepEqual(visualExtensionManifest(['https://example.test/*'], 1234, 'text').content_scripts[0].js, ['link-router.js', 'authentication.js', 'text-observer.js']);
 });
 
-test('native fixed text reader: read-only documents, paging, secrets, stale frame and manual gate', { skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 120_000 }, async () => {
+// The fixture issues up to 13 paced navigations, clicks and submits. Include
+// their maximum interval in the same fixed test lease as the browser work.
+const textReaderPacingBudgetMs = 13 * 15_000;
+test('native fixed text reader: read-only documents, paging, secrets, stale frame and manual gate', { skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 120_000 + textReaderPacingBudgetMs }, async t => {
   const directory = new URL('../host-runtime/scripts/', import.meta.url);
   const fixture = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-text-fixture-')));
   let received, window, externalRequests = 0;
@@ -277,7 +280,10 @@ test('native fixed text reader: read-only documents, paging, secrets, stale fram
   const { loadVisualDependencies } = await import(new URL('trelio-visual-bootstrap.mjs', directory));
   const { createVisualOriginPolicy } = await import(new URL('trelio-visual-browser.mjs', directory));
   const dependencies = await loadVisualDependencies();
-  const browser = new ExtensionVisualBrowser({ dependencies, observationMode: 'text', externalNavigation: true, testWindowController: value => { window = value; }, store: { directory: fixture, async read() { return null; }, async prepare() {}, async write() {}, close() {} }, policy: createVisualOriginPolicy({ origins: [origin], externalNavigation: true, allowLoopback: true }), origins: [origin], lease: { deadlineAt: Date.now() + 100_000 }, testHeadless: process.env.TRELIO_TEXT_HEADED !== '1' });
+  const browser = new ExtensionVisualBrowser({ dependencies, observationMode: 'text', externalNavigation: true, testWindowController: value => { window = value; }, store: { directory: fixture, async read() { return null; }, async prepare() {}, async write() {}, close() {} }, policy: createVisualOriginPolicy({ origins: [origin], externalNavigation: true, allowLoopback: true }), origins: [origin], lease: { deadlineAt: Date.now() + 100_000 + textReaderPacingBudgetMs }, testHeadless: process.env.TRELIO_TEXT_HEADED !== '1' });
+  // Report process cleanup separately. A failure must still close both
+  // fixture listeners and leave the browser operation's error visible.
+  t.after(() => assert.equal(window?.running() ?? false, false, 'close leaves no owned browser process or tabs'));
   const nativeCall = browser.call.bind(browser);
   const focus = () => process.platform === 'darwin' && process.env.TRELIO_TEXT_HEADED === '1' ? execFileSync('/usr/bin/lsappinfo', ['front'], { encoding: 'utf8' }).trim() : null;
   browser.call = async (operation, args) => {
@@ -360,10 +366,11 @@ test('native fixed text reader: read-only documents, paging, secrets, stale fram
     assert.equal((await browser.call('setup', { url: origin })).state, 'manual_input_required');
     assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
   } finally {
-    await browser.close().catch(() => browser.abort());
-    assert.equal(window?.running() ?? false, false, 'close leaves no owned browser process or tabs');
-    server.closeAllConnections(); externalServer.closeAllConnections();
-    await Promise.all([new Promise(resolve => server.close(resolve)), new Promise(resolve => externalServer.close(resolve))]);
-    await fs.rm(fixture, { recursive: true, force: true });
+    try { await browser.close().catch(() => browser.abort()); }
+    finally {
+      server.closeAllConnections(); externalServer.closeAllConnections();
+      await Promise.all([new Promise(resolve => server.close(resolve)), new Promise(resolve => externalServer.close(resolve))]);
+      await fs.rm(fixture, { recursive: true, force: true });
+    }
   }
 });

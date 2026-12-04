@@ -2261,6 +2261,8 @@ Exact legacy template bytes для распознавания при мигра�
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.
+  The native text fixture budgets the maximum dispatch pauses in its fixed
+  lease and closes both local HTTP listeners even after a failed assertion.
   A local fixture that starts system Chrome directly closes its own browser
   with DevTools `Browser.close` and waits for exit before deleting its temporary
   profile. On macOS Chrome starts its code-sign clone cleanup during normal exit.
