@@ -478,6 +478,8 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   const tool = catalogue.result.tools.find(tool => tool.name === name);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
+  assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));
+  assert.equal(tool.inputSchema.properties.args.properties.files.items.type, "string");
   assert.deepEqual(tool.inputSchema.required, ["operation"]);
   assert.equal(tool.inputSchema.additionalProperties, false);
 
@@ -511,6 +513,8 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     { operation: "click", args: { frameId, x: 10 } },
     { operation: "navigate", args: { url: origin, expectedDocumentUrl: origin } },
     { operation: "upload-files", args: { files: ["/tmp/unapproved"] } },
+    { operation: "upload-files", args: { ...click.args, files: ["relative.skillpkg"] } },
+    { operation: "upload-files", args: { ...click.args, files: [path.resolve("synthetic.skillpkg")], url: origin } },
     { ...download, args: { ...download.args, url: origin } },
     { ...download, args: { ...download.args, inlineMimeType: "text/csv" } },
     { ...download, args: { ...download.args, filePath: "/tmp/unapproved" } },
@@ -528,6 +532,15 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal(calls[4].standaloneScope, calls[5].standaloneScope);
   assert.notEqual(calls[4].standaloneScope, calls[6].standaloneScope);
   assert.notEqual(calls[4].standaloneScope, calls[0].standaloneScope);
+
+  // The MCP forwards only the explicit paths and the point in the fresh frame.
+  // Existing signed-provider configuration is never accepted from the caller.
+  const upload = { operation: "upload-files", args: { ...click.args, files: [path.resolve("synthetic.skillpkg")] } };
+  assert.equal((await dispatch(threadId, upload)).result.isError, undefined);
+  assert.equal(calls[7].fileUploads, true);
+  assert.equal(calls[7].standaloneScope, calls[0].standaloneScope);
+  assert.deepEqual(calls[7].args, upload.args);
+  assert.ok(diagnostics.every(event => event.args === undefined));
 });
 
 test("standalone MCP lists reusable profiles and selects one per call across chats", async t => {

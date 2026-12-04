@@ -431,7 +431,7 @@ export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = 
 }
 
 const standaloneEmptyCommands = new Set(['wait', 'status', 'screenshot', 'show-login', 'ready', 'close']);
-const standaloneInputCommands = new Set(['click', 'scroll', 'type-text', 'key', 'download-attachment']);
+const standaloneInputCommands = new Set(['click', 'scroll', 'type-text', 'key', 'download-attachment', 'upload-files']);
 
 function validStandaloneVisualCommand(operation, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
@@ -508,15 +508,13 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     if (!selected) return standaloneProfileResult({ state: 'error', reason: 'profile_not_found' });
     scope = visualNamedProfileStorageScope({ origin, profileId: selected.id });
   }
-  // Use the ordinary hidden browser and the existing file receiver. The caller
-  // can select a visible file control by frame and coordinates, but cannot
-  // supply a download URL, file path, MIME override or presentation flag.
-  // Setup still opens a visible window; ready saves that exact private profile
-  // before the next navigation starts hidden. None of these switches changes
-  // the scope or imports another browser's authentication.
+  // Both file operations use the existing native controls in the hidden
+  // browser. Upload paths are explicit originals for the observed chooser;
+  // downloads keep their private destination. Visible setup and the next
+  // hidden launch still use the same local profile and live owner binding.
   const discoverStandaloneProfiles = profileId === undefined && (operation === 'navigate' || operation === 'setup');
   const result = await run({ origins: [origin], externalNavigation: true, profileAuthentication: true,
-    presentation: 'hidden', attachmentDownloads: true, standaloneScope: scope,
+    presentation: 'hidden', attachmentDownloads: true, fileUploads: true, standaloneScope: scope,
     ...(scope === ownerScope ? {} : { standaloneOwnerScope: ownerScope }),
     discoverStandaloneProfiles, operation, args, signal });
   signal?.throwIfAborted();
@@ -573,11 +571,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       || Object.hasOwn(args, 'offset') && (!Number.isInteger(args.offset) || args.offset < 0 || args.offset > 100_000)))) return visualStatus('error', 'invalid_input');
   // A standalone scope already identifies one local MCP session and carries
   // no company/member or provider identity. Keep skill binding and storage
-  // derivation untouched. The generic file receiver is available, but its
-  // signed-provider extensions still require a provider identity.
+  // derivation untouched. The ordinary top-frame file chooser and receiver
+  // are available here. Provider-only extensions still need a signed policy.
   if (standaloneScope !== undefined && (!/^[0-9a-f]{64}$/u.test(standaloneScope)
     || assistantBrowserSecrets || authentication || manualCompletion || attachmentFilePolicy
-    || attachmentRedirectDomains.length || audioDownloads || fileUploads))
+    || attachmentRedirectDomains.length || audioDownloads || fileUploadPickerPaths.length))
     return visualStatus('error', 'invalid_input');
   // There is one live worker per named profile. Using a different owner's
   // hash with the same storage scope returns session_busy before any request

@@ -1201,8 +1201,9 @@ publication tooling также остаются вне этого публичн
   Native fixture-only arm phases retain only the exact pending operation's closed
   stages; no page/source/error data, extra input, retry or larger deadline. See
   the same audio contract; phase evidence alone is never a fix.
-- Исходящие файлы – signed `fileUploads` opt-in и additive API marker по
-  [visual contract](docs/visual-browser.md#исходящие-файлы). Один coordinate
+- Исходящие файлы в обычном браузере доступны через `upload-files`.
+  Подписанные навыки включают `fileUploads` через additive API marker по
+  [контракту](docs/visual-browser.md#исходящие-файлы). Один coordinate
   click/native chooser получает только frozen regular files, без фильтра
   расширений, DOM/source/bytes в MCP и OS dialog. Source не меняется;
   copies вне auth profile живут до cleanup. Loader/frame/manual/lease и
@@ -2062,7 +2063,9 @@ Exact legacy template bytes для распознавания при мигра�
   frame and reuse the private receipt, without accepting a URL, destination
   path or inline CSV. Test ordinary catalogue/call dispatch, cross-owner
   isolation, named profile selection/reuse, real manual handoff, restored
-  access and original file bytes.
+  access and original file bytes. Test `upload-files` through a visible chooser
+  after a named profile is restored headless. Both chat and named profiles reuse
+  the top-frame chooser and private staging of originals.
   No skill selection or business Run for this tool.
   Keep the public-page fallback in local MCP initialize instructions and
   verify its delivery in unified Codex within the existing context budget.

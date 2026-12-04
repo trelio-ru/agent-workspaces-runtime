@@ -4611,12 +4611,12 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Navigate args.url; wait if preparing. If profile_selection_required, repeat with a profileId. Keep it on later calls. Use a fresh screenshot frameId for input/download. Manual login: setup, show-login, ready. List/create profiles on request. Close when finished.",
+  description: "Navigate args.url and wait if preparing. If profile_selection_required, repeat with the intended profileId and keep it on later calls. Use a fresh screenshot frameId for input and file actions. upload-files uses x, y and absolute local paths in files. Manual login uses setup, show-login and ready. List or create profiles on request. Close when finished.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
       operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "click", "scroll",
-        "type-text", "key", "download-attachment", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
+        "type-text", "key", "download-attachment", "upload-files", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
       profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
       args: {
         type: "object", additionalProperties: false,
@@ -4629,6 +4629,7 @@ const TRELIO_BROWSER_TOOL = {
           deltaX: { type: "integer", minimum: -1600, maximum: 1600 },
           text: { type: "string", minLength: 1, maxLength: 4000 },
           key: { type: "string", minLength: 1, maxLength: 32 },
+          files: { type: "array", minItems: 1, maxItems: 32, items: { type: "string", minLength: 1, maxLength: 4096 } },
         },
       },
     },

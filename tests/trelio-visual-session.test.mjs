@@ -620,16 +620,39 @@ test('all signing and version discovery shares one non-sliding deadline', () => 
   assert.equal(probes, 1);
 });
 
-test('standalone headless browser restores its manual profile and delivers a file to its owner only', {
+test('standalone headless browser restores named profiles and transfers files for its owner only', {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-standalone-')));
   const seen = [];
   const accountChecks = [];
   const original = Buffer.from('%PDF-1.4\nSynthetic standalone browser original\n%%EOF\n');
+  const uploadOriginal = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x05]);
+  const uploads = [];
   let restoredCookie;
   let downloadCount = 0;
   const server = http.createServer((req, res) => {
+    if (req.url === '/fixture-upload' && req.method === 'POST') {
+      const upload = { cookie: req.headers.cookie };
+      uploads.push(upload);
+      const chunks = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', async () => {
+        try {
+          const form = await new Response(Buffer.concat(chunks), {
+            headers: { 'Content-Type': req.headers['content-type'] },
+          }).formData();
+          const file = form.get('runtimePackage');
+          upload.name = file.name;
+          upload.bytes = Buffer.from(await file.arrayBuffer());
+          res.writeHead(204).end();
+        } catch {
+          upload.invalid = true;
+          res.writeHead(400).end();
+        }
+      });
+      return;
+    }
     if (req.url === '/original') {
       downloadCount++;
       // The new MCP operation must reuse the restored session for this exact
@@ -643,6 +666,16 @@ test('standalone headless browser restores its manual profile and delivers a fil
       return;
     }
     res.setHeader('Content-Type', 'text/html');
+    if (req.url === '/fixture-upload') {
+      // The visible label is centered in any viewport. A native click opens
+      // its actual file input and the page receives FormData from that input.
+      res.end(`<!doctype html><form><label style="position:fixed;inset:30vh 25vw;display:grid;place-items:center;background:silver">
+        Attach package<input type="file" name="runtimePackage" accept=".skillpkg" hidden></label></form>
+        <script>document.querySelector('input').addEventListener('change', event => {
+          fetch('/fixture-upload', { method: 'POST', body: new FormData(event.target.form) });
+        });</script>`);
+      return;
+    }
     if (req.url === '/proof') seen.push(req.url);
     if (req.url === '/fixture-login' || req.url === '/fixture-team-login') {
       // Only the visible setup response establishes the synthetic login.
@@ -793,6 +826,24 @@ test('standalone headless browser restores its manual profile and delivers a fil
   personal.owner = sibling;
   await checkAccount(personal);
   assert.deepEqual(accountChecks, ['browser_fixture=kept', 'browser_fixture=team', 'browser_fixture=kept']);
+
+  const uploadPath = path.join(directory, 'fixture.skillpkg');
+  await fs.writeFile(uploadPath, uploadOriginal);
+  const uploadFrame = await inProfile(personal, 'navigate', { url: origin + '/fixture-upload' });
+  assert.equal(uploadFrame.state, 'ready', uploadFrame.reason);
+  assert.equal(uploadFrame.image.mimeType, 'image/png');
+  assert.equal((await readVisualOwner(path.join(personal.active, 'owner.json'))).presentation, 'hidden');
+  const upload = { frameId: uploadFrame.frameId, x: Math.floor(uploadFrame.width / 2),
+    y: Math.floor(uploadFrame.height / 2), files: [uploadPath] };
+  assert.equal((await inProfile({ ...personal, owner }, 'upload-files', upload)).reason, 'session_busy');
+  const selected = await inProfile(personal, 'upload-files', upload);
+  assert.equal(selected.state, 'ready', selected.reason);
+  for (let i = 0; i < 80 && !uploads[0]?.bytes && !uploads[0]?.invalid; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal((await inProfile(personal, 'upload-files', upload)).reason, 'stale_frame');
+  assert.deepEqual(uploads, [{ cookie: 'browser_fixture=kept', name: 'fixture.skillpkg', bytes: uploadOriginal }]);
+  assert.deepEqual(await fs.readFile(uploadPath), uploadOriginal);
 });
 
 test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {
