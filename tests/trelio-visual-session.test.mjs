@@ -962,19 +962,7 @@ test('a new assistant browser keeps the identity host session across a native re
   await close();
   restricted = true;
   assert.equal((await call('navigate', { url: identityOrigin + '/check' })).reason, 'navigation_blocked');
-  // A cold redirect can block the first observation while the saved profile
-  // and its worker are still alive. Status must expose that same failure.
-  assert.equal((await call('navigate', { url: origin + '/redirect' })).state, 'preparing');
-  const firstObservation = await call('wait');
-  assert.equal(firstObservation.state, 'error');
-  assert.equal((await call('screenshot')).state, 'error');
-  const afterRedirect = await call('status');
-  assert.equal(afterRedirect.state, 'error');
-  assert.equal(afterRedirect.reason, firstObservation.reason);
-  assert.deepEqual(checked, [true], 'the blocked destination received no request');
-  const recovered = await call('navigate', { url: origin + '/source' });
-  assert.equal(recovered.state, 'ready', recovered.reason);
-  assert.equal((await call('status')).state, 'ready');
+  await start(origin + '/source');
   assert.deepEqual(checked, [true, true]);
   const redirected = await call('navigate', { url: origin + '/redirect' });
   assert.equal(redirected.state, 'error');

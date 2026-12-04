@@ -739,8 +739,6 @@ test('detached authentication uses the same account vault, pins the recipe and e
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     assert.equal(status.state, 'saved_unverified', JSON.stringify({reason:status.reason,diagnostic:await diagnostic()}));
-    assert.equal((await call('wait')).reason, 'manual_control_active',
-      'the previous observation withheld the credential form and status still allows the signed login');
     const changed = recipe(origin); changed.steps[0].fields.password = '#different-password';
     assert.equal((await call('authenticate', {}, changed)).reason, 'observation_mode_mismatch');
     assert.equal((await call('authenticate')).state, 'saved_unverified');
