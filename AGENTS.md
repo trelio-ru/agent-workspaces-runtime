@@ -1026,7 +1026,9 @@ publication tooling также остаются вне этого публичн
   Authentication fixtures assert the first native navigation before input, distinguish its exact error/manual_control_active observation gate from startup failure, retain only common validated diagnostics and reset evidence per browser generation; no readiness inference, retry or deadline extension.
   A cold worker's status and wait preserve the original navigation refusal even
   after the saved profile has restored. A successful screenshot or explicit new
-  navigation supersedes it. Status and wait never replay navigation.
+  navigation supersedes it. An intentional credential observation gate remains
+  visible to wait while status reports the live browser state for the signed
+  authentication route. Status and wait never replay navigation.
   Fresh navigation's initial screenshot/read-text retains the SAME closed
   fixture phases and original response reason, independently for both owners.
   No extra observation, retry, weaker assertion or longer deadline.

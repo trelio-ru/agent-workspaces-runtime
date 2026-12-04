@@ -137,17 +137,24 @@ try {
   // explicit close. It preserves the encrypted login and never touches another
   // chat's browser or the user's Chrome. The absolute lease remains unchanged.
   idle = createVisualIdleSupervisor({ onIdle: () => { void stop(); } });
-  const observeStartup = () => {
+  const observeStartup = operation => {
     // The first navigation runs in the detached worker. The browser's own
     // status only describes the saved profile and may hide a blocked page.
     // Reuse the initial result for both status commands while it is relevant.
-    if (!engine || startupFailed || (awaitingOriginalNavigation && ['preparing', 'error'].includes(current.state))) return current;
+    if (!engine || startupFailed) return current;
+    if (awaitingOriginalNavigation) {
+      if (current.state === 'preparing') return current;
+      // The first capture can deliberately withhold a credential form. Wait
+      // reports that observation gate. Status continues to describe the live
+      // browser so a signed authentication caller can use its existing route.
+      if (current.state === 'error' && (operation === 'wait' || current.reason !== 'manual_control_active')) return current;
+    }
     return idle.run('status', {}, () => engine.call('status'));
   };
   async function dispatch(operation, args, signal) {
     if (stopping) return visualStatus('closed');
     if (operation === 'close') { setTimeout(() => { void stop(); }, 50); return visualStatus('closed'); }
-    if (operation === 'status') return observeStartup();
+    if (operation === 'status') return observeStartup(operation);
     if (operation === 'wait') {
       // Wait only for the current manual/preparation phase; never invent login
       // readiness from a closed window, and never extend the browser lease.
@@ -156,7 +163,7 @@ try {
       let observed;
       do {
         if (stopping) return visualStatus('closed');
-        observed = await observeStartup();
+        observed = await observeStartup(operation);
         if (!['preparing', 'manual_input_required'].includes(observed.state)) break;
         await sleep(250);
       } while (Date.now() < until);
