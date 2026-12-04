@@ -701,6 +701,12 @@ export const ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR=`${deliveryWithoutCo
     AND (w.delivery_id=d.delivery_id OR w.delivery_id IN (
       SELECT h.delivery_id FROM assistant_retired_answer_deliveries h WHERE h.original_id=d.delivery_id)))`;
 
+// Both dispatch and its diagnostics treat a committed writer release as the
+// end of device ownership. The original task and any provider effect keep
+// their own uncertainty and replay fences in the untouched delivery history.
+const deliveryWithoutReleasedWriter=`NOT EXISTS (
+  SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1)`;
+
 export const readAssistantInboxDispatchSummary = ({ database: db, identity, companies }) => {
   if (!db || typeof db.prepare !== 'function' || !Array.isArray(companies) || companies.length > 256) inputError();
   const scopes=companies.map(company=>scopeOf({origin:identity.origin,assistantId:identity.assistantId,
@@ -758,8 +764,12 @@ export const readAssistantInboxDispatchSummary = ({ database: db, identity, comp
     // health recovery still requires the separate real business completion.
     const uncertainIntakes=retainedIntakes.filter(row=>row.state!=='waiting_owner'
       ||row.outcome_state!=='waiting_owner'||!UUID.test(row.outcome_receipt??'')).length;
-    const currentOnly=versions[0].version>=39?` AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR}`
+    // Schema 32 first records writer retirement. Older read-only journals
+    // have no such proof, so their ambiguous deliveries still count.
+    const unreleasedOnly=versions[0].version>=32?` AND ${deliveryWithoutReleasedWriter}`:'';
+    const unsettledOnly=versions[0].version>=39?` AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR}`
       :versions[0].version>=36?` AND ${deliveryWithoutCompletedSuccessor}`:'';
+    const currentOnly=unreleasedOnly+unsettledOnly;
     result.uncertainDeliveries=get(`SELECT count(*) AS n FROM assistant_inbox_deliveries d
       WHERE (state IN ('started','uncertain') OR state='leased' AND native_started=1)${currentOnly}`).n+uncertainIntakes;
     if(versions[0].version>=27){
@@ -1343,8 +1353,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
   // The device slot stays occupied until the native writer release is
   // committed. An uncertain historical result can still fence its own task
   // and external effects after releasing the slot for independent work.
-  const unreleasedDelivery = `d.state IN ('leased','started','uncertain')
-    AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1)`;
+  const unreleasedDelivery = `d.state IN ('leased','started','uncertain') AND ${deliveryWithoutReleasedWriter}`;
   const hasActiveDelivery = () => Boolean(get(`SELECT 1 FROM assistant_inbox_deliveries d WHERE ${unreleasedDelivery} LIMIT 1`));
   const taskProvisionRecovery = row => {
     const record=get('SELECT * FROM assistant_task_provision_recoveries WHERE delivery_id=?',row.delivery_id);

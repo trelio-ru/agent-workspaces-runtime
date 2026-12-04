@@ -1546,6 +1546,14 @@ version1 with `state:idle|queued|blocked|active|unknown`, closed `reasons`,
 labels, text, cursors, credentials, pass handles or arbitrary selectors are
 returned. This observation is diagnostic, never model/pass/owner authority.
 
+For schema 32 and later, dispatch and diagnostics use the same committed
+retired-writer release to identify the work that still holds the device.
+A recorded retirement without release still counts. After release, the
+original attempt, failure and unknown provider effects remain in history
+and retain their own protections. Read-only diagnostics cannot clear the
+server incident. The existing health path can clear it after a separate,
+durably confirmed business completion with no other device uncertainty.
+
 The SAME private journal schema11 adds nullable `failure_code` and
 `failure_stage` on the existing delivery row. Marking it uncertain commits the
 first observed closed failure and phase atomically; later claim/review failures

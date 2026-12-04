@@ -2400,6 +2400,9 @@ Exact legacy template bytes для распознавания при мигра�
   projection. Test actual daily completion, health boundary, read-only SQLite
   reopen and the next scheduled cycle; unknown schema and retained uncertainty
   stay closed. Status never migrates schedules or clears health by itself.
+  Dispatch and its diagnostics share the journal's committed writer-release
+  predicate. A retired attempt remains in history, including unknown effects.
+  Only a later confirmed business outcome can clear the device incident.
   A completed ordinary post-archive turn may re-enter generic reconciliation
   only after a changed verified hook/runtime fingerprint and fresh pending
   native outcome. Preserve original save/start history and the existing bound;

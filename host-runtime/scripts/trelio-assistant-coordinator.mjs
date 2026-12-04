@@ -710,7 +710,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       ?observed:null;
   };
   const businessConfirmed = async () => {
-    // Same fixed journal reader counts ALL retained device uncertainty,
+    // Same fixed journal reader counts ALL uncertainty still holding the device,
     // including removed companies and taskless intakes. Health must not claim
     // recovery just because this task, company or fresh inventory is empty.
     // This runs after durable completion, outside its transaction; diagnostic

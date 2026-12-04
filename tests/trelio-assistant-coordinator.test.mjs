@@ -850,6 +850,9 @@ test(`retired writer preserves the original task and admits an independent overd
   assert.equal(f.database.prepare('SELECT version FROM assistant_inbox_meta').get().version,31);
   assert.equal(inbox.recordRetiredTaskWriter(pass,receipt).released,false);
   assert.equal(f.database.prepare('SELECT version FROM assistant_inbox_meta').get().version,32);
+  const beforeRelease = await f.coordinator.dispatchStatus();
+  assert.equal(beforeRelease.uncertainDeliveries,1);
+  assert.ok(beforeRelease.reasons.includes('delivery_uncertain'));
   assert.throws(()=>inbox.preparePassContinuation(pass.deliveryId,{passId:pass.passId,expectedLeaseRevision:0,
     terminalTurnId:randomUUID(),terminalMarkerId:pass.deliveryId}),/STALE_DELIVERY/);
   assert.throws(()=>inbox.releaseRetiredTaskWriter(pass.deliveryId,{...receipt,receiptId:randomUUID()}),/CONFLICT/);
@@ -867,6 +870,8 @@ test(`retired writer preserves the original task and admits an independent overd
     return changed&&input.passId===pass.passId?{...value,leaseRevision:value.leaseRevision+1}:value;
   };
   await f.coordinator.close();
+  let healthRecoveries=0;
+  f.options.onBusinessConfirmed=async()=>{healthRecoveries++;};
   let restarted=createAssistantCoordinator(f.options);
   try{
     if(lost||changed){
@@ -874,6 +879,8 @@ test(`retired writer preserves the original task and admits an independent overd
         ?'ASSISTANT_TRANSPORT_UNAVAILABLE':'ASSISTANT_COORDINATOR_HOST_REVIEW_REQUIRED'});
       assert.deepEqual(starts,[plans[0].taskId]);
       assert.equal(inbox.readRetiredTaskWriter(pass.deliveryId).released,false);
+      assert.equal((await restarted.dispatchStatus()).uncertainDeliveries,1);
+      assert.equal(healthRecoveries,0);
       assert.deepEqual(await restarted.maintainPluginAtIdleBoundary(
         () => assert.fail('an unconfirmed release cannot grant maintenance')), {state:'deferred'});
       changed=false;
@@ -884,6 +891,11 @@ test(`retired writer preserves the original task and admits an independent overd
     assert.equal(f.activePass(),null);
     inbox=createAssistantInbox({database:f.database,now:f.options.now});
     assert.deepEqual(inbox.readRetiredTaskWriter(pass.deliveryId),{receipt,released:true});
+    const afterRelease = await restarted.dispatchStatus();
+    assert.equal(afterRelease.uncertainDeliveries,0);
+    assert.equal(afterRelease.failure,null);
+    assert.ok(!afterRelease.reasons.includes('delivery_uncertain'));
+    assert.equal(healthRecoveries,1,'real completion of the independent task can now clear the device incident');
     // The verified release frees the same device slot for code maintenance
     // and independent work. Maintenance must leave the interrupted job intact.
     const maintenance = await restarted.maintainPluginAtIdleBoundary(async guard => {
