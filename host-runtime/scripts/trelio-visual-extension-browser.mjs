@@ -454,7 +454,7 @@ export class ExtensionVisualBrowser {
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     // The host may restore an assistant's private authentication snapshot
     // under a narrower navigation policy. The navigation guard remains active.
@@ -475,7 +475,7 @@ export class ExtensionVisualBrowser {
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads);
-    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, mailIdentity });
+    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, mailIdentity });
     this.authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
     this.manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: policy.fixtureOnly });
     // Merely observing fixture stages must not enable Chromium file logging.
@@ -807,7 +807,7 @@ export class ExtensionVisualBrowser {
     // Give those launches a deterministic extension event instead of relying
     // on the timing of Chrome's new-tab page versus lazy worker installation.
     const bootstrap = process.platform !== 'darwin' || this.#headless ? visualExtensionBootstrapPage() : null;
-    const config = { endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
+    const config = { endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
       ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
     const manifest = visualExtensionManifest(matches, this.#server.address().port, this.observationMode, this.attachmentDownloads, this.audioDownloads, this.profileAuthentication);
     await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
@@ -1354,7 +1354,7 @@ export class ExtensionVisualBrowser {
       // a private read as a normal file download if the owner spans an upgrade.
       let wireOperation = operation;
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
-      if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' ? 'read-text' : 'screenshot';
+      if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const value = await this.#send(wireOperation, args, signal);
       signal?.throwIfAborted();
       if (value.authenticationDiagnostic !== undefined

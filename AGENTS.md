@@ -2065,7 +2065,12 @@ Exact legacy template bytes для распознавания при мигра�
   isolation, named profile selection/reuse, real manual handoff, restored
   access and original file bytes. Test `upload-files` through a visible chooser
   after a named profile is restored headless. Both chat and named profiles reuse
-  the top-frame chooser and private staging of originals.
+  private staging of originals and the native chooser on the main or direct
+  same-origin frame. Signed embedded pickers retain their route policy.
+  Standalone `read-text` uses the rendered controls and issues the same frame
+  tokens as a screenshot. Navigation and input still return images by default.
+  Ordinary file and audio downloads use the existing private receipt; explicit
+  opaque attachments preserve bytes without adding a file-only origin.
   No skill selection or business Run for this tool.
   Keep the public-page fallback in local MCP initialize instructions and
   verify its delivery in unified Codex within the existing context budget.

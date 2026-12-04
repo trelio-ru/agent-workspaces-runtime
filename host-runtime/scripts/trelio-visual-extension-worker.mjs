@@ -461,7 +461,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (source.sessionId || !Number.isInteger(params.backendNodeId)
           || params.backendNodeId <= 0 || !['selectSingle', 'selectMultiple'].includes(params.mode)
           || params.mode === 'selectSingle' && upload.files.length !== 1) throw Error('upload_control_required');
-        if (params.frameId !== upload.mainFrameId && !config.fileUploadPickerPaths?.length) throw Error('upload_control_required');
+        if (params.frameId !== upload.mainFrameId && !config.standaloneBrowser
+          && !config.fileUploadPickerPaths?.length) throw Error('upload_control_required');
         const tab = await chrome.tabs.get(upload.tabId); allowedNavigation(tab.url);
         await credentialGuard(upload.tabId);
         const tree = await command(upload.tabId, 'Page.getFrameTree');
@@ -470,15 +471,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           || tree.frameTree.frame.id !== upload.mainFrameId
           || tree.frameTree.frame.loaderId !== upload.loaderId) throw Error('stale_frame');
         if (params.frameId !== upload.mainFrameId) {
-          // Allow only a native same-target, direct child picker from this
-          // verified editor. A lookalike pathname, foreign frame or popup
-          // cannot inherit upload authority from a reviewed coordinate.
+          // A same-origin child belongs to the observed site. A signed editor
+          // additionally pins the parent route and the picker's pathname.
+          // A foreign frame or popup cannot receive the selected local files.
           const { frame: top, childFrames } = tree.frameTree;
           const picker = childFrames?.find(child => child.frame.id === params.frameId)?.frame;
-          if (!picker || picker.parentId !== top.id || !picker.loaderId || !documentReference(top.url)) throw Error('upload_control_required');
+          if (!picker || picker.parentId !== top.id || !picker.loaderId) throw Error('upload_control_required');
           const address = new URL(picker.url);
           if (address.origin !== new URL(top.url).origin || address.username || address.password
-            || !config.fileUploadPickerPaths.includes(address.pathname)) throw Error('upload_control_required');
+            || (!config.standaloneBrowser && (!documentReference(top.url)
+              || !config.fileUploadPickerPaths.includes(address.pathname)))) throw Error('upload_control_required');
         }
         // Consume before dispatch: a lost native response never grants a
         // second selection/change event or a fresh browser upload attempt.
@@ -727,7 +729,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ? /^(?:audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|opus|mp4|x-m4a|aac|aacp|flac|x-flac)|application\/(?:ogg|octet-stream))$/u
       : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|rtf)|application\/(?:octet-stream|pdf|rtf|zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
     // A response advertised as an actual attachment can be stored as inert
-    // bytes under the signed policy. Inline site resources and HTML views
+    // bytes under the active file policy. Inline site resources and HTML views
     // remain on the existing narrow receiver or are rejected before body I/O.
     const explicit = /^attachment(?:\s*;|$)/iu.test((headers.get('content-disposition') || '').trim());
     const explicitFile = !download.audioOnly && Boolean(config.attachmentFilePolicy) && explicit;
@@ -1300,7 +1302,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     throw Error('operation_failed');
   }
   async function captureDefault(navigationStage) {
-    return currentDialog() ? captureDialog() : config.observationMode === 'text' ? captureText({}, navigationStage) : capture(navigationStage);
+    if (currentDialog()) return captureDialog();
+    // The standalone browser can read text on demand while navigation and
+    // input still return the PNG its existing callers expect.
+    if (config.observationMode === 'text' && !config.standaloneBrowser) return captureText({}, navigationStage);
+    return capture(navigationStage);
   }
   async function observeBlockedPasswordOutcome() {
     const submitted = submittedPassword;
@@ -1832,10 +1838,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           ? link.reason : 'navigation_blocked';
         return { state: 'error', reason };
       }
-      // Check the browser-resolved destination against the observed top-level
-      // origin before calling the shared document guard. A frame cannot widen
-      // the original task's origin, and the refusal does not expose the URL.
-      if (new URL(link.url).origin !== new URL(tab.url).origin) return { state: 'error', reason: 'navigation_origin_mismatch' };
+      // The signed provider retains its original same-origin read policy.
+      // The ordinary browser follows inspected anchors across sites just as
+      // its normal click does, under the same shared navigation guard.
+      if (!config.standaloneBrowser && new URL(link.url).origin !== new URL(tab.url).origin)
+        return { state: 'error', reason: 'navigation_origin_mismatch' };
       const url = allowedNavigation(link.url);
       await chrome.tabs.update(f.tabId, { url });
       await pause(1000);

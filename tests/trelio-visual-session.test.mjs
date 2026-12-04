@@ -628,6 +628,14 @@ test('standalone headless browser restores named profiles and transfers files fo
   const accountChecks = [];
   const original = Buffer.from('%PDF-1.4\nSynthetic standalone browser original\n%%EOF\n');
   const uploadOriginal = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x05]);
+  const opaqueOriginal = Buffer.from('Synthetic original with an unrecognized file type');
+  // One second of mono PCM silence. A real media container exercises the
+  // existing audio validator without bringing any recordings into the fixture.
+  const voice = Buffer.alloc(16044);
+  voice.write('RIFF'); voice.writeUInt32LE(voice.length - 8, 4); voice.write('WAVEfmt ', 8);
+  voice.writeUInt32LE(16, 16); voice.writeUInt16LE(1, 20); voice.writeUInt16LE(1, 22);
+  voice.writeUInt32LE(8000, 24); voice.writeUInt32LE(16000, 28); voice.writeUInt16LE(2, 32);
+  voice.writeUInt16LE(16, 34); voice.write('data', 36); voice.writeUInt32LE(voice.length - 44, 40);
   const uploads = [];
   let restoredCookie;
   let downloadCount = 0;
@@ -665,7 +673,25 @@ test('standalone headless browser restores named profiles and transfers files fo
         'Content-Disposition': 'attachment; filename="external-name.pdf"' }).end(original);
       return;
     }
+    if (req.url === '/original.skillpkg') {
+      res.writeHead(200, { 'Content-Type': 'application/x-fixture-skillpkg',
+        'Content-Disposition': 'attachment; filename="original.skillpkg"' }).end(opaqueOriginal);
+      return;
+    }
+    if (req.url === '/fixture-voice.wav') {
+      res.writeHead(200, { 'Content-Type': 'audio/wav' }).end(voice);
+      return;
+    }
     res.setHeader('Content-Type', 'text/html');
+    if (req.url === '/fixture-audio') {
+      res.end(`<!doctype html><audio controls src="/fixture-voice.wav"
+        style="position:fixed;left:50%;top:50%;transform:translate(-50%, -50%);width:280px"></audio>`);
+      return;
+    }
+    if (req.url === '/fixture-embedded-picker') {
+      res.end('<!doctype html><iframe title="Package picker" src="/fixture-upload" style="position:fixed;inset:0;width:100vw;height:100vh;border:0"></iframe>');
+      return;
+    }
     if (req.url === '/fixture-upload') {
       // The visible label is centered in any viewport. A native click opens
       // its actual file input and the page receives FormData from that input.
@@ -688,7 +714,8 @@ test('standalone headless browser restores named profiles and transfers files fo
     }
     if (req.url === '/restored') {
       restoredCookie = req.headers.cookie;
-      res.end('<!doctype html><a href="/original" style="position:absolute;left:10px;top:10px;width:180px;height:45px">Download original</a>');
+      res.end(`<!doctype html><a href="/original" style="position:absolute;left:10px;top:10px;width:180px;height:45px">Download original</a>
+        <p style="margin-top:85px"><a href="/original.skillpkg">Download opaque original</a></p>`);
       return;
     }
     if (req.url === '/account-check') accountChecks.push(req.headers.cookie);
@@ -743,7 +770,7 @@ test('standalone headless browser restores named profiles and transfers files fo
   const frame = await call('screenshot');
   assert.equal(frame.image.type, 'image');
   assert.equal(frame.image.mimeType, 'image/png');
-  assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).state, 'ready');
+  assert.equal((await call('follow-link', { frameId: frame.frameId, x: 24, y: 16 })).state, 'ready');
   assert.deepEqual(seen, ['/proof']);
   assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).reason, 'stale_frame');
 
@@ -775,6 +802,19 @@ test('standalone headless browser restores named profiles and transfers files fo
   assert.equal(downloaded.image, undefined);
   assert.equal((await call('download-attachment', coordinates)).reason, 'stale_frame');
   assert.equal(downloadCount, 1);
+  const rendered = await call('read-text', { controlQuery: 'Download opaque original' });
+  assert.match(rendered.text, /Download opaque original/u);
+  const [opaqueLink] = rendered.controls;
+  assert.equal(opaqueLink.label, 'Download opaque original');
+  const opaque = await call('download-attachment', { frameId: rendered.frameId, x: opaqueLink.x, y: opaqueLink.y });
+  assert.equal(opaque.mimeType, 'application/octet-stream');
+  assert.deepEqual(await fs.readFile(opaque.filePath), opaqueOriginal);
+  const audioFrame = await call('navigate', { url: origin + '/fixture-audio' });
+  assert.equal(audioFrame.state, 'ready', audioFrame.reason);
+  const recorded = await call('download-audio', { frameId: audioFrame.frameId,
+    x: Math.floor(audioFrame.width / 2), y: Math.floor(audioFrame.height / 2) });
+  assert.equal(recorded.mimeType, 'audio/wav', recorded.reason);
+  assert.deepEqual(await fs.readFile(recorded.filePath), voice);
   assert.equal((await call('close')).state, 'closed');
   await waitForRelease(active);
 
@@ -843,6 +883,17 @@ test('standalone headless browser restores named profiles and transfers files fo
   }
   assert.equal((await inProfile(personal, 'upload-files', upload)).reason, 'stale_frame');
   assert.deepEqual(uploads, [{ cookie: 'browser_fixture=kept', name: 'fixture.skillpkg', bytes: uploadOriginal }]);
+  const embedded = await inProfile(personal, 'navigate', { url: origin + '/fixture-embedded-picker' });
+  assert.equal(embedded.state, 'ready', embedded.reason);
+  const embeddedSelection = await inProfile(personal, 'upload-files', { ...upload, frameId: embedded.frameId,
+    x: Math.floor(embedded.width / 2), y: Math.floor(embedded.height / 2) });
+  assert.equal(embeddedSelection.state, 'ready', embeddedSelection.reason);
+  for (let i = 0; i < 80 && !uploads[1]?.bytes && !uploads[1]?.invalid; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.deepEqual(uploads, Array.from({ length: 2 }, () => ({
+    cookie: 'browser_fixture=kept', name: 'fixture.skillpkg', bytes: uploadOriginal,
+  })));
   assert.deepEqual(await fs.readFile(uploadPath), uploadOriginal);
 });
 

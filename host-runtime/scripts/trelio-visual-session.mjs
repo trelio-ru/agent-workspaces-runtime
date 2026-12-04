@@ -431,7 +431,8 @@ export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = 
 }
 
 const standaloneEmptyCommands = new Set(['wait', 'status', 'screenshot', 'show-login', 'ready', 'close']);
-const standaloneInputCommands = new Set(['click', 'scroll', 'type-text', 'key', 'download-attachment', 'upload-files']);
+const standaloneInputCommands = new Set(['click', 'follow-link', 'scroll', 'type-text', 'key',
+  'download-attachment', 'download-audio', 'upload-files']);
 
 function validStandaloneVisualCommand(operation, args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
@@ -440,6 +441,14 @@ function validStandaloneVisualCommand(operation, args) {
   if (operation === 'navigate' || operation === 'setup') {
     return Object.keys(args).length === 1 && typeof args.url === 'string'
       && args.url.length > 0 && args.url.length <= 4096;
+  }
+  if (operation === 'read-text') {
+    // The ordinary browser can read any visited page. Signed field checks and
+    // exact-document assertions come from a skill's declared policy instead.
+    return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl')
+      && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
+      && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
+      && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
   }
   if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
     return false;
@@ -508,13 +517,14 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     if (!selected) return standaloneProfileResult({ state: 'error', reason: 'profile_not_found' });
     scope = visualNamedProfileStorageScope({ origin, profileId: selected.id });
   }
-  // Both file operations use the existing native controls in the hidden
-  // browser. Upload paths are explicit originals for the observed chooser;
-  // downloads keep their private destination. Visible setup and the next
-  // hidden launch still use the same local profile and live owner binding.
+  // Use the ordinary renderer and its native file controls. An empty set of
+  // file-only origins permits opaque attachments from the observed action
+  // within the existing navigation policy. It adds no network destinations.
   const discoverStandaloneProfiles = profileId === undefined && (operation === 'navigate' || operation === 'setup');
   const result = await run({ origins: [origin], externalNavigation: true, profileAuthentication: true,
-    presentation: 'hidden', attachmentDownloads: true, fileUploads: true, standaloneScope: scope,
+    presentation: 'hidden', observationMode: 'text', semanticControls: true,
+    attachmentDownloads: true, attachmentFilePolicy: { origins: [] }, audioDownloads: true,
+    fileUploads: true, standaloneScope: scope,
     ...(scope === ownerScope ? {} : { standaloneOwnerScope: ownerScope }),
     discoverStandaloneProfiles, operation, args, signal });
   signal?.throwIfAborted();
@@ -574,8 +584,8 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   // derivation untouched. The ordinary top-frame file chooser and receiver
   // are available here. Provider-only extensions still need a signed policy.
   if (standaloneScope !== undefined && (!/^[0-9a-f]{64}$/u.test(standaloneScope)
-    || assistantBrowserSecrets || authentication || manualCompletion || attachmentFilePolicy
-    || attachmentRedirectDomains.length || audioDownloads || fileUploadPickerPaths.length))
+    || assistantBrowserSecrets || authentication || manualCompletion || attachmentFilePolicy?.origins.length
+    || attachmentRedirectDomains.length || fileUploadPickerPaths.length))
     return visualStatus('error', 'invalid_input');
   // There is one live worker per named profile. Using a different owner's
   // hash with the same storage scope returns session_busy before any request
@@ -751,7 +761,9 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         ...(binding.executionOwner ? { executionOwner: binding.executionOwner } : {}),
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
         origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, authentication, authenticationFingerprint, manualCompletion,
-        ...(!standaloneScope ? { mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope } } : {}),
+        ...(standaloneScope ? { standaloneBrowser: true } : {
+          mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },
+        }),
         ...(assistantBrowserSecrets === true ? { assistantBrowserSecrets: true } : {}),
         ...(fixture ? { allowLoopback: true, testHeadless: fixture.headless === true } : {}),
       };

@@ -479,6 +479,9 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));
+  assert.ok(tool.inputSchema.properties.operation.enum.includes("download-audio"));
+  assert.ok(tool.inputSchema.properties.operation.enum.includes("read-text"));
+  assert.ok(tool.inputSchema.properties.operation.enum.includes("follow-link"));
   assert.equal(tool.inputSchema.properties.args.properties.files.items.type, "string");
   assert.deepEqual(tool.inputSchema.required, ["operation"]);
   assert.equal(tool.inputSchema.additionalProperties, false);
@@ -515,6 +518,8 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     { operation: "upload-files", args: { files: ["/tmp/unapproved"] } },
     { operation: "upload-files", args: { ...click.args, files: ["relative.skillpkg"] } },
     { operation: "upload-files", args: { ...click.args, files: [path.resolve("synthetic.skillpkg")], url: origin } },
+    { operation: "read-text", args: { includeControls: "yes" } },
+    { operation: "read-text", args: { expectedDocumentUrl: origin } },
     { ...download, args: { ...download.args, url: origin } },
     { ...download, args: { ...download.args, inlineMimeType: "text/csv" } },
     { ...download, args: { ...download.args, filePath: "/tmp/unapproved" } },
@@ -540,6 +545,14 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal(calls[7].fileUploads, true);
   assert.equal(calls[7].standaloneScope, calls[0].standaloneScope);
   assert.deepEqual(calls[7].args, upload.args);
+  const observation = { operation: "read-text", args: { query: "report", controlQuery: "export", controlOffset: 3 } };
+  assert.equal((await dispatch(threadId, observation)).result.isError, undefined);
+  assert.equal(calls[8].observationMode, "text");
+  assert.equal(calls[8].semanticControls, true);
+  assert.deepEqual(calls[8].args, observation.args);
+  assert.equal((await dispatch(threadId, { operation: "download-audio", args: click.args })).result.isError, undefined);
+  assert.equal(calls[9].audioDownloads, true);
+  assert.deepEqual(calls[9].attachmentFilePolicy, { origins: [] });
   assert.ok(diagnostics.every(event => event.args === undefined));
 });
 
