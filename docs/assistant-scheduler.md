@@ -3251,9 +3251,14 @@ opted-in legacy parent receives one registered graceful handoff to acquire this
 implementation; no manual parent restart is needed. Later runtime changes use
 the same idle handoff, without restarting Desktop for runtime-only updates.
 Only that background path maintains plugins; ordinary MCP idle health never
-closes a human's setup chat. Windows first uses the SAME SQLite coordinator
-lease, refuses every retained pass/incomplete delivery (including uncertainty),
-renews the ordinary short lease and checks it before effects. The SAME setup
+closes a human's setup chat. Windows first uses the same SQLite coordinator
+lease and checks whether a delivery still owns the device slot, using the
+same predicate as task dispatch. Once native retirement has released its writer
+and the host has removed its protected pass, a delivery can remain uncertain
+in history during maintenance. Its task and external effects retain their
+original fences. A protected pass, an unreleased delivery, an unfinished
+native intake or a pending prepared reply still defers maintenance. The
+coordinator lease is renewed and checked before effects. The SAME setup
 mutex excludes re-pairing and interactive source login during maintenance.
 The closed maintenance profile has one 150-second private-process budget and
 preserves every enclosing cancellation/deadline. Positive coordinator/setup

@@ -2909,7 +2909,7 @@ export const runAssistantBackgroundTick = async ({createHost=createAssistantRunt
     if(update?.failedVersion||update?.state==='rolled_back')await reportDispatch(null,{code:'ASSISTANT_PLUGIN_UPDATE_FAILED'});
     // Finish plugin activation first; two independent installers must never
     // close/activate Desktop under competing journals. The same coordinator
-    // lease/setup mutex then excludes new tasks, uncertain deliveries and login.
+    // lease/setup mutex then excludes new tasks, unreleased writers and login.
     const codex=await codexMaintenance(host,{signal});
     if(codex?.blockBusiness){
       if(codex.state==='hook_review')await reportDispatch(null,{code:'ASSISTANT_HOOK_REVIEW_REQUIRED'});

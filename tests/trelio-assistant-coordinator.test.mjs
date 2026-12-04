@@ -874,6 +874,8 @@ test(`retired writer preserves the original task and admits an independent overd
         ?'ASSISTANT_TRANSPORT_UNAVAILABLE':'ASSISTANT_COORDINATOR_HOST_REVIEW_REQUIRED'});
       assert.deepEqual(starts,[plans[0].taskId]);
       assert.equal(inbox.readRetiredTaskWriter(pass.deliveryId).released,false);
+      assert.deepEqual(await restarted.maintainPluginAtIdleBoundary(
+        () => assert.fail('an unconfirmed release cannot grant maintenance')), {state:'deferred'});
       changed=false;
       await restarted.close();restarted=createAssistantCoordinator(f.options);
     }
@@ -882,6 +884,14 @@ test(`retired writer preserves the original task and admits an independent overd
     assert.equal(f.activePass(),null);
     inbox=createAssistantInbox({database:f.database,now:f.options.now});
     assert.deepEqual(inbox.readRetiredTaskWriter(pass.deliveryId),{receipt,released:true});
+    // The verified release frees the same device slot for code maintenance
+    // and independent work. Maintenance must leave the interrupted job intact.
+    const maintenance = await restarted.maintainPluginAtIdleBoundary(async guard => {
+      await guard();
+      assert.equal(await restarted.workOnce(), null);
+      return {state:'current'};
+    });
+    assert.deepEqual(maintenance, {state:'current'});
     assert.deepEqual(f.database.prepare('SELECT * FROM assistant_inbox_deliveries WHERE delivery_id=?').get(pass.deliveryId),original);
     assert.equal(restarted.status().find(plan=>plan.taskId===pass.taskId).nextRunAt,plans[0].nextRunAt);
     assert.ok(restarted.status().find(plan=>plan.taskId===plans[1].taskId).lastCompletedAt>0);
@@ -5036,7 +5046,7 @@ test(`the genuine owner answer belongs to exactly one new task pass (${mode})`,a
   await f.options.passHost.releasePass(receipt);inbox.startRetiredTaskInspection(pass.deliveryId,receipt);
   const snapshot=()=>({...f.database.prepare('SELECT * FROM assistant_inbox_deliveries WHERE delivery_id=?').get(pass.deliveryId)});
   // A prior capacity diagnostic may still be retained on this historical
-  // row. It is an idle/update fence until a genuine successor commits.
+  // row. The released writer retains that evidence without holding maintenance.
   if(mode==='no_run')inbox.observeModelCapacity(pass.deliveryId,{turnId:randomUUID(),markerId:pass.deliveryId});
   const frozen=snapshot(),questionId=randomUUID(),notificationId=randomUUID(),sourceTurnId=randomUUID(),head='a'.repeat(40);
   const basis={workspaceId:randomUUID(),workspaceHead:head,receiptId:randomUUID()};
@@ -5153,7 +5163,7 @@ test(`the genuine owner answer belongs to exactly one new task pass (${mode})`,a
   let coordinator=createAssistantCoordinator(f.options);
   try{
     const maintenance=()=>coordinator.maintainPluginAtIdleBoundary(async guard=>{await guard();return {state:'current'};});
-    assert.equal((await maintenance()).state,'deferred');
+    assert.equal((await maintenance()).state,'current');
     if(mode==='no_run')assert.ok(coordinator.modelCapacityRetryDelay()>0);
     const work=()=>coordinator.workOnce();
     if(['after_begin','preflight_refusal','after_start','wrong_receipt'].includes(mode))await assert.rejects(work());

@@ -3492,11 +3492,12 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
   };
   return {
     pollOnce,workOnce,
-    /** Plugin installation/GUI restart is stricter than a signed-runtime
-     * update: no retained pass OR incomplete delivery may exist. Keep the SAME
-     * coordinator lease throughout native CLI/GUI work, renew its ordinary
-     * lease while waiting, and recheck identity/pass before every side effect.
-     * No poll, task claim, receipt reset or recovery is performed here. */
+    /** Keep the coordinator lease throughout native CLI/GUI work. Release of
+     * a retired writer already proves its delivery no longer owns the device
+     * slot. Use the same rule as task dispatch so historical uncertainty cannot
+     * prevent maintenance. The old result and all effect receipts remain in
+     * place. Active passes, unfinished intakes and prepared replies still own
+     * their boundaries. No polling, task claim or recovery occurs here. */
     async maintainPluginAtIdleBoundary(action,signal) {
       if(typeof action!=='function')fail('ASSISTANT_COORDINATOR_INVALID_INPUT');
       if(closed||active||polling)return {state:'deferred'};
@@ -3505,8 +3506,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         const guard=async()=>{
           signal.throwIfAborted();lease();
           if(!passHost || await passHost.readActivePass()!==null||inbox.hasPendingPreparedOwnerReply()
-            || database.prepare(`SELECT 1 FROM assistant_inbox_deliveries d WHERE state IN ('leased','started','uncertain')
-              AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR} LIMIT 1`).get()
+            || inbox.hasActiveDelivery()
             || database.prepare("SELECT 1 FROM assistant_owner_intakes WHERE state IN ('provisioning','started','uncertain') LIMIT 1").get())
             fail('ASSISTANT_PASS_REVIEW_REQUIRED');
         };

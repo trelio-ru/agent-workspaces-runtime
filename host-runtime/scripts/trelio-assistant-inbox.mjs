@@ -1340,8 +1340,12 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       WHERE d.delivery_id=? AND ${ordinaryAnswerDelivery}`,id);
     return row?{notificationId:uuid(row.event_id),questionId:uuid(row.owner_question_id)}:null;
   };
-  const hasActiveDelivery=()=>get(`SELECT 1 FROM assistant_inbox_deliveries d WHERE d.state IN ('leased','started','uncertain')
-    AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1) LIMIT 1`);
+  // The device slot stays occupied until the native writer release is
+  // committed. An uncertain historical result can still fence its own task
+  // and external effects after releasing the slot for independent work.
+  const unreleasedDelivery = `d.state IN ('leased','started','uncertain')
+    AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1)`;
+  const hasActiveDelivery = () => Boolean(get(`SELECT 1 FROM assistant_inbox_deliveries d WHERE ${unreleasedDelivery} LIMIT 1`));
   const taskProvisionRecovery = row => {
     const record=get('SELECT * FROM assistant_task_provision_recoveries WHERE delivery_id=?',row.delivery_id);
     if(!record)return null;
@@ -3387,12 +3391,12 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
         WHERE w.released=1 AND ${unresolvedRetirement} ORDER BY d.task_id`).map(row=>uuid(row.task_id));
     },
+    hasActiveDelivery,
     incompleteDeliveries() {
       return transaction(() => {
         recoverExpired();
         return all(`SELECT d.*,s.scope_json FROM assistant_inbox_deliveries d JOIN assistant_inbox_sources s ON s.source_key=d.source_key
-          WHERE d.state IN ('leased','started','uncertain') AND NOT EXISTS (
-            SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1) LIMIT 1`)
+          WHERE ${unreleasedDelivery} LIMIT 1`)
           .map(row => ({ deliveryId: row.delivery_id, taskId: row.task_id, scope: scopeInputWithoutKey(JSON.parse(row.scope_json)),
             state: row.state, kind: row.kind, threadId: row.native_thread_id, nativeStarted: Boolean(row.native_started),
             // Recovery before native start must carry the original event set,
