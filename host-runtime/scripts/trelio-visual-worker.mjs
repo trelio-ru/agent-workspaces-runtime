@@ -19,7 +19,7 @@ const file = process.argv[2];
 let engine, server, timer, idle, owner, current = visualStatus('preparing'), stopping = false;
 const startupAbort = new AbortController();
 let startup, startupFailed = false;
-let initialNavigationPending = false, awaitingOriginalNavigation = false, initialNavigationFailure;
+let awaitingOriginalNavigation = false;
 let startupPhase = 'owner_read';
 let fixtureOnly = false, fixtureWrites = Promise.resolve();
 const fixtureEvidence = [];
@@ -127,7 +127,7 @@ async function stop() {
 try {
   owner = await readVisualOwner(file);
   if (owner.schemaVersion !== 1 || !/^[0-9a-f]{64}$/u.test(owner.token) || !Number.isSafeInteger(owner.deadlineAt) || owner.deadlineAt <= Date.now()) throw new Error('invalid_input');
-  awaitingOriginalNavigation = initialNavigationPending = owner.operation === 'navigate';
+  awaitingOriginalNavigation = owner.operation === 'navigate';
   startupPhase = 'policy';
   const policy = createVisualOriginPolicy(owner);
   fixtureOnly = policy.fixtureOnly === true;
@@ -137,34 +137,38 @@ try {
   // explicit close. It preserves the encrypted login and never touches another
   // chat's browser or the user's Chrome. The absolute lease remains unchanged.
   idle = createVisualIdleSupervisor({ onIdle: () => { void stop(); } });
+  const observeStartup = () => {
+    // The first navigation runs in the detached worker. The browser's own
+    // status only describes the saved profile and may hide a blocked page.
+    // Reuse the initial result for both status commands while it is relevant.
+    if (!engine || startupFailed || (awaitingOriginalNavigation && ['preparing', 'error'].includes(current.state))) return current;
+    return idle.run('status', {}, () => engine.call('status'));
+  };
   async function dispatch(operation, args, signal) {
     if (stopping) return visualStatus('closed');
     if (operation === 'close') { setTimeout(() => { void stop(); }, 50); return visualStatus('closed'); }
+    if (operation === 'status') return observeStartup();
     if (operation === 'wait') {
       // Wait only for the current manual/preparation phase; never invent login
       // readiness from a closed window, and never extend the browser lease.
       if (!args || Object.keys(args).length) return visualStatus('error', 'invalid_input');
       const until = Math.min(Date.now() + 30_000, owner.deadlineAt);
+      let observed;
       do {
         if (stopping) return visualStatus('closed');
-        if (!startupFailed && !initialNavigationPending) {
-          // The first navigation can fail after Chromium restores the saved
-          // profile. Its generic status then says saved_unverified. Return
-          // the original refusal instead, without repeating input or minting
-          // a new observation. Preserve it across repeated wait/status calls.
-          if (awaitingOriginalNavigation && initialNavigationFailure) return initialNavigationFailure;
-          current = engine ? await engine.call('status') : current;
-        }
-        if (!['preparing', 'manual_input_required'].includes(current.state)) break;
+        observed = await observeStartup();
+        if (!['preparing', 'manual_input_required'].includes(observed.state)) break;
         await sleep(250);
       } while (Date.now() < until);
-      return current;
+      return observed;
     }
     if (!engine || startupFailed) return current;
-    // Explicit work supersedes the opening observation. A read-only status
-    // poll, including one from another short invocation, cannot retire it.
-    if (operation !== 'status') awaitingOriginalNavigation = false;
-    return idle.run(operation, args, () => engine.call(operation, args, signal));
+    // A screenshot can establish that the original page has recovered. A
+    // failed screenshot still leaves the first navigation as the best evidence.
+    if (operation !== 'screenshot') awaitingOriginalNavigation = false;
+    const result = await idle.run(operation, args, () => engine.call(operation, args, signal));
+    if (result.state === 'ready') awaitingOriginalNavigation = false;
+    return result;
   }
   startupPhase = 'control_server';
   server = createVisualControlServer({ token: owner.token, dispatch,
@@ -199,8 +203,6 @@ try {
   engine = new ExtensionVisualBrowser({ dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
   if (owner.assistantBrowserSecrets === true) engine.enableAssistantBrowserSecrets();
   current = await idle.run(owner.operation, owner.args, () => engine.call(owner.operation, owner.args));
-  if (awaitingOriginalNavigation && current.state === 'error') initialNavigationFailure = current;
-  initialNavigationPending = false;
 } catch (error) {
   fixtureDiagnostic({ stage: 'startup_failed', startupPhase, error, failureCode:error.diagnosticCode,
     causeCode:processDiagnosticCauseCode(error) });

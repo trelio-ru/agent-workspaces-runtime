@@ -320,6 +320,9 @@ carry the SAME closed request phases as explicit navigation. The fixture
 retains each initial result's reason/diagnostic and elapsed time before
 cleanup, never image/text/frame/owner data. No added observation, retry,
 deadline extension or weaker ready assertion is permitted by this evidence.
+`status` and `wait` return the first navigation's failure even if the browser
+has restored its saved profile. A failed screenshot leaves that result
+available. A successful screenshot or new navigation supersedes it.
 Startup also retains at most 32 closed transport/bootstrap milestones with
 bounded monotonic elapsed milliseconds in RAM. It writes one snapshot only
 after the original handshake settles, through that same fixture tail. An absent
