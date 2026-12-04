@@ -5,7 +5,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createAssistantInbox, readAssistantScheduledSource, readAssistantWorkspaceDraftRecovery, assistantRetiredOutcomeCompletion } from '../host-runtime/scripts/trelio-assistant-inbox.mjs';
+import { createAssistantInbox, readAssistantScheduledProviderSource, readAssistantScheduledSource, readAssistantWorkspaceDraftRecovery, assistantRetiredOutcomeCompletion } from '../host-runtime/scripts/trelio-assistant-inbox.mjs';
 import { createAssistantCoordinator } from '../host-runtime/scripts/trelio-assistant-coordinator.mjs';
 import { assistantTaskStorageDirectory, createAssistantDeviceClient, createAssistantHttp, createAssistantOutgoingConversationObserver } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownedRpc } from './fixtures/assistant-native-rpc.mjs';
@@ -5803,12 +5803,17 @@ test(`a closed owner-answer writer releases the device while both task outcomes 
   }finally{await coordinator.close();}
 });
 
-for(const history of ['same','changed','interrupted calendar','early owner mention','early repeat without task draft'])
+for(const history of ['same','changed','interrupted calendar','early owner mention','early mention with both admissions',
+  'early mention falls back to fresh read','early mention falls back after checkpoint refusal','early repeat without task draft'])
 test(`a due slot carries a stopped ordinary owner answer only while its native checkpoint agrees (${history})`,async t=>{
   const changedHistory=history==='changed';
   const interruptedCalendar=history==='interrupted calendar';
-  const repeatRead=history==='early repeat without task draft';
-  const early=history==='early owner mention'||repeatRead;
+  const noDraft=history==='early repeat without task draft';
+  const bothAdmissions=history==='early mention with both admissions';
+  const checkpointRefused=history==='early mention falls back after checkpoint refusal';
+  const onlyFreshRead=history==='early mention falls back to fresh read'||checkpointRefused;
+  const repeatRead=noDraft||onlyFreshRead;
+  const early=history==='early owner mention'||repeatRead||bothAdmissions;
   const f=fixture(t),inbox=createAssistantInbox({database:f.database,now:f.options.now});
   const {client,native,passHost}=f.options;
   f.authority.workMode='task';
@@ -5852,7 +5857,7 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
   client.readBusinessOutcome=input=>input.deliveryId===deliveryId?{schemaVersion:1,state:'pending'}:readOutcome(input);
   client.readTaskRecoveryContext=async input=>{
     assert.deepEqual(input.writerRetirement,retirement);
-    if(repeatRead){
+    if(noDraft){
       assert.equal(input.scheduled,undefined);
       assert.equal(input.ordinaryDraft,undefined);
       return input.reconcile&&allowEarly?{reconcile:{eligible:true,notificationId:earlyNotice}}
@@ -5861,7 +5866,8 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
     if(input.scheduled){
       assert.deepEqual(input.scheduled,selected);
       assert.equal(input.notificationId,earlyNotice);
-      return {scheduled:early&&!allowEarly?null:{eligible:true,baseHead,...(early?{dueAt:earlyTime}:{})}};
+      if(checkpointRefused&&allowEarly)throw Object.assign(new Error('Checkpoint is unavailable'),{status:409});
+      return {scheduled:onlyFreshRead||early&&!allowEarly?null:{eligible:true,baseHead,...(early?{dueAt:earlyTime}:{})}};
     }
     if(input.ordinaryDraft){
       assert.equal(input.notificationId,notificationId);
@@ -5869,6 +5875,8 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
         pendingOwnerCheck:{questionId,priorReceiptId:previousReceiptId,sourceMarkerId:deliveryId,sourceTurnId}});
       return {ordinaryDraft:authenticAnswer?draft:null};
     }
+    if(input.reconcile&&allowEarly&&(bothAdmissions||onlyFreshRead))
+      return {reconcile:{eligible:true,notificationId:earlyNotice}};
     return {materialBasis:basis,draftEvidence:{intermediateDraft:draft,
       localDraft:{...anchor,baseHead,anchorHead:draftHead},portableFinish:null}};
   };
@@ -5902,8 +5910,15 @@ test(`a due slot carries a stopped ordinary owner answer only while its native c
       // The owner wake remains independent even when reading runs past the
       // next normal cycle. The old delivery and its event remain unresolved.
       f.advance(plan.nextRunAt-f.options.now()+1);
-    }else assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:admittedReview,baseHead,path:material.path,
-      beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
+    }else {
+      assert.deepEqual(readAssistantScheduledSource(f.database,f.activePass()),{review:admittedReview,baseHead,path:material.path,
+        beforeSha256:material.beforeSha256,afterSha256:material.afterSha256});
+      // The report claim needs this immutable origin. Catch choosing a
+      // reading-only profile while the exact calendar admission is available.
+      assert.deepEqual(readAssistantScheduledProviderSource(f.database,f.activePass()),{deliveryId,threadId:original.threadId,
+        taskPass:{companyId:original.companyId,taskId:original.taskId,passId:original.passId},
+        assistantId:f.identity.assistantId,sourceTurnId});
+    }
     if(interruptedCalendar)throw Object.assign(new Error('calendar turn interrupted after native start'),
       {code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
     const result={state:'completed',receipt:`codex:${input.threadId}:${randomUUID()}`};

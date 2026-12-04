@@ -2485,31 +2485,29 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         const readContext=(event,material)=>client.readTaskRecoveryContext({...receipt,expectedLeaseRevision:receipt.leaseRevision,
           writerRetirement:receipt,...(material?{scheduled:material.review}:{reconcile:true}),
           ...(event?{notificationId:event.notificationId}:{})},signal);
-        // A genuine new owner request can start fresh reading after retirement.
-        // The native scheduler still owns the original effect and its place
-        // in history. A checkpoint only supplies material for an optional carry.
-        for(const mention of mentions){
-          const observed=await readContext(mention,null);
-          if(observed?.reconcile?.eligible!==true||observed.reconcile.notificationId!==mention.notificationId
-            ||observed.reconcile.ownerQuestionId!==undefined)continue;
-          selectedWake=mention;current=observed;break;
-        }
-        if(!current&&ordinary){
-          const material=inbox.firstScheduledMaterial(deliveryId)??await observeOrdinaryCheckpoint(receipt,ordinary,signal);
-          if(!material)continue;
-          retained={...material,review:{...material.review,dueAt:plan.nextRunAt}};
-        }
-        if(!current&&source?.localDraft){
-          retained=carried?.material??inbox.firstScheduledMaterial(deliveryId);
-          if(!retained){
-            const prior=source.request.review.pendingOwnerCheck;
-            const options=checkpointSelection(receipt,prior.questionId,source.localDraft);
-            const observation=await native.readDelivery(receipt.threadId,deliveryId,{signal,scheduledCheckpoint:options});
-            if(observation?.state!=='checkpoint_observed')continue;
-            const {sourceTurnId,workspaceId,runId,checkpointId,draftHead,path,beforeSha256,afterSha256}=observation.material;
-            retained={review:{sourceMarkerId:deliveryId,sourceTurnId,workspaceId,runId,checkpointId,draftHead,previousReceiptId:prior.priorReceiptId},
-              path,beforeSha256,afterSha256};
+        try {
+          if(ordinary)retained=inbox.firstScheduledMaterial(deliveryId)??await observeOrdinaryCheckpoint(receipt,ordinary,signal);
+          if(source?.localDraft){
+            retained=carried?.material??inbox.firstScheduledMaterial(deliveryId);
+            if(!retained){
+              const prior=source.request.review.pendingOwnerCheck;
+              const options=checkpointSelection(receipt,prior.questionId,source.localDraft);
+              const observation=await native.readDelivery(receipt.threadId,deliveryId,{signal,scheduledCheckpoint:options});
+              if(observation?.state==='checkpoint_observed'){
+                const {sourceTurnId,workspaceId,runId,checkpointId,draftHead,path,beforeSha256,afterSha256}=observation.material;
+                retained={review:{sourceMarkerId:deliveryId,sourceTurnId,workspaceId,runId,checkpointId,draftHead,previousReceiptId:prior.priorReceiptId},
+                  path,beforeSha256,afterSha256};
+              }
+            }
           }
+        }catch(error){
+          signal.throwIfAborted();lease();
+          // A scoped refusal to read the old draft can leave the independent
+          // owner mention eligible. A device, journal or lease failure still stops.
+          if(!mentions.length||!scopedRetirementReadRefusal(error))throw error;
+          retained=null;
+        }
+        if(retained){
           retained={...retained,review:{...retained.review,dueAt:plan.nextRunAt}};
           if(carried){
             const cwd=await workspaceForTask(scopeFor(scope,taskId));
@@ -2543,15 +2541,29 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
             }
           }
         }
-        // A genuine owner mention can wake this task without consuming its
-        // calendar slot. It uses the same restricted checkpoint and native
-        // writer grant. The backend, not the inbox, resolves the actor.
+        // Prefer the existing calendar admission when available. It retains
+        // the independently guarded report command and the old evidence.
+        // Both admission routes preserve the next regular calendar slot.
         if(retained)for(const mention of mentions){
-          const observed=await readContext(mention,retained);
+          let observed;
+          try{observed=await readContext(mention,retained);}
+          catch(error){
+            signal.throwIfAborted();lease();
+            if(!scopedRetirementReadRefusal(error))throw error;
+            continue;
+          }
           if(observed?.scheduled?.eligible!==true)continue;
           selectedWake=mention;current=observed;
           retained={...retained,review:{...retained.review,dueAt:observed.scheduled.dueAt}};
           break;
+        }
+        // With no admitted checkpoint, a new owner request can still start
+        // fresh reading. Only the exact native notification chooses that path.
+        if(!current)for(const mention of mentions){
+          const observed=await readContext(mention,null);
+          if(observed?.reconcile?.eligible!==true||observed.reconcile.notificationId!==mention.notificationId
+            ||observed.reconcile.ownerQuestionId!==undefined)continue;
+          retained=null;selectedWake=mention;current=observed;break;
         }
         if(!selectedWake&&(!due||!candidate.scheduled&&!retained))continue;
         current??=await readContext(selectedWake,retained);

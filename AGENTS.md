@@ -2559,8 +2559,10 @@ commands check new source intervals with existing accounts. The old action stays
   displayed account and retain same-origin links and the form/input fence.
   See the [calendar browser contract](docs/assistant-scheduler.md).
 An authenticated owner mention may wake the same restricted profile after writer
-release. Rereading uses the accepted bookmark when no checkpoint is carried.
-The early notification has its own receipt and preserves the calendar slot.
+release. Prefer the admitted calendar continuation so the existing guarded
+report can use its original evidence. Reread from the accepted bookmark when
+the checkpoint cannot be carried. The early notification has its own receipt
+and preserves the calendar slot.
 After a stopped continuation, bind its last start, marker and stored turn under
 the exclusive native writer before retiring its lease. Keep its business fence.
 After another interrupted owner-answer, verify the closed pass, original

@@ -1080,11 +1080,13 @@ pinned reads. Ordinary task material and native completion still settle the pass
 An owner mention starts a restricted reread after the old writer releases
 its slot. The inbox offers the existing wake and native recovery verifies the
 canonical comment, current owner and recipient before reserving it. Use a
-checkpoint when the native reader admits its carry. Otherwise read from the
-accepted bookmark in the same chat using the signed read-only source commands
-and managed browser. Previously attempted external mutations retain their
-receipts. Completion of an early mention preserves the normal calendar slot,
-including when the reread runs past it.
+checkpoint when the native reader admits its calendar continuation. That
+profile keeps the guarded report command for an already authorized destination.
+If the checkpoint cannot be carried, the same mention can authorize reading
+from the accepted bookmark using signed source reads and the managed browser.
+Previously attempted external mutations retain their receipts. Completion of an
+early mention preserves the normal calendar slot, including when the reread
+runs past it.
 
 After ordinary ready events and scheduled work, the coordinator can admit an
 existing owner-answer notification for the same task. It verifies the complete
