@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveWorkspaceBridgeConfigDirectory, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
-import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualChildEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
+import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
 import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
   normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
@@ -775,7 +775,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     startupStage = 'worker_spawn';
     const child = spawn(workerExecutable, [fileURLToPath(new URL('./trelio-visual-worker.mjs', import.meta.url)), file], {
       detached: true, shell: false, windowsHide: true, stdio: 'ignore',
-      env: nodeChildEnvironment(visualChildEnvironment(), workerExecutable),
+      env: nodeChildEnvironment(visualDependencyEnvironment(), workerExecutable),
     });
     let spawnError;
     child.once('error', error => { spawnError = error; });

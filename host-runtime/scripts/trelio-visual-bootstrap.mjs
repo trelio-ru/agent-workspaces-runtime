@@ -37,6 +37,36 @@ export function visualChildEnvironment(extra = {}) {
   return { ...env, ...extra };
 }
 
+const downloadProxyKeys = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']);
+
+function isPublicDownloadProxy(value) {
+  try {
+    const url = new URL(value);
+    // These are standard proxy endpoints, not an OAuth or password transport.
+    return (url.protocol === 'http:' || url.protocol === 'https:')
+      && url.pathname === '/' && !url.search && !url.hash && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export function visualDependencyEnvironment(extra = {}) {
+  const env = visualChildEnvironment(extra);
+  // The worker is detached before npm or Playwright fetches public artifacts.
+  // Keep the host's network route through both process boundaries, while the
+  // separate Chromium environment stays independent and excludes these values.
+  for (const [key, value] of Object.entries(process.env)) {
+    const name = process.platform === 'win32' ? key.toUpperCase() : key;
+    if (name === 'NO_PROXY' || name === 'no_proxy' || (downloadProxyKeys.has(name) && isPublicDownloadProxy(value))) {
+      env[name] = value;
+    }
+  }
+  // Allow the host's explicit OS trust opt-in without inheriting Node loader
+  // flags, arbitrary CA file paths or TLS verification overrides.
+  if (process.env.NODE_USE_SYSTEM_CA === '1') env.NODE_USE_SYSTEM_CA = '1';
+  return env;
+}
+
 export async function runVisualChild(executable, args, { timeout = 180_000, env = visualChildEnvironment(), cwd, signal, startupStage = 'dependency_install', classifyNpmFailure = false } = {}) {
   signal?.throwIfAborted();
   await new Promise((resolve, reject) => {
@@ -95,15 +125,16 @@ export async function loadVisualDependencies({ root = path.join(browserCacheHome
         await writeFile(path.join(candidate, '.trelio-empty.npmrc'), '', {mode: 0o600});
         const lockPath = path.join(candidate, 'package-lock.json');
         const argv = [npm.npmCliPath, ...lockedNpmArguments(candidate)];
+        const env = visualDependencyEnvironment();
         const deadline = performance.now() + 180000;
         try {
-          await runVisualChild(npm.executable, argv, {cwd: candidate, signal, timeout: 50000, classifyNpmFailure: true});
+          await runVisualChild(npm.executable, argv, {cwd: candidate, env, signal, timeout: 50000, classifyNpmFailure: true});
         } catch (error) {
           const remaining = Math.floor(deadline - performance.now());
           if (!error.registryUnavailable || remaining <= 0 || signal?.aborted) throw error;
           const lock = await readFile(lockPath, 'utf8');
           await writeFile(lockPath, JSON.stringify(mirrorNpmLock(JSON.parse(lock))));
-          try { await runVisualChild(npm.executable, argv, {cwd: candidate, signal, timeout: remaining}); }
+          try { await runVisualChild(npm.executable, argv, {cwd: candidate, env, signal, timeout: remaining}); }
           finally { await writeFile(lockPath, lock); }
         }
         if (!await ready(candidate)) throw new Error('VISUAL_DEPENDENCIES_REQUIRED');
@@ -205,7 +236,7 @@ export async function ensureVisualChromium(dependencies, { signal } = {}) {
     // so the parent must not impose a second elapsed limit on a healthy
     // Chromium download. Keep a bound for unowned standalone callers.
     await runVisualChild(process.execPath, [dependencies.cli, 'install', 'chromium', '--no-shell'], {
-      env: visualChildEnvironment({ PLAYWRIGHT_BROWSERS_PATH: dependencies.engines }),
+      env: visualDependencyEnvironment({ PLAYWRIGHT_BROWSERS_PATH: dependencies.engines }),
       timeout: signal ? null : 300_000, signal, startupStage: 'browser_install',
     });
     await access(dependencies.chromium.executablePath());

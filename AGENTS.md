@@ -1299,10 +1299,13 @@ publication tooling также остаются вне этого публичн
   Genuine missing npm получает closed `dependency_install/npm_unavailable`,
   без stderr/prose и разрешения на повтор. Native bootstrap
   проверяется Windows job по [контракту](docs/agent-workspace-runtime.md#browser-bootstrap).
-  Ordinary and visual browser bootstrap use signed npm locks, native
-  `npm ci`, original SRI and the fixed Trelio dependency mirror after an exact
-  registry transport failure. The alternate download keeps the candidate
-  fence, deadline, sanitized child environment and native read-back.
+  Ordinary and visual browser bootstrap run native `npm ci` from the directory
+  holding the signed lock. A redundant absolute `--prefix` through a symlink
+  breaks npm 11.19.1. Preserve original SRI and the fixed Trelio dependency
+  mirror after an exact registry transport failure. The alternate download
+  keeps the candidate fence, deadline, sanitized child environment and native
+  read-back. The detached visual worker passes host proxy endpoints without
+  credentials and the OS trust opt-in to public dependency installers only.
   The native Windows and Electron npm fixtures verify the pinned package
   and SRI from the generated lock, using the same `npm ci` invocation.
 - Python discovery учитывает стандартную per-user установку Windows без

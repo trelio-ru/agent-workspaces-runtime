@@ -929,7 +929,10 @@ export function npmRegistryUnavailable(error) {
 }
 
 export function lockedNpmArguments(root) {
-  return ['ci', '--prefix', root, '--ignore-scripts', '--no-audit', '--no-fund',
+  // Both installers already start npm in the directory containing the signed
+  // lockfile. In npm 11.19.1, an absolute --prefix through a symlink can
+  // make npm treat that project as a missing lockfile entry (EUSAGE).
+  return ['ci', '--ignore-scripts', '--no-audit', '--no-fund',
     '--registry', vendor, '--cache', path.join(root, '.npm-cache'), '--userconfig',
     path.join(root, '.trelio-empty.npmrc'), '--fetch-retries=1', '--fetch-retry-mintimeout=1000',
     '--fetch-retry-maxtimeout=1000', '--fetch-timeout=20000'];

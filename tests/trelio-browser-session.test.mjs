@@ -442,6 +442,8 @@ test("shared Playwright bootstrap is deterministic and shell-free", () => {
     assert.equal(observed.executable, process.execPath);
     assert.equal(observed.argv[0], "/trusted/npm-cli.js");
     assert.equal(observed.argv[1], "ci");
+    assert.ok(!observed.argv.includes("--prefix"));
+    assert.equal(observed.options.cwd, root);
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8")).packages["node_modules/playwright-core"].version, PLAYWRIGHT_VERSION);
     assert.equal(observed.options.shell, false);
     assert.equal(result.playwrightVersion, PLAYWRIGHT_VERSION);
@@ -722,10 +724,12 @@ test("Windows native bootstrap runs discovered npm-cli.js with the desktop Node 
       const assert = require("node:assert/strict");
       const fs = require("node:fs");
       const path = require("node:path");
-      const [command, prefix, root] = process.argv.slice(2);
+      const [command, ...args] = process.argv.slice(2);
       assert.equal(command, "ci");
-      assert.equal(prefix, "--prefix");
-      // Check the same lock npm would consume even when the prefix has spaces.
+      assert.ok(!args.includes("--prefix"));
+      // The child's working directory selects the lock, including paths with spaces.
+      const root = process.cwd();
+      assert.equal(fs.realpathSync(root), fs.realpathSync(${JSON.stringify(root)}));
       const lock = JSON.parse(fs.readFileSync(path.join(root, "package-lock.json"), "utf8"));
       const { version, integrity } = lock.packages["node_modules/playwright-core"];
       assert.equal(version, "${PLAYWRIGHT_VERSION}");

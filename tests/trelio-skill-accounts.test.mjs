@@ -618,10 +618,12 @@ test('Electron Node mode survives real skill, account-import and visual-bootstra
     await fs.appendFile(${JSON.stringify(journal)},JSON.stringify({command:'npm-bootstrap',mode,loader:process.env.NODE_OPTIONS??null})+'\\n');
     if(mode!=='1') process.exitCode=7;
     else {
-      const [command, prefix, root] = process.argv.slice(2);
+      const [command, ...args] = process.argv.slice(2);
       assert.equal(command, 'ci');
-      assert.equal(prefix, '--prefix');
-      // npm ci takes the version from the locked package, not the last flag.
+      assert.ok(!args.includes('--prefix'));
+      // The Electron child must open the lock selected by its working directory.
+      const root = process.cwd();
+      assert.equal(await fs.realpath(root), await fs.realpath(${JSON.stringify(path.join(directory, 'browser'))}));
       const lock = JSON.parse(await fs.readFile(path.join(root, 'package-lock.json'), 'utf8'));
       const { version, integrity } = lock.packages['node_modules/playwright-core'];
       assert.equal(version, ${JSON.stringify(PLAYWRIGHT_VERSION)});

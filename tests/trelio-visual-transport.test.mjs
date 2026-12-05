@@ -235,7 +235,19 @@ test('real isolated visual worker installs once and atomically reuses the exact 
     const argv=process.argv.slice(2);assert.equal(argv[0],'ci');
     for(const flag of ['--ignore-scripts','--no-audit','--no-fund'])assert.ok(argv.includes(flag));
     assert.equal(process.env.NODE_OPTIONS,undefined);assert.equal(process.env.TRELIO_SYNTHETIC_TOKEN,undefined);
-    const root=argv[argv.indexOf('--prefix')+1],pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json')));
+    assert.equal(process.env.HTTPS_PROXY, 'http://proxy.example.test:3128');
+    assert.equal(process.env.NO_PROXY, 'localhost,127.0.0.1');
+    assert.equal(process.env.NODE_USE_SYSTEM_CA, '1');
+    assert.equal(process.env.HTTP_PROXY, undefined);
+    assert.equal(process.env.NODE_EXTRA_CA_CERTS, undefined);
+    assert.equal(process.env.NODE_TLS_REJECT_UNAUTHORIZED, undefined);
+    assert.ok(!argv.includes('--prefix'));
+    // npm resolves the signed lock from the candidate directory selected by the worker.
+    const root = process.cwd();
+    const publishedRoot = ${JSON.stringify(root)};
+    assert.equal(fs.realpathSync(path.dirname(root)), fs.realpathSync(path.dirname(publishedRoot)));
+    assert.ok(path.basename(root).startsWith(path.basename(publishedRoot) + '.candidate-'));
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json')));
     assert.ok(fs.existsSync(path.join(root,'package-lock.json')));
     fs.appendFileSync(${JSON.stringify(journal)},'install\\n');
     for(const [name,version] of Object.entries(pkg.dependencies)){
@@ -252,9 +264,16 @@ test('real isolated visual worker installs once and atomically reuses the exact 
   const bootstrap = pathToFileURL(path.resolve('host-runtime/scripts/trelio-visual-bootstrap.mjs')).href;
   const entry = path.join(directory, 'worker.mjs');
   await fs.writeFile(entry, `import assert from 'node:assert/strict';import fs from 'node:fs/promises';import path from 'node:path';
-    import {visualChildEnvironment,loadVisualDependencies} from ${JSON.stringify(bootstrap)};
-    process.env.NODE_OPTIONS='PRIVATE_LOADER_CANARY';process.env.TRELIO_SYNTHETIC_TOKEN='PRIVATE_FIXTURE';
-    const env=visualChildEnvironment();for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,env);
+    import {visualChildEnvironment,visualDependencyEnvironment,loadVisualDependencies} from ${JSON.stringify(bootstrap)};
+    Object.assign(process.env, { HTTPS_PROXY: 'http://proxy.example.test:3128', NO_PROXY: 'localhost,127.0.0.1',
+      NODE_USE_SYSTEM_CA: '1', HTTP_PROXY: 'http://fixture:password@proxy.example.test:3128',
+      NODE_EXTRA_CA_CERTS: '/unused-fixture/ca.pem', NODE_TLS_REJECT_UNAUTHORIZED: '0',
+      NODE_OPTIONS: 'PRIVATE_LOADER_CANARY', TRELIO_SYNTHETIC_TOKEN: 'PRIVATE_FIXTURE' });
+    // Chromium and unrelated children keep their existing environment. Only
+    // the worker and its dependency installers receive the network settings.
+    assert.equal(visualChildEnvironment().HTTPS_PROXY, undefined);
+    assert.equal(visualChildEnvironment().NODE_USE_SYSTEM_CA, undefined);
+    const env=visualDependencyEnvironment();for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,env);
     const root=${JSON.stringify(root)};
     for(let i=0;i<2;i++){const deps=await loadVisualDependencies({root});
       assert.equal(deps.chromium.fixture,true);assert.equal(deps.chromiumVersion,${JSON.stringify(chromiumVersion)});
