@@ -52,6 +52,9 @@ function isPublicDownloadProxy(value) {
 
 export function visualDependencyEnvironment(extra = {}) {
   const env = visualChildEnvironment(extra);
+  // Resolve the host's cache selection before detaching. Both the npm tree
+  // and Chromium binaries use this root, with the usual private-path checks.
+  if (process.env.TRELIO_CACHE_HOME) env.TRELIO_CACHE_HOME = browserCacheHome();
   // The worker is detached before npm or Playwright fetches public artifacts.
   // Keep the host's network route through both process boundaries, while the
   // separate Chromium environment stays independent and excludes these values.

@@ -222,7 +222,10 @@ test('real isolated visual worker installs once and atomically reuses the exact 
   const programFiles = path.join(directory, 'Program Files');
   const npmCli = path.join(process.platform === 'win32' ? path.join(programFiles, 'nodejs') : path.dirname(hostNode),
     'node_modules', 'npm', 'bin', 'npm-cli.js');
-  const root = path.join(directory, 'Browser Dependencies'), journal = path.join(directory, 'installs');
+  const cacheHome = path.join(directory, 'Browser Dependencies');
+  const root = path.join(cacheHome, 'visual-browser',
+    `api-1-pw-${VISUAL_PLAYWRIGHT_VERSION}-keyring-${VISUAL_KEYRING_VERSION}-ws-${VISUAL_WS_VERSION}`);
+  const journal = path.join(directory, 'installs');
   const chromiumVersion = '156.0.8078.4';
   await fs.mkdir(path.dirname(hostNode), { recursive: true });
   await fs.copyFile(process.execPath, hostNode); await fs.chmod(hostNode, 0o700);
@@ -266,6 +269,7 @@ test('real isolated visual worker installs once and atomically reuses the exact 
   await fs.writeFile(entry, `import assert from 'node:assert/strict';import fs from 'node:fs/promises';import path from 'node:path';
     import {visualChildEnvironment,visualDependencyEnvironment,loadVisualDependencies} from ${JSON.stringify(bootstrap)};
     Object.assign(process.env, { HTTPS_PROXY: 'http://proxy.example.test:3128', NO_PROXY: 'localhost,127.0.0.1',
+      TRELIO_CACHE_HOME: 'Browser Dependencies',
       NODE_USE_SYSTEM_CA: '1', HTTP_PROXY: 'http://fixture:password@proxy.example.test:3128',
       NODE_EXTRA_CA_CERTS: '/unused-fixture/ca.pem', NODE_TLS_REJECT_UNAUTHORIZED: '0',
       NODE_OPTIONS: 'PRIVATE_LOADER_CANARY', TRELIO_SYNTHETIC_TOKEN: 'PRIVATE_FIXTURE' });
@@ -273,9 +277,15 @@ test('real isolated visual worker installs once and atomically reuses the exact 
     // the worker and its dependency installers receive the network settings.
     assert.equal(visualChildEnvironment().HTTPS_PROXY, undefined);
     assert.equal(visualChildEnvironment().NODE_USE_SYSTEM_CA, undefined);
-    const env=visualDependencyEnvironment();for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,env);
-    const root=${JSON.stringify(root)};
-    for(let i=0;i<2;i++){const deps=await loadVisualDependencies({root});
+    assert.equal(visualChildEnvironment().TRELIO_CACHE_HOME, undefined);
+    const env = visualDependencyEnvironment();
+    assert.equal(env.TRELIO_CACHE_HOME, ${JSON.stringify(cacheHome)});
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, env);
+    const root = ${JSON.stringify(root)};
+    for(let i=0;i<2;i++){const deps=await loadVisualDependencies();
+      assert.equal(deps.root, root);
+      assert.equal(deps.engines, ${JSON.stringify(path.join(cacheHome, 'visual-browser', `chromium-${VISUAL_PLAYWRIGHT_VERSION}`))});
       assert.equal(deps.chromium.fixture,true);assert.equal(deps.chromiumVersion,${JSON.stringify(chromiumVersion)});
       assert.equal(typeof deps.AsyncEntry,'function');assert.equal(typeof deps.WebSocketServer,'function');}
     assert.equal(await fs.readFile(${JSON.stringify(journal)},'utf8'),'install\\n');

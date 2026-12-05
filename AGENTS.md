@@ -1306,6 +1306,8 @@ publication tooling также остаются вне этого публичн
   keeps the candidate fence, deadline, sanitized child environment and native
   read-back. The detached visual worker passes host proxy endpoints without
   credentials and the OS trust opt-in to public dependency installers only.
+  It also keeps the host-selected `TRELIO_CACHE_HOME` for npm and Chromium
+  downloads under the same private-directory checks.
   The native Windows and Electron npm fixtures verify the pinned package
   and SRI from the generated lock, using the same `npm ci` invocation.
 - Python discovery учитывает стандартную per-user установку Windows без
