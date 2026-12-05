@@ -827,7 +827,7 @@ export class ExtensionVisualBrowser {
       await fs.writeFile(path.join(extension, 'audio-router.js'), `(${visualAudioRouter.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
     }
     if (this.observationMode === 'text') await fs.writeFile(path.join(extension, 'text-observer.js'),
-      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy), { mode: 0o600 });
+      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy, this.standaloneBrowser), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
     // A download/native vault wait does not grant a fresh launch budget. Do

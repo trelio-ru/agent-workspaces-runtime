@@ -55,7 +55,7 @@ export function validBusinessFieldChecks(checks, policy) {
  * Requests contain a literal text filter and offset, never a selector/script.
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
-  fieldPolicy = null, checksValid = validBusinessFieldChecks) {
+  fieldPolicy = null, checksValid = validBusinessFieldChecks, standaloneBrowser = false) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   const clean = (value, limit) => sliceUtf16CodePoints(String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim(), 0, limit);
   const hidden = (element, transparentNativeControl = false) => {
@@ -113,17 +113,34 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
-    // Credentials never become a model observation. A trusted host may handle
-    // automatic authentication privately; the model still cannot inspect its
-    // password/OTP form. A hidden template must not block ordinary reading.
-    if ([...document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')].some(node => !hidden(node))) return respond({ error: 'manual_control_active' });
+    const masked = new Set();
+    for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
+      if (hidden(field)) continue;
+      // The ordinary browser can still read outside a known, empty password
+      // form or dialog. Check emptiness locally and exclude the complete UI
+      // surface. A filled field, OTP screen or unbounded form stays closed.
+      // This text-only path neither captures pixels nor relaxes input guards.
+      if (!standaloneBrowser || field.getAttribute('autocomplete')?.toLowerCase() === 'one-time-code'
+        || field.value !== '') return respond({ error: 'manual_control_active' });
+      const surface = field.closest('dialog,[role="dialog"]') ?? field.closest('form');
+      if (!surface) return respond({ error: 'manual_control_active' });
+      masked.add(surface);
+      if (field.form) masked.add(field.form);
+      for (const label of field.labels ?? []) masked.add(label);
+    }
+    const maskedText = element => {
+      for (let node = element; node; node = node.parentElement) {
+        if (masked.has(node) || node.tagName === 'LABEL' && masked.has(node.control?.form)) return true;
+      }
+      return false;
+    };
     const lines = [], needle = query.toLocaleLowerCase();
-    let visited = 0, characters = 0, scanLimited = false;
+    let visited = 0, characters = 0, scanLimited = masked.size !== 0;
     const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
     for (let node; (node = walker.nextNode());) {
       if (++visited > 20_000 || characters >= 100_000) { scanLimited = true; break; }
       const parent = node.parentElement;
-      if (!parent || privateText(parent) || hidden(parent)) continue;
+      if (!parent || privateText(parent) || hidden(parent) || masked.size && maskedText(parent)) continue;
       // Keep long rendered nodes pageable; cap only the total scan, not an
       // arbitrary per-node prefix that would silently lose an ad description.
       const remaining = 100_000 - characters;
@@ -156,7 +173,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // long toolbar must not hide an already-open Download menu past item 40.
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
-    const allCandidates = includeControls ? [...document.querySelectorAll(selector)] : [];
+    // A partial observation is text-only. Labels and titles can be sourced
+    // from the protected form through ARIA or native associations.
+    const allCandidates = includeControls && !masked.size ? [...document.querySelectorAll(selector)] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
     const candidates = allCandidates.slice(0, 1200), controlNeedle = controlQuery.toLocaleLowerCase();
     let matchedControls = 0;
@@ -245,7 +264,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       }
       controls.push(control);
     }
-    respond({ title: clean(document.title, 240), text, controls, nextOffset, scanLimited,
+    respond({ title: masked.size ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + 40 ? controlOffset + 40 : null, controlStats } : {}),
       ...(message.checks ? { fieldChecks: [...checkedFields].map(([id, value]) => ({ id,
         state: value.count > 1 ? 'ambiguous' : value.count === 0 ? 'missing' : value.matches ? 'matches' : 'different' })) } : {}),
@@ -326,8 +345,8 @@ export function validateTextResult(v) {
   return v;
 }
 
-/** Only fixed reviewed functions and the signed boolean enter the isolated
+/** Only fixed reviewed functions and host policy enter the isolated
  * script. No page code, selector, caller source or text content is evaluated.
  */
-export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()});`;
+export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null, standaloneBrowser = false) =>
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${standaloneBrowser === true});`;

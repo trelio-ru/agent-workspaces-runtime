@@ -39,6 +39,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const secretBrowserOperations = new Set([
     'secret-browser-observe', 'secret-browser-bind', 'secret-browser-native', 'secret-browser-release',
   ]);
+  // The standalone browser has no signed authentication recipe. A positive
+  // guard there describes the current document, without entering manual mode.
+  // Signed recipes retain the existing refusal used by their auth state machines.
+  const protectedFormReason = config.standaloneBrowser ? 'credential_form_visible' : 'manual_control_active';
   let observedFrameId, nextNavigationGeneration = 0;
   const navigationGenerations = new Map();
   function navigationGeneration(tabId) {
@@ -1004,7 +1008,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function credentialGuard(tabId) {
     await assertSecretDocumentUnmasked(tabId);
     const value = await chrome.tabs.sendMessage(tabId, { kind: 'authentication-guard' }, { frameId: 0 });
-    if (value?.blocked !== false) throw Error('manual_control_active');
+    if (value?.blocked !== false) throw Error(value?.blocked === true ? protectedFormReason : 'manual_control_active');
     dialogGuards.set(tabId, navigationGeneration(tabId));
     return value.documentId;
   }
@@ -1463,7 +1467,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (expectedDocumentUrl && committedBrowserFrameUrl(tree.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs) }, { frameId: 0 });
-    if (observation?.error) throw Error(['invalid_input', 'manual_control_active'].includes(observation.error) ? observation.error : 'operation_failed');
+    // Inside the fixed text reader this refusal only means a rendered password
+    // or OTP field. Worker handoff and secret masks refuse earlier on their own.
+    if (observation?.error === 'manual_control_active') throw Error(protectedFormReason);
+    if (observation?.error) throw Error(observation.error === 'invalid_input' ? 'invalid_input' : 'operation_failed');
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -2190,7 +2197,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         catch (error) {
           if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
-          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
+          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
             ...(reason === 'document_blocked' && error.documentDiagnostic
               ? { documentDiagnostic: error.documentDiagnostic } : {}),

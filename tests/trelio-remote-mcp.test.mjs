@@ -476,6 +476,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   };
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
+  assert.match(tool.description, /recover autonomously with authorized access, continue independent work/iu);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));
@@ -508,6 +509,30 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal(calls[3].attachmentDownloads, true);
   assert.deepEqual(calls[3].args, download.args);
   assert.deepEqual(calls[1].args, click.args);
+  const sessionId = "66666666-6666-4666-8666-666666666666";
+  for (const [operation, reason, state] of [
+    ["read-text", "credential_form_visible", "error"],
+    ["read-text", "manual_control_active", "error"],
+    ["read-text", "session_closed", "error"],
+    ["click", "stale_frame", "error"],
+    ["read-text", "operation_failed", "error"],
+    ["read-text", "site_dialog_unsupported", "manual_input_required"],
+    ["screenshot", "credential_form_visible", "error"],
+  ]) {
+    const response = await dispatch(threadId, operation === "click" ? click : { operation }, {
+      runBrowser: async () => ({ kind: "trelio.visual-browser/v1", state, reason, sessionId }),
+    });
+    const [block] = response.result.content;
+    const result = JSON.parse(block.text);
+    assert.deepEqual(Object.keys(result).sort(), ["instruction", "reason", "sessionId", "state"]);
+    assert.equal(result.state, "error");
+    assert.equal(response.result.isError, true);
+    assert.equal(result.reason, reason);
+    assert.match(result.instruction, /continue independent work/iu);
+    if (reason === "session_closed") assert.match(result.instruction, /with navigate in the same profile/u);
+    if (reason === "stale_frame") assert.match(result.instruction, /read the current page/iu);
+    assert.equal(result.instruction.includes("Try read-text once"), operation === "screenshot");
+  }
   assert.match((await dispatch(undefined, click)).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   assert.match((await dispatch(threadId, click, { clientInfo: { name: "foreign-client" } })).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   for (const input of [

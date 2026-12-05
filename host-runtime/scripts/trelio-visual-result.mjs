@@ -35,7 +35,7 @@ for (const reason of ['navigation_download_link', 'navigation_frame_unavailable'
 for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_control_required', 'upload_timed_out']) reasons.add(reason);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
-for (const reason of ['protected_submit_dispatched', 'protected_password_ready']) reasons.add(reason);
+for (const reason of ['protected_submit_dispatched', 'protected_password_ready', 'credential_form_visible']) reasons.add(reason);
 for (const reason of ['clipboard_copied', 'clipboard_inserted', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty']) reasons.add(reason);
 // Only these closed facts may cross the browser boundary. Give callers the
 // same recovery instruction regardless of the website or provider skill.
@@ -46,6 +46,19 @@ const siteDialogInstructions = new Map([
 ]);
 export const visualSiteDialogInstruction = reason => siteDialogInstructions.get(reason);
 for (const reason of siteDialogInstructions.keys()) reasons.add(reason);
+// The ordinary headless browser can stop observing one site while the chat
+// keeps working. Keep these instructions separate from signed skill handling.
+const standaloneRecoveryInstructions = new Map([
+  ['credential_form_visible', 'This page shows a protected password or verification-code field. Use an already authorized sign-in route if available. Otherwise continue independent work and leave the site result unverified. Verify any previous submission before repeating it.'],
+  ['stale_frame', 'Read the current page or take a fresh screenshot before the next action. Check the result of any previous submission first. Continue independent work if this step remains blocked.'],
+  ['manual_control_active', 'Browser input or observation is blocked. Continue independent work. If the user already took control, leave that window with them. Otherwise leave this site pending and verify any previous submission before repeating it.'],
+  ['site_dialog_document_unverified', 'A website dialog opened before the page could be verified. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
+  ['site_dialog_unsupported', 'This website dialog cannot be handled by the browser runtime. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
+  ['site_dialog_answer_unverified', 'The browser could not verify the dialog response. Continue independent work. Read the original site state after the dialog closes before repeating an action.'],
+]);
+for (const reason of ['session_closed', 'browser_process_lost', 'lease_expired']) {
+  standaloneRecoveryInstructions.set(reason, 'Reopen the intended page with navigate in the same profile when the page address is known. Verify the state of any previous submission first. Continue independent work if reopening fails.');
+}
 const fail = () => { const error = new Error('VISUAL_RESULT_INVALID'); error.code = 'VISUAL_RESULT_INVALID'; throw error; };
 
 /** Audio refusal evidence is deliberately content-free. A closed stage and
@@ -228,6 +241,9 @@ function validateResult(value, discardBrowserColorProfile) {
     || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession']))) fail();
   if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
     || !uuid.test(value.sessionId) || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();
+  // A protected page is a refusal receipt, never a partial browser frame.
+  if (value.reason === 'credential_form_visible' && (value.state !== 'error'
+    || !uuid.test(value.sessionId ?? '') || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();
   if (value.reason === 'protected_password_ready') {
     if (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '') || !uuid.test(value.frameId ?? '')
       || Object.keys(value).sort().join(',') !== 'frameId,kind,reason,sessionId,state,submitPoint'
@@ -329,7 +345,7 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
   return validateVisualResult({ kind: VISUAL_RESULT_KIND, state: 'ready', reason: 'none', sessionId, frameId: randomUUID(), width, height, scroll, image: { mimeType: 'image/png', data: Buffer.from(png).toString('base64') } });
 }
 
-export function visualMcpResult(value) {
+export function visualMcpResult(value, { standaloneOperation } = {}) {
   validateVisualResult(value);
   const { image, kind, ...metadata } = value;
   // The protected form masks its page and has only the original click's
@@ -341,10 +357,24 @@ export function visualMcpResult(value) {
   }
   // An older worker can report the same generic refusal for a protected form
   // and a real manual handoff. Preserve that uncertainty in the instruction.
+  let standaloneInstruction;
+  if (standaloneOperation) {
+    standaloneInstruction = standaloneRecoveryInstructions.get(value.reason);
+    // The headless browser did not hand its window to anyone. Its legacy
+    // worker dialog state is an action refusal at the ordinary MCP boundary.
+    if (siteDialogInstructions.has(value.reason)) metadata.state = 'error';
+    if (value.reason === 'credential_form_visible' && standaloneOperation !== 'read-text') {
+      standaloneInstruction = 'Try read-text once for text outside the protected form. ' + standaloneInstruction;
+    }
+    if (!standaloneInstruction && ['error', 'manual_input_required'].includes(value.state)) {
+      standaloneInstruction = 'Use any available authorized recovery for this step. Continue independent work and leave unresolved results pending. Verify any previous submission before repeating it.';
+    }
+  }
   const dialogInstruction = visualSiteDialogInstruction(value.reason) ?? (value.reason === 'manual_control_active'
     && !value.authenticationDiagnostic ? 'Browser input or observation is blocked. Report manual control only if it was explicitly requested or observed. Verify the original site state before repeating an action.' : undefined);
-  if (dialogInstruction) metadata.instruction = dialogInstruction;
-  const result = { ...(value.state === 'error' ? { isError: true } : {}), content: [
+  const instruction = standaloneInstruction ?? dialogInstruction;
+  if (instruction) metadata.instruction = instruction;
+  const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },
     ...(image ? [{ type: 'image', mimeType: image.mimeType, data: image.data }] : []),
   ] };

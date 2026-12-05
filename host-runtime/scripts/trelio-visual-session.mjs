@@ -535,7 +535,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     chatProfileId: STANDALONE_CHAT_PROFILE,
     instruction: 'Repeat the same operation with the intended saved profile id, or profileId="chat" for the chat profile. Keep the chosen profileId on subsequent calls.',
   });
-  return visualMcpResult(result);
+  return visualMcpResult(result, { standaloneOperation: operation });
 }
 
 /**

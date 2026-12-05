@@ -73,6 +73,15 @@ test('site dialog refusals expose fixed recovery instructions and no page data',
   assert.match(JSON.parse(generic.content[0].text).instruction, /only if it was explicitly requested or observed/u);
 });
 
+test('a protected form refusal cannot carry a frame or page content', () => {
+  const sessionId = randomUUID();
+  const refusal = visualStatus('error', 'credential_form_visible', { sessionId });
+  assert.throws(() => validateVisualResult({ ...refusal, state: 'ready' }), /VISUAL_RESULT_INVALID/);
+  for (const extra of [{ frameId: randomUUID() }, { text: 'PRIVATE' }, { origin: 'https://private.example' }]) {
+    assert.throws(() => validateVisualResult({ ...refusal, ...extra }), /VISUAL_RESULT_INVALID/);
+  }
+});
+
 test('closed startup diagnostics cross actual worker HTTP and typed MCP unchanged without raw output fallback', async () => {
   let diagnostic = { stage: 'browser_spawn', code: 'browser_exited', exitCode: 1, signal: 'SIGTERM' };
   const server = createVisualControlServer({ token: 'a'.repeat(64), dispatch: async () => visualStatus('error', 'bootstrap_failed', { diagnostic }) });
