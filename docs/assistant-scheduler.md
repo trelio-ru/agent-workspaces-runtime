@@ -5774,8 +5774,10 @@ marking the separate delivery complete. Preserve all old original fields.
 Attempted/unknown sends use only signed passive-journal candidates plus the SAME
 provider header/peer/full-text verification; missing matches never permit a
 second send. Verification and positive receipt confirmation may outlive the send
-deadline, without renewing it. Pending prepare/send/confirmation retains global
-uncertainty and blocks new work/idle maintenance, including after source removal.
+deadline, without renewing it. Pending prepare/send/confirmation retains its
+diagnostic and fences the owner-intake path and idle maintenance, including
+after source removal. Task assignment dispatch uses its existing native writer,
+admission and outcome receipt even while a taskless reply remains unresolved.
 Health clears only after actual native/provider completion and zero other device
 uncertainty. Old MCPs retain their existing exact-read and recovery protocols.
 

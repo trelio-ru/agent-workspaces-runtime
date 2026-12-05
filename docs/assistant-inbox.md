@@ -1382,8 +1382,9 @@ Adds nullable structural `prepared_reply_json` to the SAME owner-original row.
 Its one prepare request, immutable terminal/prerequisite/receipt binding, absolute
 send deadline, monotonic provider attempt, local positive ID and native-confirmed
 bit survive restart. No original row/state/receipt/read/ACK is rewritten, and no
-answer or body hash is stored. Pending receipt uncertainty joins the existing
-SELECT-only device diagnostic and idle/new-work fences. Schema26 and all older
+answer or body hash is stored. Pending receipt uncertainty remains visible in
+the SELECT-only diagnostic and holds intake recovery and idle maintenance.
+Independent task chats keep their ordinary admission. Schema26 and all older
 upgrades preserve their exact historical fences. See the separate first-delivery
 contract in `assistant-scheduler.md`; this is not another read-only retry mode.
 

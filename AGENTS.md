@@ -171,6 +171,8 @@ publication tooling также остаются вне этого публичн
   run there. Provider effects stay held; an independent task may proceed.
   A deferred intake receipt may delay new chat provisioning. Established
   chats use their own admission and retain their scheduled work.
+  An unresolved prepared private reply keeps its send receipt and intake hold.
+  Independent task chats keep ordinary dispatch.
 
 - Managed skill consent/setup and company Secret recipes reuse SAME owner/consent/grant engine, signed inspector, account catalogue and bounded protected input; no model argv/import/unattended login. Local setup/status resolve native company UUID/slug references; a sole company is selected in code, without browser/UUID questions. See the local-first scheduler contract.
   Ordinary owner chat uses the complete scoped catalogue and SAME published

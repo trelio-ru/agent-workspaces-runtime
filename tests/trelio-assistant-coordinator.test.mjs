@@ -541,6 +541,57 @@ test('a deferred creation receipt does not block a due established chat in the s
   }finally{await coordinator.close();}
 });
 
+test('a stopped private reply retains its send fence while an independent daily task completes', async t=>{
+  const database=new DatabaseSync(':memory:');
+  const f=fixture(t,{database,ownsDatabase:false});
+  t.after(async()=>{await f.coordinator.close();database.close();});
+  Object.assign(f.continuation,{cadence:'daily',dailyLocalTime:'20:00'});
+  await f.coordinator.pollOnce();
+  assert.equal((await f.coordinator.workOnce()).kind,'provision');
+  f.events.push({id:randomUUID(),revision:'daily-cadence',taskId:f.taskId,wake:true});
+  f.advance(300001);
+  await f.coordinator.pollOnce();
+  assert.equal((await f.coordinator.workOnce()).state,'completed');
+  const scheduled=f.coordinator.status()[0];
+  assert.equal(scheduled.dailyLocalTime,'20:00');
+
+  const inbox=createAssistantInbox({database:f.database,now:f.options.now});
+  const telegram={origin:f.identity.origin,assistantId:f.identity.assistantId,companyId:f.companyId,
+    provider:'telegram',accountId:randomUUID(),bindingId:randomUUID()};
+  inbox.register(telegram);
+  inbox.observeExternalSourceRevision(telegram,0);
+  inbox.commitPage(telegram,{...inbox.claimPoll(telegram),nextCursor:'1',hasMore:false,events:[{
+    id:'message:123:1',revision:'a'.repeat(64),taskId:null,wake:false,providerWake:true,ownerIdentityId:randomUUID(),
+    conversationKey:`telegram-conversation/v1.${'b'.repeat(64)}`,
+  }]});
+  const [intake]=inbox.ownerIntakes();
+  inbox.prepareOwnerIntake(intake.id);
+  inbox.startOwnerIntakeProvision(intake.id);
+  inbox.bindOwnerIntakeThread(intake.id,randomUUID());
+  inbox.readyOwnerIntake(intake.id);
+  inbox.rememberIntakePrerequisite(intake.id,'a'.repeat(64));
+  inbox.startOwnerIntake(intake.id);
+  inbox.finishOwnerIntake(intake.id,{state:'cancelled',receiptId:randomUUID()});
+  inbox.settleOwnerIntake(intake.id);
+  inbox.freezePreparedOwnerReply(intake.id,{terminalTurnId:randomUUID(),previousPrerequisiteKey:'a'.repeat(64),
+    prerequisiteKey:'b'.repeat(64)});
+  const receiptId=randomUUID();
+  inbox.observePreparedOwnerReply(intake.id,{receiptId,leaseExpiresAt:f.options.now()+1_800_000});
+  inbox.startPreparedOwnerReply(intake.id,receiptId);
+  const original=inbox.preparedOwnerReply(intake.id);
+
+  // The due task owns a different native chat and business receipt. Its
+  // completion must neither consume the private reply nor permit a resend.
+  f.advance(scheduled.nextRunAt-f.options.now());
+  assert.equal((await f.coordinator.workOnce()).state,'completed');
+  assert.equal(f.coordinator.status()[0].threadId,scheduled.threadId);
+  assert.equal(f.coordinator.status()[0].nextRunAt,scheduled.nextRunAt+86_400_000);
+  assert.deepEqual(f.counts(),{starts:3,provisions:1,runs:2,acks:1});
+  assert.deepEqual(inbox.preparedOwnerReply(intake.id),original);
+  assert.throws(()=>inbox.startPreparedOwnerReply(intake.id,receiptId),/CONFLICT/);
+  assert.deepEqual(await f.coordinator.workOnce(),{state:'blocked',kind:'prepared_owner_reply'});
+});
+
 test('a mention-only discussion uses the permanent chat without enabling a timer, including across restart',async t=>{
   const f=fixture(t),reports=[],observed=[];
   f.authority.workMode='discussion';f.continuation.goalState='completed';

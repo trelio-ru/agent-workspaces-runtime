@@ -1281,11 +1281,12 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         return {state:'completed',kind:'prepared_owner_reply'};
       }catch{if(frozen)emit('ASSISTANT_OWNER_REPLY_UNCERTAIN');}
       finally{inbox.deferOwnerIntake(row.id);}
-      // An unknown prepare or attempted send blocks new work even if the
-      // source/owner is later revoked. A fresh inventory is never absence proof.
-      if(frozen)return {state:'blocked',kind:'prepared_owner_reply'};
+      // The exact reply remains pending even after source or owner revocation.
+      // Returning without a completion leaves it available for read-back only
+      // once the original attempt has been recorded.
+      if(frozen)break;
     }
-    return inbox.hasPendingPreparedOwnerReply()?{state:'blocked',kind:'prepared_owner_reply'}:null;
+    return null;
   };
   const recoverOwnerCapacity=async(row,outcome,terminal,signal)=>{
     if(terminal.state!=='failed'||terminal.failure!=='model_capacity'||!uuid.test(terminal.turnId??''))return false;
@@ -3435,13 +3436,17 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       const saved=passHost?await passHost.readActivePass():null;
       if(saved?.kind!=='source_intake'&&await reconcile(signal))return {state:'blocked'};
       if(!saved){const prepared=await recoverPreparedOwnerReply(signal);if(prepared)return prepared;}
-      if(inbox.hasPendingPreparedOwnerReply())return {state:'blocked',kind:'prepared_owner_reply'};
+      // A prepared reply belongs to a cancelled, settled intake. Its receipt
+      // protects the taskless owner chat, but holds no native task writer.
+      // Keep that reply and its original conversation available to read-back
+      // while independent assignments use their ordinary admission below.
+      const pendingReply=inbox.hasPendingPreparedOwnerReply();
       // Read-only waiting/policy/source recovery owns no native invocation.
       // Walk the bounded existing page so its oldest row cannot starve every
       // later company on each five-minute worker. Unknown/started work still
       // returns blocked and preserves the protected active-pass fence.
       const visitedIntakes=new Set();
-      for(let attempt=0;attempt<100;attempt++){
+      for(let attempt=0;!pendingReply&&attempt<100;attempt++){
         const intake=await workIntake(signal,visitedIntakes);
         // A positive created receipt may still await ordinary task provision.
         // Inspect it once on THIS worker, then allow that provision instead of
@@ -3486,7 +3491,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(job===null) break;
       }
       return await takeRetiredAnswer(signal)??await settleEmptyReconciliation(signal)??await resolveRetiredAcceptedTask(signal)
-        ??await reconcileRetiredTask(signal)??inspectRetiredTask(signal);
+        ??await reconcileRetiredTask(signal)??await inspectRetiredTask(signal)
+        ??(pendingReply?{state:'blocked',kind:'prepared_owner_reply'}:null);
     })();
     try { return await active; } catch(error) { throw safeError(error); } finally { active=null; }
   };
