@@ -118,7 +118,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const masked = new Set(), privateValues = new Set();
     for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
       if (hidden(field)) continue;
-      if (!standaloneBrowser) return respond({ error: 'manual_control_active' });
+      if (!standaloneBrowser) return respond({ error: 'credential_form_visible' });
       // Protect the credential UI locally, even when it uses a bare input
       // instead of a form. A field directly under the page root must not hide
       // the entire document. Exact value matches outside the form are omitted

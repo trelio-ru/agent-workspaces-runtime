@@ -39,10 +39,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const secretBrowserOperations = new Set([
     'secret-browser-observe', 'secret-browser-bind', 'secret-browser-native', 'secret-browser-release',
   ]);
-  // The standalone browser has no signed authentication recipe. A positive
-  // guard there describes the current document, without entering manual mode.
-  // Signed recipes retain the existing refusal used by their auth state machines.
-  const protectedFormReason = config.standaloneBrowser ? 'credential_form_visible' : 'manual_control_active';
+  function credentialFormRefusal() {
+    if (config.standaloneBrowser) return Error('credential_form_visible');
+    // Signed adapters use the old reason in their authentication workflows.
+    // Keep that ABI and carry the renderer's positive finding to the agent
+    // separately. An unknown guard reply or a manual handoff proves no form.
+    return Object.assign(Error('manual_control_active'), { authenticationDiagnostic: 'credential_form_visible' });
+  }
   let observedFrameId, nextNavigationGeneration = 0;
   const navigationGenerations = new Map();
   function navigationGeneration(tabId) {
@@ -1010,7 +1013,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const value = await chrome.tabs.sendMessage(tabId, { kind: 'authentication-guard' }, { frameId: 0 });
     if (value?.blocked !== false) {
       dialogGuards.delete(tabId);
-      throw Error(value?.blocked === true ? protectedFormReason : 'manual_control_active');
+      throw value?.blocked === true ? credentialFormRefusal() : Error('manual_control_active');
     }
     dialogGuards.set(tabId, navigationGeneration(tabId));
     return value.documentId;
@@ -1487,9 +1490,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (expectedDocumentUrl && committedBrowserFrameUrl(tree.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs) }, { frameId: 0 });
-    // Inside the fixed text reader this refusal only means a rendered password
-    // or OTP field. Worker handoff and secret masks refuse earlier on their own.
-    if (observation?.error === 'manual_control_active') throw Error(protectedFormReason);
+    // The fixed text reader reports a rendered password or OTP field in the
+    // same inspection that refuses the observation. No second probe is needed.
+    if (observation?.error === 'credential_form_visible') throw credentialFormRefusal();
     if (observation?.error) throw Error(observation.error === 'invalid_input' ? 'invalid_input' : 'operation_failed');
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
@@ -2223,6 +2226,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
           const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
+            ...(reason === 'manual_control_active' && error.authenticationDiagnostic === 'credential_form_visible'
+              ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),
             ...(reason === 'document_blocked' && error.documentDiagnostic
               ? { documentDiagnostic: error.documentDiagnostic } : {}),
             ...(['download-attachment', 'read-inline-attachment'].includes(message.operation) && reason === 'navigation_blocked' && error.attachmentDiagnostic

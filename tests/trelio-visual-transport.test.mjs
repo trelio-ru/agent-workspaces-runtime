@@ -82,6 +82,25 @@ test('a protected form refusal cannot carry a frame or page content', () => {
   }
 });
 
+test('a signed skill reports a protected form without claiming manual handoff', () => {
+  const sessionId = randomUUID();
+  const native = visualStatus('error', 'manual_control_active', {
+    sessionId, authenticationDiagnostic: 'credential_form_visible',
+  });
+  for (const operation of ['navigate', 'wait', 'read-text', 'screenshot', 'click']) {
+    const validated = validateVisualCommandResult(native, operation, {});
+    assert.equal(validated.reason, 'manual_control_active');
+    const result = visualMcpResult(parseVisualSkillOutput(JSON.stringify(validated)));
+    assert.equal(result.isError, true);
+    assert.equal(result.content.length, 1);
+    const { instruction, ...receipt } = JSON.parse(result.content[0].text);
+    assert.deepEqual(receipt, { state: 'error', reason: 'credential_form_visible', sessionId });
+    assert.match(instruction, /authorized sign-in flow/u);
+  }
+  for (const extra of [{ frameId: randomUUID() }, { text: 'PRIVATE' }, { state: 'manual_input_required' }])
+    assert.throws(() => validateVisualResult({ ...native, ...extra }), /VISUAL_RESULT_INVALID/);
+});
+
 test('closed startup diagnostics cross actual worker HTTP and typed MCP unchanged without raw output fallback', async () => {
   let diagnostic = { stage: 'browser_spawn', code: 'browser_exited', exitCode: 1, signal: 'SIGTERM' };
   const server = createVisualControlServer({ token: 'a'.repeat(64), dispatch: async () => visualStatus('error', 'bootstrap_failed', { diagnostic }) });

@@ -1357,8 +1357,11 @@ export class ExtensionVisualBrowser {
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const value = await this.#send(wireOperation, args, signal);
       signal?.throwIfAborted();
+      // The form guard can refuse any ordinary observation or framed input.
+      // Password outcome evidence remains private to the protected screenshot.
       if (value.authenticationDiagnostic !== undefined
-        && (operation !== 'screenshot' || !this.#assistantBrowserSecrets || value.state !== 'error'
+        && (value.authenticationDiagnostic !== 'credential_form_visible' && (operation !== 'screenshot' || !this.#assistantBrowserSecrets)
+          || value.state !== 'error'
           || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,reason,state')) throw fault('invalid_input');
       if (value.state === 'error') return visualStatus('error', value.reason, { sessionId: this.sessionId,
         ...(value.authenticationDiagnostic !== undefined ? { authenticationDiagnostic: value.authenticationDiagnostic } : {}),

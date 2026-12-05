@@ -136,9 +136,11 @@ test('native semantic controls page past long toolbars, follow layout changes an
     { id: 'duplicate', state: 'ambiguous' }, { id: 'hidden', state: 'missing' }]);
   assert.doesNotMatch(JSON.stringify(frame), /2030-05-12|12:00|13:00|PRIVATE_HIDDEN/);
   assert.equal((await browser.call('read-text', { checks: [check('foreign', 'Password', ['x'])] })).reason, 'invalid_input');
-  assert.equal((await browser.call('navigate', { url: origin + '/password' })).reason, 'manual_control_active');
+  const opening = await browser.call('navigate', { url: origin + '/password' });
+  assert.equal(opening.reason, 'manual_control_active', 'the native adapter still sees its legacy reason');
+  assert.equal(opening.authenticationDiagnostic, 'credential_form_visible');
   const blocked = await browser.call('read-text', { checks: [check('date', 'Start date', ['2030-05-12'])] });
-  assert.equal(blocked.reason, 'manual_control_active');
+  assert.deepEqual(blocked, opening);
   assert.equal(blocked.fieldChecks, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /2030-05-12|PRIVATE_PASSWORD/);
   assert.doesNotMatch(JSON.stringify(frame), /PRIVATE_CHECK_VALUE|PRIVATE_DRAFT_VALUE|PRIVATE_CLIPPED_VALUE|PRIVATE_LABEL_DRAFT/);
@@ -437,11 +439,13 @@ test('native fixed text reader: read-only documents, paging, secrets, stale fram
     assert.match(frame.text, /EXTERNAL_CONTRACT_TEXT/);
     ready(await browser.call('navigate', { url: origin }));
     assert.equal((await browser.call('navigate', { url: `${origin}/password` })).reason, 'manual_control_active');
-    assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+    assert.equal((await browser.call('read-text')).authenticationDiagnostic, 'credential_form_visible');
     assert.equal((await browser.call('navigate', { url: `${origin}/otp` })).reason, 'manual_control_active');
-    assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+    assert.equal((await browser.call('read-text')).authenticationDiagnostic, 'credential_form_visible');
     assert.equal((await browser.call('setup', { url: origin })).state, 'manual_input_required');
-    assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+    const manual = await browser.call('read-text');
+    assert.equal(manual.reason, 'manual_control_active');
+    assert.equal(manual.authenticationDiagnostic, undefined);
   } finally {
     try { await browser.close().catch(() => browser.abort()); }
     finally {

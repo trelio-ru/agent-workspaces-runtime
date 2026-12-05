@@ -141,7 +141,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (message.kind === 'resolve_navigation_link') return resolveNavigationLink?.(message);
           if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
           const observation = message.kind === 'read_rendered_text' && await textObservation?.(message);
-          if (observation === true) return { error: 'manual_control_active' };
+          if (observation === true) return { error: 'credential_form_visible' };
           return { title: 'Site', text: 'Original site result', controls: [], nextOffset: null, scanLimited: false, ...observation };
         },
       },
@@ -709,6 +709,24 @@ test('manual phases release renderer emulation and a new owned attachment enable
   worker.detach();
   assert.equal((await worker.dispatch('read-text')).state, 'ready');
   assert.equal(activations(), 3, 'unexpected native detach cannot leave a stale activated-tab cache');
+});
+
+test('only an observed credential form annotates an agent observation refusal', async () => {
+  let blocked = true;
+  const worker = await dialogWorker({ textObservation: () => blocked, credentialCheck: () => blocked });
+  const refusal = {
+    state: 'error', reason: 'manual_control_active', authenticationDiagnostic: 'credential_form_visible',
+  };
+  assert.deepEqual(await worker.dispatch('read-text'), refusal);
+  assert.deepEqual(await worker.dispatch('screenshot'), refusal);
+  assert.equal(worker.nativeCommands.some(value => value.method === 'Page.captureScreenshot'), false);
+
+  // The form guard does not change window ownership. A recovered document
+  // can be read without ending a manual session or starting another browser.
+  blocked = false;
+  assert.equal((await worker.dispatch('read-text')).state, 'ready');
+  await worker.dispatch('manual');
+  assert.deepEqual(await worker.dispatch('read-text'), { state: 'error', reason: 'manual_control_active' });
 });
 
 test('manual handoff signals its own window and keeps the manual gate if the native request fails', async () => {

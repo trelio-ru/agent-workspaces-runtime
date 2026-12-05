@@ -255,7 +255,7 @@ function validateResult(value, discardBrowserColorProfile) {
   if (value.authenticationDiagnostic !== undefined && (value.state !== 'error' || value.reason !== 'manual_control_active'
     || !uuid.test(value.sessionId ?? '')
     || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,kind,reason,sessionId,state'
-    || !['password_form_visible', 'verification_code_visible'].includes(value.authenticationDiagnostic))) fail();
+    || !['credential_form_visible', 'password_form_visible', 'verification_code_visible'].includes(value.authenticationDiagnostic))) fail();
   if (value.attachmentDiagnostic !== undefined) {
     if (value.state !== 'error' || value.reason !== 'navigation_blocked') fail();
     validateVisualAttachmentDiagnostic(value.attachmentDiagnostic);
@@ -295,7 +295,8 @@ function validateResult(value, discardBrowserColorProfile) {
 // The authenticated worker and its requesting skill may exchange the original
 // CSV in memory. The public MCP validator never accepts this private envelope.
 export function validateVisualCommandResult(value, operation, args) {
-  if (value?.authenticationDiagnostic !== undefined && operation !== 'screenshot') fail();
+  if (value?.authenticationDiagnostic !== undefined
+    && value.authenticationDiagnostic !== 'credential_form_visible' && operation !== 'screenshot') fail();
   const inline = operation === 'download-attachment' && args?.inlineMimeType === 'text/csv';
   if (value?.kind !== INLINE_TEXT_KIND) {
     if (inline && value?.kind === BROWSER_FILE_KIND) fail();
@@ -348,6 +349,13 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
 export function visualMcpResult(value, { standaloneOperation } = {}) {
   validateVisualResult(value);
   const { image, kind, ...metadata } = value;
+  if (metadata.authenticationDiagnostic === 'credential_form_visible') {
+    // Programmatic adapters still receive manual_control_active. Present the
+    // proven cause here so the agent does not wait for a handoff that never ran.
+    metadata.reason = metadata.authenticationDiagnostic;
+    delete metadata.authenticationDiagnostic;
+    metadata.instruction = 'A protected sign-in form is visible. Use the skill’s authorized sign-in flow if access is needed. Verify any previous submission in the same site before repeating it.';
+  }
   // The protected form masks its page and has only the original click's
   // short lifetime. Give the caller the complete fixed field mapping now.
   // No selector from the page, fresh grant or caller-chosen origin is added.
