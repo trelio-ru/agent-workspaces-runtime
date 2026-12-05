@@ -20,6 +20,98 @@ import { syntheticDocx } from './fixtures/visual-docx.mjs';
 import { observeVisualForeground } from './fixtures/visual-foreground.mjs';
 import vm from 'node:vm';
 
+test('standalone headless Chromium selects a native discount option and saves the intended amount once', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 140_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-select-')));
+  const saves = [];
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    if (url.pathname === '/save') {
+      saves.push(Object.fromEntries(url.searchParams));
+      response.setHeader('Content-Type', 'text/html; charset=utf-8');
+      response.end('<!doctype html><p>Discount saved</p>'); return;
+    }
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    // Keep the native dropdown, change-driven amount label and independent
+    // submit from the real form. The save endpoint accepts only synthetic data.
+    response.end(`<!doctype html><form action="/save">
+      <label>Тип скидки <select name="kind">
+        <option value="internal-percent">Процент</option>
+        <option value="internal-fixed">Сумма в рублях</option>
+        <optgroup label="Недоступно" disabled><option value="internal-archived">Архив</option></optgroup>
+        <option hidden value="internal-hidden">Скрытый вариант</option>
+      </select></label>
+      <label><span id="currency">Скидка, %</span> <input type="number" name="amount" value="10"></label>
+      <button>Сохранить</button>
+      </form><p id="events">Ввод: 0. Изменение: 0.</p>
+      <script>
+        const form = document.forms[0], select = form.elements.kind;
+        let inputs = 0, changes = 0;
+        const renderEvents = () => document.querySelector('#events').textContent = 'Ввод: ' + inputs + '. Изменение: ' + changes + '.';
+        select.addEventListener('input', () => { inputs++; renderEvents(); });
+        select.addEventListener('change', () => {
+          changes++; renderEvents();
+          document.querySelector('#currency').textContent = select.value === 'internal-fixed' ? 'Скидка, ₽' : 'Скидка, %';
+          form.elements.amount.value = '500';
+        });
+      </script>`);
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  const ready = value => {
+    assert.equal(value.state, 'ready', JSON.stringify({ state: value.state, reason: value.reason }));
+    return value;
+  };
+  const selectControl = frame => frame.controls.find(control => control.label === 'Тип скидки');
+  const action = (frame, control, optionIndex, optionLabel) => ({
+    frameId: frame.frameId, x: control.x, y: control.y, optionIndex, optionLabel,
+  });
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({ install: false });
+    const store = { directory, async read() {}, async prepare() {}, async write() {}, close() {} };
+    browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], standaloneBrowser: true,
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+      presentation: 'hidden', observationMode: 'text', semanticControls: true, lease: { deadlineAt: Date.now() + 125_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    ready(await browser.call('navigate', { url: origin }));
+    let frame = ready(await browser.call('read-text'));
+    const dropdown = selectControl(frame);
+    assert.deepEqual(dropdown.options, [
+      { index: 0, label: 'Процент', selected: true, disabled: false },
+      { index: 1, label: 'Сумма в рублях', selected: false, disabled: false },
+      { index: 2, label: 'Архив', selected: false, disabled: true },
+    ]);
+    assert.doesNotMatch(JSON.stringify(frame.controls), /internal-/u);
+    assert.equal((await browser.call('select-option', action(frame, dropdown, 2, 'Архив'))).reason, 'select_option_unavailable');
+    frame = ready(await browser.call('read-text'));
+    assert.equal((await browser.call('select-option', action(frame, selectControl(frame), 1, 'Другой вариант'))).reason, 'select_option_unavailable');
+    frame = ready(await browser.call('read-text'));
+    const selection = action(frame, selectControl(frame), 1, 'Сумма в рублях');
+    frame = ready(await browser.call('select-option', selection));
+    assert.equal(selectControl(frame).options[1].selected, true);
+    assert.match(frame.text, /Ввод: 1\. Изменение: 1\./u);
+    assert.deepEqual(saves, [], 'changing a native selector must not submit the form');
+    assert.equal((await browser.call('select-option', selection)).reason, 'stale_frame');
+    const amount = frame.controls.find(control => control.label === 'Скидка, ₽');
+    frame = ready(await browser.call('click', { frameId: frame.frameId, x: amount.x, y: amount.y }));
+    frame = ready(await browser.call('key', { frameId: frame.frameId, key: process.platform === 'darwin' ? 'Meta+A' : 'Control+A' }));
+    frame = ready(await browser.call('type-text', { frameId: frame.frameId, text: '10000' }));
+    frame = ready(await browser.call('read-text'));
+    frame = ready(await browser.call('select-option', action(frame, selectControl(frame), 1, 'Сумма в рублях')));
+    assert.match(frame.text, /Ввод: 1\. Изменение: 1\./u, 'selecting the current option must not reset the typed amount');
+    const save = frame.controls.find(control => control.label === 'Сохранить');
+    frame = ready(await browser.call('click', { frameId: frame.frameId, x: save.x, y: save.y }));
+    assert.match((await browser.call('read-text')).text, /Discount saved/u);
+    assert.deepEqual(saves, [{ kind: 'internal-fixed', amount: '10000' }]);
+  } finally {
+    try { await browser?.close(); }
+    finally { await listener.stop(); await fs.rm(directory, { recursive: true, force: true }); }
+  }
+});
+
 test('a blocked redirect leaves the browser open for a permitted read', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000,
 }, async t => {

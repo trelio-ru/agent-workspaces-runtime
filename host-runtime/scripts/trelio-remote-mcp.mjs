@@ -4611,11 +4611,11 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Reuse profileId. Read text or take a screenshot for a fresh frameId. File actions use x and y, uploads take absolute paths. Recover autonomously with authorized access, continue independent work. Manual login only on request.",
+  description: "Reuse profileId. Read text or take a screenshot for a fresh frameId. Use select-option with control coordinates, optionIndex and optionLabel from read-text. Uploads take absolute paths. Recover autonomously with authorized access, continue independent work. Manual login only on request.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
-      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "click", "follow-link", "scroll",
+      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "click", "select-option", "follow-link", "scroll",
         "type-text", "key", "download-attachment", "download-audio", "upload-files", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
       profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
       // The standalone dispatcher validates the fields and bounds for each
@@ -4631,6 +4631,7 @@ const TRELIO_BROWSER_TOOL = {
           includeControls: { type: "boolean" },
           controlQuery: { type: "string" }, controlOffset: { type: "integer" },
           files: { type: "array", items: { type: "string" } },
+          optionIndex: { type: "integer" }, optionLabel: { type: "string" },
         },
       },
     },

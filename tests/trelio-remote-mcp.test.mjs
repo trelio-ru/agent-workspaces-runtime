@@ -456,6 +456,44 @@ test("local MCP delivers action-argument recovery without a diagnostic detour", 
   assert.equal(error.details.requiredAction, "execute_returned_action_arguments");
 });
 
+test("each standalone browser command refuses malformed input before any profile/worker action", async () => {
+  const frameId = "55555555-5555-4555-8555-555555555555";
+  const point = { frameId, x: 10, y: 20 };
+  const invalid = {
+    navigate: [{}, { url: 3 }], wait: [{ url: "https://example.test/" }], status: [{ x: 10 }],
+    screenshot: [{ frameId }],
+    "read-text": [{ includeControls: "yes" }, { controlOffset: -1 }, { checks: [] }],
+    click: [{ x: 10, y: 20 }, { ...point, y: -1 }],
+    "select-option": [{ ...point, optionIndex: -1, optionLabel: "Option" }, { ...point, optionIndex: 0 }],
+    "follow-link": [{ ...point, url: "https://example.test/" }],
+    scroll: [{ ...point, deltaY: 1601 }, { ...point, deltaX: 0.5, deltaY: 10 }],
+    "type-text": [{ frameId, text: "" }, { frameId, text: "x".repeat(4001) }],
+    key: [{ frameId, key: "" }, { frameId: "stale", key: "Enter" }],
+    "download-attachment": [{ ...point, inlineMimeType: "text/csv" }, { ...point, filePath: "/tmp/private" }],
+    "download-audio": [{ ...point, url: "https://example.test/audio" }],
+    "upload-files": [{ ...point, files: [] }, { ...point, files: ["relative.pdf"] }],
+    setup: [{}, { url: "" }], "show-login": [{ frameId }], ready: [{ frameId }], close: [{ frameId }],
+    "list-profiles": [{ name: "Unknown" }], "create-profile": [{}, { name: " " }],
+  };
+  let workerCalls = 0;
+  const context = { origin: "https://trelio.test", codexMcpRuntime: true, clientInfo: { name: "codex-mcp-client" },
+    browserConnectionId: "11111111-1111-4111-8111-111111111111",
+    runBrowser: async () => { workerCalls++; throw Error("Malformed input reached the browser"); },
+  };
+  const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, context);
+  const tool = catalogue.result.tools.find(item => item.name === "use_trelio_browser");
+  assert.deepEqual(Object.keys(invalid).sort(), [...tool.inputSchema.properties.operation.enum].sort());
+  for (const [operation, cases] of Object.entries(invalid)) {
+    for (const args of cases) {
+      const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+        name: tool.name, _meta: { threadId: "33333333-3333-7333-8333-333333333333" }, arguments: { operation, args },
+      } }, context);
+      assert.equal(JSON.parse(response.result.content[0].text).reason, "invalid_input", operation);
+    }
+  }
+  assert.equal(workerCalls, 0);
+});
+
 test("the local catalogue and dispatcher expose a standalone browser without OAuth or a selected skill", async () => {
   const name = "use_trelio_browser";
   const origin = "https://trelio.test";
@@ -483,6 +521,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-audio"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("read-text"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("follow-link"));
+  assert.ok(tool.inputSchema.properties.operation.enum.includes("select-option"));
   assert.equal(tool.inputSchema.properties.args.properties.files.items.type, "string");
   assert.deepEqual(tool.inputSchema.required, ["operation"]);
   assert.equal(tool.inputSchema.additionalProperties, false);
@@ -578,6 +617,13 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal((await dispatch(threadId, { operation: "download-audio", args: click.args })).result.isError, undefined);
   assert.equal(calls[9].audioDownloads, true);
   assert.deepEqual(calls[9].attachmentFilePolicy, { origins: [] });
+  const select = { operation: "select-option", args: { ...click.args, optionIndex: 1, optionLabel: "Сумма в рублях" } };
+  assert.equal((await dispatch(threadId, select)).result.isError, undefined);
+  assert.equal(calls[10].standaloneScope, calls[0].standaloneScope);
+  assert.deepEqual(calls[10].args, select.args);
+  const missingLabel = { ...select, args: { ...click.args, optionIndex: 1 } };
+  assert.match((await dispatch(threadId, missingLabel)).result.content[0].text, /invalid_input/u);
+  assert.equal(calls.length, 11);
   assert.ok(diagnostics.every(event => event.args === undefined));
 });
 

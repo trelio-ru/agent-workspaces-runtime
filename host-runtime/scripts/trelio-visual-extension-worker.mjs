@@ -1882,7 +1882,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
-    if (op === 'click' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
+    if (op === 'click' || op === 'select-option' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
     navigationStage?.('input_credential_guard');
@@ -1894,8 +1894,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     assertInputCurrent(f);
     frame = undefined; // consume before any input, including an unknown outcome
     const integer = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
-    if (['click', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
+    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
     const x = args.x * f.cssWidth / f.width, y = args.y * f.cssHeight / f.height;
+    if (op === 'select-option') {
+      if (!config.standaloneBrowser) throw Error('invalid_input');
+      // The form's change handlers may navigate or send a request. Count this
+      // in the same dispatch slot as a click and let the next capture verify it.
+      requestPacing.recordDispatch();
+      const selectedOption = await chrome.tabs.sendMessage(f.tabId, {
+        kind: 'browser-select-option', x, y, optionIndex: args.optionIndex, optionLabel: args.optionLabel,
+        url: tab.url, documentId: guardedDocumentId,
+      }, { frameId: 0 });
+      if (selectedOption !== true) throw Error('select_option_unavailable');
+      return captureText({}, navigationStage);
+    }
     if (op === 'follow-link') {
       // Resolve the anchor on the observed document without dispatching
       // mouse input. A button or script-only action has no safe destination.
@@ -2224,7 +2236,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         catch (error) {
           if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
-          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
+          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'select_option_unavailable', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
             ...(reason === 'manual_control_active' && error.authenticationDiagnostic === 'credential_form_visible'
               ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),

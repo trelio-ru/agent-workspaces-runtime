@@ -2087,7 +2087,11 @@ Exact legacy template bytes для распознавания при мигра�
   private staging of originals and the native chooser on the main or direct
   same-origin frame. Signed embedded pickers retain their route policy.
   Standalone `read-text` uses the rendered controls and issues the same frame
-  tokens as a screenshot. Navigation and input still return images by default.
+  tokens as a screenshot. It includes native dropdown labels and indices.
+  `select-option` changes the observed `<select>` through that same document
+  and frame, emits input/change once, and returns a fresh text observation.
+  Verify the native Chromium selection through a separate synthetic form save.
+  Other navigation and input still return images by default.
   A visible password/OTP field, empty or filled, permits redacted same-document
   reading. Return that text instead of pixels and keep the original page open.
   Partial reads never authorize input or native dialogs from the protected

@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
-import { runStandaloneVisualBrowser, runVisualSession, withVisualOwnerFileLock, readVisualOwner,
+import { runVisualSession, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor,
   VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
   createVisualControlServer, observeAssistantManagedVisualTarget, prepareAssistantManagedVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
@@ -19,6 +19,7 @@ import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnosti
   processDiagnosticCauseCode } from '../host-runtime/scripts/trelio-process-diagnostics.mjs';
 import { readPrivateJsonFile, writePrivateJsonFile } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
+import { handleLocalMcpMessage } from '../host-runtime/scripts/trelio-remote-mcp.mjs';
 
 test('exact text capture validates a canonical signed-origin HTTPS address before session or account I/O', async () => {
   const url = 'https://example.test/public/item';
@@ -620,8 +621,8 @@ test('all signing and version discovery shares one non-sliding deadline', () => 
   assert.equal(probes, 1);
 });
 
-test('standalone headless browser restores named profiles and transfers files for its owner only', {
-  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000,
+test('standalone browser exercises every MCP operation against real pages and checks native effects', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 320_000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-standalone-')));
   const seen = [];
@@ -636,7 +637,7 @@ test('standalone headless browser restores named profiles and transfers files fo
   voice.writeUInt32LE(16, 16); voice.writeUInt16LE(1, 20); voice.writeUInt16LE(1, 22);
   voice.writeUInt32LE(8000, 24); voice.writeUInt32LE(16000, 28); voice.writeUInt16LE(2, 32);
   voice.writeUInt16LE(16, 34); voice.write('data', 36); voice.writeUInt32LE(voice.length - 44, 40);
-  const uploads = [];
+  const uploads = [], formSubmissions = [];
   let restoredCookie;
   let downloadCount = 0;
   const server = http.createServer((req, res) => {
@@ -682,7 +683,24 @@ test('standalone headless browser restores named profiles and transfers files fo
       res.writeHead(200, { 'Content-Type': 'audio/wav' }).end(voice);
       return;
     }
-    res.setHeader('Content-Type', 'text/html');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/fixture-edit') {
+      res.end(`<!doctype html><main style="height:3200px">
+        <p>Отправляется только после нажатия кнопки</p>
+        <form action="/fixture-saved">
+          <label>Тема <input name="subject" value="Черновик"></label>
+          <label>Раздел <select name="section"><option value="first">Первый</option><option value="second">Второй</option></select></label>
+          <button>Записать</button>
+        </form>
+        <p style="margin-top:1100px">Нижний раздел</p>
+      </main>`);
+      return;
+    }
+    if (req.url.startsWith('/fixture-saved?')) {
+      formSubmissions.push(Object.fromEntries(new URL(req.url, 'http://127.0.0.1').searchParams));
+      res.end('<!doctype html><p>Запись сохранена</p>');
+      return;
+    }
     if (req.url === '/fixture-audio') {
       res.end(`<!doctype html><audio controls src="/fixture-voice.wav"
         style="position:fixed;left:50%;top:50%;transform:translate(-50%, -50%);width:280px"></audio>`);
@@ -728,13 +746,26 @@ test('standalone headless browser restores named profiles and transfers files fo
   const sibling = { kind: 'codex', id: randomUUID() };
   const active = path.join(directory, 'visual-browser', visualStandaloneStorageScope({ origin, ...owner }), 'active');
   const claims = [{ active, owner }];
+  // Use the advertised Codex MCP schema and its actual owner dispatch. The
+  // only test injection is the existing loopback Chromium fixture directory.
+  const context = { origin, codexMcpRuntime: true, clientInfo: { name: 'codex-mcp-client' },
+    browserProfileDirectory: directory, browserConnectionId: randomUUID(),
+    runBrowser: options => runVisualSession({ ...options, fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } }),
+  };
+  const catalogue = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, context);
+  const tool = catalogue.result.tools.find(item => item.name === 'use_trelio_browser');
+  const completedOperations = new Set();
   const call = async (operation, args = {}, currentOwner = owner, signal = t.signal, profileId) => {
-    const result = await runStandaloneVisualBrowser({ origin, owner: currentOwner, directory, signal,
-      input: { operation, args, ...(profileId ? { profileId } : {}) },
-      run: options => runVisualSession({ ...options, fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } }),
-    });
-    const [meta, image] = result.content;
-    return { ...JSON.parse(meta.text), image };
+    const response = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+      name: tool.name, _meta: { threadId: currentOwner.id },
+      arguments: { operation, args, ...(profileId ? { profileId } : {}) },
+    } }, { ...context, signal });
+    const [meta, image] = response.result.content;
+    const result = JSON.parse(meta.text);
+    if (['ready', 'preparing', 'manual_input_required', 'saved_unverified', 'closed'].includes(result.state)) {
+      completedOperations.add(operation);
+    }
+    return { ...result, image };
   };
   const waitForRelease = async claim => {
     for (let i = 0; i < 160; i++) {
@@ -774,7 +805,39 @@ test('standalone headless browser restores named profiles and transfers files fo
   assert.deepEqual(seen, ['/proof']);
   assert.equal((await call('click', { frameId: frame.frameId, x: 24, y: 16 })).reason, 'stale_frame');
 
+  // Exercise generic form input through MCP and check the isolated server,
+  // including an actual control update, a Unicode edit and a single submit.
+  assert.equal((await call('navigate', { url: origin + '/fixture-edit' })).state, 'ready');
+  const observe = (label) => call('read-text', { controlQuery: label });
+  const point = (observation, label) => {
+    const control = observation.controls.find(item => item.label === label);
+    assert.ok(control, `visible control: ${label}`);
+    return { x: control.x, y: control.y, frameId: observation.frameId };
+  };
+  const form = await observe('Раздел');
+  assert.deepEqual(form.controls[0].options.map(option => option.label), ['Первый', 'Второй']);
+  const choice = await call('select-option', { ...point(form, 'Раздел'), optionIndex: 1, optionLabel: 'Второй' });
+  assert.equal(choice.controls.find(item => item.label === 'Раздел').options[1].selected, true);
+  const subject = await observe('Тема');
+  const focused = await call('click', point(subject, 'Тема'));
+  const selectionFrame = await call('key', { frameId: focused.frameId, key: process.platform === 'darwin' ? 'Meta+A' : 'Control+A' });
+  const typed = await call('type-text', { frameId: selectionFrame.frameId, text: 'Текст 🧪' });
+  assert.equal(typed.state, 'ready');
+  assert.deepEqual(formSubmissions, []);
+  assert.equal((await call('key', { frameId: selectionFrame.frameId, key: 'Enter' })).reason, 'stale_frame');
+  const submit = await observe('Записать');
+  assert.equal((await call('click', point(submit, 'Записать'))).state, 'ready');
+  assert.match((await call('read-text')).text, /Запись сохранена/u);
+  assert.deepEqual(formSubmissions, [{ subject: 'Текст 🧪', section: 'second' }]);
+  const tallPage = await call('navigate', { url: origin + '/fixture-edit' });
+  const centered = { frameId: tallPage.frameId, x: Math.floor(tallPage.width / 2), y: Math.floor(tallPage.height / 2) };
+  const scrolled = await call('scroll', { ...centered, deltaY: 1200 });
+  assert.equal(scrolled.state, 'ready');
+  assert.equal(scrolled.scroll.up, true);
+  assert.equal((await call('scroll', { ...centered, deltaY: -1200 })).reason, 'stale_frame');
+
   const { profile, claim: personal } = await createProfile('Personal');
+  assert.deepEqual((await call('list-profiles')).profiles, [profile]);
   const siblingStart = await call('navigate', { url: origin + '/account-check' }, sibling);
   assert.equal(siblingStart.state, 'profile_selection_required');
   assert.deepEqual(siblingStart.profiles, [profile]);
@@ -783,6 +846,7 @@ test('standalone headless browser restores named profiles and transfers files fo
 
   // A named entry created during this chat must not interrupt its live session.
   assert.equal((await call('setup', { url: origin + '/fixture-login' })).state, 'manual_input_required');
+  assert.equal((await call('show-login')).state, 'manual_input_required');
   const manual = await call('screenshot');
   assert.equal(manual.reason, 'manual_control_active');
   assert.equal(manual.image, undefined);
@@ -895,6 +959,8 @@ test('standalone headless browser restores named profiles and transfers files fo
     cookie: 'browser_fixture=kept', name: 'fixture.skillpkg', bytes: uploadOriginal,
   })));
   assert.deepEqual(await fs.readFile(uploadPath), uploadOriginal);
+  // A new public operation cannot silently land without a native scenario.
+  assert.deepEqual([...completedOperations].sort(), [...tool.inputSchema.properties.operation.enum].sort());
 });
 
 test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {

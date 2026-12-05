@@ -32,6 +32,7 @@ const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'naviga
 // Link preflight uses closed codes: it cannot return a private href, frame
 // origin, selector or any claim that a failed navigation executed a click.
 for (const reason of ['navigation_download_link', 'navigation_frame_unavailable', 'navigation_link_missing', 'navigation_origin_mismatch']) reasons.add(reason);
+reasons.add('select_option_unavailable');
 for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_control_required', 'upload_timed_out']) reasons.add(reason);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
@@ -418,6 +419,7 @@ const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
+fields['select-option'] = [...fields.click, 'optionIndex', 'optionLabel'];
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= 32_768
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200))
@@ -425,6 +427,10 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
   && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'authenticate-mail' || Object.keys(args).length === 1 && typeof args.mailAccountId === 'string' && uuid.test(args.mailAccountId))
+  && (operation !== 'select-option' || typeof args.frameId === 'string'
+    && Number.isSafeInteger(args.x) && Number.isSafeInteger(args.y)
+    && Number.isSafeInteger(args.optionIndex) && args.optionIndex >= 0
+    && typeof args.optionLabel === 'string' && args.optionLabel.length <= 240 && args.optionLabel.isWellFormed())
   && (operation !== 'upload-files' || validVisualUploadFiles(args.files) && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y));
 for (const operation of ['credentials-setup', 'credentials-status', 'credentials-forget', 'authenticate']) fields[operation] = [];
 fields['authenticate-mail'] = ['mailAccountId'];

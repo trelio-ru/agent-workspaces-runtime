@@ -48,6 +48,13 @@ export function validBusinessFieldChecks(checks, policy) {
     ids.add(check.id); return true;
   });
 }
+// Native dropdown popups are outside the headless page screenshot. Use the
+// labels Chromium presents in that popup, with no exposure of option values.
+export function visualOptionLabel(option) {
+  return Array.from(option.label.replace(/[\x00-\x1f]/gu, ' ').replace(/\s+/gu, ' ').trim())
+    .slice(0, 120).join('');
+}
+
 /** Fixed isolated-world reader for a signed host opt-in, never page JS.
  * It reads rendered text and viewport control labels. Field values stay local
  * to credential redaction and separately signed business-field comparisons.
@@ -55,7 +62,8 @@ export function validBusinessFieldChecks(checks, policy) {
  * Requests contain a literal text filter and offset, never a selector/script.
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
-  fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false) {
+  fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
+  standaloneBrowser = false, optionLabel = visualOptionLabel) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
   const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
@@ -193,6 +201,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     catch { return respond({ error: 'invalid_input' }); }
     const { text, nextOffset } = page;
     const controls = [];
+    const selects = [];
     let linkTargetBytes = 0, linkTargetsLimited = false;
     // Coordinates refer to this viewport, like the image API. Do not scroll or
     // focus controls to discover them, and omit obscured/disabled elements.
@@ -294,13 +303,34 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         }
       }
       controls.push(control);
+      if (standaloneBrowser && role === 'select') selects.push([control, element]);
     }
-    respond({ title: masked.size ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
+    const observation = { title: masked.size ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
       ...(masked.size ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + 40 ? controlOffset + 40 : null, controlStats } : {}),
       ...(message.checks ? { fieldChecks: [...checkedFields].map(([id, value]) => ({ id,
         state: value.count > 1 ? 'ambiguous' : value.count === 0 ? 'missing' : value.matches ? 'matches' : 'different' })) } : {}),
-      ...(linkTargetsLimited ? { linkTargetsLimited: true } : {}) });
+      ...(linkTargetsLimited ? { linkTargetsLimited: true } : {}) };
+    if (selects.length) {
+      // Reserve space in the existing result budget for the worker's frame
+      // envelope. Dropdown metadata is optional when that page is already full.
+      const encoder = new TextEncoder();
+      let remaining = 39_000 - encoder.encode(JSON.stringify(observation)).length;
+      for (const [control, select] of selects) {
+        const options = [];
+        remaining -= ',"options":[]'.length;
+        for (const option of select.options) {
+          if (option.closest('[hidden]') || getComputedStyle(option).display === 'none') continue;
+          const choice = { index: option.index, label: optionLabel(option), selected: option.selected, disabled: option.matches(':disabled') };
+          remaining -= 1 + encoder.encode(JSON.stringify(choice)).length;
+          if (remaining < 0) { observation.scanLimited = true; break; }
+          options.push(choice);
+        }
+        if (options.length) control.options = options;
+        if (remaining < 0) break;
+      }
+    }
+    respond(observation);
   });
 }
 
@@ -367,9 +397,14 @@ export function validateTextResult(v) {
   let linkTargetBytes = 0;
   for (const c of v.controls) {
     const hasUrl = Object.hasOwn(c || {}, 'url');
+    const hasOptions = Object.hasOwn(c || {}, 'options');
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
-    if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...flags]) || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem'] : [])].includes(c.role) || !string(c.label, 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y) || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
+    if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []), ...flags]) || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem'] : [])].includes(c.role) || !string(c.label, 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y) || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
     for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean' || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option']).includes(c.role)) fail();
+    if (hasOptions && (c.role !== 'select' || !Array.isArray(c.options) || !c.options.length
+      || c.options.some((option, position) => !exact(option, ['index', 'label', 'selected', 'disabled'])
+        || !Number.isSafeInteger(option.index) || option.index < 0 || position > 0 && option.index <= c.options[position - 1].index
+        || !string(option.label, 240) || typeof option.selected !== 'boolean' || typeof option.disabled !== 'boolean'))) fail();
     if (hasUrl) {
       if (c.role !== 'link' || typeof c.url !== 'string' || readableLinkUrl(c.url) !== c.url) fail();
       linkTargetBytes += Buffer.byteLength(JSON.stringify({ url: c.url }));
@@ -383,5 +418,6 @@ export function validateTextResult(v) {
 /** Only fixed reviewed functions and host policy enter the isolated
  * script. No page code, selector, caller source or text content is evaluated.
  */
-export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null, redactCredentialForms = false) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true});`;
+export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
+  redactCredentialForms = false, standaloneBrowser = false) =>
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()});`;

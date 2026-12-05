@@ -1,5 +1,5 @@
 import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
-import { buildTextObserverScript, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from './trelio-browser-text.mjs';
+import { buildTextObserverScript, visualOptionLabel, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
@@ -825,13 +825,14 @@ export class ExtensionVisualBrowser {
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
-    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()});`, { mode: 0o600 });
+    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()},${visualOptionLabel.toString()});`, { mode: 0o600 });
     if (this.audioDownloads) {
       await fs.writeFile(path.join(extension, 'audio-receiver.js'), `(${visualAudioReceiver.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
       await fs.writeFile(path.join(extension, 'audio-router.js'), `(${visualAudioRouter.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
     }
     if (this.observationMode === 'text') await fs.writeFile(path.join(extension, 'text-observer.js'),
-      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy, redactCredentialForms), { mode: 0o600 });
+      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy,
+        redactCredentialForms, this.standaloneBrowser), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
     // A download/native vault wait does not grant a fresh launch budget. Do

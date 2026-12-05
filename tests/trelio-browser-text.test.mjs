@@ -54,6 +54,26 @@ test('semantic controls retain closed state metadata and never accept field valu
   assert.throws(() => validateTextResult({ ...sample(), controls: [control] }), /VISUAL_RESULT_INVALID/);
 });
 
+test('native option observations retain exact labels, state and indices within the existing byte envelope', () => {
+  const options = [
+    { index: 0, label: 'Два одинаковых пункта 🌎', selected: false, disabled: true },
+    { index: 2, label: 'Два одинаковых пункта 🌎', selected: true, disabled: false },
+  ];
+  const select = { role: 'select', label: 'Раздел', x: 10, y: 20, options };
+  assert.deepEqual(validateTextResult({ ...sample(), controls: [select] }).controls[0].options, options);
+  for (const control of [
+    { ...select, role: 'textbox' },
+    { ...select, options: [] },
+    { ...select, options: [...options].reverse() },
+    { ...select, options: [options[0], options[0]] },
+    { ...select, options: [{ ...options[0], value: 'PRIVATE' }] },
+    { ...select, options: [{ ...options[0], index: -1 }] },
+    { ...select, options: [{ ...options[0], selected: 'yes' }] },
+    { ...select, options: [{ ...options[0], label: 'x'.repeat(241) }] },
+    { ...select, options: Array.from({ length: 600 }, (_, index) => ({ ...options[0], index, label: 'ы'.repeat(120) })) },
+  ]) assert.throws(() => validateTextResult({ ...sample(), controls: [control] }), /VISUAL_RESULT_INVALID/u);
+});
+
 test('business comparisons are closed signed policy and return enums only', () => {
   const policy = normalizeBusinessFieldPolicy({ origins: ['https://example.test'], labels: ['Start date'] }, ['https://example.test']);
   const check = { id: 'date', label: 'Start date', match: 'equals', values: ['2030-05-12'] };

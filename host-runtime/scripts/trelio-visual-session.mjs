@@ -48,7 +48,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   if (typeof onIdle !== 'function') throw new Error('VISUAL_IDENTITY_INVALID');
   let timer, stopped = false, pending = 0, lastActivity = now();
   const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text',
-    'click', 'follow-link', 'type-text', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
+    'click', 'select-option', 'follow-link', 'type-text', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
     'download-attachment', 'download-audio', 'upload-files', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
   const arm = () => {
@@ -431,7 +431,7 @@ export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = 
 }
 
 const standaloneEmptyCommands = new Set(['wait', 'status', 'screenshot', 'show-login', 'ready', 'close']);
-const standaloneInputCommands = new Set(['click', 'follow-link', 'scroll', 'type-text', 'key',
+const standaloneInputCommands = new Set(['click', 'select-option', 'follow-link', 'scroll', 'type-text', 'key',
   'download-attachment', 'download-audio', 'upload-files']);
 
 function validStandaloneVisualCommand(operation, args) {
@@ -1258,7 +1258,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
  * Top-frame origin, document token, uniqueness, form destination and the whole
  * challenge are checked again immediately before each field and submission.
  */
-export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation) {
+export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation, optionLabel) {
   if (window.top !== window) return;
   const documentId = crypto.randomUUID(), spent = new Set();
   const visible = element => {
@@ -1348,7 +1348,8 @@ export function installVisualAuthentication(definition, manualCompletion, select
         respond(success ? { state: 'success', documentId } : { state: 'unknown' }); return;
       }
       if (message?.kind === 'authentication-guard') { respond({ blocked: sensitive() || Boolean(definition?.steps.some(step => challenge(step))), documentId }); return; }
-      if (message?.kind === 'browser-copy-selection' || message?.kind === 'browser-paste-selection') {
+      if (message?.kind === 'browser-select-option' || message?.kind === 'browser-copy-selection'
+        || message?.kind === 'browser-paste-selection') {
         // The worker has spent the reviewed frame. Recheck the top document
         // and credential gate here, in the same renderer turn as the read or
         // insertion. A focus/navigation change cannot redirect a pending value
@@ -1356,6 +1357,25 @@ export function installVisualAuthentication(definition, manualCompletion, select
         if (documentId !== message.documentId || location.href !== message.url
           || sensitive() || definition?.steps.some(step => challenge(step))) {
           respond(null); return;
+        }
+        if (message.kind === 'browser-select-option') {
+          const select = document.elementFromPoint(message.x, message.y)?.closest('select');
+          const option = select?.options[message.optionIndex];
+          // Choose the observed label at its original index. A replaced,
+          // disabled or covered control cannot receive another option's action.
+          if (!visible(select) || select.matches(':disabled,[aria-disabled="true"]')
+            || !option || option.matches(':disabled') || option.closest('[hidden]')
+            || getComputedStyle(option).display === 'none' || optionLabel(option) !== message.optionLabel) {
+            respond(false); return;
+          }
+          if (!option.selected) {
+            option.selected = true;
+            // Native option changes affect form state and emit these two
+            // events. Site handlers run once, without an implicit Enter/save.
+            select.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          respond(true); return;
         }
         const active = document.activeElement;
         if (message.kind === 'browser-copy-selection') {
