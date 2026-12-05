@@ -807,8 +807,12 @@ export class ExtensionVisualBrowser {
     // Give those launches a deterministic extension event instead of relying
     // on the timing of Chrome's new-tab page versus lazy worker installation.
     const bootstrap = process.platform !== 'darwin' || this.#headless ? visualExtensionBootstrapPage() : null;
+    // The common redactor knows standard password/OTP controls. Signed
+    // authentication and protected Secret input can place values in ordinary
+    // fields, so their browser keeps its existing observation boundary.
+    const redactCredentialForms = this.observationMode === 'text' && !this.authentication && !this.#assistantBrowserSecrets;
     const config = { endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
-      ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
+      redactCredentialForms, ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
     const manifest = visualExtensionManifest(matches, this.#server.address().port, this.observationMode, this.attachmentDownloads, this.audioDownloads, this.profileAuthentication);
     await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
     if (bootstrap) {
@@ -827,7 +831,7 @@ export class ExtensionVisualBrowser {
       await fs.writeFile(path.join(extension, 'audio-router.js'), `(${visualAudioRouter.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
     }
     if (this.observationMode === 'text') await fs.writeFile(path.join(extension, 'text-observer.js'),
-      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy, this.standaloneBrowser), { mode: 0o600 });
+      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy, redactCredentialForms), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
     // A download/native vault wait does not grant a fresh launch budget. Do

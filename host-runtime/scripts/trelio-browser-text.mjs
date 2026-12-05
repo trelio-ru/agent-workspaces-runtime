@@ -49,13 +49,13 @@ export function validBusinessFieldChecks(checks, policy) {
   });
 }
 /** Fixed isolated-world reader for a signed host opt-in, never page JS.
- * It reads rendered text nodes and viewport control labels, without reading
- * input values, attribute inventories, HTML, storage or network responses.
- * A separately signed business-field policy permits private comparison only.
+ * It reads rendered text and viewport control labels. Field values stay local
+ * to credential redaction and separately signed business-field comparisons.
+ * It reads no attribute inventories, HTML, storage or network responses.
  * Requests contain a literal text filter and offset, never a selector/script.
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
-  fieldPolicy = null, checksValid = validBusinessFieldChecks, standaloneBrowser = false) {
+  fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
   const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
@@ -118,7 +118,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const masked = new Set(), privateValues = new Set();
     for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
       if (hidden(field)) continue;
-      if (!standaloneBrowser) return respond({ error: 'credential_form_visible' });
+      // A business comparison needs the actual eligible controls. Returning
+      // "missing" from a redacted view could be mistaken for an empty form.
+      if (!redactCredentialForms || message.checks) return respond({ error: 'credential_form_visible' });
       // Protect the credential UI locally, even when it uses a bare input
       // instead of a form. A field directly under the page root must not hide
       // the entire document. Exact value matches outside the form are omitted
@@ -340,6 +342,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'nextControlsOffset') ? ['nextControlsOffset'] : []),
     ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
+    ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
     ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
     ...(Object.hasOwn(v || {}, 'documentReference') ? ['documentReference'] : []),
     ...(Object.hasOwn(v || {}, 'verifiedDocumentUrl') ? ['verifiedDocumentUrl'] : [])]) || v.kind !== TEXT_KIND || v.state !== 'ready' || v.reason !== 'none') fail();
@@ -359,6 +362,8 @@ export function validateTextResult(v) {
   if (!exact(v.scroll, ['up', 'down', 'left', 'right']) || Object.values(v.scroll).some(x => typeof x !== 'boolean')) fail();
   if (!string(v.title, 240) || !string(v.text, 6000) || typeof v.scanLimited !== 'boolean' || (v.nextOffset !== null && (!Number.isInteger(v.nextOffset) || v.nextOffset < 1 || v.nextOffset > 106_000))) fail();
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
+  if (Object.hasOwn(v, 'credentialContentOmitted') && (v.credentialContentOmitted !== true
+    || !v.scanLimited || v.title !== '' || v.controls.length || v.documentReference || v.fieldChecks)) fail();
   let linkTargetBytes = 0;
   for (const c of v.controls) {
     const hasUrl = Object.hasOwn(c || {}, 'url');
@@ -378,5 +383,5 @@ export function validateTextResult(v) {
 /** Only fixed reviewed functions and host policy enter the isolated
  * script. No page code, selector, caller source or text content is evaluated.
  */
-export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null, standaloneBrowser = false) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${standaloneBrowser === true});`;
+export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null, redactCredentialForms = false) =>
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true});`;

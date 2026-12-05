@@ -153,7 +153,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   };
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
-    observationMode: image ? 'image' : 'text', standaloneBrowser, assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
+    observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
+    assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
@@ -198,13 +199,13 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   };
 }
 
-test('ordinary protected capture returns text without exposing a later dialog', async () => {
-  const worker = await dialogWorker({ standaloneBrowser: true, credentialCheck: () => true,
-    textObservation: () => ({ scanLimited: true, credentialContentOmitted: true }) });
+test('signed protected capture returns text without exposing a later dialog', async () => {
+  const worker = await dialogWorker({ credentialCheck: () => true,
+    textObservation: () => ({ title: '', scanLimited: true, credentialContentOmitted: true }) });
   const observation = await worker.dispatch('screenshot');
   assert.equal(observation.state, 'ready');
   assert.equal(observation.text, 'Original site result');
-  assert.equal(observation.credentialContentOmitted, undefined);
+  assert.equal(observation.credentialContentOmitted, true);
   assert.equal(worker.nativeCommands.some(command => command.method === 'Page.captureScreenshot'), false);
   worker.open('alert', 'PRIVATE_PROTECTED_DIALOG');
   assert.deepEqual(await worker.dispatch('read-text'), { state: 'manual_input_required', reason: 'site_dialog_document_unverified' });
@@ -713,7 +714,8 @@ test('manual phases release renderer emulation and a new owned attachment enable
 
 test('only an observed credential form annotates an agent observation refusal', async () => {
   let blocked = true;
-  const worker = await dialogWorker({ textObservation: () => blocked, credentialCheck: () => blocked });
+  const worker = await dialogWorker({ assistantBrowserSecrets: true,
+    textObservation: () => blocked, credentialCheck: () => blocked });
   const refusal = {
     state: 'error', reason: 'manual_control_active', authenticationDiagnostic: 'credential_form_visible',
   };

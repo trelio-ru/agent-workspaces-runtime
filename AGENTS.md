@@ -890,9 +890,11 @@ publication tooling также остаются вне этого публичн
   Unreadable messages on verified pages can be dismissed. Report exact closed
   site dialog refusals without declaring manual handoff. Login and OS gates
   use their own routes.
-  A rendered credential form yields `credential_form_visible` in signed skill
-  MCP. Keep the legacy native adapter reason and the existing observation and
-  input guards. An unknown guard reply or manual handoff proves no form.
+  Ordinary text-mode skill browsers reuse the standalone reader around a
+  password/OTP form. A capture returns partial text from the same document
+  without a PNG or action controls. Signed authentication, protected Secret
+  input, field comparisons and manual handoff keep their existing guards.
+  Refused input to a visible form yields `credential_form_visible` in MCP.
   Detached workers close owned windows after ten idle minutes through the SAME
   graceful save/cleanup path. Only valid working commands reset idle; status,
   wait and heartbeats never do. In-flight bounded work finishes first; manual

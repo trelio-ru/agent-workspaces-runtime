@@ -136,11 +136,13 @@ test('native semantic controls page past long toolbars, follow layout changes an
     { id: 'duplicate', state: 'ambiguous' }, { id: 'hidden', state: 'missing' }]);
   assert.doesNotMatch(JSON.stringify(frame), /2030-05-12|12:00|13:00|PRIVATE_HIDDEN/);
   assert.equal((await browser.call('read-text', { checks: [check('foreign', 'Password', ['x'])] })).reason, 'invalid_input');
-  const opening = await browser.call('navigate', { url: origin + '/password' });
-  assert.equal(opening.reason, 'manual_control_active', 'the native adapter still sees its legacy reason');
-  assert.equal(opening.authenticationDiagnostic, 'credential_form_visible');
+  const opening = ready(await browser.call('navigate', { url: origin + '/password' }));
+  assert.equal(opening.credentialContentOmitted, true);
+  assert.match(opening.text, /Start date/u);
+  assert.deepEqual(opening.controls, []);
   const blocked = await browser.call('read-text', { checks: [check('date', 'Start date', ['2030-05-12'])] });
-  assert.deepEqual(blocked, opening);
+  assert.equal(blocked.reason, 'manual_control_active', 'field comparisons retain their legacy refusal');
+  assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
   assert.equal(blocked.fieldChecks, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /2030-05-12|PRIVATE_PASSWORD/);
   assert.doesNotMatch(JSON.stringify(frame), /PRIVATE_CHECK_VALUE|PRIVATE_DRAFT_VALUE|PRIVATE_CLIPPED_VALUE|PRIVATE_LABEL_DRAFT/);
@@ -239,6 +241,13 @@ test('both closed variants cross MCP; default image mode rejects text commands b
   const { parseVisualSkillOutput, visualMcpResult } = await import('../host-runtime/scripts/trelio-visual-result.mjs');
   assert.equal(parseVisualSkillOutput(JSON.stringify(sample())).kind, TEXT_KIND);
   assert.equal(visualMcpResult(sample()).content.length, 1);
+  const redacted = { ...sample(), title: '', controls: [], scanLimited: true, credentialContentOmitted: true };
+  const receipt = JSON.parse(visualMcpResult(parseVisualSkillOutput(JSON.stringify(redacted))).content[0].text);
+  assert.equal(receipt.credentialContentOmitted, true);
+  assert.equal(receipt.text, redacted.text);
+  assert.match(receipt.instruction, /text around a protected sign-in form/u);
+  for (const change of [{ controls: sample().controls }, { title: 'Private title' }, { credentialContentOmitted: false }])
+    assert.throws(() => validateTextResult({ ...redacted, ...change }), /VISUAL_RESULT_INVALID/);
   const escaped = { ...sample(), text: '\\'.repeat(6000), controls: Array.from({ length: 40 }, () => ({ role: 'button', label: '\\'.repeat(120), x: 20, y: 30 })) };
   assert.throws(() => visualMcpResult(escaped), /VISUAL_RESULT_INVALID/, 'the twice-serialized MCP envelope must also fit');
   assert.throws(() => parseVisualSkillOutput(JSON.stringify({ ...sample(), html: '<secret>' })), /VISUAL_RESULT_INVALID/);
@@ -250,7 +259,7 @@ test('both closed variants cross MCP; default image mode rejects text commands b
   assert.deepEqual(visualExtensionManifest(['https://example.test/*'], 1234, 'text').content_scripts[0].js, ['link-router.js', 'authentication.js', 'text-observer.js']);
 });
 
-test('ordinary Chromium reads the same document while a credential form stays visible', {
+for (const standaloneBrowser of [true, false]) test(`${standaloneBrowser ? 'ordinary' : 'signed skill'} Chromium reads the same document while a credential form stays visible`, {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
 }, async () => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
@@ -287,7 +296,7 @@ test('ordinary Chromium reads the same document while a credential form stays vi
   try {
     const dependencies = await loadVisualDependencies();
     browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin],
-      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), standaloneBrowser: true,
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), standaloneBrowser,
       observationMode: 'text', testHeadless: true, testWindowController: value => { window = value; },
       lease: { deadlineAt: Date.now() + 85_000 } });
     for (const route of ['/empty', '/otp', '/bare', '/filled']) {
@@ -298,13 +307,14 @@ test('ordinary Chromium reads the same document while a credential form stays vi
         assert.equal(observation.text, 'Work is processing\nOutside button');
         assert.equal(observation.title, '');
         assert.equal(observation.image, undefined);
-        assert.equal(observation.credentialContentOmitted, undefined);
+        assert.equal(observation.credentialContentOmitted, true);
         assert.deepEqual(observation.controls, []);
         assert.equal(observation.scanLimited, true);
       }
     }
     const before = await browser.call('read-text');
-    assert.equal((await browser.call('click', { frameId: before.frameId, x: 20, y: 20 })).reason, 'credential_form_visible');
+    const refused = await browser.call('click', { frameId: before.frameId, x: 20, y: 20 });
+    assert.equal(refused.authenticationDiagnostic ?? refused.reason, 'credential_form_visible');
     completed = true;
     const until = Date.now() + 4000;
     let updated;
@@ -438,10 +448,15 @@ test('native fixed text reader: read-only documents, paging, secrets, stale fram
     frame = ready(await browser.call('read-text'));
     assert.match(frame.text, /EXTERNAL_CONTRACT_TEXT/);
     ready(await browser.call('navigate', { url: origin }));
-    assert.equal((await browser.call('navigate', { url: `${origin}/password` })).reason, 'manual_control_active');
-    assert.equal((await browser.call('read-text')).authenticationDiagnostic, 'credential_form_visible');
-    assert.equal((await browser.call('navigate', { url: `${origin}/otp` })).reason, 'manual_control_active');
-    assert.equal((await browser.call('read-text')).authenticationDiagnostic, 'credential_form_visible');
+    for (const route of ['/password', '/otp']) {
+      const opening = ready(await browser.call('navigate', { url: origin + route }));
+      const text = ready(await browser.call('read-text'));
+      for (const page of [opening, text]) {
+        assert.equal(page.credentialContentOmitted, true);
+        assert.match(page.text, /Редкая фраза/u);
+        assert.doesNotMatch(JSON.stringify(page), /(?:PASSWORD|OTP)_SECRET/u);
+      }
+    }
     assert.equal((await browser.call('setup', { url: origin })).state, 'manual_input_required');
     const manual = await browser.call('read-text');
     assert.equal(manual.reason, 'manual_control_active');

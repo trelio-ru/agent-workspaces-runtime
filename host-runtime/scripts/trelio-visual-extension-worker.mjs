@@ -1306,13 +1306,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const tree = await command(tab.id, 'Page.getFrameTree');
     if (tree.frameTree.frame.url?.startsWith('chrome-error://')) throw metadataFailure('browser_error_page');
     if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
-    // Keep an ordinary browser on the same document when pixels are
-    // protected. A switch of tab or document must not turn this fallback
-    // into an observation of another page or cause a second site action.
+    // Return redacted text from the same document when pixels are protected.
+    // A switch of tab or document must not redirect this observation.
     const guardImage = async () => {
       try { await credentialGuard(tab.id); }
       catch (error) {
-        if (error.message !== 'credential_form_visible' || config.observationMode !== 'text') throw error;
+        if (!config.redactCredentialForms
+          || (error.message !== 'credential_form_visible' && error.authenticationDiagnostic !== 'credential_form_visible')) throw error;
         return captureTextValue({}, navigationStage, { tabId: tab.id, generation,
           mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId });
       }
@@ -1501,16 +1501,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (generation !== navigationGeneration(tab.id) || after.frameTree.frame.id !== tree.frameTree.frame.id
       || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId
       || expectedDocumentUrl && committedBrowserFrameUrl(after.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
-    const { credentialContentOmitted, ...contentObservation } = observation;
+    const { credentialContentOmitted } = observation;
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
-    // The omission flag is private to the renderer/worker. Partial text does
-    // not authorize showing or answering a subsequent native site dialog.
+    // Partial text does not authorize showing or answering a subsequent
+    // native site dialog. Also omit references from the protected document.
     if (credentialContentOmitted === true) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId, at: Date.now(), width, height, cssWidth: width, cssHeight: height };
-    const reference = documentReference(after.frameTree.frame.url);
+    const reference = credentialContentOmitted ? undefined : documentReference(after.frameTree.frame.url);
     return { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
-      scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...contentObservation,
+      scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
       ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}) };
   }
   async function execute(op, args, navigationStage, signal) {
