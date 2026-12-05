@@ -1008,7 +1008,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function credentialGuard(tabId) {
     await assertSecretDocumentUnmasked(tabId);
     const value = await chrome.tabs.sendMessage(tabId, { kind: 'authentication-guard' }, { frameId: 0 });
-    if (value?.blocked !== false) throw Error(value?.blocked === true ? protectedFormReason : 'manual_control_active');
+    if (value?.blocked !== false) {
+      dialogGuards.delete(tabId);
+      throw Error(value?.blocked === true ? protectedFormReason : 'manual_control_active');
+    }
     dialogGuards.set(tabId, navigationGeneration(tabId));
     return value.documentId;
   }
@@ -1300,8 +1303,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const tree = await command(tab.id, 'Page.getFrameTree');
     if (tree.frameTree.frame.url?.startsWith('chrome-error://')) throw metadataFailure('browser_error_page');
     if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
+    // Keep an ordinary browser on the same document when pixels are
+    // protected. A switch of tab or document must not turn this fallback
+    // into an observation of another page or cause a second site action.
+    const guardImage = async () => {
+      try { await credentialGuard(tab.id); }
+      catch (error) {
+        if (error.message !== 'credential_form_visible' || config.observationMode !== 'text') throw error;
+        return captureTextValue({}, navigationStage, { tabId: tab.id, generation,
+          mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId });
+      }
+    };
     navigationStage?.('credential_guard');
-    await credentialGuard(tab.id);
+    const beforeCapture = await guardImage();
+    if (beforeCapture) return beforeCapture;
     navigationStage?.('layout');
     const metrics = await command(tab.id, 'Page.getLayoutMetrics');
     const viewport = metrics.cssLayoutViewport, content = metrics.cssContentSize;
@@ -1316,7 +1331,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const width = view.getUint32(16), height = view.getUint32(20);
       if (width <= 1920 && height <= 1440) {
         navigationStage?.('credential_recheck');
-        await credentialGuard(tab.id);
+        const afterCapture = await guardImage();
+        if (afterCapture) return afterCapture;
         // Capture and the credential probe both yield to native events. The
         // returned pixels may belong to an earlier document or layout even
         // if the current page still has the same MIME type and URL.
@@ -1335,7 +1351,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function captureDefault(navigationStage) {
     if (currentDialog()) return captureDialog();
     // The standalone browser can read text on demand while navigation and
-    // input still return the PNG its existing callers expect.
+    // input prefer PNG. A protected page can return its redacted text instead.
     if (config.observationMode === 'text' && !config.standaloneBrowser) return captureText({}, navigationStage);
     return capture(navigationStage);
   }
@@ -1436,11 +1452,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (value.state === 'ready') observedFrameId = value.frameId;
     return value;
   }
-  async function captureTextValue(args = {}, navigationStage) {
+  async function captureTextValue(args = {}, navigationStage, originalDocument) {
     const { expectedDocumentUrl, ...readerArgs } = args;
     frame = undefined;
     navigationStage?.('observe_tab');
     let tab = await selected();
+    if (originalDocument && tab.id !== originalDocument.tabId) throw Error('stale_frame');
     // Wait only for existing browser load metadata; no DOM/selector polling.
     // SPA updates can still return a partial/empty observation, like an image.
     navigationStage?.('document_load');
@@ -1454,6 +1471,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const generation = navigationGeneration(tab.id);
     navigationStage?.('frame_tree');
     const tree = await command(tab.id, 'Page.getFrameTree');
+    if (originalDocument && (generation !== originalDocument.generation
+      || tree.frameTree.frame.id !== originalDocument.mainFrameId
+      || tree.frameTree.frame.loaderId !== originalDocument.loaderId)) throw Error('stale_frame');
     if (tree.frameTree.frame.url?.startsWith('chrome-error://')) throw metadataFailure('browser_error_page');
     if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
     await assertSecretDocumentUnmasked(tab.id, tree.frameTree.frame.loaderId);
@@ -1478,12 +1498,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (generation !== navigationGeneration(tab.id) || after.frameTree.frame.id !== tree.frameTree.frame.id
       || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId
       || expectedDocumentUrl && committedBrowserFrameUrl(after.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
+    const { credentialContentOmitted, ...contentObservation } = observation;
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
-    dialogGuards.set(tab.id, generation);
+    // The omission flag is private to the renderer/worker. Partial text does
+    // not authorize showing or answering a subsequent native site dialog.
+    if (credentialContentOmitted === true) dialogGuards.delete(tab.id);
+    else dialogGuards.set(tab.id, generation);
     frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId, at: Date.now(), width, height, cssWidth: width, cssHeight: height };
     const reference = documentReference(after.frameTree.frame.url);
     return { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
-      scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
+      scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...contentObservation,
       ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}) };
   }
   async function execute(op, args, navigationStage, signal) {

@@ -57,7 +57,9 @@ export function validBusinessFieldChecks(checks, policy) {
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, standaloneBrowser = false) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
-  const clean = (value, limit) => sliceUtf16CodePoints(String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim(), 0, limit);
+  const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
+  const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
+  const compact = value => value.replace(/\s+/gu, '');
   const hidden = (element, transparentNativeControl = false) => {
     for (let node = element; node; node = node.parentElement) {
       if (node.hidden || node.inert || node.getAttribute('aria-hidden') === 'true') return true;
@@ -113,20 +115,20 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
-    const masked = new Set();
+    const masked = new Set(), privateValues = new Set();
     for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
       if (hidden(field)) continue;
-      // The ordinary browser can still read outside a known, empty password
-      // form or dialog. Check emptiness locally and exclude the complete UI
-      // surface. A filled field, OTP screen or unbounded form stays closed.
-      // This text-only path neither captures pixels nor relaxes input guards.
-      if (!standaloneBrowser || field.getAttribute('autocomplete')?.toLowerCase() === 'one-time-code'
-        || field.value !== '') return respond({ error: 'manual_control_active' });
-      const surface = field.closest('dialog,[role="dialog"]') ?? field.closest('form');
-      if (!surface) return respond({ error: 'manual_control_active' });
-      masked.add(surface);
+      if (!standaloneBrowser) return respond({ error: 'manual_control_active' });
+      // Protect the credential UI locally, even when it uses a bare input
+      // instead of a form. A field directly under the page root must not hide
+      // the entire document. Exact value matches outside the form are omitted
+      // before filtering/pagination, so the value never enters observation.
+      const surface = field.closest('dialog,[role="dialog"]') ?? field.form ?? field.closest('form');
+      masked.add(surface ?? field);
       if (field.form) masked.add(field.form);
       for (const label of field.labels ?? []) masked.add(label);
+      const value = compact(normalize(field.value));
+      if (value) privateValues.add(value);
     }
     const maskedText = element => {
       for (let node = element; node; node = node.parentElement) {
@@ -134,7 +136,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       }
       return false;
     };
-    const lines = [], needle = query.toLocaleLowerCase();
+    let lines = [];
+    const needle = query.toLocaleLowerCase(), omittedValues = [...privateValues];
     let visited = 0, characters = 0, scanLimited = masked.size !== 0;
     const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
     for (let node; (node = walker.nextNode());) {
@@ -144,12 +147,38 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // Keep long rendered nodes pageable; cap only the total scan, not an
       // arbitrary per-node prefix that would silently lose an ad description.
       const remaining = 100_000 - characters;
-      const rendered = clean(node.textContent, remaining + 1);
+      const normalized = normalize(node.textContent);
+      if (omittedValues.length) {
+        const candidate = compact(normalized);
+        if (omittedValues.some(value => candidate.includes(value))) continue;
+      }
+      const rendered = sliceUtf16CodePoints(normalized, 0, remaining + 1);
       if (rendered.length > remaining) scanLimited = true;
       const value = sliceUtf16CodePoints(rendered, 0, remaining);
       if (!value) continue;
       characters += value.length + 1;
       lines.push(value);
+    }
+    if (omittedValues.length && lines.length > 1) {
+      // Rendered copies can span adjacent text nodes, for example when a site
+      // styles the digits of a code individually. Search the bounded, joined
+      // text and remove the source lines before a query or cursor can expose
+      // the fragments. Field values and the matching offsets stay local.
+      const starts = [];
+      let joined = '';
+      for (const line of lines) {
+        starts.push(joined.length);
+        joined += compact(line);
+      }
+      const withheld = new Set();
+      for (const value of omittedValues) {
+        let line = 0;
+        for (let match = joined.indexOf(value); match !== -1; match = joined.indexOf(value, match + 1)) {
+          while (line + 1 < starts.length && starts[line + 1] <= match) line++;
+          for (let index = line; index < starts.length && starts[index] < match + value.length; index++) withheld.add(index);
+        }
+      }
+      lines = lines.filter((_, index) => !withheld.has(index));
     }
     // Adjacent rendered text nodes often contain the amount and its currency
     // separately from the matching heading. Keep two context lines each way;
@@ -265,6 +294,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       controls.push(control);
     }
     respond({ title: masked.size ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
+      ...(masked.size ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + 40 ? controlOffset + 40 : null, controlStats } : {}),
       ...(message.checks ? { fieldChecks: [...checkedFields].map(([id, value]) => ({ id,
         state: value.count > 1 ? 'ambiguous' : value.count === 0 ? 'missing' : value.matches ? 'matches' : 'different' })) } : {}),

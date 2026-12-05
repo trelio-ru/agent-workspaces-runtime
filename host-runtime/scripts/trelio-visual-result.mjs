@@ -49,7 +49,7 @@ for (const reason of siteDialogInstructions.keys()) reasons.add(reason);
 // The ordinary headless browser can stop observing one site while the chat
 // keeps working. Keep these instructions separate from signed skill handling.
 const standaloneRecoveryInstructions = new Map([
-  ['credential_form_visible', 'This page shows a protected password or verification-code field. Use an already authorized sign-in route if available. Otherwise continue independent work and leave the site result unverified. Verify any previous submission before repeating it.'],
+  ['credential_form_visible', 'Keep the current page open and read the available text to follow the site result. Use an already authorized sign-in route if the next step requires authentication. Verify any previous submission before repeating it.'],
   ['stale_frame', 'Read the current page or take a fresh screenshot before the next action. Check the result of any previous submission first. Continue independent work if this step remains blocked.'],
   ['manual_control_active', 'Browser input or observation is blocked. Continue independent work. If the user already took control, leave that window with them. Otherwise leave this site pending and verify any previous submission before repeating it.'],
   ['site_dialog_document_unverified', 'A website dialog opened before the page could be verified. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
@@ -364,7 +364,7 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
     // worker dialog state is an action refusal at the ordinary MCP boundary.
     if (siteDialogInstructions.has(value.reason)) metadata.state = 'error';
     if (value.reason === 'credential_form_visible' && standaloneOperation !== 'read-text') {
-      standaloneInstruction = 'Try read-text once for text outside the protected form. ' + standaloneInstruction;
+      standaloneInstruction = 'Call read-text on this page. ' + standaloneInstruction;
     }
     if (!standaloneInstruction && ['error', 'manual_input_required'].includes(value.state)) {
       standaloneInstruction = 'Use any available authorized recovery for this step. Continue independent work and leave unresolved results pending. Verify any previous submission before repeating it.';

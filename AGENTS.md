@@ -2076,10 +2076,10 @@ Exact legacy template bytes для распознавания при мигра�
   same-origin frame. Signed embedded pickers retain their route policy.
   Standalone `read-text` uses the rendered controls and issues the same frame
   tokens as a screenshot. Navigation and input still return images by default.
-  An empty password field in a bounded form permits only surrounding text.
-  Keep the protected form out of text, images and input. Distinguish the
-  document refusal from human handoff and continue independent work after any
-  browser failure. [Contract](docs/visual-browser.md#standalone-browser).
+  A visible password/OTP field, empty or filled, permits redacted same-document
+  reading. Return that text instead of pixels and keep the original page open.
+  Partial reads never authorize input or native dialogs from the protected
+  document. [Contract](docs/visual-browser.md#standalone-browser).
   The shared worker paces agent navigation, link follow, clicks and Enter with
   one monotonic 2–15s interval across its tabs. Native file-action clicks share
   that interval. Explicit `submit` retains its existing result-review contract.

@@ -528,10 +528,10 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     assert.equal(result.state, "error");
     assert.equal(response.result.isError, true);
     assert.equal(result.reason, reason);
-    assert.match(result.instruction, /continue independent work/iu);
+    assert.match(result.instruction, reason === "credential_form_visible" ? /keep the current page open/iu : /continue independent work/iu);
     if (reason === "session_closed") assert.match(result.instruction, /with navigate in the same profile/u);
     if (reason === "stale_frame") assert.match(result.instruction, /read the current page/iu);
-    assert.equal(result.instruction.includes("Try read-text once"), operation === "screenshot");
+    assert.equal(result.instruction.includes("Call read-text on this page"), operation === "screenshot");
   }
   assert.match((await dispatch(undefined, click)).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   assert.match((await dispatch(threadId, click, { clientInfo: { name: "foreign-client" } })).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);

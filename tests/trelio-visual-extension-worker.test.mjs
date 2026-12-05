@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -140,9 +140,9 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (message.kind === 'arm_link_click') await armLink?.();
           if (message.kind === 'resolve_navigation_link') return resolveNavigationLink?.(message);
           if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
-          if (message.kind === 'read_rendered_text' && (await textObservation?.(message)) === true)
-            return { error: 'manual_control_active' };
-          return { title: 'Site', text: 'Original site result', controls: [], nextOffset: null, scanLimited: false };
+          const observation = message.kind === 'read_rendered_text' && await textObservation?.(message);
+          if (observation === true) return { error: 'manual_control_active' };
+          return { title: 'Site', text: 'Original site result', controls: [], nextOffset: null, scanLimited: false, ...observation };
         },
       },
     }, WebSocket: class { static OPEN = 1;
@@ -153,7 +153,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   };
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
-    observationMode: image ? 'image' : 'text', assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
+    observationMode: image ? 'image' : 'text', standaloneBrowser, assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
@@ -197,6 +197,30 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     failInput() { rejectInput?.(Error('PRIVATE_INPUT_FAILURE')); },
   };
 }
+
+test('ordinary protected capture returns text without exposing a later dialog', async () => {
+  const worker = await dialogWorker({ standaloneBrowser: true, credentialCheck: () => true,
+    textObservation: () => ({ scanLimited: true, credentialContentOmitted: true }) });
+  const observation = await worker.dispatch('screenshot');
+  assert.equal(observation.state, 'ready');
+  assert.equal(observation.text, 'Original site result');
+  assert.equal(observation.credentialContentOmitted, undefined);
+  assert.equal(worker.nativeCommands.some(command => command.method === 'Page.captureScreenshot'), false);
+  worker.open('alert', 'PRIVATE_PROTECTED_DIALOG');
+  assert.deepEqual(await worker.dispatch('read-text'), { state: 'manual_input_required', reason: 'site_dialog_document_unverified' });
+  assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_PROTECTED_DIALOG/u);
+});
+
+test('ordinary protected capture refuses a document replacement during its credential guard', async () => {
+  let worker;
+  worker = await dialogWorker({ standaloneBrowser: true, credentialCheck: () => {
+    worker.restoreDocument('replacement');
+    return true;
+  } });
+  const observation = await worker.dispatch('screenshot');
+  assert.deepEqual(observation, { state: 'error', reason: 'stale_frame' });
+  assert.equal(worker.nativeCommands.some(command => command.method === 'Page.captureScreenshot'), false);
+});
 
 test('one managed worker spaces mixed navigation, clicks, Enter and submit with the same dispatch clock', async () => {
   const worker = await dialogWorker({ plainInput: true, resolveNavigationLink: () => ({ url: 'https://example.test/source' }) });

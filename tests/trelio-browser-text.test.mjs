@@ -248,22 +248,35 @@ test('both closed variants cross MCP; default image mode rejects text commands b
   assert.deepEqual(visualExtensionManifest(['https://example.test/*'], 1234, 'text').content_scripts[0].js, ['link-router.js', 'authentication.js', 'text-observer.js']);
 });
 
-test('ordinary Chromium reads outside an empty password form and continues after other credential refusals', {
+test('ordinary Chromium reads the same document while a credential form stays visible', {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
 }, async () => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
   const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-empty-form-')));
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-protected-text-')));
+  const pageRequests = [];
+  let completed = false;
   const server = http.createServer((request, response) => {
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const field = request.url === '/filled' ? '<input type="password" value="FIXTURE_SECRET">'
-      : request.url === '/otp' ? '<input autocomplete="one-time-code">' : '<input type="password">';
-    response.end(request.url === '/next' ? '<!doctype html><h1>Independent result</h1>'
-      : `<!doctype html><title>FIXTURE_FORM_TITLE</title><h1>Work is processing</h1>
-        <form id="login"><label>FIXTURE_FORM_LABEL${field}</label><button>FIXTURE_FORM_BUTTON</button></form>
-        <label>FIXTURE_ASSOCIATED_LABEL <input form="login" type="email"></label>
-        <button>Outside button</button>`);
+    if (request.url === '/status') { response.end(completed ? 'Work is ready' : 'Work is processing'); return; }
+    if (request.url === '/favicon.ico') { response.writeHead(404).end(); return; }
+    pageRequests.push(request.url);
+    const secret = request.url === '/empty' ? '' : 'FIXTURE_CREDENTIAL';
+    const fieldType = request.url === '/otp' ? 'autocomplete="one-time-code"' : 'type="password"';
+    const label = `<label>FIXTURE_FORM_LABEL<input ${fieldType} value="${secret}"></label>`;
+    const form = request.url === '/bare' ? label
+      : `<form id="login">${label}<button>FIXTURE_FORM_BUTTON</button></form>
+        <label>FIXTURE_ASSOCIATED_LABEL <input form="login" type="email"></label>`;
+    response.end(`<!doctype html><title>FIXTURE_FORM_TITLE</title><h1 id="result">Work is processing</h1>
+      ${form}<p>${secret}</p><p><span>${secret.slice(0, 8)}</span><span>${secret.slice(8)}</span></p>
+      <button>Outside button</button>
+      <script>
+        if (location.pathname === '/filled') setInterval(async () => {
+          const response = await fetch('/status');
+          document.getElementById('result').textContent = await response.text();
+        }, 100);
+      </script>`);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -275,28 +288,32 @@ test('ordinary Chromium reads outside an empty password form and continues after
       policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), standaloneBrowser: true,
       observationMode: 'text', testHeadless: true, testWindowController: value => { window = value; },
       lease: { deadlineAt: Date.now() + 85_000 } });
-    const navigation = await browser.call('navigate', { url: origin + '/empty' });
-    assert.equal(navigation.reason, 'credential_form_visible');
-    const partial = await browser.call('read-text');
-    assert.equal(partial.state, 'ready', partial.reason);
-    assert.equal(partial.sessionId, navigation.sessionId);
-    assert.equal(partial.text, 'Work is processing\nOutside button');
-    assert.equal(partial.title, '');
-    assert.deepEqual(partial.controls, []);
-    assert.equal(partial.scanLimited, true);
-    assert.equal((await browser.call('click', { frameId: partial.frameId, x: 20, y: 20 })).reason, 'credential_form_visible');
-    assert.equal((await browser.call('screenshot')).reason, 'credential_form_visible');
-    for (const route of ['/filled', '/otp']) {
-      assert.equal((await browser.call('navigate', { url: origin + route })).reason, 'credential_form_visible');
-      const refusal = await browser.call('read-text');
-      assert.equal(refusal.reason, 'credential_form_visible');
-      assert.equal(refusal.frameId, undefined);
-      assert.equal(refusal.text, undefined);
+    for (const route of ['/empty', '/otp', '/bare', '/filled']) {
+      const navigation = await browser.call('navigate', { url: origin + route });
+      for (const observation of [navigation, await browser.call('read-text'), await browser.call('screenshot')]) {
+        assert.equal(observation.state, 'ready', observation.reason);
+        assert.equal(observation.sessionId, navigation.sessionId);
+        assert.equal(observation.text, 'Work is processing\nOutside button');
+        assert.equal(observation.title, '');
+        assert.equal(observation.image, undefined);
+        assert.equal(observation.credentialContentOmitted, undefined);
+        assert.deepEqual(observation.controls, []);
+        assert.equal(observation.scanLimited, true);
+      }
     }
-    assert.equal((await browser.call('navigate', { url: origin + '/next' })).state, 'ready');
-    const next = await browser.call('read-text');
-    assert.equal(next.sessionId, navigation.sessionId);
-    assert.equal(next.text, 'Independent result');
+    const before = await browser.call('read-text');
+    assert.equal((await browser.call('click', { frameId: before.frameId, x: 20, y: 20 })).reason, 'credential_form_visible');
+    completed = true;
+    const until = Date.now() + 4000;
+    let updated;
+    do {
+      updated = await browser.call('read-text');
+      if (updated.text === 'Work is ready\nOutside button') break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < until);
+    assert.equal(updated.text, 'Work is ready\nOutside button');
+    assert.equal(updated.sessionId, before.sessionId);
+    assert.deepEqual(pageRequests, ['/empty', '/otp', '/bare', '/filled'], 'the work completed in the original document without a reload');
   } finally {
     try { await browser?.close(); }
     finally {
