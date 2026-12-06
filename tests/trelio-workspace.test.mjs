@@ -3609,8 +3609,10 @@ test("open bypasses a terminal legacy locator with no checkout for the existing 
   });
   const origin = `http://127.0.0.1:${server.address().port}`;
   await writeTestCredential(homeDirectory, origin, childEnvironment);
+  const retainWorker = new URL("./fixtures/workspace-open-retention.mjs", import.meta.url);
   const open = (id, extra = []) => execFileAsync(process.execPath,
-    [bridgePath, "open", "--origin", origin, "--workspace", workspaceId, "--run", id, ...extra],
+    ["--import", retainWorker.href, bridgePath, "open", "--origin", origin,
+      "--workspace", workspaceId, "--run", id, ...extra],
     { cwd: binding, env: childEnvironment, encoding: "utf8", timeout: portableWorkspaceChildTimeoutMs });
   const boundWorkspace = path.join(binding, "workspaces", workspaceId, "workspace");
   assert.equal((await open(boundRunId)).stdout.trim(), boundWorkspace);

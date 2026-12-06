@@ -2327,6 +2327,8 @@ manual state alone. Preserve the protected sign-in flow and request pacing.
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.
+  The terminal legacy locator fixture joins its own maintenance child before
+  removing its temporary home. Verify real detached maintenance separately.
   The native text fixture budgets the maximum dispatch pauses in its fixed
   lease and closes both local HTTP listeners even after a failed assertion.
   A local fixture that starts system Chrome directly closes its own browser

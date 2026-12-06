@@ -111,6 +111,11 @@ The standalone browser fixture waits for its exact worker claim to disappear.
 Both allow a bounded filesystem retry to remove the owned test tree after
 shutdown. A persistent cleanup error fails CI.
 
+The terminal legacy locator fixture keeps its real automatic cleanup child
+referenced until exit so teardown cannot race its local state writes. The
+separate retained-workspace test verifies that production open and heartbeat
+still return while this maintenance is stalled.
+
 Both macOS matrices use the hosted `macos-15-intel` pool. All native checks,
 platform-specific security assertions and Windows artifacts are part of release
 evidence. The release uses the exact tested commit.
