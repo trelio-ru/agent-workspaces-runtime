@@ -261,6 +261,11 @@ publication tooling также остаются вне этого публичн
   invocation and thread overrides. Test the actual model-facing catalogue and
   native MCP call when a disposable model catalogue selects Code Mode.
   [Native invocation](docs/assistant-scheduler.md#native-invocation).
+- Fresh ordinary task execution follows the same live writer lease from
+  preflight to native read-back. A verified renewal advances only that lease.
+  The supervisor waits for its signed worker without a second elapsed cutoff.
+  Keep the existing restricted-pass deadlines, terminal receipt and one-use
+  native start. See the [scheduler contract](docs/assistant-scheduler.md).
 - A successful assistant Run open/reopen returns both ordered pinned authority
   read calls with the verified Run locators. Each call keeps independent native
   admission and local lease validation. The suggested reads carry no absolute

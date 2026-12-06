@@ -1038,10 +1038,11 @@ or unverifiable evidence retains the existing fence and requires review.
 Timeout does not free a server pass.
 
 Long work renews the same live backend lease by CAS near expiry, independently
-from the local delivery heartbeat. This applies from the first verified lease of a
-fresh task or the exact renewal of an unstarted reservation. Preflight counts
-against the same overall 30-minute limit. Expiry, changed identity or a lost
-renewal still stops observation of that writer. Closed receipts do not renew or acquire new
+from the local delivery heartbeat. A fresh ordinary task follows its verified
+writer lease from native preflight through read-back. The native adapter and
+supervisor do not impose a separate elapsed cutoff. Recovery and restricted
+passes retain their existing budgets. Expiry, changed identity or a lost
+renewal stops observation of that writer. Closed receipts do not renew or acquire new
 signing authority. These tests use real SQLite plus synthetic trusted adapters;
 they do not substitute for a supported Windows end-to-end activation test.
 
@@ -2255,8 +2256,9 @@ keeps 30-second coordinator checks alive during its single native pass; actual
 source polls/discovery retain the five-minute cursor/clock policy. It settles
 the native/receipt/SQLite boundary before returning. The next cycle selects the
 current immutable runtime; an active pass never changes implementation midway.
-The ordinary request timeout stays bounded to three minutes; only this internal
-worker can use the bounded 35-minute lifetime needed by a native pass.
+Ordinary RPC requests keep their existing transport deadlines. For the internal
+tick, the supervisor waits on the worker or cancels it on shutdown. The worker
+continues to enforce native lease expiry for its own business pass.
 
 Shutdown and ambiguous worker outcomes preserve existing durable fences. A later
 cycle reconciles native/backend receipts before any new launch, never retries a
@@ -3576,8 +3578,8 @@ authorizes deployment. Desktop servicing alone has a 15-minute context budget
 and a five-minute signature/deployment subprocess bound, preserving earlier
 cancellation. All other setup, plugin and OS subprocess budgets stay unchanged.
 If servicing consumes the original 150-second plugin allowance, the tick exits
-before any source poll or task claim. The next ordinary signed worker has a fresh
-35-minute request budget; a large update cannot shorten or interrupt a new task.
+before any source poll or task claim. The supervisor selects the current signed
+worker again before claiming another task.
 Network/discovery failure leaves the healthy existing Desktop usable.
 
 The SAME bounded OS-module pipe checks full SHA-256, trusted Authenticode,

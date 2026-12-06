@@ -317,10 +317,14 @@ for(const mode of ['task','discussion'])test(`fresh ${mode} owns one native turn
   await fs.writeFile(path.join(worker,'SKILL.md'),role);
   await fs.writeFile(path.join(worker,'references','work-state.md'),reference);
   const storedHistory=Array.from({length:135},()=>({id:randomUUID(),status:'completed',items:[]}));
+  const nativeTimeouts=[];
+  const createTimeout=AbortSignal.timeout;
+  t.mock.method(AbortSignal,'timeout',ms=>{nativeTimeouts.push(ms);return createTimeout(ms);});
   const result=await runAssistantTurn({threadId,deliveryId,cwd,execution,taskContext:scope},{
     startState:'created',executable:process.execPath,environment:{CODEX_HOME:home,TRELIO_PLUGIN_ROOT:plugin},
-    readExecutionAvailability:async()=>{steps.push('model');return true;},
-    readHookReadiness:async()=>{steps.push('hooks');},
+    ...(mode==='task'?{followTaskLease:true,signal:new AbortController().signal}:{}),
+    readExecutionAvailability:async(_execution,options)=>{assert.equal(options.followTaskLease,undefined);steps.push('model');return true;},
+    readHookReadiness:async(_cwd,options)=>{assert.equal(options.followTaskLease,undefined);steps.push('hooks');},
     beforeInvocation:async signal=>{signal.throwIfAborted();steps.push('recheck');},
     startInvocation:identity=>{assert.deepEqual(identity,{threadId,deliveryId});steps.push('reserve');},
     onAuthenticationConfirmed:()=>{steps.push('confirmed');},
@@ -355,7 +359,27 @@ for(const mode of ['task','discussion'])test(`fresh ${mode} owns one native turn
     }}),
   });
   assert.deepEqual(steps,['model','hooks','writer','mcp','recheck','reserve','turn','readback','confirmed']);
+  assert.equal(nativeTimeouts.includes(15*60_000),mode==='discussion',
+    'a lease-owned turn must not acquire an independent native deadline');
   assert.equal(result.state,'completed');assert.equal(result.receipt,`codex:${threadId}:${result.turnId}`);
+});
+
+test('expiry of the exact writer lease stops its one ordinary native attempt',async()=>{
+  const threadId=randomUUID(),deliveryId=randomUUID(),cwd=await fs.realpath(process.cwd());
+  const controller=new AbortController();
+  let startedResolve,starts=0;
+  const nativeStarted=new Promise(resolve=>{startedResolve=resolve;});
+  const work=runAssistantTurn({threadId,deliveryId,cwd,execution,taskContext},{
+    startState:'created',followTaskLease:true,signal:controller.signal,
+    executable:process.execPath,environment:{},readWorkflow:async()=>'Verified workflow',
+    readExecutionAvailability:async()=>true,readHookReadiness:async()=>{},
+    startInvocation:()=>{starts++;},
+    spawnProcess:ownedRpc({threadId,cwd,terminal:false,onTurn:startedResolve}),
+  });
+  await nativeStarted;
+  controller.abort();
+  await assert.rejects(work,{code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
+  assert.equal(starts,1);
 });
 
 for(const reason of ['busy','revoked','start_refused','restricted','wrong_terminal_id','wrong_stored_id','wrong_stored_status'])test(`fresh task retains native fence on ${reason}`,async()=>{

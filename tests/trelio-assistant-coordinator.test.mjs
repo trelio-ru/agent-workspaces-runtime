@@ -450,9 +450,10 @@ for(const duration of [90_000,30*60_000,45*60_000])test(`new task observer fence
     const pass=await begin(input);pass.leaseExpiresAt=new Date(f.options.now()+duration).toISOString();return pass;
   };
   f.options.native.run=async(input,options)=>{
-    assert.equal(options.passTimeoutMs,30*60_000);
+    assert.equal(options.followTaskLease,true);
+    assert.equal(options.passTimeoutMs,undefined);
     assert.equal(options.signal.aborted,false);
-    assert.ok(timers.some(timer=>timer.delay===Math.min(duration,options.passTimeoutMs)),'preflight must also stop at the current native lease');
+    assert.ok(timers.some(timer=>timer.delay===duration),'preflight must also stop at the current native lease');
     return run(input,options);
   };
   try{
@@ -463,7 +464,7 @@ for(const duration of [90_000,30*60_000,45*60_000])test(`new task observer fence
   }finally{await f.coordinator.close();}
 });
 
-for(const mode of ['completed','renewed','foreign','missing_binding','changed_mode','late','unknown'])test(`native task observation follows only a verified lease before its fixed cutoff (${mode})`,async t=>{
+for(const mode of ['completed','renewed','foreign','missing_binding','changed_mode','late','unknown'])test(`ordinary task observation follows its exact live lease (${mode})`,async t=>{
   const f=fixture(t),timers=[],watchers=[],originalSetTimeout=globalThis.setTimeout,originalSetInterval=globalThis.setInterval;
   f.authority.workMode='task';
   t.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{
@@ -505,7 +506,7 @@ for(const mode of ['completed','renewed','foreign','missing_binding','changed_mo
   let nativeStarts=0,observed;
   f.options.native.run=async(input,options)=>{
     nativeStarts++;options.startInvocation();
-    const cap=30*60_000,elapsed=15*60_000+30_000,lease=20*60_000;
+    const elapsed=15*60_000+30_000,lease=20*60_000;
     originalCutoff=timers.find(timer=>timer.delay===lease);
     assert.ok(originalCutoff);
     const watch=watchers.findLast(watch=>watch.delay===30_000);
@@ -519,13 +520,17 @@ for(const mode of ['completed','renewed','foreign','missing_binding','changed_mo
       }
     };
     await advanceWithWatchdog(elapsed);
-    const extended=timers.find(timer=>timer.delay===cap-elapsed);
-    observed={cap:options.passTimeoutMs,isExtended:Boolean(extended),afterRenewalAborted:options.signal.aborted};
+    const extended=timers.filter(timer=>timer.delay===lease).at(1);
+    observed={followsLease:options.followTaskLease,isExtended:Boolean(extended),afterRenewalAborted:options.signal.aborted};
     if(mode==='renewed'||mode==='completed'){
       await advanceWithWatchdog(lease-elapsed+1);
       observed.afterFirstExpiryAborted=options.signal.aborted;
-      observed.capTimerCount=timers.filter(timer=>timer.delay===cap-elapsed).length;
-      if(mode==='completed'&&!options.signal.aborted){
+      observed.leaseTimerCount=timers.filter(timer=>timer.delay===lease).length;
+      if(mode==='completed'){
+        // Run through a second verified renewal and beyond both former
+        // deadlines while the original native invocation still owns the job.
+        await advanceWithWatchdog(16*60_000);
+        assert.equal(options.signal.aborted,false);
         return {state:'completed',receipt:`codex:${input.threadId}:${randomUUID()}`};
       }
       extended?.callback();
@@ -550,14 +555,14 @@ for(const mode of ['completed','renewed','foreign','missing_binding','changed_mo
     // Assertions must live outside the adapter. Its exceptions deliberately
     // become uncertain deliveries, the expected failure for the denied cases.
     assert.equal(nativeStarts,1);
-    assert.equal(renewals,1);
-    assert.equal(observed.cap,30*60_000);
+    assert.equal(renewals,mode==='completed'?2:1);
+    assert.equal(observed.followsLease,true);
     const shouldExtend=['completed','renewed'].includes(mode);
     assert.equal(observed.isExtended,shouldExtend);
     assert.equal(observed.afterRenewalAborted,!shouldExtend);
     if(shouldExtend){
       assert.equal(observed.afterFirstExpiryAborted,false);
-      assert.equal(observed.capTimerCount,1,'later observations cannot slide the fixed limit');
+      assert.equal(observed.leaseTimerCount,2,'unchanged observations cannot slide the deadline');
     }
   }finally{await f.coordinator.close();}
 });

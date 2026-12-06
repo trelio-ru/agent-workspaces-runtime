@@ -472,6 +472,12 @@ test('request transport preserves closed failure boundaries through real native 
     const already=AbortSignal.abort();
     await refuses(`throw Error('PRIVATE_PIPE_CANARY');`,'CANCELLED',{signal:already});
   });
+  await t.test('the supervisor can wait on an owned background tick until it cancels',async()=>{
+    const controller=new AbortController();
+    await refuses(`setInterval(()=>{},1000);`,'CANCELLED',{request:{operation:'background_tick'},
+      signal:controller.signal,timeoutMs:null,
+      spawnProcess:(...args)=>{const child=spawn(...args);child.once('spawn',()=>controller.abort());return child;}});
+  });
   await t.test('native startup refusal and nonzero exit do not expose child stderr',async()=>{
     await refuses(``, 'PROCESS_FAILED',{spawnProcess:(_executable,args,options)=>spawn(path.join(root,'absent-native-executable'),args,options)});
     await refuses(`throw Error('PRIVATE_PIPE_CANARY');`,'EXITED');
@@ -997,7 +1003,8 @@ test('background supervisor resolves a fresh worker only between cycles and pres
   const result=await runAssistantBackground({signal:controller.signal,readHost:async()=>({identity,activation:null}),verifyRegistration:async()=>{},startConsoleIcon:async actual=>{assert.deepEqual(actual,identity);icons++;return {close:async()=>{iconsClosed++;}};},request:async(request,options)=>{
     operations.push(request.operation);assert.equal(options.signal.aborted,false);
     if(request.operation==='background_tick'){
-      assert.equal(options.timeoutMs,35*60_000);
+      assert.equal(options.timeoutMs,null);
+      assert.ok(options.signal);
       if(waits===0)throw Object.assign(new Error('private transport failure'),{code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
     }
   },reportFailure:async error=>{assert.equal(error.code,'ASSISTANT_CODEX_DELIVERY_UNCERTAIN');reports++;},

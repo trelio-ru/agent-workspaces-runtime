@@ -337,8 +337,13 @@ const readNative = async (threadId, project, options = {}) => {
   if (threadId !== null) threadId = id(threadId);
   // Discovery shares the original metadata deadline. A late filesystem result
   // cannot start a fresh RPC budget or a process after its caller has stopped.
-  const deadline=AbortSignal.timeout(options.readTimeoutMs??15_000);
-  options={...options,signal:options.signal?AbortSignal.any([options.signal,deadline]):deadline};
+  // Only ordinary task execution delegates its clock to the coordinator,
+  // which aborts on expiry of the current native writer lease. Bounded read
+  // and recovery callers still use their original total RPC deadline.
+  if(!options.followTaskLease){
+    const deadline=AbortSignal.timeout(options.readTimeoutMs??15_000);
+    options={...options,signal:options.signal?AbortSignal.any([options.signal,deadline]):deadline};
+  }
   const { executable, env, spawnProcess } = await context(options);
   return new Promise((resolve, reject) => {
     const session = new AbortController();
@@ -373,7 +378,7 @@ const readNative = async (threadId, project, options = {}) => {
     try {
       child = spawnProcess(executable, options.controlledExecution===true?assistantCodexExecutionArguments():['app-server','--listen','stdio://'],
         { env, ...(options.nativeCwd?{cwd:options.nativeCwd}:{}),shell: false, windowsHide: true, stdio: ['pipe','pipe','ignore'] });
-      timer = setTimeout(abort, options.readTimeoutMs ?? 15_000);
+      if(!options.followTaskLease)timer=setTimeout(abort,options.readTimeoutMs??15_000);
       options.signal?.addEventListener('abort', abort, { once: true });
       child.on('error', abort); child.on('exit', abort); child.stdin.on('error', abort); child.stdout.on('error', abort);
       child.stdout.setEncoding('utf8');
@@ -4413,7 +4418,7 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
   const scope=intakeContext===undefined?assistantWorkStateContext(taskContext):assistantIntakeContext(intakeContext);
   // A restricted or uncertain pass has different authority. Reject a caller
   // that supplies any of its options instead of silently running a fresh turn.
-  const allowed=['startState','retiredReconcile','retiredAnswerCheck','scheduledMaterial','signal','passTimeoutMs','beforeInvocation','startInvocation','onAuthenticationConfirmed',
+  const allowed=['startState','retiredReconcile','retiredAnswerCheck','scheduledMaterial','signal','passTimeoutMs','followTaskLease','beforeInvocation','startInvocation','onAuthenticationConfirmed',
     'executable','environment','spawnProcess','readExecutionAvailability','readHookReadiness','readWorkflow'];
   const timeout=options.passTimeoutMs??15*60_000;
   if(Object.keys(other).length||Object.keys(options).some(key=>!allowed.includes(key))
@@ -4421,6 +4426,8 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
     // Only task-pass/begin currently returns a transaction-bound fresh receipt.
     // Source intake uses its existing exact delivery/revision and native journal.
     ||intakeContext!==undefined&&options.startState!==undefined
+    ||options.followTaskLease!==undefined&&(options.followTaskLease!==true||!options.signal
+      ||options.passTimeoutMs!==undefined||intakeContext!==undefined||scope.workMode==='discussion'||options.retiredReconcile!==undefined)
     // Only the native begin for a single answered task supplies this check.
     // The original evidence is read while holding the thread before start.
     ||options.scheduledMaterial!==undefined&&(!['carry','current','early_carry','early_current'].includes(options.scheduledMaterial)||!options.retiredReconcile||!scope.scheduled||scope.ownerQuestionIds?.length)
@@ -4431,9 +4438,10 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
     ||options.beforeInvocation!==undefined&&typeof options.beforeInvocation!=='function'
     ||!Number.isSafeInteger(timeout)||timeout<100||timeout>30*60_000)fail('ASSISTANT_CODEX_INVALID_INPUT');
   try{cwd=await fs.realpath(cwd);}catch{fail('ASSISTANT_CODEX_WORKSPACE_UNAVAILABLE');}
-  const deadline=AbortSignal.timeout(timeout);
-  const signal=options.signal?AbortSignal.any([options.signal,deadline]):deadline;
-  const preflight={...options,signal};
+  const deadline=options.followTaskLease?null:AbortSignal.timeout(timeout);
+  const signal=deadline?(options.signal?AbortSignal.any([options.signal,deadline]):deadline):options.signal;
+  const {followTaskLease,...nativeOptions}=options;
+  const preflight={...nativeOptions,signal};
   if(await(options.readExecutionAvailability??readAssistantCodexExecutionAvailability)(execution,preflight)!==true)
     fail('ASSISTANT_CODEX_MODEL_UNAVAILABLE');
   await(options.readHookReadiness??readAssistantCodexHookReadiness)(cwd,preflight);
@@ -4486,7 +4494,7 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
       const saved=await waitForNativeTurn(request,threadId,assistantDeliveryMarker(deliveryId),ownedSignal,1);
       if(saved.turnId!==turn.turnId||saved.status!==turn.status)fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
       observedFresh=true;return turn;
-    },{...preflight,nativeCwd:cwd,readTimeoutMs:timeout,controlledExecution:true,desktopOperation:true});
+    },{...preflight,followTaskLease,nativeCwd:cwd,readTimeoutMs:timeout,controlledExecution:true,desktopOperation:true});
   }catch(error){throw admissionError??error;}
   if(observedFresh&&completed.status==='completed')await confirmFreshAuthentication(options);
   return nativeTurnReceipt(threadId,completed);

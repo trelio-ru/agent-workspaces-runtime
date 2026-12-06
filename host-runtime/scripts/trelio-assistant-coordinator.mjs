@@ -3160,10 +3160,12 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(!['leased','review_required'].includes(admitted.state)||!Number.isFinite(Date.parse(admitted.leaseExpiresAt))
           ||!recovering&&Date.parse(admitted.leaseExpiresAt)<=now())fail('ASSISTANT_PASS_REVIEW_REQUIRED');
         execution=assistantExecutionConfiguration(admitted.execution);
-        // Keep the outer observation ceiling fixed across preflight and the
-        // guarded renewal. Only a live lease for this same task may move its
-        // shorter cutoff. An expired reservation cannot start either timer.
-        const limit=now()+maxObservationMs;
+        // An ordinary turn lives as long as its exact writer lease. The
+        // coordinator owns that clock from preflight through native read-back,
+        // so neither the native adapter nor a second elapsed timer may cut it
+        // short after a successful renewal. Restricted passes keep their bound.
+        const followTaskLease=admitted.workMode==='task'&&!continuation&&!recovering&&!reconciliation;
+        const limit=followTaskLease?Infinity:now()+maxObservationMs;
         const observePassUntil=leaseExpiresAt=>{
           if(observationTimer!==null)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
           return armObservation(Math.min(limit,Date.parse(leaseExpiresAt)));
@@ -3183,7 +3185,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
           options.passTimeoutMs=maxObservationMs;
         }else if(admitted.workMode==='task'){
           observeTaskLease(admitted);
-          options.passTimeoutMs=maxObservationMs;
+          if(followTaskLease)options.followTaskLease=true;
+          else options.passTimeoutMs=maxObservationMs;
         }else options.passTimeoutMs=observePassUntil(admitted.leaseExpiresAt);
         if(continuation){
           options.requireAbsentMarker=true;

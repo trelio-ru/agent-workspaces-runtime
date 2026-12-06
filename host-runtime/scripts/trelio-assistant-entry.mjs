@@ -2005,8 +2005,10 @@ export const requestCurrentAssistantRuntime = async (request, {environment=proce
   validateAssistantRuntimeRequest(request);
   const interactive=request.operation==='call'&&interactiveAssistantTool(request.name);
   const preparing=['company_context_prepare','company_context_search'].includes(request.operation);
-  timeoutMs??=interactive||preparing?11*60_000:120_000;
-  if(!Number.isSafeInteger(timeoutMs) || timeoutMs<50 || timeoutMs>(request.operation==='background_tick'?35*60_000:interactive||preparing?11*60_000:180_000))fail('ASSISTANT_REQUEST_INVALID');
+  if(timeoutMs===undefined)timeoutMs=interactive||preparing?11*60_000:120_000;
+  const ownedTick=request.operation==='background_tick'&&timeoutMs===null&&Boolean(signal);
+  if(!ownedTick&&(!Number.isSafeInteger(timeoutMs)||timeoutMs<50
+    ||timeoutMs>(request.operation==='background_tick'?35*60_000:interactive||preparing?11*60_000:180_000)))fail('ASSISTANT_REQUEST_INVALID');
   const input=JSON.stringify(request);
   if(Buffer.byteLength(input)>131072) fail('ASSISTANT_MCP_FRAME_TOO_LARGE');
   const loader=await resolveLoader({environment});
@@ -2028,7 +2030,7 @@ export const requestCurrentAssistantRuntime = async (request, {environment=proce
     // did no work, extends its clock, or grants a retry of the request.
     const refuse=stage=>finish(Object.assign(new Error(),{code:'ASSISTANT_RUNTIME_REQUEST_'+stage}));
     const abort=()=>refuse('CANCELLED');
-    const timer=setTimeout(()=>refuse('TIMED_OUT'),timeoutMs);
+    const timer=ownedTick?null:setTimeout(()=>refuse('TIMED_OUT'),timeoutMs);
     if(signal?.aborted)return abort();signal?.addEventListener('abort',abort,{once:true});
     try {
       child=spawnProcess(process.execPath,[loader,'bridge','assistant','request'],{
@@ -2924,12 +2926,8 @@ export const runAssistantBackgroundTick = async ({createHost=createAssistantRunt
       return {schemaVersion:1,state:'blocked',reason:codex.state};
     }
     if(codex?.failedVersion)await reportDispatch(null,{code:'ASSISTANT_CODEX_UPDATE_FAILED'});
-    // The parent grants one 35-minute request budget, including maintenance.
-    // A large MSIX must not consume a later task's native execution window and
-    // indirectly interrupt that task. Before any poll/claim, yield to the next
-    // ordinary worker when servicing exceeded the original plugin allowance.
-    // No pass exists yet, so this needs no replay, renewed task lease or change
-    // to an in-flight deadline. The parent's next request gets its own budget.
+    // Let the supervisor reselect the installed runtime after prolonged
+    // servicing before this worker can claim any business pass.
     if(now()-startedAt>=150_000)return {schemaVersion:1,state:'idle'};
     let usage=null;
     try{usage=await host.codexUsage?.(signal);}catch{
@@ -3127,7 +3125,9 @@ export const runAssistantBackground = async ({signal,request=requestCurrentAssis
         const health=await request({operation:'health'},{signal:effective,environment:workerEnvironment});
         if(health?.state==='quiescing')break;
         if(!effective.aborted){
-          const cycle=await request({operation:'background_tick'},{signal:effective,timeoutMs:35*60_000,environment:workerEnvironment});
+          // The signed tick owns any native writer lease it acquires. The
+          // supervisor waits for its result or cancels it on actual shutdown.
+          const cycle=await request({operation:'background_tick'},{signal:effective,timeoutMs:null,environment:workerEnvironment});
           if(cycle?.state==='quiescing')break;
           if(Number.isSafeInteger(cycle?.nextPollMs)&&cycle.nextPollMs>=1000&&cycle.nextPollMs<=300_000)nextPollMs=cycle.nextPollMs;
           // A retained unknown operation can be returned by reconciliation
