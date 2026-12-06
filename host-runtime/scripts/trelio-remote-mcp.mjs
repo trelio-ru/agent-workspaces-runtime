@@ -8595,6 +8595,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     // MultiTool's onboarding verifies task reads and Workspace lifecycle.
     // Consent for these capabilities never requests unrelated domain writes.
     const multiToolScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
+    // The pinned Codex origin, client and resource identify the private grant
+    // independently of the server's current list of obtainable scopes. That
+    // list is needed to request consent, not to use an already issued bearer.
+    const fixedCodexGrant = isCodex ? { fixedCodexGrant: { clientId: publicProfile.id, resource: RESOURCE } } : null;
     let configuration, identity, session, initializing, sequence = 0;
     const config = () => configuration ??= { schemaVersion: 3, endpoint: RESOURCE, protocolVersion: PROTOCOL,
       headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: { type: "oauth2_pkce", scopes: [] } };
@@ -8620,13 +8624,13 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       namespace: `native-trelio-${nativeClient}-v1`, credentialFile:
         path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient, "credential.json") });
     const credential = async (signal, onStage) => {
-      if (!identity) {
+      if (!fixedCodexGrant && !identity) {
         onStage?.("oauth_metadata");
         await readMetadata(signal);
       }
       throwIfAborted(signal);
       onStage?.("credential_store");
-      const current = await store.read(ORIGIN, identity, { signal, onStage });
+      const current = await store.read(ORIGIN, fixedCodexGrant ?? identity, { signal, onStage });
       throwIfAborted(signal);
       if (!current || current.expiresAt <= Date.now()) throw fail(publicProfile?.authRequired ?? "TRELIO_HARNESS_AUTH_REQUIRED",
         "Подключите Trelio инструментом trelio_connect. Вход выполняется только в браузере.");
@@ -8779,16 +8783,18 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
     };
     const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
-      const target = await withOAuthTimeoutStage("metadata", () => readMetadata(signal));
+      const target = fixedCodexGrant ?? await withOAuthTimeoutStage("metadata", () => readMetadata(signal));
       const current = await store.read(ORIGIN, target, { signal });
       if (reauthorize || !current || current.expiresAt <= Date.now()) {
+        const authorizationTarget = fixedCodexGrant
+          ? await withOAuthTimeoutStage("metadata", () => readMetadata(signal)) : target;
         const created = await connectOAuth(config(), { signal, onManualAuthorization, onAuthorizationReceived,
           resolveEndpoint: resolveFixedTrelioEndpoint,
           clientName: publicProfile?.name ?? "Trelio – DeepSeek Harness", resource: RESOURCE,
           ...(publicProfile ? { publicClientId: publicProfile.id } : {}),
           maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
         throwIfAborted(signal);
-        await store.write(ORIGIN, target, created);
+        await store.write(ORIGIN, authorizationTarget, fixedCodexGrant ? { ...created, resource: RESOURCE } : created);
         const saved = await store.read(ORIGIN, target, { signal });
         if (!saved || saved.accessToken !== created.accessToken) throw fail("TRELIO_HARNESS_AUTH_STORE_FAILED", "OAuth не подтверждён системным хранилищем.");
       }
@@ -9671,6 +9677,18 @@ const CODEX_RECOVERY_READ_TOOL = {
   },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
+const CODEX_RECOVERY_CALL_TOOL = {
+  name: "trelio_call_tool",
+  description: "When a native Trelio tool is missing, call it once by exact name and arguments. First use search_trelio_tools or get_trelio_tool_contract through trelio_read as needed. This can change data. Keep the native authorization, confirmations and local continuation. Tools that open or act from an MCP App retain their native entry points. Verify an uncertain write before retry.",
+  inputSchema: {
+    type: "object",
+    properties: CODEX_RECOVERY_READ_TOOL.inputSchema.properties,
+    required: ["name", "arguments"], additionalProperties: false,
+  },
+  // The target may mutate data. Let normal Codex approval see the actual name
+  // and payload in this call; a recovery wrapper must never look read-only.
+  annotations: { readOnlyHint: false, openWorldHint: true },
+};
 const isAppOnlyCatalogTool = tool => tool?._meta?.ui?.visibility?.length > 0
   && tool._meta.ui.visibility.every(value => value === "app");
 
@@ -9790,7 +9808,7 @@ const codexCatalogFailureResult = (error, isCodex) => ({
   automaticRetry: false,
   nextCall: { toolName: CODEX_RETRY_CATALOG_TOOL.name, arguments: {} },
   instruction: isCodex
-    ? "Для поддерживаемого чтения используйте trelio_read в текущем ходе. trelio_retry_catalog отдельно проверяет полный каталог. Исходная запись не повторяется."
+    ? "Продолжите в том же ходе через trelio_read или вызовите недостающую обычную команду через trelio_call_tool. trelio_retry_catalog обновляет полный каталог. Если запись уже отправлялась, сначала проверьте её результат."
     : "Повторите только чтение каталога через trelio_retry_catalog. Сетевой сбой не требует нового входа или переустановки. Исходное рабочее действие автоматически не повторяется.",
 });
 
@@ -9805,6 +9823,7 @@ const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_
 const codexInstructions = (upstream, unified) => {
   const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
     + CODEX_RUNTIME_POLICY_INSTRUCTIONS
+    + "If the first catalogue lacks a native tool, continue in this turn. Use trelio_read for reads or exact tool discovery; use trelio_call_tool for an authorized ordinary native call with that exact schema. Preserve native App actions and verify an uncertain write before retry. "
     + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "")
       .replace(/Trelio runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
       .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "");
@@ -9855,7 +9874,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
 } = {}) => {
   const isCodex = nativeClient === "codex";
   const standaloneReadRecovery = isCodex && unified;
-  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL] : [CODEX_CONNECT_TOOL];
+  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL, CODEX_RECOVERY_CALL_TOOL] : [CODEX_CONNECT_TOOL];
   const nativeSetupTools = isCodex ? new Map([CODEX_PAIRING_APPROVAL_TOOL, CODEX_PREPARE_CONNECTION_TOOL]
     .map(tool => [tool.name, tool])) : new Map();
   const bootstrapTools = [...stableTools, ...nativeSetupTools.values()];
@@ -10013,7 +10032,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           // The reason also goes in the visible tool description: _meta alone
           // is not guaranteed to reach the model in every Codex route.
           return reply({ tools: [{ ...CODEX_RETRY_CATALOG_TOOL,
-            description: `${error.failure.reason}: ${error.message} Этап: ${error.catalogTiming.stage}. ${CODEX_RETRY_CATALOG_TOOL.description}${isCodex ? " Use trelio_read for supported reads in this turn." : ""}`,
+            description: `${error.failure.reason}: ${error.message} Этап: ${error.catalogTiming.stage}. ${CODEX_RETRY_CATALOG_TOOL.description}${isCodex ? " Continue this turn via trelio_read or trelio_call_tool for missing native tools." : ""}`,
           }, ...bootstrapTools], _meta: { "trelio/catalogStatus": "unavailable",
             "trelio/catalogCode": error.code, "trelio/catalogReason": error.failure.reason, "trelio/catalogTiming": error.catalogTiming } });
         } finally {
@@ -10062,7 +10081,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             clientToolExposure: "not_checked",
           },
           instruction: isCodex
-            ? "Продолжите чтение в текущем ходе. Если Codex ещё не показывает нужный инструмент, используйте trelio_read для поддерживаемых методов. При отказе сохраните точный код и catalogEvidence. Рабочие действия не повторялись."
+            ? "Продолжите в текущем ходе. Если Codex ещё не показывает инструмент, используйте trelio_read для чтения или trelio_call_tool для обычного точного вызова. При отказе сохраните точный код и catalogEvidence. Рабочие действия не повторялись."
             : "Сверьте наличие нужного инструмента в readTools и на доступных маршрутах текущего хода. Если он доступен, проверьте обычным чтением. Если каталог содержит инструмент, а Codex ещё его не показывает, повторите запрос одним новым сообщением в этом же чате. При повторном сбое сохраните catalogEvidence и результат проверки инструментов в отчёте. Рабочие действия не повторялись." }));
       }
       if (name === CODEX_CONNECT_TOOL.name) {
@@ -10077,6 +10096,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       }
 
       const recoveryRead = isCodex && name === CODEX_RECOVERY_READ_TOOL.name;
+      const recoveryCall = isCodex && name === CODEX_RECOVERY_CALL_TOOL.name;
       const nativeSetupTool = nativeSetupTools.get(name);
       const pairingApproval = isCodex && name === CODEX_PAIRING_APPROVAL_TOOL.name;
       const schemaOnly = recoveryRead && !Object.hasOwn(raw, "arguments");
@@ -10084,12 +10104,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         || typeof raw.pairingId !== "string" || typeof raw.deviceName !== "string")) {
         throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Для привязки нужны точные pairingId и deviceName из ответа Trelio.");
       }
-      if (recoveryRead) {
+      if (recoveryRead || recoveryCall) {
         if (typeof raw.name !== "string" || !/^[a-z][a-z0-9_]{0,119}$/u.test(raw.name)
           || reservedToolNames.has(raw.name) || nativeSetupTools.has(raw.name)
           || Object.keys(raw).some(key => key !== "name" && key !== "arguments")
           || (!schemaOnly && (!raw.arguments || typeof raw.arguments !== "object" || Array.isArray(raw.arguments)))) {
-          throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Резервное чтение принимает только указанную операцию чтения и её исходные аргументы.");
+          throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Резервный вызов принимает точное имя операции и её исходные аргументы.");
         }
         ({ name, arguments: raw = {} } = raw);
         if (!schemaOnly) {
@@ -10097,16 +10117,19 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           diagnosticArguments = raw;
         }
       }
-      const exactLookup = recoveryRead || Boolean(nativeSetupTool);
+      const exactLookup = recoveryRead || recoveryCall || Boolean(nativeSetupTool);
       const execute = async (callSignal, listedTool, attempt = 0) => {
         let tool = listedTool;
         if (exactLookup || attempt > 0) {
           // Use the owning server's read registration for every stable-reader
-          // attempt. Retried direct reads and native setup tools use their
-          // ordinary exact definition, with the original OAuth and App flags.
+          // attempt. Other exact lookups retrieve the ordinary definition with
+          // live catalogue ACL and the original App flags.
           let definitions;
           try {
-            definitions = await connection.listTools(callSignal, { toolNames: [name], readRecovery: recoveryRead });
+            const lookup = () => connection.listTools(callSignal, { toolNames: [name], readRecovery: recoveryRead });
+            // A dropped schema request is safe to retry before dispatch.
+            // Keep this retry around lookup only, never the ensuing write.
+            definitions = await (recoveryCall && standaloneReadRecovery ? retryCodexMcpRead(lookup, callSignal) : lookup());
           } catch (error) {
             throwIfAborted(callSignal);
             const failure = codexCatalogTransportFailure(error);
@@ -10122,6 +10145,13 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           if (recoveryRead) {
             eligible = tool?._meta?.["trelio/readRecovery"] === 1 && tool.annotations?.readOnlyHint === true
               && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool);
+          } else if (recoveryCall) {
+            if (isAppOnlyCatalogTool(tool) || tool?._meta?.ui?.resourceUri) {
+              // Codex binds App presentation and App actions to the native
+              // definition. A generic invocation cannot provide that surface.
+              throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Этой операции нужен штатный инструмент MCP App. Обновите каталог через trelio_retry_catalog.");
+            }
+            eligible = Boolean(tool);
           } else if (nativeSetupTool) {
             eligible = tool?.annotations?.readOnlyHint === nativeSetupTool.annotations.readOnlyHint
               && tool.annotations.destructiveHint === false && tool.annotations.openWorldHint === false
@@ -10133,7 +10163,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", pairingApproval
               ? "Подтверждение устройства недоступно в актуальном каталоге Trelio."
               : nativeSetupTool ? "Мастер подключения недоступен в актуальном каталоге Trelio."
-                : "Чтение недоступно в актуальном каталоге Trelio.");
+                : recoveryCall ? "Инструмент недоступен в актуальном каталоге Trelio."
+                  : "Чтение недоступно в актуальном каталоге Trelio.");
           }
           if (schemaOnly) {
             const schema = structuredClone(tool.inputSchema);
@@ -10251,7 +10282,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       const approvalTimeout = message.params?.name === CAPTCHA_APPROVAL_TOOL
         && error instanceof TrelioCallTimeoutError && error.timeoutMs === CAPTCHA_APPROVAL_BUDGET_MS;
       // diagnosticName also retains the resolved native method of a
-      // trelio_read execution, after the wrapper's input is validated.
+      // recovery execution, after the wrapper's input is validated.
       const skillReadTimeout = isCodex ? skillReadTimeoutPayload(error, diagnosticName) : null;
       const reason = skillReadTimeout ? skillReadTimeout.message
         : approvalTimeout ? CAPTCHA_APPROVAL_TIMEOUT_MESSAGE

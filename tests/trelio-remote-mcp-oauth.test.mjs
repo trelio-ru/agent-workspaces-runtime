@@ -594,6 +594,32 @@ test("OAuth vault binds a Keychain session to one exact declaration", async () =
   assert.equal(await vault.read("https://trelio.ru", resolved("a".repeat(64))), null);
 });
 
+test("the private Codex cell accepts its legacy grant with fixed audience and client", async () => {
+  let serialized;
+  const vault = createRemoteMcpOAuthVault({
+    platform: "darwin", credentialFile: "/unused/codex.json", nativeClient: "codex",
+    namespace: "native-trelio-codex-v1",
+    keychain: {
+      read: async () => serialized,
+      write: async (_service, _account, value) => { serialized = value; },
+    },
+  });
+  const origin = "https://trelio.ru", resource = origin + "/mcp";
+  const clientId = "trelio_agent_workspaces_v1";
+  const session = { issuer: origin, clientId, expiresAt: Date.now() + 60_000, accessToken: "fixture-grant" };
+  const oldIdentity = resolved("a".repeat(64));
+  const fixedIdentity = { fixedCodexGrant: { clientId, resource } };
+  for (const grant of [session, { ...session, resource }]) {
+    await vault.write(origin, oldIdentity, grant);
+    assert.equal((await vault.read(origin, fixedIdentity)).accessToken, session.accessToken);
+  }
+  for (const grant of [{ ...session, issuer: "https://different.invalid" },
+    { ...session, clientId: "different-client" }, { ...session, resource: origin + "/other" }]) {
+    await vault.write(origin, oldIdentity, grant);
+    assert.equal(await vault.read(origin, fixedIdentity), null);
+  }
+});
+
 test("OAuth Windows vault writes only DPAPI ciphertext and rejects another fingerprint", async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "trelio-oauth-vault-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

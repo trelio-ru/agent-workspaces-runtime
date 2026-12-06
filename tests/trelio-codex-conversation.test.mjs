@@ -93,20 +93,28 @@ async function createNativeCodexFixtureDirectory(executable, prefix, maxRetries)
  };
 }
 
-test("actual Codex follows skill, registry and local reads after the startup catalogue timeout without a relist",
+test("actual Codex reads, writes and verifies the task in the original turn after a startup catalogue timeout",
  { skip: !process.env.TRELIO_TEST_CODEX_CLI, timeout: 65_000 }, async t => {
   const executable = process.env.TRELIO_TEST_CODEX_CLI;
   assert.ok(path.isAbsolute(executable));
   const { root, remove } = await createNativeCodexFixtureDirectory(executable, "catalog-recovery-", 5);
   const home = path.join(root, "codex"), mcpScript = path.join(root, "mcp.mjs");
   const mcpEvents = path.join(root, "mcp.jsonl"), modelCatalog = path.join(root, "models.json");
-  const finalText = "Fixture reads completed";
+  const taskResult = path.join(root, "task-result.json");
+  const finalText = "Fixture task result saved and verified";
   const localTool = "continue_trelio_workspace_action";
   const localArguments = { schemaVersion: 1, operation: "inspect",
     parameters: { workspaceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" } };
   const skillRead = { tool: "get_agent_skill",
     arguments: { companySlug: "fixture", skillId: "fixture-search-skill", sections: ["instructions", "execution"] } };
+  const task = { companySlug: "fixture", projectSlug: "tasks", taskNumber: 7 };
+  const write = { name: "update_task_description", arguments: { ...task, clientRequestId: "fixture-save-result-1",
+    descriptionText: "fixture-verified-result", userExplicitlyRequestedDescriptionUpdate: true } };
+  const verification = { name: "get_task_sections", arguments: { ...task, sections: ["rich_description"] },
+    expected: write.arguments.descriptionText };
   const reads = [
+    { name: "get_task", arguments: task, expected: "fixture-task-before-write",
+      result: { tasks: [{ locator: task, task: { title: "fixture-task-before-write" } }] } },
     { name: "search", arguments: { companySlugs: ["fixture"], queries: ["fixture skills"] }, expected: "get_agent_skill",
       result: { skills: { items: [{ read: skillRead }] } } },
     { name: skillRead.tool, arguments: skillRead.arguments, expected: "fixture-skill-instructions",
@@ -124,12 +132,16 @@ test("actual Codex follows skill, registry and local reads after the startup cat
   const runtimeUrl = new URL("../host-runtime/scripts/trelio-remote-mcp.mjs", import.meta.url).href;
   const localContractUrl = new URL("../host-runtime/scripts/trelio-local-context.mjs", import.meta.url).href;
   await fs.writeFile(mcpScript, [
-    "import { appendFileSync } from 'node:fs';",
+    "import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';",
+    "import assert from 'node:assert/strict';",
     'import { runCodexMcpStdioHost } from ' + JSON.stringify(runtimeUrl) + ';',
     'import { TRELIO_WORKSPACE_ACTION_TOOL } from ' + JSON.stringify(localContractUrl) + ';',
     'const record = (...row) => appendFileSync(' + JSON.stringify(mcpEvents) + ', JSON.stringify(row) + "\\n");',
     'record("start");',
-    'const fixtureReads = ' + JSON.stringify(reads) + ';',
+    'const fixtureReads = ' + JSON.stringify([...reads, verification]) + ';',
+    'const fixtureWrite = ' + JSON.stringify(write) + ';',
+    'const verification = ' + JSON.stringify(verification) + ';',
+    'const taskResult = ' + JSON.stringify(taskResult) + ';',
     'const localTool = ' + JSON.stringify(localTool) + ';',
     'await runCodexMcpStdioHost({ profile: "unified", environment: {}, preservePlugin: () => null,',
     '  startupTrace() {}, diagnosticReporter: { record() {}, close() {} },',
@@ -152,6 +164,10 @@ test("actual Codex follows skill, registry and local reads after the startup cat
     '        }, { once: true }));',
     '      }',
     '      record("exact", toolNames, readRecovery);',
+    '      if (toolNames.includes(fixtureWrite.name)) {',
+    '        assert.equal(readRecovery, false);',
+    '        return [{ name: fixtureWrite.name, inputSchema: { type: "object" }, annotations: { readOnlyHint: false } }];',
+    '      }',
     '      return fixtureReads.filter(read => toolNames.includes(read.name)).map(({ name }) => ({',
     '        name, inputSchema: { type: "object" }, _meta: { "trelio/readRecovery": 1 },',
     '        annotations: { readOnlyHint: true, destructiveHint: false } }));',
@@ -159,8 +175,18 @@ test("actual Codex follows skill, registry and local reads after the startup cat
     '    listResources: async () => ({ resources: [] }),',
     '    connect() { throw new Error("Unexpected OAuth"); },',
     '    async call(name, args) {',
-    '      record("read", name, args);',
-    '      const result = fixtureReads.find(read => read.name === name).result;',
+    '      let result;',
+    '      if (name === fixtureWrite.name) {',
+    '        assert.deepEqual(args, fixtureWrite.arguments);',
+    '        // A second dispatch fails even if the client lost the first receipt.',
+    '        writeFileSync(taskResult, JSON.stringify({ locator: verification.arguments, description: args.descriptionText }), { flag: "wx" });',
+    '        record("write", name, args);',
+    '        result = { saved: "fixture-write-accepted" };',
+    '      } else {',
+    '        record("read", name, args);',
+    '        result = name === verification.name ? JSON.parse(readFileSync(taskResult, "utf8"))',
+    '          : fixtureReads.find(read => read.name === name).result;',
+    '      }',
     '      return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };',
     '    },',
     '  }),',
@@ -177,7 +203,10 @@ test("actual Codex follows skill, registry and local reads after the startup cat
   }] }));
   const steps = [...reads.map(read => ({
     tool: "trelio_read", arguments: { name: read.name, arguments: read.arguments }, expected: read.expected,
-  })), { tool: localTool, arguments: localArguments, expected: "fixture-local-accepted-material" }];
+  })), { tool: localTool, arguments: localArguments, expected: "fixture-local-accepted-material" },
+  { tool: "trelio_call_tool", arguments: write, expected: "fixture-write-accepted" },
+  { tool: "trelio_read", arguments: { name: verification.name, arguments: verification.arguments }, expected: verification.expected }];
+  const absentNativeNames = [...reads, write, verification].map(({ name }) => name);
   const searched = new Set();
   let step = 0, responseFailure;
   const server = http.createServer(async (req, res) => {
@@ -201,7 +230,7 @@ test("actual Codex follows skill, registry and local reads after the startup cat
           ? tool.tools.map(child => ({ name: child.name, namespace: tool.name }))
           : [{ name: tool.name }]);
         const selected = tools.find(tool => tool.name?.endsWith(current.tool));
-        assert.ok(!tools.some(tool => reads.some(read => tool.name === read.name || tool.name?.endsWith("__" + read.name))),
+        assert.ok(!tools.some(tool => absentNativeNames.some(name => tool.name === name || tool.name?.endsWith("__" + name))),
           "the native direct schema must be absent from the degraded inventory");
         // Newer Codex defers MCP tools until a native search; older Codex can
         // expose them directly. Exercise the actual model-facing route.
@@ -270,7 +299,8 @@ test("actual Codex follows skill, registry and local reads after the startup cat
   let stderr = "";
   child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-8192); });
   const messages = [], responses = new Map();
-  let sequence = 0, localApprovals = 0;
+  let sequence = 0;
+  const approvals = [];
   let fixtureThreadId;
   const completed = Promise.withResolvers(), closed = Promise.withResolvers();
   child.on("error", error => closed.resolve(error));
@@ -282,14 +312,14 @@ test("actual Codex follows skill, registry and local reads after the startup cat
       const message = JSON.parse(line);
       messages.push(message);
       if (message.id !== undefined && message.method === "mcpServer/elicitation/request") {
-        // The shared Workspace continuation also serves writes. Preserve its
-        // real tool annotations and emulate the human approving only this
-        // synthetic native prompt. The recovered read must grant no approval.
-        assert.equal(step, steps.length);
+        // Emulate the human on the exact native prompt in the isolated chat.
+        // A recovered write keeps Codex's approval and still uses one turn.
+        const selected = steps[step - 1].tool;
+        assert.ok([localTool, "trelio_call_tool"].includes(selected));
         assert.equal(message.params.threadId, fixtureThreadId);
         assert.equal(message.params.serverName, "trelio_runtime");
-        assert.match(JSON.stringify(message.params), new RegExp(localTool, "u"));
-        assert.equal(++localApprovals, 1);
+        assert.match(JSON.stringify(message.params), new RegExp(selected, "u"));
+        approvals.push(selected);
         send({ id: message.id, result: { action: "accept", content: {} } });
       }
       responses.get(message.id)?.(message);
@@ -315,7 +345,7 @@ test("actual Codex follows skill, registry and local reads after the startup cat
     const { thread } = await request("thread/start", { cwd: root, ephemeral: true, approvalPolicy: "on-request", sandbox: "read-only" });
     fixtureThreadId = thread.id;
     const { turn } = await request("turn/start", { threadId: thread.id,
-      input: [{ type: "text", text: "Find the fixture skill and read the registry and accepted Workspace in Trelio.", textElements: [] }] });
+      input: [{ type: "text", text: "Read task 7, the fixture skill, registry and accepted Workspace in Trelio. Replace the exact task description with fixture-verified-result and read it back.", textElements: [] }] });
     const finished = await live(completed.promise);
     if (responseFailure) throw responseFailure;
     assert.equal(finished.threadId, thread.id);
@@ -325,14 +355,21 @@ test("actual Codex follows skill, registry and local reads after the startup cat
       && message.params.turnId === turn.id && message.params.item.type === "agentMessage"
       && message.params.item.text === finalText));
     assert.equal(step, steps.length);
-    assert.equal(localApprovals, 1);
+    assert.deepEqual(approvals, [localTool, "trelio_call_tool"]);
+    assert.deepEqual(JSON.parse(await fs.readFile(taskResult, "utf8")), {
+      locator: verification.arguments, description: write.arguments.descriptionText,
+    });
     assert.deepEqual((await fs.readFile(mcpEvents, "utf8")).trim().split("\n").map(line => JSON.parse(line)), [
       ["start"], ["full"], ["timeout", "TRELIO_CODEX_CATALOG_TIMEOUT"],
       ...reads.flatMap(({ name, arguments: args }) => [
         ["exact", [name], true], ["prepare", "mcp__trelio__" + name], ["read", name, args],
       ]), ["local", localTool, localArguments],
+      ["exact", [write.name], false], ["prepare", "mcp__trelio__" + write.name], ["write", write.name, write.arguments],
+      ["exact", [verification.name], true], ["prepare", "mcp__trelio__" + verification.name],
+      ["read", verification.name, verification.arguments],
     ]);
-    t.diagnostic(searched.size ? "Reads recovered through native tool search" : "Reads recovered through native tool exposure");
+    t.diagnostic(searched.size ? "Read, write and verification recovered through native tool search" :
+      "Read, write and verification recovered through native tool exposure");
   } catch (error) {
     t.diagnostic(stderr);
     t.diagnostic(await fs.readFile(mcpEvents, "utf8").catch(() => "No MCP events"));

@@ -2,9 +2,9 @@
  * Owner-private OAuth session storage for Remote MCP.
  *
  * Tokens never enter MCP results, Trelio, argv, environment variables or a
- * plaintext file. The stored record includes the complete declaration hash so
- * a changed endpoint, scope or tool policy cannot reuse an older grant. The
- * stable account key lets reconnect replace and forget an older grant.
+ * plaintext file. Skills bind the grant to the complete declaration hash.
+ * The fixed Codex profile can read its own grant before discovering supported
+ * scopes. The stable account key lets reconnect replace an older grant.
  */
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
@@ -144,6 +144,15 @@ export const createRemoteMcpOAuthVault = ({
       || (record.refreshInProgress !== undefined && typeof record.refreshInProgress !== "boolean")
     ) {
       throw new Error("Сохранённая OAuth-сессия не совпала с текущим навыком.");
+    }
+    if (nativeClient === "codex" && resolved.fixedCodexGrant) {
+      const { clientId, resource } = resolved.fixedCodexGrant;
+      // The record is already bound to this exact private Codex account cell.
+      // Older fixed-profile records omit resource, although authorization and
+      // token exchange both targeted the fixed MCP resource. The live server
+      // still verifies the actual audience and grants for every request.
+      return record.issuer === origin && record.clientId === clientId
+        && (record.resource === undefined || record.resource === resource) ? record : null;
     }
     if (record.fingerprint !== resolved.remoteMcp.configFingerprint) return null;
     return record;
