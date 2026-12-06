@@ -3484,7 +3484,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(job===null) break;
       }
       for(let attempt=0;attempt<=256;attempt++) {
-        const due=schedule.nextDue([...blockedCompanies],inbox.retiredTaskIds());
+        const due=schedule.nextDue([...blockedCompanies],inbox.tasksAwaitingRetiredSlot());
         if(!due) break;
         const job=await claim({scheduledTask:{scope:due.source,taskId:due.taskId}});
         if(job) return perform(job,signal);

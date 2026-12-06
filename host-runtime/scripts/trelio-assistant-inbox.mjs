@@ -1310,8 +1310,28 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
   // schedule remains visibly interrupted, without blocking later work after
   // its exact successor has acknowledged the real event.
   const unresolvedRetirement=`d.state<>'complete' AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR}`;
+  // The due time advances in the same transaction that completes a scheduled
+  // successor. That settles dispatch of the prior slot without settling its
+  // unknown effects. A mention-driven early review does not consume a slot.
+  const reconciliationOwnerWake = `SELECT 1 FROM assistant_inbox_delivery_events de
+    JOIN assistant_inbox_events e ON e.event_key=de.event_key
+    WHERE de.delivery_id=h.delivery_id AND e.event_id=h.notification_id AND e.owner_question_id IS NULL`;
+  const retirementBlocksOrdinaryWork = `${unresolvedRetirement}
+    AND NOT EXISTS (
+      SELECT 1 FROM assistant_reconciliation_deliveries h
+      JOIN assistant_inbox_deliveries n ON n.delivery_id=h.delivery_id
+      WHERE (h.original_id=d.delivery_id OR h.previous_receipt_id=w.receipt_id)
+        AND n.scheduled=1 AND n.state='complete'
+        AND NOT EXISTS (${reconciliationOwnerWake}))`;
   const isTaskWriterRetired = taskId => Boolean(get(`SELECT 1 FROM assistant_retired_task_writers w
-    JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id WHERE d.task_id=? AND ${unresolvedRetirement} LIMIT 1`,taskId));
+    JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
+    WHERE d.task_id=? AND ${retirementBlocksOrdinaryWork} LIMIT 1`,taskId));
+  // Starting work on a new slot never reattaches the unresolved old events.
+  const eventWithoutRetiredDelivery=`NOT EXISTS (
+    SELECT 1 FROM assistant_inbox_delivery_events de
+    JOIN assistant_inbox_deliveries d ON d.delivery_id=de.delivery_id
+    JOIN assistant_retired_task_writers w ON w.delivery_id=d.delivery_id
+    WHERE de.event_key=e.event_key AND ${unresolvedRetirement})`;
   const deferredAnswer="n.state='not_accepted' AND n.native_started=0 AND n.external_receipt='host:retired-answer-not-admitted'";
   const answerEvent=(row,questionId)=>all(`SELECT e.* FROM assistant_inbox_events e
     JOIN assistant_inbox_sources s ON s.source_key=e.source_key
@@ -2530,8 +2550,8 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if (scheduled) return get(`SELECT t.source_key,t.task_id,t.revision,s.scope_json,s.revision AS source_revision FROM assistant_inbox_tasks t
           JOIN assistant_inbox_sources s ON s.source_key=t.source_key
           WHERE t.source_key=? AND t.task_id=? AND t.state='accepted' AND s.state='active'${exclusion}`, scheduled.scope.key, scheduled.taskId,...excluded);
-        // Keep waiting events on a retired task until the original delivery or
-        // its verified owner-answer successor settles. Retain the retirement receipt.
+        // A confirmed calendar successor releases ordinary work on the task.
+        // Events attached to the original attempt stay with that attempt.
         return get(`SELECT t.source_key,e.task_id,t.revision,s.scope_json,s.revision AS source_revision FROM assistant_inbox_events e
           JOIN assistant_inbox_sources es ON es.source_key=e.source_key
           JOIN assistant_inbox_sources s ON s.source_key=coalesce(e.dispatch_source_key,e.source_key)
@@ -2539,7 +2559,8 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           WHERE e.processed=0 AND e.dispatched=0 AND (e.wake=1 OR e.dispatch_source_key IS NOT NULL AND e.provider_wake=1)
           AND es.state='active' AND s.state='active' AND t.state='accepted'
           AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w JOIN assistant_inbox_deliveries d
-            ON d.delivery_id=w.delivery_id WHERE d.task_id=t.task_id AND ${unresolvedRetirement})${exclusion} ORDER BY e.rowid LIMIT 1`,...excluded);
+            ON d.delivery_id=w.delivery_id WHERE d.task_id=t.task_id AND ${retirementBlocksOrdinaryWork})
+          AND ${eventWithoutRetiredDelivery}${exclusion} ORDER BY e.rowid LIMIT 1`,...excluded);
       });
       if (!candidate) return null;
       const scope = JSON.parse(candidate.scope_json);
@@ -2553,6 +2574,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           e.conversation_key,e.route_id,e.route_source_revision,s.scope_json AS event_scope_json
           FROM assistant_inbox_events e JOIN assistant_inbox_sources s ON s.source_key=e.source_key
           WHERE coalesce(e.dispatch_source_key,e.source_key)=? AND e.task_id=? AND e.processed=0 AND s.state='active'
+          AND ${eventWithoutRetiredDelivery}
           ORDER BY CASE WHEN e.dispatched=0 AND (e.wake=1 OR e.dispatch_source_key IS NOT NULL AND e.provider_wake=1)
             THEN 0 ELSE 1 END,e.rowid LIMIT 100`,scope.key,task.task_id);
         if (!events.length && !scheduled) return null;
@@ -3400,6 +3422,11 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
         WHERE w.released=1 AND ${unresolvedRetirement} ORDER BY d.task_id`).map(row=>uuid(row.task_id));
     },
+    tasksAwaitingRetiredSlot() {
+      return all(`SELECT DISTINCT d.task_id FROM assistant_retired_task_writers w
+        JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
+        WHERE w.released=1 AND ${retirementBlocksOrdinaryWork} ORDER BY d.task_id`).map(row=>uuid(row.task_id));
+    },
     hasActiveDelivery,
     incompleteDeliveries() {
       return transaction(() => {
@@ -3465,9 +3492,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           // handling an owner wake. That delivery does not consume a cycle,
           // even if its native completion arrives after the calendar time.
           const ownerWake=row.scheduled&&get(`SELECT 1 FROM assistant_reconciliation_deliveries h
-            JOIN assistant_inbox_delivery_events de ON de.delivery_id=h.delivery_id
-            JOIN assistant_inbox_events e ON e.event_key=de.event_key AND e.event_id=h.notification_id
-            WHERE h.delivery_id=? AND e.owner_question_id IS NULL`,id);
+            WHERE h.delivery_id=? AND EXISTS (${reconciliationOwnerWake})`,id);
           const result = onDeliveryCompleted({ scope, taskId: row.task_id, deliveryId: id, receipt, completedAt: time(), scheduled: Boolean(row.scheduled)&&!ownerWake, completion:scheduleCompletion });
           if (result && typeof result.then === 'function') fail('ASSISTANT_INBOX_ASYNC_COMPLETION');
         }

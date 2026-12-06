@@ -5637,7 +5637,7 @@ test(`a completed restricted pass resumes on its own marker after rereading the 
 });
 
 for (const [withAnswer,restart] of [[false,false],[true,false],[true,true]])
-test(`retired scheduled work resumes independent reads and preserves its held effect (answer=${withAnswer}, restart=${restart})`,async t=>{
+test(`only the interrupted calendar slot uses reconciliation (answer=${withAnswer}, restart=${restart})`,async t=>{
   const f=fixture(t);f.authority.workMode='task';
   await f.coordinator.pollOnce();await f.coordinator.workOnce();
   const plan=f.coordinator.status()[0];f.advance(plan.nextRunAt-f.options.now());
@@ -5678,8 +5678,10 @@ test(`retired scheduled work resumes independent reads and preserves its held ef
       ...(expectedAnswer?{notificationId:wake.notificationId,ownerQuestionId:wake.questionId}:{})}};
   };
   f.options.client.beginTaskPass=async args=>{
-    assert.deepEqual(args.retiredReconcile,{passId:old.passId,writerRetirementReceiptId:receipt.receiptId,expectedLeaseRevision:live.leaseRevision});
-    assert.equal(args.previousReceiptId,[...accepted.values()].at(-1));
+    if(!accepted.size)
+      assert.deepEqual(args.retiredReconcile,{passId:old.passId,writerRetirementReceiptId:receipt.receiptId,expectedLeaseRevision:live.leaseRevision});
+    else assert.equal(args.retiredReconcile,undefined);
+    assert.equal(args.previousReceiptId,undefined);
     assert.notEqual(args.deliveryId,old.deliveryId);
     begins.push(args.deliveryId);
     if(rejectFirst){rejectFirst=false;throw Object.assign(new Error('native revision conflict before creation'),{status:409});}
@@ -5692,17 +5694,20 @@ test(`retired scheduled work resumes independent reads and preserves its held ef
     if(restart&&!selected.length&&!options.requireAbsentMarker)throw Object.assign(new Error('native unavailable before start'),{code:'ASSISTANT_CODEX_UNAVAILABLE'});
     assert.equal(args.threadId,old.threadId);assert.equal(args.taskContext.scheduled,true);
     assert.deepEqual(args.taskContext.ownerQuestionIds,withAnswer&&!selected.length?[wake.questionId]:undefined);
-    assert.deepEqual(options.retiredReconcile,f.activePass().retiredReconcile);
+    const recovering=!selected.length;
+    if(recovering)assert.deepEqual(options.retiredReconcile,f.activePass().retiredReconcile);
+    else assert.equal(options.retiredReconcile,undefined);
     assert.equal(args.taskContext.sourceReferences,undefined);
     const result=await runner(args,{...options,executable:process.execPath,environment:{},
       readExecutionAvailability:async()=>true,readHookReadiness:async()=>{},readWorkflow:async()=>'Installed task workflow',
       spawnProcess:ownedRpc({threadId:args.threadId,cwd:args.cwd,onInput:text=>{
         assert.ok(text.startsWith(assistantDeliveryMarker(args.deliveryId)+'\n'));
-        assert.ok(text.includes('unresolved external effect'));assert.ok(text.includes('noChange'));
+        if(recovering){assert.ok(text.includes('unresolved external effect'));assert.ok(text.includes('noChange'));}
         assert.equal(text.includes(wake.questionId),withAnswer&&!selected.length);
         selected.push(args.deliveryId);
       },executionPolicy:(request,reply)=>{
-        if(request.method==='mcpServerStatus/list')reply.result.data[0].tools=Object.fromEntries(ASSISTANT_RECONCILE_TASK_TOOLS.map(name=>[name,{name}]));
+        if(recovering&&request.method==='mcpServerStatus/list')
+          reply.result.data[0].tools=Object.fromEntries(ASSISTANT_RECONCILE_TASK_TOOLS.map(name=>[name,{name}]));
         return reply;
       }})});
     f.deliveries.set(args.deliveryId,result);return result;
@@ -5753,6 +5758,7 @@ test(`retired scheduled work resumes independent reads and preserves its held ef
     assert.equal(accepted.size,cycle+1);
     assert.deepEqual(f.database.prepare('SELECT * FROM assistant_inbox_deliveries WHERE delivery_id=?').get(old.deliveryId),prior);
     assert.deepEqual(inbox.retiredTaskIds(),[f.taskId]);
+    assert.deepEqual(inbox.tasksAwaitingRetiredSlot(),[]);
     assert.equal(f.database.prepare('SELECT version FROM assistant_inbox_meta').get().version,37);
     if(withAnswer)assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events WHERE event_id=?').get(wake.notificationId).processed,1);
     const next=coordinator.status()[0].nextRunAt;
@@ -5763,7 +5769,8 @@ test(`retired scheduled work resumes independent reads and preserves its held ef
   assert.equal(new Set(selected).size,2);
   // Even a second interrupted writer can release the device. Neither source
   // attempt can be retried or replaced without its own verified outcome.
-  const next=inbox.claimReconciliation(old.deliveryId,receipt.receiptId,[...accepted.values()].at(-1));
+  const firstReconciledReceipt=accepted.get(selected[0]);
+  const next=inbox.claimReconciliation(old.deliveryId,receipt.receiptId,firstReconciledReceipt);
   assert.ok(next);
   inbox.prepareTaskPass(next.deliveryId);inbox.startDelivery(next.deliveryId);
   inbox.markDeliveryUncertain(next.deliveryId);
@@ -5775,7 +5782,7 @@ test(`retired scheduled work resumes independent reads and preserves its held ef
   assert.throws(()=>inbox.recordRetiredTaskWriter({...interrupted,retiredReconcile:{...retiredReconcile,passId:randomUUID()}},second));
   inbox.recordRetiredTaskWriter(interrupted,second);inbox.releaseRetiredTaskWriter(next.deliveryId,second);
   assert.deepEqual(inbox.incompleteDeliveries(),[]);
-  assert.equal(inbox.claimReconciliation(old.deliveryId,receipt.receiptId,[...accepted.values()].at(-1)),null);
+  assert.equal(inbox.claimReconciliation(old.deliveryId,receipt.receiptId,firstReconciledReceipt),null);
   assert.deepEqual(inbox.readRetiredTaskWriter(old.deliveryId),{receipt,released:true});
   assert.deepEqual(inbox.readRetiredTaskWriter(next.deliveryId),{receipt:second,released:true});
   await close();

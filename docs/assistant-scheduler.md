@@ -128,10 +128,12 @@ owner-answer event is consumed only with its confirmed business receipt. Later s
 checks at the same accepted head can report `noChange` when the goal, cadence
 and material are unchanged. The server verifies the preceding reconciliation
 receipt and checks for pending drafts, new effects and retracted material.
-Future cycles keep the same original restriction. A further interrupted
-pass may release its own writer while both attempts keep their fences. Other
-tasks on the device continue. Only authoritative settlement of the original
-operation can remove its fence.
+Once a confirmed scheduled successor advances the calendar, a later delivery
+uses the ordinary task profile. Both retired attempts retain their original
+receipts, events and effect fences. An early owner mention does not advance the
+calendar. If the scheduled successor stops before confirmation, recovery stays
+bound to that slot and its own receipt. Only authoritative settlement of the
+original operation can remove its effect fence.
 
 The native reader can project provider attempts from one stopped task turn
 selected by its recorded delivery and turn ID. It uses the full App Server

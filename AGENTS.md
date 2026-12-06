@@ -417,6 +417,10 @@ publication tooling также остаются вне этого публичн
   reads from the actual signed arguments. An unverified historical command stays
   fenced while an authenticated owner answer can progress. Recheck the account before
   disclosing output and confirm only the new canonical Run.
+  Once a confirmed scheduled successor advances the calendar, later independent
+  work uses the ordinary task profile. Original unresolved events stay attached
+  to their historical delivery. An early mention does not consume the calendar
+  slot or qualify as a scheduled successor.
   The retired effect reader selects the exact native delivery and checkpoint
   turn. Treat a skill call without a signed read witness as a possible provider
   effect. Keep browser origins separate. Return only structural observations
