@@ -3562,7 +3562,7 @@ export const withAssistantEncryptedWorkspaceArguments = async ({name,args,signal
       // Only locally rejected syntax reaches this branch. The suggested call
       // reads static schema, never retries preparation or infers Secret access.
       // Do not reflect caller URLs, IDs, holder, proof or malformed values.
-      return {isError:true,content:[{type:'text',text:'ASSISTANT_MCP_INPUT_INVALID: browser preparation arguments are invalid. No Secret read or grant preparation was dispatched. Read recovery.nextCall for the exact schema, inspect the empty form and submit a corrected plan. Argument correction needs no owner action, new login or new Run; native access checks still apply.'}],
+      return {isError:true,content:[{type:'text',text:'ASSISTANT_MCP_INPUT_INVALID: browser preparation arguments are invalid. No Secret read or grant preparation was dispatched. Read recovery.nextCall for the exact schema, inspect the current form and submit a corrected plan. Argument correction needs no owner action, new login or new Run; native access checks still apply.'}],
         structuredContent:{code:'ASSISTANT_MCP_INPUT_INVALID',inputIssue:'browser_preparation_arguments',
           recovery:{readOnly:true,nextCall:{tool:'get_assistant_operation_contract',arguments:{operation:'secret_browser_prepare'}}}}};
     }
@@ -3593,7 +3593,7 @@ export const withAssistantEncryptedWorkspaceArguments = async ({name,args,signal
       ||contract.executionTool!=='continue_assistant_workspace_action')fail('ASSISTANT_MCP_INVALID_RESPONSE');
     const {[key]:_observed,...remainingMetadata}=result._meta;
     return {...result,_meta:remainingMetadata,structuredContent:{...contract,inputSchema:schema,
-      description:'Read the empty form. For a managed browser use browserObservation sessionId, frameId and siteOrigin. Supply targetOrigin only when the observedOrigin matches the independently intended HTTPS login destination. The host derives the exact URL binding. Other browser transports use exact targetUrl. Copy the returned fill action unchanged. A fresh grant never authorizes replay of an uncertain fill.'}};
+      description:'Read the current form. For a managed browser use browserObservation sessionId, frameId and siteOrigin. Supply targetOrigin only when the observedOrigin matches the independently intended HTTPS login destination. The host derives the exact URL binding. Other browser transports use exact targetUrl. Copy the returned fill action unchanged. A fresh grant never authorizes replay of an uncertain fill.'}};
   }
   if (['connect_remote_agent_skill','doctor_remote_agent_skill','call_remote_agent_skill_tool'].includes(name)) {
     // Live native schema was checked before this local composition. All three

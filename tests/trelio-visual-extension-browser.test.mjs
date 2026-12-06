@@ -194,7 +194,15 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const server = https.createServer({ key, cert }, (request, response) => {
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
         if (request.url === '/known-account' && request.method === 'GET') {
-          response.end(passwordForm);
+          // Model a same-document form update on protected input. Its own
+          // mirrored value and title must stay private while the button moves.
+          response.end(passwordForm.replace(`<p>${value}</p>`, '<p id="echo"></p>') + `<script>
+            document.querySelector('[name=password]').addEventListener('input', event => {
+              document.querySelector('#echo').textContent = event.currentTarget.value;
+              document.title = event.currentTarget.value;
+              document.querySelector('[name=intent]').style.top = '120px';
+            });
+          </script>`);
           return;
         }
         if (request.url === '/check' && request.method === 'POST') {
@@ -346,19 +354,27 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       assert.deepEqual(await request(fill).then(response => response.json()), { outcome: 'succeeded' });
       assert.equal((await request(fill).then(response => response.json())).outcome, 'failed');
       await request({ operation: 'release', handle }).then(response => response.json());
-      assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
-      assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
+      const filledAccount = await browser.call('read-text');
+      assert.equal(filledAccount.state, 'ready', filledAccount.reason);
+      assert.equal(filledAccount.credentialContentOmitted, true);
+      const refreshedAccount = await browser.call('screenshot');
+      assert.equal(refreshedAccount.state, 'ready', refreshedAccount.reason);
+      assert.equal(refreshedAccount.credentialContentOmitted, true);
+      assert.equal(refreshedAccount.image, undefined);
+      assert.doesNotMatch(JSON.stringify(visualMcpResult(refreshedAccount)), /fixture-value-/u);
       assert.deepEqual(received, []);
-      const [{ x, y }] = view.controls.filter(control => control.role === 'button' && control.label === 'Continue');
-      const input = { frameId: view.frameId, x, y };
+      const [{ x, y }] = refreshedAccount.controls.filter(control => control.role === 'button' && control.label === 'Continue');
+      const input = { frameId: refreshedAccount.frameId, x, y };
       const clicked = await browser.call('click', input);
       assert.deepEqual(clicked, { kind: 'trelio.visual-browser/v1', state: 'manual_input_required',
         reason: 'protected_password_ready', sessionId: view.sessionId, frameId: clicked.frameId, submitPoint: clicked.submitPoint });
       assert.notEqual(clicked.frameId, view.frameId);
       assert.doesNotMatch(JSON.stringify(clicked), new RegExp(value, 'u'));
-      // All normal content stays masked. A fresh safe observation can be
-      // prepared after the runtime has retired the first bound credential.
-      assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+      // The next form is observable while the prior value is still masked.
+      const nextForm = await browser.call('read-text');
+      assert.equal(nextForm.state, 'ready', nextForm.reason);
+      assert.equal(nextForm.credentialContentOmitted, true);
+      assert.doesNotMatch(JSON.stringify(visualMcpResult(nextForm)), /fixture-value-/u);
       assert.deepEqual(await request(locator).then(response => response.json()),
         { state: 'refused', reasonCode: 'target_url_changed' });
       assert.equal((await browser.call('click', input)).reason, 'stale_frame');
@@ -399,7 +415,10 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const passwordHandle = passwordPrepared.handle;
       assert.deepEqual(await request({ operation: 'fill', handle: passwordHandle, secretValues: { password: passwordValue } }).then(response => response.json()), { outcome: 'succeeded' });
       await request({ operation: 'release', handle: passwordHandle }).then(response => response.json());
-      assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
+      const filledPassword = await browser.call('screenshot');
+      assert.equal(filledPassword.state, 'ready', filledPassword.reason);
+      assert.equal(filledPassword.credentialContentOmitted, true);
+      assert.doesNotMatch(JSON.stringify(visualMcpResult(filledPassword)), /fixture-value-|fixture-password-/u);
       const signedIn = await browser.call('click', passwordClick);
       if (afterPassword === 'signed-in') {
         assert.equal(signedIn.state, 'ready', signedIn.reason);
@@ -416,6 +435,12 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
       if (afterPassword === 'signed-in') {
+        // Exercise the standalone assistant's image observation on a directly
+        // opened password form, including its read after the protected fill.
+        await browser.close();
+        browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'image',
+          lease: { deadlineAt: Date.now() + 35_000 } });
+        browser.enableAssistantBrowserSecrets();
         const knownAccount = origin + '/known-account';
         const direct = await browser.call('navigate', { url: knownAccount });
         assert.equal(direct.state, 'ready', direct.reason);
@@ -429,33 +454,28 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
           browserSteps: [{ ...passwordStep, targetUrlSha256: binding.targetUrlSha256, observedFrameSha256: binding.observedFrameSha256,
             fields: [{ fieldKey: 'password', accessibleName: 'Password' }] }] };
         const plan = { operation: 'prepare', context: directContext, observation };
-        const { x, y } = direct.controls.find(control => control.role === 'button' && control.label === 'Continue');
-        const click = { frameId: direct.frameId, x, y };
+        const initialSubmit = direct.controls.find(control => control.role === 'button' && control.label === 'Continue');
         assert.deepEqual(received, [true, true], 'opening the known account dispatches no credential or submit');
         const prepared = await request(plan).then(response => response.json());
         assert.equal(prepared.state, 'ready', prepared.reasonCode);
         const { handle } = prepared;
         assert.deepEqual(await request({ operation: 'fill', handle, secretValues: { password: passwordValue } }).then(response => response.json()), { outcome: 'succeeded' });
         await request({ operation: 'release', handle }).then(response => response.json());
-        assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
+        const filledDirect = await browser.call('screenshot');
+        assert.equal(filledDirect.state, 'ready', filledDirect.reason);
+        assert.equal(filledDirect.credentialContentOmitted, true);
+        assert.equal(filledDirect.image, undefined);
+        assert.ok(filledDirect.controls.some(control => control.label === 'Password'));
+        assert.doesNotMatch(JSON.stringify(visualMcpResult(filledDirect)), /fixture-value-|fixture-password-/u);
+        assert.deepEqual(received, [true, true], 'observing the filled form dispatches no input');
+        const liveSubmit = filledDirect.controls.find(control => control.role === 'button' && control.label === 'Continue');
+        assert.notEqual(liveSubmit.y, initialSubmit.y, 'read-back uses the current button position');
+        const click = { frameId: filledDirect.frameId, x: liveSubmit.x, y: liveSubmit.y };
         const verified = await browser.call('click', click);
         assert.equal(verified.state, 'ready', verified.reason);
-        assert.match(verified.text, /VERIFIED AUTHENTICATED DOCUMENT/u);
+        assert.equal(verified.image.mimeType, 'image/png');
         assert.equal((await browser.call('click', click)).reason, 'stale_frame');
         assert.deepEqual(received, [true, true, true], 'direct password flow adds exactly one submit');
-        // The assistant normally starts with the image renderer. Its initial
-        // navigation must already display the form through the shared reader.
-        await browser.close();
-        browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'image',
-          lease: { deadlineAt: Date.now() + 35_000 } });
-        browser.enableAssistantBrowserSecrets();
-        const fromImage = await browser.call('navigate', { url: knownAccount });
-        assert.equal(fromImage.state, 'ready', fromImage.reason);
-        assert.equal(fromImage.credentialContentOmitted, true);
-        assert.ok(fromImage.controls.some(control => control.label === 'Password'));
-        assert.ok(fromImage.controls.some(control => control.label === 'Continue'));
-        assert.equal(fromImage.image, undefined);
-        assert.deepEqual(received, [true, true, true]);
       }
     } finally {
       await controlListener?.stop(); await redirectListener?.stop(); await listener?.stop(); await browser?.close().catch(() => browser.abort());

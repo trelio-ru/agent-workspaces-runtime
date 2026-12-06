@@ -1309,13 +1309,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
     // Return redacted text from the same document when pixels are protected.
     // A switch of tab or document must not redirect this observation.
+    const readForm = () => captureTextValue({}, navigationStage, { tabId: tab.id, generation,
+      mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId });
     const guardImage = async () => {
+      // A protected fill still forbids pixels from this document. The shared
+      // value-free reader can show its updated form and controls in their place.
+      if (config.redactCredentialForms && isSecretDocumentMasked(tab.id, tree.frameTree.frame.loaderId)) return readForm();
       try { await credentialGuard(tab.id); }
       catch (error) {
         if (!config.redactCredentialForms
           || (error.message !== 'credential_form_visible' && error.authenticationDiagnostic !== 'credential_form_visible')) throw error;
-        return captureTextValue({}, navigationStage, { tabId: tab.id, generation,
-          mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId });
+        return readForm();
       }
     };
     navigationStage?.('credential_guard');
@@ -1480,7 +1484,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || tree.frameTree.frame.loaderId !== originalDocument.loaderId)) throw Error('stale_frame');
     if (tree.frameTree.frame.url?.startsWith('chrome-error://')) throw metadataFailure('browser_error_page');
     if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
-    await assertSecretDocumentUnmasked(tab.id, tree.frameTree.frame.loaderId);
+    const privateDocument = isSecretDocumentMasked(tab.id, tree.frameTree.frame.loaderId);
+    if (privateDocument && !config.redactCredentialForms) throw Error('manual_control_active');
     navigationStage?.('layout');
     const metrics = await command(tab.id, 'Page.getLayoutMetrics');
     const viewport = metrics.cssLayoutViewport, content = metrics.cssContentSize;
@@ -1491,9 +1496,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (expectedDocumentUrl && committedBrowserFrameUrl(tree.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
-      // Some providers echo a submitted credential on the next form. Give
-      // its isolated reader the known copies to remove before serialization.
-      privateValues: [...(secretDocumentMasks.get(tab.id)?.values ?? [])] }, { frameId: 0 });
+      // Redact the complete document when it contains a protected input.
+      // Keep stripping known copies after navigation as sites may echo them.
+      privateDocument, privateValues: [...(secretDocumentMasks.get(tab.id)?.values ?? [])] }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
     if (observation?.error === 'credential_form_visible') throw credentialFormRefusal();
@@ -1512,7 +1517,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (credentialContentOmitted === true) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId, at: Date.now(), width, height, cssWidth: width, cssHeight: height,
-      credentialContentOmitted };
+      credentialContentOmitted, privateDocument };
     const reference = credentialContentOmitted ? undefined : documentReference(after.frameTree.frame.url);
     return { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
       scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
@@ -1820,10 +1825,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return { state: 'error', reason: 'manual_control_active', authenticationDiagnostic };
       }
     }
-    if (op === 'click' && followingSecretClick?.observation.frameId === args.frameId) {
+    const originalFillFrame = followingSecretClick?.observation;
+    const followingFrame = originalFillFrame?.frameId === args.frameId ? originalFillFrame
+      : frame?.privateDocument && frame.frameId === args.frameId ? frame : undefined;
+    if (op === 'click' && followingSecretClick && followingFrame) {
       const binding = followingSecretClick, original = binding.observation;
-      // Spend before inspecting the hit or dispatching anything. A lost
-      // response, changed button or stale frame cannot authorize another click.
+      // Reading the form again refreshes its coordinates within the same
+      // document. Both frames use the single permission earned by the fill.
+      // Spend it before the native hit check or dispatch.
+      if (followingFrame.tabId !== original.tabId || followingFrame.generation !== original.generation
+        || followingFrame.loaderId !== original.loaderId) throw Error('stale_frame');
       followingSecretClick = undefined;
       await waitForAgentDispatch(signal);
       const tab = await selected();
@@ -1834,10 +1845,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         || frameTree?.frame?.id !== binding.frameId || frameTree?.frame?.loaderId !== binding.loaderId
         || committedBrowserFrameUrl(frameTree.frame) !== binding.url || !isSecretDocumentMasked(tab.id, binding.loaderId)
         || (original.passwordPoint ? args.x !== original.passwordPoint.x || args.y !== original.passwordPoint.y
-          : !Number.isInteger(args.x) || args.x < 0 || args.x >= original.width
-          || !Number.isInteger(args.y) || args.y < 0 || args.y >= original.height)) throw Error('stale_frame');
-      const x = original.passwordPoint ? args.x : args.x * original.cssWidth / original.width;
-      const y = original.passwordPoint ? args.y : args.y * original.cssHeight / original.height;
+          : !Number.isInteger(args.x) || args.x < 0 || args.x >= followingFrame.width
+          || !Number.isInteger(args.y) || args.y < 0 || args.y >= followingFrame.height)) throw Error('stale_frame');
+      const x = original.passwordPoint ? args.x : args.x * followingFrame.cssWidth / followingFrame.width;
+      const y = original.passwordPoint ? args.y : args.y * followingFrame.cssHeight / followingFrame.height;
       const hit = await command(tab.id, 'Runtime.evaluate', {
         contextId: binding.contextId, returnByValue: true,
         expression: `globalThis.__trelioSecretBrowserCheckFollowingClick?.(${x},${y})`,
@@ -1857,7 +1868,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await pause(500);
       try {
         const observation = await captureDefault(navigationStage);
-        if (observation.state !== 'manual_input_required' || observation.reason !== 'manual_control_active') return observation;
+        if (observation.state !== 'manual_input_required' || observation.reason !== 'manual_control_active') {
+          // A same-document username transition may still mount the exact
+          // protected password continuation after the first redacted read.
+          return observation.credentialContentOmitted && !original.passwordPoint
+            ? await waitForProtectedPasswordReceipt() ?? observation
+            : observation;
+        }
       } catch (error) {
         if (error.message !== 'manual_control_active') throw error;
       }

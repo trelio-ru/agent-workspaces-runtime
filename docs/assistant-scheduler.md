@@ -4666,16 +4666,16 @@ requires one form submission, a settled native grant receipt, accepted
 Workspace read-back and the next daily schedule. It needs no published
 package, production task or account.
 
-The worker masks the document before any setter can receive values. A lost
-response and same-document navigation retain that mask for text, image and
-native dialog observations. With a positive field-only result, a single
-explicit click may use the previous frame and the originally observed live
-native button. Its 60-second input window starts when the worker successfully
-releases the field-only fill and cannot outlive the browser lease. The capture
-and checkout keep their original limits. The worker checks the original tab,
-document and button again and spends this continuation before input. It returns
-the next independently guarded observation when the browser navigates. A
-successful fill or click still needs an independent authentication read-back.
+The worker protects the document before the field setter can receive values.
+A lost response and same-document navigation retain that protection. The shared
+form reader can still show controls as redacted text on the same document. It
+keeps pixels, known value copies, URLs and native dialog replies protected.
+A positive field-only result permits one explicit click on the native button
+using the original frame or a fresh redacted observation of the same document.
+Its 60-second window starts when the worker successfully releases the fill
+and ends at the earlier browser deadline. The worker checks the original tab,
+document and button and spends the permission before dispatch. A successful
+fill or click still needs an independent authentication read-back.
 The next form can expose its controls through the ordinary reader. Values
 already delivered in the same tab are also removed from rendered copies
 before the result leaves the browser. If the worker cannot obtain an

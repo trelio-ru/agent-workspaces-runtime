@@ -44,6 +44,11 @@ publication tooling также остаются вне этого публичн
   the format from bytes when the site supplies no usable extension. See
   [original attachments](docs/visual-browser.md#входящие-вложения).
 
+- After a protected fill, the shared form reader still returns redacted text
+  and current controls from the same document. Keep pixels and rendered value
+  copies private. A fresh observation can supply coordinates for the original
+  one-use submit, which checks the same form and native button. Preserve the
+  attempt on lost replies. See [visual browser](docs/visual-browser.md#текстовый-режим).
 - Path-bound protected password forms may enable their own submit on input.
   Recheck the same button and POST destination while filling. Require native
   enablement before clicking, and keep the original attempt fence if it never

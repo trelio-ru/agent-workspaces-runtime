@@ -123,7 +123,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
-    const masked = new Set();
+    // The worker can mark an existing document after protected input even
+    // when it contains only an ordinary username field or a changed form.
+    let protectedContent = message.privateDocument === true;
+    if (protectedContent && (!redactCredentialForms || message.checks)) return respond({ error: 'credential_form_visible' });
     const privateValues = new Set((message.privateValues ?? []).map(value => compact(normalize(value))).filter(Boolean));
     for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
       if (hidden(field)) continue;
@@ -132,14 +135,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (!redactCredentialForms || message.checks) return respond({ error: 'credential_form_visible' });
       // Redact the value, not its form. The same renderer keeps visible field
       // labels, help text and action controls available for normal review.
-      masked.add(field);
+      protectedContent = true;
       const value = compact(normalize(field.value));
       if (value) privateValues.add(value);
     }
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
     let lines = [];
     const needle = query.toLocaleLowerCase(), omittedValues = [...privateValues];
-    let visited = 0, characters = 0, scanLimited = masked.size !== 0;
+    let visited = 0, characters = 0, scanLimited = protectedContent;
     const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
     for (let node; (node = walker.nextNode());) {
       if (++visited > 20_000 || characters >= 100_000) { scanLimited = true; break; }
@@ -237,7 +240,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
       const observedLabel = element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
-        || (!field && !labelControl && (semanticControls && !masked.size ? visibleControlText(element) : element.innerText))
+        || (!field && !labelControl && (semanticControls && !protectedContent ? visibleControlText(element) : element.innerText))
         || element.getAttribute('title') || '';
       // Check before truncation, so a long mirrored value cannot reappear
       // as the part that happened to fit in the rendered label.
@@ -281,7 +284,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // draft descendants, follow the link, resolve a redirect or read headers.
       // The SAME reviewed URL function is injected with this fixed observer
       // and reused by the outer validator; page/model input cannot replace it.
-      if (includeLinkTargets && !masked.size && role === 'link' && !privateText(element)) {
+      if (includeLinkTargets && !protectedContent && role === 'link' && !privateText(element)) {
         const url = linkUrl(element.href);
         if (url) {
           const bytes = new TextEncoder().encode(JSON.stringify({ url })).length;
@@ -293,10 +296,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         }
       }
       controls.push(control);
-      if (standaloneBrowser && !masked.size && role === 'select') selects.push([control, element]);
+      if (standaloneBrowser && !protectedContent && role === 'select') selects.push([control, element]);
     }
-    const observation = { title: masked.size ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
-      ...(masked.size ? { credentialContentOmitted: true } : {}),
+    const observation = { title: protectedContent ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
+      ...(protectedContent ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + 40 ? controlOffset + 40 : null, controlStats } : {}),
       ...(message.checks ? { fieldChecks: [...checkedFields].map(([id, value]) => ({ id,
         state: value.count > 1 ? 'ambiguous' : value.count === 0 ? 'missing' : value.matches ? 'matches' : 'different' })) } : {}),
