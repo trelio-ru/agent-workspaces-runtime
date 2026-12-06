@@ -3258,7 +3258,8 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
         try{activation=validateAssistantActivationAuthorization(value.activation);}catch{fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');}
         if(activation.assistantUserId!==assistantId)fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
       }
-      return { assistantId, deviceId,...(activation?{activation}:{}) };
+      return { assistantId, deviceId,...(activation?{activation}:{}),
+        ...(value.independentTaskPasses===true?{independentTaskPasses:true}:{}) };
     },
     async companies(signal) {
       const value = await call('companies', undefined, signal);

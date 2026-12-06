@@ -90,6 +90,21 @@ reporting an interrupted status is insufficient evidence of writer release.
 
 ### New work with a retained external effect
 
+Current servers advertise `independentTaskPasses` in the existing authenticated
+heartbeat. Once the device verifies the former writer's retirement and releases
+its local signer, the normal queue can select the same task's next delivery.
+After reading the original business receipt, the dispatcher can retire an
+expired ordinary writer under the existing exclusive native claim without
+classifying its past tool history. A reserved continuation keeps its own path.
+Scheduled work and a new wake use the original chat, current task binding and
+ordinary tools. The stopped delivery keeps its original events, receipts and
+unconfirmed effects. A scheduled outcome advances its clock through the normal
+completion, and an event-driven outcome leaves the clock in place. The operation
+that attempted an external write owns its read-back and replay policy.
+
+The following restricted successors describe compatibility with older servers
+and work already admitted under those profiles.
+
 After native retirement and release of the previous writer, an overdue task or an
 authenticated owner-answer notification may start a new pass in its original
 chat. The device and server check the same task, device, binding generation,

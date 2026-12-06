@@ -113,6 +113,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     } catch(error) { database.exec('ROLLBACK'); throw error; }
   };
   let active = null, polling = false, nextDiscoveryAt = 0, externalInventoryComplete=false;
+  let independentTaskPasses = false;
   // This map contains only the current invocation's native structural refs.
   // Persistent positions/events use the SAME inbox as Trelio. A failed source
   // inventory never becomes authoritative absence or permits stale polling.
@@ -536,7 +537,9 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     try {
       lease();
       if(nextDiscoveryAt<=now()) {
-        await client.heartbeat(signal); const companies=await client.companies(signal); lease();
+        const heartbeat=await client.heartbeat(signal);
+        const companies=await client.companies(signal); lease();
+        independentTaskPasses=heartbeat?.independentTaskPasses===true;
         const sources=companies.map(company=>sourceFor(identity,company));
         // Only a successful authoritative company inventory permits revocation
         // reconciliation. A timeout/denial is never interpreted as empty.
@@ -2196,11 +2199,10 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
     const stoppedContinuation=continued?{deliveryId:continued.reviewId,turnId:result.turnId,
       status:result.state==='uncertain'?'interrupted':result.state}:null;
     const scope={...saved,leaseRevision:live.leaseRevision,clientRequestId:randomUUID()};
-    if((await client.readTaskWriterRetirement(scope,signal))?.state!=='eligible')return false;
     const cwd=await workspaceForTask(scopeFor(job.scope,job.taskId));
     lease();signal.throwIfAborted();
     const response=await native.withWriter(threadId,cwd,async writerSignal=>{
-      await verifyCurrentWriterRetirement(job,saved,scope,continued,writerSignal);
+      if(!await verifyCurrentWriterRetirement(job,saved,scope,continued,writerSignal))return null;
       // Hold the exclusive native writer through the server CAS. If either
       // the process or HTTP is lost after this point, reopen by exact read.
       inbox.startTaskWriterRetirement(job.deliveryId,scope);
@@ -2212,9 +2214,11 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
   const verifyCurrentWriterRetirement = async (job,saved,scope,continued,signal) => {
     const read=await client.readTaskWriterRetirement(scope,signal);
     lease();signal.throwIfAborted();
-    if(read?.state!=='eligible'||!isDeepStrictEqual(await passHost.readActivePass(),saved)
+    if(read?.state!=='eligible')return false;
+    if(!isDeepStrictEqual(await passHost.readActivePass(),saved)
       ||!isDeepStrictEqual(inbox.readPassContinuation(job.deliveryId),continued))fail('ASSISTANT_COORDINATOR_HOST_REVIEW_REQUIRED');
     lease();signal.throwIfAborted();
+    return true;
   };
   const releaseRetiredInspection = async (job,pass,signal) => {
     const recorded=inbox.readRetiredTaskWriter(job.deliveryId);
@@ -2717,6 +2721,11 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         return false;
       }
     }
+    // A compatible server admits ordinary work after this writer is closed.
+    // Use the existing exclusive writer and expired lease to release it.
+    // The full old turn is unnecessary when no continuation was reserved.
+    if(independentTaskPasses&&!continued&&saved&&!saved.retiredReconcile
+      &&await retireInterruptedWriter(job,saved,threadId,signal))return false;
     const marker=continued?(continued.started?continued.reviewId:continued.terminalMarkerId):job.deliveryId;
     let observedDraftScope,observedRecoveryContext;
     const readRecoveryDraft=async (kind,legacy,pass,live)=>{
@@ -3459,9 +3468,13 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       // Readiness includes the dedicated assistant MCP/plugin admission. A
       // working executable or human OAuth alone cannot enable business work.
       if(await native.ready(identity,signal)!==true) fail('ASSISTANT_COORDINATOR_SETUP_REQUIRED');
+      // Use the heartbeat from the existing discovery. Pre-upgrade servers
+      // still require a restricted successor for a released task writer.
+      const independent = independentTaskPasses;
       const claim = async input => {
         const before=blockedCompanies.size;
-        try { return await inbox.claimDelivery({...input,excludeCompanyIds:[...blockedCompanies],authorize:value=>authorize(value,signal)}); }
+        try { return await inbox.claimDelivery({...input,independentTaskPasses:independent,
+          excludeCompanyIds:[...blockedCompanies],authorize:value=>authorize(value,signal)}); }
         catch(error) {
           // A policy-blocked first candidate must not starve another company.
           // No delivery was allocated, events acknowledged or schedule changed.
@@ -3484,14 +3497,18 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(job===null) break;
       }
       for(let attempt=0;attempt<=256;attempt++) {
-        const due=schedule.nextDue([...blockedCompanies],inbox.tasksAwaitingRetiredSlot());
+        const due=schedule.nextDue([...blockedCompanies],independent?[]:inbox.tasksAwaitingRetiredSlot());
         if(!due) break;
         const job=await claim({scheduledTask:{scope:due.source,taskId:due.taskId}});
         if(job) return perform(job,signal);
         if(job===null) break;
       }
-      return await takeRetiredAnswer(signal)??await settleEmptyReconciliation(signal)??await resolveRetiredAcceptedTask(signal)
-        ??await reconcileRetiredTask(signal)??await inspectRetiredTask(signal)
+      // Holds from already-started recovery remain in reconcile() above. New
+      // work on a released binding needs no historical restricted model turn.
+      const legacyRecovery = independent ? null
+        : await takeRetiredAnswer(signal)??await settleEmptyReconciliation(signal)??await resolveRetiredAcceptedTask(signal)
+          ??await reconcileRetiredTask(signal)??await inspectRetiredTask(signal);
+      return legacyRecovery
         ??(pendingReply?{state:'blocked',kind:'prepared_owner_reply'}:null);
     })();
     try { return await active; } catch(error) { throw safeError(error); } finally { active=null; }

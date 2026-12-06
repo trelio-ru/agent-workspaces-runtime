@@ -75,6 +75,11 @@ publication tooling также остаются вне этого публичн
 - Human encrypted-device setup follows [browser self-enrollment](docs/agent-workspace-runtime.md#self-device-enrollment): personal phrases stay in Trelio, own-device confirmation and bounded readiness reads; managed/existing-only profiles never open that flow.
 
 - Очередь цифрового ассистента – [контракт](docs/assistant-inbox.md).
+  После подтверждённого освобождения исполнителя новый проход той же задачи
+  использует обычные инструменты. Heartbeat сообщает совместимость сервера.
+  Исходные события и квитанции остаются в старой доставке. Допуск операции
+  и проверка её результата принадлежат обычному исполнителю этой операции.
+  [Запуск после остановки](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
   The carry of a stopped owner answer cannot settle unknown external effects.
   Release its calendar fence only after complete native read-only evidence and
   the exact accepted successor receipt. Settlement does not require the

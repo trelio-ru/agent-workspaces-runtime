@@ -2525,7 +2525,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
      * task-start approval. Local rows and this callback's return grant no rights.
      * No DB lock is held during I/O; revisions are rechecked after the callback.
      */
-    async claimDelivery({ authorize, scheduledTask = null, provisionTask = null, excludeCompanyIds = [] }) {
+    async claimDelivery({ authorize, scheduledTask = null, provisionTask = null, excludeCompanyIds = [], independentTaskPasses = false }) {
       if (typeof authorize !== 'function') inputError();
       if (!Array.isArray(excludeCompanyIds) || excludeCompanyIds.length > 256) inputError();
       const excluded = [...new Set(excludeCompanyIds.map(uuid))];
@@ -2546,20 +2546,21 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         // An uncertain original stays device-wide until the native server
         // retired its writer and the host released the protected active slot.
         if (hasActiveDelivery()) return null;
-        if (scheduled&&isTaskWriterRetired(scheduled.taskId))return null;
+        if (scheduled&&!independentTaskPasses&&isTaskWriterRetired(scheduled.taskId))return null;
         if (scheduled) return get(`SELECT t.source_key,t.task_id,t.revision,s.scope_json,s.revision AS source_revision FROM assistant_inbox_tasks t
           JOIN assistant_inbox_sources s ON s.source_key=t.source_key
           WHERE t.source_key=? AND t.task_id=? AND t.state='accepted' AND s.state='active'${exclusion}`, scheduled.scope.key, scheduled.taskId,...excluded);
-        // A confirmed calendar successor releases ordinary work on the task.
-        // Events attached to the original attempt stay with that attempt.
+        // A released writer no longer owns ordinary work on this task.
+        // An older server still requires a restricted calendar successor.
+        // In both cases each original event stays with its original attempt.
         return get(`SELECT t.source_key,e.task_id,t.revision,s.scope_json,s.revision AS source_revision FROM assistant_inbox_events e
           JOIN assistant_inbox_sources es ON es.source_key=e.source_key
           JOIN assistant_inbox_sources s ON s.source_key=coalesce(e.dispatch_source_key,e.source_key)
           JOIN assistant_inbox_tasks t ON t.source_key=s.source_key AND t.task_id=e.task_id
           WHERE e.processed=0 AND e.dispatched=0 AND (e.wake=1 OR e.dispatch_source_key IS NOT NULL AND e.provider_wake=1)
           AND es.state='active' AND s.state='active' AND t.state='accepted'
-          AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w JOIN assistant_inbox_deliveries d
-            ON d.delivery_id=w.delivery_id WHERE d.task_id=t.task_id AND ${retirementBlocksOrdinaryWork})
+          ${independentTaskPasses?'':`AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w JOIN assistant_inbox_deliveries d
+            ON d.delivery_id=w.delivery_id WHERE d.task_id=t.task_id AND ${retirementBlocksOrdinaryWork})`}
           AND ${eventWithoutRetiredDelivery}${exclusion} ORDER BY e.rowid LIMIT 1`,...excluded);
       });
       if (!candidate) return null;
@@ -2569,7 +2570,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         if (activeSource(scope).revision !== candidate.source_revision) fail('ASSISTANT_INBOX_CONFLICT');
         const task = get('SELECT * FROM assistant_inbox_tasks WHERE source_key=? AND task_id=?', scope.key, candidate.task_id);
         if (task?.state !== 'accepted' || task.revision !== candidate.revision) fail('ASSISTANT_INBOX_CONFLICT');
-        if (hasActiveDelivery()||isTaskWriterRetired(task.task_id)) return null;
+        if (hasActiveDelivery()||!independentTaskPasses&&isTaskWriterRetired(task.task_id)) return null;
         const events = provisionTask ? [] : all(`SELECT e.event_key,e.event_id,e.event_revision,e.wake,e.owner_question_id,
           e.conversation_key,e.route_id,e.route_source_revision,s.scope_json AS event_scope_json
           FROM assistant_inbox_events e JOIN assistant_inbox_sources s ON s.source_key=e.source_key

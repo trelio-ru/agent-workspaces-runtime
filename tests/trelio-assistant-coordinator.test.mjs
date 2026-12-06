@@ -106,6 +106,99 @@ test('a queued assignment runs one task turn with the current begin result',asyn
   assert.equal(f.activePass(),null);
 });
 
+test('a released writer preserves old events while the same chat runs ordinary early and scheduled work',async t=>{
+  const f=fixture(t);
+  f.options.client.heartbeat=async()=>({...f.identity,independentTaskPasses:true});
+  await f.coordinator.pollOnce();
+  await f.coordinator.workOnce();
+  // Prime its normal schedule, then let an unrelated older notice become
+  // part of the interrupted scheduled delivery.
+  f.events.push({id:randomUUID(),revision:'start',taskId:f.taskId,wake:true});
+  await f.coordinator.pollOnce();
+  await f.coordinator.workOnce();
+  const plan=f.coordinator.status()[0];
+  const oldNotice=randomUUID();
+  f.events.push({id:oldNotice,revision:'old',taskId:f.taskId,wake:false});
+  f.advance(300_000);
+  await f.coordinator.pollOnce();
+  f.advance(plan.nextRunAt-f.options.now());
+  f.failNative(true);
+  await assert.rejects(f.coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
+  const previous=f.activePass(),pass=f.passes.get(previous.deliveryId);
+  const {schemaVersion,...scope}=previous;
+  const retirement={...scope,schemaVersion,state:'retired',leaseRevision:pass.leaseRevision,receiptId:randomUUID()};
+  f.advance(21*60_000);
+  Object.assign(pass,{state:'review_required',workMode:'task'});
+  const inbox=createAssistantInbox({database:f.database,now:f.options.now});
+  const readNotice=()=>f.database.prepare(`SELECT e.processed,de.delivery_id FROM assistant_inbox_events e
+    LEFT JOIN assistant_inbox_delivery_events de ON de.event_key=e.event_key WHERE e.event_id=?`).all(oldNotice);
+  assert.deepEqual(readNotice().map(row=>({...row})),[{processed:0,delivery_id:previous.deliveryId}]);
+  // An expired lease alone cannot run another writer. The coordinator must
+  // obtain the native writer and record the confirmed release first.
+  assert.equal(await inbox.claimDelivery({scheduledTask:{scope:plan.source,taskId:f.taskId},independentTaskPasses:true,
+    authorize:async()=>assert.fail('the old local writer has not been released')}),null);
+  const history=inbox.readDelivery(previous.deliveryId);
+  const read=f.options.native.readDelivery,begin=f.options.client.beginTaskPass;
+  const readOutcome=f.options.client.readBusinessOutcome;
+  f.options.client.readBusinessOutcome=async input=>input.deliveryId===previous.deliveryId
+    ?{schemaVersion:1,state:'pending'}:readOutcome(input);
+  f.options.client.readTaskWriterRetirement=async()=>({state:'eligible'});
+  let writerHeld=false,retirements=0;
+  f.options.native.withWriter=async(thread,cwd,action,{signal})=>{
+    assert.equal(thread,plan.threadId);
+    assert.equal(cwd,process.cwd());
+    writerHeld=true;
+    try{return await action(signal);}finally{writerHeld=false;}
+  };
+  f.options.client.retireTaskWriter=async({passId,deliveryId})=>{
+    assert.equal(writerHeld,true);
+    assert.equal(passId,previous.passId);
+    assert.equal(deliveryId,previous.deliveryId);
+    retirements++;
+    pass.state='closed';
+    return {state:'retired',receipt:retirement};
+  };
+  f.options.passHost.releaseRetiredTaskPass=f.options.passHost.releasePass;
+  f.options.native.readDelivery=async(thread,id,options)=>{
+    assert.notEqual(id,previous.deliveryId,'independent work needs no scan of the old turn');
+    return read(thread,id,options);
+  };
+  const started=[];
+  f.options.client.beginTaskPass=async input=>{
+    assert.equal(input.threadId,plan.threadId);
+    assert.notEqual(input.deliveryId,previous.deliveryId);
+    assert.equal(input.retiredAnswer,undefined);
+    assert.equal(input.retiredScheduled,undefined);
+    assert.equal(input.retiredReconcile,undefined);
+    started.push(input.deliveryId);
+    return begin(input);
+  };
+  f.options.native.recover=()=>assert.fail('a new delivery uses the ordinary executor');
+  f.failNative(false);
+  await f.coordinator.close();
+  const restarted=createAssistantCoordinator(f.options);
+  try{
+    const newNotice=randomUUID();
+    f.events.push({id:newNotice,revision:'early',taskId:f.taskId,wake:true});
+    await restarted.pollOnce();
+    assert.equal((await restarted.workOnce()).state,'completed');
+    assert.equal(restarted.status()[0].nextRunAt,plan.nextRunAt);
+    assert.equal((await restarted.workOnce()).state,'completed');
+    assert.equal(started.length,2);
+    assert.equal(restarted.status()[0].lastCycleAt,f.options.now());
+    assert.ok(restarted.status()[0].nextRunAt>f.options.now());
+    assert.equal(f.activePass(),null);
+    assert.equal(retirements,1);
+    assert.equal(f.counts().provisions,1);
+    assert.deepEqual(inbox.readDelivery(previous.deliveryId),history);
+    assert.deepEqual(readNotice().map(row=>({...row})),[{processed:0,delivery_id:previous.deliveryId}]);
+    assert.deepEqual(inbox.readRetiredTaskWriter(previous.deliveryId),{receipt:retirement,released:true});
+    const events=f.database.prepare('SELECT event_id,processed FROM assistant_inbox_events WHERE event_id IN (?,?)')
+      .all(oldNotice,newNotice).map(row=>[row.event_id,row.processed]);
+    assert.deepEqual(new Map(events),new Map([[oldNotice,0],[newNotice,1]]));
+  }finally{await restarted.close();}
+});
+
 // This is journal/coordinator coverage, not the native HTTP system stand. It
 // deliberately keeps the positive old send and the cancelled no-send child in
 // one real SQLite history, then restarts the coordinator over that SAME file.
@@ -1139,7 +1232,10 @@ test(`retirement lost its HTTP reply and only the original device receipt can re
   f.options.client.readTaskWriterRetirement=async input=>{
     reads++;
     if(retained)assert.deepEqual(input,retained);
-    else retained=structuredClone(input);
+    else {
+      assert.equal(writer,true);
+      retained=structuredClone(input);
+    }
     return receipt?{state:'retired',receipt}:{state:'eligible'};
   };
   f.options.client.retireTaskWriter=async input=>{
@@ -1171,7 +1267,7 @@ test(`retirement lost its HTTP reply and only the original device receipt can re
   }});
   let host=await openHost();
   await assert.rejects(host.coordinator.workOnce(),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE'});
-  assert.equal(attempts,1);assert.equal(reads,2);assert.deepEqual(f.activePass(),saved);
+  assert.equal(attempts,1);assert.equal(reads,1);assert.deepEqual(f.activePass(),saved);
   const before=f.counts();
   f.options.native.readDelivery=async()=>assert.fail('an attempted retirement only reads its exact HTTP receipt');
   await host.close();host=await openHost();
