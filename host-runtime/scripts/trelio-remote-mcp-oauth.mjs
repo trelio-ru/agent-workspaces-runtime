@@ -22,6 +22,12 @@ const CALLBACK_TIMEOUT_MS = 10 * 60 * 1_000;
 // routes. Keep the pinned https transport, including its DNS and redirect checks.
 export const REMOTE_MCP_NODE_USER_AGENT = "node";
 
+// This public HTTPS URL is the OAuth client_id. The authorization server
+// fetches the JSON from it, so it must match the published document exactly
+// and stay stable across host releases and refreshes.
+export const REMOTE_MCP_CLIENT_METADATA_ID =
+  "https://cdn.jsdelivr.net/gh/trelio-ru/agent-workspaces-runtime@main/docs/remote-mcp-client-metadata.json";
+
 // The native connection and the OAuth engine share this inventory so a client
 // cannot reach the browser with a profile the engine does not recognize.
 export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
@@ -272,9 +278,10 @@ const readProtectedResourceIssuer = async (resource, readMetadata, previousIssue
 };
 
 export const discoverRemoteMcpOAuth = async (config, {
-  resourceDiscovery = false, previousResourceIssuer = null, ...options
+  resourceDiscovery = false, previousResourceIssuer = null, previousClientId = null, ...options
 } = {}) => {
   const usesStaticClient = config.authentication?.clientRegistration === "static";
+  const resumingMetadataClient = !usesStaticClient && previousClientId === REMOTE_MCP_CLIENT_METADATA_ID;
   const readMetadata = (url) => readRemoteMcpOAuthMetadata(url, {
     ...options,
     identifyNodeClient: usesStaticClient,
@@ -304,7 +311,7 @@ export const discoverRemoteMcpOAuth = async (config, {
   if (!metadata) throw legacyRefusal;
   const origin = baseOrigin(issuer);
   if (metadata.statusCode === 404) {
-    if (usesStaticClient || resource) {
+    if (usesStaticClient || resumingMetadataClient || resource) {
       throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth server не опубликовал метаданные.");
     }
     // The pinned protocol explicitly defines these fallback paths. A timeout,
@@ -317,12 +324,19 @@ export const discoverRemoteMcpOAuth = async (config, {
     };
   }
   const value = metadata.body;
-  if (value?.issuer !== issuer || (!usesStaticClient && !value.registration_endpoint)) {
+  // Keep the existing registration path for releases whose provider offers
+  // DCR. Otherwise a third-party issuer can opt into the host's public
+  // metadata client. Refresh keeps the original client even if DCR is added.
+  const usesMetadataClient = resumingMetadataClient
+    || (!usesStaticClient && resourceDiscovery && previousClientId === null
+      && !value?.registration_endpoint && value?.client_id_metadata_document_supported === true);
+  if (value?.issuer !== issuer || (!usesStaticClient && !usesMetadataClient && !value.registration_endpoint)) {
     throw fail("REMOTE_MCP_OAUTH_METADATA_INVALID", "OAuth issuer или registration endpoint не прошёл проверку.");
   }
   if (
-    Array.isArray(value.code_challenge_methods_supported)
-    && !value.code_challenge_methods_supported.includes("S256")
+    (usesMetadataClient && previousClientId === null && !Array.isArray(value.code_challenge_methods_supported))
+    || (Array.isArray(value.code_challenge_methods_supported)
+      && !value.code_challenge_methods_supported.includes("S256"))
   ) {
     throw fail("REMOTE_MCP_OAUTH_PKCE_UNSUPPORTED", "OAuth server не объявил PKCE S256.");
   }
@@ -338,7 +352,9 @@ export const discoverRemoteMcpOAuth = async (config, {
     tokenEndpoint: sameOriginUrl(value.token_endpoint, origin),
     // A published public client is bound to this issuer. Never use a provider's
     // registration endpoint for that client, even when the provider offers DCR.
-    registrationEndpoint: usesStaticClient ? null : sameOriginUrl(value.registration_endpoint, origin),
+    registrationEndpoint: usesStaticClient || usesMetadataClient
+      ? null : sameOriginUrl(value.registration_endpoint, origin),
+    ...(usesMetadataClient ? { metadataClientId: REMOTE_MCP_CLIENT_METADATA_ID } : {}),
   };
 };
 
@@ -484,7 +500,7 @@ export const connectRemoteMcpOAuth = async (
   const expiresAt = Date.now() + CALLBACK_TIMEOUT_MS;
   const usesStaticClient = config.authentication.clientRegistration === "static";
   // The native Trelio shortcut remains a separate host-owned profile. The
-  // external client ID comes exclusively from the validated provider release.
+  // external preregistered client ID comes from the validated provider release.
   if (publicClientId !== null && (usesStaticClient || !Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).includes(publicClientId)
     || config.endpoint !== TRELIO_NATIVE_OAUTH_RESOURCE || resource !== TRELIO_NATIVE_OAUTH_RESOURCE)) {
     throw fail("REMOTE_MCP_OAUTH_PROFILE_INVALID", "Недопустимый public OAuth profile.");
@@ -496,8 +512,9 @@ export const connectRemoteMcpOAuth = async (
   const scopes = config.authentication.scopes.join(" ");
   const fixedClientId = usesStaticClient
     ? config.authentication.clientId
-    : publicClientId;
-  const oauthResource = metadata.resource ?? (usesStaticClient ? config.endpoint : resource);
+    : publicClientId ?? metadata.metadataClientId ?? null;
+  const oauthResource = metadata.resource ?? (usesStaticClient || metadata.metadataClientId
+    ? config.endpoint : resource);
   let clientId = fixedClientId;
   const { code, redirectUri } = await waitForOAuthCallback({
     issuer: metadata.issuer,
@@ -587,6 +604,7 @@ export const refreshRemoteMcpOAuth = async (
   }
   const metadata = await discoverRemoteMcpOAuth(config, {
     resolveEndpoint, httpJson, signal,
+    previousClientId: session.clientId,
     previousResourceIssuer: session.resource === config.endpoint ? session.issuer : null,
   });
   if (metadata.issuer !== session.issuer) {
@@ -599,7 +617,7 @@ export const refreshRemoteMcpOAuth = async (
       grant_type: "refresh_token",
       client_id: session.clientId,
       refresh_token: session.refreshToken,
-      ...(metadata.resource || usesStaticClient ? { resource: config.endpoint } : {}),
+      ...(metadata.resource || usesStaticClient || metadata.metadataClientId ? { resource: config.endpoint } : {}),
     }).toString(),
     signal,
   }, { resolveEndpoint, identifyNodeClient: usesStaticClient });

@@ -249,12 +249,22 @@ OAuth issuer может быть на отдельном HTTPS origin. Адре�
 и обмена кодов принадлежат найденному issuer. Для native OAuth Трелио действует
 фиксированный issuer.
 
+Если issuer стороннего MCP объявляет `client_id_metadata_document_supported: true`
+и не публикует endpoint регистрации, host использует публичный
+[Client ID Metadata Document Трелио](https://cdn.jsdelivr.net/gh/trelio-ru/agent-workspaces-runtime@main/docs/remote-mcp-client-metadata.json).
+HTTPS URL документа служит постоянным `client_id`. Декларация навыка сохраняет
+`clientRegistration: "dynamic"`, а scopes по-прежнему берутся из выпуска навыка.
+Оригинальный URL документа нужно сохранять для действующих OAuth-сессий.
+В документе указан IPv4 loopback callback. Порт для каждого входа назначает
+операционная система по [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3).
+
 Host использует локальный loopback callback и системное защищённое хранилище.
 Для OAuth по метаданным ресурса host привязывает `resource` к точному MCP
 endpoint при входе, обмене и refresh. Refresh использует того же issuer, пока
 его объявляет ресурс. Та же привязка `resource` действует для фиксированного
-клиента. Fixed client ID входит в fingerprint декларации. Host требует для
-него опубликованные PKCE S256 и public client auth method `none`.
+клиента и для Client ID Metadata Documents. Fixed client ID входит в fingerprint
+декларации. Host требует для него опубликованные PKCE S256 и public client auth
+method `none`.
 Bundled `trelio-remote-skills` host:
 
 - повторяет live resolve перед каждым действием;

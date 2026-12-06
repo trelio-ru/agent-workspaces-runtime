@@ -2364,6 +2364,10 @@ Exact legacy template bytes для распознавания при мигра�
   Keep the original MCP resource and discovered issuer bound through login
   and refresh, using the existing public HTTPS transport. Native Trelio OAuth
   keeps its fixed issuer.
+  A third-party issuer advertising Client ID Metadata Documents without DCR
+  uses the stable public Trelio document URL as client ID. Keep its exact URL,
+  IPv4 loopback callback and public-client metadata compatible with existing
+  sessions. Sign-in, exchange and refresh send the exact MCP resource.
   Remote MCP v5 проверяет доступность и роль каждой объявленной команды
   отдельно. Изменение каталога провайдера не должно блокировать другие команды.
   Отдельное подтверждение определяется `confirmationTools` (по умолчанию `[]`).

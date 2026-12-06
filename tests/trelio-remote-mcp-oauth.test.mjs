@@ -10,6 +10,7 @@ import test from "node:test";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 
 import {
+  REMOTE_MCP_CLIENT_METADATA_ID,
   RemoteMcpOAuthError,
   connectRemoteMcpOAuth,
   discoverRemoteMcpOAuth,
@@ -500,6 +501,86 @@ test("Remote MCP connects and refreshes with the separate issuer advertised for 
   await assert.rejects(refreshRemoteMcpOAuth(providerConfig, session, { httpJson }),
     { code: "REMOTE_MCP_OAUTH_ISSUER_MISMATCH" });
   assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
+});
+
+test("Remote MCP uses the published client document for OAuth without registration", async (t) => {
+  const document = JSON.parse(await readFile(
+    new URL("../docs/remote-mcp-client-metadata.json", import.meta.url), "utf8",
+  ));
+  assert.equal(document.client_id, REMOTE_MCP_CLIENT_METADATA_ID);
+  assert.equal(document.application_type, "native");
+  assert.equal(document.token_endpoint_auth_method, "none");
+  const dynamicConfig = {
+    ...config,
+    authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["catalog:read"] },
+  };
+  for (const providerIssuer of [issuer, "https://login.example.com/tenant"]) {
+    await t.test(providerIssuer === issuer ? "same origin" : "advertised issuer", async () => {
+      const { origin, pathname } = new URL(providerIssuer);
+      const metadataUrl = `${origin}/.well-known/oauth-authorization-server${pathname === "/" ? "" : pathname}`;
+      const tokenEndpoint = `${origin}/token`;
+      const metadata = {
+        issuer: providerIssuer,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: tokenEndpoint,
+        client_id_metadata_document_supported: true,
+        code_challenge_methods_supported: ["S256"],
+      };
+      let authorize;
+      const grants = [];
+      const httpJson = async (url, request) => {
+        if (url === metadataUrl) return { statusCode: 200, body: metadata };
+        if (url === `${issuer}/.well-known/oauth-authorization-server`) return { statusCode: 404 };
+        if (url === `${issuer}/.well-known/oauth-protected-resource/mcp`) return { statusCode: 200, body: {
+          resource: config.endpoint, authorization_servers: [providerIssuer],
+        } };
+        assert.equal(url, tokenEndpoint, "the only POSTs are to the issuer's token endpoint");
+        const form = new URLSearchParams(request.body);
+        assert.equal(form.get("client_id"), document.client_id);
+        assert.equal(form.get("resource"), config.endpoint);
+        assert.equal(form.has("client_secret"), false);
+        const grant = form.get("grant_type");
+        grants.push(grant);
+        if (grant === "authorization_code") {
+          assert.equal(form.get("redirect_uri"), authorize.searchParams.get("redirect_uri"));
+          assert.equal(createHash("sha256").update(form.get("code_verifier")).digest("base64url"),
+            authorize.searchParams.get("code_challenge"));
+        } else {
+          assert.equal(form.get("refresh_token"), "synthetic-refresh");
+        }
+        return { statusCode: 200, body: {
+          token_type: "Bearer", access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600,
+        } };
+      };
+      const session = await connectRemoteMcpOAuth(dynamicConfig, {
+        httpJson, resourceDiscovery: true,
+        openBrowserFn: async (url) => {
+          authorize = new URL(url);
+          assert.equal(authorize.searchParams.get("client_id"), document.client_id);
+          assert.equal(authorize.searchParams.get("resource"), config.endpoint);
+          assert.equal(authorize.searchParams.get("scope"), "catalog:read");
+          assert.equal(authorize.searchParams.get("code_challenge_method"), "S256");
+          const callback = new URL(authorize.searchParams.get("redirect_uri"));
+          assert.ok(callback.port, "the OS chose a loopback port for this attempt");
+          const advertisedCallback = new URL(callback);
+          advertisedCallback.port = "";
+          assert.deepEqual(document.redirect_uris, [advertisedCallback.href]);
+          callback.searchParams.set("state", authorize.searchParams.get("state"));
+          callback.searchParams.set("code", "synthetic-authorization-code");
+          callback.searchParams.set("iss", providerIssuer);
+          assert.equal(await requestCallback(callback), 200);
+        },
+      });
+      assert.equal(session.clientId, document.client_id);
+      assert.equal(session.issuer, providerIssuer);
+      // Adding DCR affects a new login and must not change this session's client ID.
+      metadata.registration_endpoint = `${origin}/register`;
+      const discovery = await discoverRemoteMcpOAuth(dynamicConfig, { httpJson, resourceDiscovery: true });
+      assert.equal(discovery.registrationEndpoint, metadata.registration_endpoint);
+      await refreshRemoteMcpOAuth(dynamicConfig, session, { httpJson });
+      assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
+    });
+  }
 });
 
 test("protected resource metadata for a different MCP endpoint cannot select an issuer", async () => {
