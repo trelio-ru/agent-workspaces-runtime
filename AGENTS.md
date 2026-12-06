@@ -2312,6 +2312,8 @@ Exact legacy template bytes для распознавания при мигра�
   Windows ARM visual core, extension, session and focus run as separate
   mandatory hosted jobs. The native focus fixture owns its runner desktop.
   Keep all four results in the exact release plan and retain per-job reruns.
+  Windows x64 assistant runtime and private ACL are separate required jobs
+  in both profiles. Both consume the same verified worker artifact.
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.

@@ -60,7 +60,7 @@ export const ASSISTANT_CI_TESTS = Object.freeze([
 ]);
 export const BASE_CI_JOBS = Object.freeze(['Runtime CI plan', 'Canonical main Git guard',
   'Runtime tests (ubuntu-latest)', 'Runtime tests (macos-15-intel)',
-  'Windows runtime and private ACL', 'Build native Windows private worker',
+  'Windows assistant runtime', 'Windows runtime and private ACL', 'Build native Windows private worker',
   'Native Windows private worker (arm64)']);
 // Each Windows ARM partition is required separately so a successful sibling
 // or a retained pre-split job cannot satisfy a missing execution on release.

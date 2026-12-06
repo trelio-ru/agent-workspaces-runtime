@@ -92,6 +92,7 @@ the expected SHA, including when the candidate is already integrated.
 - `Native Windows private worker (arm64)`
 - `Runtime tests (ubuntu-latest)`
 - `Runtime tests (macos-15-intel)`
+- `Windows assistant runtime`
 - `Windows runtime and private ACL`
 - Three full `Native visual browser (...)` jobs on macOS, Windows x64 and Linux
 - Four `Native visual browser (windows-11-arm, ...)` jobs: core, extension,
@@ -181,7 +182,12 @@ budgets. An independent twelve-second warm-read delay verifies that planned
 faults do not shorten later queries. The second deliberate timeout remains
 terminal without a third attempt.
 
-Windows keeps all eleven assistant suites, the shared Workspace process/finish/
+Windows x64 runs assistant transport, the composed owner-company test and the
+assistant runtime/private-storage suites on a dedicated runner. A second runner
+covers Workspace, ACL, native private worker and client compatibility. Both
+jobs are required, including for the narrow assistant profile, and consume the
+same verified worker artifact on their own exact checkouts. Each job can be
+rerun independently. Windows keeps the shared Workspace process/finish/
 directory/files boundaries, local context/policy/proof, signed hook chain,
 hash-pinned real Codex CLI → synthetic CMD MCP startup, runtime entry and plugin
 preservation. Native ACL/DPAPI/private session still execute on Node22/24 and

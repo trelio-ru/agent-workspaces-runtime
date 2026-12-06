@@ -25,12 +25,12 @@ const setup = (selected = plan()) => ({receipt: {...selected, runId: 50, runAtte
   selection: {runId: 50, runAttempt: 2, headSha, event: 'pull_request'},
   jobsPages: [{jobs: jobsFor(selected.profile), total_count: requiredRuntimeCiJobs(selected.profile).length}]});
 
-test('closed assistant code/tests plus non-runtime maintainer docs select seven real native jobs', () => {
+test('closed assistant code/tests plus non-runtime maintainer docs select eight real native jobs', () => {
   const selected = plan([modified(sourcePath), modified('tests/trelio-assistant-coordinator.test.mjs'),
     modified('AGENTS.md'), modified('README.md'), modified('docs/assistant-scheduler.md')]);
   assert.equal(selected.profile, 'assistant-orchestration');
-  assert.equal(selected.requiredJobs.length, 7);
-  for (const name of ['Windows runtime and private ACL', 'Native Windows private worker (arm64)',
+  assert.equal(selected.requiredJobs.length, 8);
+  for (const name of ['Windows assistant runtime', 'Windows runtime and private ACL', 'Native Windows private worker (arm64)',
     'Build native Windows private worker', 'Runtime tests (macos-15-intel)', 'Runtime tests (ubuntu-latest)'])
     assert.ok(selected.requiredJobs.includes(name));
   assert.equal(selected.requiredJobs.some(name => name.startsWith('Native visual browser')), false);
@@ -50,7 +50,7 @@ test('unknown/shared/native/crypto/hook/transport/CI/runtime instructions always
     'package-lock.json', 'tests/test-layout.mjs', 'unclassified-file']) {
     const selected = plan([modified(sourcePath), modified(name)]);
     assert.equal(selected.profile, 'full', name);
-    assert.equal(selected.requiredJobs.length, 14, name);
+    assert.equal(selected.requiredJobs.length, 15, name);
   }
   for (const changes of [[], [modified('AGENTS.md')], [modified('docs/assistant-scheduler.md')],
     [modified('tests/trelio-assistant-coordinator.test.mjs')]]) assert.equal(plan(changes).profile, 'full');
@@ -86,7 +86,7 @@ test('current production native-target handoff selection conservatively retains 
   assert.notEqual(before, after);
   const selected = plan([modified(entryPath)], revision => revision === baseSha ? before : after);
   assert.equal(selected.profile, 'full');
-  assert.equal(selected.requiredJobs.length, 14);
+  assert.equal(selected.requiredJobs.length, 15);
   const outside = after.replace('const config=host.configurationDirectory', 'const config=otherConfigurationDirectory');
   assert.notEqual(outside, after);
   assert.equal(plan([modified(entryPath)], revision => revision === baseSha ? before : outside).profile, 'full');
@@ -265,6 +265,19 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   assert.match(workflow, /runtime-ci-plan\.mjs verify --plan/u);
   assert.match(workflow, /runtime-ci-plan\.mjs assistant-tests/u);
   assert.match(workflow, /Run Windows hook timeout regressions\n        if: needs\.ci-plan\.outputs\.profile == 'full'/u);
+  const assistant = workflow.split('  windows-assistant:\n')[1].split('  windows-acl:\n')[0];
+  const windowsAcl = workflow.split('  windows-acl:\n')[1].split('  release-artifact:\n')[0];
+  // The split keeps both runners attached to the same exact producer. A
+  // green ACL job cannot replace the assistant tests in either gate profile.
+  for (const section of [assistant, windowsAcl]) {
+    assert.match(section, /needs: \[ci-plan, windows-private-build\]/u);
+    assert.ok(section.includes('name: ${{ needs.windows-private-build.outputs.artifact }}'));
+  }
+  for (const name of ['Run Windows assistant transport and accepted inspection regressions',
+    'Run Windows composed owner company context regressions', 'Run Windows assistant runtime and private storage regressions']) {
+    assert.ok(assistant.includes(`- name: ${name}\n`), name);
+    assert.ok(!windowsAcl.includes(`- name: ${name}\n`), name);
+  }
   for (const name of ['Run Windows assistant runtime and private storage regressions',
     'Verify signed runtime hook through the complete Windows shell chain',
     'Run Windows Codex conversation metadata tests', 'Run native Windows private process regressions',
