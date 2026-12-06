@@ -6156,15 +6156,13 @@ test("runtime CI pins Node 22 and avoids the parent test-runner IPC", async () =
   // other platforms used 22.23.2. Exact patch parity removes that mismatch.
   // Direct execution keeps each file's node:test harness in its own process
   // and avoids the parent runner's intermittent serialized IPC corruption.
-  // Generic tests, Windows tests, native build, tagged packaging and the two
-  // new diff/receipt verifier jobs all pin the same baseline. ARM64 additionally
-  // exercises the current Node release.
-  assert.equal([...workflowSource.matchAll(/node-version: 22\.23\.2/gu)].length, 7);
+  // Both Windows jobs pin the same patch as generic tests, the native
+  // build, tagged packaging and the two diff/receipt verifier jobs.
+  assert.equal([...workflowSource.matchAll(/node-version: 22\.23\.2/gu)].length, 8);
   assert.doesNotMatch(workflowSource, /node-version: 22(?:\s|$)/u);
-  const genericJobSource = workflowSource.slice(
-    workflowSource.indexOf("node-tests:"),
-    workflowSource.indexOf("windows-acl:"),
-  );
+  // Read only the generic job. Its adjacent job can change as CI is split.
+  const genericJobSource = workflowSource.match(/^  node-tests:\n([\s\S]*?)(?=^  [\w-]+:)/mu)?.[1];
+  assert.ok(genericJobSource, "generic host job is present");
   const directTests = [
     ...genericJobSource.matchAll(/node tests\/([^\s]+\.test\.mjs)/gu),
   ].map((match) => match[1]).sort();
