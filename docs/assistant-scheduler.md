@@ -4676,8 +4676,10 @@ and checkout keep their original limits. The worker checks the original tab,
 document and button again and spends this continuation before input. It returns
 the next independently guarded observation when the browser navigates. A
 successful fill or click still needs an independent authentication read-back.
-Password/OTP screens use their separate observation guard. If the guard
-refuses after the browser acknowledged the native click, the reply reports
+The next form can expose its controls through the ordinary reader. Values
+already delivered in the same tab are also removed from rendered copies
+before the result leaves the browser. If the worker cannot obtain an
+observation after the browser acknowledged the native click, the reply reports
 `protected_submit_dispatched` with no pixels or page content. This records
 only the input dispatch. It does not report sign-in success or authorize
 another click. An independent read may observe a later non-sensitive page.
@@ -4696,11 +4698,12 @@ password input or a new-password form does not qualify. The receipt returns no
 page text or pixels. Its model-facing `passwordFields` carries the complete
 fixed mapping for `steps[0].fields` in the existing Secret preparation. The
 caller still verifies the intended origin and selects the Run and Secret.
-An ordinary screenshot of a directly opened empty password form can produce
-the same receipt and use the same grant. Its observation is live for up to
-60 seconds. A form reached from the protected username click also retains
-that click's original window. A masked previous attempt still requires its
-own outcome read. A plan for an expired observation can receive
+An ordinarily opened form is available with its visible controls through
+the shared browser form reader. This applies regardless of whether a password
+or code field has a value. The observation identifies its live frame for the
+ordinary Secret grant. The special receipt above remains for a form reached
+under the mask after the protected username click and retains that click's
+original window. A plan for an expired observation can receive
 `target_url_changed` even when the form's URL has not changed.
 After a masked observation, the click response and a following screenshot
 can each spend up to five seconds checking only this same value-free form.

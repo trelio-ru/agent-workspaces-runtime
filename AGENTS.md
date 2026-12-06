@@ -779,9 +779,9 @@ publication tooling также остаются вне этого публичн
   Signed Chrome discovery не зависит от locator; field-only сохраняет вкладку.
   Private browser target принимает только origin и digest document URL в
   ordinary native fill; context и consume подтверждают отдельную capability.
-  A directly opened empty password form uses the same value-free observation and
-  approved fill as a form reached after a username step. Keep any masked
-  previous attempt tied to its own evidence.
+  Any directly opened credential form uses the ordinary rendered form reader
+  and approved fill, regardless of field values. Keep a document masked after
+  protected injection until the existing native continuation verifies the outcome.
   Managed assistant frame binding остаётся самостоятельным.
   macOS исключает процесс с неподтверждённой подписью до AX. Отказ одного
   процесса не блокирует проверенный браузер. Без проверенных процессов
@@ -903,11 +903,11 @@ publication tooling также остаются вне этого публичн
   Unreadable messages on verified pages can be dismissed. Report exact closed
   site dialog refusals without declaring manual handoff. Login and OS gates
   use their own routes.
-  Ordinary text-mode skill browsers reuse the standalone reader around a
-  password/OTP form. A capture returns partial text from the same document
-  without a PNG or action controls. Signed authentication, protected Secret
-  input, field comparisons and manual handoff keep their existing guards.
-  Refused input to a visible form yields `credential_form_visible` in MCP.
+  Ordinary browsers, text-mode skills and managed assistant sessions share
+  the value-free form reader with visible labels and controls. The presence
+  of a password/OTP field changes presentation only. Signed authentication,
+  protected Secret delivery, field comparisons and manual handoff keep their
+  existing native guards.
   Detached workers close owned windows after ten idle minutes through the SAME
   graceful save/cleanup path. Only valid working commands reset idle; status,
   wait and heartbeats never do. In-flight bounded work finishes first; manual

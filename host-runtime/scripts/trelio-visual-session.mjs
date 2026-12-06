@@ -1347,7 +1347,14 @@ export function installVisualAuthentication(definition, manualCompletion, select
             && !item.blocked.some(selector => [...document.querySelectorAll(selector)].some(visible)));
         respond(success ? { state: 'success', documentId } : { state: 'unknown' }); return;
       }
-      if (message?.kind === 'authentication-guard') { respond({ blocked: sensitive() || Boolean(definition?.steps.some(step => challenge(step))), documentId }); return; }
+      if (message?.kind === 'authentication-guard') {
+        // A visible credential field determines the capture format. Ordinary
+        // actions on an already reviewed redacted form do not read its value.
+        // A signed login recipe still owns its own active challenge.
+        const blocked = (message.formActions !== true || definition) && sensitive()
+          || Boolean(definition?.steps.some(step => challenge(step)));
+        respond({ blocked: Boolean(blocked), documentId }); return;
+      }
       if (message?.kind === 'browser-select-option' || message?.kind === 'browser-copy-selection'
         || message?.kind === 'browser-paste-selection') {
         // The worker has spent the reviewed frame. Recheck the top document
@@ -1355,7 +1362,7 @@ export function installVisualAuthentication(definition, manualCompletion, select
         // insertion. A focus/navigation change cannot redirect a pending value
         // between a separate preflight and native edit.
         if (documentId !== message.documentId || location.href !== message.url
-          || sensitive() || definition?.steps.some(step => challenge(step))) {
+          || (message.kind !== 'browser-select-option' && sensitive()) || definition?.steps.some(step => challenge(step))) {
           respond(null); return;
         }
         if (message.kind === 'browser-select-option') {

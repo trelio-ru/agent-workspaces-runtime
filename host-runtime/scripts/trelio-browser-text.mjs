@@ -104,7 +104,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         text += ' ' + node.textContent;
       }
     }
-    return clean(text, 160);
+    return text;
   };
   const visibleControlText = element => {
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
@@ -123,29 +123,20 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
-    const masked = new Set(), privateValues = new Set();
+    const masked = new Set();
+    const privateValues = new Set((message.privateValues ?? []).map(value => compact(normalize(value))).filter(Boolean));
     for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
       if (hidden(field)) continue;
       // A business comparison needs the actual eligible controls. Returning
       // "missing" from a redacted view could be mistaken for an empty form.
       if (!redactCredentialForms || message.checks) return respond({ error: 'credential_form_visible' });
-      // Protect the credential UI locally, even when it uses a bare input
-      // instead of a form. A field directly under the page root must not hide
-      // the entire document. Exact value matches outside the form are omitted
-      // before filtering/pagination, so the value never enters observation.
-      const surface = field.closest('dialog,[role="dialog"]') ?? field.form ?? field.closest('form');
-      masked.add(surface ?? field);
-      if (field.form) masked.add(field.form);
-      for (const label of field.labels ?? []) masked.add(label);
+      // Redact the value, not its form. The same renderer keeps visible field
+      // labels, help text and action controls available for normal review.
+      masked.add(field);
       const value = compact(normalize(field.value));
       if (value) privateValues.add(value);
     }
-    const maskedText = element => {
-      for (let node = element; node; node = node.parentElement) {
-        if (masked.has(node) || node.tagName === 'LABEL' && masked.has(node.control?.form)) return true;
-      }
-      return false;
-    };
+    const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
     let lines = [];
     const needle = query.toLocaleLowerCase(), omittedValues = [...privateValues];
     let visited = 0, characters = 0, scanLimited = masked.size !== 0;
@@ -153,15 +144,12 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     for (let node; (node = walker.nextNode());) {
       if (++visited > 20_000 || characters >= 100_000) { scanLimited = true; break; }
       const parent = node.parentElement;
-      if (!parent || privateText(parent) || hidden(parent) || masked.size && maskedText(parent)) continue;
+      if (!parent || privateText(parent) || hidden(parent)) continue;
       // Keep long rendered nodes pageable; cap only the total scan, not an
       // arbitrary per-node prefix that would silently lose an ad description.
       const remaining = 100_000 - characters;
       const normalized = normalize(node.textContent);
-      if (omittedValues.length) {
-        const candidate = compact(normalized);
-        if (omittedValues.some(value => candidate.includes(value))) continue;
-      }
+      if (containsPrivateValue(normalized)) continue;
       const rendered = sliceUtf16CodePoints(normalized, 0, remaining + 1);
       if (rendered.length > remaining) scanLimited = true;
       const value = sliceUtf16CodePoints(rendered, 0, remaining);
@@ -213,9 +201,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // long toolbar must not hide an already-open Download menu past item 40.
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
-    // A partial observation is text-only. Labels and titles can be sourced
-    // from the protected form through ARIA or native associations.
-    const allCandidates = includeControls && !masked.size ? [...document.querySelectorAll(selector)] : [];
+    const allCandidates = includeControls ? [...document.querySelectorAll(selector)] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
     const candidates = allCandidates.slice(0, 1200), controlNeedle = controlQuery.toLocaleLowerCase();
     let matchedControls = 0;
@@ -242,7 +228,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         && ['checkbox', 'radio'].includes(element.type) && Boolean(fieldLabel(element) || element.getAttribute('aria-label'));
       if (seenElements.has(nativeControl)) continue;
       if (hidden(element, transparentNativeControl)) { if (toggle) controlStats.hidden++; continue; }
-      if (nativeControl.disabled || element.getAttribute('aria-disabled') === 'true' || ['hidden', 'password', 'file'].includes(element.type)) { if (toggle) controlStats.disabled++; continue; }
+      if (nativeControl.disabled || element.getAttribute('aria-disabled') === 'true' || ['hidden', 'file'].includes(element.type)) { if (toggle) controlStats.disabled++; continue; }
       const r = element.getBoundingClientRect(), x = Math.round(Math.max(0, r.left) + (Math.min(innerWidth, r.right) - Math.max(0, r.left)) / 2), y = Math.round(Math.max(0, r.top) + (Math.min(innerHeight, r.bottom) - Math.max(0, r.top)) / 2);
       if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) { if (toggle) controlStats.geometry++; continue; }
       const hit = document.elementFromPoint(x, y);
@@ -250,8 +236,12 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // ARIA textboxes and plaintext-only editables are field values too.
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
-      const label = clean(element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
-        || (!field && !labelControl && (semanticControls ? visibleControlText(element) : element.innerText)) || element.getAttribute('title'), 120);
+      const observedLabel = element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
+        || (!field && !labelControl && (semanticControls && !masked.size ? visibleControlText(element) : element.innerText))
+        || element.getAttribute('title') || '';
+      // Check before truncation, so a long mirrored value cannot reappear
+      // as the part that happened to fit in the rendered label.
+      const label = containsPrivateValue(observedLabel) ? '' : clean(observedLabel, 120);
       const ariaRole = element.getAttribute('role');
       const semanticRole = semanticControls && (['combobox', 'option', 'checkbox', 'radio', 'menuitem'].includes(ariaRole) ? ariaRole
         : nativeControl.tagName === 'INPUT' && ['checkbox', 'radio'].includes(nativeControl.type) ? nativeControl.type : null);
@@ -291,7 +281,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // draft descendants, follow the link, resolve a redirect or read headers.
       // The SAME reviewed URL function is injected with this fixed observer
       // and reused by the outer validator; page/model input cannot replace it.
-      if (includeLinkTargets && role === 'link' && !privateText(element)) {
+      if (includeLinkTargets && !masked.size && role === 'link' && !privateText(element)) {
         const url = linkUrl(element.href);
         if (url) {
           const bytes = new TextEncoder().encode(JSON.stringify({ url })).length;
@@ -303,7 +293,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         }
       }
       controls.push(control);
-      if (standaloneBrowser && role === 'select') selects.push([control, element]);
+      if (standaloneBrowser && !masked.size && role === 'select') selects.push([control, element]);
     }
     const observation = { title: masked.size ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
       ...(masked.size ? { credentialContentOmitted: true } : {}),
@@ -393,7 +383,8 @@ export function validateTextResult(v) {
   if (!string(v.title, 240) || !string(v.text, 6000) || typeof v.scanLimited !== 'boolean' || (v.nextOffset !== null && (!Number.isInteger(v.nextOffset) || v.nextOffset < 1 || v.nextOffset > 106_000))) fail();
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
   if (Object.hasOwn(v, 'credentialContentOmitted') && (v.credentialContentOmitted !== true
-    || !v.scanLimited || v.title !== '' || v.controls.length || v.documentReference || v.fieldChecks)) fail();
+    || !v.scanLimited || v.title !== '' || v.documentReference || v.fieldChecks
+    || v.controls.some(control => Object.hasOwn(control ?? {}, 'url') || Object.hasOwn(control ?? {}, 'options')))) fail();
   let linkTargetBytes = 0;
   for (const c of v.controls) {
     const hasUrl = Object.hasOwn(c || {}, 'url');

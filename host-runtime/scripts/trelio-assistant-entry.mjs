@@ -1110,9 +1110,9 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     if(located&&JSON.stringify(await host.readActivePass())===JSON.stringify(pass)){
       const browserObservation={sessionId:visual.sessionId,frameId:visual.frameId,
         siteOrigin:site.origin,observedOrigin:located.targetOrigin};
-      if (visual.reason==='protected_password_ready') {
-        // Keep the existing observed form binding and its point together.
-        // The closed result has no image or page text.
+      if (visual.reason==='protected_password_ready' || visual.credentialContentOmitted===true) {
+        // Keep the observed form binding with its controls in the textual
+        // result. Codex needs both to use the ordinary protected fill.
         const metadata=JSON.parse(viewed.content[0].text);
         viewed.content[0].text=JSON.stringify({...metadata,browserObservation});
       } else viewed.structuredContent={browserObservation};

@@ -159,7 +159,7 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const opening = ready(await browser.call('navigate', { url: origin + '/password' }));
   assert.equal(opening.credentialContentOmitted, true);
   assert.match(opening.text, /Start date/u);
-  assert.deepEqual(opening.controls, []);
+  assert.ok(opening.controls.some(control => control.label === 'Start date'));
   const blocked = await browser.call('read-text', { checks: [check('date', 'Start date', ['2030-05-12'])] });
   assert.equal(blocked.reason, 'manual_control_active', 'field comparisons retain their legacy refusal');
   assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
@@ -265,8 +265,10 @@ test('both closed variants cross MCP; default image mode rejects text commands b
   const receipt = JSON.parse(visualMcpResult(parseVisualSkillOutput(JSON.stringify(redacted))).content[0].text);
   assert.equal(receipt.credentialContentOmitted, true);
   assert.equal(receipt.text, redacted.text);
-  assert.match(receipt.instruction, /text around a protected sign-in form/u);
-  for (const change of [{ controls: sample().controls }, { title: 'Private title' }, { credentialContentOmitted: false }])
+  assert.match(receipt.instruction, /includes the form and its controls/u);
+  assert.deepEqual(validateTextResult({ ...redacted, controls: sample().controls }).controls, sample().controls);
+  const link = { role: 'link', label: 'Site', x: 20, y: 30, url: 'https://example.test/' };
+  for (const change of [{ controls: [link] }, { title: 'Private title' }, { credentialContentOmitted: false }])
     assert.throws(() => validateTextResult({ ...redacted, ...change }), /VISUAL_RESULT_INVALID/);
   const escaped = { ...sample(), text: '\\'.repeat(6000), controls: Array.from({ length: 40 }, () => ({ role: 'button', label: '\\'.repeat(120), x: 20, y: 30 })) };
   assert.throws(() => visualMcpResult(escaped), /VISUAL_RESULT_INVALID/, 'the twice-serialized MCP envelope must also fit');
@@ -297,7 +299,8 @@ for (const standaloneBrowser of [true, false]) test(`${standaloneBrowser ? 'ordi
     const fieldType = request.url === '/otp' ? 'autocomplete="one-time-code"' : 'type="password"';
     const label = `<label>FIXTURE_FORM_LABEL<input ${fieldType} value="${secret}"></label>`;
     const form = request.url === '/bare' ? label
-      : `<form id="login">${label}<button>FIXTURE_FORM_BUTTON</button></form>
+      : `<form id="login">${label}<button>FIXTURE_FORM_BUTTON</button>
+        <button type="button" onclick="this.textContent='Clicked safely'">Form details</button></form>
         <label>FIXTURE_ASSOCIATED_LABEL <input form="login" type="email"></label>`;
     response.end(`<!doctype html><title>FIXTURE_FORM_TITLE</title><h1 id="result">Work is processing</h1>
       ${form}<p>${secret}</p><p><span>${secret.slice(0, 8)}</span><span>${secret.slice(8)}</span></p>
@@ -324,26 +327,32 @@ for (const standaloneBrowser of [true, false]) test(`${standaloneBrowser ? 'ordi
       for (const observation of [navigation, await browser.call('read-text'), await browser.call('screenshot')]) {
         assert.equal(observation.state, 'ready', observation.reason);
         assert.equal(observation.sessionId, navigation.sessionId);
-        assert.equal(observation.text, 'Work is processing\nOutside button');
+        assert.match(observation.text, /Work is processing\nFIXTURE_FORM_LABEL/u);
+        assert.match(observation.text, /Outside button/u);
+        assert.doesNotMatch(JSON.stringify(observation), /FIXTURE_CREDENTIAL|FIXTURE_\b|\bCREDENTIAL\b/u);
         assert.equal(observation.title, '');
         assert.equal(observation.image, undefined);
         assert.equal(observation.credentialContentOmitted, true);
-        assert.deepEqual(observation.controls, []);
+        assert.ok(observation.controls.some(control => control.role === 'textbox' && control.label === 'FIXTURE_FORM_LABEL'));
+        if (route !== '/bare') assert.ok(observation.controls.some(control => control.label === 'FIXTURE_FORM_BUTTON'));
         assert.equal(observation.scanLimited, true);
       }
     }
     const before = await browser.call('read-text');
-    const refused = await browser.call('click', { frameId: before.frameId, x: 20, y: 20 });
-    assert.equal(refused.authenticationDiagnostic ?? refused.reason, 'credential_form_visible');
+    const { x, y } = before.controls.find(control => control.label === 'Form details');
+    const clicked = await browser.call('click', { frameId: before.frameId, x, y });
+    assert.equal(clicked.state, 'ready', clicked.reason);
+    assert.match(clicked.text, /Clicked safely/u);
     completed = true;
     const until = Date.now() + 4000;
     let updated;
     do {
       updated = await browser.call('read-text');
-      if (updated.text === 'Work is ready\nOutside button') break;
+      if (updated.text.includes('Work is ready')) break;
       await new Promise(resolve => setTimeout(resolve, 100));
     } while (Date.now() < until);
-    assert.equal(updated.text, 'Work is ready\nOutside button');
+    assert.match(updated.text, /Work is ready/u);
+    assert.match(updated.text, /Clicked safely/u);
     assert.equal(updated.sessionId, before.sessionId);
     assert.deepEqual(pageRequests, ['/empty', '/otp', '/bare', '/filled'], 'the work completed in the original document without a reload');
   } finally {

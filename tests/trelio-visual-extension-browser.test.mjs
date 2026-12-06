@@ -260,11 +260,12 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const dependencies = await loadVisualDependencies({
         root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
       const store = { directory, async read() {}, async prepare() {}, async write() {}, close() {} };
-      browser = new ExtensionVisualBrowser({ dependencies, store, origins: [siteOrigin], observationMode: 'text',
+      const browserOptions = { dependencies, store, origins: [siteOrigin],
         presentation: 'hidden', externalNavigation: true,
         policy: createVisualOriginPolicy({ origins: [siteOrigin], externalNavigation: true, allowLoopback: true }),
-        lease: { deadlineAt: Date.now() + 100_000 },
-        testTlsSpki: createHash('sha256').update(spki).digest('base64') });
+        testTlsSpki: createHash('sha256').update(spki).digest('base64') };
+      browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text',
+        lease: { deadlineAt: Date.now() + 100_000 } });
       browser.enableAssistantBrowserSecrets();
       const token = randomUUID();
       const control = createVisualControlServer({ token, dispatch: (...args) => browser.call(...args),
@@ -405,32 +406,32 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
         assert.equal(signedIn.state, 'ready', signedIn.reason);
         assert.match(signedIn.text, /VERIFIED AUTHENTICATED DOCUMENT/u);
       } else {
-        assert.equal(signedIn.reason, 'protected_submit_dispatched');
-        const blocked = await browser.call('screenshot');
-        assert.deepEqual(blocked, { kind: 'trelio.visual-browser/v1', state: 'error',
-          reason: 'manual_control_active', sessionId: view.sessionId, authenticationDiagnostic: 'verification_code_visible' });
-        const outcome = visualMcpResult(blocked);
-        assert.equal(outcome.content.length, 1);
-        assert.doesNotMatch(outcome.content[0].text, /fixture-password|hidden-private-value|123456|Private fixture/u);
-        assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+        for (const observed of [signedIn, await browser.call('screenshot'), await browser.call('read-text')]) {
+          assert.equal(observed.state, 'ready', observed.reason);
+          assert.equal(observed.credentialContentOmitted, true);
+          const outcome = visualMcpResult(observed);
+          assert.equal(outcome.content.length, 1);
+          assert.doesNotMatch(outcome.content[0].text, /fixture-password|hidden-private-value|123456/u);
+        }
       }
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
       if (afterPassword === 'signed-in') {
         const knownAccount = origin + '/known-account';
-        const navigated = await browser.call('navigate', { url: knownAccount });
-        assert.equal(navigated.authenticationDiagnostic, 'credential_form_visible');
-        const direct = await browser.call('screenshot');
-        assert.equal(direct.reason, 'protected_password_ready');
-        assert.doesNotMatch(JSON.stringify(visualMcpResult(direct)), new RegExp(value, 'u'));
+        const direct = await browser.call('navigate', { url: knownAccount });
+        assert.equal(direct.state, 'ready', direct.reason);
+        assert.equal(direct.credentialContentOmitted, true);
+        assert.ok(direct.controls.some(control => control.role === 'textbox' && control.label === 'Password'));
+        assert.doesNotMatch(JSON.stringify(visualMcpResult(direct)), /untouched|fixture-password/u);
         const observation = { sessionId: direct.sessionId, frameId: direct.frameId };
         const binding = await request({ operation: 'observe', ...observation, expectedOrigin: origin }).then(response => response.json());
         assert.equal(binding.state, 'observed');
         const directContext = { ...passwordContext, targetUrlSha256: binding.targetUrlSha256,
-          browserSteps: [{ ...passwordStep, targetUrlSha256: binding.targetUrlSha256, observedFrameSha256: binding.observedFrameSha256 }] };
+          browserSteps: [{ ...passwordStep, targetUrlSha256: binding.targetUrlSha256, observedFrameSha256: binding.observedFrameSha256,
+            fields: [{ fieldKey: 'password', accessibleName: 'Password' }] }] };
         const plan = { operation: 'prepare', context: directContext, observation };
-        const click = { frameId: direct.frameId, ...direct.submitPoint };
-        assert.equal((await browser.call('click', click)).reason, 'stale_frame');
+        const { x, y } = direct.controls.find(control => control.role === 'button' && control.label === 'Continue');
+        const click = { frameId: direct.frameId, x, y };
         assert.deepEqual(received, [true, true], 'opening the known account dispatches no credential or submit');
         const prepared = await request(plan).then(response => response.json());
         assert.equal(prepared.state, 'ready', prepared.reasonCode);
@@ -443,6 +444,19 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
         assert.match(verified.text, /VERIFIED AUTHENTICATED DOCUMENT/u);
         assert.equal((await browser.call('click', click)).reason, 'stale_frame');
         assert.deepEqual(received, [true, true, true], 'direct password flow adds exactly one submit');
+        // The assistant normally starts with the image renderer. Its initial
+        // navigation must already display the form through the shared reader.
+        await browser.close();
+        browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'image',
+          lease: { deadlineAt: Date.now() + 35_000 } });
+        browser.enableAssistantBrowserSecrets();
+        const fromImage = await browser.call('navigate', { url: knownAccount });
+        assert.equal(fromImage.state, 'ready', fromImage.reason);
+        assert.equal(fromImage.credentialContentOmitted, true);
+        assert.ok(fromImage.controls.some(control => control.label === 'Password'));
+        assert.ok(fromImage.controls.some(control => control.label === 'Continue'));
+        assert.equal(fromImage.image, undefined);
+        assert.deepEqual(received, [true, true, true]);
       }
     } finally {
       await controlListener?.stop(); await redirectListener?.stop(); await listener?.stop(); await browser?.close().catch(() => browser.abort());

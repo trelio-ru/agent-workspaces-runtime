@@ -351,7 +351,7 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   validateVisualResult(value);
   const { image, kind, ...metadata } = value;
   if (metadata.credentialContentOmitted === true) {
-    metadata.instruction = 'This is the readable text around a protected sign-in form. Use the site status shown here to continue. If sign-in is needed, use the authorized sign-in flow.';
+    metadata.instruction = 'This observation includes the form and its controls. Protected field values are omitted. Use the visible controls and the authorized sign-in flow.';
   }
   if (metadata.authenticationDiagnostic === 'credential_form_visible') {
     // Programmatic adapters still receive manual_control_active. Present the
