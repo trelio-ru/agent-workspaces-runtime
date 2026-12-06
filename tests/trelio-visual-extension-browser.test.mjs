@@ -175,6 +175,16 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
     let browser, listener, redirectListener, controlListener;
     t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
     const value = 'fixture-value-' + randomUUID(), passwordValue = 'fixture-password-' + randomUUID(), received = [];
+    // Both account selection paths reach the same form. Keep a hidden copy
+    // and a different action in the fixture to exercise native targeting.
+    const passwordForm = `<!doctype html><title>Fixture</title><p>${value}</p>
+      <form method="post" action="/signed-in">
+      <div hidden><input type="password" name="hidden-copy" value="untouched"></div>
+      <input type="password" name="password" aria-label="Password">
+      <button type="submit" formaction="/wrong-continuation"
+        style="position:absolute;left:30px;top:175px;width:170px;height:50px">Forgot password</button>
+      <button type="submit" name="intent" value="continue"
+        style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button></form>`;
     try {
       // A fresh loopback leaf per fixture, never a shared certificate,
       // trust-store mutation, public TLS exception or real credential.
@@ -184,22 +194,16 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
       const server = https.createServer({ key, cert }, (request, response) => {
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (request.url === '/known-account' && request.method === 'GET') {
+          response.end(passwordForm);
+          return;
+        }
         if (request.url === '/check' && request.method === 'POST') {
           let body = '';
           request.on('data', part => { body += part; });
           request.on('end', () => {
             received.push(new URLSearchParams(body).get('account') === value);
-            // Some sign-in pages keep an earlier input mounted but hidden
-            // while showing a single usable password field. The hidden copy
-            // must neither prevent observation nor receive the credential.
-            response.end(`<!doctype html><title>Fixture</title><p>${value}</p>
-              <form method="post" action="/signed-in">
-              <div hidden><input type="password" name="hidden-copy" value="untouched"></div>
-              <input type="password" name="password" aria-label="Password">
-              <button type="submit" formaction="/wrong-continuation"
-                style="position:absolute;left:30px;top:175px;width:170px;height:50px">Forgot password</button>
-              <button type="submit" name="intent" value="continue"
-                style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button></form>`);
+            response.end(passwordForm);
           });
           return;
         }
@@ -412,6 +416,34 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       }
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
+      if (afterPassword === 'signed-in') {
+        const knownAccount = origin + '/known-account';
+        const navigated = await browser.call('navigate', { url: knownAccount });
+        assert.equal(navigated.authenticationDiagnostic, 'credential_form_visible');
+        const direct = await browser.call('screenshot');
+        assert.equal(direct.reason, 'protected_password_ready');
+        assert.doesNotMatch(JSON.stringify(visualMcpResult(direct)), new RegExp(value, 'u'));
+        const observation = { sessionId: direct.sessionId, frameId: direct.frameId };
+        const binding = await request({ operation: 'observe', ...observation, expectedOrigin: origin }).then(response => response.json());
+        assert.equal(binding.state, 'observed');
+        const directContext = { ...passwordContext, targetUrlSha256: binding.targetUrlSha256,
+          browserSteps: [{ ...passwordStep, targetUrlSha256: binding.targetUrlSha256, observedFrameSha256: binding.observedFrameSha256 }] };
+        const plan = { operation: 'prepare', context: directContext, observation };
+        const click = { frameId: direct.frameId, ...direct.submitPoint };
+        assert.equal((await browser.call('click', click)).reason, 'stale_frame');
+        assert.deepEqual(received, [true, true], 'opening the known account dispatches no credential or submit');
+        const prepared = await request(plan).then(response => response.json());
+        assert.equal(prepared.state, 'ready', prepared.reasonCode);
+        const { handle } = prepared;
+        assert.deepEqual(await request({ operation: 'fill', handle, secretValues: { password: passwordValue } }).then(response => response.json()), { outcome: 'succeeded' });
+        await request({ operation: 'release', handle }).then(response => response.json());
+        assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
+        const verified = await browser.call('click', click);
+        assert.equal(verified.state, 'ready', verified.reason);
+        assert.match(verified.text, /VERIFIED AUTHENTICATED DOCUMENT/u);
+        assert.equal((await browser.call('click', click)).reason, 'stale_frame');
+        assert.deepEqual(received, [true, true, true], 'direct password flow adds exactly one submit');
+      }
     } finally {
       await controlListener?.stop(); await redirectListener?.stop(); await listener?.stop(); await browser?.close().catch(() => browser.abort());
       await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

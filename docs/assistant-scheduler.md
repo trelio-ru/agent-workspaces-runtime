@@ -4696,9 +4696,12 @@ password input or a new-password form does not qualify. The receipt returns no
 page text or pixels. Its model-facing `passwordFields` carries the complete
 fixed mapping for `steps[0].fields` in the existing Secret preparation. The
 caller still verifies the intended origin and selects the Run and Secret.
-The 60-second window starts at the prior click. A correct plan submitted
-after it expires can receive `target_url_changed` even when the form's URL
-has not changed.
+An ordinary screenshot of a directly opened empty password form can produce
+the same receipt and use the same grant. Its observation is live for up to
+60 seconds. A form reached from the protected username click also retains
+that click's original window. A masked previous attempt still requires its
+own outcome read. A plan for an expired observation can receive
+`target_url_changed` even when the form's URL has not changed.
 After a masked observation, the click response and a following screenshot
 can each spend up to five seconds checking only this same value-free form.
 Delayed rendering can produce the ordinary password receipt without another

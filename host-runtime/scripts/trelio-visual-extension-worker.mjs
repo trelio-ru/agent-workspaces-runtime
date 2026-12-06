@@ -1281,7 +1281,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       .finally(() => { execution.settled = true; });
     return awaitExecution(execution);
   }
-  async function captureImageValue(navigationStage) {
+  async function captureImageValue(navigationStage, observePassword = false) {
     frame = undefined;
     navigationStage?.('observe_tab');
     let tab = await selected();
@@ -1311,6 +1311,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const guardImage = async () => {
       try { await credentialGuard(tab.id); }
       catch (error) {
+        if (observePassword && config.assistantBrowserSecrets && error.authenticationDiagnostic === 'credential_form_visible') {
+          // A saved account can go straight to an empty password form. The
+          // confirmed document is enough to observe it. No previous username
+          // fill or submit is required, and this read exposes no pixels.
+          const password = await protectedPasswordReceipt(undefined, {
+            tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+          });
+          if (password) return password;
+        }
         if (!config.redactCredentialForms
           || (error.message !== 'credential_form_visible' && error.authenticationDiagnostic !== 'credential_form_visible')) throw error;
         return captureTextValue({}, navigationStage, { tabId: tab.id, generation,
@@ -1382,12 +1391,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       && committedBrowserFrameUrl(after) === url && new URL(liveTab.url).href === url ? observed : null;
   }
 
-  async function observePasswordAfterSubmit() {
-    const previous = submittedLogin;
-    const now = Date.now();
-    if (!previous || now >= previous.expiresAt || manual || authenticating || currentDialog()) return null;
+  async function observePasswordForm(previous, original) {
+    // A masked document still belongs to the prior attempt. Only the exact
+    // live username continuation can inspect it for a new password step.
+    const available = () => !guardFailed && !manual && !authenticating && !currentDialog()
+      && (previous ? previous === submittedLogin && Date.now() < previous.expiresAt : !submittedLogin && !submittedPassword);
+    if (!available()) return null;
     const tab = await selected();
-    if (tab.id !== previous.tabId || new URL(tab.url).origin !== previous.origin || secretDocumentMasks.get(tab.id)?.closed
+    if (previous && (tab.id !== previous.tabId || new URL(tab.url).origin !== previous.origin || secretDocumentMasks.get(tab.id)?.closed)
       || documentFailures.has(tab.id) || httpFailures.has(tab.id)) return null;
     const generation = navigationGeneration(tab.id);
     const { frameTree } = await command(tab.id, 'Page.getFrameTree');
@@ -1395,28 +1406,29 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const url = committedBrowserFrameUrl(document);
     if (!document?.id || !document.loaderId || document.mimeType !== 'text/html'
       || url !== new URL(tab.url).href) return null;
+    if (original && (tab.id !== original.tabId || generation !== original.generation
+      || document.id !== original.mainFrameId || document.loaderId !== original.loaderId)) return null;
+    if (!previous && isSecretDocumentMasked(tab.id, document.loaderId)) return null;
     const point = await chrome.tabs.sendMessage(tab.id, { kind: 'protected-password-form' }, { frameId: 0 });
     if (!point || Object.keys(point).sort().join(',') !== 'x,y'
       || ![point.x, point.y].every(value => Number.isInteger(value) && value >= 0 && value <= 8192)) return null;
     const after = (await command(tab.id, 'Page.getFrameTree')).frameTree?.frame;
-    if (previous !== submittedLogin || generation !== navigationGeneration(tab.id)
+    if (!available() || generation !== navigationGeneration(tab.id)
       || committedBrowserFrameUrl(after) !== url || after?.id !== document.id || after.loaderId !== document.loaderId
-      || guardFailed || Date.now() >= previous.expiresAt || manual || authenticating || currentDialog()
       || documentFailures.has(tab.id) || httpFailures.has(tab.id)) return null;
     return { tabId: tab.id, generation, mainFrameId: document.id, loaderId: document.loaderId, url, point };
   }
-  async function protectedPasswordReceipt() {
-    // An optional probe can fail after a known click. Keep its original
-    // dispatch receipt and leave the credential screen masked.
-    const next = await observePasswordAfterSubmit().catch(() => null);
+  async function protectedPasswordReceipt(previous, original) {
+    // A failed observation leaves the original browser result in force.
+    const next = await observePasswordForm(previous, original).catch(() => null);
     if (!next) return null;
     const frameId = crypto.randomUUID();
     // This frame has no pixels and cannot authorize general input. Reuse the
     // existing Secret observation binding with a fixed password check, then
     // let its spent field-only handle own exactly the reported button.
     const { point, ...target } = next;
-    maskSecretDocument(target.tabId, target.loaderId);
-    frame = { ...target, frameId, at: Date.now(), passwordPoint: point };
+    if (previous) maskSecretDocument(target.tabId, target.loaderId);
+    frame = { ...target, frameId, at: Date.now(), passwordPoint: point, passwordPredecessor: previous };
     observedFrameId = frameId;
     return { state: 'manual_input_required', reason: 'protected_password_ready', frameId, submitPoint: point };
   }
@@ -1431,7 +1443,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Bound native reads independently of the wall clock and renderer timers.
     for (let probe = 0; probe < 25 && submittedLogin === submitted && Date.now() < deadline
       && !guardFailed && !manual && !authenticating && !currentDialog(); probe++) {
-      const receipt = await protectedPasswordReceipt();
+      const receipt = await protectedPasswordReceipt(submitted);
       if (receipt) return receipt;
       const remaining = deadline - Date.now();
       if (remaining > 0) await pause(Math.min(200, remaining));
@@ -1439,16 +1451,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return null;
   }
   async function currentPasswordReceipt(observation) {
-    const next = await observePasswordAfterSubmit();
-    return next && observation.tabId === next.tabId && observation.generation === next.generation
-      && observation.mainFrameId === next.mainFrameId && observation.loaderId === next.loaderId
-      && observation.url === next.url && observation.passwordPoint.x === next.point.x
+    const next = await observePasswordForm(observation.passwordPredecessor, observation);
+    return next && observation.url === next.url && observation.passwordPoint.x === next.point.x
       && observation.passwordPoint.y === next.point.y;
   }
   async function captureText(args = {}, navigationStage) {
     return observeFrame(() => captureTextValue(args, navigationStage));
   }
-  async function capture(navigationStage) { return observeFrame(() => captureImageValue(navigationStage)); }
+  async function capture(navigationStage, observePassword) {
+    return observeFrame(() => captureImageValue(navigationStage, observePassword));
+  }
   async function observeFrame(read) {
     observedFrameId = undefined;
     const value = await requestPacing.observe(read);
@@ -1605,7 +1617,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const currentObservation = () => observed && frame === observed && observedFrameId === observed.frameId
         && observed.tabId === tab.id && observed.generation === navigationGeneration(tab.id)
         && Date.now() - observed.at <= 60_000
-        && (observed.passwordPoint ? Date.now() < (submittedLogin?.expiresAt ?? 0) : !isSecretDocumentMasked(tab.id, main.loaderId))
+        && (observed.passwordPredecessor ? Date.now() < observed.passwordPredecessor.expiresAt
+          : !isSecretDocumentMasked(tab.id, main.loaderId))
         && observed.mainFrameId === main.id && observed.loaderId === main.loaderId;
       const keys = Object.keys(args).sort().join(',');
       const observing = op === 'secret-browser-observe';
@@ -1805,7 +1818,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const password = await waitForProtectedPasswordReceipt();
       if (password) return password;
       try {
-        return await capture(navigationStage);
+        return await capture(navigationStage, true);
       } catch (error) {
         if (error.message !== 'manual_control_active') throw error;
         const authenticationDiagnostic = await observeBlockedPasswordOutcome().catch(() => null);

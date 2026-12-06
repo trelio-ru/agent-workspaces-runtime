@@ -1415,10 +1415,9 @@ export function installVisualAuthentication(definition, manualCompletion, select
         respond(visiblePasswords === 1 ? 'password_form_visible' : 'verification_code_visible'); return;
       }
       if (message?.kind === 'protected-password-form') {
-        // The extension asks only after the original protected submit. Keep
-        // the account label, field value and arbitrary site content inside
-        // this isolated document. A native password field and its singular
-        // continuation are the only controls this receipt can identify.
+        // The extension asks about the currently observed document. Keep
+        // the account label, field value and site content inside this
+        // isolated document. Return only the native continuation point.
         const passwordFields = document.querySelectorAll('input[type="password"]');
         if (passwordFields.length > 64) { respond(null); return; }
         // A framework may retain hidden fields from earlier views. Only the

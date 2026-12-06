@@ -360,12 +360,11 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
     delete metadata.authenticationDiagnostic;
     metadata.instruction = 'A protected sign-in form is visible. Use the skill’s authorized sign-in flow if access is needed. Verify any previous submission in the same site before repeating it.';
   }
-  // The protected form masks its page and has only the original click's
-  // short lifetime. Give the caller the complete fixed field mapping now.
-  // No selector from the page, fresh grant or caller-chosen origin is added.
+  // Give the caller the fixed field mapping while this observation is live.
+  // The native grant still owns the intended origin and credential delivery.
   if (value.reason === 'protected_password_ready') {
     metadata.passwordFields = [PROTECTED_PASSWORD_FIELD];
-    metadata.instruction = 'After verifying the intended form origin, copy passwordFields unchanged into steps[0].fields of secret_browser_prepare. The 60-second password window started at the preceding click.';
+    metadata.instruction = 'After verifying the intended form origin, promptly copy passwordFields unchanged into steps[0].fields of secret_browser_prepare for this observation.';
   }
   // An older worker can report the same generic refusal for a protected form
   // and a real manual handoff. Preserve that uncertainty in the instruction.

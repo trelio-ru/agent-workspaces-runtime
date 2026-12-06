@@ -779,6 +779,9 @@ publication tooling также остаются вне этого публичн
   Signed Chrome discovery не зависит от locator; field-only сохраняет вкладку.
   Private browser target принимает только origin и digest document URL в
   ordinary native fill; context и consume подтверждают отдельную capability.
+  A directly opened empty password form uses the same value-free observation and
+  approved fill as a form reached after a username step. Keep any masked
+  previous attempt tied to its own evidence.
   Managed assistant frame binding остаётся самостоятельным.
   macOS исключает процесс с неподтверждённой подписью до AX. Отказ одного
   процесса не блокирует проверенный браузер. Без проверенных процессов
