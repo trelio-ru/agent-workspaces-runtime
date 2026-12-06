@@ -2304,6 +2304,9 @@ Exact legacy template bytes для распознавания при мигра�
   Maintainer Markdown проверяет полный Git diff без запуска runtime.
   Полный набор из `.github/workflows/runtime-tests.yml` выполняет release.
   Tag проверяет план, SHA, последние обязательные jobs и артефакты их производителей.
+  Windows ARM visual core, extension, session and focus run as separate
+  mandatory hosted jobs. The native focus fixture owns its runner desktop.
+  Keep all four results in the exact release plan and retain per-job reruns.
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.

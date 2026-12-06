@@ -32,6 +32,7 @@ const lockedTestPackages = new Map([
     'tests/trelio-visual-browser.test.mjs',
     'tests/trelio-visual-auth.test.mjs',
     'tests/trelio-visual-extension-browser.test.mjs',
+    'tests/trelio-visual-native-focus.test.mjs',
     'tests/trelio-visual-native-store.test.mjs',
     'tests/trelio-local-form.test.mjs',
   ]],

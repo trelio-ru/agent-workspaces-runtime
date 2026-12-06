@@ -62,8 +62,12 @@ export const BASE_CI_JOBS = Object.freeze(['Runtime CI plan', 'Canonical main Gi
   'Runtime tests (ubuntu-latest)', 'Runtime tests (macos-15-intel)',
   'Windows runtime and private ACL', 'Build native Windows private worker',
   'Native Windows private worker (arm64)']);
-export const VISUAL_CI_JOBS = Object.freeze(['macos-15-intel', 'windows-latest', 'windows-11-arm', 'ubuntu-latest']
-  .map(os => `Native visual browser (${os})`));
+// Each Windows ARM partition is required separately so a successful sibling
+// or a retained pre-split job cannot satisfy a missing execution on release.
+export const VISUAL_CI_JOBS = Object.freeze([
+  ...['macos-15-intel', 'windows-latest', 'ubuntu-latest'].map(os => `Native visual browser (${os})`),
+  ...['core', 'extension', 'session', 'focus'].map(suite => `Native visual browser (windows-11-arm, ${suite})`),
+]);
 export const requiredRuntimeCiJobs = profile => {
   if (!['full', 'assistant-orchestration'].includes(profile)) throw Error('Unknown runtime CI profile');
   return [...BASE_CI_JOBS, ...(profile === 'full' ? VISUAL_CI_JOBS : [])];

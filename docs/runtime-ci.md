@@ -93,7 +93,17 @@ the expected SHA, including when the candidate is already integrated.
 - `Runtime tests (ubuntu-latest)`
 - `Runtime tests (macos-15-intel)`
 - `Windows runtime and private ACL`
-- All four `Native visual browser (...)` jobs
+- Three full `Native visual browser (...)` jobs on macOS, Windows x64 and Linux
+- Four `Native visual browser (windows-11-arm, ...)` jobs: core, extension,
+  session and focus
+
+The Windows ARM jobs run in parallel on separate hosted desktops. Core owns the
+shared native and text fixtures. Extension and session each run their complete
+suite. The dedicated focus job runs the original windowed navigation and manual
+setup fixture, including the native foreground observer and shutdown assertions.
+macOS and Windows x64 run the same focus fixture on their full visual jobs.
+Every Windows ARM partition is required by the exact release verifier and can
+be rerun on its own with the same plan and Windows worker artifact.
 
 The real visual npm fixture waits for its copied Node worker to finish.
 The standalone browser fixture waits for its exact worker claim to disappear.

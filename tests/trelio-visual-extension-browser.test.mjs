@@ -17,7 +17,6 @@ import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mj
 import { normalizeAssistantPrivateBrowserArguments } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
 import { syntheticDocx } from './fixtures/visual-docx.mjs';
-import { observeVisualForeground } from './fixtures/visual-foreground.mjs';
 import vm from 'node:vm';
 
 test('standalone headless Chromium selects a native discount option and saves the intended amount once', {
@@ -1182,56 +1181,6 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
     server.closeAllConnections(); // Fixture keep-alive cannot conceal a failed owned browser shutdown.
     await new Promise(resolve => server.close(resolve));
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  }
-});
-
-test('native macOS and Windows windowed work and manual setup leave desktop focus unchanged', {
-  skip: !['darwin', 'win32'].includes(process.platform) || process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1',
-  timeout: 150_000,
-}, async t => {
-  const observer = await observeVisualForeground(t.signal);
-  t.after(() => observer.close());
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-focus-')));
-  const server = http.createServer((_request, response) => {
-    response.setHeader('Content-Type', 'text/html');
-    response.end('<!doctype html><title>Foreground fixture</title><input aria-label="Login">');
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  let browser;
-  try {
-    const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
-    for (const operation of ['navigate', 'setup']) {
-      let window, snapshot;
-      const diagnostics = [];
-      browser = new ExtensionVisualBrowser({
-        dependencies, origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
-        lease: { deadlineAt: Date.now() + 45_000 },
-        store: { directory, async prepare() {}, async read() { return snapshot; }, async write(value) { snapshot = value; }, close() {} },
-        testWindowController: value => { window = value; },
-        testDiagnostics: value => diagnostics.push(value),
-      });
-      const result = await browser.call(operation, { url: origin });
-      assert.equal(result.state, operation === 'setup' ? 'manual_input_required' : 'ready',
-        JSON.stringify({ reason: result.reason, diagnostic: result.diagnostic, diagnostics }));
-      assert.deepEqual(await window.windowState(), { state: 'fixture', count: 1, minimized: false, focused: false });
-      observer.assertUnchanged(`${operation} must preserve native foreground throughout startup`);
-      if (operation === 'setup') {
-        assert.equal((await browser.call('show-login')).state, 'manual_input_required');
-        assert.equal((await window.windowState()).focused, false);
-        assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
-      }
-      await browser.close();
-      browser = undefined;
-      observer.assertUnchanged(`${operation} must preserve native foreground through handoff and close`);
-    }
-  } catch (error) {
-    // Keep the first assertion/startup failure if closing also reports it.
-    await browser?.close().catch(() => browser.abort());
-    throw error;
-  } finally {
-    server.close();
-    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
