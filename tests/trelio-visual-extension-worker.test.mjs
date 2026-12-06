@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -135,6 +135,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           return { id: 1, url: currentUrl, status: 'complete' };
         },
         async sendMessage(_id, message, target) {
+          if (message.kind === 'manual-completion-probe') return manualSearchProbe?.(message, target);
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
           if (message.kind.startsWith('protected-password-')) return protectedFormProbe?.(message.kind);
           if (message.kind === 'arm_link_click') await armLink?.();
@@ -152,7 +153,9 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     },
   };
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
-    initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
+    initialUrl: manualSearchProbe ? 'https://example.test/search?q=exact+query' : 'https://example.test/',
+    ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
+    endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
     assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
@@ -744,6 +747,35 @@ test('manual handoff signals its own window and keeps the manual gate if the nat
   assert.deepEqual(await worker.dispatch('manual'), { state: 'manual_input_required' });
   assert.deepEqual(worker.windowUpdates.at(-1), { id: 1, input: { drawAttention: true } });
   assert.equal(worker.windowUpdates.length, 2, 'one signal per handoff without restoring the minimized window');
+});
+
+test('a public search resumes only a confirmed document and retains the actual tab and pacing', async () => {
+  const documentId = '00000000-0000-4000-8000-000000000001';
+  let evidence = [{ state: 'unknown' }];
+  const worker = await dialogWorker({ manual: true, manualSearchProbe(message, target) {
+    assert.equal(message.query, 'exact query'); assert.equal(target.frameId, 0);
+    return evidence.shift();
+  } });
+  const inspect = () => worker.dispatch('manual-completion-probe');
+  assert.deepEqual(await inspect(), { state: 'unknown' });
+  assert.equal((await worker.dispatch('read-text')).reason, 'manual_control_active');
+  evidence = [{ state: 'captcha', documentId }];
+  worker.reportHttpError(429);
+  assert.deepEqual(await inspect(), { state: 'captcha' });
+  evidence = [{ state: 'success', documentId }];
+  assert.deepEqual(await inspect(), { state: 'unknown' }, 'HTTP failure cannot resume search');
+  worker.reportDocumentRequest('https://example.test/search?q=exact+query');
+  evidence = [{ state: 'success', documentId }, { state: 'unknown' }];
+  assert.deepEqual(await inspect(), { state: 'unknown' }, 'result changed while guards were restored');
+  assert.equal((await worker.dispatch('read-text')).reason, 'manual_control_active');
+  evidence = [{ state: 'success', documentId }, { state: 'success', documentId }];
+  const navigations = worker.navigation.slice();
+  assert.deepEqual(await inspect(), { state: 'search_ready' });
+  assert.deepEqual(await inspect(), { state: 'search_ready' }, 'retry reads the same private receipt');
+  assert.deepEqual(worker.navigation, navigations);
+  const view = await worker.dispatch('read-text');
+  assert.equal(view.state, 'ready');
+  assert.equal((await worker.dispatch('request-ready', { frameId: view.frameId })).state, 'ready');
 });
 
 test('renderer activation refusal fences later work without input, retry or native error disclosure', async () => {

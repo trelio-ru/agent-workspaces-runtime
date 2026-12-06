@@ -76,6 +76,13 @@ export function createBrowserRequestPacing({
     get state() { return state; },
     waitForDispatch() { return waitUntil(nextDispatchAt); },
     recordDispatch() { nextDispatchAt = now() + interval(); },
+    resumeResults() {
+      // The visible browser already loaded the reviewed search. Restore
+      // result review without simulating a submit or reusing an old frame.
+      observedAt = null;
+      state = 'awaiting-results';
+      nextDispatchAt = now() + interval();
+    },
     async submit(sendOnce) {
       if (state !== 'initial' && state !== 'ready') throw new Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
       const needsPause = state === 'ready';

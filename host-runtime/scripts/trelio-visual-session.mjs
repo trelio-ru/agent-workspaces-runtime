@@ -403,6 +403,7 @@ export const VISUAL_PRESENTATION_API = 'trelio.visual-presentation/v1';
 export const VISUAL_SEMANTIC_CONTROLS_API = 'trelio.visual-semantic-controls/v1';
 export const VISUAL_FORM_CHECKS_API = 'trelio.visual-form-checks/v1';
 export const VISUAL_MANUAL_COMPLETION_API = 'trelio.visual-manual-completion/v1';
+export const VISUAL_PUBLIC_SEARCH_RECOVERY_API = 'trelio.visual-public-search-recovery/v1';
 
 /** Read-only, signed completion evidence for a human login. Every selector in
  * one alternative must be uniquely visible on its exact origin/path. Separate
@@ -410,10 +411,10 @@ export const VISUAL_MANUAL_COMPLETION_API = 'trelio.visual-manual-completion/v1'
  * model argv cannot select a completion rule. */
 export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = false }) {
   if (value == null) return null;
-  if (!exact(value, ['success']) || !Array.isArray(value.success) || !value.success.length
+  if (!exact(value, ['success', 'publicSearch']) || !Array.isArray(value.success) || !value.success.length
       || value.success.length > 4 || Buffer.byteLength(JSON.stringify(value)) > 8192) fail('invalid_input');
-  return { success: value.success.map(item => {
-    if (!exact(item, ['origin', 'pathPrefix', 'selectors', 'blocked'])
+  const normalizeRoute = (item, keys) => {
+    if (!exact(item, keys)
         || typeof item.origin !== 'string' || !origins.includes(item.origin)) fail('invalid_input');
     const url = new URL(item.origin);
     if (url.origin !== item.origin || url.username || url.password
@@ -421,13 +422,27 @@ export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = 
     if (typeof item.pathPrefix !== 'string' || !item.pathPrefix.startsWith('/')
         || item.pathPrefix.startsWith('//') || item.pathPrefix.length > 1024
         || /[\x00-\x20\x7f?#\\]/u.test(item.pathPrefix)
-        || new URL(item.pathPrefix, item.origin).pathname !== item.pathPrefix
-        || !Array.isArray(item.selectors) || !item.selectors.length || item.selectors.length > 8
+        || new URL(item.pathPrefix, item.origin).pathname !== item.pathPrefix) fail('invalid_input');
+    return { origin: item.origin, pathPrefix: item.pathPrefix };
+  };
+  const success = value.success.map(item => {
+    const route = normalizeRoute(item, ['origin', 'pathPrefix', 'selectors', 'blocked']);
+    if (!Array.isArray(item.selectors) || !item.selectors.length || item.selectors.length > 8
         || !item.selectors.every(selector) || new Set(item.selectors).size !== item.selectors.length
         || !Array.isArray(item.blocked) || item.blocked.length > 8 || !item.blocked.every(selector)) fail('invalid_input');
-    return { origin: item.origin, pathPrefix: item.pathPrefix,
-      selectors: item.selectors.slice(), blocked: item.blocked.slice() };
-  }) };
+    return { ...route, selectors: item.selectors.slice(), blocked: item.blocked.slice() };
+  });
+  if (value.publicSearch === undefined) return { success };
+  const search = value.publicSearch;
+  if (!exact(search, ['parameter', 'field', 'captcha'])
+    || typeof search.parameter !== 'string' || !/^[a-zA-Z0-9_-]{1,32}$/u.test(search.parameter)
+    || !selector(search.field) || !Array.isArray(search.captcha) || !search.captcha.length || search.captcha.length > 4) fail('invalid_input');
+  const captcha = search.captcha.map(item => {
+    const route = normalizeRoute(item, ['origin', 'pathPrefix', 'selector']);
+    if (!selector(item.selector)) fail('invalid_input');
+    return { ...route, selector: item.selector };
+  });
+  return { success, publicSearch: { parameter: search.parameter, field: search.field, captcha } };
 }
 
 const standaloneEmptyCommands = new Set(['wait', 'status', 'screenshot', 'show-login', 'ready', 'close']);
@@ -1340,9 +1355,33 @@ export function installVisualAuthentication(definition, manualCompletion, select
       if (message?.kind === 'manual-completion-probe') {
         // Scalar-only private evidence. Do not expose selectors, page text,
         // identity/credential values or a general DOM reader while manual.
-        const success = manualCompletion && document.readyState === 'complete' && !sensitive()
-          && manualCompletion.success.some(item => location.origin === item.origin
-            && (location.pathname === item.pathPrefix || location.pathname.startsWith(item.pathPrefix.endsWith('/') ? item.pathPrefix : item.pathPrefix + '/'))
+        if (!manualCompletion || document.readyState !== 'complete' || sensitive()) {
+          respond({ state: 'unknown' }); return;
+        }
+        const search = manualCompletion.publicSearch;
+        const matchesRoute = item => location.origin === item.origin
+          && (location.pathname === item.pathPrefix
+            || !search && location.pathname.startsWith(item.pathPrefix.endsWith('/') ? item.pathPrefix : item.pathPrefix + '/'));
+        if (search) {
+          // The worker supplies the original search term from its own setup
+          // navigation. Nothing from this document leaves the isolated adapter.
+          const query = message.query;
+          if (!query) { respond({ state: 'unknown' }); return; }
+          if (search.captcha.some(item => matchesRoute(item) && [...document.querySelectorAll(item.selector)].some(visible))) {
+            respond({ state: 'captcha', documentId }); return;
+          }
+          const parameters = new URL(location.href).searchParams.getAll(search.parameter);
+          if (parameters.length !== 1 || parameters[0] !== query || !manualCompletion.success.some(matchesRoute)) {
+            respond({ state: 'unknown' }); return;
+          }
+          // A matching URL alone can point at a loading or stale page. The
+          // visible public query control must also show the exact same term.
+          const field = unique(search.field);
+          if (!plainTextControl(field) || field.value !== query) {
+            respond({ state: 'unknown' }); return;
+          }
+        }
+        const success = manualCompletion.success.some(item => matchesRoute(item)
             && item.selectors.every(selector => unique(selector))
             && !item.blocked.some(selector => [...document.querySelectorAll(selector)].some(visible)));
         respond(success ? { state: 'success', documentId } : { state: 'unknown' }); return;

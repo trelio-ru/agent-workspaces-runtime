@@ -80,6 +80,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return undefined;
   }
   let socket, frame, pendingLink, manual = config.manual === true, tail = Promise.resolve();
+  // The host may miss the private acknowledgement after work guards are
+  // restored. Reissue that local receipt without replaying the transition.
+  let publicSearchResumed = false;
   // One explicitly copied selection lives only in this worker. In particular,
   // a hidden assistant must never paste from or write to the desktop clipboard.
   let copiedText, copyTimer;
@@ -1692,19 +1695,54 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       return { state: 'accepted', result };
     }
     if (op === 'manual-completion-probe') {
-      if (!config.manualCompletion || !manual || authenticating || Object.keys(args).length) throw Error('invalid_input');
+      if (!config.manualCompletion || authenticating || Object.keys(args).length) throw Error('invalid_input');
+      if (!manual && publicSearchResumed) return { state: 'search_ready' };
+      if (!manual) throw Error('invalid_input');
       await guardUpdate;
       if (guardFailed) throw documentBlocked(guardDiagnostic);
       const tab = await selected(), generation = navigationGeneration(tab.id);
-      if (documentFailures.has(tab.id) || httpFailures.has(tab.id)) throw documentBlocked(documentFailures.get(tab.id));
-      const evidence = await chrome.tabs.sendMessage(tab.id, { kind: op }, { frameId: 0 });
-      // A stale top document or changed selected tab cannot close a new human
-      // challenge. This private read never detaches guards or sends input.
-      const after = await selected();
-      if (generation !== navigationGeneration(tab.id) || after.id !== tab.id || after.url !== tab.url
-          || guardFailed || documentFailures.has(tab.id) || httpFailures.has(tab.id)) return { state: 'unknown' };
-      return evidence?.state === 'success' && /^[a-f0-9-]{36}$/u.test(evidence.documentId || '')
-        ? { state: 'success', documentId: evidence.documentId } : { state: 'unknown' };
+      const publicSearch = Boolean(config.manualSearchParameter);
+      if (documentFailures.has(tab.id) || !publicSearch && httpFailures.has(tab.id))
+        throw documentBlocked(documentFailures.get(tab.id));
+      const query = publicSearch ? new URL(config.initialUrl).searchParams.get(config.manualSearchParameter) : undefined;
+      const probe = () => chrome.tabs.sendMessage(tab.id, { kind: op, ...(publicSearch ? { query } : {}) }, { frameId: 0 });
+      const sameDocument = async () => {
+        const after = await selected();
+        return generation === navigationGeneration(tab.id) && after.id === tab.id && after.url === tab.url
+          && !guardFailed && !documentFailures.has(tab.id);
+      };
+      const evidence = await probe();
+      if (!await sameDocument() || !/^[a-f0-9-]{36}$/u.test(evidence?.documentId || '')) return { state: 'unknown' };
+      // Some providers serve their visible CAPTCHA with HTTP 429. A confirmed
+      // challenge can be reported, but an HTTP failure cannot resume search.
+      if (publicSearch && evidence.state === 'captcha') return { state: 'captcha' };
+      if (evidence.state !== 'success' || httpFailures.has(tab.id)) return { state: 'unknown' };
+      if (!publicSearch) return { state: 'success', documentId: evidence.documentId };
+
+      // Public results can stay in their actual tab. Restore the work guards
+      // and confirm the same document after that asynchronous change before
+      // resuming. No second request or synthetic click is sent to the site.
+      manual = false;
+      frame = undefined;
+      let resumed = false;
+      try {
+        await installRules();
+        const confirmed = await probe();
+        if (confirmed?.state === 'success' && confirmed.documentId === evidence.documentId
+          && await sameDocument() && !httpFailures.has(tab.id)) {
+          requestPacing.resumeResults();
+          resumed = publicSearchResumed = true;
+          return { state: 'search_ready' };
+        }
+      } finally {
+        // A race or rule failure leaves the window under human control. The
+        // ordinary manual guard still withholds all page data.
+        if (!resumed) {
+          manual = true;
+          if (config.profileAuthentication === true) await installRules();
+        }
+      }
+      return { state: 'unknown' };
     }
     if (['authentication-start', 'authentication-probe', 'authentication-fill', 'authentication-follow', 'authentication-end'].includes(op)) {
       if (!config.authentication) throw Error('invalid_input');
@@ -1749,6 +1787,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     if (op === 'manual') {
       clearCopiedText();
+      publicSearchResumed = false;
       manual = true; frame = undefined;
       if (config.profileAuthentication === true) await installRules();
       for (const tabId of attached) await chrome.debugger.detach({ tabId }).catch(() => {});

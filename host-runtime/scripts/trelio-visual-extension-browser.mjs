@@ -450,7 +450,7 @@ export class ExtensionVisualBrowser {
   #credentialSetup; #setupReason;
   #authenticationTask; #mailAttempt;
   #assistantBrowserSecrets = false; #secretReservation; #protectedInputDispatched = false; #fixtureTlsSpki;
-  #manualCompletionTimer; #manualCompletionPending = false; #manualCompletionEvidence;
+  #manualCompletionTimer; #manualCompletionPending = false; #manualCompletionEvidence; #manualSearchParameter;
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
@@ -645,8 +645,17 @@ export class ExtensionVisualBrowser {
     else throw fault('authentication_mail_invalid');
     return { ok: true, ...value };
   }
+  #searchParameterForSetup(url) {
+    const policy = this.manualCompletion?.publicSearch;
+    if (!policy) return undefined;
+    const target = new URL(url);
+    if (!this.manualCompletion.success.some(route => route.origin === target.origin && route.pathPrefix === target.pathname)) return undefined;
+    const terms = target.searchParams.getAll(policy.parameter);
+    return terms.length === 1 && terms[0] ? policy.parameter : undefined;
+  }
   async #start(url, manual) {
     if (this.#child) return;
+    this.#manualSearchParameter = manual ? this.#searchParameterForSetup(url) : undefined;
     this.#headless = visualBrowserHeadless(this.presentation, manual) || this.testHeadless;
     this.#state = 'preparing'; this.#manual = manual; this.#extensionReady = false; this.#authHandshake = false; this.#authSnapshotReady = false; this.#windowsClosed = false;
     // Reject a profile path we cannot support before reading the saved login,
@@ -813,7 +822,8 @@ export class ExtensionVisualBrowser {
     const textObserver = this.observationMode === 'text' || this.#assistantBrowserSecrets;
     const redactCredentialForms = textObserver && !this.authentication;
     const config = { endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
-      redactCredentialForms, ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
+      redactCredentialForms, ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
+      ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
     const manifest = visualExtensionManifest(matches, this.#server.address().port, textObserver ? 'text' : 'image', this.attachmentDownloads, this.audioDownloads, this.profileAuthentication);
     await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
     if (bootstrap) {
@@ -1096,9 +1106,24 @@ export class ExtensionVisualBrowser {
     if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
     return this.#status();
   }
+  async #inspectManualSearch() {
+    if (!this.#manual || !this.#manualSearchParameter || this.#starting || !this.#child
+      || this.#closed || this.#terminal || Date.now() >= this.lease.deadlineAt) return this.#status();
+    const evidence = await this.#send('manual-completion-probe').catch(() => undefined);
+    if (this.#closed || this.#terminal || !this.#child || Date.now() >= this.lease.deadlineAt) return this.#status();
+    if (evidence?.state === 'search_ready') {
+      // The private worker has already restored the work guards for this
+      // browser and query. Keep the actual results tab open for read-text.
+      this.#manual = false; this.#state = 'ready'; this.#setupReason = undefined;
+      clearInterval(this.#manualCompletionTimer);
+    }
+    // CAPTCHA is an observation at the time of this call, never a cached
+    // explanation for a tab that may already have returned to search.
+    return this.#status(evidence?.state === 'captcha' ? 'captcha_visible' : 'none');
+  }
   #watchManualCompletion() {
     clearInterval(this.#manualCompletionTimer); this.#manualCompletionEvidence = undefined;
-    if (!this.manualCompletion) return;
+    if (!this.manualCompletion || this.manualCompletion.publicSearch && !this.#manualSearchParameter) return;
     this.#manualCompletionTimer = setInterval(() => {
       // One in-flight read, in the SAME command queue. No detached provider,
       // new lease, focus change, credential fill or business action is added.
@@ -1108,6 +1133,7 @@ export class ExtensionVisualBrowser {
       const task = this.#tail.then(async () => {
         if (this.#closed || !this.#manual || this.#starting || this.#terminal
             || Date.now() >= this.lease.deadlineAt) return;
+        if (this.#manualSearchParameter) { await this.#inspectManualSearch(); return; }
         const evidence = await this.#send('manual-completion-probe');
         if (this.#closed || !this.#manual || this.#starting || this.#terminal
             || Date.now() >= this.lease.deadlineAt) return;
@@ -1156,7 +1182,12 @@ export class ExtensionVisualBrowser {
       if (!['navigate', 'click', 'key'].includes(action) || (action === 'key' && input.key !== 'Enter') || !validVisualArguments(action, input)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     }
     if (!validVisualArguments(operation, args)) return Promise.resolve(visualStatus('error', 'invalid_input'));
-    if (operation === 'status') return Promise.resolve(this.#status());
+    if (operation === 'status') {
+      if (!this.#manual || !this.#manualSearchParameter) return Promise.resolve(this.#status());
+      const observation = this.#tail.then(() => this.#inspectManualSearch());
+      this.#tail = observation.catch(() => {});
+      return observation;
+    }
     const result = this.#tail.then(async () => {
       signal?.throwIfAborted();
       if (this.#closed || Date.now() >= this.lease.deadlineAt) return visualStatus('error', 'lease_expired');
@@ -1314,10 +1345,13 @@ export class ExtensionVisualBrowser {
       if (operation === 'ready') return this.#manual ? this.#finishManual() : this.#status();
       if (operation === 'show-login') return this.#manual && this.#child ? this.#presentManualWindow() : this.#status();
       if (operation === 'setup' || operation === 'navigate') this.policy.navigate(args.url);
-      if (operation === 'setup' && this.#child && this.#headless && !this.testHeadless) {
+      if (operation === 'setup' && this.#child && (this.#headless && !this.testHeadless
+        || !this.#manual && this.#searchParameterForSetup(args.url))) {
         // Explicit human setup is a navigation to the reviewed setup URL, not
         // recovery of a business submission. Persist the stopped auth profile
         // before one visible launch; keep this owner/session and original lease.
+        // A later search recovery also needs a fresh binding to its own term
+        // if the previous recovery left the work browser running visibly.
         // No screenshot/input crosses the human gate, and no original action
         // is replayed. Uncertain business writes must be reconciled beforehand.
         this.#starting = true;

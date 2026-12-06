@@ -961,3 +961,52 @@ test('manual completion isolated probe returns only scalar evidence and refuses 
   location.origin = 'https://foreign.test'; assert.deepEqual(probe(), { state: 'unknown' }); location.origin = origin;
   location.pathname = '/login'; assert.deepEqual(probe(), { state: 'unknown' });
 });
+
+test('public search manual recovery requires the exact query and only reports a visible site challenge', () => {
+  const origin = 'https://search.example.test', query = 'code + кириллица';
+  const policy = normalizeVisualManualCompletion({
+    success: [{ origin, pathPrefix: '/search', selectors: ['#results'], blocked: ['#captcha'] }],
+    publicSearch: { parameter: 'q', field: 'textarea[name="q"]',
+      captcha: [{ origin, pathPrefix: '/challenge', selector: '#captcha' }] },
+  }, { origins: [origin] });
+  assert.throws(() => normalizeVisualManualCompletion({ ...policy, publicSearch: { ...policy.publicSearch,
+    captcha: [{ origin: 'https://foreign.test', pathPrefix: '/challenge', selector: '#captcha' }] } }, { origins: [origin] }));
+  class Element {
+    hidden = false;
+    closest() { return null; }
+    getBoundingClientRect() { return { width: 30, height: 20 }; }
+  }
+  class PublicQuery extends Element { value = query; }
+  const field = new PublicQuery(), captcha = new Element();
+  const nodes = new Map([['textarea[name="q"]', [field]], ['#results', [new Element()]], ['#captcha', []]]);
+  const window = {}; window.top = window;
+  const setUrl = (path, terms = []) => {
+    const url = new URL(path, origin);
+    for (const term of terms) url.searchParams.append('q', term);
+    scope.location = url;
+  };
+  let listener;
+  const documentId = '00000000-0000-4000-8000-000000000001';
+  const scope = { window, URL, HTMLElement: Element, HTMLTextAreaElement: PublicQuery, HTMLInputElement: class extends Element {},
+    document: { readyState: 'complete', querySelectorAll: selector => nodes.get(selector) || [] },
+    crypto: { randomUUID: () => documentId },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    chrome: { runtime: { id: 'fixture', onMessage: { addListener(fn) { listener = fn; } } } } };
+  vm.runInNewContext(`(${installVisualAuthentication.toString()})(null,${JSON.stringify(policy)})`, scope);
+  const probe = (expected = query) => {
+    let result;
+    listener({ kind: 'manual-completion-probe', query: expected }, { id: 'fixture' }, value => { result = value; });
+    return JSON.parse(JSON.stringify(result));
+  };
+  setUrl('/search', [query]);
+  assert.deepEqual(probe(), { state: 'success', documentId });
+  field.value = 'earlier query'; assert.deepEqual(probe(), { state: 'unknown' }); field.value = query;
+  setUrl('/search', ['earlier query']); assert.deepEqual(probe(), { state: 'unknown' });
+  setUrl('/search', [query, query]); assert.deepEqual(probe(), { state: 'unknown' });
+  setUrl('/search/other', [query]); assert.deepEqual(probe(), { state: 'unknown' });
+  setUrl('/challenge'); assert.deepEqual(probe(), { state: 'unknown' });
+  nodes.set('#captcha', [captcha]); assert.deepEqual(probe(), { state: 'captcha', documentId });
+  assert.deepEqual(probe(null), { state: 'unknown' });
+  captcha.hidden = true; assert.deepEqual(probe(), { state: 'unknown' }); captcha.hidden = false;
+  setUrl('https://foreign.test/challenge'); assert.deepEqual(probe(), { state: 'unknown' });
+});

@@ -33,6 +33,7 @@ const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'naviga
 // origin, selector or any claim that a failed navigation executed a click.
 for (const reason of ['navigation_download_link', 'navigation_frame_unavailable', 'navigation_link_missing', 'navigation_origin_mismatch']) reasons.add(reason);
 reasons.add('select_option_unavailable');
+reasons.add('captcha_visible');
 for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_control_required', 'upload_timed_out']) reasons.add(reason);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
@@ -239,6 +240,8 @@ function validateResult(value, discardBrowserColorProfile) {
     || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state'
     || value.state !== (['clipboard_copied', 'clipboard_inserted'].includes(value.reason) ? 'ready' : 'error'))) fail();
   if (siteDialogInstructions.has(value.reason) && (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '')
+    || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession']))) fail();
+  if (value.reason === 'captcha_visible' && (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '')
     || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession']))) fail();
   if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
     || !uuid.test(value.sessionId) || Object.keys(value).sort().join(',') !== 'kind,reason,sessionId,state')) fail();

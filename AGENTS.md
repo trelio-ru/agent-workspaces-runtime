@@ -2224,6 +2224,11 @@ Exact legacy template bytes для распознавания при мигра�
   [Native Codex continuations](docs/agent-workspace-runtime.md#native-codex-bridge-session)
   share the registering Windows bridge for the current chat and session.
 
+Public search uses the [signed browser recovery contract](docs/visual-browser.md#выбор-представления-и-восстановление-ui).
+Return control in the same tab only for the exact query after the work guards
+are restored. Report CAPTCHA from fresh visible evidence, never from HTTP or
+manual state alone. Preserve the protected sign-in flow and request pacing.
+
 ## Git workflow
 
 - Канонический checkout регистрируется через `npm run git:configure-main` и

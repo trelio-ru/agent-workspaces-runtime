@@ -155,7 +155,7 @@ try {
           if (awaitingOriginalNavigation && initialNavigationFailure) return initialNavigationFailure;
           current = engine ? await engine.call('status') : current;
         }
-        if (!['preparing', 'manual_input_required'].includes(current.state)) break;
+        if (current.reason === 'captcha_visible' || !['preparing', 'manual_input_required'].includes(current.state)) break;
         await sleep(250);
       } while (Date.now() < until);
       return current;

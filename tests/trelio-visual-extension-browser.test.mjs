@@ -1764,6 +1764,72 @@ test('signed attachment policy downloads opaque originals without rendering them
     }
   });
 
+test('public search leaves the resolved CAPTCHA tab open and reads its exact results without a replay', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
+  const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-public-search-')));
+  const query = 'exact+query', search = '/search?q=exact%2Bquery';
+  let phase = 'captcha', hits = 0, window;
+  const listeners = new Set();
+  const server = http.createServer((request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (request.url === search) {
+      hits++;
+      if (phase === 'captcha') return response.writeHead(302, { Location: '/challenge' }).end();
+      return response.end(`<!doctype html><input name="q" value="${query}"><main id="results">Exact result fixture</main>`);
+    }
+    if (request.url === '/challenge') return response.writeHead(429).end(
+      `<!doctype html><div id="captcha">Human challenge</div><script>
+        fetch('/continue').then(() => location.replace(${JSON.stringify(search)}));
+      </script>`);
+    if (request.url === '/continue') {
+      if (phase === 'results') return response.writeHead(204).end();
+      listeners.add(response); response.once('close', () => listeners.delete(response)); return;
+    }
+    response.writeHead(404).end();
+  });
+  const owned = ownFixtureHttpServer(server, t.signal);
+  t.after(() => owned.stop());
+  await owned.listen();
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = new ExtensionVisualBrowser({ dependencies, origins: [origin], presentation: 'hidden', observationMode: 'text',
+    lease: { deadlineAt: Date.now() + 150_000 }, policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+    manualCompletion: { success: [{ origin, pathPrefix: '/search', selectors: ['#results'], blocked: ['#captcha'] }],
+      publicSearch: { parameter: 'q', field: 'input[name="q"]', captcha: [{ origin, pathPrefix: '/challenge', selector: '#captcha' }] } },
+    store: { directory, async prepare() {}, async read() { return null; }, async write() {}, close() {} },
+    testWindowController: value => { window = value; } });
+  t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+  const poll = async until => {
+    const deadline = Date.now() + 20_000;
+    let status;
+    do {
+      status = await browser.call('status');
+      if (until(status)) return status;
+      await new Promise(resolve => setTimeout(resolve, 200));
+    } while (Date.now() < deadline);
+    return status;
+  };
+  try {
+    assert.equal((await browser.call('setup', { url: origin + search })).state, 'manual_input_required');
+    const challenge = await poll(status => status.reason === 'captcha_visible');
+    assert.equal(challenge.reason, 'captcha_visible', JSON.stringify(challenge));
+    assert.equal((await browser.call('read-text')).reason, 'manual_control_active');
+    phase = 'results';
+    for (const response of listeners) response.writeHead(204).end();
+    listeners.clear();
+    assert.equal((await poll(status => status.state === 'ready')).state, 'ready');
+    const view = await browser.call('read-text');
+    assert.match(view.text, /Exact result fixture/u);
+    assert.equal(window.running(), true);
+    assert.equal(hits, 2, 'only the first navigation and the site returning from CAPTCHA');
+    assert.equal((await browser.call('request-ready', { frameId: view.frameId })).state, 'ready');
+  } finally {
+    await owned.stop();
+    try { await browser.close(); }
+    finally { await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+  }
+});
+
 test('signed manual completion closes only a stable authenticated document, saves once and resumes hidden without chat acknowledgement', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-manual-complete-')));
