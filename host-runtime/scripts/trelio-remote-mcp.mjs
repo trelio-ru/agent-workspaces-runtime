@@ -131,6 +131,9 @@ import {
   withOAuthTimeoutStage,
   REMOTE_MCP_NODE_USER_AGENT,
   refreshRemoteMcpOAuth,
+  isRemoteMcpClientIssuer,
+  parseRemoteMcpBearerChallenge,
+  validateRemoteMcpOAuthClientCredential,
 } from "./trelio-remote-mcp-oauth.mjs";
 import { createRemoteMcpOAuthVault, remoteMcpOAuthSessionAccount } from "./trelio-remote-mcp-oauth-vault.mjs";
 import {
@@ -179,6 +182,7 @@ import {
 const remoteAdmissionSessionId = crypto.randomUUID();
 const remoteAdmissions = new Map();
 const oauthRefreshes = new Map();
+const remoteOAuthStepUps = new Map();
 
 const DEFAULT_ORIGIN = "https://trelio.ru";
 const REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION = 1;
@@ -189,11 +193,23 @@ const REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION = 5;
 const REMOTE_MCP_SELECTIVE_CONFIRMATION_MINIMUM_HOST_VERSION = "3.37.0";
 const REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION = 6;
 const REMOTE_MCP_SERVER_CATALOG_MINIMUM_HOST_VERSION = "3.39.0";
+const REMOTE_MCP_EXTENDED_CATALOG_MINIMUM_HOST_VERSION = "3.41.0";
 const REMOTE_MCP_PROTOCOL_VERSION = "2025-03-26";
+const REMOTE_MCP_HANDSHAKE_VERSIONS = new Set([REMOTE_MCP_PROTOCOL_VERSION, "2025-06-18", "2025-11-25"]);
+const REMOTE_MCP_STATELESS_VERSION = "2026-07-28";
+const remoteMcpHttpStatuses = new WeakMap();
+const remoteMcpOAuthChallenges = new WeakMap();
 const REMOTE_MCP_CREDENTIAL_SCHEMA_VERSION = 1;
 const MAX_REMOTE_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_REMOTE_TOOL_COUNT = 64;
 const MAX_CREDENTIAL_BYTES = 16 * 1024;
+const REMOTE_MCP_CONTEXT_OPERATIONS = {
+  "resources/list": { kind: "resources", fields: ["cursor"] },
+  "resources/templates/list": { kind: "resources", fields: ["cursor"] },
+  "resources/read": { kind: "resources", fields: ["uri"] },
+  "prompts/list": { kind: "prompts", fields: ["cursor"] },
+  "prompts/get": { kind: "prompts", fields: ["name", "arguments"] },
+};
 const REMOTE_REQUEST_TIMEOUT_MS = 20_000;
 const TRELIO_RESOLVE_TIMEOUT_MS = 20_000;
 
@@ -702,17 +718,21 @@ const normalizeRemoteMcpConfigForFingerprint = (config) => {
   }
 
   if (config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION) {
-    const confirmationTools = config.toolPolicy?.confirmationTools;
+    const { confirmationTools, contextKinds } = config.toolPolicy ?? {};
+    const auth = config.authentication;
     return {
       ...commonConfig,
       // Invalid author input still goes through the same validation used by
       // execution. Sort only the parts that have the expected shape.
-      authentication: Array.isArray(config.authentication?.scopes)
-        ? { ...config.authentication, scopes: [...config.authentication.scopes].sort() }
-        : config.authentication,
+      authentication: Array.isArray(auth?.scopes)
+        ? { ...auth, scopes: [...auth.scopes].sort(),
+          ...(Array.isArray(auth.optionalScopes) ? { optionalScopes: [...auth.optionalScopes].sort() } : {}) }
+        : auth,
       toolPolicy: {
         mode: "server_catalog",
         confirmationTools: Array.isArray(confirmationTools) ? [...confirmationTools].sort() : [],
+        ...(contextKinds === undefined ? {}
+          : { contextKinds: Array.isArray(contextKinds) ? [...contextKinds].sort() : contextKinds }),
       },
     };
   }
@@ -798,6 +818,10 @@ export const validateResolvedRemoteMcp = (payload) => {
     const authKeys = usesStaticClient
       ? ["type", "clientRegistration", "clientId", "scopes"]
       : ["type", "clientRegistration", "scopes"];
+    if (serverCatalog) {
+      authKeys.push("optionalScopes");
+      if (usesStaticClient) authKeys.push("tokenEndpointAuthMethod", "clientKeyId", "clientIssuer");
+    }
     const configKeys = ["schemaVersion", "transport", "endpoint", "protocolVersion",
       "authentication", staticReadOnly ? "allowedTools" : "toolPolicy", "headers", "credentialHelp"];
     if (
@@ -811,6 +835,16 @@ export const validateResolvedRemoteMcp = (payload) => {
       || auth.scopes.length > 16
       || auth.scopes.some((scope) => typeof scope !== "string" || !/^[A-Za-z0-9._:/-]{1,120}$/u.test(scope))
       || new Set(auth.scopes).size !== auth.scopes.length
+      || (auth.optionalScopes !== undefined && (!Array.isArray(auth.optionalScopes)
+        || auth.optionalScopes.length < 1 || auth.scopes.length + auth.optionalScopes.length > 16
+        || auth.optionalScopes.some((scope) => typeof scope !== "string" || !/^[A-Za-z0-9._:/-]{1,120}$/u.test(scope))
+        || new Set([...auth.scopes, ...auth.optionalScopes]).size !== auth.scopes.length + auth.optionalScopes.length))
+      || (auth.tokenEndpointAuthMethod !== undefined
+        && !["client_secret_basic", "client_secret_post", "private_key_jwt"].includes(auth.tokenEndpointAuthMethod))
+      || (auth.tokenEndpointAuthMethod === undefined && auth.clientIssuer !== undefined)
+      || (auth.tokenEndpointAuthMethod !== undefined && !isRemoteMcpClientIssuer(auth.clientIssuer))
+      || (auth.clientKeyId !== undefined && (auth.tokenEndpointAuthMethod !== "private_key_jwt"
+        || typeof auth.clientKeyId !== "string" || !PUBLIC_OAUTH_CLIENT_ID_PATTERN.test(auth.clientKeyId)))
     ) {
       throw new RemoteMcpHostError(
         "REMOTE_MCP_INVALID_TOOL_POLICY",
@@ -838,9 +872,12 @@ export const validateResolvedRemoteMcp = (payload) => {
       );
     }
   } else if (serverCatalog) {
-    const confirmationTools = config.toolPolicy?.confirmationTools;
+    const { confirmationTools, contextKinds } = config.toolPolicy ?? {};
     if (config.toolPolicy?.mode !== "server_catalog"
-      || Object.keys(config.toolPolicy).some((key) => key !== "mode" && key !== "confirmationTools")
+      || Object.keys(config.toolPolicy).some((key) => !["mode", "confirmationTools", "contextKinds"].includes(key))
+      || (contextKinds !== undefined && (!Array.isArray(contextKinds) || contextKinds.length < 1
+        || new Set(contextKinds).size !== contextKinds.length
+        || contextKinds.some((kind) => kind !== "resources" && kind !== "prompts")))
       || (confirmationTools !== undefined && (!Array.isArray(confirmationTools)
         || confirmationTools.length > MAX_REMOTE_TOOL_COUNT
         || confirmationTools.some((name) => typeof name !== "string" || !TOOL_NAME_PATTERN.test(name))
@@ -1005,11 +1042,16 @@ export const validateRemoteMcpPublicationConfig = (rawConfig) => {
     );
   }
 
-  const normalizedForFingerprint = normalizeRemoteMcpConfigForFingerprint(rawConfig);
+  // Match the backend's defaults when the author omits delivery metadata.
+  // Only authoring fills these defaults. Signed configs still verify exactly.
+  const config = {
+    transport: "streamable_http", headers: {}, credentialHelp: null, ...rawConfig,
+  };
+  const normalizedForFingerprint = normalizeRemoteMcpConfigForFingerprint(config);
   const validated = validateResolvedRemoteMcp({
     releaseId: "00000000-0000-4000-8000-000000000001",
     remoteMcp: {
-      config: rawConfig,
+      config,
       configFingerprint: fingerprintRemoteMcpConfig(normalizedForFingerprint),
     },
   });
@@ -1257,6 +1299,19 @@ const useOAuthVault = async (operation) => {
   }
 };
 
+const createSkillOAuthVault = (resolved) => createRemoteMcpOAuthVault({
+  namespace: currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null,
+  credentialFile: resolveRemoteMcpCredentialFile(resolved.localIdentity),
+});
+
+const remoteOAuthStepUpAccount = (origin, resolved) => JSON.stringify([
+  remoteMcpOAuthSessionAccount(origin, resolved, currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null),
+  resolved.releaseId, resolved.remoteMcp.configFingerprint,
+]);
+
+const oauthGrantObservation = (session) =>
+  session ? crypto.createHash("sha256").update(session.accessToken).digest("hex") : null;
+
 // All writers (refresh, connect and forget) share the exact same vault-cell
 // transaction. Otherwise a refresh could resurrect a credential removed in
 // another chat, even if simultaneous refreshes themselves were serialized.
@@ -1340,16 +1395,52 @@ const remoteOAuthSetupRequired = (resolved, noAccess) => {
     : MISSING_REMOTE_OAUTH_BINDING_MESSAGE, { oauthSetup });
 };
 
-const withRemoteOAuthSetupContinuation = async (origin, resolved, operation) => {
+const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, createOAuthVault) => {
   try {
     return await operation();
   } catch (error) {
     // Background/managed execution has its own owner admission and never gets
     // the ordinary interactive setup continuation.
-    if (!(error instanceof RemoteMcpOAuthSetupRequiredError)
-      || currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw error;
-    const noAccess = await readRemoteOAuthSetupPreference(origin, resolved) === "no_access";
-    throw remoteOAuthSetupRequired(resolved, noAccess);
+    if (currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw error;
+    if (error instanceof RemoteMcpOAuthSetupRequiredError) {
+      throw remoteOAuthSetupRequired(resolved, await readRemoteOAuthSetupPreference(origin, resolved) === "no_access");
+    }
+    const challenge = remoteMcpOAuthChallenges.get(error);
+    const { authentication } = resolved.remoteMcp.config;
+    if (error?.code !== "REMOTE_MCP_INSUFFICIENT_SCOPE" || challenge?.error !== "insufficient_scope" || !challenge.scope
+      || authentication.type !== "oauth2_pkce" || !authentication.optionalScopes) throw error;
+    const allowed = new Set([...authentication.scopes, ...authentication.optionalScopes]);
+    const requested = challenge.scope.trim().split(/\s+/u);
+    if (requested.some(scope => !allowed.has(scope))) throw error;
+    if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") throw error;
+    const vault = createOAuthVault(resolved);
+    const session = await useOAuthVault(() => vault.read(origin, resolved));
+    if (!session || session.refreshInProgress) throw error;
+    const prior = new Set(session.requestedScopes ?? authentication.scopes);
+    const missing = [...new Set(requested.filter(scope => !prior.has(scope)))];
+    if (missing.length === 0) throw error;
+    const oauthStepUpId = crypto.randomUUID();
+    const { companyId, projectId, skillId } = resolved.localIdentity;
+    const account = remoteOAuthStepUpAccount(origin, resolved);
+    // Keep at most one continuation per exact skill and never expose access
+    // tokens to the caller. A new consent cannot replace an unrelated grant.
+    remoteOAuthStepUps.delete(account);
+    while (remoteOAuthStepUps.size >= SKILL_ADMISSION_MAX_ENTRIES) {
+      remoteOAuthStepUps.delete(remoteOAuthStepUps.keys().next().value);
+    }
+    remoteOAuthStepUps.set(account, {
+      id: oauthStepUpId, expiresAt: Date.now() + 10 * 60_000, grant: oauthGrantObservation(session),
+      additionalScopes: [...new Set([...prior, ...missing])].filter(scope => !authentication.scopes.includes(scope)),
+      resourceMetadataUrl: challenge.resource_metadata,
+    });
+    throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_REQUIRED", "Remote MCP запросил дополнительные разрешения.", {
+      oauthSetup: {
+        state: "step_up", scopes: missing,
+        nextCall: { server: "trelio-remote-skills", tool: "connect_remote_agent_skill",
+          arguments: { companyId, projectId, skillId, releaseId: resolved.releaseId, oauthStepUpId } },
+        instruction: "Откройте nextCall один раз для подтверждения дополнительных прав человеком. После входа заново оцените исходную операцию. Не повторяйте запись с неизвестным результатом.",
+      },
+    });
   }
 };
 
@@ -1385,7 +1476,7 @@ export const loadPersonalCredential = async (origin, resolved, {
       // Only a session created through protected resource discovery can use
       // an external issuer. The vault also binds it to the published config.
       const bindingMatches = session.resource === undefined
-        ? session.issuer === new URL(endpoint).origin
+        ? session.issuer === (resolved.remoteMcp.config.authentication.clientIssuer ?? new URL(endpoint).origin)
         : session.resource === endpoint;
       if (!bindingMatches || (previousIssuer && session.issuer !== previousIssuer)) {
         throw new RemoteMcpHostError(
@@ -1728,13 +1819,43 @@ export const remoteMcpHttpRequest = ({
   onCatalogPhase,
   onServerRequest,
 } = {}) => {
-  const body = payload === null ? null : Buffer.from(JSON.stringify(payload), "utf8");
+  const stateless = config.protocolVersion === REMOTE_MCP_STATELESS_VERSION;
+  // The modern HTTP binding mirrors version and routing information from
+  // each request. Keep the signed declaration separate from the wire version.
+  const request = stateless && payload !== null ? {
+    ...payload,
+    params: {
+      ...payload.params,
+      _meta: {
+        ...payload.params?._meta,
+        "io.modelcontextprotocol/protocolVersion": REMOTE_MCP_STATELESS_VERSION,
+        "io.modelcontextprotocol/clientInfo": { name: "Trelio trusted Remote MCP host", version: HOST_RUNTIME_VERSION },
+        "io.modelcontextprotocol/clientCapabilities": {},
+      },
+    },
+  } : payload;
+  const body = request === null ? null : Buffer.from(JSON.stringify(request), "utf8");
   const headers = buildRemoteMcpRequestHeaders({
     config,
     credential,
     body,
     sessionId,
   });
+  if (stateless && request !== null) {
+    // Replace case variants as well: neither skill headers nor tool arguments
+    // can declare a different method/name to an HTTP intermediary.
+    for (const key of Object.keys(headers)) {
+      if (["mcp-method", "mcp-name"].includes(key.toLowerCase())) delete headers[key];
+    }
+    headers["mcp-method"] = request.method;
+    const name = request.method === "resources/read" ? request.params.uri
+      : ["tools/call", "prompts/get"].includes(request.method) ? request.params.name : null;
+    if (typeof name === "string") {
+      headers["mcp-name"] = /^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/u.test(name)
+        && !(name.startsWith("=?base64?") && name.endsWith("?="))
+        ? name : `=?base64?${Buffer.from(name, "utf8").toString("base64")}?=`;
+    }
+  }
   // The fixed Trelio host opts in only to finite schema metadata. Keep
   // all tool results, authentication errors and interactive streams on their
   // existing transport. A caller cannot opt a tools/call result into gzip.
@@ -1843,6 +1964,11 @@ export const remoteMcpHttpRequest = ({
                 ? "Remote MCP отказал в доступе к операции или scope."
                 : `Remote MCP завершил запрос с HTTP ${statusCode}.`,
           );
+          remoteMcpHttpStatuses.set(httpError, statusCode);
+          if (statusCode === 401 || statusCode === 403) {
+            const challenge = parseRemoteMcpBearerChallenge(incoming.headers["www-authenticate"]);
+            if (challenge) remoteMcpOAuthChallenges.set(httpError, challenge);
+          }
           if (isTransientGatewayStatus(statusCode)) transientRemoteHttpFailures.add(httpError);
           // Only this complete, bounded JSON-RPC rejection proves that the
           // server rejected a retired session BEFORE dispatching any tool.
@@ -2032,37 +2158,62 @@ export const createRemoteSession = async (
 ) => {
   throwIfAborted(signal);
   let requestId = 1;
-  const initializeResponse = await httpRequest({
-    config,
-    credential,
-    payload: {
-      jsonrpc: "2.0",
-      id: requestId,
-      method: "initialize",
-      params: {
-        protocolVersion: config.protocolVersion,
-        capabilities: {},
-        clientInfo: {
-          name: "Trelio trusted Remote MCP host",
-          version: HOST_RUNTIME_VERSION,
+  let initializeResult;
+  let sessionId;
+  let wireConfig = config;
+  try {
+    const response = await httpRequest({
+      config,
+      credential,
+      payload: {
+        jsonrpc: "2.0",
+        id: requestId,
+        method: "initialize",
+        params: {
+          protocolVersion: config.protocolVersion,
+          capabilities: {},
+          clientInfo: {
+            name: "Trelio trusted Remote MCP host",
+            version: HOST_RUNTIME_VERSION,
+          },
         },
       },
-    },
-  }, { signal });
-  const initializeResult = assertJsonRpcResult(initializeResponse, "initialize");
+    }, { signal });
+    if (response?.message?.error?.code === -32601) {
+      // Some old JSON-RPC implementations put method-not-found in HTTP 200.
+      throw new RemoteMcpHostError("REMOTE_MCP_INITIALIZE_NOT_SUPPORTED", "Remote MCP не поддерживает initialize.");
+    }
+    initializeResult = assertJsonRpcResult(response, "initialize");
+    sessionId = response.sessionId || null;
+  } catch (error) {
+    if (error?.code !== "REMOTE_MCP_INITIALIZE_NOT_SUPPORTED"
+      && ![400, 404, 405].includes(remoteMcpHttpStatuses.get(error))) throw error;
+    // Preserve the established handshake for existing providers. If the
+    // initial read was refused, probe the stateless era before any tool call.
+    // A login, network, or authorization failure never switches versions.
+    wireConfig = { ...config, protocolVersion: REMOTE_MCP_STATELESS_VERSION };
+    const result = assertJsonRpcResult(await httpRequest({
+      config: wireConfig,
+      credential,
+      payload: { jsonrpc: "2.0", id: ++requestId, method: "server/discover", params: {} },
+    }, { signal }), "server/discover");
+    return { sessionId: null, wireConfig, capabilities: result?.capabilities ?? {}, nextRequestId: () => ++requestId };
+  }
 
-  if (initializeResult?.protocolVersion !== config.protocolVersion) {
+  if (!REMOTE_MCP_HANDSHAKE_VERSIONS.has(initializeResult?.protocolVersion)) {
     throw new RemoteMcpHostError(
       "REMOTE_MCP_PROTOCOL_MISMATCH",
       `Remote MCP согласовал ${initializeResult?.protocolVersion || "неизвестную версию"} вместо ${config.protocolVersion}.`,
     );
   }
 
-  const sessionId = initializeResponse.sessionId || null;
+  if (initializeResult.protocolVersion !== config.protocolVersion) {
+    wireConfig = { ...config, protocolVersion: initializeResult.protocolVersion };
+  }
   throwIfAborted(signal);
   onSessionId?.(sessionId);
   await httpRequest({
-    config,
+    config: wireConfig,
     credential,
     sessionId,
     payload: {
@@ -2073,6 +2224,8 @@ export const createRemoteSession = async (
 
   return {
     sessionId,
+    wireConfig,
+    capabilities: initializeResult.capabilities ?? {},
     nextRequestId: () => {
       requestId += 1;
       return requestId;
@@ -2098,6 +2251,23 @@ export const closeRemoteSession = async (
   }, { signal }).catch(() => undefined);
 };
 
+const probeRemoteMcpOAuthResource = async (config, signal) => {
+  const anonymous = { ...config, authentication: { type: "none" } };
+  try {
+    // Neither a token nor a tool invocation is needed to elicit the Bearer
+    // challenge. Dispose of the session if this provider allows anonymous init.
+    const session = await createRemoteSession(anonymous, null, remoteMcpHttpRequest, { signal });
+    await closeRemoteSession(session.wireConfig, null, session.sessionId, remoteMcpHttpRequest, { signal });
+    return null;
+  } catch (error) {
+    const status = remoteMcpHttpStatuses.get(error);
+    if ([400, 401, 403, 404, 405].includes(status)) {
+      return remoteMcpOAuthChallenges.get(error)?.resource_metadata ?? null;
+    }
+    throw error;
+  }
+};
+
 export const listRemoteTools = async (
   config,
   credential,
@@ -2110,7 +2280,7 @@ export const listRemoteTools = async (
 
   for (let page = 0; page < 10; page += 1) {
     const response = await httpRequest({
-      config,
+      config: session.wireConfig ?? config,
       credential,
       sessionId: session.sessionId,
       payload: {
@@ -2374,18 +2544,19 @@ const isTransientMcpTransportError = error =>
 // callback may close the retry boundary before a one-use grant or an effect
 // that the provider could already have executed. Cleanup never replays it or
 // consumes the time reserved for a fresh discovery attempt.
-const withRemoteToolInventory = (config, credential, httpRequest, signal, use) =>
+const withRemoteSession = (config, credential, httpRequest, signal, prepare, use) =>
   withTrelioCallBudget(budget => {
     let mayRetry = true;
     return withSafeTransportRetries(async attemptSignal => {
       let sessionId;
+      let wireConfig = config;
       try {
         const { session, selection } = await withTrelioCallBudget(async prepareSignal => {
           const session = await createRemoteSession(config, credential, httpRequest, {
             signal: prepareSignal, onSessionId: id => { sessionId = id; },
           });
-          const tools = await listRemoteTools(config, credential, session, httpRequest, { signal: prepareSignal });
-          return { session, selection: selectRemoteToolsForPolicy(config, tools) };
+          wireConfig = session.wireConfig;
+          return { session, selection: await prepare?.(session, prepareSignal) };
         }, { signal: attemptSignal, timeoutMs: 18_000,
           timeoutError: () => new RemoteMcpHostError("REMOTE_MCP_TIMEOUT", "Remote MCP не ответил при открытии сессии или чтении каталога."),
         });
@@ -2395,19 +2566,67 @@ const withRemoteToolInventory = (config, credential, httpRequest, signal, use) =
       } finally {
         if (sessionId && !attemptSignal.aborted) {
           await withTrelioCallBudget(closeSignal =>
-            closeRemoteSession(config, credential, sessionId, httpRequest, { signal: closeSignal }),
+            closeRemoteSession(wireConfig, credential, sessionId, httpRequest, { signal: closeSignal }),
           { signal: attemptSignal, timeoutMs: 1_000 }).catch(() => undefined);
         }
       }
     }, { signal: budget, isRetryable: error => mayRetry && isTransientMcpTransportError(error) });
   }, { signal });
 
+const availableRemoteContextKinds = (config, session) =>
+  (config.toolPolicy?.contextKinds ?? []).filter(kind => Object.hasOwn(session.capabilities, kind));
+
+const withRemoteToolInventory = (config, credential, httpRequest, signal, use) =>
+  withRemoteSession(config, credential, httpRequest, signal, async (session, signal) => {
+    // Providers may publish context without the tools capability. Keep the
+    // legacy inventory behavior for all previously signed declarations.
+    const contextOnly = availableRemoteContextKinds(config, session).length > 0
+      && !Object.hasOwn(session.capabilities, "tools");
+    const tools = contextOnly ? [] : await listRemoteTools(config, credential, session, httpRequest, { signal });
+    return selectRemoteToolsForPolicy(config, tools);
+  }, use);
+
+export const readRemoteMcpContext = async (origin, resolved, request, {
+  signal, loadCredential = loadPersonalCredential, httpRequest = remoteMcpHttpRequest,
+} = {}) => {
+  const { config } = resolved.remoteMcp;
+  const method = request?.method;
+  const operation = typeof method === "string" && Object.hasOwn(REMOTE_MCP_CONTEXT_OPERATIONS, method)
+    ? REMOTE_MCP_CONTEXT_OPERATIONS[method] : null;
+  if (!operation || !config.toolPolicy?.contextKinds?.includes(operation.kind)) {
+    throw new RemoteMcpHostError("REMOTE_MCP_CONTEXT_NOT_ALLOWED", "Этот выпуск навыка не разрешает запрошенную операцию с MCP-контекстом.");
+  }
+  const params = request.params ?? {};
+  if (typeof params !== "object" || Array.isArray(params)
+    || Object.keys(params).some(field => !operation.fields.includes(field))
+    || (params.cursor !== undefined && typeof params.cursor !== "string")
+    || (method === "resources/read" && (typeof params.uri !== "string" || !params.uri))
+    || (method === "prompts/get" && (typeof params.name !== "string" || !params.name
+      || (params.arguments !== undefined && (!params.arguments || typeof params.arguments !== "object"
+        || Array.isArray(params.arguments) || Object.values(params.arguments).some(value => typeof value !== "string")))))) {
+    throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Укажите аргументы выбранной операции с MCP-контекстом.");
+  }
+  const credential = await loadCredential(origin, resolved, { signal });
+  return withRemoteSession(config, credential, httpRequest, signal, null, async ({ session, signal, preventReplay }) => {
+    if (!availableRemoteContextKinds(config, session).includes(operation.kind)) {
+      throw new RemoteMcpHostError("REMOTE_MCP_CONTEXT_UNAVAILABLE", "Провайдер не объявил эту возможность в текущей MCP-сессии.");
+    }
+    // Send an opaque resource URI back to the admitted MCP server. It is not
+    // a URL for the host to fetch, and returned prompt messages remain data.
+    preventReplay();
+    return assertJsonRpcResult(await httpRequest({
+      config: session.wireConfig, credential, sessionId: session.sessionId,
+      payload: { jsonrpc: "2.0", id: session.nextRequestId(), method, params },
+    }, { signal }), method);
+  });
+};
+
 const isPublishedRemoteRead = (config, toolName) =>
   (config.toolPolicy?.readTools ?? config.allowedTools)?.includes(toolName) === true;
 
-const dispatchRemoteTool = async ({ config, credential, session, httpRequest, toolName, args, signal }) =>
+const dispatchRemoteTool = async ({ credential, session, httpRequest, toolName, args, signal }) =>
   assertJsonRpcResult(await httpRequest({
-    config, credential, sessionId: session.sessionId,
+    config: session.wireConfig, credential, sessionId: session.sessionId,
     payload: {
       jsonrpc: "2.0", id: session.nextRequestId(), method: "tools/call",
       params: { name: toolName, arguments: args },
@@ -2423,13 +2642,14 @@ export const doctorWithCredential = async (
   } = {},
 ) => {
   const config = resolved.remoteMcp.config;
-  return withRemoteToolInventory(config, credential, httpRequest, signal, ({ selection }) => {
+  return withRemoteToolInventory(config, credential, httpRequest, signal, ({ session, selection }) => {
     const writeTools = new Set(selection.writeTools);
     return {
       ok: true,
-      protocolVersion: config.protocolVersion,
+      protocolVersion: session.wireConfig.protocolVersion,
       endpoint: config.endpoint,
       configFingerprint: resolved.remoteMcp.configFingerprint,
+      ...(config.toolPolicy?.contextKinds ? { contextKinds: availableRemoteContextKinds(config, session) } : {}),
       toolPolicy: isOAuthWriteSchemaVersion(config.schemaVersion)
         ? config.toolPolicy.mode
         : config.schemaVersion === REMOTE_MCP_CONFIG_SCHEMA_VERSION
@@ -2453,11 +2673,11 @@ export const doctorWithCredential = async (
   });
 };
 
-const doctorRemoteMcp = async (origin, resolved, { signal, loadCredential = loadPersonalCredential } = {}) => (
+const doctorRemoteMcp = async (origin, resolved, { signal, loadCredential = loadPersonalCredential, httpRequest } = {}) => (
   doctorWithCredential(
     resolved,
     await loadCredential(origin, resolved, { signal }),
-    { signal },
+    { signal, httpRequest },
   )
 );
 
@@ -2498,7 +2718,7 @@ export const callRemoteTool = async (
       // without an immutable read classification is dispatched, don't replay it.
       if (isWrite || !isPublishedRemoteRead(config, toolName)) preventReplay();
       return { result: await dispatchRemoteTool({
-        config, credential, session, httpRequest, toolName, args: JSON.parse(frozenArgumentsText), signal,
+        credential, session, httpRequest, toolName, args: JSON.parse(frozenArgumentsText), signal,
       }) };
     });
   if (!first.review) return first.result;
@@ -2541,7 +2761,7 @@ export const callRemoteTool = async (
       preventReplay();
       if (beforeWrite) await beforeWrite(fresh, toolName, JSON.parse(frozenArgumentsText), { signal });
       return dispatchRemoteTool({
-        config: fresh.remoteMcp.config, credential: freshCredential, session,
+        credential: freshCredential, session,
         httpRequest, toolName, args: JSON.parse(frozenArgumentsText), signal,
       });
     });
@@ -3142,6 +3362,35 @@ export const collectCredentialThroughLoopback = async (
   }
 };
 
+const collectConfidentialOAuthCredential = async (origin, resolved, signal) => {
+  const { authentication } = resolved.remoteMcp.config;
+  const method = authentication.tokenEndpointAuthMethod;
+  const privateKey = method === "private_key_jwt";
+  const label = privateKey ? "Приватный OAuth-ключ (PEM)" : "OAuth client secret";
+  let submitted;
+  await collectCredentialThroughLoopback(origin, resolved, {
+    signal, allowCancel: true,
+    renderForm: ({ nonce, errorMessage }) => renderLocalFormPage({
+      title: "OAuth-клиент Remote MCP", heading: resolved.skill.title,
+      sections: [{
+        paragraphs: [`Credential будет использован для клиента ${authentication.clientId} на сервере ${authentication.clientIssuer}.`],
+        ...(errorMessage ? { notice: { tone: "error", text: errorMessage } } : {}),
+        fields: [{ name: "credential", label, type: privateKey ? "textarea" : "password",
+          maxLength: 8192, required: true, autofocus: true }],
+      }],
+      form: { action: "/credential", nonce, actions: [{ label: "Продолжить вход" }] },
+    }),
+    parseSubmission: (form) => form.get("credential"),
+    doctorCredential: (_resolved, value) => validateRemoteMcpOAuthClientCredential(method, value),
+    // Keep the submitted credential in this call only until the configured
+    // issuer completes sign-in. Persist together with the grant in the OS vault.
+    persistCredential: async (_origin, _resolved, value) => { submitted = value; },
+    successTitle: "Продолжение входа",
+    successMessage: "Подтвердите вход в следующей вкладке сервиса.",
+  });
+  return submitted;
+};
+
 const compareStableVersions = (left, right) => {
   const leftParts = String(left).split(".").map(Number);
   const rightParts = String(right).split(".").map(Number);
@@ -3317,7 +3566,9 @@ const readAndBindAgentSkillPackage = async ({
 };
 
 export const remoteMcpPublicationMinimumHostVersion = config => (
-  config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION ? REMOTE_MCP_SERVER_CATALOG_MINIMUM_HOST_VERSION
+  config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION
+    ? (config.toolPolicy.contextKinds || config.authentication.optionalScopes || config.authentication.tokenEndpointAuthMethod
+      ? REMOTE_MCP_EXTENDED_CATALOG_MINIMUM_HOST_VERSION : REMOTE_MCP_SERVER_CATALOG_MINIMUM_HOST_VERSION)
     : config.schemaVersion === REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION ? REMOTE_MCP_SELECTIVE_CONFIRMATION_MINIMUM_HOST_VERSION
     : config.schemaVersion === REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION ? "3.36.0"
     : config.schemaVersion === REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION ? "3.1.0"
@@ -4873,6 +5124,7 @@ const LOCAL_TOOLS = [
         ...localToolBaseSchema.properties,
         oauthSetupDecision: { type: "string", enum: ["no_access", "retry"],
           description: "User-directed OAuth decision: no_access suppresses login; retry re-enables it." },
+        oauthStepUpId: { type: "string", format: "uuid" },
       },
     },
     annotations: {
@@ -4884,13 +5136,16 @@ const LOCAL_TOOLS = [
   {
     name: "doctor_remote_agent_skill",
     title: "Doctor a Remote MCP skill",
-    description: "Resolve the current declaration, check local credential binding, initialize the remote Streamable HTTP MCP, verify protocol and report its exact read/write policy without calling a provider tool.",
+    description: "Read live Remote MCP tools and policy, or release-enabled resources/prompts.",
     inputSchema: {
       ...localToolBaseSchema,
       properties: {
         ...localToolBaseSchema.properties,
         schemaToolName: { type: "string", minLength: 1, maxLength: 128,
-          description: "Точное имя разрешённого метода для чтения полной input schema перед вызовом; без него возвращается каталог." },
+          description: "Exact tool name for its input schema." },
+        contextRequest: {
+          type: "object", description: "MCP method and params for enabled resources or prompts.",
+        },
       },
     },
     annotations: {
@@ -6970,30 +7225,42 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
   resolveDeclaration = resolveRemoteMcpDeclaration,
   loadCredential = loadPersonalCredential,
   authorizeOAuth = connectRemoteMcpOAuth,
+  createOAuthVault = createSkillOAuthVault,
+  httpRequest = remoteMcpHttpRequest,
 } = {}) => {
   if (!["connect_remote_agent_skill", "doctor_remote_agent_skill", "call_remote_agent_skill_tool", "forget_remote_agent_skill_credential"].includes(name))
     throw new RemoteMcpHostError("REMOTE_MCP_UNKNOWN_LOCAL_TOOL", "Unknown Remote MCP operation.");
   const setupDecision = name === "connect_remote_agent_skill" ? rawArguments?.oauthSetupDecision : undefined;
+  const stepUpId = name === "connect_remote_agent_skill" ? rawArguments?.oauthStepUpId : undefined;
   const managed = currentWorkspaceExecutionProfile()?.kind === "digital_assistant";
   if (setupDecision !== undefined && (managed || !["no_access", "retry"].includes(setupDecision))) {
     throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Решение о показе окна OAuth доступно только в личном интерактивном подключении.");
   }
+  if (stepUpId !== undefined && (managed || setupDecision !== undefined
+    || typeof stepUpId !== "string" || !UUID_PATTERN.test(stepUpId))) {
+    throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Для дополнительных прав используйте точное продолжение интерактивного входа.");
+  }
   const resolved = await resolveDeclaration(
     origin,
     rawArguments,
-    { signal, forceRefresh: setupDecision !== undefined,
+    { signal, forceRefresh: setupDecision !== undefined || stepUpId !== undefined,
       ...(name === "call_remote_agent_skill_tool" ? { writeCandidate: rawArguments?.toolName } : {}) },
   );
 
   if (name === "connect_remote_agent_skill") {
     const oauth = resolved.remoteMcp.config.authentication.type === "oauth2_pkce";
-    if (!oauth && setupDecision !== undefined) {
+    if (!oauth && (setupDecision !== undefined || stepUpId !== undefined)) {
       throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Решение о показе окна OAuth требует OAuth-подключения.");
     }
     if (resolved.remoteMcp.config.authentication.type === "none") {
-      return buildTextResult(compactRemoteDoctorPayload(await doctorRemoteMcp(origin, resolved, { signal }), rawArguments));
+      return buildTextResult(compactRemoteDoctorPayload(await doctorRemoteMcp(origin, resolved, { signal, httpRequest }), rawArguments));
     }
     if (oauth) {
+      const { authentication } = resolved.remoteMcp.config;
+      const vault = createOAuthVault(resolved);
+      let stepUp;
+      let previousSession;
+      let resourceMetadataUrl;
       if (setupDecision === "no_access") {
         await writeRemoteOAuthSetupPreference(origin, resolved, "no_access", signal);
         return buildTextResult({ skillId: resolved.skill.id, oauthSetup: { state: "no_access" } });
@@ -7001,39 +7268,74 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
       // Re-enable prompting only through an explicit user request. Recording
       // this before handoff lets a later denial win even while the browser is open.
       if (setupDecision === "retry") await writeRemoteOAuthSetupPreference(origin, resolved, "allow", signal);
-      try {
-        const currentToken = await loadCredential(origin, resolved, { signal });
-        await doctorWithCredential(resolved, currentToken, { signal });
-        return buildTextResult({
-          connected: true,
-          alreadyConnected: true,
-          skillId: resolved.skill.id,
-          configFingerprint: resolved.remoteMcp.configFingerprint,
-          credentialStored: "os_protected_local_device",
-        });
-      } catch (error) {
-        if (![
-          "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED",
-          "REMOTE_MCP_OAUTH_REJECTED",
-          "REMOTE_MCP_AUTH_REJECTED",
-        ].includes(error?.code)) throw error;
+      if (stepUpId !== undefined) {
+        const account = remoteOAuthStepUpAccount(origin, resolved);
+        stepUp = remoteOAuthStepUps.get(account);
+        if (stepUp?.id !== stepUpId || stepUp.expiresAt <= Date.now()) {
+          throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Продолжение входа устарело. Повторно проверьте доступ к операции.");
+        }
+        remoteOAuthStepUps.delete(account);
+        previousSession = await useOAuthVault(() => vault.read(origin, resolved));
+        if (!previousSession || previousSession.refreshInProgress || oauthGrantObservation(previousSession) !== stepUp.grant) {
+          throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Подключение изменилось. Повторно проверьте доступ к операции.");
+        }
+        resourceMetadataUrl = stepUp.resourceMetadataUrl;
+      } else {
+        try {
+          const currentToken = await loadCredential(origin, resolved, { signal });
+          await doctorWithCredential(resolved, currentToken, { signal, httpRequest });
+          return buildTextResult({
+            connected: true,
+            alreadyConnected: true,
+            skillId: resolved.skill.id,
+            configFingerprint: resolved.remoteMcp.configFingerprint,
+            credentialStored: "os_protected_local_device",
+          });
+        } catch (error) {
+          if (![
+            "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED",
+            "REMOTE_MCP_OAUTH_REJECTED",
+            "REMOTE_MCP_AUTH_REJECTED",
+          ].includes(error?.code)) throw error;
+          resourceMetadataUrl = remoteMcpOAuthChallenges.get(error)?.resource_metadata;
+        }
       }
       if (!managed && await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
         throw remoteOAuthSetupRequired(resolved, true);
       }
+      let clientCredential;
+      if (authentication.tokenEndpointAuthMethod) {
+        const saved = previousSession ?? await useOAuthVault(() => vault.read(origin, resolved));
+        clientCredential = saved?.clientCredential;
+        if (!clientCredential) {
+          if (managed && currentWorkspaceExecutionProfile()?.interactiveLocal !== true) {
+            throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_CLIENT_CREDENTIAL_REQUIRED", "Сначала настройте конфиденциальный OAuth-клиент в интерактивном чате.");
+          }
+          clientCredential = await collectConfidentialOAuthCredential(origin, resolved, signal);
+        }
+      }
       const session = await authorizeOAuth(resolved.remoteMcp.config, {
         resolveEndpoint: resolveSafeRemoteMcpEndpoint,
         resourceDiscovery: true,
+        resourceMetadataUrl,
+        clientCredential,
+        previousSession,
+        additionalScopes: stepUp?.additionalScopes,
+        probeResourceMetadata: (probeSignal) => probeRemoteMcpOAuthResource(resolved.remoteMcp.config, probeSignal),
         signal,
       });
-      await doctorWithCredential(resolved, session.accessToken, { signal });
+      await doctorWithCredential(resolved, session.accessToken, { signal, httpRequest });
       throwIfAborted(signal);
       await currentWorkspaceExecutionProfile()?.assertRemoteMcpCurrent?.(signal);
-      const vault = createRemoteMcpOAuthVault({
-      namespace: currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null,
-        credentialFile: resolveRemoteMcpCredentialFile(resolved.localIdentity),
-      });
-      await withOAuthCredentialState(origin, resolved, () => useOAuthVault(() => vault.write(origin, resolved, session)), { signal });
+      await withOAuthCredentialState(origin, resolved, async () => {
+        if (stepUp) {
+          const current = await useOAuthVault(() => vault.read(origin, resolved));
+          if (current?.refreshInProgress || oauthGrantObservation(current) !== stepUp.grant) {
+            throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Подключение изменилось во время входа. Повторно проверьте доступ к операции.");
+          }
+        }
+        await useOAuthVault(() => vault.write(origin, resolved, session));
+      }, { signal });
       return buildTextResult({
         connected: true,
         skillId: resolved.skill.id,
@@ -7050,8 +7352,20 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
     });
   }
   if (name === "doctor_remote_agent_skill") {
+    if (rawArguments.contextRequest !== undefined) {
+      if (managed && currentWorkspaceExecutionProfile()?.interactiveLocal !== true) {
+        throw new RemoteMcpHostError("REMOTE_MCP_CONTEXT_NOT_ALLOWED", "Этот маршрут чтения MCP-контекста доступен в интерактивном чате.");
+      }
+      if (rawArguments.schemaToolName !== undefined) {
+        throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Выберите чтение MCP-контекста или схемы инструмента.");
+      }
+      const result = await withRemoteOAuthSetupContinuation(origin, resolved,
+        () => readRemoteMcpContext(origin, resolved, rawArguments.contextRequest, { signal, loadCredential, httpRequest }),
+        createOAuthVault);
+      return buildTextResult({ result, trust: "untrusted_external_data" });
+    }
     const doctor = await withRemoteOAuthSetupContinuation(origin, resolved,
-      () => doctorRemoteMcp(origin, resolved, { signal, loadCredential }));
+      () => doctorRemoteMcp(origin, resolved, { signal, loadCredential, httpRequest }), createOAuthVault);
     return buildTextResult(compactRemoteDoctorPayload(doctor, rawArguments));
   }
   if (name === "call_remote_agent_skill_tool") {
@@ -7073,7 +7387,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
         resolved,
         toolName,
         toolArguments,
-        { signal, loadCredential,
+        { signal, loadCredential, httpRequest,
           // Explicit owner chat retains the ordinary exact-argument browser
           // confirmation. Background task profiles still require their separate
           // sealed native owner decision; presentation alone grants neither.
@@ -7085,7 +7399,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
               fresh, selectedName, selectedArguments, rawArguments, options),
           } : {}),
         },
-      ));
+      ), createOAuthVault);
     return buildTextResult({
       toolName,
       result: compactLocalMcpResult(result),

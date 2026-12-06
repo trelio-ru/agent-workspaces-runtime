@@ -233,8 +233,8 @@ resolve.
 
 ## Remote MCP
 
-Декларативный `remoteMcpExecution` фиксирует HTTPS endpoint, protocol
-`2025-03-26`, auth mode, безопасные headers и tool policy: schema v1 с exact
+Декларативный `remoteMcpExecution` фиксирует HTTPS endpoint, начальную версию
+протокола `2025-03-26`, auth mode, безопасные headers и tool policy: schema v1 с exact
 read-only allowlist, schema v2 `all_read_only` для credential-free provider-а
 либо schema v3 `exact_with_confirmed_writes` с OAuth PKCE/DCR и точными
 непересекающимися read/write lists. Schema v2 требует host `>=1.13.3`, v3 –
@@ -248,6 +248,19 @@ endpoint, затем в корне. Документ должен назвать
 OAuth issuer может быть на отдельном HTTPS origin. Адреса входа, регистрации
 и обмена кодов принадлежат найденному issuer. Для native OAuth Трелио действует
 фиксированный issuer.
+
+Host принимает `2025-06-18` и `2025-11-25` из ответа `initialize`. Если
+сервер отклоняет handshake как неподдерживаемый, хост проверяет
+`server/discover` с `2026-07-28`. Дальше версия и возможности клиента
+передаются с каждым запросом. HTTP-заголовки зеркалируют метод и имя цели.
+Для stateless маршрута не создаётся сессия и не посылается `DELETE`.
+Проверка протокола всегда предшествует вызову инструмента.
+[Версии MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+
+Ссылка `resource_metadata` из Bearer challenge позволяет найти нестандартный
+адрес метаданных. Документ должен назвать точный MCP endpoint. Для OAuth
+issuer хост пробует RFC 8414 и поддерживаемые пути OpenID Connect Discovery.
+Refresh сохраняет исходный issuer и выбранные адреса документов метаданных.
 
 Если issuer стороннего MCP объявляет `client_id_metadata_document_supported: true`
 и не публикует endpoint регистрации, host использует публичный
@@ -265,11 +278,21 @@ endpoint при входе, обмене и refresh. Refresh используе�
 клиента и для Client ID Metadata Documents. Fixed client ID входит в fingerprint
 декларации. Host требует для него опубликованные PKCE S256 и public client auth
 method `none`.
+
+Для конфиденциального клиента v6 издатель задаёт `clientIssuer` и
+`tokenEndpointAuthMethod` для зарегистрированного `clientId`.
+Поддерживаются `client_secret_basic`, `client_secret_post` и
+`private_key_jwt` (RSA/RS256 или P-256/ES256, опциональный `clientKeyId`).
+Секрет или PEM-ключ вводится в защищённой локальной форме и сохраняется
+только в системном хранилище сессии. Проверенный issuer получает
+клиентскую аутентификацию только при обмене и обновлении токена.
+
 Bundled `trelio-remote-skills` host:
 
 - повторяет live resolve перед каждым действием;
 - блокирует private, mapped, NAT64 и 6to4 адреса и pin-ит проверенный DNS;
-- выполняет `initialize` и полный paginated `tools/list` перед doctor и call;
+- открывает сессию либо проверяет stateless версию перед doctor и call.
+  Для операций с инструментами читает полный paginated `tools/list`;
 - при временном транспортном отказе даёт до трёх попыток в исходном бюджете.
   Каждая попытка повторно проверяет endpoint и живой каталог новой сессии.
   Вызов инструмента можно повторить только для точного read-only имени из
@@ -322,6 +345,22 @@ Descriptions, schemas и tool results внешнего MCP считаются un
 компании тот же валидатор проверяет конфигурацию до шифрования на устройстве.
 В список входят имена опубликованных инструментов, выбор пользователя при
 OAuth и согласование самой публикации навыка остаются самостоятельными шагами.
+
+Функции v6, требующие host `>=3.41.0`:
+
+- `toolPolicy.contextKinds` включает `resources`, `prompts` или оба.
+  `doctor_remote_agent_skill` показывает доступные виды и принимает
+  `contextRequest` со стандартным `method` и `params` для
+  `resources/list`, `resources/templates/list`, `resources/read`,
+  `prompts/list` или `prompts/get`. Следующие страницы используют
+  `nextCursor`. URI передаётся только MCP-серверу, а ответ считается
+  внешними данными. Фоновый ассистент не использует этот интерактивный маршрут.
+- `authentication.optionalScopes` перечисляет права, которые можно запросить
+  дополнительно. Ответ `403` с Bearer `insufficient_scope` для разрешённых
+  прав возвращает одноразовый `oauthSetup.nextCall`. Пользователь подтверждает
+  их в OAuth браузере. Следующее обращение к инструменту оценивается отдельно.
+- `authentication.tokenEndpointAuthMethod` включает конфиденциальный OAuth,
+  описанный выше. Декларация и журналы не содержат закрытого значения.
 
 Doctor выдаёт назначения/annotations допустимых tools и ignored policy
 mismatches без всех input schemas. Перед вызовом выбранного tool агент читает

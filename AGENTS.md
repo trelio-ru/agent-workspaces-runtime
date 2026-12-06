@@ -2371,12 +2371,23 @@ Exact legacy template bytes для распознавания при мигра�
   uses the stable public Trelio document URL as client ID. Keep its exact URL,
   IPv4 loopback callback and public-client metadata compatible with existing
   sessions. Sign-in, exchange and refresh send the exact MCP resource.
+  Keep the legacy handshake and accept negotiated 2025-06-18/2025-11-25.
+  Probe 2026-07-28 before any provider tool call after an unsupported
+  handshake. Use request metadata and matching HTTP routing headers without
+  initializing a session in the stateless protocol. A live Bearer challenge
+  can select resource metadata only for the exact MCP endpoint. OIDC
+  discovery and refresh keep the exact issuer bound to the grant.
   Remote MCP v5 проверяет доступность и роль каждой объявленной команды
   отдельно. Изменение каталога провайдера не должно блокировать другие команды.
   Отдельное подтверждение определяется `confirmationTools` (по умолчанию `[]`).
   После него хост заново проверяет допуск выбранной команды перед вызовом.
   Управляемый ассистент использует отдельное решение владельца для записи.
   Remote MCP v6 выбирает весь живой OAuth-каталог вместо fixed allowlist.
+  `contextKinds`, `optionalScopes` и confidential OAuth входят в fingerprint
+  v6 и требуют host 3.41.0+. Контекст читается через допущенный MCP endpoint.
+  Дополнительные scopes требуют Bearer challenge и нового согласия человека.
+  Закрытый ключ или секрет вводится в локальной форме и хранится вместе с
+  OAuth-сессией в OS vault. Декларация содержит только публичные параметры.
   Provider annotations не разрешают replay и не заменяют решение владельца
   фонового ассистента. Интерактивные подтверждения задаёт издатель.
   See [Remote MCP](docs/agent-skills-and-secrets.md#remote-mcp).

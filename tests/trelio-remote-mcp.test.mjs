@@ -35,6 +35,7 @@ import {
   resolveCompanySkillPublicationMetadata,
   protectPublicationDraft,
   openCredentialFormInBrowser,
+  readRemoteMcpContext,
   persistLocalProposalProviderSelection,
   readLocalProposalAppResource,
   remoteMcpHttpRequest,
@@ -1401,6 +1402,41 @@ test("Remote MCP v6 publishes an OAuth server catalog with no fixed lists", () =
     { code: "REMOTE_MCP_INVALID_TOOL_POLICY" });
 });
 
+test("Remote MCP v6 reads only the context classes enabled by its release", async () => {
+  const config = validateRemoteMcpPublicationConfig({
+    ...serverCatalogConfig,
+    toolPolicy: { mode: "server_catalog", contextKinds: ["resources", "prompts"] },
+  });
+  assert.equal(remoteMcpPublicationMinimumHostVersion(config), "3.41.0");
+  assert.deepEqual(config.toolPolicy.contextKinds, ["prompts", "resources"]);
+  const resolved = { remoteMcp: { config } };
+  const events = [];
+  const options = {
+    loadCredential: async () => "synthetic-token",
+    httpRequest: async ({ config: wire, credential, payload }) => {
+      assert.equal(wire.endpoint, config.endpoint);
+      assert.equal(credential, "synthetic-token");
+      events.push([payload.method, payload.params]);
+      const result = payload.method === "initialize" ? {
+        protocolVersion: config.protocolVersion, capabilities: { resources: {}, prompts: {} },
+      } : { sample: true };
+      return { message: { jsonrpc: "2.0", id: payload.id, result } };
+    },
+  };
+  const read = (method, params) => readRemoteMcpContext("https://trelio.example", resolved, { method, params }, options);
+  const resourceUri = "file:///provider/overview";
+  assert.deepEqual(await read("resources/read", { uri: resourceUri }), { sample: true });
+  assert.deepEqual(await read("prompts/get", { name: "order_review", arguments: { id: "sample" } }), { sample: true });
+  assert.deepEqual(events.filter(([method]) => method.startsWith("tools/")), []);
+  assert.ok(events.some(([method, params]) => method === "resources/read" && params.uri === resourceUri));
+  assert.ok(events.some(([method, params]) => method === "prompts/get" && params.arguments.id === "sample"));
+  const previous = events.length;
+  await assert.rejects(read("tools/call", { name: "unexpected" }), { code: "REMOTE_MCP_CONTEXT_NOT_ALLOWED" });
+  await assert.rejects(readRemoteMcpContext("https://trelio.example", { remoteMcp: { config: serverCatalogConfig } },
+    { method: "resources/list" }, options), { code: "REMOTE_MCP_CONTEXT_NOT_ALLOWED" });
+  assert.equal(events.length, previous);
+});
+
 test("Remote MCP v6 discovers and invokes newly advertised tools using the same release", async () => {
   const config = validateRemoteMcpPublicationConfig({
     ...serverCatalogConfig,
@@ -1950,6 +1986,60 @@ const closeTestServer = async (server) => {
     server.close((error) => (error ? reject(error) : resolve()));
   });
 };
+
+test("Remote MCP negotiates session and stateless versions without replaying a tool call", async (t) => {
+  for (const protocolVersion of ["2025-11-25", "2026-07-28"]) {
+    await t.test(protocolVersion, async () => {
+      const stateful = protocolVersion === "2025-11-25";
+      const requests = [];
+      const name = "read_sample";
+      const server = await listenOnLoopback(async (req, res) => {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+        requests.push({ method: req.method, headers: req.headers, body });
+        if (body.method === "initialize" && !stateful) return res.writeHead(404).end();
+        if (body.method === "notifications/initialized" || req.method === "DELETE") return res.writeHead(202).end();
+        const result = body.method === "initialize" ? { protocolVersion, capabilities: { tools: {} } }
+          : body.method === "server/discover" ? { capabilities: { tools: {} } }
+          : body.method === "tools/list" ? { tools: [{ name }] } : { content: [] };
+        res.writeHead(200, {
+          "content-type": "application/json",
+          ...(stateful && body.method === "initialize" ? { "mcp-session-id": "older-session" } : {}),
+        }).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+      });
+      try {
+        const config = {
+          ...serverCatalogConfig, headers: {},
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        };
+        const resolved = { remoteMcp: { config } };
+        const httpRequest = (args, options) => remoteMcpHttpRequest(args, {
+          ...options, resolveEndpoint: (endpoint) => resolveSafeRemoteMcpEndpoint(endpoint, { allowInsecureTestEndpoint: true }),
+        });
+        await callRemoteTool("https://trelio.example", resolved, name, {}, {
+          httpRequest, loadCredential: async () => "synthetic-token",
+        });
+        assert.deepEqual(requests.map(({ body, method }) => body.method ?? method), stateful
+          ? ["initialize", "notifications/initialized", "tools/list", "tools/call", "DELETE"]
+          : ["initialize", "server/discover", "tools/list", "tools/call"]);
+        for (const { body, headers } of requests.slice(1)) {
+          assert.equal(headers["mcp-protocol-version"], protocolVersion);
+          if (stateful) assert.equal(headers["mcp-session-id"], "older-session");
+          else {
+            assert.equal(headers["mcp-method"], body.method);
+            assert.equal(body.params._meta["io.modelcontextprotocol/protocolVersion"], protocolVersion);
+            assert.deepEqual(body.params._meta["io.modelcontextprotocol/clientCapabilities"], {});
+            assert.equal(headers["mcp-name"], body.method === "tools/call" ? name : undefined);
+            assert.equal(headers["mcp-session-id"], undefined);
+          }
+        }
+      } finally {
+        await closeTestServer(server);
+      }
+    });
+  }
+});
 
 const requestLoopback = async (rawUrl, {
   method = "GET",

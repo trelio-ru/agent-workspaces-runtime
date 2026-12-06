@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { spawn } from "node:child_process";
 import dns from "node:dns/promises";
 import http from "node:http";
@@ -15,9 +15,13 @@ import {
   connectRemoteMcpOAuth,
   discoverRemoteMcpOAuth,
   oauthHttpJson,
+  parseRemoteMcpBearerChallenge,
   refreshRemoteMcpOAuth,
 } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
-import { loadPersonalCredential, forgetPersonalCredential, createHarnessConnection, executeRemoteMcpTool, RemoteMcpHostError } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import {
+  loadPersonalCredential, forgetPersonalCredential, createHarnessConnection,
+  executeRemoteMcpTool, RemoteMcpHostError, remoteMcpHttpRequest, resolveSafeRemoteMcpEndpoint,
+} from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { BrowserOpenError, withWorkspaceExecutionProfile, writePrivateJsonFile, readPrivateJsonFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createRemoteMcpOAuthVault } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
 
@@ -140,6 +144,85 @@ test("static Remote MCP client uses the same loopback and PKCE flow without DCR"
   await assert.rejects(discoverRemoteMcpOAuth(staticConfig, {
     httpJson: async () => ({ statusCode: 200, body: { ...metadata, token_endpoint_auth_methods_supported: ["client_secret_post"] } }),
   }), { code: "REMOTE_MCP_OAUTH_METADATA_INVALID" });
+});
+
+test("confidential clients authenticate only at the pinned token endpoint, including during step-up and refresh", async (t) => {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const secret = "synthetic:secret +";
+  for (const method of ["client_secret_basic", "client_secret_post", "private_key_jwt"]) {
+    await t.test(method, async () => {
+      const fixed = { ...config, authentication: {
+        type: "oauth2_pkce", clientRegistration: "static", tokenEndpointAuthMethod: method,
+        clientId: "test-client", clientIssuer: issuer, scopes: ["read"], optionalScopes: ["extra"],
+        ...(method === "private_key_jwt" ? { clientKeyId: "test-key" } : {}),
+      } };
+      const credential = method === "private_key_jwt" ? pem : secret;
+      const tokenEndpoint = `${issuer}/token`;
+      const grants = [], assertionIds = [];
+      const httpJson = async (url, request) => {
+        if (request.method !== "POST") {
+          assert.equal(request.authorization, undefined);
+          assert.equal(request.body, undefined);
+          return { statusCode: 200, body: {
+            issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: tokenEndpoint,
+            code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: [method],
+            token_endpoint_auth_signing_alg_values_supported: ["ES256"],
+          } };
+        }
+        assert.equal(url, tokenEndpoint, "there is no registration or secret delivery to the browser");
+        const form = new URLSearchParams(request.body);
+        assert.equal(form.get("resource"), fixed.endpoint);
+        grants.push(form.get("grant_type"));
+        if (method === "client_secret_basic") {
+          assert.equal(Buffer.from(request.authorization.slice(6), "base64").toString("utf8"), "test-client:synthetic%3Asecret+%2B");
+          assert.equal(form.has("client_secret") || form.has("client_id"), false);
+        } else {
+          assert.equal(request.authorization, undefined);
+          assert.equal(form.get("client_id"), "test-client");
+          if (method === "client_secret_post") assert.equal(form.get("client_secret"), secret);
+          else {
+            assert.equal(form.has("client_secret"), false);
+            assert.equal(form.get("client_assertion_type"), "urn:ietf:params:oauth:client-assertion-type:jwt-bearer");
+            const [head, body, signature] = form.get("client_assertion").split(".");
+            const decode = (value) => JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+            assert.deepEqual(decode(head), { alg: "ES256", typ: "JWT", kid: "test-key" });
+            const claims = decode(body);
+            assert.equal(claims.aud, tokenEndpoint);
+            assert.equal(claims.iss, "test-client");
+            assert.equal(claims.sub, "test-client");
+            assert.equal(claims.exp - claims.iat, 60);
+            assert.ok(verify("sha256", Buffer.from(`${head}.${body}`), {
+              key: publicKey, dsaEncoding: "ieee-p1363",
+            }, Buffer.from(signature, "base64url")));
+            assertionIds.push(claims.jti);
+          }
+        }
+        return { statusCode: 200, body: {
+          token_type: "Bearer", access_token: "synthetic-access", refresh_token: "synthetic-refresh",
+          expires_in: 3600, scope: "read extra",
+        } };
+      };
+      const connect = (additionalScopes) => connectRemoteMcpOAuth(fixed, {
+        additionalScopes, clientCredential: credential, httpJson,
+        openBrowserFn: async (startUrl) => {
+          const authorize = new URL(startUrl);
+          assert.equal(authorize.searchParams.get("scope"), "read extra");
+          for (const field of ["client_secret", "client_assertion"]) assert.equal(authorize.searchParams.has(field), false);
+          const callback = new URL(authorize.searchParams.get("redirect_uri"));
+          callback.searchParams.set("state", authorize.searchParams.get("state"));
+          callback.searchParams.set("code", "synthetic-code");
+          assert.equal(await requestCallback(callback), 200);
+        },
+      });
+      await assert.rejects(connect(["not-allowed"]), { code: "REMOTE_MCP_OAUTH_SCOPE_MISMATCH" });
+      const session = await connect(["extra"]);
+      assert.deepEqual(session.requestedScopes, ["read", "extra"]);
+      await refreshRemoteMcpOAuth(fixed, session, { httpJson });
+      assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
+      assert.equal(new Set(assertionIds).size, assertionIds.length);
+    });
+  }
 });
 
 test("OAuth opener failure and cancellation close the exact loopback listener", async (t) => {
@@ -583,6 +666,54 @@ test("Remote MCP uses the published client document for OAuth without registrati
   }
 });
 
+test("OAuth reads the Bearer challenge without using parameters from another scheme", () => {
+  const challenge = 'Basic realm="example, fallback", Bearer resource_metadata = "https://docs.example.com/custom?list=1,2",'
+    + ' error="insufficient_scope", scope="catalog:read catalog:export", Basic realm="ignored"';
+  assert.deepEqual(parseRemoteMcpBearerChallenge(challenge), {
+    resource_metadata: "https://docs.example.com/custom?list=1,2",
+    error: "insufficient_scope", scope: "catalog:read catalog:export",
+  });
+  assert.equal(parseRemoteMcpBearerChallenge('Basic realm="Bearer", scope="ignored"'), null);
+  assert.equal(parseRemoteMcpBearerChallenge('Bearer scope="a", scope="b"'), null);
+});
+
+test("explicit Bearer metadata can identify an issuer that publishes only tenant OIDC discovery", async () => {
+  const resourceMetadataUrl = "https://docs.example.com/mcp-resource";
+  const providerIssuer = "https://login.example.com/tenant";
+  const oidcMetadataUrl = `${providerIssuer}/.well-known/openid-configuration`;
+  const fixed = { ...config, authentication: { clientRegistration: "static", clientId: "test-client", scopes: ["read"] } };
+  const reads = [];
+  let resource = config.endpoint;
+  const httpJson = async (url, request) => {
+    if (request.method === "POST") {
+      assert.equal(url, "https://login.example.com/exchange");
+      assert.equal(new URLSearchParams(request.body).get("resource"), config.endpoint);
+      return { statusCode: 200, body: { token_type: "Bearer", access_token: "synthetic-access", expires_in: 3600 } };
+    }
+    reads.push(url);
+    if (url === resourceMetadataUrl) return { statusCode: 200, body: { resource, authorization_servers: [providerIssuer] } };
+    if (url === oidcMetadataUrl) return { statusCode: 200, body: {
+      issuer: providerIssuer, authorization_endpoint: "https://login.example.com/start",
+      token_endpoint: "https://login.example.com/exchange",
+      code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
+    } };
+    assert.ok(url.startsWith("https://login.example.com/.well-known/"));
+    return { statusCode: 404 };
+  };
+  const metadata = await discoverRemoteMcpOAuth(fixed, { resourceMetadataUrl, httpJson });
+  assert.deepEqual(reads, [
+    resourceMetadataUrl, "https://login.example.com/.well-known/oauth-authorization-server/tenant",
+    "https://login.example.com/.well-known/openid-configuration/tenant", oidcMetadataUrl,
+  ]);
+  reads.length = 0;
+  await refreshRemoteMcpOAuth(fixed, { ...metadata, clientId: "test-client", refreshToken: "synthetic-refresh" }, { httpJson });
+  assert.deepEqual(reads, [resourceMetadataUrl, oidcMetadataUrl]);
+  resource = "https://wrong.example.com/mcp";
+  await assert.rejects(discoverRemoteMcpOAuth(fixed, { resourceMetadataUrl, httpJson }), {
+    code: "REMOTE_MCP_OAUTH_METADATA_INVALID",
+  });
+});
+
 test("protected resource metadata for a different MCP endpoint cannot select an issuer", async () => {
   const requests = [];
   const httpJson = async (url) => {
@@ -806,6 +937,85 @@ const deferred = () => { let resolve; const promise = new Promise(done => { reso
 // These codec tests use an in-memory OS vault. Cross-process locking and native
 // private I/O are exercised separately below in a disposable real directory.
 const withSyntheticCredentialState = async (_root, operation) => operation();
+
+test("step-up follows the exact published scope challenge and does not resend the operation", async (t) => {
+  const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-oauth-step-up-")));
+  const previousHome = process.env.TRELIO_CONFIG_HOME;
+  process.env.TRELIO_CONFIG_HOME = directory;
+  t.after(async () => {
+    if (previousHome === undefined) delete process.env.TRELIO_CONFIG_HOME;
+    else process.env.TRELIO_CONFIG_HOME = previousHome;
+    await rm(directory, { recursive: true, force: true });
+  });
+  const origin = "https://trelio.example";
+  const { declaration, session, createVault } = refreshFixture();
+  const identity = { companyId: declaration.localIdentity.companyId, projectId: null,
+    skillId: declaration.localIdentity.skillId, releaseId: "11111111-1111-4111-8111-111111111111" };
+  const release = {
+    ...declaration, releaseId: identity.releaseId, skill: { id: identity.skillId },
+    remoteMcp: {
+      ...declaration.remoteMcp, config: {
+        ...config, schemaVersion: 6, protocolVersion: "2025-03-26", headers: {},
+        authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"], optionalScopes: ["extra"] },
+        toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+      },
+    },
+  };
+  const vault = createVault({ credentialFile: path.join(directory, "personal.json") });
+  const old = session("prior");
+  await vault.write(origin, release, old);
+  let required = "outside-release";
+  let calls = 0;
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.method === "notifications/initialized") return res.writeHead(202).end();
+    if (body.method === "tools/call") {
+      calls++;
+      return res.writeHead(403, { "www-authenticate": `Bearer error="insufficient_scope", scope="${required}"` }).end();
+    }
+    const result = body.method === "initialize" ? { protocolVersion: "2025-03-26" }
+      : { tools: [{ name: "sample" }] };
+    res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  let opened = 0;
+  const deps = {
+    resolveDeclaration: async () => release,
+    createOAuthVault: () => vault,
+    loadCredential: async () => (await vault.read(origin, release)).accessToken,
+    httpRequest: (raw, options) => remoteMcpHttpRequest(raw, {
+      ...options, resolveEndpoint: () => resolveSafeRemoteMcpEndpoint(
+        `http://127.0.0.1:${server.address().port}/mcp`, { allowInsecureTestEndpoint: true },
+      ),
+    }),
+    authorizeOAuth: async (_config, options) => {
+      opened++;
+      assert.deepEqual(options.additionalScopes, ["extra"]);
+      assert.equal(options.previousSession.accessToken, old.accessToken);
+      return { ...session("next"), requestedScopes: ["read", "extra"] };
+    },
+  };
+  const call = () => executeRemoteMcpTool(origin, "call_remote_agent_skill_tool",
+    { ...identity, toolName: "sample", arguments: {} }, deps);
+  await assert.rejects(call(), { code: "REMOTE_MCP_INSUFFICIENT_SCOPE" });
+  required = "extra";
+  let nextCall;
+  await assert.rejects(call(), (error) => {
+    assert.equal(error.code, "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED");
+    nextCall = error.details.oauthSetup.nextCall;
+    return true;
+  });
+  assert.equal(opened, 0);
+  await executeRemoteMcpTool(origin, nextCall.tool, nextCall.arguments, deps);
+  assert.equal(opened, 1);
+  assert.equal(calls, 2, "finishing OAuth does not resend the original call");
+  assert.deepEqual((await vault.read(origin, release)).requestedScopes, ["read", "extra"]);
+  await assert.rejects(executeRemoteMcpTool(origin, nextCall.tool, nextCall.arguments, deps),
+    { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+});
 
 test("interactive OAuth first use exposes one exact continuation and honors a persisted user refusal", async (t) => {
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-oauth-preference-")));
