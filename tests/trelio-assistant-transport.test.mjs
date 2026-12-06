@@ -3682,7 +3682,7 @@ test('encrypted task reads compose the SAME managed keys, HPKE, native exact pro
   }
 });
 
-for(const fixture of ['task','named','retained-task','portable-task','local-draft','local-base','scheduled-sibling'])test(`encrypted Workspace inspect open finish composes real Git, managed HPKE, native ciphertext and the SAME readonly cache (${fixture})`,{timeout:150000},async()=>{
+for(const fixture of ['task','named','retained-task','portable-task','local-draft','local-base','scheduled-sibling'])test(`encrypted Workspace inspect open finish composes real Git, managed HPKE, native ciphertext and the SAME readonly cache (${fixture})`,{timeout:150000},async t=>{
   const named=fixture==='named',retainedTask=fixture==='retained-task',portableTask=fixture==='portable-task';
   const localBase=fixture==='local-base',localTask=fixture==='local-draft'||localBase;
   let loseFinalHandoffResponse=false;
@@ -4613,7 +4613,24 @@ for(const fixture of ['task','named','retained-task','portable-task','local-draf
     }
     // A named archive remains independently readable; refusal of task evidence
     // cannot delete, rewrite or prohibit the accepted related-context save.
-    const inspection=await common.withWorkspaceExecutionProfile(f.profile,()=>common.inspectAcceptedWorkspace(f.identity.origin,{workspace:descriptor.workspaceId}));
+    const inspect=()=>common.withWorkspaceExecutionProfile(f.profile,()=>common.inspectAcceptedWorkspace(f.identity.origin,{workspace:descriptor.workspaceId}));
+    let inspection;
+    if(fixture==='task'){
+      // Simulate local Git and decryption outliving the first request. The
+      // recheck must use the same managed envelope reader and live scope.
+      const readSnapshot=globalThis.fetch,now=performance.now.bind(performance);
+      let elapsed=0,snapshotReads=0;
+      const clock=t.mock.method(performance,'now',()=>now()+elapsed);
+      globalThis.fetch=async(url,options)=>{
+        const response=await readSnapshot(url,options);
+        if(new URL(url).pathname.endsWith('/read-snapshot')&&++snapshotReads===1)elapsed=61_000;
+        return response;
+      };
+      try{
+        inspection=await inspect();
+        assert.equal(snapshotReads,2);
+      }finally{globalThis.fetch=readSnapshot;clock.mock.restore();}
+    }else inspection=await inspect();
     await common.validateAcceptedAssistantWorkState({inspection,assistantId:f.identity.assistantId,workspaceHead:selectedHead,previousHead:selectedHead});
     await assert.rejects(common.validateAcceptedAssistantWorkState({inspection,assistantId:f.identity.assistantId,workspaceHead:selectedHead,previousHead:head}),
       'old accepted head without this assistant state cannot attest noChange');

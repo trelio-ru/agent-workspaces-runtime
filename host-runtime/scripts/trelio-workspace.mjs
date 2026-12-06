@@ -16086,11 +16086,11 @@ export const resolveWorkspaceInspectionDirectory = async () => {
 // Only reads long enough to outlive the former foreground call need a
 // second live access check. A sealed local directory is not an ACL capability.
 export const recheckLongAcceptedWorkspaceRead = async ({
-  origin, token, workspaceId, acceptedHead, companyId, startedAt, signal,
+  origin, token, workspaceId, acceptedHead, companyId, startedAt, signal, readSnapshot = readJsonResponse,
 }) => {
   if (performance.now() - startedAt < TRELIO_CALL_BUDGET_MS) return;
   const response = await request(origin, token, "/api/agent-workspaces/workspaces/" + workspaceId + "/read-snapshot", { signal });
-  const fresh = validateWorkspaceReadSnapshot(await readJsonResponse(response), workspaceId);
+  const fresh = validateWorkspaceReadSnapshot(await readSnapshot(response), workspaceId);
   if (fresh.acceptedHead !== acceptedHead || fresh.company.id !== companyId) {
     throw new TrelioApiError(409, "Принятая ревизия папки изменилась во время передачи.", null, "WORKSPACE_OUTDATED");
   }
@@ -16104,12 +16104,13 @@ const materializeWorkspaceInspection = async ({
   companyEncryption,
   resolvePayloads,
   signal,
+  readSnapshot,
   startedAt = performance.now(),
 }) => {
   signal?.throwIfAborted();
   const { acceptedHead } = validateWorkspaceReadSnapshot(rawSnapshot, workspaceId);
   const assertCurrent = () => recheckLongAcceptedWorkspaceRead({
-    origin, token, workspaceId, acceptedHead, companyId: rawSnapshot.company.id, startedAt, signal,
+    origin, token, workspaceId, acceptedHead, companyId: rawSnapshot.company.id, startedAt, signal, readSnapshot,
   });
   const snapshot = await hydrateAgentCompanyEncryptedJson({
     value: rawSnapshot,
@@ -16562,16 +16563,22 @@ export const inspectAcceptedWorkspace = async (origin, options, { signal } = {})
       // existing request/initialization order and general payload resolver.
       const inspectionProfile=currentWorkspaceExecutionProfile();
       const preparedEncryption=await inspectionProfile?.prepareWorkspaceInspection?.({origin,workspaceId,requestOrigin:workspaceOrigin});
+      // Both snapshot requests use the same decoder. The managed profile
+      // checks the recipient and unwraps the envelope before the common
+      // validator can compare the current Workspace and accepted head.
+      const readSnapshot = async response => {
+        const snapshot = inspectionProfile?.readWorkspaceInspectionResponse
+          ? await inspectionProfile.readWorkspaceInspectionResponse(response) : await readJsonResponse(response);
+        return inspectionProfile?.unwrapWorkspaceInspectionSnapshot
+          ? inspectionProfile.unwrapWorkspaceInspectionSnapshot(snapshot) : snapshot;
+      };
       const snapshotHttpResponse = await request(
         workspaceOrigin,
         token,
         `/api/agent-workspaces/workspaces/${workspaceId}/read-snapshot`,
         { signal },
       );
-      const snapshotResponse=inspectionProfile?.readWorkspaceInspectionResponse
-        ? await inspectionProfile.readWorkspaceInspectionResponse(snapshotHttpResponse) : await readJsonResponse(snapshotHttpResponse);
-      const rawSnapshot=inspectionProfile?.unwrapWorkspaceInspectionSnapshot
-        ? await inspectionProfile.unwrapWorkspaceInspectionSnapshot(snapshotResponse) : snapshotResponse;
+      const rawSnapshot = await readSnapshot(snapshotHttpResponse);
       const { company, acceptedHead } = validateWorkspaceReadSnapshot(rawSnapshot, workspaceId);
       if(preparedEncryption && (preparedEncryption.runtime.company.id!==company.id
         || preparedEncryption.runtime.company.slug!==company.slug))denyWorkspaceExecutionProfile();
@@ -16588,6 +16595,7 @@ export const inspectAcceptedWorkspace = async (origin, options, { signal } = {})
         rawSnapshot,
         companyEncryption,
         signal,
+        readSnapshot,
         startedAt,
       }));
       signal?.throwIfAborted();

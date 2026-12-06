@@ -94,7 +94,8 @@ publication tooling также остаются вне этого публичн
   in MCP content so the model can see both. The private worker still validates
   the exact image, HTTPS origins and live protected input binding.
   An admitted encrypted accepted read reuses the bounded skill worker lifetime.
-  Native admission keeps its own short clock and the child rechecks the scope.
+  Native admission keeps its own short clock. Slow inspection rechecks the
+  accepted head through the original managed snapshot decoder and scope.
   Source attention gates intake before models: email INBOX all new; Telegram/MAX
   private incoming or native mention/direct reply. Ordinary group history stays
   at provider; scheduled review uses accepted per-task WORK.md bookmarks, not

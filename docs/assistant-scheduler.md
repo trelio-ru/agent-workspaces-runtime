@@ -4013,8 +4013,10 @@ Task and Workspace snapshot readers share the 32-MiB streaming decoder and
 4096-ref company/scope/epoch/entity-bound map. The SAME field hydrator, HPKE,
 TRELIOE1/chain reader, Git validator and read-only accepted cache reconstruct
 materials inside the existing assistant/device/task namespace. Every reuse
-still reads fresh native authority and verifies exact head/files. The final
-live pass and managed recipient-envelope identity are checked again after
+still reads fresh native authority and verifies exact head/files. If local
+materialization outlasts the ordinary call budget, the fresh snapshot uses the
+same managed envelope reader and checks the same company and accepted head.
+The final live pass and managed recipient-envelope identity are checked again after
 local work, before publishing the directory. No general payload resolver,
 second cache/vault or encrypted write/source/Secret/outcome permission follows from inspection alone.
 Unsupported old workers refuse rather than report loaded authority; neither
