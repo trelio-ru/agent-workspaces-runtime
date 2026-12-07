@@ -4029,6 +4029,7 @@ export const readAssistantCodexOwnerReply=(threadId,deliveryId,intakePass,option
  */
 export const runAssistantCodexPass = async ({ threadId, deliveryId, cwd, taskContext, intakeContext, execution }, options = {}) => {
   threadId = id(threadId); deliveryId = id(deliveryId);
+  const {followTaskLease,...lookupOptions}=options;
   if((taskContext!==undefined)===(intakeContext!==undefined)
     ||options.replyOnlyRecovery!==undefined&&(options.replyOnlyRecovery!==true||intakeContext===undefined)
     ||options.technicalReplyCorrection!==undefined&&(options.technicalReplyCorrection!==true||options.replyOnlyRecovery!==true))fail('ASSISTANT_CODEX_INVALID_INPUT');
@@ -4040,6 +4041,11 @@ export const runAssistantCodexPass = async ({ threadId, deliveryId, cwd, taskCon
   const workStateContext = intakeContext===undefined?assistantWorkStateContext(taskContext):assistantIntakeContext(intakeContext);
   execution = assistantExecutionConfiguration(execution);
   const workspaceRecoveryMode=workspaceRecoveryModeFor(options);
+  if(followTaskLease!==undefined&&(followTaskLease!==true||!options.signal
+    ||!options.continuationReview||options.requireAbsentMarker!==true||typeof options.beforeInvocation!=='function'
+    ||options.passTimeoutMs!==undefined||workStateContext.workMode==='discussion'||workspaceRecoveryMode
+    ||options.taskReadRecovery!==undefined||options.namedArchiveResume!==undefined))
+    fail('ASSISTANT_CODEX_INVALID_INPUT');
   if(options.retiredReconcile!==undefined){
     validateAssistantRetiredReconcile(options.retiredReconcile);
     if(options.retiredPass||intakeContext!==undefined||workStateContext.workMode==='discussion'
@@ -4163,21 +4169,24 @@ export const runAssistantCodexPass = async ({ threadId, deliveryId, cwd, taskCon
   if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) fail('ASSISTANT_CODEX_INVALID_INPUT');
   const readMetadata = options.readMetadata ?? readAssistantCodexMetadata;
   const readDelivery = options.readDelivery ?? readAssistantCodexDelivery;
-  const previous = await readDelivery(threadId, deliveryId, options);
+  // Only the owned execution follows the renewable lease. Native metadata
+  // and marker reads still use their usual bounded transport.
+  const previous = await readDelivery(threadId, deliveryId, lookupOptions);
   if(options.requireAbsentMarker===true&&previous.markerEvidence!=='absent')fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
   if (previous.state === 'completed' || previous.state === 'failed') return previous;
   // A durable caller distinguishes a never-sent lease from an uncertain prior
   // invocation. This adapter is invoked once after that boundary; it never
   // retries a running marker or chooses a different chat as a fallback.
   if (previous.state === 'running') fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
-  const metadata = await readMetadata(threadId, options);
+  const metadata = await readMetadata(threadId, lookupOptions);
   let expected, actual;
   try { [expected,actual] = await Promise.all([fs.realpath(cwd),fs.realpath(metadata.cwd)]); } catch { fail('ASSISTANT_CODEX_WORKSPACE_UNAVAILABLE'); }
   if (metadata.threadId !== threadId || actual !== expected) fail('ASSISTANT_CODEX_WORKSPACE_MISMATCH');
   await executeNativePass({ threadId, deliveryId, cwd: actual, workStateContext, execution }, options);
   // Absence is a PRE-start denial only. After the one launch, read the exact
   // ordinary positive receipt; requiring absence here would mask real success.
-  const result = await readDelivery(threadId, deliveryId, options.requireAbsentMarker===true?{...options,requireAbsentMarker:false}:options);
+  const result = await readDelivery(threadId, deliveryId, lookupOptions.requireAbsentMarker===true
+    ?{...lookupOptions,requireAbsentMarker:false}:lookupOptions);
   if (!['completed','failed'].includes(result.state)) fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
   if (result.state === 'completed') await confirmFreshAuthentication(options);
   return result;
@@ -4514,15 +4523,16 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
 
 const executeNativePass = async ({ threadId, deliveryId, cwd, workStateContext, execution }, options) => {
   const workspaceRecoveryMode=workspaceRecoveryModeFor(options);
+  const {followTaskLease,...preflight}=options;
   if(typeof options.startInvocation!=='function')fail('ASSISTANT_CODEX_INVALID_INPUT');
   const passTimeoutMs=options.passTimeoutMs??15*60_000;
   if(!Number.isSafeInteger(passTimeoutMs)||passTimeoutMs<100||passTimeoutMs>30*60_000)fail('ASSISTANT_CODEX_INVALID_INPUT');
-  if(await(options.readExecutionAvailability??readAssistantCodexExecutionAvailability)(execution,options)!==true)
+  if(await(options.readExecutionAvailability??readAssistantCodexExecutionAvailability)(execution,preflight)!==true)
     fail('ASSISTANT_CODEX_MODEL_UNAVAILABLE');
-  if(options.readinessProbe!==true)await(options.readHookReadiness??readAssistantCodexHookReadiness)(cwd,options);
-  const resolved=await context(options);
-  const timeout=AbortSignal.timeout(passTimeoutMs);
-  const signal=options.signal?AbortSignal.any([options.signal,timeout]):timeout;
+  if(options.readinessProbe!==true)await(options.readHookReadiness??readAssistantCodexHookReadiness)(cwd,preflight);
+  const resolved=await context(preflight);
+  const timeout=followTaskLease?null:AbortSignal.timeout(passTimeoutMs);
+  const signal=timeout?(options.signal?AbortSignal.any([options.signal,timeout]):timeout):options.signal;
   const rpcOptions={...options,executable:resolved.executable,environment:resolved.env,spawnProcess:resolved.spawnProcess,
     desktopOperation:true,nativeCwd:cwd,readTimeoutMs:passTimeoutMs,signal};
   let renewalFailure;

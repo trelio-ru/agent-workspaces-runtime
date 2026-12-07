@@ -567,6 +567,103 @@ for(const mode of ['completed','renewed','foreign','missing_binding','changed_mo
   }finally{await f.coordinator.close();}
 });
 
+test('ordinary continuation follows the renewed lease of its one native turn', async t=>{
+  const f=fixture(t),originalRun=f.options.native.run,readOutcome=f.options.client.readBusinessOutcome;
+  f.authority.workMode='task';
+  f.options.native.readPrerequisites=async()=>({fingerprint:'a'.repeat(64)});
+  let nativeCompleted=false;
+  f.options.client.readBusinessOutcome=async input=>nativeCompleted?readOutcome(input):{schemaVersion:1,state:'pending'};
+  f.options.native.run=async(input,options)=>{
+    const result=await originalRun(input,options);
+    result.turnId=result.receipt.split(':')[2];
+    return result;
+  };
+  f.events.push({id:randomUUID(),revision:'lease-continuation',taskId:f.taskId,wake:true});
+  await f.coordinator.pollOnce();
+  await f.coordinator.workOnce();
+  await assert.rejects(f.coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
+  const original=f.activePass(),pass=f.passes.get(original.deliveryId),marker=randomUUID();
+  f.advance(21*60_000);
+  pass.state='review_required';
+  f.options.passHost.continuePass=async input=>{
+    const resumed=input.continuation==='resume';
+    if(resumed)Object.assign(pass,{state:'leased',leaseRevision:input.expectedLeaseRevision+1,
+      leaseExpiresAt:new Date(f.options.now()+20*60_000).toISOString()});
+    return {schemaVersion:2,state:resumed?'resumed':'approved',reviewId:marker,invocationId:marker,
+      terminalTurnId:input.terminalTurnId,expectedLeaseRevision:input.expectedLeaseRevision,questionPath:null,
+      resumed:resumed?{leaseRevision:pass.leaseRevision,leaseExpiresAt:pass.leaseExpiresAt}:null,pass:{...pass}};
+  };
+  const timers=[],cancelled=new Set(),nativeTimeouts=[];
+  const {setTimeout:setTimer,clearTimeout:clearTimer,setInterval:setWatcher}=globalThis;
+  const timeout=AbortSignal.timeout.bind(AbortSignal);
+  let heartbeat;
+  t.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{
+    const timer=setTimer(callback,delay,...args);
+    timers.push({callback,deadline:f.options.now()+delay,timer});
+    return timer;
+  });
+  t.mock.method(globalThis,'clearTimeout',timer=>{cancelled.add(timer);return clearTimer(timer);});
+  t.mock.method(globalThis,'setInterval',(callback,delay,...args)=>{
+    if(delay===30_000)heartbeat=callback;
+    return setWatcher(callback,delay,...args);
+  });
+  t.mock.method(AbortSignal,'timeout',ms=>{nativeTimeouts.push(ms);return timeout(ms);});
+  const cwd=await fs.realpath(process.cwd());
+  const heldTerminal=Promise.withResolvers();
+  let starts=0,turnId;
+  const native=ownedRpc({threadId:original.threadId,cwd,onInput:text=>{
+    starts++;
+    assert.ok(text.startsWith(assistantDeliveryMarker(marker)+'\n'));
+  }});
+  f.options.native.recover=(input,options)=>runAssistantCodexPass(input,{
+    ...options,executable:process.execPath,environment:{},readWorkflow:async()=>'Installed task workflow',
+    readExecutionAvailability:async()=>true,readHookReadiness:async()=>{},
+    readMetadata:async()=>({threadId:original.threadId,cwd}),
+    readDelivery:async()=>nativeCompleted
+      ?{state:'completed',turnId,receipt:`codex:${original.threadId}:${turnId}`}
+      :{state:'uncertain',markerEvidence:'absent'},
+    spawnProcess:(...args)=>{
+      const child=native(...args);
+      const write=child.stdout.write.bind(child.stdout);
+      child.stdout.write=(line,...rest)=>{
+        const event=JSON.parse(line);
+        if(event.method!=='turn/completed')return write(line,...rest);
+        turnId=event.params.turn.id;
+        heldTerminal.resolve(()=>{nativeCompleted=true;write(line,...rest);});
+        return true;
+      };
+      return child;
+    },
+  });
+  await f.coordinator.close();
+  const coordinator=createAssistantCoordinator(f.options);
+  try{
+    const work=coordinator.workOnce();
+    work.catch(()=>{});
+    const release=await Promise.race([heldTerminal.promise,work.then(()=>assert.fail('continuation never started'))]);
+    // Let the active turn cross both the original twenty-minute lease and the
+    // former adapter's thirty-minute cap while the real watchdog renews it.
+    for(let tick=0;tick<74;tick++){
+      f.advance(30_000);
+      for(const entry of timers)if(entry.deadline<=f.options.now()&&!cancelled.has(entry.timer)){
+        cancelled.add(entry.timer);
+        entry.callback();
+      }
+      heartbeat();
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    release();
+    assert.equal((await work).state,'completed');
+    assert.equal(nativeTimeouts.some(ms=>ms>=20*60_000),false,'the native adapter cannot stop a renewed writer');
+    assert.equal(pass.leaseRevision,3,'the original resume and two ordinary renewals share one writer');
+    assert.equal(starts,1);
+    assert.equal(f.activePass(),null);
+    const inbox=createAssistantInbox({database:f.database,now:f.options.now});
+    assert.equal(inbox.readDelivery(original.deliveryId).state,'complete');
+    assert.equal(f.database.prepare('SELECT processed FROM assistant_inbox_events').get().processed,1);
+  }finally{await coordinator.close();}
+});
+
 test('real SQLite coordinator provisions one chat and wakes only on a mention or due cycle', async t=>{
   const f=fixture(t);await f.coordinator.pollOnce();
   assert.equal((await f.coordinator.workOnce()).kind,'provision');

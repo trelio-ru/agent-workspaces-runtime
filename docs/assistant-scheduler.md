@@ -480,7 +480,12 @@ reasoning, progress messages and waits do not consume an action budget.
 Each recovery still requires its own confirmed actions and receipts.
 
 An ordinary task with a live writer lease streams App Server notifications
-under that lease. The transport caps each JSON frame at 4 MiB and releases
+under that lease, including an ordinary continuation after a terminal
+marker. Recovery preparation stays bounded until the owned writer verifies
+the renewed lease through the existing admission. That lease then supplies
+the turn deadline, and every subsequent positive renewal of the same writer
+advances it. Restricted recovery retains its original deadlines.
+The transport caps each JSON frame at 4 MiB and releases
 processed frames. Completed browser observations do not spend a lifetime
 byte budget. Bounded metadata and history operations retain their total
 response limits. Terminal status still requires the persisted marker read-back.

@@ -261,8 +261,11 @@ publication tooling также остаются вне этого публичн
   invocation and thread overrides. Test the actual model-facing catalogue and
   native MCP call when a disposable model catalogue selects Code Mode.
   [Native invocation](docs/assistant-scheduler.md#native-invocation).
-- Fresh ordinary task execution follows the same live writer lease from
-  preflight to native read-back. A verified renewal advances only that lease.
+- Ordinary task execution follows the live writer lease from admission to
+  native read-back, including when resuming an ordinary task after a terminal
+  marker. Resume preparation uses the recovery deadline until the owned
+  writer has positively confirmed its renewed lease. Later verified
+  renewals advance that same lease, not the turn or its authority.
   The supervisor waits for its signed worker without a second elapsed cutoff.
   Keep the existing restricted-pass deadlines, terminal receipt and one-use
   native start. See the [scheduler contract](docs/assistant-scheduler.md).

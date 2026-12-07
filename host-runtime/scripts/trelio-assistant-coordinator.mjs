@@ -3160,11 +3160,14 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         if(!['leased','review_required'].includes(admitted.state)||!Number.isFinite(Date.parse(admitted.leaseExpiresAt))
           ||!recovering&&Date.parse(admitted.leaseExpiresAt)<=now())fail('ASSISTANT_PASS_REVIEW_REQUIRED');
         execution=assistantExecutionConfiguration(admitted.execution);
-        // An ordinary turn lives as long as its exact writer lease. The
-        // coordinator owns that clock from preflight through native read-back,
-        // so neither the native adapter nor a second elapsed timer may cut it
-        // short after a successful renewal. Restricted passes keep their bound.
-        const followTaskLease=admitted.workMode==='task'&&!continuation&&!recovering&&!reconciliation;
+        // An ordinary turn follows the exact renewable writer lease whether
+        // it starts fresh or resumes after a terminal marker. Before a resume
+        // acquires that lease, the existing recovery budget still bounds its
+        // native preflight. Restricted recovery retains its original clock.
+        const followContinuationLease=admitted.workMode==='task'&&!reconciliation&&continuation
+          &&!continuation.workspaceDraft&&!continuation.taskReadParent&&!continuation.namedArchiveSettled&&!continuation.capacity;
+        const followTaskLease=admitted.workMode==='task'&&!reconciliation
+          &&(followContinuationLease||!continuation&&!recovering);
         const limit=followTaskLease?Infinity:now()+maxObservationMs;
         const observePassUntil=leaseExpiresAt=>{
           if(observationTimer!==null)fail('ASSISTANT_PASS_REVIEW_REQUIRED');
@@ -3172,13 +3175,16 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
         };
         const observeTaskLease=live=>{
           const leaseExpiry=Date.parse(live.leaseExpiresAt);
-          if(observationTimer!==null||!Number.isSafeInteger(live.leaseRevision)||live.leaseRevision<0)
+          if(ordinaryObservation!==null||!Number.isSafeInteger(live.leaseRevision)||live.leaseRevision<0)
             fail('ASSISTANT_PASS_REVIEW_REQUIRED');
           const deadline=Math.min(limit,leaseExpiry);
           armObservation(deadline);
           ordinaryObservation={limit,leaseExpiry,deadline,revision:live.leaseRevision};
         };
-        if(continuation||recovering){
+        if(followContinuationLease){
+          armObservation(now()+maxObservationMs);
+          options.followTaskLease=true;
+        }else if(continuation||recovering){
           // These paths have no usable lease at native entry. Preflight is
           // bounded now. The corresponding callback arms the actual lease
           // only after the server has confirmed its recovery.
@@ -3237,7 +3243,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
             }}))fail('ASSISTANT_COORDINATOR_TASK_STOPPED');
             if(!samePass(await passHost.readActivePass()))fail('ASSISTANT_PASS_REVIEW_REQUIRED');lease();
             ownedSignal.throwIfAborted();
-            observePassUntil(live.leaseExpiresAt);
+            if(followContinuationLease)observeTaskLease(live);
+            else observePassUntil(live.leaseExpiresAt);
             taskPass=expectedPass;
           };
         }else if(recovering){
