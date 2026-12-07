@@ -398,6 +398,7 @@ export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_LIST_ITEMS_API = 'trelio.visual-list-items/v1';
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_EMBEDDED_TEXT_API = 'trelio.visual-embedded-text/v1';
+export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls/v1';
 export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
 export const VISUAL_EXTERNAL_NAVIGATION_API = 'trelio.visual-external-navigation/v1';
@@ -468,7 +469,7 @@ function validStandaloneVisualCommand(operation, args) {
     // The ordinary browser can read any visited page. Signed field checks and
     // exact-document assertions come from a skill's declared policy instead.
     return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
-      && !Object.hasOwn(args, 'embeddedTextPath')
+      && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'expectedPageUrl')
       && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
@@ -599,6 +600,8 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   }
   catch { return visualStatus('error', 'invalid_input'); }
   if (['wait', 'close', 'disconnect'].includes(operation) ? !args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length : !validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
+  if (Object.hasOwn(args, 'expectedPageUrl') && (!semanticControls || observationMode !== 'text'
+    || standaloneScope !== undefined || !origins.includes(new URL(args.expectedPageUrl).origin))) return visualStatus('error', 'invalid_input');
   // An exact read is scoped to the provider's explicit origin, even when its
   // ordinary browser session permits following external links. It carries no
   // new navigation policy and does not split or replace the current worker.

@@ -120,6 +120,69 @@ test('embedded panels require a signed exact parent and cannot mint input contro
   }
 });
 
+test('native exact page controls survive safe reads and refuse a same-document route change', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'exact-page-')));
+  const keyFile = path.join(directory, 'leaf.key'), certFile = path.join(directory, 'leaf.pem');
+  let browser, server, switchRoute = false;
+  const { promise: changed, resolve: reportChanged } = Promise.withResolvers();
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server?.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+  const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+  const testTlsSpki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+  server = https.createServer({ key, cert }, (request, response) => {
+    if (request.url === '/switch') { response.end(switchRoute ? 'yes' : 'no'); return; }
+    if (request.url === '/changed') { reportChanged(); response.end('ok'); return; }
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><title>Results</title><button onclick="this.textContent='Unexpected click'">Resolve result</button>
+      <table role="grid" aria-rowcount="1"><tr aria-rowindex="1"><td>Result one</td></tr></table>
+      <script>history.replaceState(null, '', '/results?q=caller%20secret-fixture');
+      const handle = setInterval(async () => {
+        if (await (await fetch('/switch')).text() !== 'yes') return;
+        clearInterval(handle);
+        history.replaceState(null, '', '/results?q=different');
+        await fetch('/changed');
+      }, 100);</script>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `https://127.0.0.1:${server.address().port}`;
+  const firstUrl = origin + '/results?q=caller+secret-fixture';
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+    observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 } });
+  assert.equal((await browser.call('navigate', { url: firstUrl })).state, 'ready');
+  assert.equal((await browser.call('read-text', { expectedPageUrl: firstUrl.replace('q=', 'token=') })).reason, 'invalid_input');
+  const rows = await browser.call('read-text', { expectedPageUrl: firstUrl, controlView: 'rows' });
+  assert.equal(rows.state, 'ready', rows.reason);
+  assert.equal(rows.pageVerified, true);
+  assert.equal(rows.controls.find(row => row.rowIndex === 1).label, 'Result one');
+  assert.doesNotMatch(JSON.stringify(rows), /secret-fixture/u);
+  const buttons = await browser.call('read-text', { expectedPageUrl: firstUrl, controlQuery: 'Resolve result' });
+  const { x, y } = buttons.controls.find(item => item.label === 'Resolve result');
+  switchRoute = true;
+  const deadline = AbortSignal.timeout(8000);
+  await Promise.race([changed, new Promise((_, reject) => deadline.addEventListener('abort', () => reject(new Error('Fixture route did not change')), { once: true }))]);
+  // No read or browser navigation has replaced the old observation. The
+  // native input guard must detect the changed query before the click.
+  assert.equal((await browser.call('click', { frameId: buttons.frameId, x, y })).reason, 'stale_frame');
+  const after = await browser.call('read-text', { expectedPageUrl: origin + '/results?q=different' });
+  assert.equal(after.pageVerified, true);
+  assert.doesNotMatch(after.text, /Unexpected click/u);
+});
+
 test('native embedded details read only the visible panel of a signed exact file', {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
 }, async t => {

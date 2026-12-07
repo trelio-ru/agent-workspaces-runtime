@@ -1176,6 +1176,9 @@ export class ExtensionVisualBrowser {
     // or an authenticated local client. Private transport commands are never
     // public aliases for model-selected debugger methods.
     if (!validBusinessFieldChecks(args?.checks, this.fieldCheckPolicy)) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (Object.hasOwn(args || {}, 'expectedPageUrl') && (!validVisualArguments(operation, args)
+      || !this.semanticControls || this.observationMode !== 'text' || this.standaloneBrowser
+      || !this.origins.includes(new URL(args.expectedPageUrl).origin))) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (!this.semanticControls && operation === 'read-text' && ['controlQuery', 'controlOffset', 'controlView'].some(key => Object.hasOwn(args || {}, key))) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'click' && Object.hasOwn(args || {}, 'expectedButtonLabel')
       && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
@@ -1448,6 +1451,7 @@ export class ExtensionVisualBrowser {
       // A dialog opened during extraction, or an older worker, cannot fulfill
       // the per-command exact read with an ordinary successful observation.
       if (args.expectedDocumentUrl && value.verifiedDocumentUrl !== args.expectedDocumentUrl) return visualStatus('error', 'stale_frame', { sessionId: this.sessionId });
+      if (args.expectedPageUrl && value.pageVerified !== true) return visualStatus('error', 'stale_frame', { sessionId: this.sessionId });
       this.#state = 'ready'; this.#setupReason = undefined;
       // A dialog answer may finish the original coordinate-selected download.
       // This label comes only from the authenticated extension's retained

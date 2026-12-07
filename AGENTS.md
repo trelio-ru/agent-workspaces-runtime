@@ -919,6 +919,9 @@ publication tooling также остаются вне этого публичн
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.
+  Signed collection observations pin the caller's HTTPS page and search query.
+  A same-document route change retires its coordinates at native dispatch.
+  Only the match flag crosses the browser result boundary.
   Managed visual/persistent profiles disable Chromium sign-in with both current
   and next-startup preferences; website login and personal Chrome stay separate.
   Website notifications are blocked and read back before provider navigation in

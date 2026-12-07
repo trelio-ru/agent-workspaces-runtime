@@ -522,6 +522,17 @@ export function readableLinkUrl(value) {
 export const TEXT_KIND = 'trelio.browser-text/v1';
 export const validExpectedDocumentUrl = value => typeof value === 'string' && value.length <= 512
   && value.startsWith('https://') && !/[?#]/u.test(value) && readableLinkUrl(value) === value;
+// Search pages can carry one caller-supplied query. The receipt only returns
+// a match flag, so no search term or redirected query is exported by the host.
+export function validExpectedPageUrl(value) {
+  if (typeof value !== 'string' || value.length > 1536 || !value.startsWith('https://')
+    || value.includes('#') || readableLinkUrl(value) !== value) return false;
+  const { search, searchParams } = new URL(value);
+  if (!search) return !value.endsWith('?');
+  const entries = [...searchParams];
+  return entries.length === 1 && entries[0][0] === 'q' && entries[0][1].trim().length > 0
+    && !/[\u0000-\u001f\u007f]/u.test(entries[0][1]);
+}
 const fail = () => { throw new Error('VISUAL_RESULT_INVALID'); };
 const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 const string = (v, max) => typeof v === 'string' && v.length <= max && v.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(v);
@@ -536,12 +547,15 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
     ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
     ...(Object.hasOwn(v || {}, 'documentReference') ? ['documentReference'] : []),
+    ...(Object.hasOwn(v || {}, 'pageVerified') ? ['pageVerified'] : []),
     ...(Object.hasOwn(v || {}, 'verifiedDocumentUrl') ? ['verifiedDocumentUrl'] : [])]) || v.kind !== TEXT_KIND || v.state !== 'ready' || v.reason !== 'none') fail();
   if (Object.hasOwn(v, 'verifiedDocumentUrl') && !validExpectedDocumentUrl(v.verifiedDocumentUrl)) fail();
   if (Object.hasOwn(v, 'documentReference') && (typeof v.documentReference !== 'string'
     || v.documentReference.length > 512 || readableLinkUrl(v.documentReference) !== v.documentReference)) fail();
   if (Object.hasOwn(v, 'linkTargetsLimited') && v.linkTargetsLimited !== true) fail();
   const semantic = Object.hasOwn(v, 'nextControlsOffset');
+  if (Object.hasOwn(v, 'pageVerified') && (v.pageVerified !== true || !semantic
+    || v.credentialContentOmitted || v.verifiedDocumentUrl || v.embeddedTextPath || v.fieldChecks)) fail();
   if (semantic && v.nextControlsOffset !== null && (!Number.isInteger(v.nextControlsOffset) || v.nextControlsOffset < 1 || v.nextControlsOffset > 1200)) fail();
   if (Object.hasOwn(v, 'controlStats') && (!semantic || !exact(v.controlStats, ['toggles', 'hidden', 'disabled', 'geometry', 'occluded', 'unlabelled', 'projected'])
     || Object.values(v.controlStats).some(count => !Number.isInteger(count) || count < 0 || count > 1200))) fail();

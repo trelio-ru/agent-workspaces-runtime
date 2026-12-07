@@ -86,6 +86,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     return undefined;
   }
+  function matchesExpectedPage(raw, expected) {
+    if (raw === expected) return true;
+    try {
+      const current = new URL(raw), target = new URL(expected);
+      // The service may reserialize the exact query (e.g. '+' to '%20').
+      // Compare all decoded parameters and the same route, never a subset.
+      return !current.username && !current.password && !current.hash
+        && current.origin === target.origin && current.pathname === target.pathname
+        && current.searchParams.toString() === target.searchParams.toString();
+    } catch { return false; }
+  }
   let socket, frame, pendingLink, manual = config.manual === true, tail = Promise.resolve();
   // The host may miss the private acknowledgement after work guards are
   // restored. Reissue that local receipt without replaying the transition.
@@ -1501,7 +1512,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return value;
   }
   async function captureTextValue(args = {}, navigationStage, originalDocument) {
-    const { expectedDocumentUrl, ...readerArgs } = args;
+    const { expectedDocumentUrl, expectedPageUrl = originalDocument?.expectedPageUrl, ...readerArgs } = args;
     frame = undefined;
     navigationStage?.('observe_tab');
     let tab = await selected();
@@ -1534,6 +1545,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Check it before extraction and again across the existing loader fence.
     // The content adapter needs only the pagination offset for an exact read.
     if (expectedDocumentUrl && committedBrowserFrameUrl(tree.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
+    // Collection results can change via history.replaceState without changing
+    // Chromium's loader. Bind observations and later coordinates to the exact
+    // caller-selected page, while leaving its URL out of the renderer response.
+    if (expectedPageUrl && (config.standaloneBrowser || privateDocument
+      || !matchesExpectedPage(committedBrowserFrameUrl(tree.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
     const panelPath = readerArgs.embeddedTextPath;
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(committedBrowserFrameUrl(tree.frameTree.frame), panelPath))) throw Error('invalid_input');
@@ -1555,6 +1571,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId
       || expectedDocumentUrl && committedBrowserFrameUrl(after.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const { credentialContentOmitted } = observation;
+    if (expectedPageUrl && (credentialContentOmitted
+      || !matchesExpectedPage(committedBrowserFrameUrl(after.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
     // Partial text does not authorize showing or answering a subsequent
     // native site dialog. Also omit references from the protected document.
@@ -1565,7 +1583,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // The panel returns text only. Its receipt cannot be used as coordinates
     // for the parent page or as authority to answer a native site dialog.
     if (panelPath === undefined) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
-      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument };
+      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl };
     const reference = credentialContentOmitted ? undefined : documentReference(committedBrowserFrameUrl(after.frameTree.frame));
     // Same-document browser history can move between slides without replacing
     // the loader. Never attach a new slide ID to controls observed on the old one.
@@ -1576,7 +1594,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     return { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
       scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
-      ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}) };
+      ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}),
+      ...(expectedPageUrl ? { pageVerified: true } : {}) };
   }
   async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the
@@ -2017,6 +2036,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Review the controls of a redacted form like any other current frame.
     // Its separate capture and clipboard code still keeps field values local.
     const guardedDocumentId = await credentialGuard(tab.id, f.credentialContentOmitted === true);
+    if (f.expectedPageUrl) {
+      const current = (await command(tab.id, 'Page.getFrameTree')).frameTree.frame;
+      if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
+        || !matchesExpectedPage(committedBrowserFrameUrl(current), f.expectedPageUrl)) throw Error('stale_frame');
+    }
     // The guard is an asynchronous native message. Navigation, document
     // refusal or detach can retire the frame while its reply is pending.
     // Recheck before consuming the token or dispatching the first input.
