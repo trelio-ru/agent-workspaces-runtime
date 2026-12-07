@@ -11,7 +11,7 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
       || !/^\/(?:[a-zA-Z0-9_-]{1,28}\/){1,4}$/u.test(route.prefix) || typeof route.suffix !== 'string'
       || !/^(?:\/[a-zA-Z0-9_-]{1,28})?$/u.test(route.suffix)
-      || !['none', 'tab', 'gid'].includes(route.selector)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+      || !['none', 'tab', 'gid', 'slide'].includes(route.selector)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     const key = JSON.stringify([route.origin, route.prefix, route.suffix]);
     if (keys.has(key)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     keys.add(key);

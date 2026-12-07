@@ -392,6 +392,7 @@ export const VISUAL_ATTACHMENT_FILE_API = 'trelio.visual-attachment-file/v1';
 export { INLINE_TEXT_KIND as VISUAL_INLINE_TEXT_API } from './trelio-visual-result.mjs';
 export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect/v1';
 export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v1';
+export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
 export const VISUAL_EXTERNAL_NAVIGATION_API = 'trelio.visual-external-navigation/v1';
 // Signed providers can retain the complete auth state of their own isolated

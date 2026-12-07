@@ -55,7 +55,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return navigationGenerations.get(tabId);
   }
   function documentReference(raw) {
-    if (!config.referenceRoutes?.length) return undefined;
+    if (!raw || !config.referenceRoutes?.length) return undefined;
     const url = new URL(raw);
     if (url.username || url.password) return undefined;
     for (const route of config.referenceRoutes) {
@@ -74,6 +74,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const query = url.searchParams.getAll('gid');
         if (query.length > 1 || (query.length && !/^\d{1,14}$/u.test(query[0])) || (selected && query.length && selected !== query[0])) return undefined;
         if (selected || query.length) reference.hash = 'gid=' + (selected || query[0]);
+      } else if (route.selector === 'slide') {
+        // Google Slides stores its selected page in the top-frame fragment.
+        // Only one native object ID survives. Tracking/other anchors never do.
+        const slides = new URLSearchParams(url.hash.slice(1)).getAll('slide');
+        if (slides.length > 1 || slides.length && !/^id\.[A-Za-z0-9_-]{1,120}$/u.test(slides[0])) return undefined;
+        if (slides.length) reference.hash = 'slide=' + slides[0];
       }
       return reference.href.length <= 512 ? reference.href : undefined;
     }
@@ -1521,7 +1527,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     else dialogGuards.set(tab.id, generation);
     frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId, at: Date.now(), width, height, cssWidth: width, cssHeight: height,
       credentialContentOmitted, privateDocument };
-    const reference = credentialContentOmitted ? undefined : documentReference(after.frameTree.frame.url);
+    const reference = credentialContentOmitted ? undefined : documentReference(committedBrowserFrameUrl(after.frameTree.frame));
+    // Same-document browser history can move between slides without replacing
+    // the loader. Never attach a new slide ID to controls observed on the old one.
+    if (reference && /#slide=/u.test(reference)
+      && reference !== documentReference(committedBrowserFrameUrl(tree.frameTree.frame))) {
+      frame = undefined;
+      throw Error('stale_frame');
+    }
     return { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
       scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
       ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}) };

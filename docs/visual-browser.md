@@ -1171,11 +1171,15 @@ HTTP/другой browser transport не является fallback.
 
 `VISUAL_DOCUMENT_REFERENCE_API` позволяет signed провайдеру закрепить
 `referenceRoutes` за владельцем браузерной сессии. Каждый маршрут задаёт точные
-`origin`, `prefix`, `suffix` и ключ вкладки `tab` или `gid`. `read-text`
+`origin`, `prefix`, `suffix` и ключ `tab`, `gid` или `slide`. `read-text`
 собирает `documentReference` по адресу подтверждённого главного frame, используя
 только ID документа и проверенный ключ. Другие параметры URL и фрагменты
 опускаются. Маршрут не расширяет допустимую навигацию и не подтверждает право
 записи. Без совпадения маршрута или при конфликте ключей поле отсутствует.
+`VISUAL_SLIDE_REFERENCE_API === 'trelio.visual-slide-reference/v1'` допускает
+`selector: "slide"`. Браузер берёт один `slide=id.<objectId>` из подтверждённого
+фрагмента главного CDP frame, включая вынесенный `urlFragment`. При отсутствии
+слайда возвращается ссылка на презентацию. Индекс слайда не подменяет его ID.
 
 Для одного заранее известного адреса доступен
 `VISUAL_EXACT_DOCUMENT_READ_API === 'trelio.visual-exact-document-read/v1'`.

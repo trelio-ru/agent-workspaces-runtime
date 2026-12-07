@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -33,7 +33,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     { type, message, url: currentUrl, ...extra });
   let monotonicTime = 0;
   const dispatchTimes = [];
-  const context = { URL, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID, subtle: webcrypto.subtle },
+  const context = { URL, URLSearchParams, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID, subtle: webcrypto.subtle },
     testPacing: { now: () => monotonicTime, random: () => 0, async sleep(ms) { await onPacingWait?.(ms); monotonicTime += ms; } },
     // Keep real event-loop yields. Advance the monotonic timer by the actual
     // requested duration so the production pacing loop runs without wall time.
@@ -56,7 +56,10 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (['Fetch.continueRequest', 'Fetch.failRequest'].includes(method)) await resolvePausedResponse?.(method);
           if (method === 'Page.getFrameTree') {
             reads++;
-            return { frameTree: { frame: { id: 'main', loaderId, mimeType: 'text/html', url: currentUrl },
+            const address = new URL(currentUrl);
+            const urlFragment = splitFrameFragment ? address.hash : '';
+            if (urlFragment) address.hash = '';
+            return { frameTree: { frame: { id: 'main', loaderId, mimeType: 'text/html', url: address.href, ...(urlFragment ? { urlFragment } : {}) },
               ...(uploadChooser?.url ? { childFrames: [{ frame: { id: 'picker', parentId: 'main', loaderId: 'picker-loader', url: uploadChooser.url } }] } : {}) } };
           }
           if (method === 'Page.getLayoutMetrics') {
@@ -277,6 +280,25 @@ test('a signed editor route projects only the top document ID and its valid sele
     assert.equal(result.state, 'ready');
     assert.equal(result.documentReference, expected && 'https://example.test' + expected);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE/u);
+  }
+});
+
+test('a signed presentation route projects the committed slide fragment without leaking other URL data', async () => {
+  const worker = await dialogWorker({ splitFrameFragment: true, referenceRoutes: [
+    { origin: 'https://example.test', prefix: '/presentation/d/', suffix: '/edit', selector: 'slide' },
+  ] });
+  const deck = 'https://example.test/presentation/d/presentation_1234/edit';
+  for (const [location, expected] of [
+    ['?private=PRIVATE#slide=id.sample_42&other=PRIVATE', deck + '#slide=id.sample_42'],
+    ['?slide=id.ignored#private=PRIVATE', deck],
+    ['#slide=id.one&slide=id.two', undefined],
+    ['#slide=id.unsafe%2Fvalue', undefined],
+  ]) {
+    assert.equal((await worker.dispatch('navigate', { url: deck + location })).state, 'ready');
+    const view = await worker.dispatch('read-text');
+    assert.equal(view.state, 'ready');
+    assert.equal(view.documentReference, expected);
+    assert.doesNotMatch(JSON.stringify(view), /PRIVATE/u);
   }
 });
 

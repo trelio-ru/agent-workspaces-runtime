@@ -1221,7 +1221,8 @@ publication tooling также остаются вне этого публичн
   can carry SHA-256 of the canonical origin for comparison with an independently
   known public endpoint. Never copy URL, path, headers or query. Zero-byte CSV
   needs explicit empty identity attachment metadata. Signed document references project the top-frame ID and
-  approved tab selector only. See the same visual contract.
+  approved tab or slide selector only. Reconstruct the native top-frame URL
+  with its split CDP fragment. See the same visual contract.
   Embedded upload requires a signed direct same-origin picker pathname and
   pinned top editor reference, on the original native target and fresh frame.
   Native office-viewer fixture retains only fixed action phases, closed result
