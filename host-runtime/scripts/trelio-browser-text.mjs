@@ -26,12 +26,21 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
 export function normalizeBusinessFieldPolicy(value, origins) {
   if (value === null || value === undefined) return null;
   const valid = v => typeof v === 'string' && v.isWellFormed() && v.length > 0 && v.length <= 120 && !/[\x00-\x1f\x7f]/u.test(v);
-  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join() !== 'labels,origins'
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['labels', 'origins', 'adjacentTextboxes'].includes(key))
     || !Array.isArray(value.origins) || value.origins.length < 1 || value.origins.length > 8
     || !value.origins.every(origin => typeof origin === 'string' && origins.includes(origin))
     || !Array.isArray(value.labels) || value.labels.length < 1 || value.labels.length > 64 || !value.labels.every(valid)
     || new Set(value.origins).size !== value.origins.length || new Set(value.labels).size !== value.labels.length) throw Error('VISUAL_FIELD_POLICY_INVALID');
-  return { origins: [...value.origins].sort(), labels: [...value.labels].sort() };
+  const adjacentTextboxes = value.adjacentTextboxes;
+  if (adjacentTextboxes !== undefined && (!Array.isArray(adjacentTextboxes) || adjacentTextboxes.length > 4
+    || adjacentTextboxes.some(item => !item || Object.keys(item).sort().join() !== 'buttonLabels,label,origin'
+      || !value.origins.includes(item.origin) || !value.labels.includes(item.label)
+      || !Array.isArray(item.buttonLabels) || item.buttonLabels.length < 1
+      || item.buttonLabels.length > 4 || !item.buttonLabels.every(valid)))) throw Error('VISUAL_FIELD_POLICY_INVALID');
+  return { origins: [...value.origins].sort(), labels: [...value.labels].sort(),
+    ...(adjacentTextboxes ? { adjacentTextboxes: adjacentTextboxes.map(item => ({
+      origin: item.origin, label: item.label, buttonLabels: [...item.buttonLabels].sort(),
+    })) } : {}) };
 }
 // This self-contained validator is also materialized in the fixed isolated
 // reader. No caller selector, code, property name or comparison function runs.
@@ -212,6 +221,27 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const seenElements = new Set();
     const controlStats = { toggles: 0, hidden: 0, disabled: 0, geometry: 0, occluded: 0, unlabelled: 0, projected: 0 };
     const checkedFields = new Map((message.checks || []).map(check => [check.id, { count: 0, matches: false }]));
+    const nearbyLabels = new Map();
+    if (!protectedContent) for (const alias of fieldPolicy?.adjacentTextboxes ?? []) {
+      if (alias.origin !== location.origin) continue;
+      const anchors = candidates.filter(element =>
+        (element.tagName === 'BUTTON' || element.getAttribute('role') === 'button')
+        && alias.buttonLabels.includes(element.getAttribute('aria-label') || element.getAttribute('title'))
+        && !hidden(element));
+      if (anchors.length !== 1) continue;
+      const bounds = anchors[0].getBoundingClientRect();
+      // Some composite controls label only their menu button. Recognize a
+      // visible ordinary text input immediately to its left. Preserve the
+      // normal hit-test, visibility, ambiguity and confidential-field gates.
+      const fields = candidates.filter(element => {
+        if (element.tagName !== 'INPUT' || element.type !== 'text' || element.disabled
+          || element.readOnly || hidden(element)) return false;
+        const rect = element.getBoundingClientRect();
+        return rect.right <= bounds.left + 4 && rect.right >= bounds.left - 20
+          && Math.abs(rect.top + rect.height / 2 - bounds.top - bounds.height / 2) <= 8;
+      });
+      if (fields.length === 1) nearbyLabels.set(fields[0], alias.label);
+    }
     candidates.sort((a, b) => Number(b.getAttribute('role') === 'menuitem') - Number(a.getAttribute('role') === 'menuitem'));
     for (const element of candidates) {
       if (!semanticControls && controls.length >= 40) break;
@@ -239,7 +269,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // ARIA textboxes and plaintext-only editables are field values too.
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
-      const observedLabel = element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
+      const observedLabel = nearbyLabels.get(element) || element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
         || (!field && !labelControl && (semanticControls && !protectedContent ? visibleControlText(element) : element.innerText))
         || element.getAttribute('title') || '';
       // Check before truncation, so a long mirrored value cannot reappear

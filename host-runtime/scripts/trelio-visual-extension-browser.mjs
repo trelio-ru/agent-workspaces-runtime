@@ -174,14 +174,14 @@ export async function waitVisualBrowserStopped(child, closed, deadlineAt) {
 // Loopback belongs to the private transport, never the navigation/content
 // policy. Explicit permission also covers Chrome Local Network Access checks;
 // CSP restricts connections to the one random-port authenticated host server.
-export function visualExtensionManifest(matches, port, observationMode = 'image', attachmentDownloads = false, audioDownloads = false, profileAuthentication = false) {
+export function visualExtensionManifest(matches, port, observationMode = 'image', attachmentDownloads = false, audioDownloads = false, profileAuthentication = false, privateClipboard = false) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw fault('invalid_input');
   // Restore cookies for the isolated profile's identity hosts even when the
   // current pass cannot visit them. Content matches and navigation rules stay
   // scoped to the current pass. The extension cannot connect to another host.
   const cookieHosts = profileAuthentication ? ['http://*/*', 'https://*/*'] : [];
   return { manifest_version: 3, name: 'Trelio Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
-    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads ? ['scripting', 'downloads'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
+    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads ? ['scripting', 'downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
     background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', ...(observationMode === 'text' ? ['text-observer.js'] : []), ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' }, ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],
   };
@@ -454,7 +454,7 @@ export class ExtensionVisualBrowser {
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     // The host may restore an assistant's private authentication snapshot
     // under a narrower navigation policy. The navigation guard remains active.
@@ -475,7 +475,7 @@ export class ExtensionVisualBrowser {
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads);
-    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, mailIdentity });
+    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, mailIdentity });
     this.authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
     this.manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: policy.fixtureOnly });
     // Merely observing fixture stages must not enable Chromium file logging.
@@ -821,10 +821,11 @@ export class ExtensionVisualBrowser {
     // still masks its exact document in the worker.
     const textObserver = this.observationMode === 'text' || this.#assistantBrowserSecrets;
     const redactCredentialForms = textObserver && !this.authentication;
-    const config = { endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
+    const privateClipboard = this.tablePaste && this.#headless && !manual && !this.standaloneBrowser;
+    const config = { privateClipboard, endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
       redactCredentialForms, ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
       ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
-    const manifest = visualExtensionManifest(matches, this.#server.address().port, textObserver ? 'text' : 'image', this.attachmentDownloads, this.audioDownloads, this.profileAuthentication);
+    const manifest = visualExtensionManifest(matches, this.#server.address().port, textObserver ? 'text' : 'image', this.attachmentDownloads, this.audioDownloads, this.profileAuthentication, privateClipboard);
     await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
     if (bootstrap) {
       await fs.writeFile(path.join(extension, 'bootstrap.html'), bootstrap.html, { mode: 0o600 });
@@ -1181,7 +1182,7 @@ export class ExtensionVisualBrowser {
       const { action, ...input } = args || {};
       if (!['navigate', 'click', 'key'].includes(action) || (action === 'key' && input.key !== 'Enter') || !validVisualArguments(action, input)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     }
-    if (!validVisualArguments(operation, args)) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (operation === 'paste-table' && !this.tablePaste || !validVisualArguments(operation, args)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'status') {
       if (!this.#manual || !this.#manualSearchParameter) return Promise.resolve(this.#status());
       const observation = this.#tail.then(() => this.#inspectManualSearch());

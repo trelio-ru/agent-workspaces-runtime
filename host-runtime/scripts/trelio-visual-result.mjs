@@ -421,8 +421,15 @@ const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
+// Provider-only clipboard data uses the private loopback transport. It is
+// deliberately absent from the standalone browser's argument surface.
+fields['paste-table'] = ['frameId', 'html'];
+export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
+
 fields['select-option'] = [...fields.click, 'optionIndex', 'optionLabel'];
-export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= 32_768
+export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
+  && (operation !== 'paste-table' || uuid.test(args.frameId ?? '') && typeof args.html === 'string'
+    && args.html.length > 0 && args.html.isWellFormed() && !args.html.includes('\0'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'

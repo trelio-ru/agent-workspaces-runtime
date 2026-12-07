@@ -905,6 +905,10 @@ publication tooling также остаются вне этого публичн
   Copy/paste uses an explicit rendered selection and fresh frame in the same
   worker. One-use RAM only, no ambient clipboard or copied text in receipts.
   [Workflow](docs/visual-browser.md#как-перенести-выделенный-текст).
+  Signed headless text workflows can paste one generated HTML table through
+  the Chromium process-local clipboard. Keep the fresh frame, exact tab,
+  before-input credential guard and one native dispatch. No desktop
+  clipboard, standalone action or model-visible clipboard data.
   Cross-window work text uses one declared type-text call with the destination
   frame. Keep common skill guidance in the generated MCP projection.
   Signed semantic controls/field comparisons pin exact owner policy before IO;

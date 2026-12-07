@@ -13,7 +13,7 @@ import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyE
 import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
   normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
-import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
+import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
 import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, browserExecutionDirectory, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { nodeChildEnvironment } from './trelio-local-path.mjs';
@@ -48,7 +48,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   if (typeof onIdle !== 'function') throw new Error('VISUAL_IDENTITY_INVALID');
   let timer, stopped = false, pending = 0, lastActivity = now();
   const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text',
-    'click', 'select-option', 'follow-link', 'type-text', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
+    'click', 'select-option', 'follow-link', 'type-text', 'paste-table', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
     'download-attachment', 'download-audio', 'upload-files', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
   const arm = () => {
@@ -558,7 +558,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, discoverStandaloneProfiles = false, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, discoverStandaloneProfiles = false, signal }) {
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
   // policy from an older signed caller remains a choice for that caller.
@@ -585,7 +585,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
   }
   catch { return visualStatus('error', 'invalid_input'); }
-  if (['wait', 'close', 'disconnect'].includes(operation) ? !args || Object.keys(args).length : !validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
+  if (['wait', 'close', 'disconnect'].includes(operation) ? !args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length : !validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
   // An exact read is scoped to the provider's explicit origin, even when its
   // ordinary browser session permits following external links. It carries no
   // new navigation policy and does not split or replace the current worker.
@@ -625,7 +625,9 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   const policy = createVisualOriginPolicy({ origins, domains, externalNavigation, allowLoopback: Boolean(fixture) });
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
   const authenticationFingerprint = visualAuthenticationPolicyFingerprint(authentication);
-  if (!args || typeof args !== 'object' || Array.isArray(args) || Buffer.byteLength(JSON.stringify(args)) > 32_768) return visualStatus('error', 'invalid_input');
+  if (typeof tablePaste !== 'boolean'
+    || tablePaste && (standaloneScope || presentation !== 'hidden' || observationMode !== 'text')
+    || operation === 'paste-table' && !tablePaste) return visualStatus('error', 'invalid_input');
   if (operation === 'navigate' || operation === 'setup') {
     if (typeof args.url !== 'string' || args.url.length > 4096) return visualStatus('error', 'invalid_input');
     try { policy.navigate(args.url); } catch { return visualStatus('error', 'navigation_blocked'); }
@@ -691,7 +693,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       // keeps the overlay it started with, and explicit choices stay pinned.
       const profileAuthenticationChanged = (!assistantProfile || requestedProfileAuthentication !== undefined)
         && (owner.profileAuthentication === true) !== profileAuthentication;
-      if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
+      if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !['status', 'wait', 'close', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
       if (owner.deadlineAt <= Date.now()) return visualStatus('error', 'lease_expired');
@@ -775,7 +777,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         schemaVersion: 1, scope: binding.scope, bindingHash: binding.bindingHash, deadlineAt: binding.deadlineAt,
         ...(binding.executionOwner ? { executionOwner: binding.executionOwner } : {}),
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
-        origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, authentication, authenticationFingerprint, manualCompletion,
+        origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, authentication, authenticationFingerprint, manualCompletion,
         ...(standaloneScope ? { standaloneBrowser: true } : {
           mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },
         }),
@@ -832,8 +834,12 @@ export function createVisualControlServer({ token, dispatch, mailDispatch, secre
       || !/^127\.0\.0\.1:\d+$/u.test(req.headers.host || '')) return deny();
     let count = 0; const chunks = [];
     try {
-      for await (const bytes of req) { count += bytes.length; if (count > 32_768) throw new Error('invalid_input'); chunks.push(bytes); }
+      // The large payload is only allowed on the signed provider's paste
+      // command. Keep the existing size bound for all other requests.
+      const limit = privateSecret || privateMail ? 32_768 : MAX_VISUAL_PASTE_COMMAND_BYTES + 128;
+      for await (const bytes of req) { count += bytes.length; if (count > limit) throw new Error('invalid_input'); chunks.push(bytes); }
       const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (count > 32_768 && value?.operation !== 'paste-table') throw Error('invalid_input');
       if (privateSecret) {
         const body = JSON.stringify(await secretDispatch(value));
         if (Buffer.byteLength(body) > 1024) throw Error('invalid_input');
@@ -892,6 +898,7 @@ export const VISUAL_AUTHENTICATION_API = 'trelio.protected-browser-auth/v1';
 export const VISUAL_EXACT_DOCUMENT_READ_API = 'trelio.visual-exact-document-read/v1';
 // Additive signed opt-in. A provider checks this marker before relying on file
 // chooser delivery; source availability never claims that an old host has it.
+export const VISUAL_TABLE_PASTE_API = 'trelio.visual-table-paste/v1';
 export const VISUAL_FILE_UPLOAD_API = 'trelio.visual-file-upload/v1';
 export const VISUAL_EMBEDDED_PICKER_API = 'trelio.visual-embedded-picker/v1';
 // Additive capability: legacy v1 recipes keep their exact normalization and
@@ -1393,6 +1400,19 @@ export function installVisualAuthentication(definition, manualCompletion, select
         const blocked = (message.formActions !== true || definition) && sensitive()
           || Boolean(definition?.steps.some(step => challenge(step)));
         respond({ blocked: Boolean(blocked), documentId }); return;
+      }
+      if (message?.kind === 'browser-table-clipboard') {
+        // Only the worker of an actual headless Chromium sends this fixed
+        // message. Chrome gives that process an in-memory clipboard. The
+        // target document and auth guard are checked before staging any data.
+        if (documentId !== message.documentId || location.href !== message.url || sensitive()
+          || definition?.steps.some(step => challenge(step))) { respond(false); return; }
+        const write = message.html === null ? navigator.clipboard.writeText('')
+          : navigator.clipboard.write([new ClipboardItem({
+            'text/html': new Blob([message.html], { type: 'text/html' }),
+          })]);
+        void write.then(() => respond(true), () => respond(false));
+        return true;
       }
       if (message?.kind === 'browser-select-option' || message?.kind === 'browser-copy-selection'
         || message?.kind === 'browser-paste-selection') {

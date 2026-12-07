@@ -1945,7 +1945,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
-    if (op === 'click' || op === 'select-option' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
+    if (op === 'click' || op === 'select-option' || op === 'paste-table' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
     navigationStage?.('input_credential_guard');
@@ -2201,6 +2201,29 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       assertInputCurrent(f);
       navigationStage?.('input_mouse_wheel');
       await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaY: args.deltaY, deltaX: args.deltaX ?? 0 });
+    } else if (op === 'paste-table') {
+      if (!config.privateClipboard || f.credentialContentOmitted) throw Error('invalid_input');
+      const setClipboard = html => chrome.tabs.sendMessage(f.tabId, {
+        kind: 'browser-table-clipboard', html, url: tab.url, documentId: guardedDocumentId,
+      }, { frameId: 0 });
+      if (await setClipboard(args.html) !== true) throw Error('operation_failed');
+      try {
+        // HTML is used for a rectangular table. Native Paste lets the site
+        // interpret it as a grid, unlike Input.insertText on a focused cell.
+        // Consume one dispatch even if Chromium loses the acknowledgement.
+        signal?.throwIfAborted();
+        assertInputCurrent(f);
+        requestPacing.recordDispatch();
+        await command(f.tabId, 'Input.dispatchKeyEvent', {
+          type: 'rawKeyDown', windowsVirtualKeyCode: 86, key: 'v', code: 'KeyV',
+          modifiers: /Mac/u.test(navigator.userAgent) ? 4 : 2, commands: ['Paste'],
+        });
+      } finally {
+        // The current page may have navigated. Its replacement never
+        // receives the payload; this browser's clipboard is process-local.
+        // Any subsequent paste stages new data before dispatch.
+        await setClipboard(null).catch(() => {});
+      }
     } else if (op === 'type-text') {
       if (typeof args.text !== 'string' || !args.text.length || args.text.length > 4000) throw Error('invalid_input');
       await command(f.tabId, 'Input.insertText', { text: args.text });

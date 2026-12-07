@@ -19,6 +19,52 @@ import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
 import { syntheticDocx } from './fixtures/visual-docx.mjs';
 import vm from 'node:vm';
 
+test('signed hidden Chromium delivers a 680-row HTML table in one trusted paste', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-table-paste-')));
+  const server = http.createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><label>Grid <textarea></textarea></label><p id="receipt">Waiting</p>
+      <script>
+        const field = document.querySelector('textarea');
+        let pastes = 0;
+        field.addEventListener('paste', event => {
+          event.preventDefault();
+          const doc = new DOMParser().parseFromString(event.clipboardData.getData('text/html'), 'text/html');
+          const cells = [...doc.querySelectorAll('td')].map(cell => cell.textContent);
+          document.querySelector('#receipt').textContent =
+            [++pastes, event.isTrusted, cells.length, cells.at(0), cells.at(-1)].join(' | ');
+        });
+      </script>`);
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({ install: false });
+    browser = new ExtensionVisualBrowser({ dependencies, store: { directory, async read() {},
+      async prepare() {}, async write() {}, close() {} }, origins: [origin],
+    policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), presentation: 'hidden',
+    observationMode: 'text', semanticControls: true, tablePaste: true, lease: { deadlineAt: Date.now() + 85_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
+    ready(await browser.call('navigate', { url: origin }));
+    const frame = ready(await browser.call('read-text', { includeControls: true }));
+    const grid = frame.controls.find(control => control.label === 'Grid');
+    const focused = ready(await browser.call('click', { frameId: frame.frameId, x: grid.x, y: grid.y }));
+    const html = '<table>' + Array.from({ length: 680 }, (_, row) =>
+      '<tr>' + Array.from({ length: 11 }, (_, col) => `<td>r${row + 1}c${col + 1}</td>`).join('') + '</tr>').join('') + '</table>';
+    const after = ready(await browser.call('paste-table', { frameId: focused.frameId, html }));
+    assert.match(after.text, /1 \| true \| 7480 \| r1c1 \| r680c11/u);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('standalone headless Chromium selects a native discount option and saves the intended amount once', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 140_000,
 }, async t => {
