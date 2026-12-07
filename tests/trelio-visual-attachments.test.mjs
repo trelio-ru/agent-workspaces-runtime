@@ -41,6 +41,18 @@ test('file-only destinations and diagnostic stages have a closed signed contract
   }
 });
 
+test('outgoing receipts expose hashes only on the private command for the same file count', () => {
+  const args = { frameId: randomUUID(), x: 1, y: 1, files: ['/fixture/a.bin'] };
+  const file = { sizeBytes: 0, sha256: createHash('sha256').digest('hex') };
+  const receipt = { kind: 'trelio.browser-upload-receipt/v1', state: 'ready', reason: 'none', sessionId: randomUUID(), files: [file] };
+  assert.equal(validateVisualCommandResult(receipt, 'upload-files-with-receipt', args), receipt);
+  assert.throws(() => validateVisualResult(receipt), /VISUAL_RESULT_INVALID/u);
+  assert.throws(() => validateVisualCommandResult(receipt, 'upload-files', args), /VISUAL_RESULT_INVALID/u);
+  for (const files of [[], [file, file], [{ ...file, source: args.files[0] }], [{ ...file, sha256: 'unverified' }]]) {
+    assert.throws(() => validateVisualCommandResult({ ...receipt, files }, 'upload-files-with-receipt', args), /VISUAL_RESULT_INVALID/u);
+  }
+});
+
 test('explicit unknown formats are stored as inert originals and legacy scopes cannot receive them', async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-opaque-')));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

@@ -49,7 +49,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   let timer, stopped = false, pending = 0, lastActivity = now();
   const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text',
     'click', 'select-option', 'follow-link', 'type-text', 'paste-table', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
-    'download-attachment', 'download-audio', 'upload-files', 'authenticate', 'authenticate-mail',
+    'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
   const arm = () => {
     cancel(timer);
@@ -582,6 +582,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (fieldCheckPolicy && !semanticControls || !validBusinessFieldChecks(args?.checks, fieldCheckPolicy)) return visualStatus('error', 'invalid_input');
   if (!['windowed', 'hidden'].includes(presentation)) return visualStatus('error', 'invalid_input');
   if (typeof externalNavigation !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean' || (operation === 'download-attachment' && !attachmentDownloads) || (operation === 'download-audio' && !audioDownloads) || (operation === 'upload-files' && !fileUploads)) return visualStatus('error', 'invalid_input');
+  if (operation === 'upload-files-with-receipt' && (!fileUploads || standaloneScope)) return visualStatus('error', 'invalid_input');
   try {
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads);
@@ -905,6 +906,7 @@ export const VISUAL_EXACT_DOCUMENT_READ_API = 'trelio.visual-exact-document-read
 // chooser delivery; source availability never claims that an old host has it.
 export const VISUAL_TABLE_PASTE_API = 'trelio.visual-table-paste/v1';
 export const VISUAL_FILE_UPLOAD_API = 'trelio.visual-file-upload/v1';
+export const VISUAL_FILE_UPLOAD_RECEIPT_API = 'trelio.visual-file-upload-receipt/v1';
 export const VISUAL_EMBEDDED_PICKER_API = 'trelio.visual-embedded-picker/v1';
 // Additive capability: legacy v1 recipes keep their exact normalization and
 // credential fingerprint. A provider must check this export before declaring

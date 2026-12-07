@@ -14,7 +14,7 @@ import { visualCookieState } from './trelio-visual-cookie-state.mjs';
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
-import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
+import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
@@ -1180,7 +1180,9 @@ export class ExtensionVisualBrowser {
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-attachment' && !this.attachmentDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-audio' && !this.audioDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
-    if (operation === 'upload-files' && !this.fileUploads) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    const uploadWithReceipt = operation === 'upload-files-with-receipt';
+    const upload = operation === 'upload-files' || uploadWithReceipt;
+    if (upload && !this.fileUploads || uploadWithReceipt && this.standaloneBrowser) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'submit') {
       const { action, ...input } = args || {};
       if (!['navigate', 'click', 'key'].includes(action) || (action === 'key' && input.key !== 'Enter') || !validVisualArguments(action, input)) return Promise.resolve(visualStatus('error', 'invalid_input'));
@@ -1382,7 +1384,8 @@ export class ExtensionVisualBrowser {
         fresh = true;
       }
       if (this.#manual) return this.#status(operation === 'setup' ? 'none' : 'manual_control_active');
-      if (operation === 'upload-files') {
+      let uploadFingerprints;
+      if (upload) {
         if (this.#uploadFiles + args.files.length > 256) throw fault('upload_limit_reached');
         // Freeze complete regular files before clicking a website. Only these
         // owned immutable paths reach the private extension. Keep copies until
@@ -1392,6 +1395,7 @@ export class ExtensionVisualBrowser {
           deadlineAt: this.lease.deadlineAt, signal: this.#launchAbort.signal,
           remainingBytes: MAX_VISUAL_UPLOAD_SESSION_BYTES - this.#uploadBytes });
         this.#uploadBytes += frozen.sizeBytes; this.#uploadFiles += frozen.files.length;
+        if (uploadWithReceipt) uploadFingerprints = frozen.files.map(({ sizeBytes, sha256 }) => ({ sizeBytes, sha256 }));
         args = { ...args, files: frozen.files.map(file => file.filePath) };
       }
       if (fresh) await sleep(500);
@@ -1470,6 +1474,14 @@ export class ExtensionVisualBrowser {
         if (Object.keys(value).sort().join() !== 'state,url') throw fault('invalid_input');
         return validateVisualCommandResult({ kind: COPIED_REFERENCE_KIND, state: 'ready', reason: 'none',
           sessionId: this.sessionId, url: value.url }, operation, args);
+      }
+      if (uploadWithReceipt) {
+        // A pre-existing browser dialog may yield a ready observation even
+        // when no file input ran. Keep that observation distinct from a
+        // chooser acknowledgement and disclose only the frozen byte hashes.
+        if (Object.keys(value).sort().join() !== 'fileInputAccepted,state' || value.fileInputAccepted !== true) throw fault('operation_failed');
+        return validateVisualCommandResult({ kind: UPLOAD_RECEIPT_KIND, state: 'ready', reason: 'none',
+          sessionId: this.sessionId, files: uploadFingerprints }, operation, args);
       }
       const response = { kind: value.kind || VISUAL_RESULT_KIND, sessionId: this.sessionId, reason: 'none', ...value };
       return value.kind === TEXT_KIND ? validateTextResult(response) : normalizeBrowserVisualResult(response);

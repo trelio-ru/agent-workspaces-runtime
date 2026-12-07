@@ -1982,7 +1982,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     assertInputCurrent(f);
     frame = undefined; // consume before any input, including an unknown outcome
     const integer = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
-    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files', 'capture-copy-link'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
+    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'capture-copy-link'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
     const x = args.x * f.cssWidth / f.width, y = args.y * f.cssHeight / f.height;
     if (op === 'select-option') {
       if (!config.standaloneBrowser) throw Error('invalid_input');
@@ -2083,7 +2083,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       }
       return downloadOriginal({ ...f, generation }, url.href, true, until, signal);
     }
-    if (op === 'upload-files') {
+    if (op === 'upload-files' || op === 'upload-files-with-receipt') {
       if (config.fileUploads !== true || pendingUpload || !Array.isArray(args.files)
         || args.files.length < 1 || args.files.length > 32
         || args.files.some(file => typeof file !== 'string' || !file || file.length > 4096 || /[\u0000-\u001f]/u.test(file))) throw Error('invalid_input');
@@ -2107,6 +2107,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
         await selectedFiles;
+        // The signed provider will verify the destination separately. Only
+        // the native chooser acknowledgement can release a frozen receipt.
+        if (op === 'upload-files-with-receipt') return { state: 'ready', fileInputAccepted: true };
         await pause(500);
         return captureDefault();
       } finally { clearTimeout(timer); pendingUpload = undefined; }

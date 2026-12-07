@@ -1321,6 +1321,12 @@ navigation generation, origin, manual gate и lease разрешают один
 Late/unrequested chooser не получает files и не открывает OS dialog. Manual
 handoff штатно отсоединяет debugger, возвращая обычный chooser человеку.
 
+`trelio.visual-file-upload-receipt/v1` даёт подписанному навыку внутреннюю
+команду `upload-files-with-receipt` с теми же аргументами. Только принятый
+Chromium файловый выбор возвращает размеры и SHA-256 замороженных копий
+в порядке входного списка. Квитанция не содержит имён, путей или байтов.
+Проверка результата на сайте выполняется отдельным чтением в той же сессии.
+
 `VISUAL_EMBEDDED_PICKER_API` добавляет signed `fileUploadPickerPaths`. Для
 этого маршрута нужны `fileUploads` и `referenceRoutes`. Один native chooser
 может принадлежать прямому дочернему frame в том же Chromium target. Worker

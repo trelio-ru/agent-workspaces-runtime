@@ -23,6 +23,7 @@ export function validVisualUploadFiles(files) {
 // paths, HTML, URLs, headers, selectors or arbitrary structured payloads.
 export const VISUAL_RESULT_KIND = 'trelio.visual-browser/v1';
 export const BROWSER_FILE_KIND = 'trelio.browser-file/v1';
+export const UPLOAD_RECEIPT_KIND = 'trelio.browser-upload-receipt/v1';
 export const COPIED_REFERENCE_KIND = 'trelio.browser-copied-reference/v1';
 export const INLINE_TEXT_KIND = 'trelio.browser-inline-text/v1';
 export const MAX_VISUAL_INLINE_TEXT_BYTES = 2 * 1024 * 1024;
@@ -309,6 +310,17 @@ export function validateVisualCommandResult(value, operation, args) {
       || /[?#]/u.test(value.url) || readableLinkUrl(value.url) !== value.url) fail();
     return value;
   }
+  if (value?.kind === UPLOAD_RECEIPT_KIND) {
+    if (operation !== 'upload-files-with-receipt'
+      || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'files'])
+      || value.state !== 'ready' || value.reason !== 'none' || !uuid.test(value.sessionId)
+      || !Array.isArray(value.files) || value.files.length !== args?.files?.length
+      || !value.files.length || value.files.length > 32
+      || value.files.some(file => !exact(file, ['sizeBytes', 'sha256'])
+        || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0
+        || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(file.sha256))) fail();
+    return value;
+  }
   const inline = operation === 'download-attachment' && args?.inlineMimeType === 'text/csv';
   if (value?.kind !== INLINE_TEXT_KIND) {
     if (inline && value?.kind === BROWSER_FILE_KIND) fail();
@@ -427,6 +439,7 @@ export function parseVisualSkillOutput(stdout) {
 // Reject unknown fields BEFORE private owner state or worker creation.
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
+fields['upload-files-with-receipt'] = fields['upload-files'];
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
@@ -452,6 +465,7 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && Number.isSafeInteger(args.x) && Number.isSafeInteger(args.y)
     && Number.isSafeInteger(args.optionIndex) && args.optionIndex >= 0
     && typeof args.optionLabel === 'string' && args.optionLabel.length <= 240 && args.optionLabel.isWellFormed())
-  && (operation !== 'upload-files' || validVisualUploadFiles(args.files) && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y));
+  && (!['upload-files', 'upload-files-with-receipt'].includes(operation)
+    || validVisualUploadFiles(args.files) && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y));
 for (const operation of ['credentials-setup', 'credentials-status', 'credentials-forget', 'authenticate']) fields[operation] = [];
 fields['authenticate-mail'] = ['mailAccountId'];

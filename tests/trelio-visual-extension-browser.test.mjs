@@ -929,12 +929,13 @@ test('outgoing chooser uploads original image, document, archive and arbitrary f
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-upload-browser-')));
   const originals = path.join(directory, 'originals'); await fs.mkdir(originals, { mode: 0o700 });
   const received = [], clicks = [];
-  const rendered = Promise.withResolvers();
+  const rendered = Promise.withResolvers(), receivedSecond = Promise.withResolvers();
   let snapshot;
   const server = http.createServer(async (request, response) => {
     if (request.url === '/selected') {
       const chunks = []; for await (const chunk of request) chunks.push(chunk);
       received.push(JSON.parse(Buffer.concat(chunks).toString()));
+      if (received.length === 2) receivedSecond.resolve();
       response.end('ok'); return;
     }
     if (request.url === '/clicked') { clicks.push(true); response.end(); return; }
@@ -1015,7 +1016,14 @@ test('outgoing chooser uploads original image, document, archive and arbitrary f
     assert.equal((await browser.call('upload-files', { ...control(frame, 'Single file'), files })).reason, 'upload_control_required');
     assert.equal(received.length, 1, 'multi-file selection never silently narrows to the first file');
     frame = ready(await browser.call('read-text'));
-    ready(await browser.call('upload-files', { ...control(frame, 'Single file'), files: [files[1]] }));
+    const receipt = ready(await browser.call('upload-files-with-receipt', { ...control(frame, 'Single file'), files: [files[1]] }));
+    assert.equal(receipt.kind, 'trelio.browser-upload-receipt/v1');
+    assert.deepEqual(receipt.files, [{ sizeBytes: selected[1][1].length, sha256: createHash('sha256').update(selected[1][1]).digest('hex') }]);
+    assert.doesNotMatch(JSON.stringify(receipt), /originals|договор\.docx|filePath/u);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Synthetic site did not receive the second file.')), 5000);
+      receivedSecond.promise.then(() => { clearTimeout(timer); resolve(); });
+    });
     assert.deepEqual(received[1], [{ name: selected[1][0], bytes: [...selected[1][1]] }]);
     await browser.close();
     assert.deepEqual((await fs.readdir(directory)).sort(), ['originals'], 'owned staged copies disappear on normal close');
