@@ -4,7 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import https from 'node:https';
 import vm from 'node:vm';
+import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, validateTextResult, normalizeBusinessFieldPolicy, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
@@ -106,6 +108,85 @@ test('signed list cards preserve bounded text without accepting ordinary control
     { listViewport: { ...frame.listViewport, rowCount: 20 } }, { text: 'outside the list' }]) {
     assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
   }
+});
+
+test('embedded panels require a signed exact parent and cannot mint input controls', () => {
+  const frame = { ...sample(), controls: [], nextControlsOffset: null, embeddedTextPath: '/embedded/details',
+    documentReference: 'https://files.test/files/public_item_01/view' };
+  assert.equal(validateTextResult(frame), frame);
+  for (const change of [{ documentReference: undefined }, { controls: sample().controls },
+    { embeddedTextPath: 'https://files.test/embedded/details' }, { credentialContentOmitted: true }]) {
+    assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
+  }
+});
+
+test('native embedded details read only the visible panel of a signed exact file', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'embedded-details-')));
+  const keyFile = path.join(directory, 'leaf.key'), certFile = path.join(directory, 'leaf.pem');
+  let browser, server;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server?.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  // Trust only the synthetic HTTPS leaf in this fixture Chromium.
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+  const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+  const testTlsSpki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+  const embeddedTextPath = '/embedded/details';
+  server = https.createServer({ key, cert }, (request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    const url = new URL(request.url, 'https://fixture.invalid');
+    if (url.pathname === embeddedTextPath) {
+      response.end('<!doctype html><h2>File details</h2><p>7 bytes</p>'
+        + '<p hidden>UNRENDERED_PANEL</p><p contenteditable>UNSENT_DRAFT</p>'
+        + '<textarea>PRIVATE_FIELD_VALUE</textarea>'
+        + (url.searchParams.has('credential') ? '<input type="password" value="PRIVATE_PASSWORD">' : ''));
+      return;
+    }
+    response.end('<!doctype html><title>Fixture viewer</title><p>Outside the panel</p>'
+      + '<button onclick="this.textContent=\'UNEXPECTED_CLICK\'">Viewer control</button>'
+      + '<iframe hidden src="/embedded/details"></iframe>'
+      + '<iframe style="display:block;width:500px;height:340px" src="/embedded/details'
+      + (url.searchParams.has('credential') ? '?credential=1' : '') + '"></iframe>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `https://127.0.0.1:${server.address().port}`;
+  const exact = origin + '/files/fixture_file_01/view';
+  const args = { embeddedTextPath, includeControls: false };
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+    referenceRoutes: [{ origin, prefix: '/files/', suffix: '/view', selector: 'none', readPanelPaths: [embeddedTextPath] }],
+    observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 } });
+  const open = await browser.call('navigate', { url: exact });
+  assert.equal(open.state, 'ready', open.reason);
+  assert.match(open.text, /Outside the panel/u);
+  assert.doesNotMatch(open.text, /File details/u);
+  const panel = await browser.call('read-text', args);
+  assert.equal(panel.state, 'ready', panel.reason);
+  assert.equal(panel.documentReference, exact);
+  assert.equal(panel.embeddedTextPath, embeddedTextPath);
+  assert.equal(panel.text, 'File details\n7 bytes');
+  assert.deepEqual(panel.controls, []);
+  const { x, y } = open.controls.find(control => control.label === 'Viewer control');
+  assert.equal((await browser.call('click', { frameId: panel.frameId, x, y })).reason, 'stale_frame');
+  assert.equal((await browser.call('read-text', { ...args, embeddedTextPath: '/other/details' })).reason, 'invalid_input');
+  await browser.call('navigate', { url: origin + '/other/fixture_file_01/view' });
+  assert.equal((await browser.call('read-text', args)).reason, 'invalid_input');
+  await browser.call('navigate', { url: exact + '?credential=1' });
+  const protectedPanel = await browser.call('read-text', args);
+  assert.equal(protectedPanel.state, 'error');
+  assert.doesNotMatch(JSON.stringify(protectedPanel), /PRIVATE_PASSWORD|File details/u);
 });
 
 test('business comparisons are closed signed policy and return enums only', () => {

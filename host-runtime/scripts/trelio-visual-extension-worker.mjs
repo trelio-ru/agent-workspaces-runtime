@@ -54,11 +54,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!navigationGenerations.has(tabId)) navigationGenerations.set(tabId, ++nextNavigationGeneration);
     return navigationGenerations.get(tabId);
   }
-  function documentReference(raw) {
+  function documentReference(raw, panelPath) {
     if (!raw || !config.referenceRoutes?.length) return undefined;
     const url = new URL(raw);
     if (url.username || url.password) return undefined;
     for (const route of config.referenceRoutes) {
+      if (panelPath !== undefined && !route.readPanelPaths?.includes(panelPath)) continue;
       if (url.origin !== route.origin || !url.pathname.startsWith(route.prefix) || !url.pathname.endsWith(route.suffix)) continue;
       const id = url.pathname.slice(route.prefix.length, url.pathname.length - route.suffix.length);
       if (!/^[A-Za-z0-9_-]{12,180}$/u.test(id)) continue;
@@ -1533,6 +1534,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Check it before extraction and again across the existing loader fence.
     // The content adapter needs only the pagination offset for an exact read.
     if (expectedDocumentUrl && committedBrowserFrameUrl(tree.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
+    const panelPath = readerArgs.embeddedTextPath;
+    if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
+      || !documentReference(committedBrowserFrameUrl(tree.frameTree.frame), panelPath))) throw Error('invalid_input');
     const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
       // Redact the complete document when it contains a protected input.
@@ -1541,7 +1545,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
     if (observation?.error === 'credential_form_visible') throw credentialFormRefusal();
-    if (observation?.error) throw Error(observation.error === 'invalid_input' ? 'invalid_input' : 'operation_failed');
+    if (observation?.error) throw Error(observation.error === 'invalid_input' ? 'invalid_input'
+      : observation.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -1553,10 +1558,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
     // Partial text does not authorize showing or answering a subsequent
     // native site dialog. Also omit references from the protected document.
-    if (credentialContentOmitted === true) dialogGuards.delete(tab.id);
+    if (panelPath !== undefined && (observation.embeddedTextPath !== panelPath
+      || committedBrowserFrameUrl(after.frameTree.frame) !== committedBrowserFrameUrl(tree.frameTree.frame))) throw Error('stale_frame');
+    if (credentialContentOmitted === true || panelPath !== undefined) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
-    frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId, at: Date.now(), width, height, cssWidth: width, cssHeight: height,
-      credentialContentOmitted, privateDocument };
+    // The panel returns text only. Its receipt cannot be used as coordinates
+    // for the parent page or as authority to answer a native site dialog.
+    if (panelPath === undefined) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument };
     const reference = credentialContentOmitted ? undefined : documentReference(committedBrowserFrameUrl(after.frameTree.frame));
     // Same-document browser history can move between slides without replacing
     // the loader. Never attach a new slide ID to controls observed on the old one.

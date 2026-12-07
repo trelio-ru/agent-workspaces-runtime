@@ -1231,6 +1231,16 @@ HTTP/другой browser transport не является fallback.
 фрагмента главного CDP frame, включая вынесенный `urlFragment`. При отсутствии
 слайда возвращается ссылка на презентацию. Индекс слайда не подменяет его ID.
 
+`VISUAL_EMBEDDED_TEXT_API === 'trelio.visual-embedded-text/v1'` позволяет
+signed провайдеру указать `readPanelPaths` для конкретного `referenceRoutes`.
+`read-text` с `embeddedTextPath` и `includeControls: false` читает текст одной
+видимой same-origin панели с совпадающим путём iframe и его документа.
+Маршрут и навигация привязаны к открытому родительскому файлу. Скрытые поля,
+редакторы и данные форм исключаются. Если панель закрылась или сменилась,
+ответ допускает повтор чтения. Текстовая квитанция содержит
+`documentReference` родителя и путь панели. Её кадр не разрешает координатный
+ввод, переходы по ссылкам или ответы на нативные диалоги.
+
 Для одного заранее известного адреса доступен
 `VISUAL_EXACT_DOCUMENT_READ_API === 'trelio.visual-exact-document-read/v1'`.
 Провайдер передаёт `expectedDocumentUrl` в обычный текстовый `navigate`

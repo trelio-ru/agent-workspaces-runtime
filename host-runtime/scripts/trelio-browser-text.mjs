@@ -1,21 +1,28 @@
 import { createUtf16TextPolicy } from "./trelio-context-search-matching.mjs";
 
+export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:\/[A-Za-z0-9_-]{1,28}){1,4}$/u.test(value);
+
 /** A signed route projects an opaque file ID from a verified top frame.
  * The caller cannot request arbitrary URL components or credential keys. */
 export function normalizeVisualReferenceRoutes(value, origins, observationMode) {
   if (!Array.isArray(value) || value.length > 8 || value.length && observationMode !== 'text') throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   const keys = new Set();
   return value.map(route => {
+    const panels = route?.readPanelPaths;
     if (!route || typeof route !== 'object' || Array.isArray(route)
-      || Object.keys(route).sort().join() !== 'origin,prefix,selector,suffix'
+      || Object.keys(route).sort().join() !== (panels === undefined ? 'origin,prefix,selector,suffix' : 'origin,prefix,readPanelPaths,selector,suffix')
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
       || !/^\/(?:[a-zA-Z0-9_-]{1,28}\/){1,4}$/u.test(route.prefix) || typeof route.suffix !== 'string'
       || !/^(?:\/[a-zA-Z0-9_-]{1,28})?$/u.test(route.suffix)
-      || !['none', 'tab', 'gid', 'slide'].includes(route.selector)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+      || !['none', 'tab', 'gid', 'slide'].includes(route.selector)
+      || panels !== undefined && (!Array.isArray(panels) || !panels.length || panels.length > 4
+        || !panels.every(validEmbeddedTextPath)
+        || new Set(panels).size !== panels.length)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     const key = JSON.stringify([route.origin, route.prefix, route.suffix]);
     if (keys.has(key)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     keys.add(key);
-    return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector };
+    return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector,
+      ...(panels ? { readPanelPaths: [...panels].sort() } : {}) };
   });
 }
 
@@ -171,11 +178,39 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let protectedContent = message.privateDocument === true;
     if (protectedContent && (!redactCredentialForms || message.checks)) return respond({ error: 'credential_form_visible' });
     const privateValues = new Set((message.privateValues ?? []).map(value => compact(normalize(value))).filter(Boolean));
-    for (const field of document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')) {
+    const embedded = message.embeddedTextPath;
+    let source = document, sourceFrame, sourceUrl;
+    if (embedded !== undefined) {
+      if (!semanticControls || standaloneBrowser || includeControls || controlView !== undefined || message.checks || protectedContent) {
+        return respond({ error: 'invalid_input' });
+      }
+      const candidates = [...document.querySelectorAll('iframe')].filter(element => {
+        const rect = element.getBoundingClientRect();
+        if (hidden(element) || rect.width < 2 || rect.height < 2 || rect.right <= 0 || rect.bottom <= 0
+          || rect.left >= innerWidth || rect.top >= innerHeight) return false;
+        const x = (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
+        const y = (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2;
+        if (document.elementFromPoint(x, y) !== element) return false;
+        try {
+          const src = new URL(element.src, location.href), current = new URL(element.contentDocument?.URL);
+          return src.origin === location.origin && current.origin === location.origin
+            && src.pathname === embedded && current.pathname === embedded;
+        } catch { return false; }
+      });
+      if (candidates.length !== 1) return respond({ error: 'embedded_panel_unavailable' });
+      [sourceFrame] = candidates;
+      source = sourceFrame.contentDocument;
+      if (!source || source.readyState === 'loading') return respond({ error: 'embedded_panel_unavailable' });
+      sourceUrl = source.URL;
+    }
+    const credentialFields = 'input[type="password"],input[autocomplete="one-time-code" i]';
+    const fields = source === document ? document.querySelectorAll(credentialFields)
+      : [...document.querySelectorAll(credentialFields), ...source.querySelectorAll(credentialFields)];
+    for (const field of fields) {
       if (hidden(field)) continue;
       // A business comparison needs the actual eligible controls. Returning
       // "missing" from a redacted view could be mistaken for an empty form.
-      if (!redactCredentialForms || message.checks) return respond({ error: 'credential_form_visible' });
+      if (!redactCredentialForms || message.checks || sourceFrame) return respond({ error: 'credential_form_visible' });
       // Redact the value, not its form. The same renderer keeps visible field
       // labels, help text and action controls available for normal review.
       protectedContent = true;
@@ -186,7 +221,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let lines = [];
     const needle = query.toLocaleLowerCase(), omittedValues = [...privateValues];
     let visited = 0, characters = 0, scanLimited = protectedContent;
-    const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+    const walker = source.createTreeWalker(source.body || source.documentElement, NodeFilter.SHOW_TEXT);
     for (let node; !listItemsOnly && (node = walker.nextNode());) {
       if (++visited > 20_000 || characters >= 100_000) { scanLimited = true; break; }
       const parent = node.parentElement;
@@ -423,7 +458,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         if (table.closest('[aria-busy="true"]')) itemViewport.busy = true;
       }
     }
+    if (sourceFrame && (sourceFrame.contentDocument !== source || source.URL !== sourceUrl || hidden(sourceFrame))) {
+      return respond({ error: 'embedded_panel_unavailable' });
+    }
     const observation = { title: protectedContent ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
+      ...(sourceFrame ? { embeddedTextPath: embedded } : {}),
       ...(itemViewport ? listItemsOnly ? { listViewport: itemViewport } : { rowViewport: itemViewport } : {}),
       ...(protectedContent ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + pageSize ? controlOffset + pageSize : null, controlStats } : {}),
@@ -492,6 +531,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
     ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
+    ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
     ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
     ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
@@ -523,6 +563,9 @@ export function validateTextResult(v) {
   if (!exact(v.scroll, ['up', 'down', 'left', 'right']) || Object.values(v.scroll).some(x => typeof x !== 'boolean')) fail();
   if (!string(v.title, 240) || !string(v.text, 6000) || typeof v.scanLimited !== 'boolean' || (v.nextOffset !== null && (!Number.isInteger(v.nextOffset) || v.nextOffset < 1 || v.nextOffset > 106_000))) fail();
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
+  if (Object.hasOwn(v, 'embeddedTextPath') && (!semantic || !validEmbeddedTextPath(v.embeddedTextPath)
+    || !v.documentReference || v.controls.length || v.credentialContentOmitted
+    || v.nextControlsOffset !== null || v.fieldChecks || v.listViewport || v.rowViewport || v.verifiedDocumentUrl)) fail();
   const listMode = Object.hasOwn(v, 'listViewport') || v.controls.some(control => control?.role === 'listitem');
   if (listMode && (!semantic || v.text !== '' || v.nextOffset !== null || v.rowViewport || v.credentialContentOmitted
     || v.controls.length > 5 || v.controls.some(control => control?.role !== 'listitem'))) fail();

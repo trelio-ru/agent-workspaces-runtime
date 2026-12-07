@@ -1,4 +1,4 @@
-import { validateTextResult, readableLinkUrl, TEXT_KIND } from './trelio-browser-text.mjs';
+import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath } from './trelio-browser-text.mjs';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
@@ -449,6 +449,7 @@ export function parseVisualSkillOutput(stdout) {
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 fields['upload-files-with-receipt'] = fields['upload-files'];
+fields['read-text'].push('embeddedTextPath');
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
@@ -474,7 +475,10 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
     && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks
-      && (args.controlView === 'rows' || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim())))
+      && (args.controlView === 'rows' || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()))
+    && (!Object.hasOwn(args, 'embeddedTextPath') || validEmbeddedTextPath(args.embeddedTextPath)
+      && args.includeControls === false && !['controlView', 'controlQuery', 'controlOffset', 'checks', 'expectedDocumentUrl']
+        .some(key => Object.hasOwn(args, key))))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
   && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)

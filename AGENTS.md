@@ -916,6 +916,9 @@ publication tooling также остаются вне этого публичн
   Signed row observations use visible cells and native ARIA state. Capturing a
   site's Copy Link result binds one fresh click to the same signed document and
   returns only a route-approved file URL. See [visual controls](docs/visual-browser.md).
+  Embedded properties use one visible same-origin frame on a signed exact
+  document route. The text receipt carries the parent reference and never
+  supplies coordinates or a frame that can authorize input.
   Managed visual/persistent profiles disable Chromium sign-in with both current
   and next-startup preferences; website login and personal Chrome stay separate.
   Website notifications are blocked and read back before provider navigation in
