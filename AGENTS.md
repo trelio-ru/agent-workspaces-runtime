@@ -947,6 +947,11 @@ publication tooling также остаются вне этого публичн
   Production startup failures carry the SAME closed stage/code result through
   worker HTTP/MCP and later status/wait. Never forward exception prose, enable
   native logs, guess a root cause or retry startup from diagnostic evidence.
+  A retired unresolved response refused by Fetch fences only its guarded
+  tab until a fresh allowed top-document commit. Preserve the old-document
+  refusal through request start, same-document navigation and history restore.
+  MCP explains the observed cause and limits recovery to a new read navigation
+  with the same account. See [visual browser](docs/visual-browser.md).
   An observed main-document redirect outside the allowed origins returns
   `navigation_origin_mismatch` without closing the browser or exposing its URL.
   Restricted Google Chat can then read its known Gmail entry in the same profile.

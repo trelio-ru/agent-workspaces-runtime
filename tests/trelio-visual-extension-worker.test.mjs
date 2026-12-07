@@ -29,6 +29,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   const openTabs = new Set([1]);
   let windowCreated, windowRemoved, tabCreated, beforeRequest, beforeRedirect, headersReceived, detached, runtimeMessage, connections = 0, selectedTab = 1;
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
+  let navigateDocument;
   const open = (type = nextType, message = 'Send the reviewed message?', extra = {}) => nativeEvent({ tabId: 1 }, 'Page.javascriptDialogOpening',
     { type, message, url: currentUrl, ...extra });
   let monotonicTime = 0;
@@ -135,6 +136,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
             if (input.url.startsWith('https:')) dispatchTimes.push(['navigate', monotonicTime]);
           }
           currentUrl = input.url || currentUrl;
+          if (input.url) await navigateDocument?.(input.url);
           return { id: 1, url: currentUrl, status: 'complete' };
         },
         async sendMessage(_id, message, target) {
@@ -183,6 +185,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       nativeEvent({ tabId: 1 }, 'Page.frameNavigated', { type: 'BackForwardCacheRestore', frame: { id: 'main', loaderId, url: currentUrl } });
     },
     replaceCommittedUrl(url) { currentUrl = url; },
+    set navigateDocument(value) { navigateDocument = value; },
     selectTab(tabId) {
       if (!openTabs.has(tabId)) {
         openTabs.add(tabId);
@@ -682,22 +685,72 @@ test('a retired native child response revokes its old frame without fencing the 
   }
 });
 
-test('retirement evidence cannot clear a root or unknown response or an unexpected native error', async () => {
-  for (const [frame, nativeError, expectedFrame, failure] of [
+test('a retired blocked response in an unresolved frame allows a fresh guarded navigation', async () => {
+  const worker = await dialogWorker({ resolvePausedResponse(method) {
+    if (method === 'Fetch.failRequest') throw Error('{"code":-32602,"message":"Invalid InterceptionId."}');
+  } });
+  worker.selectTab(2);
+  assert.equal((await worker.dispatch('read-text')).state, 'ready');
+  worker.selectTab(1);
+  const old = await worker.dispatch('read-text');
+  assert.equal(old.state, 'ready');
+
+  await worker.rejectDocument('unresolved-frame');
+  const refusal = { state: 'error', reason: 'document_blocked', documentDiagnostic: {
+    stage: 'response_interception', frame: 'unresolved', resolution: 'block', failure: 'request_retired',
+  } };
+  assert.deepEqual(await worker.dispatch('read-text'), refusal);
+  assert.deepEqual(await worker.dispatch('click', { frameId: old.frameId, x: 20, y: 20 }),
+    { state: 'error', reason: 'stale_frame' });
+  assert.equal(worker.counts().clicks, 0);
+  worker.selectTab(2);
+  assert.equal((await worker.dispatch('read-text')).state, 'ready');
+  worker.selectTab(1);
+
+  const destination = 'https://example.test/inbox';
+  // A started request, an in-page change and an old cached document do not
+  // prove that a guarded replacement document has committed.
+  worker.reportDocumentRequest(destination);
+  worker.frameEvent('Page.navigatedWithinDocument', { frameId: 'main' });
+  worker.restoreDocument('older-loader');
+  worker.frameEvent('Page.frameNavigated', { type: 'Navigation',
+    frame: { id: 'main', url: destination, unreachableUrl: destination } });
+  assert.deepEqual(await worker.dispatch('screenshot'), refusal);
+
+  worker.navigateDocument = async url => {
+    worker.reportDocumentRequest(url);
+    await worker.allowDocument('main');
+    worker.frameEvent('Page.frameNavigated', { type: 'Navigation', frame: { id: 'main', url } });
+  };
+  const recovered = await worker.dispatch('navigate', { url: destination, expectedDocumentUrl: destination });
+  assert.equal(recovered.state, 'ready', JSON.stringify(recovered));
+  assert.equal(recovered.verifiedDocumentUrl, destination);
+  assert.notEqual(recovered.frameId, old.frameId);
+  assert.deepEqual(worker.nativeCommands.filter(call => ['Fetch.failRequest', 'Fetch.continueRequest'].includes(call.method))
+    .map(call => [call.method, call.args.requestId]), [
+    ['Fetch.failRequest', 'unresolved-frame'], ['Fetch.continueRequest', 'main'],
+  ]);
+});
+
+test('a retired root response, unacknowledged continue and unexpected native errors still fence the session', async () => {
+  for (const [frame, nativeError, expectedFrame, failure, resolution = 'block'] of [
     ['main', '{"code":-32602,"message":"Invalid InterceptionId."}', 'main', 'request_retired'],
-    ['unknown', '{"code":-32602,"message":"Invalid InterceptionId."}', 'unresolved', 'request_retired'],
+    ['unknown', '{"code":-32602,"message":"Invalid InterceptionId."}', 'unresolved', 'request_retired', 'continue'],
+    ['unknown', '{"code":-32000,"message":"unexpected debugger failure"}', 'unresolved', 'unknown'],
     ['child', '{"code":-32000,"message":"Invalid InterceptionId."}', 'child', 'unknown'],
     ['child', '{"code":-32602,"message":"Invalid InterceptionId.","data":"PRIVATE_NATIVE_VALUE"}', 'child', 'unknown'],
   ]) {
     const worker = await dialogWorker({ resolvePausedResponse() { throw Error(nativeError); } });
     worker.frameEvent('Page.frameNavigated', { frame: { id: 'main' } });
     worker.frameEvent('Page.frameAttached', { frameId: 'child', parentFrameId: 'main' });
-    await worker.rejectDocument(frame);
+    await worker[resolution === 'block' ? 'rejectDocument' : 'allowDocument'](frame);
     const reads = worker.counts().reads;
-    assert.deepEqual(await worker.dispatch('read-text'), { state: 'error', reason: 'document_blocked',
-      documentDiagnostic: { stage: 'response_interception', frame: expectedFrame, resolution: 'block', failure } });
+    const refusal = { state: 'error', reason: 'document_blocked',
+      documentDiagnostic: { stage: 'response_interception', frame: expectedFrame, resolution, failure } };
+    assert.deepEqual(await worker.dispatch('read-text'), refusal);
+    assert.deepEqual(await worker.dispatch('navigate', { url: 'https://example.test/inbox' }), refusal);
     assert.equal(worker.counts().reads, reads);
-    assert.equal(worker.nativeCommands.filter(call => call.method === 'Fetch.failRequest').length, 1);
+    assert.equal(worker.nativeCommands.filter(call => ['Fetch.failRequest', 'Fetch.continueRequest'].includes(call.method)).length, 1);
   }
 });
 

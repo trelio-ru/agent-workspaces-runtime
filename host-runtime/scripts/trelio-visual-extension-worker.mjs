@@ -288,7 +288,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   // and no URL path/query leaves this adapter. Transport errors have no status.
   const mainDocuments = { urls: config.matches, types: ['main_frame'] };
   chrome.webRequest.onBeforeRequest.addListener(details => {
-    httpFailures.delete(details.tabId); documentFailures.delete(details.tabId);
+    httpFailures.delete(details.tabId);
+    // A canceled follow-up can leave the old renderer in place. A tab with a
+    // retired unresolved response waits for the replacement's native commit.
+    if (documentFailures.get(details.tabId)?.stage !== 'response_interception')
+      documentFailures.delete(details.tabId);
     // The following out-of-policy request may be blocked before Chrome
     // delivers it. Reset only on a new permitted document in this tab.
     if (allowed(details.url)) blockedRedirects.delete(details.tabId);
@@ -453,6 +457,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         // different loader was observed in between. Keep former loader masks
         // until tab close. On BFCache restore, mask the returned identity too.
         rootFrames.set(source.tabId, params.frame?.id);
+        // Only a new permitted top document in a still-guarded tab can lift the
+        // retirement fence. History restore and same-document changes retain it.
+        if (params.type === 'Navigation' && documentFailures.get(source.tabId)?.stage === 'response_interception'
+          && guardedTabs.has(source.tabId) && !params.frame?.unreachableUrl && allowed(params.frame?.url))
+          documentFailures.delete(source.tabId);
         if (params.type === 'BackForwardCacheRestore' && secretDocumentMasks.has(source.tabId))
           maskSecretDocument(source.tabId, params.frame?.loaderId);
       } else if (method === 'Page.frameDetached') {
@@ -625,8 +634,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           // may leave the parent readable. Missing native frame evidence must
           // still fence the tab (e.g. a rejected navigation may leave the old
           // HTML visually intact rather than commit a Chromium error page).
-          if (!child) {
-            // Report only native structural evidence. Raw MIME, response
+          if (!child && documentFailures.get(source.tabId)?.stage !== 'response_interception') {
+            // Preserve a retirement fence across unsuccessful replacement
+            // requests. Report only native structural evidence. Raw MIME, response
             // headers, URLs and native errors are deliberately kept here.
             const httpStatus = params.responseStatusCode;
             documentFailures.set(source.tabId, {
@@ -648,13 +658,23 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           // A known embedded frame can disappear between Fetch.requestPaused
           // and the one completion command. The native request is already
           // gone. Keep the parent guard intact and require fresh observation.
-          // Root/unknown frames and every other failure still fence the session.
           if (child && retired && guardedTabs.has(source.tabId)) {
             if (decision !== 'block') invalidateDocumentFrame(source.tabId);
             return;
           }
-          recordGuardFailure('response_interception', { frame: documentFrame,
-            resolution: decision === 'block' ? 'block' : 'continue', failure: retired ? 'request_retired' : 'unknown' });
+          const evidence = { frame: documentFrame, resolution: decision === 'block' ? 'block' : 'continue',
+            failure: retired ? 'request_retired' : 'unknown' };
+          if (document && retired && decision === 'block' && documentFrame === 'unresolved' && guardedTabs.has(source.tabId)) {
+            // Chromium confirms that the response we refused has no live job.
+            // We cannot identify its document, so revoke this tab's observations
+            // until a guarded top-level commit. Keep Fetch and DNR installed
+            // and let a new navigation run through the normal guards, once per
+            // caller command. No native command or page input is replayed here.
+            documentFailures.set(source.tabId, { stage: 'response_interception', ...evidence });
+            invalidateDocumentFrame(source.tabId);
+            return;
+          }
+          recordGuardFailure('response_interception', evidence);
           frame = undefined;
         }
       })().catch(() => { recordGuardFailure('response_interception'); frame = undefined; });

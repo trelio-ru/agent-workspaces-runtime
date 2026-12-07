@@ -39,6 +39,26 @@ test('document refusal exposes only closed browser evidence', () => {
   assert.throws(() => visualStatus('ready', 'none', { documentDiagnostic: evidence }), /VISUAL_RESULT_INVALID/);
 });
 
+test('document retirement explains the failure and offers a read-only navigation at the MCP boundary', () => {
+  const evidence = { stage: 'response_interception', frame: 'unresolved', resolution: 'block', failure: 'request_retired' };
+  const status = visualStatus('error', 'document_blocked', { documentDiagnostic: evidence });
+  for (const options of [undefined, { standaloneOperation: 'navigate' }]) {
+    const result = visualMcpResult(parseVisualSkillOutput(JSON.stringify(status)), options);
+    assert.equal(result.isError, true);
+    const { message, instruction, ...receipt } = JSON.parse(result.content[0].text);
+    assert.deepEqual(receipt, { state: 'error', reason: 'document_blocked', documentDiagnostic: evidence });
+    assert.match(message, /Chromium ended the intercepted request.*frame could not be identified/u);
+    assert.match(instruction, /one fresh navigation.*same account/u);
+    assert.match(instruction, /user-facing update/u);
+    assert.match(instruction, /Verify any previous submission/u);
+  }
+  for (const diagnostic of [{ ...evidence, frame: 'main' }, { ...evidence, resolution: 'continue' },
+    { ...evidence, failure: 'unknown' }]) {
+    const refusal = visualMcpResult(visualStatus('error', 'document_blocked', { documentDiagnostic: diagnostic }));
+    assert.equal(JSON.parse(refusal.content[0].text).instruction, undefined);
+  }
+});
+
 test('password outcome evidence stays a screenshot-only refusal without a frame or page content', () => {
   const sessionId = randomUUID();
   const evidence = visualStatus('error', 'manual_control_active', { sessionId, authenticationDiagnostic: 'verification_code_visible' });
