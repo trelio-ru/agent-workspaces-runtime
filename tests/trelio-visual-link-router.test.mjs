@@ -1,7 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { visualLinkRouter, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+import { visualLinkRouter, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+
+test('one trusted Copy Link click returns only the URL path and restores normal clipboard handling', async () => {
+  const listeners = new Map(), messages = [], writes = [];
+  const window = {
+    addEventListener(kind, listener) { listeners.set(kind, listener); },
+    removeEventListener(kind, listener) { if (listeners.get(kind) === listener) listeners.delete(kind); },
+    postMessage(message) { messages.push(message); },
+  };
+  const native = async value => { writes.push(value); };
+  const clipboard = Object.create({ writeText: native });
+  const nonce = '00000000-0000-4000-8000-000000000001';
+  const arm = () => vm.runInNewContext(`(${visualCopyLinkRouter.toString()})(nonce, 10, 20, Date.now() + 1000)`,
+    { navigator: { clipboard }, window, nonce, location: { origin: 'https://files.test' }, URL, Date, setTimeout, clearTimeout });
+  const click = patch => listeners.get('click')({ isTrusted: true, clientX: 10, clientY: 20, ...patch });
+  assert.equal(arm(), true);
+  click({ isTrusted: false });
+  await clipboard.writeText('ordinary before click');
+  click({ clientY: 30 });
+  await clipboard.writeText('ordinary outside target');
+  assert.equal(messages.length, 0);
+  const armedWrite = clipboard.writeText;
+  click({});
+  await clipboard.writeText('https://files.test/path?tracking=private#private');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].kind, 'trelio_link_copied');
+  assert.equal(messages[0].nonce, nonce);
+  assert.equal(messages[0].url, 'https://files.test/path');
+  assert.equal(clipboard.writeText, native);
+  await armedWrite('cached copy after consumption');
+  assert.deepEqual(writes, ['ordinary before click', 'ordinary outside target', 'cached copy after consumption']);
+  assert.equal(arm(), true);
+  listeners.get('message')({ source: window, data: { kind: 'trelio_link_copy_cancel', nonce } });
+  assert.equal(clipboard.writeText, native);
+  assert.equal(listeners.size, 0);
+});
 
 for (const fixtureOnly of [false, true]) test(`audio arm diagnostics cannot replace a page method or authorize input (fixture=${fixtureOnly})`, () => {
   let listener;

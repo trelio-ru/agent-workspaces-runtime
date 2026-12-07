@@ -127,10 +127,12 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
-    const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0 } = message;
+    const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView } = message;
     if (typeof query !== 'string' || query.length > 120 || typeof includeControls !== 'boolean' || !Number.isInteger(offset) || offset < 0 || offset > 100_000) return respond({ error: 'invalid_input' });
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
+    const rowsOnly = controlView === 'rows';
+    if (controlView !== undefined && (!rowsOnly || !semanticControls || standaloneBrowser || !includeControls || message.checks)) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
     // The worker can mark an existing document after protected input even
     // when it contains only an ordinary username field or a changed form.
@@ -213,7 +215,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // long toolbar must not hide an already-open Download menu past item 40.
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
-    const allCandidates = includeControls ? [...document.querySelectorAll(selector)] : [];
+    const allCandidates = includeControls && !(rowsOnly && protectedContent)
+      ? [...document.querySelectorAll(rowsOnly ? '[role="row"],tr' : selector)] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
     const candidates = allCandidates.slice(0, 1200), controlNeedle = controlQuery.toLocaleLowerCase();
     let matchedControls = 0;
@@ -251,6 +254,19 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const labelControl = semanticControls && element.tagName === 'LABEL' ? element.control : null;
       if (semanticControls && element.tagName === 'LABEL' && (!labelControl || !['checkbox', 'radio'].includes(labelControl.type))) continue;
       const nativeControl = labelControl || element;
+      let point = element, rowLabel;
+      if (rowsOnly) {
+        // Observe the first rendered data cell with a label. A grid can use
+        // an empty icon column and keep the real filename in the next cell.
+        // The click point belongs to that cell, away from row action buttons.
+        if (privateText(element) || hidden(element)) continue;
+        for (const cell of element.children) {
+          if (!cell.matches('td,[role="gridcell"],[role="cell"],[role="rowheader"]') || privateText(cell) || hidden(cell)) continue;
+          const label = visibleControlText(cell);
+          if (label) { point = cell; rowLabel = label; break; }
+        }
+        if (!rowLabel) continue;
+      }
       const toggle = ['checkbox', 'radio'].includes(nativeControl.type) || ['checkbox', 'radio'].includes(element.getAttribute('role'));
       if (toggle) controlStats.toggles++;
       // Styled native checkboxes may be transparent over a painted marker.
@@ -262,14 +278,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (seenElements.has(nativeControl)) continue;
       if (hidden(element, transparentNativeControl)) { if (toggle) controlStats.hidden++; continue; }
       if (nativeControl.disabled || element.getAttribute('aria-disabled') === 'true' || ['hidden', 'file'].includes(element.type)) { if (toggle) controlStats.disabled++; continue; }
-      const r = element.getBoundingClientRect(), x = Math.round(Math.max(0, r.left) + (Math.min(innerWidth, r.right) - Math.max(0, r.left)) / 2), y = Math.round(Math.max(0, r.top) + (Math.min(innerHeight, r.bottom) - Math.max(0, r.top)) / 2);
+      const r = point.getBoundingClientRect(), x = Math.round(Math.max(0, r.left) + (Math.min(innerWidth, r.right) - Math.max(0, r.left)) / 2), y = Math.round(Math.max(0, r.top) + (Math.min(innerHeight, r.bottom) - Math.max(0, r.top)) / 2);
       if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) { if (toggle) controlStats.geometry++; continue; }
       const hit = document.elementFromPoint(x, y);
-      if (!hit || (hit !== element && !element.contains(hit))) { if (toggle) controlStats.occluded++; continue; }
+      if (!hit || (hit !== point && !point.contains(hit))) { if (toggle) controlStats.occluded++; continue; }
       // ARIA textboxes and plaintext-only editables are field values too.
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
-      const observedLabel = nearbyLabels.get(element) || element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
+      const observedLabel = rowLabel || nearbyLabels.get(element) || element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
         || (!field && !labelControl && (semanticControls && !protectedContent ? visibleControlText(element) : element.innerText))
         || element.getAttribute('title') || '';
       // Check before truncation, so a long mirrored value cannot reappear
@@ -278,7 +294,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const ariaRole = element.getAttribute('role');
       const semanticRole = semanticControls && (['combobox', 'option', 'checkbox', 'radio', 'menuitem'].includes(ariaRole) ? ariaRole
         : nativeControl.tagName === 'INPUT' && ['checkbox', 'radio'].includes(nativeControl.type) ? nativeControl.type : null);
-      const role = semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
+      const role = rowsOnly ? 'row' : semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
       if (!label) { if (toggle) controlStats.unlabelled++; continue; }
       if (['textbox', 'select', 'combobox'].includes(role) && !seenElements.has(nativeControl)) for (const check of message.checks || []) {
         if (label !== check.label) continue;
@@ -302,11 +318,15 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (semanticControls && (matchedControls++ < controlOffset || controls.length >= 40)) continue;
       const control = { role, label, x, y };
       if (toggle) controlStats.projected++;
-      if (semanticControls && ['checkbox', 'radio', 'option'].includes(role)) {
-        const key = role === 'option' ? 'selected' : 'checked';
+      if (semanticControls && ['checkbox', 'radio', 'option', 'row'].includes(role)) {
+        const key = role === 'option' || role === 'row' ? 'selected' : 'checked';
         const state = element.getAttribute(`aria-${key}`);
         if (state === 'true' || state === 'false') control[key] = state === 'true';
         else if (nativeControl.tagName === 'INPUT' && key === 'checked') control.checked = nativeControl.checked === true;
+      }
+      if (role === 'row') {
+        const rowIndex = element.getAttribute('aria-rowindex');
+        if (/^[1-9]\d{0,7}$/u.test(rowIndex ?? '')) control.rowIndex = Number(rowIndex);
       }
       // A rendered link is a source reference, not a recipe for operating its
       // destination. Expose only this already-visible anchor's ordinary URL
@@ -417,14 +437,16 @@ export function validateTextResult(v) {
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
   if (Object.hasOwn(v, 'credentialContentOmitted') && (v.credentialContentOmitted !== true
     || !v.scanLimited || v.title !== '' || v.documentReference || v.fieldChecks
-    || v.controls.some(control => Object.hasOwn(control ?? {}, 'url') || Object.hasOwn(control ?? {}, 'options')))) fail();
+    || v.controls.some(control => Object.hasOwn(control ?? {}, 'url') || Object.hasOwn(control ?? {}, 'options') || control?.role === 'row'))) fail();
   let linkTargetBytes = 0;
   for (const c of v.controls) {
     const hasUrl = Object.hasOwn(c || {}, 'url');
     const hasOptions = Object.hasOwn(c || {}, 'options');
+    const hasRowIndex = Object.hasOwn(c || {}, 'rowIndex');
+    if (hasRowIndex && (c.role !== 'row' || !Number.isInteger(c.rowIndex) || c.rowIndex < 1 || c.rowIndex > 99_999_999)) fail();
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
-    if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []), ...flags]) || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem'] : [])].includes(c.role) || !string(c.label, 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y) || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
-    for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean' || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option']).includes(c.role)) fail();
+    if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []), ...(hasRowIndex ? ['rowIndex'] : []), ...flags]) || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row'] : [])].includes(c.role) || !string(c.label, 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y) || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
+    for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean' || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option', 'row']).includes(c.role)) fail();
     if (hasOptions && (c.role !== 'select' || !Array.isArray(c.options) || !c.options.length
       || c.options.some((option, position) => !exact(option, ['index', 'label', 'selected', 'disabled'])
         || !Number.isSafeInteger(option.index) || option.index < 0 || position > 0 && option.index <= c.options[position - 1].index

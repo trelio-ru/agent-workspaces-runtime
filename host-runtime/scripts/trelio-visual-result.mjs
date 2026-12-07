@@ -1,4 +1,4 @@
-import { validateTextResult, TEXT_KIND } from './trelio-browser-text.mjs';
+import { validateTextResult, readableLinkUrl, TEXT_KIND } from './trelio-browser-text.mjs';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
@@ -23,6 +23,7 @@ export function validVisualUploadFiles(files) {
 // paths, HTML, URLs, headers, selectors or arbitrary structured payloads.
 export const VISUAL_RESULT_KIND = 'trelio.visual-browser/v1';
 export const BROWSER_FILE_KIND = 'trelio.browser-file/v1';
+export const COPIED_REFERENCE_KIND = 'trelio.browser-copied-reference/v1';
 export const INLINE_TEXT_KIND = 'trelio.browser-inline-text/v1';
 export const MAX_VISUAL_INLINE_TEXT_BYTES = 2 * 1024 * 1024;
 export const MAX_VISUAL_PNG_BYTES = 2 * 1024 * 1024;
@@ -301,6 +302,13 @@ function validateResult(value, discardBrowserColorProfile) {
 export function validateVisualCommandResult(value, operation, args) {
   if (value?.authenticationDiagnostic !== undefined
     && value.authenticationDiagnostic !== 'credential_form_visible' && operation !== 'screenshot') fail();
+  if (value?.kind === COPIED_REFERENCE_KIND) {
+    if (operation !== 'capture-copy-link' || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'url'])
+      || value.state !== 'ready' || value.reason !== 'none' || !uuid.test(value.sessionId)
+      || typeof value.url !== 'string' || value.url.length > 512 || !value.url.startsWith('https://')
+      || /[?#]/u.test(value.url) || readableLinkUrl(value.url) !== value.url) fail();
+    return value;
+  }
   const inline = operation === 'download-attachment' && args?.inlineMimeType === 'text/csv';
   if (value?.kind !== INLINE_TEXT_KIND) {
     if (inline && value?.kind === BROWSER_FILE_KIND) fail();
@@ -417,21 +425,25 @@ export function parseVisualSkillOutput(stdout) {
 
 // Value-free command schemas shared by the public controller and browser.
 // Reject unknown fields BEFORE private owner state or worker creation.
-const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
+const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
 // deliberately absent from the standalone browser's argument surface.
 fields['paste-table'] = ['frameId', 'html'];
+fields['capture-copy-link'] = fields.click;
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields.click, 'optionIndex', 'optionLabel'];
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
+  && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
+    && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'paste-table' || uuid.test(args.frameId ?? '') && typeof args.html === 'string'
     && args.html.length > 0 && args.html.isWellFormed() && !args.html.includes('\0'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
-    && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200))
+    && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
+    && (!Object.hasOwn(args, 'controlView') || args.controlView === 'rows' && args.includeControls !== false && !args.checks))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
   && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)

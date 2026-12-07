@@ -4,7 +4,7 @@
  * API/model. Routing before the browser's default action prevents Chromium's
  * new-tab activation instead of stealing focus and restoring it afterwards. */
 export function visualLinkRouter() {
-  let armed, cancelAttachment;
+  let armed, cancelAttachment, cancelCopy;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
     if (message?.kind === 'cancel_attachment_click') { cancelAttachment?.(); return; }
     if (message?.kind === 'arm_attachment_click') {
@@ -25,6 +25,29 @@ export function visualLinkRouter() {
       };
       const timer = setTimeout(release, Math.max(0, message.until - Date.now()));
       cancelAttachment = release;
+      window.addEventListener('message', listener);
+      reply({ ready: true });
+      return;
+    }
+    if (message?.kind === 'cancel_link_copy') { cancelCopy?.(); return; }
+    if (message?.kind === 'arm_link_copy') {
+      cancelCopy?.();
+      const nonce = message.nonce;
+      if (typeof nonce !== 'string' || nonce.length !== 36) return;
+      const listener = event => {
+        if (event.source !== window || event.data?.nonce !== nonce || event.data.kind !== 'trelio_link_copied') return;
+        const url = event.data.url;
+        release();
+        void chrome.runtime.sendMessage({ kind: 'route_copied_link', nonce, url });
+      };
+      const release = () => {
+        clearTimeout(timer);
+        window.removeEventListener('message', listener);
+        window.postMessage({ kind: 'trelio_link_copy_cancel', nonce }, location.origin);
+        cancelCopy = undefined;
+      };
+      const timer = setTimeout(release, Math.max(0, message.until - Date.now()));
+      cancelCopy = release;
       window.addEventListener('message', listener);
       reply({ ready: true });
       return;
@@ -123,6 +146,58 @@ export function visualAttachmentRouter(nonce, x, y, until) {
   }
   Object.defineProperty(window, 'open', { ...descriptor, value: routeOpen });
   document.addEventListener('click', observeClick, true);
+  window.addEventListener('message', cancel);
+  timer = setTimeout(disarm, Math.max(0, until - Date.now()));
+  return true;
+}
+
+/** Capture the value passed by the site's genuine Copy Link button. The
+ * original browser clipboard is never read and the intercepted URL is not
+ * written to it. Only a fixed function runs in the page for one click. */
+export function visualCopyLinkRouter(nonce, x, y, until) {
+  const clipboard = navigator.clipboard;
+  const original = clipboard?.writeText;
+  if (!clipboard || typeof original !== 'function' || Date.now() >= until) return false;
+  const descriptor = Object.getOwnPropertyDescriptor(clipboard, 'writeText');
+  if (descriptor && !descriptor.configurable && !descriptor.writable) return false;
+  let armed = false, active = true, timer;
+  function capture(value) {
+    if (!active || !armed || Date.now() >= until) return Reflect.apply(original, this, [value]);
+    disarm();
+    let url = '';
+    if (typeof value === 'string' && value.length <= 2048) try {
+      const parsed = new URL(value);
+      if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+        // Sharing/tracking parameters never become a captured link. The
+        // worker independently projects only a signed file reference.
+        parsed.search = ''; parsed.hash = '';
+        url = parsed.href;
+      }
+    } catch { /* No ordinary link was provided by the click. */ }
+    window.postMessage({ kind: 'trelio_link_copied', nonce, url }, location.origin);
+    return Promise.resolve();
+  }
+  function observe(event) {
+    if (event.isTrusted && Date.now() < until && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2) armed = true;
+  }
+  function cancel(event) {
+    if (event.source === window && event.data?.kind === 'trelio_link_copy_cancel' && event.data.nonce === nonce) disarm();
+  }
+  function disarm() {
+    if (!active) return;
+    active = false;
+    clearTimeout(timer);
+    window.removeEventListener('click', observe, true);
+    window.removeEventListener('message', cancel);
+    if (Object.getOwnPropertyDescriptor(clipboard, 'writeText')?.value !== capture) return;
+    if (descriptor) Object.defineProperty(clipboard, 'writeText', descriptor);
+    else delete clipboard.writeText;
+  }
+  Object.defineProperty(clipboard, 'writeText', {
+    configurable: descriptor?.configurable ?? true, enumerable: descriptor?.enumerable ?? false,
+    writable: descriptor?.writable ?? true, value: capture,
+  });
+  window.addEventListener('click', observe, true);
   window.addEventListener('message', cancel);
   timer = setTimeout(disarm, Math.max(0, until - Date.now()));
   return true;

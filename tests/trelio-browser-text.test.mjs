@@ -74,6 +74,20 @@ test('native option observations retain exact labels, state and indices within t
   ]) assert.throws(() => validateTextResult({ ...sample(), controls: [control] }), /VISUAL_RESULT_INVALID/u);
 });
 
+test('signed rows preserve duplicate labels and accept only rendered row metadata', () => {
+  const row = { role: 'row', label: 'Два одинаковых имени', x: 10, y: 20, rowIndex: 1, selected: false };
+  const second = { ...row, y: 50, rowIndex: 2, selected: true };
+  const result = { ...sample(), nextControlsOffset: null, controls: [row, second] };
+  assert.equal(validateTextResult(result), result);
+  for (const control of [{ ...row, rowIndex: 0 }, { ...row, selected: 'true' }, { ...row, role: 'button' },
+    { ...row, id: 'UNRENDERED_FILE_ID' }, { ...row, url: 'https://files.test/private' }]) {
+    assert.throws(() => validateTextResult({ ...result, controls: [control] }), /VISUAL_RESULT_INVALID/u);
+  }
+  assert.throws(() => validateTextResult({ ...sample(), controls: [row] }), /VISUAL_RESULT_INVALID/u);
+  assert.throws(() => validateTextResult({ ...result, title: '', scanLimited: true, credentialContentOmitted: true }),
+    /VISUAL_RESULT_INVALID/u);
+});
+
 test('business comparisons are closed signed policy and return enums only', () => {
   const policy = normalizeBusinessFieldPolicy({ origins: ['https://example.test'], labels: ['Start date'] }, ['https://example.test']);
   const check = { id: 'date', label: 'Start date', match: 'equals', values: ['2030-05-12'] };
@@ -98,6 +112,16 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (req.url === '/password') { res.end('<label>Start date<input value="2030-05-12"></label><input type="password" value="PRIVATE_PASSWORD">'); return; }
+    if (req.url === '/rows') {
+      res.end(`<!doctype html><table role="grid" style="width:600px">
+        <tr><th>Название</th></tr>
+        <tr aria-rowindex="1" aria-selected="false"><td></td><td>Одинаково</td></tr>
+        <tr aria-rowindex="2" aria-selected="true"><td></td><td>Одинаково <input value="UNRENDERED_DRAFT" hidden></td></tr>
+        <tr hidden aria-rowindex="3"><td>UNRENDERED_ROW</td></tr>
+      </table>
+      <button onclick="navigator.clipboard.writeText('https://files.test/files/public_item_01/view?tracking=PRIVATE_SOURCE')">Copy link</button>`);
+      return;
+    }
     res.end('<!doctype html><body>' + Array.from({ length: 70 }, (_, i) => `<button>Action ${i}</button>`).join('')
       + '<p><button id="target" onclick="this.textContent=\'TARGET_CLICKED\'">Late target</button>'
       + '<button onclick="document.getElementById(\'target\').style.marginLeft=\'200px\'">Reflow</button></p>'
@@ -116,8 +140,10 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const origin = `http://127.0.0.1:${server.address().port}`;
   const dependencies = await loadVisualDependencies({ install: false });
   const browser = new ExtensionVisualBrowser({ dependencies, store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
-    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
-    observationMode: 'text', semanticControls: true, fieldCheckPolicy: { origins: [origin], labels: ['Start date', 'Start time', 'Duplicate field', 'Hidden field'] }, presentation: 'hidden', lease: { deadlineAt: Date.now() + 100_000 } });
+    origins: [origin, 'https://files.test'], policy: createVisualOriginPolicy({ origins: [origin, 'https://files.test'], allowLoopback: true }),
+    observationMode: 'text', semanticControls: true, fieldCheckPolicy: { origins: [origin], labels: ['Start date', 'Start time', 'Duplicate field', 'Hidden field'] },
+    referenceRoutes: [{ origin: 'https://files.test', prefix: '/files/', suffix: '/view', selector: 'none' }], captureCopyLink: true,
+    presentation: 'hidden', lease: { deadlineAt: Date.now() + 100_000 } });
   t.after(async () => { await browser.close().catch(() => browser.abort()); server.closeAllConnections();
     await new Promise(resolve => server.close(resolve)); await fs.rm(directory, { recursive: true, force: true }); });
   const ready = value => { assert.equal(value.state, 'ready', value.reason); return value; };
@@ -163,6 +189,23 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const blocked = await browser.call('read-text', { checks: [check('date', 'Start date', ['2030-05-12'])] });
   assert.equal(blocked.reason, 'manual_control_active', 'field comparisons retain their legacy refusal');
   assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
+  frame = ready(await browser.call('read-text', { controlView: 'rows' }));
+  assert.deepEqual(frame.controls, []);
+  ready(await browser.call('navigate', { url: origin + '/rows' }));
+  frame = ready(await browser.call('read-text', { controlView: 'rows' }));
+  assert.deepEqual(frame.controls.map(({ label, role, rowIndex, selected }) => ({ label, role, rowIndex, selected })), [
+    { label: 'Одинаково', role: 'row', rowIndex: 1, selected: false },
+    { label: 'Одинаково', role: 'row', rowIndex: 2, selected: true },
+  ]);
+  assert.doesNotMatch(JSON.stringify(frame), /UNRENDERED_DRAFT|UNRENDERED_ROW/u);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    frame = ready(await browser.call('read-text', { controlQuery: 'Copy link' }));
+    const [{ x, y }] = frame.controls;
+    const result = ready(await browser.call('capture-copy-link', { frameId: frame.frameId, x, y }));
+    assert.equal(result.kind, 'trelio.browser-copied-reference/v1');
+    assert.equal(result.url, 'https://files.test/files/public_item_01/view');
+    assert.equal((await browser.call('capture-copy-link', { frameId: frame.frameId, x, y })).reason, 'stale_frame');
+  }
   assert.equal(blocked.fieldChecks, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /2030-05-12|PRIVATE_PASSWORD/);
   assert.doesNotMatch(JSON.stringify(frame), /PRIVATE_CHECK_VALUE|PRIVATE_DRAFT_VALUE|PRIVATE_CLIPPED_VALUE|PRIVATE_LABEL_DRAFT/);

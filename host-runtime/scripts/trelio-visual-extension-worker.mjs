@@ -33,7 +33,7 @@ export function visualDownloadSuffix(name) {
   return /^.+\.([a-z0-9][a-z0-9_+-]{0,217})$/iu.exec(leaf ?? '')?.[1];
 }
 
-export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix) {
+export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
   const secretBrowserOperations = new Set([
@@ -153,7 +153,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (frame?.tabId === tabId) frame = undefined;
     navigationGenerations.set(tabId, ++nextNavigationGeneration);
   }
-  let pendingAttachment, pendingFileLink, pendingAudio, pendingUpload;
+  let pendingAttachment, pendingFileLink, pendingAudio, pendingUpload, pendingCopyLink;
   const escapeRule = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let tabCleanup = Promise.resolve(), tabCleanupFailed = false;
   // Native dialogs stop the page renderer, including the acknowledgement of
@@ -328,6 +328,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       else if (message.reason) pendingAudio.reject(Object.assign(Error(['attachment_too_large', 'attachment_unsupported'].includes(message.reason) ? message.reason : 'attachment_link_required'),
         message.reason === 'attachment_unsupported' && message.audioDiagnostic ? { audioDiagnostic: message.audioDiagnostic } : {}));
       else pendingAudio.resolve(message.file ? { file: message.file } : { url: message.url });
+      return;
+    }
+    if (message?.kind === 'route_copied_link' && pendingCopyLink?.dispatched && pendingCopyLink.tabId === sender.tab.id
+      && pendingCopyLink.nonce === message.nonce && pendingCopyLink.origin === sender.origin
+      && pendingCopyLink.generation === navigationGeneration(sender.tab.id)) {
+      // Local page replies are only candidates. No arbitrary URL, query,
+      // credential or non-file path crosses the worker's signed policy.
+      const url = typeof message.url === 'string' && message.url.length <= 512 && allowed(message.url)
+        ? documentReference(message.url) : undefined;
+      pendingCopyLink.resolve({ url });
       return;
     }
     if (message?.kind === 'route_attachment_open' && pendingFileLink?.tabId === sender.tab.id && pendingFileLink.nonce === message.nonce) {
@@ -1958,7 +1968,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
-    if (op === 'click' || op === 'select-option' || op === 'paste-table' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
+    if (op === 'click' || op === 'select-option' || op === 'paste-table' || op === 'capture-copy-link' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
     navigationStage?.('input_credential_guard');
@@ -1972,7 +1982,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     assertInputCurrent(f);
     frame = undefined; // consume before any input, including an unknown outcome
     const integer = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
-    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
+    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files', 'capture-copy-link'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
     const x = args.x * f.cssWidth / f.width, y = args.y * f.cssHeight / f.height;
     if (op === 'select-option') {
       if (!config.standaloneBrowser) throw Error('invalid_input');
@@ -2214,6 +2224,50 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       assertInputCurrent(f);
       navigationStage?.('input_mouse_wheel');
       await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaY: args.deltaY, deltaX: args.deltaX ?? 0 });
+    } else if (op === 'capture-copy-link') {
+      if (!config.captureCopyLink || !armCopyLink || f.credentialContentOmitted) throw Error('invalid_input');
+      const sourceOrigin = new URL(tab.url).origin;
+      // Following ordinary web links can take a signed session outside the
+      // provider. The temporary MAIN-world adapter belongs only to its origins.
+      if (!config.origins.includes(sourceOrigin)) throw Error('navigation_blocked');
+      const currentTop = async () => {
+        const current = (await command(f.tabId, 'Page.getFrameTree')).frameTree.frame;
+        if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
+          || navigationGeneration(f.tabId) !== f.generation || committedBrowserFrameUrl(current) !== tab.url) throw Error('stale_frame');
+      };
+      await currentTop();
+      const nonce = crypto.randomUUID();
+      const until = Math.min(config.deadlineAt, Date.now() + 3500);
+      let timer;
+      const copied = new Promise(resolve => {
+        pendingCopyLink = { nonce, tabId: f.tabId, origin: sourceOrigin, generation: f.generation, resolve, dispatched: false };
+        timer = setTimeout(resolve, Math.max(0, until - Date.now()));
+      });
+      try {
+        const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_link_copy', nonce, until }, { frameId: 0 });
+        if (!ack?.ready) throw Error('clipboard_empty');
+        const [armed] = await chrome.scripting.executeScript({ target: { tabId: f.tabId, frameIds: [0] },
+          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until] });
+        if (armed?.result !== true) throw Error('clipboard_empty');
+        signal?.throwIfAborted();
+        await currentTop();
+        assertInputCurrent(f);
+        if (Date.now() >= until) throw Error('clipboard_empty');
+        requestPacing.recordDispatch();
+        pendingCopyLink.dispatched = true;
+        await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+        await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+        const reply = await copied;
+        signal?.throwIfAborted();
+        await currentTop();
+        if (!reply) throw Error('clipboard_empty');
+        if (!reply.url) throw Error('navigation_blocked');
+        return { state: 'ready', url: reply.url };
+      } finally {
+        clearTimeout(timer);
+        pendingCopyLink = undefined;
+        await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_link_copy' }, { frameId: 0 }).catch(() => {});
+      }
     } else if (op === 'paste-table') {
       if (!config.privateClipboard || f.credentialContentOmitted) throw Error('invalid_input');
       const setClipboard = html => chrome.tabs.sendMessage(f.tabId, {

@@ -913,6 +913,9 @@ publication tooling также остаются вне этого публичн
   frame. Keep common skill guidance in the generated MCP projection.
   Signed semantic controls/field comparisons pin exact owner policy before IO;
   compare business intent privately, return enums only, preserve auth/manual gates.
+  Signed row observations use visible cells and native ARIA state. Capturing a
+  site's Copy Link result binds one fresh click to the same signed document and
+  returns only a route-approved file URL. See [visual controls](docs/visual-browser.md).
   Managed visual/persistent profiles disable Chromium sign-in with both current
   and next-startup preferences; website login and personal Chrome stay separate.
   Website notifications are blocked and read back before provider navigation in
