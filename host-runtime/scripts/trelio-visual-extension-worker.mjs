@@ -2410,7 +2410,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return { state: 'ready', reason: 'clipboard_inserted' };
       }
       const keys = { Enter: [13, 'Enter', 'Enter'], Tab: [9, 'Tab', 'Tab'], Escape: [27, 'Escape', 'Escape'], Backspace: [8, 'Backspace', 'Backspace'], Delete: [46, 'Delete', 'Delete'], ArrowUp: [38, 'ArrowUp', 'ArrowUp'], ArrowDown: [40, 'ArrowDown', 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft', 'ArrowLeft'], ArrowRight: [39, 'ArrowRight', 'ArrowRight'], Home: [36, 'Home', 'Home'], End: [35, 'End', 'End'], PageUp: [33, 'PageUp', 'PageUp'], PageDown: [34, 'PageDown', 'PageDown'], 'Control+A': [65, 'a', 'KeyA', 2], 'Meta+A': [65, 'a', 'KeyA', 4], 'Shift+Tab': [9, 'Tab', 'Tab', 8] };
-      const spec = keys[args.key]; if (!spec) throw Error('invalid_input');
+      // Option on macOS and Alt on other desktop Chromium builds share the
+      // same native modifier. Shift also changes the delivered key to S.
+      const spec = args.key === 'Alt+Shift+S' ? [83, 'S', 'KeyS', 9] : keys[args.key];
+      if (!spec) throw Error('invalid_input');
       if (args.key === 'Enter') requestPacing.recordDispatch();
       await command(f.tabId, 'Input.dispatchKeyEvent', { type: args.key === 'Enter' ? 'keyDown' : 'rawKeyDown', windowsVirtualKeyCode: spec[0], key: spec[1], code: spec[2], modifiers: spec[3] || 0,
         ...(args.key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),

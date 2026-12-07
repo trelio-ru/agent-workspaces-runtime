@@ -917,6 +917,10 @@ publication tooling также остаются вне этого публичн
   the Chromium process-local clipboard. Keep the fresh frame, exact tab,
   before-input credential guard and one native dispatch. No desktop
   clipboard, standalone action or model-visible clipboard data.
+  Фиксированная клавиша Alt/Option+Shift+S открывает меню активного листа
+  в Google Таблицах. Ввод использует прежний свежий кадр и проверку доступа.
+  Безымянное обычное поле семантический кадр связывает с нативным фокусом
+  только по геометрии, без передачи значения или изменения защиты форм.
   Cross-window work text uses one declared type-text call with the destination
   frame. Keep common skill guidance in the generated MCP projection.
   Signed semantic controls/field comparisons pin exact owner policy before IO;

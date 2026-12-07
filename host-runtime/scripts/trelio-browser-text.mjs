@@ -388,7 +388,18 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       });
       if (fields.length === 1) nearbyLabels.set(fields[0], alias.label);
     }
-    candidates.sort((a, b) => Number(b.getAttribute('role') === 'menuitem') - Number(a.getAttribute('role') === 'menuitem'));
+    // Some menus replace their initiating button with an unnamed native
+    // textbox. Expose where focus went for that one visible business field,
+    // without treating the field value or surrounding text as its label.
+    const active = document.activeElement;
+    const unnamedFocus = semanticControls && !standaloneBrowser && !protectedContent
+      && (active?.tagName === 'INPUT' && active.type === 'text' && !active.readOnly
+        || active?.isContentEditable && active !== document.body) ? active : null;
+    // An editable tab label can lack a semantic role. Include only that
+    // single focused element, subject to the same visibility and hit test.
+    if (includeControls && !renderedItems && unnamedFocus && !candidates.includes(unnamedFocus)) candidates.unshift(unnamedFocus);
+    const priority = element => element === unnamedFocus ? 2 : Number(element.getAttribute('role') === 'menuitem');
+    candidates.sort((a, b) => priority(b) - priority(a));
     const itemScrollports = new Set(), rowTables = new Set();
     for (const element of candidates) {
       if (!semanticControls && controls.length >= 40) break;
@@ -440,7 +451,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const semanticRole = semanticControls && (['combobox', 'option', 'checkbox', 'radio', 'menuitem'].includes(ariaRole) ? ariaRole
         : nativeControl.tagName === 'INPUT' && ['checkbox', 'radio'].includes(nativeControl.type) ? nativeControl.type : null);
       const role = rowsOnly ? 'row' : listItemsOnly ? 'listitem' : semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
-      if (!label) { if (toggle) controlStats.unlabelled++; continue; }
+      const focused = !observedLabel && element === unnamedFocus && role === 'textbox';
+      if (!label && !focused) { if (toggle) controlStats.unlabelled++; continue; }
       if (['textbox', 'select', 'combobox'].includes(role) && !seenElements.has(nativeControl)) for (const check of message.checks || []) {
         if (label !== check.label) continue;
         const result = checkedFields.get(check.id); result.count++;
@@ -468,6 +480,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // field value or arbitrary script crosses this boundary.
       if (semanticControls && (matchedControls++ < controlOffset || controls.length >= pageSize)) continue;
       const control = { role, label, x, y };
+      if (focused) control.focused = true;
       if (toggle) controlStats.projected++;
       if (semanticControls && ['checkbox', 'radio', 'option', 'row'].includes(role)) {
         const key = role === 'option' || role === 'row' ? 'selected' : 'checked';
@@ -702,6 +715,8 @@ export function validateTextResult(v) {
     const hasRowIndex = Object.hasOwn(c || {}, 'rowIndex');
     const itemText = Object.hasOwn(c || {}, 'itemText'), itemTextLimited = Object.hasOwn(c || {}, 'itemTextLimited');
     const itemTop = Object.hasOwn(c || {}, 'itemTop');
+    const focused = Object.hasOwn(c || {}, 'focused');
+    if (focused && (!semantic || v.credentialContentOmitted || c.role !== 'textbox' || c.label !== '' || c.focused !== true)) fail();
     if (itemText !== listMode || itemText && !string(c.itemText, 1600)
       || itemTextLimited && (!itemText || c.itemTextLimited !== true)
       || itemTop && (!itemText || !Number.isInteger(c.itemTop) || c.itemTop < 0 || c.itemTop > 99_999_999)) fail();
@@ -709,7 +724,7 @@ export function validateTextResult(v) {
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
     if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
       ...(hasRowIndex ? ['rowIndex'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
-      ...(itemTop ? ['itemTop'] : []), ...flags])
+      ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...flags])
       || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem'] : [])].includes(c.role)
       || !string(c.label, listMode ? 480 : 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y)
       || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();

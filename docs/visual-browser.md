@@ -993,6 +993,20 @@ Fixed renderer focus emulation retains visual-state commits independently of
 OS visibility during the owned work phase. It never calls bringToFront,
 activates a tab, restores a minimized window or changes another application.
 
+`VISUAL_ALT_SHIFT_S_API === 'trelio.visual-alt-shift-s/v1'` подтверждает
+фиксированную клавишу `Alt+Shift+S` в обычной команде `key`. Chromium получает
+Alt на Windows/Linux и Option на macOS вместе с Shift. Подписанный навык
+Google Таблиц использует сочетание для меню уже проверенного активного листа.
+Для выбора пункта меню нужен свежий кадр. Действуют прежние проверки
+вкладки, срока сессии и защищённых полей.
+
+`VISUAL_FOCUSED_TEXTBOX_API === 'trelio.visual-focused-textbox/v1'`
+обозначает признак `focused: true` в текстовом кадре. Подписанный
+семантический наблюдатель возвращает его с пустой подписью только для
+видимого обычного поля ввода или редактируемого текста без имени,
+которые действительно получили фокус. Значение остаётся внутри Chromium.
+Защищённые формы и standalone browser сохраняют прежнюю проекцию.
+
 Chromium может активировать приложение при создании новой вкладки даже от
 background mouse click. Поэтому фиксированный isolated-world content adapter
 перед exact координатным click вооружает одноразовый обработчик trusted event.

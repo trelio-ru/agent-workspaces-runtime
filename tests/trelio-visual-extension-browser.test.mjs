@@ -65,6 +65,55 @@ test('signed hidden Chromium delivers a 680-row HTML table in one trusted paste'
   }
 });
 
+test('signed hidden Chromium opens a sheet menu through a fresh Alt+Shift+S frame and locates its unnamed focused field', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-sheet-menu-')));
+  const server = http.createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><p id="menu">Closed</p><span contenteditable="plaintext-only">private fixture name</span><input value="unfocused fixture value"><script>
+      let opens = 0;
+      document.addEventListener('keydown', event => {
+        if (event.code !== 'KeyS') return;
+        event.preventDefault();
+        document.querySelector('#menu').textContent =
+          [++opens, event.isTrusted, event.key, event.altKey, event.shiftKey, event.ctrlKey, event.metaKey].join(' / ');
+        document.querySelector('[contenteditable]').focus();
+      });
+    </script>`);
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({ install: false });
+    browser = new ExtensionVisualBrowser({ dependencies, store: { directory, async read() {},
+      async prepare() {}, async write() {}, close() {} }, origins: [origin],
+    policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), presentation: 'hidden',
+    observationMode: 'text', semanticControls: true, lease: { deadlineAt: Date.now() + 85_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    const frame = await browser.call('navigate', { url: origin });
+    assert.equal(frame.state, 'ready', frame.reason);
+    const action = { frameId: frame.frameId, key: 'Alt+Shift+S' };
+    const after = await browser.call('key', action);
+    assert.equal(after.state, 'ready', after.reason);
+    assert.match(after.text, /1 \/ true \/ S \/ true \/ true \/ false \/ false/u);
+    assert.equal((await browser.call('key', action)).reason, 'stale_frame');
+    const observed = await browser.call('read-text', { includeControls: true });
+    assert.equal(observed.state, 'ready', observed.reason);
+    const namedOnlyByFocus = observed.controls.filter(control => control.label === '');
+    assert.equal(namedOnlyByFocus.length, 1);
+    assert.equal(namedOnlyByFocus[0].role, 'textbox');
+    assert.equal(namedOnlyByFocus[0].focused, true);
+    assert.doesNotMatch(JSON.stringify(observed), /(?:private fixture name|unfocused fixture value)/u);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('standalone headless Chromium selects a native discount option and saves the intended amount once', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 140_000,
 }, async t => {
