@@ -54,12 +54,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!navigationGenerations.has(tabId)) navigationGenerations.set(tabId, ++nextNavigationGeneration);
     return navigationGenerations.get(tabId);
   }
-  function documentReference(raw, panelPath) {
+  function documentReference(raw, panelPath, controls = false) {
     if (!raw || !config.referenceRoutes?.length) return undefined;
     const url = new URL(raw);
     if (url.username || url.password) return undefined;
     for (const route of config.referenceRoutes) {
-      if (panelPath !== undefined && !route.readPanelPaths?.includes(panelPath)) continue;
+      if (panelPath !== undefined && !(controls ? route.controlPanelPaths : route.readPanelPaths)?.includes(panelPath)) continue;
       if (url.origin !== route.origin || !url.pathname.startsWith(route.prefix) || !url.pathname.endsWith(route.suffix)) continue;
       const id = url.pathname.slice(route.prefix.length, url.pathname.length - route.suffix.length);
       if (!/^[A-Za-z0-9_-]{12,180}$/u.test(id)) continue;
@@ -1550,9 +1550,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // caller-selected page, while leaving its URL out of the renderer response.
     if (expectedPageUrl && (config.standaloneBrowser || privateDocument
       || !matchesExpectedPage(committedBrowserFrameUrl(tree.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
-    const panelPath = readerArgs.embeddedTextPath;
+    const panelControls = Object.hasOwn(readerArgs, 'embeddedControlPath');
+    const panelPath = panelControls ? readerArgs.embeddedControlPath : readerArgs.embeddedTextPath;
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
-      || !documentReference(committedBrowserFrameUrl(tree.frameTree.frame), panelPath))) throw Error('invalid_input');
+      || !documentReference(committedBrowserFrameUrl(tree.frameTree.frame), panelPath, panelControls))) throw Error('invalid_input');
     const privateValues = [...(secretDocumentMasks.get(tab.id)?.values ?? [])];
     const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
@@ -1577,12 +1578,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
     // Partial text does not authorize showing or answering a subsequent
     // native site dialog. Also omit references from the protected document.
-    if (panelPath !== undefined && (observation.embeddedTextPath !== panelPath
+    if (panelPath !== undefined && ((panelControls ? observation.embeddedControlPath : observation.embeddedTextPath) !== panelPath
       || committedBrowserFrameUrl(after.frameTree.frame) !== committedBrowserFrameUrl(tree.frameTree.frame))) throw Error('stale_frame');
     if (credentialContentOmitted === true || panelPath !== undefined) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
-    // The panel returns text only. Its receipt cannot be used as coordinates
-    // for the parent page or as authority to answer a native site dialog.
+    // Panel observations cannot authorize input. Only the ordinary top-frame
+    // receipt can reach the established native dispatch and dialog guards.
     if (panelPath === undefined) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);

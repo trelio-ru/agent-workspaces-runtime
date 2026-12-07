@@ -303,14 +303,16 @@ test('native embedded details read only the visible panel of a signed exact file
       response.end('<!doctype html><h2>File details</h2><p>7 bytes</p>'
         + '<p hidden>UNRENDERED_PANEL</p><p contenteditable>UNSENT_DRAFT</p>'
         + '<textarea>PRIVATE_FIELD_VALUE</textarea>'
+        + (url.searchParams.has('controls') ? '<input placeholder="Find workbook" value="Authorised target"><button>Select workbook</button>' : '')
         + (url.searchParams.has('credential') ? '<input type="password" value="PRIVATE_PASSWORD">' : ''));
       return;
     }
+    const panelQuery = url.searchParams.has('credential') ? '?credential=1' : url.searchParams.has('controls') ? '?controls=1' : '';
     response.end('<!doctype html><title>Fixture viewer</title><p>Outside the panel</p>'
       + '<button onclick="this.textContent=\'UNEXPECTED_CLICK\'">Viewer control</button>'
       + '<iframe hidden src="/embedded/details"></iframe>'
       + '<iframe style="display:block;width:500px;height:340px" src="/embedded/details'
-      + (url.searchParams.has('credential') ? '?credential=1' : '') + '"></iframe>');
+      + panelQuery + '"></iframe>');
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `https://127.0.0.1:${server.address().port}`;
@@ -319,7 +321,9 @@ test('native embedded details read only the visible panel of a signed exact file
   browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
     origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
-    referenceRoutes: [{ origin, prefix: '/files/', suffix: '/view', selector: 'none', readPanelPaths: [embeddedTextPath] }],
+    referenceRoutes: [{ origin, prefix: '/files/', suffix: '/view', selector: 'none', readPanelPaths: [embeddedTextPath],
+      controlPanelPaths: [embeddedTextPath] }],
+    fieldCheckPolicy: { origins: [origin], labels: ['Find workbook'] },
     observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 } });
   const open = await browser.call('navigate', { url: exact });
   assert.equal(open.state, 'ready', open.reason);
@@ -334,12 +338,29 @@ test('native embedded details read only the visible panel of a signed exact file
   const { x, y } = open.controls.find(control => control.label === 'Viewer control');
   assert.equal((await browser.call('click', { frameId: panel.frameId, x, y })).reason, 'stale_frame');
   assert.equal((await browser.call('read-text', { ...args, embeddedTextPath: '/other/details' })).reason, 'invalid_input');
+  await browser.call('navigate', { url: exact + '?controls=1' });
+  const controlArgs = { embeddedControlPath: embeddedTextPath, includeControls: true, controlQuery: 'workbook',
+    checks: [{ id: 'target', label: 'Find workbook', match: 'equals', values: ['Authorised target'] }] };
+  const picker = await browser.call('read-text', controlArgs);
+  assert.equal(picker.state, 'ready', picker.reason);
+  assert.equal(picker.documentReference, exact);
+  assert.equal(picker.embeddedControlPath, embeddedTextPath);
+  assert.deepEqual(picker.controls.map(({ role, label }) => ({ role, label })), [
+    { role: 'textbox', label: 'Find workbook' }, { role: 'button', label: 'Select workbook' },
+  ]);
+  assert.ok(picker.controls.every(control => control.y > y), 'panel points use the visible parent viewport');
+  assert.deepEqual(picker.fieldChecks, [{ id: 'target', state: 'matches' }]);
+  assert.doesNotMatch(JSON.stringify(picker), /Authorised target|PRIVATE_FIELD_VALUE/u);
+  const select = picker.controls[1];
+  assert.equal((await browser.call('click', { frameId: picker.frameId, x: select.x, y: select.y })).reason, 'stale_frame');
   await browser.call('navigate', { url: origin + '/other/fixture_file_01/view' });
   assert.equal((await browser.call('read-text', args)).reason, 'invalid_input');
+  assert.equal((await browser.call('read-text', controlArgs)).reason, 'invalid_input');
   await browser.call('navigate', { url: exact + '?credential=1' });
   const protectedPanel = await browser.call('read-text', args);
   assert.equal(protectedPanel.state, 'error');
   assert.doesNotMatch(JSON.stringify(protectedPanel), /PRIVATE_PASSWORD|File details/u);
+  assert.equal((await browser.call('read-text', controlArgs)).state, 'error');
 });
 
 test('business comparisons are closed signed policy and return enums only', () => {

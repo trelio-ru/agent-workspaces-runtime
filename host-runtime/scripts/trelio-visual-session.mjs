@@ -402,6 +402,7 @@ export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls
 export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 export const VISUAL_ALT_SHIFT_S_API = 'trelio.visual-alt-shift-s/v1';
 export const VISUAL_FOCUSED_TEXTBOX_API = 'trelio.visual-focused-textbox/v1';
+export const VISUAL_EMBEDDED_CONTROL_READ_API = 'trelio.visual-embedded-control-read/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
 export const VISUAL_EXTERNAL_NAVIGATION_API = 'trelio.visual-external-navigation/v1';
 // Signed providers can retain the complete auth state of their own isolated
@@ -472,7 +473,8 @@ function validStandaloneVisualCommand(operation, args) {
     // The ordinary browser can read any visited page. Signed field checks and
     // exact-document assertions come from a skill's declared policy instead.
     return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
-      && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems')
+      && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'embeddedControlPath')
+      && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems')
       && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
@@ -593,6 +595,9 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (operation === 'read-text' && Object.hasOwn(args || {}, 'embeddedTextPath')
     && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
       || !referenceRoutes.some(route => route.readPanelPaths?.includes(args.embeddedTextPath)))) return visualStatus('error', 'invalid_input');
+  if (operation === 'read-text' && Object.hasOwn(args || {}, 'embeddedControlPath')
+    && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
+      || !referenceRoutes.some(route => route.controlPanelPaths?.includes(args.embeddedControlPath)))) return visualStatus('error', 'invalid_input');
   try { manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: Boolean(fixture) }); }
   catch { return visualStatus('error', 'invalid_input'); }
   if (fieldCheckPolicy && !semanticControls || !validBusinessFieldChecks(args?.checks, fieldCheckPolicy)) return visualStatus('error', 'invalid_input');

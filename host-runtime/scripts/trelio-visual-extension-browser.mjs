@@ -1186,6 +1186,11 @@ export class ExtensionVisualBrowser {
       || !this.semanticControls || this.observationMode !== 'text' || this.standaloneBrowser
       || !this.origins.includes(new URL(args.expectedPageUrl).origin))) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (!this.semanticControls && operation === 'read-text' && ['controlQuery', 'controlOffset', 'controlView'].some(key => Object.hasOwn(args || {}, key))) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (operation === 'read-text' && Object.hasOwn(args || {}, 'embeddedControlPath')
+      && (!this.semanticControls || this.standaloneBrowser || !validVisualArguments(operation, args)
+        || !this.referenceRoutes.some(route => route.controlPanelPaths?.includes(args.embeddedControlPath)))) {
+      return Promise.resolve(visualStatus('error', 'invalid_input'));
+    }
     if (operation === 'click' && Object.hasOwn(args || {}, 'expectedButtonLabel')
       && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));

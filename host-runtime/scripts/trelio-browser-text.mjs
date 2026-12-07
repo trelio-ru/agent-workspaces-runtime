@@ -26,22 +26,26 @@ export function normalizeLinkedItemPolicy(value, origins) {
 export function normalizeVisualReferenceRoutes(value, origins, observationMode) {
   if (!Array.isArray(value) || value.length > 8 || value.length && observationMode !== 'text') throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   const keys = new Set();
+  const validPanels = panels => Array.isArray(panels) && panels.length > 0 && panels.length <= 4
+    && panels.every(validEmbeddedTextPath) && new Set(panels).size === panels.length;
   return value.map(route => {
-    const panels = route?.readPanelPaths;
+    const panels = route?.readPanelPaths, controls = route?.controlPanelPaths;
+    const routeKeys = ['origin', 'prefix', 'selector', 'suffix', ...(panels === undefined ? [] : ['readPanelPaths']),
+      ...(controls === undefined ? [] : ['controlPanelPaths'])];
     if (!route || typeof route !== 'object' || Array.isArray(route)
-      || Object.keys(route).sort().join() !== (panels === undefined ? 'origin,prefix,selector,suffix' : 'origin,prefix,readPanelPaths,selector,suffix')
+      || Object.keys(route).sort().join() !== routeKeys.sort().join()
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
       || !/^\/(?:[a-zA-Z0-9_-]{1,28}\/){1,4}$/u.test(route.prefix) || typeof route.suffix !== 'string'
       || !/^(?:\/[a-zA-Z0-9_-]{1,28})?$/u.test(route.suffix)
       || !['none', 'tab', 'gid', 'slide'].includes(route.selector)
-      || panels !== undefined && (!Array.isArray(panels) || !panels.length || panels.length > 4
-        || !panels.every(validEmbeddedTextPath)
-        || new Set(panels).size !== panels.length)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+      || panels !== undefined && !validPanels(panels)
+      || controls !== undefined && !validPanels(controls)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     const key = JSON.stringify([route.origin, route.prefix, route.suffix]);
     if (keys.has(key)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     keys.add(key);
     return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector,
-      ...(panels ? { readPanelPaths: [...panels].sort() } : {}) };
+      ...(panels ? { readPanelPaths: [...panels].sort() } : {}),
+      ...(controls ? { controlPanelPaths: [...controls].sort() } : {}) };
   });
 }
 
@@ -126,7 +130,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   const fieldLabel = element => {
     const labels = element.labels?.[0] ? [element.labels[0]] : semanticControls
       ? (element.getAttribute('aria-labelledby') || '').split(/\s+/u).filter(Boolean).slice(0, 6)
-        .map(id => id.length <= 128 ? document.getElementById(id) : null).filter(Boolean) : [];
+        .map(id => id.length <= 128 ? element.ownerDocument.getElementById(id) : null).filter(Boolean) : [];
     if (!labels.length) return '';
     // A wrapping label may contain the textarea itself. textContent on that
     // label would reveal its initial value, even without reading .value.
@@ -232,10 +236,12 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let protectedContent = message.privateDocument === true;
     if (protectedContent && (!redactCredentialForms || message.checks)) return respond({ error: 'credential_form_visible' });
     const privateValues = new Set((message.privateValues ?? []).map(value => compact(normalize(value))).filter(Boolean));
-    const embedded = message.embeddedTextPath;
+    const embeddedControls = message.embeddedControlPath;
+    const embedded = embeddedControls ?? message.embeddedTextPath;
     let source = document, sourceFrame, sourceUrl;
     if (embedded !== undefined) {
-      if (!semanticControls || standaloneBrowser || includeControls || controlView !== undefined || message.checks || protectedContent) {
+      if (!semanticControls || standaloneBrowser || includeControls !== (embeddedControls !== undefined)
+        || controlView !== undefined || embeddedControls === undefined && message.checks || protectedContent) {
         return respond({ error: 'invalid_input' });
       }
       const candidates = [...document.querySelectorAll('iframe')].filter(element => {
@@ -356,8 +362,15 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
     const allCandidates = includeControls && !(renderedItems && protectedContent)
-      ? [...document.querySelectorAll(rowsOnly ? '[role="row"],tr' : listItemsOnly ? '[role="listitem"],li' : selector)] : [];
+      ? [...source.querySelectorAll(rowsOnly ? '[role="row"],tr' : listItemsOnly ? '[role="listitem"],li' : selector)] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
+    // The child has its own viewport. Translate its hit-tested point to the
+    // parent and check it again there, so clipped and covered iframe controls
+    // cannot be mistaken for visible actions on the spreadsheet beneath it.
+    const panelRect = sourceFrame?.getBoundingClientRect();
+    const shiftX = panelRect ? panelRect.left + sourceFrame.clientLeft : 0;
+    const shiftY = panelRect ? panelRect.top + sourceFrame.clientTop : 0;
+    const panelWindow = sourceFrame ? source.defaultView : null;
     const candidates = allCandidates.slice(0, 1200), controlNeedle = controlQuery.toLocaleLowerCase();
     // Five card texts plus labels fit the fixed closed byte envelope even
     // when every character uses its largest UTF-8 encoding for its length.
@@ -391,7 +404,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // Some menus replace their initiating button with an unnamed native
     // textbox. Expose where focus went for that one visible business field,
     // without treating the field value or surrounding text as its label.
-    const active = document.activeElement;
+    const active = source.activeElement;
     const unnamedFocus = semanticControls && !standaloneBrowser && !protectedContent
       && (active?.tagName === 'INPUT' && active.type === 'text' && !active.readOnly
         || active?.isContentEditable && active !== document.body) ? active : null;
@@ -434,10 +447,15 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (seenElements.has(nativeControl)) continue;
       if (hidden(element, transparentNativeControl)) { if (toggle) controlStats.hidden++; continue; }
       if (nativeControl.disabled || element.getAttribute('aria-disabled') === 'true' || ['hidden', 'file'].includes(element.type)) { if (toggle) controlStats.disabled++; continue; }
-      const r = point.getBoundingClientRect(), x = Math.round(Math.max(0, r.left) + (Math.min(innerWidth, r.right) - Math.max(0, r.left)) / 2), y = Math.round(Math.max(0, r.top) + (Math.min(innerHeight, r.bottom) - Math.max(0, r.top)) / 2);
-      if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) { if (toggle) controlStats.geometry++; continue; }
-      const hit = document.elementFromPoint(x, y);
+      const viewWidth = panelWindow?.innerWidth ?? innerWidth, viewHeight = panelWindow?.innerHeight ?? innerHeight;
+      const r = point.getBoundingClientRect();
+      const localX = Math.max(0, r.left) + (Math.min(viewWidth, r.right) - Math.max(0, r.left)) / 2;
+      const localY = Math.max(0, r.top) + (Math.min(viewHeight, r.bottom) - Math.max(0, r.top)) / 2;
+      const x = Math.round(shiftX + localX), y = Math.round(shiftY + localY);
+      if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 || r.left >= viewWidth || r.top >= viewHeight) { if (toggle) controlStats.geometry++; continue; }
+      const hit = source.elementFromPoint(x - shiftX, y - shiftY);
       if (!hit || (hit !== point && !point.contains(hit))) { if (toggle) controlStats.occluded++; continue; }
+      if (sourceFrame && document.elementFromPoint(x, y) !== sourceFrame) continue;
       // ARIA textboxes and plaintext-only editables are field values too.
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
@@ -512,7 +530,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // draft descendants, follow the link, resolve a redirect or read headers.
       // The SAME reviewed URL function is injected with this fixed observer
       // and reused by the outer validator; page/model input cannot replace it.
-      if (includeLinkTargets && !protectedContent && role === 'link' && !privateText(element)) {
+      if (includeLinkTargets && !sourceFrame && !protectedContent && role === 'link' && !privateText(element)) {
         const url = linkUrl(element.href);
         if (url) {
           const bytes = new TextEncoder().encode(JSON.stringify({ url })).length;
@@ -546,7 +564,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       return respond({ error: 'embedded_panel_unavailable' });
     }
     const observation = { title: protectedContent ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
-      ...(sourceFrame ? { embeddedTextPath: embedded } : {}),
+      ...(sourceFrame ? embeddedControls ? { embeddedControlPath: embedded } : { embeddedTextPath: embedded } : {}),
       ...(itemViewport ? listItemsOnly ? { listViewport: itemViewport } : { rowViewport: itemViewport } : {}),
       ...(protectedContent ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + pageSize ? controlOffset + pageSize : null, controlStats } : {}),
@@ -649,6 +667,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
+    ...(Object.hasOwn(v || {}, 'embeddedControlPath') ? ['embeddedControlPath'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
     ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
     ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
@@ -659,7 +678,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'verifiedDocumentUrl') ? ['verifiedDocumentUrl'] : [])]) || v.kind !== TEXT_KIND || v.state !== 'ready' || v.reason !== 'none') fail();
   if (Object.hasOwn(v, 'verifiedDocumentUrl') && !validExpectedDocumentUrl(v.verifiedDocumentUrl)) fail();
   if (Object.hasOwn(v, 'pageUrl') && (typeof v.pageUrl !== 'string' || readablePageUrl(v.pageUrl) !== v.pageUrl
-    || v.credentialContentOmitted || v.embeddedTextPath || v.pageVerified || v.verifiedDocumentUrl)) fail();
+    || v.credentialContentOmitted || v.embeddedTextPath || v.embeddedControlPath || v.pageVerified || v.verifiedDocumentUrl)) fail();
   if (Object.hasOwn(v, 'documentReference') && (typeof v.documentReference !== 'string'
     || v.documentReference.length > 512 || readableLinkUrl(v.documentReference) !== v.documentReference)) fail();
   if (Object.hasOwn(v, 'linkTargetsLimited') && v.linkTargetsLimited !== true) fail();
@@ -677,7 +696,7 @@ export function validateTextResult(v) {
   }
   const semantic = Object.hasOwn(v, 'nextControlsOffset');
   if (Object.hasOwn(v, 'pageVerified') && (v.pageVerified !== true || !semantic
-    || v.credentialContentOmitted || v.verifiedDocumentUrl || v.embeddedTextPath || v.fieldChecks)) fail();
+    || v.credentialContentOmitted || v.verifiedDocumentUrl || v.embeddedTextPath || v.embeddedControlPath || v.fieldChecks)) fail();
   if (semantic && v.nextControlsOffset !== null && (!Number.isInteger(v.nextControlsOffset) || v.nextControlsOffset < 1 || v.nextControlsOffset > 1200)) fail();
   if (Object.hasOwn(v, 'controlStats') && (!semantic || !exact(v.controlStats, ['toggles', 'hidden', 'disabled', 'geometry', 'occluded', 'unlabelled', 'projected'])
     || Object.values(v.controlStats).some(count => !Number.isInteger(count) || count < 0 || count > 1200))) fail();
@@ -701,7 +720,10 @@ export function validateTextResult(v) {
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
   if (Object.hasOwn(v, 'embeddedTextPath') && (!semantic || !validEmbeddedTextPath(v.embeddedTextPath)
     || !v.documentReference || v.controls.length || v.credentialContentOmitted
-    || v.nextControlsOffset !== null || v.fieldChecks || v.listViewport || v.rowViewport || v.verifiedDocumentUrl)) fail();
+    || v.nextControlsOffset !== null || v.fieldChecks || v.listViewport || v.rowViewport || v.verifiedDocumentUrl || v.embeddedControlPath)) fail();
+  if (Object.hasOwn(v, 'embeddedControlPath') && (!semantic || !validEmbeddedTextPath(v.embeddedControlPath)
+    || !v.documentReference || v.credentialContentOmitted || v.linkedItems || v.listViewport || v.rowViewport
+    || v.verifiedDocumentUrl || v.controls.some(control => Object.hasOwn(control ?? {}, 'url')))) fail();
   const listMode = Object.hasOwn(v, 'listViewport') || v.controls.some(control => control?.role === 'listitem');
   if (listMode && (!semantic || v.text !== '' || v.nextOffset !== null || v.rowViewport || v.credentialContentOmitted
     || v.controls.length > 5 || v.controls.some(control => control?.role !== 'listitem'))) fail();
