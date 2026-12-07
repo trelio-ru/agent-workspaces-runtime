@@ -1177,6 +1177,8 @@ export class ExtensionVisualBrowser {
     // public aliases for model-selected debugger methods.
     if (!validBusinessFieldChecks(args?.checks, this.fieldCheckPolicy)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (!this.semanticControls && operation === 'read-text' && ['controlQuery', 'controlOffset', 'controlView'].some(key => Object.hasOwn(args || {}, key))) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (operation === 'click' && Object.hasOwn(args || {}, 'expectedButtonLabel')
+      && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-attachment' && !this.attachmentDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-audio' && !this.audioDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));

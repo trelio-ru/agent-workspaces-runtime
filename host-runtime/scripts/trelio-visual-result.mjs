@@ -455,17 +455,26 @@ fields['follow-link'] = fields.click;
 // deliberately absent from the standalone browser's argument surface.
 fields['paste-table'] = ['frameId', 'html'];
 fields['capture-copy-link'] = fields.click;
+// This optional target remains private to signed text-mode click requests.
+// Reference, download and ordinary navigation operations retain the old shape.
+fields.click = [...fields.click, 'expectedButtonLabel'];
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
-fields['select-option'] = [...fields.click, 'optionIndex', 'optionLabel'];
+fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
     && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'paste-table' || uuid.test(args.frameId ?? '') && typeof args.html === 'string'
     && args.html.length > 0 && args.html.isWellFormed() && !args.html.includes('\0'))
+  && (operation !== 'click' || !Object.hasOwn(args, 'expectedButtonLabel')
+    || uuid.test(args.frameId ?? '') && typeof args.expectedButtonLabel === 'string'
+      && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+      && args.expectedButtonLabel.trim().length > 0 && args.expectedButtonLabel.length <= 120
+      && args.expectedButtonLabel.isWellFormed() && !/[\u0000-\u001f]/u.test(args.expectedButtonLabel))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
-    && (!Object.hasOwn(args, 'controlView') || args.controlView === 'rows' && args.includeControls !== false && !args.checks))
+    && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks
+      && (args.controlView === 'rows' || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim())))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
   && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)

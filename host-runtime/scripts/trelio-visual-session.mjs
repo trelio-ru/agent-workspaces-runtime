@@ -395,6 +395,8 @@ export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v
 export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
+export const VISUAL_LIST_ITEMS_API = 'trelio.visual-list-items/v1';
+export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
 export const VISUAL_EXTERNAL_NAVIGATION_API = 'trelio.visual-external-navigation/v1';
@@ -471,6 +473,7 @@ function validStandaloneVisualCommand(operation, args) {
   }
   if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
     return false;
+  if (operation === 'click' && Object.hasOwn(args, 'expectedButtonLabel')) return false;
   // The provider-only inline CSV result has a different delivery boundary.
   // The standalone command returns a private local file receipt only.
   if (operation === 'download-attachment' && Object.hasOwn(args, 'inlineMimeType')) return false;

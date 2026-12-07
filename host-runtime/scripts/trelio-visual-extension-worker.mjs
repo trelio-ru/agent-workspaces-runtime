@@ -1984,11 +1984,24 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       return requestPacing.submit(() => execute(action, input, navigationStage, signal));
     }
     navigationStage?.('input_frame');
-    const f = frame;
+    let f = frame, point = args;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
     if (op === 'click' || op === 'select-option' || op === 'paste-table' || op === 'capture-copy-link' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
+    if (op === 'click' && args.expectedButtonLabel !== undefined) {
+      if (config.standaloneBrowser || config.observationMode !== 'text' || f.credentialContentOmitted) throw Error('invalid_input');
+      // The toolbar can move in the SAME document while input is paced.
+      // Re-observe the literal signed label at dispatch, under the original
+      // loader fence, rather than send input to whatever took its old point.
+      const observed = await captureTextValue({ controlQuery: args.expectedButtonLabel }, navigationStage, f);
+      signal?.throwIfAborted();
+      const matches = observed?.controls?.filter(control => control.role === 'button' && control.label === args.expectedButtonLabel);
+      if (!frame || observed?.state !== 'ready' || observed.nextControlsOffset !== null
+        || observed.scanLimited || observed.credentialContentOmitted || matches?.length !== 1) throw Error('stale_frame');
+      f = frame;
+      point = matches[0];
+    }
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
     navigationStage?.('input_credential_guard');
@@ -2002,8 +2015,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     assertInputCurrent(f);
     frame = undefined; // consume before any input, including an unknown outcome
     const integer = (v, low, high) => Number.isInteger(v) && v >= low && v <= high;
-    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'capture-copy-link'].includes(op) && (!integer(args.x, 0, f.width - 1) || !integer(args.y, 0, f.height - 1))) throw Error('invalid_input');
-    const x = args.x * f.cssWidth / f.width, y = args.y * f.cssHeight / f.height;
+    if (['click', 'select-option', 'follow-link', 'scroll', 'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'capture-copy-link'].includes(op) && (!integer(point.x, 0, f.width - 1) || !integer(point.y, 0, f.height - 1))) throw Error('invalid_input');
+    const x = point.x * f.cssWidth / f.width, y = point.y * f.cssHeight / f.height;
     if (op === 'select-option') {
       if (!config.standaloneBrowser) throw Error('invalid_input');
       // The form's change handlers may navigate or send a request. Count this

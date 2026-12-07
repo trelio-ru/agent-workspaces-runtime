@@ -94,6 +94,20 @@ test('signed rows preserve duplicate labels and accept only rendered row metadat
     /VISUAL_RESULT_INVALID/u);
 });
 
+test('signed list cards preserve bounded text without accepting ordinary controls or protected content', () => {
+  const card = { role: 'listitem', label: 'Discussion status: Open', x: 10, y: 20, itemTop: 14,
+    itemText: 'Opening message\nOne visible reply' };
+  const frame = { ...sample(), text: '', nextControlsOffset: null,
+    listViewport: { top: 0, remaining: 125, height: 300 }, controls: [card] };
+  assert.equal(validateTextResult(frame), frame);
+  for (const change of [{ controls: [{ ...card, itemText: 'y'.repeat(1601) }] },
+    { controls: [{ ...card, itemTextLimited: false }] }, { controls: [{ ...card, role: 'button' }] },
+    { controls: [{ ...card, composer: 'hidden-draft' }] }, { credentialContentOmitted: true },
+    { listViewport: { ...frame.listViewport, rowCount: 20 } }, { text: 'outside the list' }]) {
+    assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
+  }
+});
+
 test('business comparisons are closed signed policy and return enums only', () => {
   const policy = normalizeBusinessFieldPolicy({ origins: ['https://example.test'], labels: ['Start date'] }, ['https://example.test']);
   const check = { id: 'date', label: 'Start date', match: 'equals', values: ['2030-05-12'] };
@@ -118,6 +132,13 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (req.url === '/password') { res.end('<label>Start date<input value="2030-05-12"></label><input type="password" value="PRIVATE_PASSWORD">'); return; }
+    if (req.url === '/cards') {
+      res.end('<!doctype html><div role="list" style="height:530px;width:500px;overflow-y:auto">'
+        + Array.from({ length: 7 }, (_, index) => `<div role="listitem" aria-label="Discussion status: Open (${index + 1})" style="height:90px"><p style="margin:0">Body ${index + 1}</p>
+        <div contenteditable="true">UNSENT_DRAFT</div><div hidden>UNRENDERED_CARD</div></div>`).join('')
+        + '<div role="listitem" aria-label="Unrelated item">EXTERNAL_TO_QUERY</div></div>');
+      return;
+    }
     if (req.url === '/scroll-rows') {
       res.end('<!doctype html><div style="height:60px;width:550px;overflow-y:auto">'
         + '<div role="grid" aria-rowcount="8">' + Array.from({ length: 8 }, (_, index) =>
@@ -156,7 +177,7 @@ test('native semantic controls page past long toolbars, follow layout changes an
     origins: [origin, 'https://files.test'], policy: createVisualOriginPolicy({ origins: [origin, 'https://files.test'], allowLoopback: true }),
     observationMode: 'text', semanticControls: true, fieldCheckPolicy: { origins: [origin], labels: ['Start date', 'Start time', 'Duplicate field', 'Hidden field'] },
     referenceRoutes: [{ origin: 'https://files.test', prefix: '/files/', suffix: '/view', selector: 'none' }], captureCopyLink: true,
-    presentation: 'hidden', lease: { deadlineAt: Date.now() + 100_000 } });
+    presentation: 'hidden', lease: { deadlineAt: Date.now() + 115_000 } });
   t.after(async () => { await browser.close().catch(() => browser.abort()); server.closeAllConnections();
     await new Promise(resolve => server.close(resolve)); await fs.rm(directory, { recursive: true, force: true }); });
   const ready = value => { assert.equal(value.state, 'ready', value.reason); return value; };
@@ -187,7 +208,7 @@ test('native semantic controls page past long toolbars, follow layout changes an
   ready(await browser.call('click', { frameId: frame.frameId, x: frame.controls[0].x, y: frame.controls[0].y }));
   frame = ready(await browser.call('read-text', { controlQuery: 'Late target' }));
   assert.notEqual(frame.controls[0].x, before.x, 'the recipe receives current geometry rather than a saved coordinate');
-  frame = ready(await browser.call('click', { frameId: frame.frameId, x: frame.controls[0].x, y: frame.controls[0].y }));
+  frame = ready(await browser.call('click', { frameId: frame.frameId, x: before.x, y: before.y, expectedButtonLabel: 'Late target' }));
   assert.match(frame.text, /TARGET_CLICKED/);
   const check = (id, label, values) => ({ id, label, match: 'equals', values });
   frame = ready(await browser.call('read-text', { checks: [check('date', 'Start date', ['2030-05-12']),
@@ -234,6 +255,16 @@ test('native semantic controls page past long toolbars, follow layout changes an
   frame = ready(await browser.call('read-text', { controlView: 'rows' }));
   assert.deepEqual(frame.rowViewport, { top: 180, remaining: 0, height: 60, rowCount: 8 });
   assert.deepEqual(frame.controls.map(row => row.rowIndex), [7, 8]);
+  ready(await browser.call('navigate', { url: origin + '/cards' }));
+  const listArgs = { controlView: 'list-items', controlQuery: 'Discussion status:' };
+  frame = ready(await browser.call('read-text', listArgs));
+  assert.deepEqual(frame.controls.map(card => card.itemText), ['Body 1', 'Body 2', 'Body 3', 'Body 4', 'Body 5']);
+  assert.equal(frame.nextControlsOffset, 5);
+  frame = ready(await browser.call('read-text', { ...listArgs, controlOffset: frame.nextControlsOffset }));
+  assert.deepEqual(frame.controls.map(card => card.itemText), ['Body 6']);
+  assert.equal(frame.listViewport.top, 0);
+  assert.equal(frame.text, '');
+  assert.doesNotMatch(JSON.stringify(frame), /UNSENT_DRAFT|UNRENDERED_CARD|EXTERNAL_TO_QUERY/u);
   assert.equal(blocked.fieldChecks, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /2030-05-12|PRIVATE_PASSWORD/);
   assert.doesNotMatch(JSON.stringify(frame), /PRIVATE_CHECK_VALUE|PRIVATE_DRAFT_VALUE|PRIVATE_CLIPPED_VALUE|PRIVATE_LABEL_DRAFT/);
