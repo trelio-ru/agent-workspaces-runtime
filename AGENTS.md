@@ -2216,6 +2216,7 @@ Exact legacy template bytes для распознавания при мигра�
   Codex wizard capability diagnostics come from its typed local guard.
   Native MCP counts successful local continuations as ROUTED and reads the
   closed diagnostic marker from authenticated text-only backend refusals.
+  Keep the backend SQL admission code in the signed diagnostic vocabulary.
   See [closed diagnostics](docs/agent-workspace-runtime.md#closed-runtime-diagnostic-details).
 
 - [Signed skill resolve](docs/agent-workspace-runtime.md#signed-skill-resolution)

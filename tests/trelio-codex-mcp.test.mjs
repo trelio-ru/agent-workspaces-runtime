@@ -1794,6 +1794,41 @@ test("native Codex calls record one outcome through the real reporter, including
   } finally { reporter.close(); }
 });
 
+test("native task-instruction SQL admission stays classified through the reporter", async () => {
+  const { createObservationTransport, createAgentDiagnosticReporter } =
+    await import("../host-runtime/scripts/trelio-diagnostic-reporter.mjs");
+  const name = "get_task_instruction_page", code = "AGENT_SQL_ADMISSION_LIMITED";
+  const refusal = { isError: true, structuredContent: { code, retryable: true }, content: [] };
+  const posts = [];
+  const send = createObservationTransport({
+    readToken: async () => "synthetic",
+    fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("/capabilities")) return Response.json({
+        schemaVersion: 2, errorCodes: [code, "UNKNOWN", "DIAGNOSTICS_CODE_UNSUPPORTED"],
+        lossReasons: ["unknown_code"], tools: [name, "unknown"],
+      });
+      posts.push(JSON.parse(options.body));
+      return new Response(null, { status: 204 });
+    },
+  });
+  const reporter = createAgentDiagnosticReporter({ origin: "https://fixture.invalid", journal: null,
+    delayMs: 60000, send });
+  let calls = 0;
+  const handler = createCodexMcpHandler({ connect: () => ({ listTools: async () => [{ name }],
+    call: async () => { calls++; return refusal; },
+  }), prepare: async ({ input }) => input });
+  const options = { clientInfo, recordDiagnostic: reporter.record };
+  try {
+    await handler(frame("initialize"), options);
+    assert.equal((await handler(frame("tools/call", { name }), options)).result, refusal);
+    assert.equal(calls, 1);
+    await reporter.flush();
+    assert.deepEqual(posts.map(({ samples }) => samples.map(sample => [sample.tool, sample.outcomes, sample.losses])), [
+      [[name, [{ code, field: "unknown", count: 1 }], []]],
+    ]);
+  } finally { reporter.close(); }
+});
+
 test("unknown native codes retain only UNKNOWN plus the existing collector gap", async () => {
   const { createAgentDiagnosticReporter } = await import("../host-runtime/scripts/trelio-agent-diagnostics.mjs");
   const batches = [];

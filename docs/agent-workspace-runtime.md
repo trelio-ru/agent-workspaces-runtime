@@ -3227,6 +3227,9 @@ Trelio connection она принимает закрытый код из
 `_meta["trelio/diagnosticCode"]`. Со старым сервером без marker сохраняется
 MCP_TOOL_ERROR. Model text, provider output и App payload не разбираются.
 Код и descriptor для telemetry не меняют решение о выполнении или повторе.
+Типизированный `AGENT_SQL_ADMISSION_LIMITED` от обоих native инструментов
+точного пакетного чтения задач входит в словарь runtime. V2 отправляет этот код
+после согласования с backend. Формат tool result остаётся прежним.
 
 Канонический словарь `trelio-agent-diagnostics-contract.json.detailEvidence`
 синхронизируется с backend `agent-diagnostics/contract.json`. При capability
