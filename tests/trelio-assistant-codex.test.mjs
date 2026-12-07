@@ -382,6 +382,37 @@ test('expiry of the exact writer lease stops its one ordinary native attempt',as
   assert.equal(starts,1);
 });
 
+for(const mode of ['ordinary','bounded','oversized'])test(`native browser notification stream: ${mode}`,async()=>{
+  const threadId=randomUUID(),deliveryId=randomUUID(),cwd=await fs.realpath(process.cwd());
+  const children=[];
+  let starts=0,written=0;
+  const turn=runAssistantTurn({threadId,deliveryId,cwd,execution,taskContext},{
+    startState:'created',
+    ...(mode==='bounded'?{}:{followTaskLease:true,signal:new AbortController().signal}),
+    executable:process.execPath,environment:{},readWorkflow:async()=>'Verified workflow',
+    readExecutionAvailability:async()=>true,readHookReadiness:async()=>{},
+    startInvocation:()=>{starts++;},
+    spawnProcess:ownedRpc({threadId,cwd,children,onTurn:()=>{
+      const {stdout}=children[0];
+      // Separate browser observations consume many complete notifications.
+      // An oversized individual observation must still stop the pipe.
+      const data='a'.repeat(mode==='oversized'?4*1024*1024+1:700*1024);
+      const frame=JSON.stringify({method:'item/completed',params:{threadId,item:{
+        type:'mcpToolCall',status:'completed',result:{content:[{type:'image',data,mimeType:'image/png'}]},
+      }}})+'\n';
+      const count=mode==='oversized'?1:50;
+      for(let index=0;index<count&&!stdout.destroyed;index++){
+        stdout.write(frame);
+        written+=Buffer.byteLength(frame);
+      }
+    }}),
+  });
+  if(mode==='ordinary')assert.equal((await turn).state,'completed');
+  else await assert.rejects(turn,{code:'ASSISTANT_CODEX_DELIVERY_UNCERTAIN'});
+  assert.ok(written>(mode==='oversized'?4:32)*1024*1024);
+  assert.equal(starts,1);
+});
+
 for(const reason of ['busy','revoked','start_refused','restricted','wrong_terminal_id','wrong_stored_id','wrong_stored_status'])test(`fresh task retains native fence on ${reason}`,async()=>{
   const threadId=randomUUID(),deliveryId=randomUUID(),cwd=await fs.realpath(process.cwd());
   const refusal=Object.assign(new Error('stopped'),{code:'ASSISTANT_PASS_REVIEW_REQUIRED'});

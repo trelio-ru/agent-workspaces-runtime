@@ -479,6 +479,12 @@ Within that budget the evidence readers examine the entire turn. Passive
 reasoning, progress messages and waits do not consume an action budget.
 Each recovery still requires its own confirmed actions and receipts.
 
+An ordinary task with a live writer lease streams App Server notifications
+under that lease. The transport caps each JSON frame at 4 MiB and releases
+processed frames. Completed browser observations do not spend a lifetime
+byte budget. Bounded metadata and history operations retain their total
+response limits. Terminal status still requires the persisted marker read-back.
+
 ### Durable human goal
 
 Every business pass receives a strict structural task context over stdin:

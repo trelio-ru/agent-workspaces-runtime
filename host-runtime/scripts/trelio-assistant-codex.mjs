@@ -329,7 +329,8 @@ const context = async options => {
 /** SAME bounded App Server transport for native reads and the closed Desktop
  * handoff below. Only an owned reader/bootstrap child is stopped on cleanup;
  * the GUI writer is never resumed, interrupted or killed by this process.
- * Response and frame byte limits bound native history. Evidence readers inspect
+ * Response and frame byte limits bound native history. The lease-owned turn
+ * consumes live notifications without retaining their bytes. Evidence readers inspect
  * every retained item and constrain the actual actions regardless of how many
  * notes or reasoning items surround them.
  * Prompts remain in private stdin, never argv, logs or a transcript cache. */
@@ -347,6 +348,8 @@ const readNative = async (threadId, project, options = {}) => {
   const { executable, env, spawnProcess } = await context(options);
   return new Promise((resolve, reject) => {
     const session = new AbortController();
+    const frameLimit = 4 * 1024 * 1024;
+    const responseLimit = (options.desktopOperation === true ? 32 : 8) * 1024 * 1024;
     let child, timer, done = false, pending = '', bytes = 0, requestId = 1;
     let waiting = null,terminalWaiting=null;
     const finish = (error, value) => {
@@ -383,11 +386,19 @@ const readNative = async (threadId, project, options = {}) => {
       child.on('error', abort); child.on('exit', abort); child.stdin.on('error', abort); child.stdout.on('error', abort);
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', chunk => {
-        if (done) return; bytes += Buffer.byteLength(chunk); pending += chunk;
-        if (bytes > (options.desktopOperation===true?32:8)*1024*1024 || Buffer.byteLength(pending) > 4*1024*1024) return abort();
+        if (done) return;
+        // A live turn can receive many individually bounded browser results.
+        // Only bounded native operations have a total response budget. The
+        // ordinary writer is still cancelled by its existing lease signal.
+        if (!options.followTaskLease) {
+          bytes += Buffer.byteLength(chunk);
+          if (bytes > responseLimit) return abort();
+        }
+        pending += chunk;
         let newline;
         while (!done && (newline = pending.indexOf('\n')) !== -1) {
           const line = pending.slice(0,newline); pending = pending.slice(newline+1);
+          if (Buffer.byteLength(line) > frameLimit) return abort();
           let message; try { message = JSON.parse(line); } catch { return abort(); }
           if(!message || typeof message!=='object' || Array.isArray(message)) return abort();
           if(options.controlledExecution===true&&typeof message.method==='string'&&message.id!==undefined){
@@ -432,6 +443,7 @@ const readNative = async (threadId, project, options = {}) => {
             current.yes(message.result);
           }
         }
+        if (!done && Buffer.byteLength(pending) > frameLimit) abort();
       });
       void (async () => {
         await request('initialize', { clientInfo: { name: 'trelio_assistant', version: '0.1.0' },

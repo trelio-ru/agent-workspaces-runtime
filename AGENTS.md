@@ -2467,13 +2467,12 @@ manual state alone. Preserve the protected sign-in flow and request pacing.
   fresh exact backend confirmation. Signed maintenance can use the same
   writer proof without settling the delivery. Only adapters without a writer
   check use the legacy whole-turn receipt. [Contract](docs/assistant-scheduler.md#durable-pass-completion-and-recovery).
-  A new ordinary task has a fixed thirty-minute observation cap including
-  preflight, plus the earlier live native lease cutoff. A verified renewal
-  of the exact owned pass can move only the lease cutoff before it expires.
-  Test this through the HTTP device client so the watchdog receives the
-  native state, work mode and full binding from the renewal response.
-  The fixed cap, session/assignment checks and uncertain-start fence remain.
-  Preserve the separate deadlines for restricted and discussion turns.
+  An ordinary task follows its live native writer lease. Test lease renewal
+  through the HTTP device client with native state, mode and full binding.
+  App Server caps each JSON frame, discards processed notifications and allows
+  the same lease-owned turn to stream past 32 MiB in total. Keep bounded
+  metadata/history response sizes, restricted/discussion deadlines, session
+  and assignment checks, and the original uncertain-start fence.
   Fixed daily clocks use negotiated v2 receipts and keep wall time across late passes.
   SELECT-only dispatch summaries accept scheduler v1/v2's unchanged task/source
   projection. Test actual daily completion, health boundary, read-only SQLite
