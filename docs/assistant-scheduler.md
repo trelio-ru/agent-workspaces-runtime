@@ -4191,6 +4191,10 @@ For noChange, the existing optional pass/read material basis selects a structura
 previous receipt/head; comparison happens in RAM within the verified ancestry.
 An editable local folder, copied file, cached head or model assertion cannot
 substitute. No body/path/plaintext digest is sent or persisted.
+The facade and signed worker use the existing signed-request envelope for
+this task action. The transport owns its 60-second preparation and dispatch
+window, including the ordinary limit on the one native call. The shorter
+setup clock still applies to discussion completion from a comment receipt.
 
 The host-only material witness binds exact pass, accepted result, continuation,
 prior receipt and current recipient/scope/envelope with the SAME observed runtime

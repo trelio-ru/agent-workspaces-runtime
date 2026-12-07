@@ -270,6 +270,51 @@ test('only native known-no-delete busy releases the exact background attempt fen
   }
 });
 
+test('the setup facade and signed worker let completion use its existing material budget', async t=>{
+  const {withPrivateProcessSession,runtimeHookSignal}=await import('../host-runtime/scripts/trelio-hook-private-session.mjs');
+  const clocks=[];
+  t.mock.method(AbortSignal,'timeout',ms=>{
+    const timer=new AbortController();
+    clocks.push({ms,timer});
+    return timer.signal;
+  });
+  const identity={origin:'https://assistant.test',assistantId:randomUUID(),deviceId:randomUUID()};
+  const client={identity,readHealth:async()=>({code:'ready',revision:0,
+    compatibility:{minimumPluginVersion:'3.0.0',minimumRuntimeVersion:null}}),reportHealth:async()=>{}};
+  const accepted={workspaceId:randomUUID(),workspaceHead:'a'.repeat(40),acceptedRunId:randomUUID(),
+    clientRequestId:randomUUID(),noChange:false,goalState:'waiting_owner',cadence:'daily',dailyLocalTime:'20:00',timeZone:'Europe/Moscow'};
+  const discussion={replyCommentId:randomUUID(),clientRequestId:randomUUID(),goalState:'completed',noChange:false};
+  const dispatched=[],selected=[];
+  const frames=[{jsonrpc:'2.0',id:1,method:'initialize'},...([accepted,discussion].map((arguments_,i)=>({
+    jsonrpc:'2.0',id:i+2,method:'tools/call',params:{name:'complete_assistant_pass',arguments:arguments_},
+  })))];
+  const responses=[];
+  await runAssistantSetupMcp({input:Readable.from(frames.map(frame=>JSON.stringify(frame)+'\n')),
+    output:{write:line=>responses.push(JSON.parse(line))},preservePlugin:()=>null,
+    createMcp:async()=>({callTool:(name,args,caller)=>executeAssistantRuntimeRequest({operation:'call',name,arguments:args},{
+      versions:()=>({pluginVersion:'3.3.2',hostRuntimeVersion:'3.40.24'}),
+      // The signed worker is a separate process and owns its own private
+      // session. Exercise both real selectors with independent fake clocks.
+      context:(action,options)=>withPrivateProcessSession(()=>action(client,{},{}),
+        assistantProductionContextSignal(options),{fresh:true}),
+      proxyFor:async()=>({callTool:async(_name,input)=>{
+        selected.push(clocks.splice(0));
+        if(input.workspaceId){
+          // A cold accepted read at second 50 is still within the transport's
+          // existing sixty-second window. Neither enclosing timer may kill it.
+          for(const {ms,timer} of selected.at(-1))if(ms<50_000)timer.abort();
+        }
+        caller.throwIfAborted();
+        runtimeHookSignal().throwIfAborted();
+        dispatched.push(input.clientRequestId);
+        return {content:[],structuredContent:{state:'confirmed'}};
+      }}),
+    })})});
+  assert.deepEqual(responses.slice(1).map(response=>response.result.structuredContent?.state),['confirmed','confirmed']);
+  assert.deepEqual(dispatched,[accepted.clientRequestId,discussion.clientRequestId]);
+  assert.deepEqual(selected[1].map(({ms})=>ms),[45_000,45_000],'discussion keeps its ordinary enclosing timeouts');
+});
+
 test('actual stdio frames discover setup without auth I/O and reject unknown fields/tools', async () => {
   const frames=[{jsonrpc:'2.0',id:1,method:'initialize'},
     {jsonrpc:'2.0',method:'notifications/initialized'},

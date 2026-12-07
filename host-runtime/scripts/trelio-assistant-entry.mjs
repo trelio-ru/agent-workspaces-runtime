@@ -11,7 +11,7 @@ export const ASSISTANT_MAINTAINER_QA_COMPOSITION_VERSION=1;
 import { requireTrelioComponentVersions } from './trelio-component-versions.mjs';
 import path from 'node:path';
 import fs from 'node:fs/promises';
-import { ASSISTANT_MCP_TOOLS, ASSISTANT_MCP_READ_TOOLS, ASSISTANT_COMPANY_CONTEXT_READ_TOOLS, assistantUsesCompanyRead, AssistantTransportError, assistantSetupRecovery, assistantTaskStorageDirectory, ASSISTANT_SOURCE_ACCOUNT_ERROR_CODES, ASSISTANT_SOURCE_MONITOR_ERROR_CODES,assistantSkillReadNeedsSetup,assistantMcpCallProfile,completeAssistantSourceIntakeDelivery,assistantSourceIntakeEnvelope,assertAssistantTelegramHistoryDescriptor,
+import { ASSISTANT_MCP_TOOLS, ASSISTANT_MCP_READ_TOOLS, ASSISTANT_COMPANY_CONTEXT_READ_TOOLS, assistantUsesCompanyRead, assistantCompletesAcceptedMaterial, AssistantTransportError, assistantSetupRecovery, assistantTaskStorageDirectory, ASSISTANT_SOURCE_ACCOUNT_ERROR_CODES, ASSISTANT_SOURCE_MONITOR_ERROR_CODES,assistantSkillReadNeedsSetup,assistantMcpCallProfile,completeAssistantSourceIntakeDelivery,assistantSourceIntakeEnvelope,assertAssistantTelegramHistoryDescriptor,
   validateAssistantEncryptedInspection, supportsAssistantManagedContent, parseAssistantSourceReadReference, isAssistantStructuralResultRetraction, assistantRegistryDocumentReadSelection, normalizeAssistantSkillConsentParameters,normalizeAssistantSkillAccountSetupFields,normalizeAssistantSkillAccountSetupParameters,normalizeAssistantSkillAccountSetupPlan, assistantNeutralPrivateMetadata, assistantNeutralPrivateInput, assistantNeutralCompanySecret,projectAssistantSetupCompanies,assistantCompanyContextReadRefusalCode,assistantSecretListMetadataArguments,normalizeAssistantPrivateBrowserArguments,isAssistantBrowserPlanInputError } from './trelio-assistant-transport.mjs';
 import { StringDecoder } from 'node:string_decoder';
 import { PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
@@ -811,7 +811,8 @@ export const withProductionAssistantWorkspace = async (action, {signal,encrypted
       prepareSkillAccountSetupArguments:profile.prepareSkillAccountSetupArguments,
       encryptedTaskRead:profile.encryptedTaskRead,assertEncryptedTaskReadCurrent:profile.assertEncryptedTaskReadCurrent,
       withSecretGenerationKey:profile.withSecretGenerationKey}));
-  },{signal,workspaceRun,...(taskSkillExecution?{taskSkillExecution}:{}),...(companyReadPreparation?{companyReadPreparation:true}:{})});
+  },{signal,workspaceRun,...(taskSkillExecution?{taskSkillExecution}:{}),...(companyReadPreparation?{companyReadPreparation:true}:{}),
+    ...(materialWorkspaceId===null?{}:{acceptedMaterial:true})});
 };
 
 /** The native receipt contains only structural coordinates. Use the SAME
@@ -1498,6 +1499,7 @@ const admittedWorkspaceExecution = Symbol('admittedWorkspaceExecution');
 // HTTP budget covers the rest of the isolated invocation (local/native setup,
 // result projection and cleanup), under this single non-sliding outer bound.
 const taskSkillExecutionTimeoutMs = 240_000;
+const signedRequestTimeoutMs = 120_000;
 
 export const createForwardingAssistantMcp = async ({presentationProfile='task',request=requestCurrentAssistantRuntime,createWorkspace=createAssistantWorkspaceExecutor,configurationDirectory}={}) => {
   // Preserve secret-free pre-enrollment discovery. A source-only or not-yet
@@ -1650,12 +1652,14 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
     ?scheduleMaintenance(()=>{if(initialized)return tick();},300_000):null;
   timer?.unref();
   const reply = value => output.write(JSON.stringify(value) + '\n');
-  const withProxy = async (action,{interactiveSourceSetup=false,callProfile=presentationProfile}={}) => {
+  const withProxy = async (action,{interactiveSourceSetup=false,acceptedMaterial=false,callProfile=presentationProfile}={}) => {
     const { withPrivateProcessSession, runtimeHookSignal } = await import('./trelio-hook-private-session.mjs');
     // One deadline covers journal/DPAPI, initialization, request, body and
-    // cleanup. A long-lived stdio process never caches a private worker/token.
+    // cleanup. Accepted material already has a bounded native transport
+    // budget. The signed-request envelope leaves that budget available after
+    // starting the child; the shorter setup clock would cancel it at 45s.
     return withPrivateProcessSession(async () => action(await createMcp({presentationProfile:callProfile,createWorkspace:sharedWorkspace}), runtimeHookSignal()),
-      AbortSignal.timeout(interactiveSourceSetup?11*60_000:45_000));
+      AbortSignal.timeout(interactiveSourceSetup?11*60_000:acceptedMaterial?signedRequestTimeoutMs:45_000));
   };
   const dispatch = async message => {
     const requestId = message?.id;
@@ -1717,7 +1721,8 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
           const admitted=await withProxy((proxy, signal) => {
             if (!proxy) throw Object.assign(new Error(), { code: 'ASSISTANT_HOST_NOT_CONFIGURED' });
             return proxy.callTool(message.params.name, message.params.arguments, signal,{separateWorkspaceExecution:true});
-          },{interactiveSourceSetup:interactiveAssistantTool(message.params.name),callProfile});
+          },{interactiveSourceSetup:interactiveAssistantTool(message.params.name),
+            acceptedMaterial:assistantCompletesAcceptedMaterial(message.params.name,message.params.arguments),callProfile});
           // The native request and its private process session are closed.
           // Start the admitted execution once. A Workspace open can return its
           // existing short-wait handle; serial stdio keeps each individual
@@ -2005,7 +2010,7 @@ export const requestCurrentAssistantRuntime = async (request, {environment=proce
   validateAssistantRuntimeRequest(request);
   const interactive=request.operation==='call'&&interactiveAssistantTool(request.name);
   const preparing=['company_context_prepare','company_context_search'].includes(request.operation);
-  if(timeoutMs===undefined)timeoutMs=interactive||preparing?11*60_000:120_000;
+  if(timeoutMs===undefined)timeoutMs=interactive||preparing?11*60_000:signedRequestTimeoutMs;
   const ownedTick=request.operation==='background_tick'&&timeoutMs===null&&Boolean(signal);
   if(!ownedTick&&(!Number.isSafeInteger(timeoutMs)||timeoutMs<50
     ||timeoutMs>(request.operation==='background_tick'?35*60_000:interactive||preparing?11*60_000:180_000)))fail('ASSISTANT_REQUEST_INVALID');
@@ -2101,18 +2106,18 @@ export const requestCurrentAssistantRuntime = async (request, {environment=proce
  * cell can omit the setup timer. Technical plugin maintenance has its own fixed
  * bounded budget; neither profile can extend a caller/outer hook signal.
  */
-export const assistantProductionContextSignal = ({signal,interactiveSourceSetup=false,workspaceRun=null,pluginMaintenance=false,codexMaintenance=false,companyReadPreparation=false,taskSkillExecution=false}={},
+export const assistantProductionContextSignal = ({signal,interactiveSourceSetup=false,workspaceRun=null,pluginMaintenance=false,codexMaintenance=false,companyReadPreparation=false,taskSkillExecution=false,acceptedMaterial=false}={},
   timeout=milliseconds=>AbortSignal.timeout(milliseconds)) => {
-  if(typeof pluginMaintenance!=='boolean'||typeof codexMaintenance!=='boolean'||typeof companyReadPreparation!=='boolean'||typeof taskSkillExecution!=='boolean'
-    ||Number(pluginMaintenance)+Number(codexMaintenance)+Number(interactiveSourceSetup)+Number(companyReadPreparation)+Number(taskSkillExecution)>1)fail('ASSISTANT_REQUEST_INVALID');
+  if(typeof pluginMaintenance!=='boolean'||typeof codexMaintenance!=='boolean'||typeof companyReadPreparation!=='boolean'||typeof taskSkillExecution!=='boolean'||typeof acceptedMaterial!=='boolean'
+    ||Number(pluginMaintenance)+Number(codexMaintenance)+Number(interactiveSourceSetup)+Number(companyReadPreparation)+Number(taskSkillExecution)+Number(acceptedMaterial)>1)fail('ASSISTANT_REQUEST_INVALID');
   if(workspaceRun!==null){
-    if(pluginMaintenance || codexMaintenance || interactiveSourceSetup || companyReadPreparation || taskSkillExecution || !workspaceRun || Object.getPrototypeOf(workspaceRun)!==Object.prototype
+    if(pluginMaintenance || codexMaintenance || interactiveSourceSetup || companyReadPreparation || taskSkillExecution || acceptedMaterial || !workspaceRun || Object.getPrototypeOf(workspaceRun)!==Object.prototype
       || Object.keys(workspaceRun).sort().join(',')!=='runId,workspaceId'
       || Object.values(workspaceRun).some(value=>typeof value!=='string'||!new RegExp(UUID,'u').test(value)))
       fail('ASSISTANT_WORKSPACE_PROFILE_DENIED');
     return signal;
   }
-  const deadline=timeout(codexMaintenance?15*60_000:companyReadPreparation?10*60_000:pluginMaintenance?150_000:interactiveSourceSetup?11*60_000:taskSkillExecution?taskSkillExecutionTimeoutMs:45_000);
+  const deadline=timeout(codexMaintenance?15*60_000:companyReadPreparation?10*60_000:pluginMaintenance?150_000:interactiveSourceSetup?11*60_000:taskSkillExecution?taskSkillExecutionTimeoutMs:acceptedMaterial?signedRequestTimeoutMs:45_000);
   return signal?AbortSignal.any([signal,deadline]):deadline;
 };
 
@@ -3320,6 +3325,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   const sourceArguments=sourceSetup?sourceSetupArguments(request.arguments):null;
   if(sourceSetup&&(interactiveSourceSetup||sourceVerification)&&sourceArguments.sourceId===null)fail('ASSISTANT_SETUP_INVALID_INPUT');
   if(request.operation==='call' && !sourceSetup && !localConnection && !localSkill && !encryptionSetup && !ASSISTANT_MCP_TOOLS.includes(request.name))fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
+  const acceptedMaterial=request.operation==='call'&&assistantCompletesAcceptedMaterial(request.name,request.arguments);
   return context(async (client,host,store)=>{
     if(request.operation==='call'){
       const draft=await readDraftRecovery(client.identity,host);
@@ -3424,7 +3430,9 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       if(code)await client.reportHealth({expectedRevision:current.revision,clientRequestId:randomUUID(),code}).catch(()=>undefined);
       throw error; // Never repeat the original business invocation.
     }
-  },{interactiveSourceSetup:interactiveSourceSetup||request.operation==='call'&&request.name==='connect_remote_agent_skill'}).then(result=>result ?? (request.operation==='list'?[]:fail('ASSISTANT_HOST_NOT_CONFIGURED')));
+  },{interactiveSourceSetup:interactiveSourceSetup||request.operation==='call'&&request.name==='connect_remote_agent_skill',
+    ...(acceptedMaterial?{acceptedMaterial}:{})})
+    .then(result=>result ?? (request.operation==='list'?[]:fail('ASSISTANT_HOST_NOT_CONFIGURED')));
 };
 
 /** Internal server plan, never an arbitrary command/directory selected by a

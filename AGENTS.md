@@ -410,6 +410,9 @@ publication tooling также остаются вне этого публичн
   one ordinary-budget MCP dispatch. Cancellation before dispatch retains its
   closed stage, with no proof/lease extension or new attempt. Exercise the
   production private profile and signer through the encrypted test composition.
+  Stdio and the signed worker use the existing signed-request envelope for
+  this exact task action so the setup timer cannot cut off the already bounded
+  preparation. Discussion completion still follows the ordinary setup clock.
   A closed confirmation preparation refusal can supersede its expired
   outcome-only lease once. Inspect the complete latest turn plus the original
   save and work turns under the SAME native writer. Native CAS requires the

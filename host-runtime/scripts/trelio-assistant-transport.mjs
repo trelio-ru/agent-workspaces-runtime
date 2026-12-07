@@ -4317,6 +4317,11 @@ export const validateAssistantNativeInputShape=(nativeSchema,raw,{omittedRootFie
   };
   if(!walk(root,input))fail('ASSISTANT_MCP_INPUT_INVALID');
 };
+// Discussion completes from a native comment receipt. Only task completion
+// selects the accepted Workspace preparation path.
+export const assistantCompletesAcceptedMaterial = (name,args) =>
+  name==='complete_assistant_pass'&&!Object.hasOwn(args,'replyCommentId');
+
 export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store, httpRequest, materializeAttachment, materializeCompanyFile, materializeBrowser, materializeWorkspaceFiles, onBrowserScopeSettled,
   materializeEncryptedTask, materializeEncryptedSkill, materializeEncryptedCompanyContext, withWorkspaceArguments, readActivePass=null, materializeSourceIntake=null, materializeSourceReply=null, materializeSourceUnsubscribe=null, presentationProfile='task', timeoutMs = 30_000 }) => {
   if (!['task','remote_mcp','skill_setup','company_context'].includes(presentationProfile)) fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
@@ -4503,8 +4508,8 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
       // witness. A cold encrypted read can consume the whole ordinary MCP
       // clock before a tools/call is even attempted. Its fixed whole-operation
       // budget is independent of the site or skill that produced the result.
-      const preparesAcceptedMaterial=name==='complete_assistant_pass'&&typeof withWorkspaceArguments==='function'
-        &&!Object.hasOwn(argumentsSnapshot,'replyCommentId');
+      const preparesAcceptedMaterial=typeof withWorkspaceArguments==='function'
+        &&assistantCompletesAcceptedMaterial(name,argumentsSnapshot);
       if(workspaceFileAction&&typeof materializeWorkspaceFiles!=='function')fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
       // Reject a task writer in an intake before initializing any native MCP
       // session. Repeat after initialization too: the protected pass can change
