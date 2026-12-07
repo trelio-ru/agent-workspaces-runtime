@@ -449,7 +449,7 @@ export function parseVisualSkillOutput(stdout) {
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 fields['upload-files-with-receipt'] = fields['upload-files'];
-fields['read-text'].push('embeddedTextPath', 'expectedPageUrl');
+fields['read-text'].push('embeddedTextPath', 'expectedPageUrl', 'readLinkedItems');
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
@@ -473,6 +473,7 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && args.expectedButtonLabel.trim().length > 0 && args.expectedButtonLabel.length <= 120
       && args.expectedButtonLabel.isWellFormed() && !/[\u0000-\u001f]/u.test(args.expectedButtonLabel))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
+    && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
     && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks
       && (args.controlView === 'rows' || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()))

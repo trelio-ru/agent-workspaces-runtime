@@ -1,5 +1,5 @@
 import { request as requestLoopback } from "node:http";
-import { normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, validExpectedDocumentUrl } from './trelio-browser-text.mjs';
+import { normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, validExpectedDocumentUrl } from './trelio-browser-text.mjs';
 import { collectCredentialThroughLoopback } from './trelio-remote-mcp.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -412,6 +412,7 @@ export const VISUAL_SEMANTIC_CONTROLS_API = 'trelio.visual-semantic-controls/v1'
 export const VISUAL_FORM_CHECKS_API = 'trelio.visual-form-checks/v1';
 export const VISUAL_MANUAL_COMPLETION_API = 'trelio.visual-manual-completion/v1';
 export const VISUAL_PUBLIC_SEARCH_RECOVERY_API = 'trelio.visual-public-search-recovery/v1';
+export const VISUAL_LINKED_ITEMS_API = 'trelio.visual-linked-items/v1';
 
 /** Read-only, signed completion evidence for a human login. Every selector in
  * one alternative must be uniquely visible on its exact origin/path. Separate
@@ -469,7 +470,7 @@ function validStandaloneVisualCommand(operation, args) {
     // The ordinary browser can read any visited page. Signed field checks and
     // exact-document assertions come from a skill's declared policy instead.
     return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
-      && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'expectedPageUrl')
+      && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems')
       && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
@@ -568,7 +569,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, discoverStandaloneProfiles = false, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, discoverStandaloneProfiles = false, signal }) {
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
   // policy from an older signed caller remains a choice for that caller.
@@ -581,9 +582,12 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   // Its canonical form is pinned to the SAME live owner as disclosure mode.
   try {
     fieldCheckPolicy = normalizeBusinessFieldPolicy(fieldCheckPolicy, origins);
+    linkedItemPolicy = normalizeLinkedItemPolicy(linkedItemPolicy, origins);
     referenceRoutes = normalizeVisualReferenceRoutes(referenceRoutes, origins, observationMode);
   }
   catch { return visualStatus('error', 'invalid_input'); }
+  if (linkedItemPolicy && (observationMode !== 'text' || standaloneScope !== undefined || !externalNavigation)
+    || args?.readLinkedItems && !linkedItemPolicy) return visualStatus('error', 'invalid_input');
   if (operation === 'read-text' && Object.hasOwn(args || {}, 'embeddedTextPath')
     && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
       || !referenceRoutes.some(route => route.readPanelPaths?.includes(args.embeddedTextPath)))) return visualStatus('error', 'invalid_input');
@@ -711,7 +715,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       // keeps the overlay it started with, and explicit choices stay pinned.
       const profileAuthenticationChanged = (!assistantProfile || requestedProfileAuthentication !== undefined)
         && (owner.profileAuthentication === true) !== profileAuthentication;
-      if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
+      if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !['status', 'wait', 'close', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
       if (owner.deadlineAt <= Date.now()) return visualStatus('error', 'lease_expired');
@@ -795,7 +799,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         schemaVersion: 1, scope: binding.scope, bindingHash: binding.bindingHash, deadlineAt: binding.deadlineAt,
         ...(binding.executionOwner ? { executionOwner: binding.executionOwner } : {}),
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
-        origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, authentication, authenticationFingerprint, manualCompletion,
+        origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, authentication, authenticationFingerprint, manualCompletion,
         ...(standaloneScope ? { standaloneBrowser: true } : {
           mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },
         }),

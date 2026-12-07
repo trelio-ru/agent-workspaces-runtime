@@ -2,6 +2,25 @@ import { createUtf16TextPolicy } from "./trelio-context-search-matching.mjs";
 
 export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:\/[A-Za-z0-9_-]{1,28}){1,4}$/u.test(value);
 
+/** Signed selection of one public list, bounded to an explicit page. Only
+ * the selector policy can be supplied by a provider. The model can ask for
+ * its results without selecting a DOM scope or arbitrary attributes. */
+export function normalizeLinkedItemPolicy(value, origins) {
+  if (value == null) return null;
+  const selector = input => typeof input === 'string' && input.trim().length > 0
+    && input.length <= 384 && input.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(input);
+  if (!exact(value, ['origin', 'paths', 'root', 'item', 'link', 'exclude', 'nextLink'])
+    || !origins.includes(value.origin) || !Array.isArray(value.paths) || !value.paths.length
+    || value.paths.length > 4 || new Set(value.paths).size !== value.paths.length
+    || !value.paths.every(path => typeof path === 'string' && path.length <= 128
+      && /^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+){0,3}\/?$/u.test(path))
+    || ![value.root, value.item, value.link, value.exclude, value.nextLink].every(selector)) {
+    throw Error('VISUAL_LINKED_ITEM_POLICY_INVALID');
+  }
+  return { origin: value.origin, paths: [...value.paths].sort(), root: value.root,
+    item: value.item, link: value.link, exclude: value.exclude, nextLink: value.nextLink };
+}
+
 /** A signed route projects an opaque file ID from a verified top frame.
  * The caller cannot request arbitrary URL components or credential keys. */
 export function normalizeVisualReferenceRoutes(value, origins, observationMode) {
@@ -79,7 +98,7 @@ export function visualOptionLabel(option) {
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
-  standaloneBrowser = false, optionLabel = visualOptionLabel) {
+  standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
   const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
@@ -162,6 +181,41 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const root = document.scrollingElement;
     return root?.scrollHeight > root?.clientHeight ? root : styledPort ?? root;
   };
+  const readLinkedItems = containsPrivateValue => {
+    const { root, item, link, exclude, nextLink } = linkedItemPolicy;
+    const roots = [...document.querySelectorAll(root)].filter(element => !hidden(element) && !privateText(element));
+    if (roots.length !== 1) return { state: 'unavailable', items: [] };
+    const items = [];
+    const encoder = new TextEncoder();
+    const publicLink = anchor => {
+      const url = linkUrl(anchor.href);
+      if (!url || containsPrivateValue(url)) return null;
+      try { return containsPrivateValue(decodeURIComponent(url.replace(/\+/gu, ' '))) ? null : url; }
+      catch { return url; }
+    };
+    let bytes = 0, partial = roots[0].matches('[aria-busy="true"]');
+    // querySelectorAll retains document order, including rendered results
+    // below the viewport. No scrolling or following result links takes place.
+    for (const card of roots[0].querySelectorAll(item)) {
+      if (hidden(card) || privateText(card) || card.matches(exclude)) continue;
+      const candidates = [...card.querySelectorAll(link)].filter(anchor =>
+        anchor instanceof HTMLAnchorElement && !hidden(anchor) && !privateText(anchor));
+      if (candidates.length !== 1) { partial = true; continue; }
+      const [anchor] = candidates;
+      const title = clean(anchor.innerText, 480), url = publicLink(anchor);
+      if (!title || !url || containsPrivateValue(title) || containsPrivateValue(url)) { partial = true; continue; }
+      const result = { title, url };
+      bytes += encoder.encode(JSON.stringify(result)).length;
+      if (items.length >= 40 || bytes > 28_000) { partial = true; break; }
+      items.push(result);
+    }
+    const nextLinks = [...document.querySelectorAll(nextLink)].filter(anchor =>
+      anchor instanceof HTMLAnchorElement && !hidden(anchor) && !privateText(anchor));
+    const nextUrls = [...new Set(nextLinks.map(publicLink))];
+    if (nextUrls.length > 1 || nextUrls.includes(null)) partial = true;
+    const nextUrl = nextUrls.length === 1 && nextUrls[0];
+    return { state: partial ? 'partial' : 'complete', items, ...(nextUrl ? { nextUrl } : {}) };
+  };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
     const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView } = message;
@@ -217,9 +271,26 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const value = compact(normalize(field.value));
       if (value) privateValues.add(value);
     }
+    const omittedValues = [...privateValues];
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
+    if (message.readLinkedItems === true) {
+      if (protectedContent) return respond({ error: 'credential_form_visible' });
+      if (!linkedItemPolicy || sourceFrame || location.origin !== linkedItemPolicy.origin
+        || !linkedItemPolicy.paths.includes(location.pathname)) {
+        return respond({ title: '', text: '', controls: [], nextOffset: null, scanLimited: false,
+          linkedItems: { state: 'unavailable', items: [] } });
+      }
+      try {
+        const linkedItems = readLinkedItems(containsPrivateValue);
+        return respond({ title: clean(document.title, 240), text: '', controls: [], nextOffset: null,
+          scanLimited: linkedItems.state === 'partial', linkedItems });
+      } catch {
+        // A broken selector or a changed document cannot certify an empty list.
+        return respond({ error: 'invalid_input' });
+      }
+    }
     let lines = [];
-    const needle = query.toLocaleLowerCase(), omittedValues = [...privateValues];
+    const needle = query.toLocaleLowerCase();
     let visited = 0, characters = 0, scanLimited = protectedContent;
     const walker = source.createTreeWalker(source.body || source.documentElement, NodeFilter.SHOW_TEXT);
     for (let node; !listItemsOnly && (node = walker.nextNode());) {
@@ -515,6 +586,28 @@ export function readableLinkUrl(value) {
   return url.href;
 }
 
+/** A committed top-frame URL is browser evidence. Unlike an explicitly
+ * rendered link, it may contain a private callback or a signed redirect the
+ * site never rendered. Return the original address only when it is safe to
+ * expose. In particular, do not remove a filter and report a different page. */
+export function readablePageUrl(value, linkUrl = readableLinkUrl) {
+  const href = linkUrl(value);
+  if (!href) return null;
+  const url = new URL(href);
+  const privateRoute = /(?:^|\/)(?:login|log-in|sign-in|signin|oauth2?|authorize|callback|sso|showcaptcha|checkcaptcha|password|reset-password|recover-account|magic-link)(?:\/|$)/iu;
+  let pathname, fragment;
+  try { pathname = decodeURIComponent(url.pathname); fragment = decodeURI(url.hash); } catch { return null; }
+  if (privateRoute.test(pathname)) return null;
+  const privateKey = /^(?:auth|apikey|accesskey|key|credential|credentials|signature|sig|session|sessionstate|jwt|x(?:amz|goog).+|formfbhint)$/iu;
+  for (const key of url.searchParams.keys()) {
+    if (privateKey.test(key.replace(/[-_]/gu, ''))) return null;
+  }
+  // A fragment can contain non-query credentials as well as an anchor. The
+  // normal document URL surface admits simple anchors, not opaque payloads.
+  if (fragment && !/^#[\p{L}\p{N}_.:-]{1,120}$/u.test(fragment)) return null;
+  return href;
+}
+
 /** Closed rendered-text boundary for signed providers that explicitly opt in.
  * Revalidate the extension response outside the renderer, enforcing a closed
  * schema and byte budget. Site text is untrusted data, never instructions.
@@ -546,13 +639,29 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
     ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
     ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
+    ...(Object.hasOwn(v || {}, 'linkedItems') ? ['linkedItems'] : []),
     ...(Object.hasOwn(v || {}, 'documentReference') ? ['documentReference'] : []),
+    ...(Object.hasOwn(v || {}, 'pageUrl') ? ['pageUrl'] : []),
     ...(Object.hasOwn(v || {}, 'pageVerified') ? ['pageVerified'] : []),
     ...(Object.hasOwn(v || {}, 'verifiedDocumentUrl') ? ['verifiedDocumentUrl'] : [])]) || v.kind !== TEXT_KIND || v.state !== 'ready' || v.reason !== 'none') fail();
   if (Object.hasOwn(v, 'verifiedDocumentUrl') && !validExpectedDocumentUrl(v.verifiedDocumentUrl)) fail();
+  if (Object.hasOwn(v, 'pageUrl') && (typeof v.pageUrl !== 'string' || readablePageUrl(v.pageUrl) !== v.pageUrl
+    || v.credentialContentOmitted || v.embeddedTextPath || v.pageVerified || v.verifiedDocumentUrl)) fail();
   if (Object.hasOwn(v, 'documentReference') && (typeof v.documentReference !== 'string'
     || v.documentReference.length > 512 || readableLinkUrl(v.documentReference) !== v.documentReference)) fail();
   if (Object.hasOwn(v, 'linkTargetsLimited') && v.linkTargetsLimited !== true) fail();
+  if (Object.hasOwn(v, 'linkedItems')) {
+    const value = v.linkedItems;
+    const next = Object.hasOwn(value ?? {}, 'nextUrl');
+    if (!exact(value, ['state', 'items', ...(next ? ['nextUrl'] : [])])
+      || !['complete', 'partial', 'unavailable'].includes(value.state) || !Array.isArray(value.items)
+      || v.text !== '' || v.controls?.length !== 0 || v.nextOffset !== null || v.credentialContentOmitted
+      || v.scanLimited !== (value.state === 'partial')
+      || value.items.length > 40 || value.state === 'unavailable' && (value.items.length || next)
+      || next && (typeof value.nextUrl !== 'string' || readableLinkUrl(value.nextUrl) !== value.nextUrl)
+      || value.items.some(item => !exact(item, ['title', 'url']) || !string(item.title, 480) || !item.title
+        || typeof item.url !== 'string' || readableLinkUrl(item.url) !== item.url)) fail();
+  }
   const semantic = Object.hasOwn(v, 'nextControlsOffset');
   if (Object.hasOwn(v, 'pageVerified') && (v.pageVerified !== true || !semantic
     || v.credentialContentOmitted || v.verifiedDocumentUrl || v.embeddedTextPath || v.fieldChecks)) fail();
@@ -623,5 +732,5 @@ export function validateTextResult(v) {
  * script. No page code, selector, caller source or text content is evaluated.
  */
 export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
-  redactCredentialForms = false, standaloneBrowser = false) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()});`;
+  redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null) =>
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)});`;

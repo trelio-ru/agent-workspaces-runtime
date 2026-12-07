@@ -36,6 +36,14 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- В обычном текстовом чтении `pageUrl` берётся из фактически открытого
+  главного фрейма до и после наблюдения. Параметры публичного адреса
+  сохраняются. Для форм авторизации, CAPTCHA и секретных ссылок адрес
+  отсутствует. Подписанный список читает только отрисованные заголовки и
+  ссылки на точном origin и пути. Модель не передаёт селекторы. Сверяй
+  перенаправления, порядок ниже экрана, исключения и неполное чтение в
+  [контракте браузера](docs/visual-browser.md#ссылки-на-открытые-документы).
+
 - Native exports from an observed file action use Chromium’s launch-private
   download directory and the existing attachment receipt. Match the top frame
   or direct child and the native download item for that one click. Import the

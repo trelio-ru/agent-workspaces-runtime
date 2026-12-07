@@ -1,5 +1,5 @@
 import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
-import { buildTextObserverScript, visualOptionLabel, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from './trelio-browser-text.mjs';
+import { buildTextObserverScript, visualOptionLabel, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, readableLinkUrl, readablePageUrl } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
@@ -454,12 +454,16 @@ export class ExtensionVisualBrowser {
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     // The host may restore an assistant's private authentication snapshot
     // under a narrower navigation policy. The navigation guard remains active.
     if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || typeof externalNavigation !== 'boolean' || typeof profileAuthentication !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean') throw fault('invalid_input');
-    try { fieldCheckPolicy = normalizeBusinessFieldPolicy(fieldCheckPolicy, origins); } catch { throw fault('invalid_input'); }
+    try {
+      fieldCheckPolicy = normalizeBusinessFieldPolicy(fieldCheckPolicy, origins);
+      linkedItemPolicy = normalizeLinkedItemPolicy(linkedItemPolicy, origins);
+    } catch { throw fault('invalid_input'); }
+    if (linkedItemPolicy && (observationMode !== 'text' || standaloneBrowser || !externalNavigation)) throw fault('invalid_input');
     if (fieldCheckPolicy && (!semanticControls || observationMode !== 'text')) throw fault('invalid_input');
     if ((testHeadless || testWindowController || testDiagnostics) && !policy.fixtureOnly) throw fault('invalid_input');
     // Native HTTPS fixtures pin a disposable loopback leaf key. The
@@ -477,7 +481,7 @@ export class ExtensionVisualBrowser {
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads);
-    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
+    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
     this.authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
     this.manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: policy.fixtureOnly });
     // Merely observing fixture stages must not enable Chromium file logging.
@@ -836,7 +840,8 @@ export class ExtensionVisualBrowser {
     }
     // Only the ephemeral transport token is materialized here. Cookie values
     // stay in host/extension RAM and the AEAD snapshot, never in worker source.
-    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()}, ${captureCopyLink ? visualCopyLinkRouter.toString() : 'null'});`, { mode: 0o600 });
+    const pageAddress = `url => (${readablePageUrl.toString()})(url, ${readableLinkUrl.toString()})`;
+    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()}, ${captureCopyLink ? visualCopyLinkRouter.toString() : 'null'}, ${pageAddress});`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
@@ -847,7 +852,7 @@ export class ExtensionVisualBrowser {
     }
     if (textObserver) await fs.writeFile(path.join(extension, 'text-observer.js'),
       buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy,
-        redactCredentialForms, this.standaloneBrowser), { mode: 0o600 });
+        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
     // A download/native vault wait does not grant a fresh launch budget. Do
@@ -1175,6 +1180,7 @@ export class ExtensionVisualBrowser {
     // The browser API stays closed even when called by another signed provider
     // or an authenticated local client. Private transport commands are never
     // public aliases for model-selected debugger methods.
+    if (args?.readLinkedItems && !this.linkedItemPolicy) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (!validBusinessFieldChecks(args?.checks, this.fieldCheckPolicy)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (Object.hasOwn(args || {}, 'expectedPageUrl') && (!validVisualArguments(operation, args)
       || !this.semanticControls || this.observationMode !== 'text' || this.standaloneBrowser
@@ -1452,6 +1458,7 @@ export class ExtensionVisualBrowser {
       // the per-command exact read with an ordinary successful observation.
       if (args.expectedDocumentUrl && value.verifiedDocumentUrl !== args.expectedDocumentUrl) return visualStatus('error', 'stale_frame', { sessionId: this.sessionId });
       if (args.expectedPageUrl && value.pageVerified !== true) return visualStatus('error', 'stale_frame', { sessionId: this.sessionId });
+      if (args.readLinkedItems && !value.linkedItems) return visualStatus('error', 'stale_frame', { sessionId: this.sessionId });
       this.#state = 'ready'; this.#setupReason = undefined;
       // A dialog answer may finish the original coordinate-selected download.
       // This label comes only from the authenticated extension's retained

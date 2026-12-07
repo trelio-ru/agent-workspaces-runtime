@@ -33,7 +33,7 @@ export function visualDownloadSuffix(name) {
   return /^.+\.([a-z0-9][a-z0-9_+-]{0,217})$/iu.exec(leaf ?? '')?.[1];
 }
 
-export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink) {
+export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink, readablePageUrl) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
   const secretBrowserOperations = new Set([
@@ -1553,11 +1553,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const panelPath = readerArgs.embeddedTextPath;
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(committedBrowserFrameUrl(tree.frameTree.frame), panelPath))) throw Error('invalid_input');
+    const privateValues = [...(secretDocumentMasks.get(tab.id)?.values ?? [])];
     const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
       // Redact the complete document when it contains a protected input.
       // Keep stripping known copies after navigation as sites may echo them.
-      privateDocument, privateValues: [...(secretDocumentMasks.get(tab.id)?.values ?? [])] }, { frameId: 0 });
+      privateDocument, privateValues }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
     if (observation?.error === 'credential_form_visible') throw credentialFormRefusal();
@@ -1584,7 +1585,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // for the parent page or as authority to answer a native site dialog.
     if (panelPath === undefined) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl };
-    const reference = credentialContentOmitted ? undefined : documentReference(committedBrowserFrameUrl(after.frameTree.frame));
+    const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
+    if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
+    const reference = credentialContentOmitted ? undefined : documentReference(observedUrl);
     // Same-document browser history can move between slides without replacing
     // the loader. Never attach a new slide ID to controls observed on the old one.
     if (reference && /#slide=/u.test(reference)
@@ -1592,10 +1595,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       frame = undefined;
       throw Error('stale_frame');
     }
-    return { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
+    const result = { kind: 'trelio.browser-text/v1', state: 'ready', frameId, width, height,
       scroll: { up: viewport.pageY > 1, down: viewport.pageY + height < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + width < content.x + content.width - 1 }, ...observation,
       ...(reference ? { documentReference: reference } : {}), ...(expectedDocumentUrl ? { verifiedDocumentUrl: expectedDocumentUrl } : {}),
       ...(expectedPageUrl ? { pageVerified: true } : {}) };
+    // History changes can keep the same loader. Suppress address evidence
+    // when it cannot be tied to the exact document that produced the text.
+    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined
+      && !expectedDocumentUrl && !expectedPageUrl && observedUrl === committedBrowserFrameUrl(tree.frameTree.frame)
+      && readablePageUrl?.(observedUrl);
+    // Optional address metadata must not turn a full text observation into a
+    // budget failure. Reserve the existing host-added reason/session fields.
+    if (pageUrl && new TextEncoder().encode(JSON.stringify({ ...result, pageUrl })).length <= 39_880) result.pageUrl = pageUrl;
+    return result;
   }
   async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the

@@ -8,7 +8,7 @@ import https from 'node:https';
 import vm from 'node:vm';
 import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, validateTextResult, normalizeBusinessFieldPolicy, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
+import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
 
 // Synthetic published-document markup, not a copy of any provider page. The
@@ -38,6 +38,43 @@ test('exact document evidence has a closed HTTPS shape across the text-result bo
   assert.equal(validateTextResult({ ...sample(), verifiedDocumentUrl: url }).verifiedDocumentUrl, url);
   for (const invalid of [true, url + '#', url + '?', url + '?code=private', url.replace('https:', 'http:'), url.replace('documents.', 'user@documents.')]) {
     assert.throws(() => validateTextResult({ ...sample(), verifiedDocumentUrl: invalid }), /VISUAL_RESULT_INVALID/);
+  }
+});
+
+test('ordinary page URLs retain parameters and omit credential, CAPTCHA and signed addresses', () => {
+  const url = 'https://search.example/results?text=a+b&lr=2&rstr=-2&within=0&p=1#heading';
+  assert.equal(readablePageUrl(url), url);
+  assert.equal(validateTextResult({ ...sample(), pageUrl: url }).pageUrl, url);
+  for (const privateUrl of [
+    'https://search.example/showcaptcha?form-fb-hint=private',
+    'https://search.example/reset-password/private',
+    'https://search.example/%6cogin?tenant=example',
+    'https://search.example/public?session_state=private',
+    'https://search.example/public?X-Amz-Signature=private',
+    'https://search.example/public#access_token=private',
+    'https://search.example/public#%AA',
+  ]) {
+    assert.equal(readablePageUrl(privateUrl), null);
+    assert.throws(() => validateTextResult({ ...sample(), pageUrl: privateUrl }), /VISUAL_RESULT_INVALID/u);
+  }
+  assert.throws(() => validateTextResult({ ...sample(), title: '', scanLimited: true,
+    controls: [], credentialContentOmitted: true, pageUrl: url }), /VISUAL_RESULT_INVALID/u);
+});
+
+test('linked items accept only bounded rendered titles and safe URLs', () => {
+  const url = 'https://search.example/results';
+  const policy = { origin: 'https://search.example', paths: ['/results'], root: '#results',
+    item: ':scope > li', link: 'h2 > a', exclude: '.ad', nextLink: 'a[rel="next"]' };
+  assert.deepEqual(normalizeLinkedItemPolicy(policy, [policy.origin]), policy);
+  assert.throws(() => normalizeLinkedItemPolicy({ ...policy, root: 'a'.repeat(385) }, [policy.origin]));
+  assert.throws(() => normalizeLinkedItemPolicy(policy, ['https://outside.example']));
+  const linkedItems = { state: 'complete', items: [{ title: 'Result', url }], nextUrl: url + '?p=1' };
+  const frame = { ...sample(), text: '', controls: [], pageUrl: url, linkedItems };
+  assert.deepEqual(validateTextResult(frame), frame);
+  for (const changes of [{ state: 'unavailable' }, { items: [{ title: 'Result', url: url + '?token=private' }] },
+    { items: [{ title: 'Result', url, hiddenText: 'private' }] }, { nextUrl: 'file:///secret' }]) {
+    assert.throws(() => validateTextResult({ ...frame, linkedItems: { ...linkedItems, ...changes } }),
+      /VISUAL_RESULT_INVALID/u);
   }
 });
 
@@ -181,6 +218,59 @@ test('native exact page controls survive safe reads and refuse a same-document r
   const after = await browser.call('read-text', { expectedPageUrl: origin + '/results?q=different' });
   assert.equal(after.pageVerified, true);
   assert.doesNotMatch(after.text, /Unexpected click/u);
+});
+
+test('native public list follows committed redirects and preserves result order below the fold', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'public-list-')));
+  const query = '/results?text=fixture&lr=2&rstr=-2&p=1';
+  const server = http.createServer((request, response) => {
+    if (request.url === '/redirect') { response.writeHead(302, { Location: query }).end(); return; }
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><title>Results</title><ul id="results">
+      <li class="ad"><h2><a href="/paid">Advertisement</a></h2></li>
+      <li><h2><a href="/one">First</a></h2><a href="/extra">Extra result link</a></li>
+      <li style="margin-top:130vh"><h2><a href="/two">Second</a></h2></li>
+      <li hidden><h2><a href="/hidden">Hidden</a></h2></li>
+      <li><h2><a href="/three">Third</a></h2></li>
+      </ul><a rel="next" href="/results?text=fixture&amp;lr=2&amp;p=2">Next</a>`);
+  });
+  let browser;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), externalNavigation: true,
+    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 },
+    linkedItemPolicy: { origin, paths: ['/results'], root: '#results', item: ':scope > li',
+      link: 'h2 > a', exclude: '.ad', nextLink: 'a[rel="next"]' } });
+  const opened = await browser.call('navigate', { url: origin + '/redirect' });
+  assert.equal(opened.state, 'ready', opened.reason);
+  assert.equal(opened.pageUrl, origin + query);
+  const result = await browser.call('read-text', { readLinkedItems: true });
+  assert.equal(result.state, 'ready', result.reason);
+  assert.equal(result.pageUrl, origin + query);
+  assert.deepEqual(result.linkedItems, { state: 'complete', items: [
+    { title: 'First', url: origin + '/one' }, { title: 'Second', url: origin + '/two' },
+    { title: 'Third', url: origin + '/three' },
+  ], nextUrl: origin + '/results?text=fixture&lr=2&p=2' });
+  const protectedPage = await browser.call('navigate', { url: origin + '/showcaptcha?form-fb-hint=private' });
+  assert.equal(protectedPage.state, 'ready', protectedPage.reason);
+  assert.equal(protectedPage.pageUrl, undefined);
+  const outsideList = await browser.call('read-text', { readLinkedItems: true });
+  assert.deepEqual(outsideList.linkedItems, { state: 'unavailable', items: [] });
 });
 
 test('native embedded details read only the visible panel of a signed exact file', {
