@@ -213,6 +213,7 @@ import {
   SecretBrowserFillError,
 } from "../host-runtime/scripts/trelio-secret-browser.mjs";
 import { pluginDirectory, pluginRepositoryRoot } from "./test-layout.mjs";
+import { RUNTIME_CI_SUITES } from "../scripts/runtime-ci-plan.mjs";
 
 const execFileAsync = promisify(execFile);
 const testDirectory = path.dirname(fileURLToPath(import.meta.url));
@@ -6167,12 +6168,15 @@ test("runtime CI pins Node 22 and avoids the parent test-runner IPC", async () =
   assert.ok(genericJobSource, "generic host job is present");
   const directTests = [
     ...genericJobSource.matchAll(/node tests\/([^\s]+\.test\.mjs)/gu),
-  ].map((match) => match[1]).sort();
-  // Check the actual host suite rather than a stale fixed count: a new
-  // security test must also be registered in CI, exactly once.
+  ].map((match) => match[1]);
+  const partitionedTests = [
+    ...genericJobSource.matchAll(/node scripts\/runtime-ci-plan\.mjs run-suite --name ([\w-]+)/gu),
+  ].map(([, suite]) => path.basename(RUNTIME_CI_SUITES[suite]));
+  // The host and its dedicated native partition together must cover every
+  // test file exactly once. A missing or duplicate suite still fails here.
   const hostTests = (await readdir(testDirectory))
     .filter((name) => name.endsWith(".test.mjs")).sort();
-  assert.deepEqual(directTests, hostTests);
+  assert.deepEqual([...directTests, ...partitionedTests].sort(), hostTests);
   assert.doesNotMatch(genericJobSource, /node --test/u);
 });
 

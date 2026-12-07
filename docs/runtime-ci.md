@@ -92,9 +92,11 @@ the expected SHA, including when the candidate is already integrated.
 - `Native Windows private worker (arm64)`
 - `Runtime tests (ubuntu-latest)`
 - `Runtime tests (macos-15-intel)`
+- `Owner company context (macos-15-intel)`
 - `Windows assistant runtime`
 - `Windows runtime and private ACL`
-- Three full `Native visual browser (...)` jobs on macOS, Windows x64 and Linux
+- `Native visual browser (ubuntu-latest)`
+- Two native browser jobs each on macOS and Windows x64: desktop and extension
 - Four `Native visual browser (windows-11-arm, ...)` jobs: core, extension,
   session and focus
 
@@ -102,9 +104,14 @@ The Windows ARM jobs run in parallel on separate hosted desktops. Core owns the
 shared native and text fixtures. Extension and session each run their complete
 suite. The dedicated focus job runs the original windowed navigation and manual
 setup fixture, including the native foreground observer and shutdown assertions.
-macOS and Windows x64 run the same focus fixture on their full visual jobs.
-Every Windows ARM partition is required by the exact release verifier and can
-be rerun on its own with the same plan and Windows worker artifact.
+The macOS and Windows x64 desktop jobs keep the same core, session and focus
+fixtures. The extension suite owns a separate hosted desktop on each OS.
+Linux still runs the complete native browser job.
+
+The planner emits both host and browser matrices and derives the required
+job names from those same entries. An exact gate requires each partition's
+own result. A selective rerun reuses the same immutable planner/worker
+artifacts when their producer jobs have not rerun.
 
 The real visual npm fixture waits for its copied Node worker to finish.
 The standalone browser fixture waits for its exact worker claim to disappear.
@@ -159,7 +166,10 @@ proof that an earlier hosted refusal was fixed.
 The owner-company composition suite is mandatory on macOS and Windows. Its
 serial stdio host launches actual request workers with the production factories,
 native Keychain/DPAPI store, private sessions and managed HPKE/mirror. Only remote
-server data is synthetic and loopback-owned. The cold case reads 3,000 genuine
+server data is synthetic and loopback-owned. The separate Intel macOS job
+runs the full suite in both CI profiles in parallel with the generic macOS
+job. Windows continues running the same suite inside its assistant job.
+The cold case reads 3,000 genuine
 encrypted containers (~150 MiB), then searches and reads an exact task/current
 discussion and a warm second question without a Task/Run. Separate native child
 cases retain one original-timeout resume, a hard second timeout, native access

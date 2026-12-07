@@ -50,7 +50,6 @@ const imports = source => source.match(/\bimport\s*(?:\([^)]*\)|[^;]*;)/gu) ?? [
 
 export const ASSISTANT_CI_TESTS = Object.freeze([
   'tests/context-budget.test.mjs', ...ASSISTANT_TESTS,
-  'tests/trelio-assistant-company-context-e2e.test.mjs',
   ...['codex-conversation', 'host-runtime-entry', 'host-runtime-recovery',
     'hook-signed-chain', 'hook-tool-identity', 'hook-private-session',
     'runtime-policy', 'runtime-proof-preparation', 'local-context', 'local-path',
@@ -58,16 +57,42 @@ export const ASSISTANT_CI_TESTS = Object.freeze([
     'workspace-action-process', 'workspace-finish-progress', 'workspace-directory',
     'workspace-files'].map(name => `tests/trelio-${name}.test.mjs`),
 ]);
+export const RUNTIME_CI_SUITES = Object.freeze({
+  'owner-company-context': 'tests/trelio-assistant-company-context-e2e.test.mjs',
+  'visual-extension': 'tests/trelio-visual-extension-browser.test.mjs',
+});
+
+const visualParts = ['core', 'extension', 'session', 'focus'];
+const desktopWithoutExtension = ['core', 'session', 'focus'];
+const visualLane = (os, parts, label) => ({
+  os,
+  name: `Native visual browser (${os}${label ? `, ${label}` : ''})`,
+  core: parts.includes('core'),
+  extension: parts.includes('extension'),
+  session: parts.includes('session'),
+  focus: parts.includes('focus'),
+});
+
+// The planner feeds these exact names to both Actions and the release verifier.
+// Keep native Intel macOS on the same hosted pool. Extension fixtures get
+// their own desktops on Windows x64 and macOS, with focus still isolated on ARM.
+const hostLanes = [
+  ...['ubuntu-latest', 'macos-15-intel'].map(os => ({os, name: `Runtime tests (${os})`, suite: 'host'})),
+  {os: 'macos-15-intel', name: 'Owner company context (macos-15-intel)', suite: 'owner-company-context'},
+];
+const visualLanes = [
+  ...['macos-15-intel', 'windows-latest'].flatMap(os => [
+    visualLane(os, desktopWithoutExtension),
+    visualLane(os, ['extension'], 'extension'),
+  ]),
+  visualLane('ubuntu-latest', visualParts),
+  ...visualParts.map(part => visualLane('windows-11-arm', [part], part)),
+];
 export const BASE_CI_JOBS = Object.freeze(['Runtime CI plan', 'Canonical main Git guard',
-  'Runtime tests (ubuntu-latest)', 'Runtime tests (macos-15-intel)',
+  ...hostLanes.map(lane => lane.name),
   'Windows assistant runtime', 'Windows runtime and private ACL', 'Build native Windows private worker',
   'Native Windows private worker (arm64)']);
-// Each Windows ARM partition is required separately so a successful sibling
-// or a retained pre-split job cannot satisfy a missing execution on release.
-export const VISUAL_CI_JOBS = Object.freeze([
-  ...['macos-15-intel', 'windows-latest', 'ubuntu-latest'].map(os => `Native visual browser (${os})`),
-  ...['core', 'extension', 'session', 'focus'].map(suite => `Native visual browser (windows-11-arm, ${suite})`),
-]);
+export const VISUAL_CI_JOBS = Object.freeze(visualLanes.map(lane => lane.name));
 export const requiredRuntimeCiJobs = profile => {
   if (!['full', 'assistant-orchestration'].includes(profile)) throw Error('Unknown runtime CI profile');
   return [...BASE_CI_JOBS, ...(profile === 'full' ? VISUAL_CI_JOBS : [])];
@@ -218,6 +243,11 @@ const options = raw => {
   }
   return values;
 };
+const runRequiredSuite = file => {
+  console.log(`Running ${file}`);
+  const result = spawnSync(process.execPath, [file], {cwd: ROOT, stdio: 'inherit', shell: false});
+  if (result.error || result.status !== 0) throw Error(`Required runtime suite failed: ${file}`);
+};
 const main = () => {
   const [command, ...raw] = process.argv.slice(2), args = options(raw);
   if (command === 'create') {
@@ -227,7 +257,12 @@ const main = () => {
       throw Error('Exact dispatched release run identity is required');
     const plan = readRuntimeCiPlan({baseSha: args.base, headSha: args.head, full: true});
     write(args.output, {...plan, runId, runAttempt, event});
-    if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `profile=${plan.profile}\n`);
+    if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+      `profile=${plan.profile}`,
+      `host_matrix=${JSON.stringify({include: hostLanes})}`,
+      `visual_matrix=${JSON.stringify({include: visualLanes})}`,
+      '',
+    ].join('\n'));
     console.log(`Runtime CI profile: ${plan.profile} (${plan.reason})`);
   } else if (command === 'select-run') {
     // The release annotation selects a run, not the authority to publish it.
@@ -247,14 +282,13 @@ const main = () => {
     const recomputedPlan = readRuntimeCiPlan({baseSha: receipt.baseSha, headSha: args.head, full: selection.event === 'workflow_dispatch'});
     console.log(JSON.stringify(verifyRuntimeCiGate({receipt, selection, jobsPages: json(args.jobs), recomputedPlan})));
   } else if (command === 'assistant-tests') {
-    for (const file of ASSISTANT_CI_TESTS) {
-      console.log(`Running ${file}`);
-      const result = spawnSync(process.execPath, [file], {cwd: ROOT, stdio: 'inherit', shell: false});
-      if (result.error || result.status !== 0) throw Error(`Required assistant suite failed: ${file}`);
-    }
+    for (const file of ASSISTANT_CI_TESTS) runRequiredSuite(file);
     const proof = spawnSync(process.execPath, ['--test', '--test-name-pattern=first protected call',
       'tests/trelio-runtime-session.test.mjs'], {cwd: ROOT, stdio: 'inherit', shell: false});
     if (proof.error || proof.status !== 0) throw Error('Required observed-proof suite failed');
+  } else if (command === 'run-suite') {
+    if (!Object.hasOwn(RUNTIME_CI_SUITES, args.name)) throw Error('Unknown runtime CI suite');
+    runRequiredSuite(RUNTIME_CI_SUITES[args.name]);
   } else throw Error('Unknown runtime CI operation');
 };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

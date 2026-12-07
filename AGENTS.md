@@ -2324,6 +2324,9 @@ manual state alone. Preserve the protected sign-in flow and request pacing.
   Keep all four results in the exact release plan and retain per-job reruns.
   Windows x64 assistant runtime and private ACL are separate required jobs
   in both profiles. Both consume the same verified worker artifact.
+  The planner owns the host and visual matrices and their required job names.
+  The macOS owner-company suite and the macOS/Windows x64 extension suites
+  have separate required jobs. Each still uses the original native boundary.
   Native visual fixtures: confirm child exit or removal of the exact worker
   claim before bounded cleanup of the owned test tree. Persistent failures
   fail the fixture.

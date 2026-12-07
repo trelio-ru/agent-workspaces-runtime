@@ -30,6 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       profile: ${{ steps.plan.outputs.profile }}
+      host_matrix: ${{ steps.plan.outputs.host_matrix }}
+      visual_matrix: ${{ steps.plan.outputs.visual_matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,27 +55,12 @@ jobs:
 
   visual-browser:
     if: github.event_name == 'workflow_dispatch' && needs.ci-plan.outputs.profile == 'full'
-    name: Native visual browser (${{ matrix.os }}${{ matrix.suite != 'all' && format(', {0}', matrix.suite) || '' }})
+    name: ${{ matrix.name }}
     needs: [ci-plan, windows-private-build]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        # Pin the standard hosted Intel pool: macos-latest currently selects
-        # ARM runners whose capacity refusals can cancel a job before any step.
-        # This retains the complete native macOS fixtures on GitHub hardware;
-        # no local runner, skipped suite or architecture override is substituted.
-        # On Windows ARM the long fixtures run in parallel on separate
-        # desktops. A focus observer must never share a desktop with them, and
-        # a failure in one partition should rerun only that partition.
-        include:
-          - { os: macos-15-intel, suite: all }
-          - { os: windows-latest, suite: all }
-          - { os: ubuntu-latest, suite: all }
-          - { os: windows-11-arm, suite: core }
-          - { os: windows-11-arm, suite: extension }
-          - { os: windows-11-arm, suite: session }
-          - { os: windows-11-arm, suite: focus }
+      matrix: ${{ fromJSON(needs.ci-plan.outputs.visual_matrix) }}
     env:
       TRELIO_VISUAL_NATIVE_TEST: '1'
       TRELIO_VISUAL_EXTENSION_TEST: '1'
@@ -85,7 +72,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - name: Read actual search pacing contract sources
-        if: matrix.suite == 'all' || matrix.suite == 'core'
+        if: matrix.core
         uses: actions/checkout@v4
         with:
           repository: trelio-ru/agent-skills
@@ -162,7 +149,7 @@ jobs:
           NODE
           sudo apparmor_parser -r "$RUNNER_TEMP/trelio-visual.apparmor"
       - name: Run native Windows or macOS core fixtures
-        if: runner.os != 'Linux' && (matrix.suite == 'all' || matrix.suite == 'core')
+        if: runner.os != 'Linux' && matrix.core
         shell: bash
         run: |
           node tests/trelio-visual-native-store.test.mjs
@@ -181,15 +168,15 @@ jobs:
           node tests/trelio-browser-request-pacing.test.mjs
           node tests/trelio-browser-tab-budget.test.mjs
       - name: Run native browser extension fixtures
-        if: runner.os != 'Linux' && (matrix.suite == 'all' || matrix.suite == 'extension')
+        if: runner.os != 'Linux' && matrix.extension
         shell: bash
-        run: node tests/trelio-visual-extension-browser.test.mjs
+        run: node scripts/runtime-ci-plan.mjs run-suite --name visual-extension
       - name: Run native browser session fixtures
-        if: runner.os != 'Linux' && (matrix.suite == 'all' || matrix.suite == 'session')
+        if: runner.os != 'Linux' && matrix.session
         shell: bash
         run: node tests/trelio-visual-session.test.mjs
       - name: Run native desktop focus fixture
-        if: runner.os != 'Linux' && (matrix.suite == 'all' || matrix.suite == 'focus')
+        if: runner.os != 'Linux' && matrix.focus
         shell: bash
         run: node tests/trelio-visual-native-focus.test.mjs
       - name: Run Linux desktop fixtures with real Secret Service
@@ -220,9 +207,11 @@ jobs:
               exit 1
             fi
             printf "\n" | gnome-keyring-daemon --unlock --components=secrets
-            for file in native-store store transport profile cookie-state browser link-router extension-worker extension-browser session; do
+            for file in native-store store transport profile cookie-state browser link-router extension-worker; do
               node "tests/trelio-visual-${file}.test.mjs"
             done
+            node scripts/runtime-ci-plan.mjs run-suite --name visual-extension
+            node tests/trelio-visual-session.test.mjs
             node tests/trelio-visual-auth.test.mjs
             node tests/trelio-browser-mail-auth.test.mjs
             node tests/trelio-local-form.test.mjs
@@ -306,16 +295,12 @@ jobs:
 
   node-tests:
     if: github.event_name == 'workflow_dispatch'
-    name: Runtime tests (${{ matrix.os }})
+    name: ${{ matrix.name }}
     needs: [ci-plan, windows-private-build]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          # Use the same explicit hosted macOS pool as the browser lane.
-          - macos-15-intel
+      matrix: ${{ fromJSON(needs.ci-plan.outputs.host_matrix) }}
 
     steps:
       - name: Check out runtime repository
@@ -352,7 +337,7 @@ jobs:
         run: npm run worktree:bootstrap
 
       - name: Install pinned native Harness qualification fixture
-        if: needs.ci-plan.outputs.profile == 'full'
+        if: matrix.suite == 'host' && needs.ci-plan.outputs.profile == 'full'
         run: npm ci --prefix tests/fixtures/deepseek-native --ignore-scripts --no-audit --no-fund
 
       - name: Verify local dependency tree
@@ -361,7 +346,7 @@ jobs:
       # Execute files directly: a parent node:test process has intermittently
       # corrupted serialized child IPC under load on hosted runners.
       - name: Run host runtime tests
-        if: needs.ci-plan.outputs.profile == 'full'
+        if: matrix.suite == 'host' && needs.ci-plan.outputs.profile == 'full'
         run: |
           node scripts/runtime-ci-plan.test.mjs
           node scripts/runtime-main-checks.test.mjs
@@ -408,7 +393,6 @@ jobs:
           node tests/trelio-assistant-private.test.mjs
           node tests/trelio-assistant-transport.test.mjs
           node tests/trelio-assistant-company-completion.test.mjs
-          node tests/trelio-assistant-company-context-e2e.test.mjs
           node tests/trelio-assistant-source-reader.test.mjs
           node tests/trelio-assistant-setup.test.mjs
           node tests/trelio-assistant-local-skills.test.mjs
@@ -458,10 +442,15 @@ jobs:
           node tests/trelio-workspace.test.mjs
 
       - name: Run selected assistant and shared-boundary tests
-        if: needs.ci-plan.outputs.profile == 'assistant-orchestration'
+        if: matrix.suite == 'host' && needs.ci-plan.outputs.profile == 'assistant-orchestration'
         run: node scripts/runtime-ci-plan.mjs assistant-tests
 
+      - name: Run macOS owner company context fixtures
+        if: matrix.suite == 'owner-company-context'
+        run: node scripts/runtime-ci-plan.mjs run-suite --name owner-company-context
+
       - name: Build deterministic runtime packages
+        if: matrix.suite == 'host'
         shell: bash
         run: |
           node scripts/build-host-runtime-package.mjs --runtime-version 0.0.0 --output "$RUNNER_TEMP/runtime-a.skillpkg"
@@ -509,7 +498,7 @@ jobs:
         run: node tests/trelio-assistant-transport.test.mjs
 
       - name: Run Windows composed owner company context regressions
-        run: node tests/trelio-assistant-company-context-e2e.test.mjs
+        run: node scripts/runtime-ci-plan.mjs run-suite --name owner-company-context
 
       - name: Run Windows assistant runtime and private storage regressions
         run: |
