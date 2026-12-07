@@ -659,6 +659,58 @@ test("all registered local MCP tools have a closed diagnostic name, including wi
   for (const tool of catalog.result.tools) assert.equal(buildDiagnosticObservation(tool.name, {}).tool, tool.name);
 });
 
+test("standalone browser reports only the registered name and paired outcomes after catalogue negotiation", async () => {
+  const name = "use_trelio_browser";
+  const origin = "https://fixture.invalid";
+  const privateUrl = "https://example.test/PRIVATE_BROWSER_INPUT";
+  const id = "11111111-1111-7111-8111-111111111111";
+  const sessionId = randomUUID();
+  let samples;
+  const reporter = createAgentDiagnosticReporter({ origin, journal: null,
+    send: async (_origin, batch) => { samples = batch; } });
+  try {
+    for (const state of ["ready", "error"]) {
+      const reply = await handleLocalMcpMessage({
+        jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, _meta: { threadId: id }, arguments: { operation: "navigate", args: { url: privateUrl } } },
+      }, {
+        origin, codexMcpRuntime: true, clientInfo: { name: "codex-mcp-client" },
+        browserConnectionId: id, recordDiagnostic: reporter.record,
+        runBrowser: async ({ args }) => {
+          assert.equal(args.url, privateUrl);
+          return { kind: "trelio.visual-browser/v1", state, reason: state === "ready" ? "none" : "operation_failed", sessionId };
+        },
+      });
+      assert.equal(Boolean(reply.result.isError), state === "error");
+    }
+    await reporter.flush();
+  } finally { reporter.close(); }
+  assert.equal(samples.length, 1);
+  const [sample] = samples;
+  assert.equal(sample.tool, name);
+  assert.equal(sample.operation, "unknown");
+  assert.deepEqual(sample.outcomes, [
+    { code: "OK", field: "unknown", count: 1 },
+    { code: "REMOTE_MCP_PROVIDER_ERROR", field: "unknown", count: 1 },
+  ]);
+  assert.doesNotMatch(JSON.stringify(sample), /PRIVATE_BROWSER_|navigate|operation_failed/u);
+  assert.ok(!JSON.stringify(sample).includes(sessionId));
+  for (const advertised of [true, false]) {
+    let output;
+    const transport = createObservationTransport({ readToken: async () => "synthetic",
+      fetchImpl: async (url, options) => {
+        if (url.pathname.endsWith("capabilities")) return Response.json({
+          schemaVersion: 2, errorCodes: contract.errorCodes, tools: advertised ? ["unknown", name] : ["unknown"],
+        });
+        [output] = JSON.parse(options.body).samples;
+        return new Response(null, { status: 204 });
+      } });
+    await transport(origin, [sample]);
+    assert.deepEqual(output, { ...sample, tool: advertised ? name : "unknown",
+      losses: advertised ? [] : [{ reason: "catalog_mismatch", count: 2 }] });
+  }
+});
+
 test("a missing Codex wizard capability reaches telemetry as a typed recovery outcome", async () => {
   const code = "CODEX_CONNECTION_EXPIRED";
   const tool = "codex_connection_app_action";

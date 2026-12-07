@@ -503,7 +503,8 @@
     "open_codex_connection_wizard",
     "check_codex_connection_presentation",
     "codex_connection_app_action",
-    "use_private_agent_skill_drafts"
+    "use_private_agent_skill_drafts",
+    "use_trelio_browser"
   ],
   "operations": [
     "unknown",

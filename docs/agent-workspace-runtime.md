@@ -3231,6 +3231,11 @@ MCP_TOOL_ERROR. Model text, provider output и App payload не разбираю
 точного пакетного чтения задач входит в словарь runtime. V2 отправляет этот код
 после согласования с backend. Формат tool result остаётся прежним.
 
+Обычный браузер сообщает только закрытое имя `use_trelio_browser` и исход.
+Действие браузера, параметры, URL, профиль и результат не передаются в сборщик.
+Если сервер ещё не объявил инструмент в capabilities, исходы с тем же UUID
+и счётчиками доставляются как `unknown` по обычному согласованию словаря.
+
 Канонический словарь `trelio-agent-diagnostics-contract.json.detailEvidence`
 синхронизируется с backend `agent-diagnostics/contract.json`. При capability
 `detailEvidenceVersion=1` optional row `details` содержат исходные четыре

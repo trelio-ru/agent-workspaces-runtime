@@ -1462,7 +1462,9 @@ publication tooling также остаются вне этого публичн
   The canonical vocabulary is backend-owned; see the same diagnostics contract.
   Native Codex tools/call records one settlement, including preparation/login;
   upgrade delegates own their observation. Negotiate additive tool/field labels
-  before strict-server delivery. Journal ENOENT races are not corruption;
+  before strict-server delivery. Standalone browser outcomes carry only the
+  registered tool name, never the action, arguments or result content.
+  Journal ENOENT races are not corruption;
   retain unread records on real I/O failures.
   Failed child допускает только closed failure category; classification не
   разрешает повтор mutation или передачу stdout/message в telemetry.
