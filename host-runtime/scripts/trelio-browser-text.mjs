@@ -29,9 +29,9 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
   const validPanels = panels => Array.isArray(panels) && panels.length > 0 && panels.length <= 4
     && panels.every(validEmbeddedTextPath) && new Set(panels).size === panels.length;
   return value.map(route => {
-    const panels = route?.readPanelPaths, controls = route?.controlPanelPaths;
+    const panels = route?.readPanelPaths, controls = route?.controlPanelPaths, inputs = route?.inputPanelPaths;
     const routeKeys = ['origin', 'prefix', 'selector', 'suffix', ...(panels === undefined ? [] : ['readPanelPaths']),
-      ...(controls === undefined ? [] : ['controlPanelPaths'])];
+      ...(controls === undefined ? [] : ['controlPanelPaths']), ...(inputs === undefined ? [] : ['inputPanelPaths'])];
     if (!route || typeof route !== 'object' || Array.isArray(route)
       || Object.keys(route).sort().join() !== routeKeys.sort().join()
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
@@ -39,13 +39,17 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
       || !/^(?:\/[a-zA-Z0-9_-]{1,28})?$/u.test(route.suffix)
       || !['none', 'tab', 'gid', 'slide'].includes(route.selector)
       || panels !== undefined && !validPanels(panels)
-      || controls !== undefined && !validPanels(controls)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+      || controls !== undefined && !validPanels(controls)
+      || inputs !== undefined && (!validPanels(inputs) || !inputs.every(path => controls?.includes(path)))) {
+      throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+    }
     const key = JSON.stringify([route.origin, route.prefix, route.suffix]);
     if (keys.has(key)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     keys.add(key);
     return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector,
       ...(panels ? { readPanelPaths: [...panels].sort() } : {}),
-      ...(controls ? { controlPanelPaths: [...controls].sort() } : {}) };
+      ...(controls ? { controlPanelPaths: [...controls].sort() } : {}),
+      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}) };
   });
 }
 
@@ -104,6 +108,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
   standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
+  // Keep the live iframe document and controls in the isolated renderer.
+  // A replaced node can have the same label and coordinates but must not
+  // inherit the previous frame's permission to receive input.
+  const panelHandles = new WeakMap();
+  const panelHandle = node => {
+    if (!panelHandles.has(node)) panelHandles.set(node, crypto.randomUUID());
+    return panelHandles.get(node);
+  };
   const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
   const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
   const compact = value => value.replace(/\s+/gu, '');
@@ -349,6 +361,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     catch { return respond({ error: 'invalid_input' }); }
     const { text, nextOffset } = page;
     const controls = [];
+    const panelActions = message.panelInput === true && embeddedControls !== undefined && !protectedContent ? [] : null;
     const selects = [];
     let linkTargetBytes = 0, linkTargetsLimited = false;
     // Coordinates refer to this viewport, like the image API. Do not scroll or
@@ -506,6 +519,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         if (state === 'true' || state === 'false') control[key] = state === 'true';
         else if (nativeControl.tagName === 'INPUT' && key === 'checked') control.checked = nativeControl.checked === true;
       }
+      if (panelActions && label && ['textbox', 'combobox', 'button', 'option'].includes(role)
+        && !element.closest('a, [role="link"]')) {
+        const typing = nativeControl === active && document.activeElement === sourceFrame
+          && ['textbox', 'combobox'].includes(role) && nativeControl.tagName === 'INPUT'
+          && ['text', 'search', 'url'].includes(nativeControl.type) && !nativeControl.readOnly;
+        panelActions.push({ id: panelHandle(nativeControl), role, label, x, y,
+          ...(typing ? { typing: true } : {}), ...(control.selected === true ? { selected: true } : {}) });
+      }
       if (role === 'row') {
         const rowIndex = element.getAttribute('aria-rowindex');
         if (/^[1-9]\d{0,7}$/u.test(rowIndex ?? '')) control.rowIndex = Number(rowIndex);
@@ -565,6 +586,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     const observation = { title: protectedContent ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
       ...(sourceFrame ? embeddedControls ? { embeddedControlPath: embedded } : { embeddedTextPath: embedded } : {}),
+      // This metadata stays in the extension worker. The public renderer
+      // result contains only the ordinary labels, coordinates and enums.
+      ...(panelActions ? { privatePanel: { document: panelHandle(source), controls: panelActions } } : {}),
       ...(itemViewport ? listItemsOnly ? { listViewport: itemViewport } : { rowViewport: itemViewport } : {}),
       ...(protectedContent ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + pageSize ? controlOffset + pageSize : null, controlStats } : {}),

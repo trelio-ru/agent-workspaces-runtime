@@ -54,12 +54,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!navigationGenerations.has(tabId)) navigationGenerations.set(tabId, ++nextNavigationGeneration);
     return navigationGenerations.get(tabId);
   }
-  function documentReference(raw, panelPath, controls = false) {
+  function documentReference(raw, panelPath, panelPolicy = 'readPanelPaths') {
     if (!raw || !config.referenceRoutes?.length) return undefined;
     const url = new URL(raw);
     if (url.username || url.password) return undefined;
     for (const route of config.referenceRoutes) {
-      if (panelPath !== undefined && !(controls ? route.controlPanelPaths : route.readPanelPaths)?.includes(panelPath)) continue;
+      if (panelPath !== undefined && !route[panelPolicy]?.includes(panelPath)) continue;
       if (url.origin !== route.origin || !url.pathname.startsWith(route.prefix) || !url.pathname.endsWith(route.suffix)) continue;
       const id = url.pathname.slice(route.prefix.length, url.pathname.length - route.suffix.length);
       if (!/^[A-Za-z0-9_-]{12,180}$/u.test(id)) continue;
@@ -1505,6 +1505,100 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return observeFrame(() => captureTextValue(args, navigationStage));
   }
   async function capture(navigationStage) { return observeFrame(() => captureImageValue(navigationStage)); }
+  const nativeKeys = {
+    Enter: [13, 'Enter', 'Enter'],
+    Tab: [9, 'Tab', 'Tab'],
+    Escape: [27, 'Escape', 'Escape'],
+    Backspace: [8, 'Backspace', 'Backspace'],
+    Delete: [46, 'Delete', 'Delete'],
+    ArrowUp: [38, 'ArrowUp', 'ArrowUp'],
+    ArrowDown: [40, 'ArrowDown', 'ArrowDown'],
+    ArrowLeft: [37, 'ArrowLeft', 'ArrowLeft'],
+    ArrowRight: [39, 'ArrowRight', 'ArrowRight'],
+    Home: [36, 'Home', 'Home'],
+    End: [35, 'End', 'End'],
+    PageUp: [33, 'PageUp', 'PageUp'],
+    PageDown: [34, 'PageDown', 'PageDown'],
+    'Control+A': [65, 'a', 'KeyA', 2],
+    'Meta+A': [65, 'a', 'KeyA', 4],
+    'Shift+Tab': [9, 'Tab', 'Tab', 8],
+    'Alt+Shift+S': [83, 'S', 'KeyS', 9],
+  };
+  async function dispatchNativeKey(tabId, key) {
+    const spec = Object.hasOwn(nativeKeys, key) && nativeKeys[key];
+    if (!spec) throw Error('invalid_input');
+    // Option on macOS and Alt on other Chromium builds share the modifier.
+    const [windowsVirtualKeyCode, deliveredKey, code, modifiers = 0] = spec;
+    if (key === 'Enter') requestPacing.recordDispatch();
+    await command(tabId, 'Input.dispatchKeyEvent', { type: key === 'Enter' ? 'keyDown' : 'rawKeyDown',
+      windowsVirtualKeyCode, key: deliveredKey, code, modifiers,
+      ...(key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),
+      ...(['Meta+A', 'Control+A'].includes(key) ? { commands: ['selectAll'] } : {}),
+    });
+    await command(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', windowsVirtualKeyCode, key: deliveredKey, code, modifiers });
+  }
+  async function dispatchPanelInput(f, op, args, navigationStage, signal) {
+    const { panel, tabId } = f;
+    const clicking = op === 'click';
+    if (!clicking && op !== 'type-text' && !(op === 'key' && ['Enter', 'Meta+A', 'Control+A'].includes(args.key))) throw Error('invalid_input');
+    const candidates = panel.controls.filter(item => clicking ? item.x === args.x && item.y === args.y : item.typing);
+    if (candidates.length !== 1) throw Error('stale_frame');
+    const [wanted] = candidates;
+    if (args.expectedButtonLabel !== undefined && (wanted.role !== 'button' || wanted.label !== args.expectedButtonLabel)) throw Error('stale_frame');
+    if (op === 'type-text' && (typeof args.text !== 'string' || !args.text.length || args.text.length > 4000)) throw Error('invalid_input');
+
+    await waitForAgentDispatch(signal, f);
+    const tab = await selected();
+    if (tab.id !== tabId || frame !== f) throw Error('stale_frame');
+    allowedNavigation(tab.url);
+    await credentialGuard(tabId);
+    // Input in the embedded picker does not grant an answer to a later
+    // JavaScript alert or prompt in the containing document.
+    dialogGuards.delete(tabId);
+
+    const recheck = async () => {
+      const current = await chrome.tabs.sendMessage(tabId, { kind: 'read_rendered_text', includeControls: true,
+        embeddedControlPath: panel.path, panelInput: true, controlQuery: panel.controlQuery, checks: panel.checks,
+        privateDocument: false, privateValues: [...(secretDocumentMasks.get(tabId)?.values ?? [])] }, { frameId: 0 });
+      if (current?.error === 'credential_form_visible') throw credentialFormRefusal();
+      const root = (await command(tabId, 'Page.getFrameTree')).frameTree.frame;
+      signal?.throwIfAborted();
+      assertInputCurrent(f);
+      if (root.id !== f.mainFrameId || root.loaderId !== f.loaderId || committedBrowserFrameUrl(root) !== panel.parent
+        || documentFailures.has(tabId) || httpFailures.has(tabId) || currentDialog()
+        || current?.embeddedControlPath !== panel.path || current.privatePanel?.document !== panel.document
+        || current.scanLimited || current.nextControlsOffset !== null) throw Error('panel_input_not_dispatched');
+      const selectedIds = controls => controls.filter(item => item.selected).map(item => item.id).sort().join(',');
+      const available = current.privatePanel.controls;
+      if (!available.some(item => item.id === wanted.id && item.role === wanted.role && item.label === wanted.label
+        && item.x === wanted.x && item.y === wanted.y && (clicking || item.typing))
+        || selectedIds(available) !== selectedIds(panel.controls)
+        || panel.checks?.some(check => !current.fieldChecks?.some(result => result.id === check.id && result.state === 'matches'))) {
+        // This reason is exclusive to the guards before native activation.
+        // An observation failure after input can never produce it.
+        throw Error('panel_input_not_dispatched');
+      }
+    };
+    await recheck();
+    if (frame !== f) throw Error('stale_frame');
+    frame = undefined;
+    observedFrameId = undefined;
+    if (clicking) {
+      // Hover can replace the selected target without navigating the picker.
+      // Consume the observation before moving the pointer and check the same
+      // document and hit-tested node once more before pressing the button.
+      const { x, y } = wanted;
+      requestPacing.recordDispatch();
+      await command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      await recheck();
+      await command(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+      await command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    } else if (op === 'type-text') {
+      await command(tabId, 'Input.insertText', { text: args.text });
+    } else await dispatchNativeKey(tabId, args.key);
+    await pause(500);
+    return captureDefault(navigationStage);
+  }
   async function observeFrame(read) {
     observedFrameId = undefined;
     const value = await requestPacing.observe(read);
@@ -1552,19 +1646,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || !matchesExpectedPage(committedBrowserFrameUrl(tree.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
     const panelControls = Object.hasOwn(readerArgs, 'embeddedControlPath');
     const panelPath = panelControls ? readerArgs.embeddedControlPath : readerArgs.embeddedTextPath;
+    const parentAddress = committedBrowserFrameUrl(tree.frameTree.frame);
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
-      || !documentReference(committedBrowserFrameUrl(tree.frameTree.frame), panelPath, panelControls))) throw Error('invalid_input');
+      || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
+    const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
     const privateValues = [...(secretDocumentMasks.get(tab.id)?.values ?? [])];
-    const observation = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
+    const reply = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
       // Redact the complete document when it contains a protected input.
       // Keep stripping known copies after navigation as sites may echo them.
-      privateDocument, privateValues }, { frameId: 0 });
+      privateDocument, privateValues, panelInput }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
-    if (observation?.error === 'credential_form_visible') throw credentialFormRefusal();
-    if (observation?.error) throw Error(observation.error === 'invalid_input' ? 'invalid_input'
-      : observation.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
+    if (reply?.error === 'credential_form_visible') throw credentialFormRefusal();
+    if (!reply || reply.error) throw Error(reply?.error === 'invalid_input' ? 'invalid_input'
+      : reply?.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
+    const { privatePanel, ...observation } = reply;
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -1579,13 +1676,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Partial text does not authorize showing or answering a subsequent
     // native site dialog. Also omit references from the protected document.
     if (panelPath !== undefined && ((panelControls ? observation.embeddedControlPath : observation.embeddedTextPath) !== panelPath
-      || committedBrowserFrameUrl(after.frameTree.frame) !== committedBrowserFrameUrl(tree.frameTree.frame))) throw Error('stale_frame');
+      || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
     if (credentialContentOmitted === true || panelPath !== undefined) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
-    // Panel observations cannot authorize input. Only the ordinary top-frame
-    // receipt can reach the established native dispatch and dialog guards.
-    if (panelPath === undefined) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
-      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl };
+    // Read-only panels keep the old non-actionable receipt. Input needs its
+    // own route grant, a complete single page of controls and a private live
+    // renderer binding. Any requested field comparison must still match.
+    const panel = panelInput && privatePanel?.controls.length && !observation.scanLimited
+      && observation.nextControlsOffset === null && !readerArgs.controlOffset
+      && !readerArgs.checks?.some(check => !observation.fieldChecks?.some(result => result.id === check.id && result.state === 'matches'))
+      ? { ...privatePanel, path: panelPath, parent: parentAddress, controlQuery: readerArgs.controlQuery ?? '', checks: readerArgs.checks }
+      : null;
+    if (panelPath === undefined || panel) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl, panel };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
     const reference = credentialContentOmitted ? undefined : documentReference(observedUrl);
@@ -1699,7 +1802,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!main?.id || !main.loaderId || !documentUrl || generation !== navigationGeneration(tab.id)
         || new URL(tab.url).href !== documentUrl) throw Error('stale_frame');
       const observed = frame;
-      const currentObservation = () => observed && frame === observed && observedFrameId === observed.frameId
+      const currentObservation = () => observed && !observed.panel && frame === observed && observedFrameId === observed.frameId
         && observed.tabId === tab.id && observed.generation === navigationGeneration(tab.id)
         && Date.now() - observed.at <= 60_000
         && (observed.passwordPredecessor ? Date.now() < observed.passwordPredecessor.expiresAt
@@ -2013,7 +2116,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Semantic completion is acknowledged against the exact latest fresh
       // observation, not an old result. Review itself dispatches no site input;
       // the 60s input TTL is still enforced before the eventual next action.
-      if (!frame || args.frameId !== frame.frameId || args.frameId !== observedFrameId) throw Error('stale_frame');
+      if (!frame || frame.panel || args.frameId !== frame.frameId || args.frameId !== observedFrameId) throw Error('stale_frame');
       requestPacing.resultsReady();
       return captureText();
     }
@@ -2027,6 +2130,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('input_frame');
     let f = frame, point = args;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
+    if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
     if (op === 'click' || op === 'select-option' || op === 'paste-table' || op === 'capture-copy-link' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
@@ -2410,17 +2514,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (inserted !== true) throw Error('clipboard_insert_refused');
         return { state: 'ready', reason: 'clipboard_inserted' };
       }
-      const keys = { Enter: [13, 'Enter', 'Enter'], Tab: [9, 'Tab', 'Tab'], Escape: [27, 'Escape', 'Escape'], Backspace: [8, 'Backspace', 'Backspace'], Delete: [46, 'Delete', 'Delete'], ArrowUp: [38, 'ArrowUp', 'ArrowUp'], ArrowDown: [40, 'ArrowDown', 'ArrowDown'], ArrowLeft: [37, 'ArrowLeft', 'ArrowLeft'], ArrowRight: [39, 'ArrowRight', 'ArrowRight'], Home: [36, 'Home', 'Home'], End: [35, 'End', 'End'], PageUp: [33, 'PageUp', 'PageUp'], PageDown: [34, 'PageDown', 'PageDown'], 'Control+A': [65, 'a', 'KeyA', 2], 'Meta+A': [65, 'a', 'KeyA', 4], 'Shift+Tab': [9, 'Tab', 'Tab', 8] };
-      // Option on macOS and Alt on other desktop Chromium builds share the
-      // same native modifier. Shift also changes the delivered key to S.
-      const spec = args.key === 'Alt+Shift+S' ? [83, 'S', 'KeyS', 9] : keys[args.key];
-      if (!spec) throw Error('invalid_input');
-      if (args.key === 'Enter') requestPacing.recordDispatch();
-      await command(f.tabId, 'Input.dispatchKeyEvent', { type: args.key === 'Enter' ? 'keyDown' : 'rawKeyDown', windowsVirtualKeyCode: spec[0], key: spec[1], code: spec[2], modifiers: spec[3] || 0,
-        ...(args.key === 'Enter' ? { text: '\r', unmodifiedText: '\r' } : {}),
-        ...(['Meta+A', 'Control+A'].includes(args.key) ? { commands: ['selectAll'] } : {}),
-      });
-      await command(f.tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', windowsVirtualKeyCode: spec[0], key: spec[1], code: spec[2], modifiers: spec[3] || 0 });
+      await dispatchNativeKey(f.tabId, args.key);
     } else throw Error('invalid_input');
     navigationStage?.('input_settle');
     await pause(500);
@@ -2476,7 +2570,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         catch (error) {
           if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
-          const reason = pacingReason || (['invalid_input', 'stale_frame', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'select_option_unavailable', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
+          const reason = pacingReason || (['invalid_input', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'select_option_unavailable', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
             ...(reason === 'manual_control_active' && error.authenticationDiagnostic === 'credential_form_visible'
               ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),

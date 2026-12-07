@@ -8,7 +8,7 @@ import https from 'node:https';
 import vm from 'node:vm';
 import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
+import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
 
 // Synthetic published-document markup, not a copy of any provider page. The
@@ -147,7 +147,7 @@ test('signed list cards preserve bounded text without accepting ordinary control
   }
 });
 
-test('embedded panels require a signed exact parent and cannot mint input controls', () => {
+test('embedded text stays read-only and control input requires its own signed route grant', () => {
   const frame = { ...sample(), controls: [], nextControlsOffset: null, embeddedTextPath: '/embedded/details',
     documentReference: 'https://files.test/files/public_item_01/view' };
   assert.equal(validateTextResult(frame), frame);
@@ -155,6 +155,11 @@ test('embedded panels require a signed exact parent and cannot mint input contro
     { embeddedTextPath: 'https://files.test/embedded/details' }, { credentialContentOmitted: true }]) {
     assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
   }
+  const origin = 'https://files.test';
+  const route = { origin, prefix: '/files/', suffix: '/view', selector: 'none', controlPanelPaths: ['/picker'] };
+  const normalize = value => normalizeVisualReferenceRoutes([value], [origin], 'text');
+  assert.deepEqual(normalize({ ...route, inputPanelPaths: ['/picker'] })[0].inputPanelPaths, ['/picker']);
+  assert.throws(() => normalize({ ...route, inputPanelPaths: ['/another-panel'] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
 });
 
 test('native exact page controls survive safe reads and refuse a same-document route change', {
@@ -273,8 +278,8 @@ test('native public list follows committed redirects and preserves result order 
   assert.deepEqual(outsideList.linkedItems, { state: 'unavailable', items: [] });
 });
 
-test('native embedded details read only the visible panel of a signed exact file', {
-  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+test('native embedded details keep signed read and input on the exact panel and live control', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 140_000,
 }, async t => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
@@ -303,7 +308,24 @@ test('native embedded details read only the visible panel of a signed exact file
       response.end('<!doctype html><h2>File details</h2><p>7 bytes</p>'
         + '<p hidden>UNRENDERED_PANEL</p><p contenteditable>UNSENT_DRAFT</p>'
         + '<textarea>PRIVATE_FIELD_VALUE</textarea>'
-        + (url.searchParams.has('controls') ? '<input placeholder="Find workbook" value="Authorised target"><button>Select workbook</button>' : '')
+        + (url.searchParams.has('controls') ? `<input role="combobox" placeholder="Find workbook" value="Authorised target">
+          <button>Select workbook</button><button id="replace">Moving action</button><p id="status">Waiting</p>
+          <script>
+            const field = document.querySelector('input');
+            const status = document.querySelector('#status');
+            field.addEventListener('keydown', event => {
+              if (event.key === 'Enter' && event.isTrusted && field.value === 'Chosen URL') status.textContent = 'Picker searched';
+            });
+            document.querySelector('button').addEventListener('click', event => {
+              if (event.isTrusted) status.textContent = 'Picker selected';
+            });
+            const replaced = document.querySelector('#replace');
+            replaced.addEventListener('mouseenter', () => {
+              const next = replaced.cloneNode(true);
+              next.addEventListener('click', () => { status.textContent = 'Unexpected moving click'; });
+              replaced.replaceWith(next);
+            }, { once: true });
+          </script>` : '')
         + (url.searchParams.has('credential') ? '<input type="password" value="PRIVATE_PASSWORD">' : ''));
       return;
     }
@@ -322,9 +344,11 @@ test('native embedded details read only the visible panel of a signed exact file
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
     origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
     referenceRoutes: [{ origin, prefix: '/files/', suffix: '/view', selector: 'none', readPanelPaths: [embeddedTextPath],
-      controlPanelPaths: [embeddedTextPath] }],
+      controlPanelPaths: [embeddedTextPath] },
+    { origin, prefix: '/choosers/', suffix: '/view', selector: 'none', controlPanelPaths: [embeddedTextPath],
+      inputPanelPaths: [embeddedTextPath] }],
     fieldCheckPolicy: { origins: [origin], labels: ['Find workbook'] },
-    observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 } });
+    observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 125_000 } });
   const open = await browser.call('navigate', { url: exact });
   assert.equal(open.state, 'ready', open.reason);
   assert.match(open.text, /Outside the panel/u);
@@ -346,7 +370,7 @@ test('native embedded details read only the visible panel of a signed exact file
   assert.equal(picker.documentReference, exact);
   assert.equal(picker.embeddedControlPath, embeddedTextPath);
   assert.deepEqual(picker.controls.map(({ role, label }) => ({ role, label })), [
-    { role: 'textbox', label: 'Find workbook' }, { role: 'button', label: 'Select workbook' },
+    { role: 'combobox', label: 'Find workbook' }, { role: 'button', label: 'Select workbook' },
   ]);
   assert.ok(picker.controls.every(control => control.y > y), 'panel points use the visible parent viewport');
   assert.deepEqual(picker.fieldChecks, [{ id: 'target', state: 'matches' }]);
@@ -361,6 +385,40 @@ test('native embedded details read only the visible panel of a signed exact file
   assert.equal(protectedPanel.state, 'error');
   assert.doesNotMatch(JSON.stringify(protectedPanel), /PRIVATE_PASSWORD|File details/u);
   assert.equal((await browser.call('read-text', controlArgs)).state, 'error');
+  const interactive = origin + '/choosers/fixture_file_01/view';
+  const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
+  const read = async (controlQuery, checks) => ready(await browser.call('read-text', {
+    embeddedControlPath: embeddedTextPath, includeControls: true, controlQuery, ...(checks ? { checks } : {}),
+  }));
+  const click = (frame, label, expectedButtonLabel) => {
+    const { x, y } = frame.controls.find(control => control.label === label);
+    return browser.call('click', { frameId: frame.frameId, x, y, ...(expectedButtonLabel ? { expectedButtonLabel } : {}) });
+  };
+  ready(await browser.call('navigate', { url: interactive + '?controls=1' }));
+  const initial = await read('Find workbook');
+  assert.equal(initial.documentReference, interactive);
+  assert.doesNotMatch(JSON.stringify(initial), /privatePanel/u);
+  assert.equal((await browser.call('type-text', { frameId: initial.frameId, text: 'Chosen URL' })).reason, 'stale_frame');
+  ready(await click(initial, 'Find workbook'));
+  assert.equal((await click(initial, 'Find workbook')).reason, 'stale_frame');
+  const field = await read('Find workbook');
+  ready(await browser.call('key', { frameId: field.frameId, key: process.platform === 'darwin' ? 'Meta+A' : 'Control+A' }));
+  const typing = await read('Find workbook');
+  ready(await browser.call('type-text', { frameId: typing.frameId, text: 'Chosen URL' }));
+  const wrong = await read('Find workbook', controlArgs.checks);
+  assert.deepEqual(wrong.fieldChecks, [{ id: 'target', state: 'different' }]);
+  assert.equal((await browser.call('key', { frameId: wrong.frameId, key: 'Enter' })).reason, 'stale_frame');
+  const confirmed = await read('Find workbook', [{ ...controlArgs.checks[0], values: ['Chosen URL'] }]);
+  assert.deepEqual(confirmed.fieldChecks, [{ id: 'target', state: 'matches' }]);
+  ready(await browser.call('key', { frameId: confirmed.frameId, key: 'Enter' }));
+  const moved = await read('Moving action');
+  assert.match(moved.text, /Picker searched/u);
+  assert.equal((await click(moved, 'Moving action')).reason, 'panel_input_not_dispatched');
+  const submit = await read('Select workbook');
+  ready(await click(submit, 'Select workbook', 'Select workbook'));
+  const result = await read('Select workbook');
+  assert.match(result.text, /Picker selected/u);
+  assert.doesNotMatch(result.text, /Unexpected moving click|Chosen URL/u);
 });
 
 test('business comparisons are closed signed policy and return enums only', () => {

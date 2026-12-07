@@ -932,8 +932,10 @@ publication tooling также остаются вне этого публичн
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.
   Отдельный `controlPanelPaths` допускает чтение видимых элементов панели.
-  Сверяй путь и попадание в обоих документах. Квитанция не разрешает ввод,
-  ссылки и значения полей не выходят из панели.
+  Сверяй путь и попадание в обоих документах. Для ввода в нативную панель
+  нужен отдельный подписанный `inputPanelPaths`. Привязывай действие к тому же
+  документу, элементу, фокусу и выбранным вариантам. Ссылки и значения полей
+  не выходят из панели. См. [контракт](docs/visual-browser.md#embedded-control-input).
   Signed collection observations pin the caller's HTTPS page and search query.
   A same-document route change retires its coordinates at native dispatch.
   Only the match flag crosses the browser result boundary.

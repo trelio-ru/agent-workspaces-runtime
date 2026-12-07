@@ -403,6 +403,7 @@ export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 export const VISUAL_ALT_SHIFT_S_API = 'trelio.visual-alt-shift-s/v1';
 export const VISUAL_FOCUSED_TEXTBOX_API = 'trelio.visual-focused-textbox/v1';
 export const VISUAL_EMBEDDED_CONTROL_READ_API = 'trelio.visual-embedded-control-read/v1';
+export const VISUAL_EMBEDDED_CONTROL_INPUT_API = 'trelio.visual-embedded-control-input/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
 export const VISUAL_EXTERNAL_NAVIGATION_API = 'trelio.visual-external-navigation/v1';
 // Signed providers can retain the complete auth state of their own isolated
