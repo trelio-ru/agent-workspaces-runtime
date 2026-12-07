@@ -394,6 +394,7 @@ export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect
 export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v1';
 export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
+export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
 export const VISUAL_EXTERNAL_NAVIGATION_API = 'trelio.visual-external-navigation/v1';

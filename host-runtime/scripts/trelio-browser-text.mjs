@@ -125,6 +125,19 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     return clean(text, 120);
   };
+  const rowScrollport = element => {
+    let styledPort;
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      if (!/^(auto|scroll|overlay)$/u.test(getComputedStyle(parent).overflowY)) continue;
+      // Some table wrappers declare overflow but never scroll. Prefer the
+      // nearest ancestor that actually scrolls and use the idle wrapper only
+      // when the rows fit inside it.
+      if (parent.scrollHeight > parent.clientHeight) return parent;
+      styledPort ??= parent;
+    }
+    const root = document.scrollingElement;
+    return root?.scrollHeight > root?.clientHeight ? root : styledPort ?? root;
+  };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
     const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView } = message;
@@ -246,6 +259,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (fields.length === 1) nearbyLabels.set(fields[0], alias.label);
     }
     candidates.sort((a, b) => Number(b.getAttribute('role') === 'menuitem') - Number(a.getAttribute('role') === 'menuitem'));
+    const rowScrollports = new Set(), rowTables = new Set();
     for (const element of candidates) {
       if (!semanticControls && controls.length >= 40) break;
       // Native checkbox/radio inputs are often 1px or clipped while their
@@ -307,6 +321,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         result.matches = check.values.some(value => check.match === 'equals' ? actual === clean(value, 512).normalize('NFC')
           : actual.replaceAll('_', ' ').toLocaleLowerCase().includes(clean(value, 512).replaceAll('_', ' ').toLocaleLowerCase()));
       }
+      if (rowsOnly) {
+        rowScrollports.add(rowScrollport(element));
+        rowTables.add(element.closest('table,[role="grid"],[role="treegrid"],[role="table"]'));
+      }
       if (controlNeedle && !label.toLocaleLowerCase().includes(controlNeedle)) continue;
       seenElements.add(nativeControl);
       const identity = JSON.stringify([role, label, x, y]);
@@ -348,7 +366,24 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       controls.push(control);
       if (standaloneBrowser && !protectedContent && role === 'select') selects.push([control, element]);
     }
+    let rowViewport;
+    const [scrollport] = rowScrollports, [table] = rowTables;
+    if (rowScrollports.size === 1 && scrollport?.clientHeight > 0) {
+      const { scrollHeight, clientHeight, scrollTop } = scrollport;
+      // The document itself can be static while this list scrolls. A page of
+      // matching controls also cannot tell the caller where the list ends.
+      // Keep geometry independent of the label filter and its result offset.
+      const top = Math.max(0, Math.round(scrollTop));
+      rowViewport = { top, remaining: Math.max(0, scrollHeight - clientHeight - top),
+        height: Math.min(innerHeight, clientHeight) };
+      if (rowTables.size === 1 && table) {
+        const count = table.getAttribute('aria-rowcount');
+        if (/^(?:0|[1-9]\d{0,7})$/u.test(count ?? '')) rowViewport.rowCount = Number(count);
+        if (table.closest('[aria-busy="true"]')) rowViewport.busy = true;
+      }
+    }
     const observation = { title: protectedContent ? '' : clean(document.title, 240), text, controls, nextOffset, scanLimited,
+      ...(rowViewport ? { rowViewport } : {}),
       ...(protectedContent ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + 40 ? controlOffset + 40 : null, controlStats } : {}),
       ...(message.checks ? { fieldChecks: [...checkedFields].map(([id, value]) => ({ id,
@@ -414,6 +449,7 @@ export function validateTextResult(v) {
   if (!exact(v, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'title', 'text', 'controls', 'nextOffset', 'scanLimited',
     ...(Object.hasOwn(v || {}, 'nextControlsOffset') ? ['nextControlsOffset'] : []),
     ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
+    ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
     ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
     ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
@@ -427,6 +463,15 @@ export function validateTextResult(v) {
   if (semantic && v.nextControlsOffset !== null && (!Number.isInteger(v.nextControlsOffset) || v.nextControlsOffset < 1 || v.nextControlsOffset > 1200)) fail();
   if (Object.hasOwn(v, 'controlStats') && (!semantic || !exact(v.controlStats, ['toggles', 'hidden', 'disabled', 'geometry', 'occluded', 'unlabelled', 'projected'])
     || Object.values(v.controlStats).some(count => !Number.isInteger(count) || count < 0 || count > 1200))) fail();
+  if (Object.hasOwn(v, 'rowViewport')) {
+    const viewport = v.rowViewport;
+    const hasCount = Object.hasOwn(viewport ?? {}, 'rowCount'), hasBusy = Object.hasOwn(viewport ?? {}, 'busy');
+    const geometry = value => Number.isInteger(value) && value >= 0 && value <= 99_999_999;
+    if (!semantic || v.credentialContentOmitted
+      || !exact(viewport, ['top', 'remaining', 'height', ...(hasCount ? ['rowCount'] : []), ...(hasBusy ? ['busy'] : [])])
+      || !geometry(viewport.top) || !geometry(viewport.remaining) || !geometry(viewport.height) || !viewport.height || viewport.height > v.height
+      || (hasCount && !geometry(viewport.rowCount)) || (hasBusy && viewport.busy !== true)) fail();
+  }
   if (Object.hasOwn(v, 'fieldChecks') && (!semantic || !Array.isArray(v.fieldChecks) || v.fieldChecks.length < 1 || v.fieldChecks.length > 6
     || new Set(v.fieldChecks.map(check => check.id)).size !== v.fieldChecks.length || v.fieldChecks.some(check => !exact(check, ['id', 'state'])
       || !/^[a-z][a-z0-9_]{0,39}$/u.test(check.id) || !['matches', 'different', 'missing', 'ambiguous'].includes(check.state)))) fail();

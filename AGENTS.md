@@ -1268,6 +1268,8 @@ publication tooling также остаются вне этого публичн
   Явные contenteditable=false документы читаются вне form/label; editable-
   предки, false-вставки в редакторе и ARIA textboxes остаются закрытыми.
   Полнота bounded rendered text проверяется пагинацией, не скриншотами.
+  Режим rows отдельно сообщает геометрию общей области списка. DOM-атрибуты
+  ARIA дают число строк и состояние загрузки только там, где их указал сайт.
   Signed external-navigation opt-in дополнительно выдаёт только видимые anchor
   URL для общего browser handoff: SAME self-contained validator в reader/MCP,
   без field/draft/credential/callback values, сетевого разрешения ссылки или

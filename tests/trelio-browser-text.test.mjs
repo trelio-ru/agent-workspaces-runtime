@@ -79,6 +79,12 @@ test('signed rows preserve duplicate labels and accept only rendered row metadat
   const second = { ...row, y: 50, rowIndex: 2, selected: true };
   const result = { ...sample(), nextControlsOffset: null, controls: [row, second] };
   assert.equal(validateTextResult(result), result);
+  const rowViewport = { top: 36, remaining: 48, height: 100, rowCount: 6, busy: true };
+  assert.deepEqual(validateTextResult({ ...result, rowViewport }).rowViewport, rowViewport);
+  for (const change of [{ top: -1 }, { remaining: 0.1 }, { rowCount: -1 }, { height: 0 },
+    { height: result.height + 1 }, { busy: false }, { id: 'UNRENDERED_SCROLLPORT_ID' }]) {
+    assert.throws(() => validateTextResult({ ...result, rowViewport: { ...rowViewport, ...change } }), /VISUAL_RESULT_INVALID/u);
+  }
   for (const control of [{ ...row, rowIndex: 0 }, { ...row, selected: 'true' }, { ...row, role: 'button' },
     { ...row, id: 'UNRENDERED_FILE_ID' }, { ...row, url: 'https://files.test/private' }]) {
     assert.throws(() => validateTextResult({ ...result, controls: [control] }), /VISUAL_RESULT_INVALID/u);
@@ -112,6 +118,13 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (req.url === '/password') { res.end('<label>Start date<input value="2030-05-12"></label><input type="password" value="PRIVATE_PASSWORD">'); return; }
+    if (req.url === '/scroll-rows') {
+      res.end('<!doctype html><div style="height:60px;width:550px;overflow-y:auto">'
+        + '<div role="grid" aria-rowcount="8">' + Array.from({ length: 8 }, (_, index) =>
+          `<div role="row" aria-rowindex="${index + 1}" style="height:30px"><div role="gridcell">File ${index + 1}</div></div>`).join('')
+        + '</div></div>');
+      return;
+    }
     if (req.url === '/rows') {
       res.end(`<!doctype html><table role="grid" style="width:600px">
         <tr><th>Название</th></tr>
@@ -148,6 +161,7 @@ test('native semantic controls page past long toolbars, follow layout changes an
     await new Promise(resolve => server.close(resolve)); await fs.rm(directory, { recursive: true, force: true }); });
   const ready = value => { assert.equal(value.state, 'ready', value.reason); return value; };
   let frame = ready(await browser.call('navigate', { url: origin }));
+  assert.equal(frame.rowViewport, undefined);
   assert.equal(frame.controls.length, 40); assert.equal(frame.nextControlsOffset, 40);
   const later = ready(await browser.call('read-text', { controlOffset: 40 }));
   assert.ok(later.controls.some(c => c.label === 'Late target'));
@@ -191,6 +205,7 @@ test('native semantic controls page past long toolbars, follow layout changes an
   assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
   frame = ready(await browser.call('read-text', { controlView: 'rows' }));
   assert.deepEqual(frame.controls, []);
+  assert.equal(frame.rowViewport, undefined);
   ready(await browser.call('navigate', { url: origin + '/rows' }));
   frame = ready(await browser.call('read-text', { controlView: 'rows' }));
   assert.deepEqual(frame.controls.map(({ label, role, rowIndex, selected }) => ({ label, role, rowIndex, selected })), [
@@ -206,6 +221,19 @@ test('native semantic controls page past long toolbars, follow layout changes an
     assert.equal(result.url, 'https://files.test/files/public_item_01/view');
     assert.equal((await browser.call('capture-copy-link', { frameId: frame.frameId, x, y })).reason, 'stale_frame');
   }
+  ready(await browser.call('navigate', { url: origin + '/scroll-rows' }));
+  frame = ready(await browser.call('read-text', { controlView: 'rows' }));
+  assert.deepEqual(frame.rowViewport, { top: 0, remaining: 180, height: 60, rowCount: 8 });
+  assert.equal(frame.scroll.down, false, 'the page stays fixed when its nested grid scrolls');
+  const filtered = ready(await browser.call('read-text', { controlView: 'rows', controlQuery: 'Absence' }));
+  assert.deepEqual(filtered.controls, []);
+  assert.deepEqual(filtered.rowViewport, frame.rowViewport, 'geometry describes the source rather than its filtered result');
+  frame = ready(await browser.call('read-text', { controlView: 'rows' }));
+  const [{ x, y }] = frame.controls;
+  ready(await browser.call('scroll', { frameId: frame.frameId, x, y, deltaY: 180 }));
+  frame = ready(await browser.call('read-text', { controlView: 'rows' }));
+  assert.deepEqual(frame.rowViewport, { top: 180, remaining: 0, height: 60, rowCount: 8 });
+  assert.deepEqual(frame.controls.map(row => row.rowIndex), [7, 8]);
   assert.equal(blocked.fieldChecks, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /2030-05-12|PRIVATE_PASSWORD/);
   assert.doesNotMatch(JSON.stringify(frame), /PRIVATE_CHECK_VALUE|PRIVATE_DRAFT_VALUE|PRIVATE_CLIPPED_VALUE|PRIVATE_LABEL_DRAFT/);
