@@ -162,6 +162,7 @@ jobs:
           node tests/trelio-visual-attachments.test.mjs
           node tests/trelio-visual-profile.test.mjs
           node tests/trelio-visual-cookie-state.test.mjs
+          node --test --test-name-pattern='native browser login survives' tests/trelio-browser-session.test.mjs
           node tests/trelio-visual-link-router.test.mjs
           node tests/trelio-visual-extension-worker.test.mjs
           node tests/trelio-browser-text.test.mjs
@@ -212,6 +213,7 @@ jobs:
             done
             node scripts/runtime-ci-plan.mjs run-suite --name visual-extension
             node tests/trelio-visual-session.test.mjs
+            node --test --test-name-pattern="native browser login survives" tests/trelio-browser-session.test.mjs
             node tests/trelio-visual-auth.test.mjs
             node tests/trelio-browser-mail-auth.test.mjs
             node tests/trelio-local-form.test.mjs

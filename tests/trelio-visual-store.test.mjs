@@ -111,6 +111,11 @@ test('parallel visual sessions share one key, retain conflicting encrypted state
   assert.doesNotMatch(await fs.readFile(retained, 'utf8'), /older-session/);
   const candidate = make('d'); candidate.file = retained; t.after(() => candidate.close());
   assert.deepEqual(await candidate.read(), { syntheticState: 'older-session' });
+  const resumed = make('b'); t.after(() => resumed.close());
+  assert.deepEqual(await resumed.read(), { syntheticState: 'new-login' });
+  await resumed.write({ syntheticState: 'logged-out' });
+  assert.deepEqual(await fresh.read(), { syntheticState: 'logged-out' });
+  assert.deepEqual(await candidate.read(), { syntheticState: 'older-session' });
   await Promise.all([first.readCredentials(), second.readCredentials()]);
   await first.writeCredentials({ syntheticFence: 'pending' });
   await assert.rejects(second.writeCredentials({ syntheticFence: 'complete' }), { code: 'VISUAL_STORAGE_CONFLICT' });

@@ -1383,8 +1383,10 @@ publication tooling также остаются вне этого публичн
 - Parallel skill workflows use the common execution-session API, never an
   account-global implicit live worker. Observed runtime identity partitions
   control/profile/cleanup; reusable auth stays account-scoped with ciphertext
-  CAS and private conflict retention. Indivisible SDK/device work uses the
-  signed resource policy/common queue and logical leases, without replay or
+  CAS and private conflict retention. Fresh launches read the account head.
+  Messenger profiles restore native session cookies after joined shutdown.
+  Indivisible SDK/device work uses the signed resource policy/common queue and
+  logical leases, without replay or
   deadline renewal. See [parallel sessions](docs/visual-browser.md#parallel-skill-sessions).
   Fixture navigation traces retain only the last closed phase of the exact
   failed request, without changing native execution, deadlines or replay rules.

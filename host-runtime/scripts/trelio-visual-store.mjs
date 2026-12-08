@@ -228,20 +228,10 @@ export class ProtectedVisualStore {
     } finally { plain?.fill(0); }
   }
 
-  read() { return withBrowserAccountState(this.directory, async () => {
-    if (this.executionOwner) {
-      const retained = path.join(this.directory, 'sessions', this.executionOwner);
-      const candidate = path.join(retained, 'state.enc');
-      const exists = await fs.lstat(candidate).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
-      if (exists) {
-        const base = await readPrivateJsonFile(path.join(retained, 'state-base.json'), { maximumBytes: 1024 });
-        if (Object.keys(base).join() !== 'revision' || base.revision !== null && !/^[a-f0-9]{64}$/u.test(base.revision)) throw invalid('VISUAL_STORAGE_CORRUPT');
-        this.#revisions.set(this.file, base.revision);
-        return this.#readRecord(candidate, FORMAT);
-      }
-    }
-    return this.#readRecord(this.file, FORMAT);
-  }); }
+  // A new worker reads the account revision even if a previous worker for the
+  // same chat retained a conflicting candidate. Restoring that candidate would
+  // both hide a newer login and keep every later save on the obsolete base.
+  read() { return withBrowserAccountState(this.directory, () => this.#readRecord(this.file, FORMAT)); }
   readCredentials() { return withBrowserAccountState(this.directory, () => this.#readRecord(this.credentialsFile, CREDENTIAL_FORMAT)); }
 
   async #hasEncryptedRecord() {

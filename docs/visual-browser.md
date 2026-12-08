@@ -271,12 +271,18 @@ browser profile и cleanup каждого владельца от account vault/
 `withPersistentBrowserSession` автоматически fork-ит native messenger auth
 stores в отдельный stopped profile каждого владельца. IndexedDB CryptoKeys
 переносятся native archive codec; cookies/storageState его не заменяют. History,
-password store, cache и downloads не входят в fork. Browser close/process join
-предшествует snapshot. Опубликованный snapshot меняется только при совпадении
-base revision; late fork сохраняет свою копию, не затирая новый login/logout.
-Это прежний private plaintext messenger-store contract, без plaintext fallback
-для protected-snapshot. Visual workers используют отдельные live directories,
-общий OS key и AEAD ciphertext; state конфликт сохраняется отдельно зашифрованным.
+password store, cache, downloads и файлы открытых вкладок не входят в fork.
+Chromium восстанавливает сессионные cookies из своей базы. Host запускает его
+без стартовых вкладок и открывает чистую страницу после установки правил
+навыка. После закрытия окна или Quit host дожидается завершения процесса до
+снимка, чтобы база cookies успела сохраниться.
+Опубликованный snapshot меняется только при совпадении base revision. Поздний
+fork сохраняет конфликтующую копию отдельно. Новый запуск чата читает общую
+версию аккаунта и видит новый вход или выход. Это прежний private plaintext
+messenger-store contract, без plaintext fallback для protected-snapshot.
+Visual workers используют отдельные live directories, общий OS key и AEAD
+ciphertext. Конфликтующий снимок остаётся зашифрованным для разбора, а новый
+worker открывает опубликованную версию аккаунта.
 Credential/attempt-fence CAS не разрешает двум workers повторить один input.
 
 `withBrowserAccountState` сериализует короткие account transactions. Provider

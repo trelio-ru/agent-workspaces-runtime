@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -28,6 +29,7 @@ import {
   prepareParallelBrowserProfile,
   withSharedAccountService, skillResourcePolicy,
 } from "../host-runtime/scripts/trelio-browser-session.mjs";
+import { restoreVisualProfile } from "../host-runtime/scripts/trelio-visual-profile.mjs";
 
 test("headless startup uses the selected browser's reduced desktop UA and preserves the Edge product", () => {
   const prefix = "--user-agent=Mozilla/5.0";
@@ -86,7 +88,7 @@ test('a provider reconciles only independently fenced metadata while preserving 
   assert.equal(current, 'synthetic-newer-state-and-refusal');
 });
 
-test('persistent browser forks keep native auth stores and isolate two chats without copying history', async t => {
+test('persistent browser forks resume the shared login while retaining a conflicting snapshot privately', async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-profile-forks-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const profileDirectory = path.join(root, 'state', 'chrome-profile'), lockPath = path.join(root, 'locks', 'browser.lock');
@@ -98,21 +100,28 @@ test('persistent browser forks keep native auth stores and isolate two chats wit
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') }),
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') }),
   ]);
+  await Promise.all([a.initialize(), b.initialize()]);
   assert.notEqual(a.profileDirectory, b.profileDirectory);
   assert.notEqual(a.lockPath, b.lockPath);
   const state = fork => path.join(fork.profileDirectory, 'Default', 'LocalStorage', 'state');
   assert.equal(fs.readFileSync(state(a), 'utf8'), 'synthetic-base');
   assert.equal(fs.existsSync(path.join(a.profileDirectory, 'Default', 'History')), false);
   fs.writeFileSync(state(a), 'synthetic-new-login');
-  fs.writeFileSync(state(b), 'synthetic-late-login');
+  fs.writeFileSync(state(b), 'synthetic-stale-login');
   await a.publish(); await b.publish();
-  const c = await prepareParallelBrowserProfile({ profileDirectory, lockPath,
-    environment: env('cccccccc-cccc-4ccc-8ccc-cccccccccccc') });
-  assert.equal(fs.readFileSync(state(c), 'utf8'), 'synthetic-new-login');
+  const retained = JSON.parse(fs.readFileSync(path.join(path.dirname(b.profileDirectory), 'snapshot.json')));
+  const recovery = path.join(root, 'retained-evidence');
+  await restoreVisualProfile(retained.snapshot, recovery);
+  assert.equal(fs.readFileSync(state({ profileDirectory: recovery }), 'utf8'), 'synthetic-stale-login');
+
   await b.initialize();
-  assert.equal(fs.readFileSync(state(b), 'utf8'), 'synthetic-late-login', 'a stale publisher retains its own complete profile');
+  assert.equal(fs.readFileSync(state(b), 'utf8'), 'synthetic-new-login', 'the returning chat starts from the shared head');
   assert.equal(fs.existsSync(a.profileDirectory), false, 'a stopped saved working copy is disposed');
-  assert.equal(fs.readFileSync(state(b), 'utf8'), 'synthetic-late-login', 'disposing one chat never closes/removes its sibling');
+  fs.writeFileSync(state(b), 'synthetic-logout');
+  await b.publish();
+  await a.initialize();
+  assert.equal(fs.readFileSync(state(a), 'utf8'), 'synthetic-logout', 'a returning chat can advance the shared head, including logout');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.profileDirectory), 'snapshot.json'))), retained);
 });
 
 test('shared protocol service gives chats separate leases, queues requests and never replays a lost final stop', async t => {
@@ -233,6 +242,7 @@ test("inactive persistent launch suppresses the initial foreground page without 
   assert.ok(options.args.includes("--user-data-dir=/owned/profile"));
   assert.ok(options.args.includes("--remote-debugging-pipe"));
   assert.ok(options.args.includes("--no-startup-window"));
+  assert.ok(options.args.includes("--restore-last-session"));
   assert.ok(options.args.includes("--disable-notifications"));
   assert.ok(options.args.every((argument) => argument.startsWith("--")));
   for (const argument of ["about:blank", "--user-data-dir=/other", "--remote-debugging-port=9222", "--app=https://example.test", "--restore-last-session", "--headless", "--start-minimized"]) {
@@ -241,12 +251,86 @@ test("inactive persistent launch suppresses the initial foreground page without 
   }
 });
 
+test("native browser login survives window close and Quit, and existing chats reuse it", {
+  skip: process.env.TRELIO_BROWSER_AUTH_SMOKE !== "1" && process.env.TRELIO_VISUAL_NATIVE_TEST !== "1",
+  timeout: 90_000,
+}, async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-persistent-auth-")));
+  const fixture = {
+    profileDirectory: path.join(root, "profile"), downloadsDirectory: path.join(root, "downloads"),
+    lockPath: path.join(root, "locks", "browser.lock"),
+  };
+  const owners = ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"];
+  const prior = new Map(Object.keys({ ...bindingEnvironment(), TRELIO_SKILL_RUNTIME_SESSION_ID: "" })
+    .map(name => [name, process.env[name]]));
+  let loginVisits = 0;
+  const server = createServer((request, response) => {
+    if (request.url === "/login") {
+      loginVisits++;
+      response.setHeader("Set-Cookie", "fixture_session=ok; HttpOnly; Path=/");
+    }
+    if (request.url === "/logout") response.setHeader("Set-Cookie", "fixture_session=; Max-Age=0; Path=/");
+    response.end(request.headers.cookie?.split("; ").includes("fixture_session=ok") ? "authenticated" : "signed out");
+  });
+  try {
+    if (!inspectBrowserRuntime().runtimeReady) await bootstrapPlaywright();
+    if (process.env.TRELIO_VISUAL_NATIVE_TEST === "1") {
+      const { ensureVisualChromium, loadVisualDependencies } = await import("../host-runtime/scripts/trelio-visual-bootstrap.mjs");
+      fixture.chromeExecutable = await ensureVisualChromium(await loadVisualDependencies());
+    }
+    await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const run = (owner, headed, callback) => {
+      Object.assign(process.env, bindingEnvironment());
+      if (owner) process.env.TRELIO_SKILL_RUNTIME_SESSION_ID = owner;
+      else delete process.env.TRELIO_SKILL_RUNTIME_SESSION_ID;
+      return withPersistentBrowserSession({ ...fixture, headed }, async page => {
+        assert.equal(page.url(), "about:blank");
+        return callback(page);
+      });
+    };
+    const read = async (page, pathname = "/") => {
+      const body = await (await page.goto(origin + pathname)).text();
+      return body === "authenticated";
+    };
+    // Simulate the legacy owner/manual login, then create the shared archive
+    // from its stopped native profile and return to the same existing chat.
+    await run(null, true, async page => {
+      await read(page, "/login");
+      assert.equal(await read(page), true);
+      await page.close();
+    });
+    assert.equal(await run(owners[0], false, read), true);
+    await run(owners[0], false, page => read(page, "/logout"));
+    assert.equal(await run(owners[0], false, read), false);
+
+    // A native Quit disconnects DevTools before the next browser starts.
+    await run(owners[1], true, async page => {
+      await read(page, "/login");
+      const context = page.context();
+      const session = await context.browser().newBrowserCDPSession();
+      const closed = context.waitForEvent("close", { timeout: 10_000 });
+      await session.send("Browser.close");
+      await closed;
+    });
+    assert.equal(await run(owners[0], false, read), true);
+    assert.equal(loginVisits, 2, "Chromium never reloads a prior login tab at startup");
+  } finally {
+    server.close();
+    for (const [name, value] of prior) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test("synthetic headed persistent launch and browser actions preserve macOS foreground PID", {
   skip: process.platform !== "darwin" || process.env.TRELIO_BROWSER_BACKGROUND_SMOKE !== "1",
 }, async () => {
   // Explicit local GUI smoke: a new disposable profile, synthetic page only,
   // and value-free process inventory. Never activate an app to set up evidence.
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "trelio-background-smoke-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-background-smoke-")));
   const prior = new Map();
   for (const [name, value] of Object.entries(bindingEnvironment())) {
     prior.set(name, process.env[name]); process.env[name] = value;
@@ -346,7 +430,7 @@ test("background page binds its exact target, ignores another popup and avoids n
     (error) => error.code === "BROWSER_SESSION_BACKGROUND_START_FAILED");
 });
 
-test("explicit foreground override and headless launch preserve the original Playwright lifecycle", async () => {
+test("explicit foreground and headless sessions create a fresh Playwright page after provider guards", async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-browser-launch-modes-")));
   // Playwright is a fixture here. On POSIX, the version probe should likewise
   // use a fixture so a slow installed Chrome cannot change the launch options.
@@ -361,7 +445,10 @@ test("explicit foreground override and headless launch preserve the original Pla
   fs.writeFileSync(path.join(module, "package.json"), JSON.stringify({ version: PLAYWRIGHT_VERSION, main: "index.cjs" }));
   fs.writeFileSync(path.join(module, "index.cjs"), `exports.chromium = { launchPersistentContext: async (profile, options) => {
     const page = { bringToFront: async () => 'foreground-requested' };
-    return { pages: () => [page], once: () => {}, close: async () => {}, launchOptions: options };
+    return { pages: () => [], newPage: async () => page, once: () => {}, close: async () => {}, launchOptions: options,
+      browser: () => ({ newBrowserCDPSession: async () => ({
+        send: async () => ({ processInfo: [{ type: 'browser', id: process.pid }] }), detach: async () => {},
+      }) }) };
   } };`);
   try {
     Object.assign(process.env, environment);
@@ -374,7 +461,9 @@ test("explicit foreground override and headless launch preserve the original Pla
           assert.equal(preferences.signin.allowed, false);
           assert.equal(preferences.signin.allowed_on_next_startup, false);
           assert.equal(context.launchOptions.headless, !options.headed);
-          assert.equal(context.launchOptions.ignoreDefaultArgs, undefined);
+          assert.equal(context.launchOptions.ignoreDefaultArgs, true);
+          assert.ok(context.launchOptions.args.includes("--no-startup-window"));
+          assert.ok(context.launchOptions.args.includes("--restore-last-session"));
           assert.deepEqual(context.launchOptions.viewport, { width: 1280, height: 900 });
           const userAgentArguments = context.launchOptions.args.filter(argument => argument.startsWith("--user-agent="));
           if (options.headed || options.launchArguments) assert.deepEqual(userAgentArguments, options.launchArguments ?? []);

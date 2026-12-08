@@ -335,6 +335,8 @@ export async function saveBrowserAccountSnapshot({ accountDirectory, revision, b
  * downloads, saved passwords and executable cache. Each chat owns its working
  * profile and lock. The account snapshot is copied only while stopped; a late
  * publisher retains its own state without replacing a newer login/logout.
+ * A fresh launch uses the account head, so a retained candidate cannot pin the
+ * chat to an expired login or resurrect a sign-in after the account logged out.
  * Messenger profiles already have a private, plaintext native-store contract;
  * this API must never be used as a protected-snapshot plaintext fallback. */
 export async function prepareParallelBrowserProfile({ profileDirectory, lockPath, environment = process.env }) {
@@ -350,6 +352,9 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   const root = path.join(path.dirname(profileDirectory), 'parallel-profiles', createHash('sha256').update(profileDirectory).digest('hex'));
   await prepareVisualPrivateDirectory(root);
   const own = path.join(root, 'sessions', owner), profile = path.join(own, 'profile');
+  // Validate the private parent before the outer browser lock uses it. The
+  // account mutex also serializes Windows ACL hardening for concurrent callers.
+  await withBrowserAccountState(root, () => prepareVisualPrivateDirectory(own));
   const head = path.join(root, 'current.json'), base = path.join(own, 'base.json');
   const readHead = async () => {
     const value = await readPrivateJsonFile(head, { maximumBytes: 24 * 1024 * 1024 });
@@ -361,7 +366,6 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     return value;
   };
   const initialize = () => withBrowserAccountState(root, async () => {
-    await prepareVisualPrivateDirectory(own);
     const existing = await fsp.lstat(profile).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
     if (existing) {
       await prepareVisualPrivateDirectory(profile);
@@ -371,14 +375,9 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
       }
       return;
     }
-    const retained = await readPrivateJsonFile(path.join(own, 'snapshot.json'), { maximumBytes: 24 * 1024 * 1024 });
     const current = await readHead();
-    let snapshot = Object.keys(retained).length ? retained.snapshot : current?.snapshot;
-    if (Object.keys(retained).length && (Object.keys(retained).sort().join() !== 'schemaVersion,snapshot'
-        || retained.schemaVersion !== 1 || retained.snapshot?.schemaVersion !== 2)) {
-      fail('BROWSER_SESSION_STATE_INVALID', 'The retained profile snapshot is invalid.');
-    }
-    if (!current && !Object.keys(retained).length) {
+    let snapshot = current?.snapshot;
+    if (!current) {
       // The legacy canonical profile may still be used by an older process.
       // Acquire its existing profile lock before reading native databases.
       // A busy/unknown legacy owner is never copied or stopped automatically.
@@ -387,15 +386,14 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     }
     const staging = path.join(own, `profile-${randomUUID()}.partial`);
     await restoreVisualProfile(snapshot, staging);
+    // Pin the exact source before making the working profile visible. A
+    // stopped conflicting candidate is evidence only and never a launch base.
+    await writePrivateJsonFile(base, { revision: current ? browserSnapshotRevision(JSON.stringify(current)) : null });
     await fsp.rename(staging, profile);
-    if (Object.keys(retained).length) {
-      const previous = await readPrivateJsonFile(base, { maximumBytes: 1024 });
-      if (!Object.hasOwn(previous, 'revision') || previous.revision !== null && !/^[a-f0-9]{64}$/u.test(previous.revision)) {
-        fail('BROWSER_SESSION_STATE_INVALID', 'The retained profile base is invalid.');
-      }
-    } else await writePrivateJsonFile(base, { revision: current ? browserSnapshotRevision(JSON.stringify(current)) : null });
   });
-  await initialize();
+  // The actual browser lock covers both restore and publish. Taking the head
+  // before acquiring that lock could stage stale state while another operation
+  // was still closing, even though its login had been saved by launch time.
   return {
     profileDirectory: profile,
     lockPath: path.join(own, 'browser.lock'),
@@ -412,10 +410,10 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
         const expected = await readPrivateJsonFile(base, { maximumBytes: 1024 });
         const current = await readHead();
         const revision = current ? browserSnapshotRevision(JSON.stringify(current)) : null;
-        await writePrivateJsonFile(path.join(own, 'snapshot.json'), candidate);
         if (expected.revision === revision) {
           await writePrivateJsonFile(head, candidate);
-          await writePrivateJsonFile(base, { revision: browserSnapshotRevision(JSON.stringify(candidate)) });
+        } else {
+          await writePrivateJsonFile(path.join(own, 'snapshot.json'), candidate);
         }
       });
       // Only the stopped, durably saved private working copy is disposable.
@@ -1080,13 +1078,14 @@ const withExclusiveProfileLock = async (lock, label, callback) => {
  * Persistent Playwright normally opens about:blank and waits for that page
  * before returning. Removing just the URL hangs launch; minimizing afterwards
  * has already activated Chrome. Its public ignoreDefaultArgs=true option lets
- * the host start with no window, then create the first target inactive via CDP.
+ * the host start with no window and install provider guards before creating
+ * the first tab. Background headed mode creates that tab inactive via CDP.
  * Keep this reviewed launch policy here, rather than in each provider. These
  * switches preserve the relevant pinned Playwright 1.60 defaults (no extensions,
  * sync, startup network, background throttling or OS credential prompts). No
  * private Playwright fields, debug TCP endpoint or OS focus restoration is used.
  */
-export const backgroundPersistentLaunchOptions = (profileDirectory, launchArguments = []) => {
+export const backgroundPersistentLaunchOptions = (profileDirectory, launchArguments = [], { headed = true } = {}) => {
   if (!Array.isArray(launchArguments) || launchArguments.some((argument) => (
     typeof argument !== "string" || !argument.startsWith("--")
     || /^--(?:user-data-dir|remote-debugging|app|restore-last-session|new-window|headless|start-maximized|start-minimized)(?:[=-]|$)/u.test(argument)
@@ -1097,7 +1096,13 @@ export const backgroundPersistentLaunchOptions = (profileDirectory, launchArgume
     args: [
       `--user-data-dir=${profileDirectory}`,
       "--remote-debugging-pipe",
+      // Playwright's default about:blank launch can reopen saved tabs before
+      // provider guards run. Start without a window and load only the native
+      // session stores. The host opens the first blank page after the guards.
       "--no-startup-window",
+      "--restore-last-session",
+      ...(!headed ? ["--headless", "--hide-scrollbars", "--mute-audio",
+        "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4"] : []),
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-session-crashed-bubble",
@@ -1174,6 +1179,33 @@ export const createBackgroundPersistentPage = async (context, { initial = false 
   } finally { await session.detach(); }
 };
 
+const persistentBrowserPid = async context => {
+  const session = await context.browser().newBrowserCDPSession();
+  try {
+    const { processInfo } = await session.send('SystemInfo.getProcessInfo');
+    const browser = processInfo.find(entry => entry.type === 'browser');
+    if (!Number.isSafeInteger(browser?.id) || browser.id <= 0) {
+      fail('BROWSER_SESSION_PROCESS_UNAVAILABLE', 'The owned browser process could not be identified.');
+    }
+    return browser.id;
+  } finally { await session.detach(); }
+};
+
+// Native Quit can close the DevTools pipe before Chromium flushes its cookie
+// database and releases the profile. A close event alone cannot authorize an
+// archive write. Observe only the PID obtained from this browser's own CDP.
+const waitForPersistentBrowserExit = async pid => {
+  const deadline = performance.now() + 5_000;
+  for (;;) {
+    try { process.kill(pid, 0); }
+    catch (error) { if (error.code === 'ESRCH') return; throw error; }
+    if (performance.now() >= deadline) {
+      fail('BROWSER_SESSION_CLOSE_TIMEOUT', 'The browser profile was left in place because shutdown could not be confirmed.');
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+};
+
 /**
  * Open one provider-owned persistent profile under the host lease.
  * prepareContext runs before the first page is handed to the adapter, which
@@ -1198,9 +1230,8 @@ export const withPersistentBrowserSession = async ({
   profileDirectory = execution.profileDirectory;
   lockPath = execution.lockPath;
   return withExclusiveProfileLock(lockPath, label, async () => {
-    // A preceding same-chat command may have published/disposed its profile
-    // after our preparation. Recheck under the actual execution lock so a
-    // new empty profile can never masquerade as a restored login.
+    // Load the shared head only after any previous owner has finished closing
+    // its stopped profile. The lock also protects a recovered local directory.
     await execution.initialize?.();
     privateDirectory(profileDirectory);
     privateDirectory(downloadsDirectory);
@@ -1226,21 +1257,15 @@ export const withPersistentBrowserSession = async ({
       });
       if (binding.deadlineAt <= Date.now()) fail("BROWSER_SESSION_LEASE_EXPIRED", "Browser-session lease has expired.");
     }
+    const launchOptions = backgroundPersistentLaunchOptions(profileDirectory,
+      [...launchArguments, ...(userAgentSwitch ? [userAgentSwitch] : [])], { headed });
     const context = await chromium.launchPersistentContext(profileDirectory, {
+      ...launchOptions,
       executablePath: resolvedBrowserExecutable,
       headless: !headed,
-      viewport: { width: 1280, height: 900 },
+      viewport: headed && startInBackground ? null : { width: 1280, height: 900 },
       acceptDownloads,
       downloadsPath: downloadsDirectory,
-      args: [
-        "--no-first-run",
-        "--disable-session-crashed-bubble",
-        "--disable-blink-features=AutomationControlled",
-        ...launchArguments,
-        ...(userAgentSwitch ? [userAgentSwitch] : []),
-      ],
-      ...(headed && startInBackground
-        ? backgroundPersistentLaunchOptions(profileDirectory, launchArguments) : {}),
     });
     let closed = false;
     context.once("close", () => { closed = true; });
@@ -1254,11 +1279,13 @@ export const withPersistentBrowserSession = async ({
     leaseTimer.unref?.();
     process.once("SIGTERM", close);
     process.once("SIGINT", close);
+    let browserPid;
     try {
+      browserPid = await persistentBrowserPid(context);
       const contextValue = prepareContext ? await prepareContext(context, binding) : undefined;
       const page = headed && startInBackground
         ? await createBackgroundPersistentPage(context, { initial: true })
-        : context.pages()[0] || await context.newPage();
+        : await context.newPage();
       // Subsequent host-owned tabs must follow the same contract as the first.
       // A newPage call must not become a hidden foreground override.
       if (headed && startInBackground) context.newPage = () => createBackgroundPersistentPage(context);
@@ -1269,7 +1296,8 @@ export const withPersistentBrowserSession = async ({
       process.removeListener("SIGTERM", close);
       process.removeListener("SIGINT", close);
       if (!closed) await context.close();
-      await execution.publish();
+      else if (browserPid !== undefined) await waitForPersistentBrowserExit(browserPid);
+      if (browserPid !== undefined) await execution.publish();
     }
   });
 };
