@@ -1932,6 +1932,32 @@ test("unified local search keeps procedures, rule excerpts and skills independen
   }
 });
 
+test("encrypted project search resolves each requested service in the scoped inventory", () => {
+  const snapshot = structuredClone(mirror);
+  const skill = (id, searchTerms) => ({
+    ...snapshot.agentSkills.company[0], id, catalogSlug: id, title: id, searchTerms,
+  });
+  const yandex = skill("yandex-search", ["поиск Яндекса"]);
+  const google = skill("google-ai-search", ["поиск Google"]);
+  snapshot.agentSkills.projects = [{ projectId: snapshot.projects[0].id, skills: [google, yandex,
+    { ...skill("disabled-skill", ["закрытый поиск"]), enabled: false }] }];
+  const args = { queries: ["fencing token"], companySlugs: ["acme"], projectSlug: "mobile",
+    intent: "подпись на новом телефоне", guidanceLimit: 1,
+    skillQueries: ["поиск Яндекса", "поиск Google", "закрытый поиск"] };
+  const result = handleNativeLocalContextRead(snapshot, "search", args);
+  assert.deepEqual(result.skills.named.map(({ status, candidates }) => [status, candidates[0]?.read.arguments]), [
+    ["resolved", { companySlug: "acme", projectSlug: "mobile", skillId: "yandex-search", sections: ["instructions", "execution"] }],
+    ["resolved", { companySlug: "acme", projectSlug: "mobile", skillId: "google-ai-search", sections: ["instructions", "execution"] }],
+    ["no_match", undefined],
+  ]);
+  assert.deepEqual(handleNativeLocalContextRead({ ...snapshot, agentSkills: null }, "search", args).skills,
+    { status: "unavailable", code: "MCP_INSUFFICIENT_SCOPE", requiredScope: "mcp:workspaces:read" });
+  for (const skillQueries of [[], [" "], ["a", "b", "c", "d"], null, "поиск"]) {
+    assert.throws(() => handleNativeLocalContextRead(snapshot, "search", { ...args, skillQueries }),
+      (error) => error.code === "LOCAL_CONTEXT_INVALID_INPUT");
+  }
+});
+
 test("exact local procedure read returns only immutable published authority", () => {
   const result = handleNativeLocalContextRead(mirror, "get_agent_procedure", {
     companySlug: "acme",

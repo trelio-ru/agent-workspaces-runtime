@@ -25,7 +25,7 @@ import { encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from 
 import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
   compactCategorizedSearchGuidance, getCategorizedGuidanceLimit, guidanceSearchInput,
-  rankAgentSkillSearchDocuments, rankCategorizedAgentGuidance,
+  MAX_NAMED_SKILL_QUERIES, rankAgentSkillSearchDocuments, rankCategorizedAgentGuidance, resolveNamedAgentSkills,
 } from "./trelio-agent-guidance-search.mjs";
 import { CommentAttachmentPolicyError, resolveCommentContextAttachmentPolicy } from "./trelio-comment-attachment-policy.mjs";
 import { LOCAL_PROPOSAL_FILES, prepareLocalProposalFiles, bindLocalProposalFilePreviews } from "./trelio-proposal-local-files.mjs";
@@ -6410,7 +6410,7 @@ const resolveLocalAgentSkillScope = (mirror, rawProjectSlug) => {
   return { project, skills: scope?.skills ?? [] };
 };
 
-const searchAgentGuidanceFromMirror = (mirror, rawInput, categorizedLimit) => {
+const searchAgentGuidanceFromMirror = (mirror, rawInput, categorizedLimit, skillQueries) => {
   const query = normalizeBoundedString(rawInput?.query, "query", 500);
   const hints = Array.isArray(rawInput?.hints)
     ? rawInput.hints.slice(0, 12).map((hint) => normalizeBoundedString(hint, "hint", 120))
@@ -6422,8 +6422,9 @@ const searchAgentGuidanceFromMirror = (mirror, rawInput, categorizedLimit) => {
     && procedure?.procedure?.state === "published"
     && (!procedure.project || (project && procedure.project.id === project.id))
   ));
+  const enabledSkills = skills.filter((skill) => skill.enabled !== false);
   const documents = [
-    ...skills.filter((skill) => skill.enabled !== false).map((skill) => ({ ...skill, kind: "skill", source: skill })),
+    ...enabledSkills.map((skill) => ({ ...skill, kind: "skill", source: skill })),
     ...procedures.map((procedure) => ({
       ...procedure.revision, id: procedure.procedure.id, catalogSlug: procedure.procedure.id,
       kind: "procedure", source: procedure,
@@ -6483,6 +6484,10 @@ const searchAgentGuidanceFromMirror = (mirror, rawInput, categorizedLimit) => {
       skill: "get_agent_skill",
       procedure: "get_agent_procedure",
     },
+    // Reuse the same mirror snapshot without exposing aliases or routing
+    // unencrypted name queries through the remote provider.
+    ...(skillQueries ? { named: resolveNamedAgentSkills(enabledSkills, skillQueries,
+      { companySlug: mirror.company.slug, projectSlug: project?.slug }) } : {}),
     updatePolicy: "current",
   };
 };
@@ -6512,8 +6517,14 @@ const searchUnifiedGuidanceFromMirror = (mirror, rawInput) => {
   const both = (status) => ({ guidance: status, skills: status });
   // Continuations may arrive without native Zod validation. Reject malformed
   // new fields before reading catalog data instead of silently widening scope.
+  const { skillQueries } = rawInput;
+  if (skillQueries !== undefined && (!Array.isArray(skillQueries)
+      || skillQueries.length < 1 || skillQueries.length > MAX_NAMED_SKILL_QUERIES)) {
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "skillQueries must contain one to three service names.");
+  }
   const input = {
     ...rawInput,
+    ...(skillQueries !== undefined ? { skillQueries: skillQueries.map((name) => normalizeBoundedString(name, "skill query", 120)) } : {}),
     ...(rawInput.intent !== undefined ? { intent: normalizeBoundedString(rawInput.intent, "intent", 500) } : {}),
     ...(rawInput.projectSlug !== undefined ? { projectSlug: normalizeBoundedString(rawInput.projectSlug, "projectSlug", 120) } : {}),
   };
@@ -6537,7 +6548,7 @@ const searchUnifiedGuidanceFromMirror = (mirror, rawInput) => {
     return both({ status: "unavailable", code: "GUIDANCE_SCOPE_UNAVAILABLE" });
   }
   const search = searchAgentGuidanceFromMirror(mirror, { ...input, ...guidanceSearchInput(input) },
-    getCategorizedGuidanceLimit(input.guidanceLimit));
+    getCategorizedGuidanceLimit(input.guidanceLimit), input.skillQueries);
   // Legacy backends can return a manifest without the opted-in projection.
   // Keep usable material/skill results, but distinguish unavailable rules from
   // a searched empty list. Never attempt to derive ACL from sidebar projects.
@@ -6547,7 +6558,7 @@ const searchUnifiedGuidanceFromMirror = (mirror, rawInput) => {
   } : { status: "unavailable" };
   return compactCategorizedSearchGuidance(search.guidance, {
     companySlug: mirror.company.slug, projectSlug: search.project?.slug,
-  }, rules, input.guidanceLimit);
+  }, rules, input.guidanceLimit, search.named);
 };
 
 // A task-derived project title is not project-wide inventory permission.

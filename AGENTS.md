@@ -36,6 +36,9 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- Encrypted local skill discovery preserves per-name results from the shared
+  matcher under the [skill-awareness contract](docs/agent-workspace-runtime.md#skill-awareness).
+
 - В общем браузерном механизме не кодируй имена, меню, признаки элементов
   и рабочие шаги отдельных навыков. Подписанный навык передаёт роль и точные
   признаки нужного видимого элемента. Рантайм сверяет документ, тот же элемент

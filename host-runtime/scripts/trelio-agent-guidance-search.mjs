@@ -5,6 +5,10 @@ import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
 export const DEFAULT_GUIDANCE_RESULTS = 3;
 export const MAX_GUIDANCE_RESULTS = 5;
 export const getCategorizedGuidanceLimit = (limit) => Math.min(2, limit ?? 2);
+export const MAX_NAMED_SKILL_QUERIES = 3;
+export const NAMED_SKILL_ROUTING = "Before external action, resolve each named service via search.skillQueries in its exact scope or read its known exact skill. Reuse verified routes. ";
+export const NAMED_SKILL_SEARCH_DESCRIPTION = "Use one skillQueries entry per service. Follow skills.named; refine no_match before fallback. Older host without skills.named: search each unresolved name as intent in the same scope. ";
+export const NAMED_SKILL_QUERIES_DESCRIPTION = "Up to three named services, published skill aliases or IDs. One outcome per entry in skills.named, independent of guidanceLimit.";
 export const guidanceSearchInput = (input) => ({
     query: sliceUtf16CodePoints(input.intent ?? input.queries.join(" "), 0, 500),
     // Keep original intent for lexical discovery. A query that is exactly a
@@ -48,16 +52,17 @@ export const compactSearchGuidance = (candidates, scope, rawLimit) => {
 };
 /** A result from one catalog must not consume a slot of the other catalog.
  * Keep the shared compact exact-read projection and its per-kind truncation. */
-export const compactCategorizedSearchGuidance = (candidates, scope, rules, rawLimit) => {
+export const compactCategorizedSearchGuidance = (candidates, scope, rules, rawLimit, named) => {
     const limit = getCategorizedGuidanceLimit(rawLimit);
     const guidance = compactSearchGuidance(candidates.filter((item) => item.kind === "procedure"), scope, limit);
     const skills = compactSearchGuidance(candidates.filter((item) => item.kind === "skill"), scope, limit);
     return {
         guidance: { ...guidance, rules },
-        skills: !skills.items.length && !skills.hasMore && !guidance.items.length ? { ...skills,
-            installationDiscovery: { tool: "search_agent_skill_catalog", arguments: { companySlug: scope.companySlug },
-                instruction: "Search with public-safe capability wording. Review and approve an exact plan before installing a skill or notifying administrators." },
-        } : skills,
+        skills: named ? { status: skills.status, named, items: skills.items, hasMore: skills.hasMore }
+            : !skills.items.length && !skills.hasMore && !guidance.items.length ? { ...skills,
+                installationDiscovery: { tool: "search_agent_skill_catalog", arguments: { companySlug: scope.companySlug },
+                    instruction: "Search with public-safe capability wording. Review and approve an exact plan before installing a skill or notifying administrators." },
+            } : skills,
     };
 };
 const AGENT_SKILL_SEARCH_STOP_WORDS = new Set([
@@ -108,6 +113,24 @@ const tokenizeAgentSkillSearchText = (value) => (normalizeAgentSkillSearchText(v
 const agentSkillSearchTokensMatch = (left, right) => (left === right
     || (Math.min(left.length, right.length) >= 5
         && (left.startsWith(right) || right.startsWith(left))));
+/** Match each explicit name against the already scoped enabled inventory.
+ * Exact identity wins over titles and published aliases. A lexical score
+ * cannot turn a nearby capability into the service the user selected. */
+export const resolveNamedAgentSkills = (skills, queries, scope) => queries.map((query) => {
+    const identity = query.toLowerCase();
+    const exact = skills.filter((skill) => skill.id === identity || skill.catalogSlug === identity);
+    const name = normalizeAgentSkillSearchText(query);
+    const matches = exact.length || !name ? exact : skills.filter((skill) => ([skill.title, ...skill.searchTerms].some((alias) => normalizeAgentSkillSearchText(alias) === name)));
+    const { items, hasMore } = compactSearchGuidance(matches.sort((left, right) => left.id.localeCompare(right.id, "en")).map((skill) => ({
+        ...skill, kind: "skill", match: { matchedTerms: [query] },
+    })), scope, 2);
+    return {
+        query,
+        status: matches.length === 1 ? "resolved" : matches.length ? "ambiguous" : "no_match",
+        candidates: items,
+        hasMore,
+    };
+});
 /**
  * Rank a bounded effective catalog in memory. Company catalogs are small, so
  * deterministic lexical ranking avoids an external embedding service and

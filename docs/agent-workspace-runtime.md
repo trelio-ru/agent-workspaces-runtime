@@ -4800,13 +4800,20 @@ require the signed runtime/backend rollout and independent app read-back.
 <a id="skill-awareness"></a>
 ## Company skill awareness
 
-Backend передаёт publisher-owned `slug: routingSummary` вместе с effective
+Backend передаёт идентификаторы и помещающиеся в бюджет `routingSummary` вместе с effective
 company/project rules. Это discovery; company configuration и локальная запись
 не являются executable authority или подтверждением authentication. Current
 member/assignment ACL и project-only ограничения сохраняются;
 список не запрашивается перед каждой операцией. Direct exact reads/Run не требуют
 дополнительного catalog search. Selected skill требует обычных полных instruction
 и execution reads. Explicit user choice и published fallback/approval остаются.
+
+До первого внешнего действия разрешай каждый явно названный сервис через
+`search.skillQueries` или используй известный exact skill ID. В encrypted scope
+локальный host проверяет `skillQueries` и возвращает `skills.named` из того же
+ACL-filtered inventory, что и обычный поиск. Отдельный результат каждого имени
+не зависит от `intent` и лимита общих рекомендаций. Используется общий matcher,
+сгенерированный из backend source. Сами запросы остаются в локальном маршруте.
 
 Company setup отмечается в backend Markdown. Native-selected `skillConnections`
 в exact rules/layer/paged manifest или pinned Run содержит exact company/member
