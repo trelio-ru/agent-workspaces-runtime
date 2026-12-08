@@ -1838,15 +1838,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const panelPath = panelControls ? readerArgs.embeddedControlPath : readerArgs.embeddedTextPath;
     const parentAddress = committedBrowserFrameUrl(tree.frameTree.frame);
     const controlMatch = readerArgs.controlMatch;
-    if (controlMatch && (config.standaloneBrowser || privateDocument
+    if (controlMatch && (config.standaloneBrowser || privateDocument || controlMatch.requiredSelection && !expectedPageUrl
       || !config.origins.includes(new URL(parentAddress).origin))) throw Error('invalid_input');
     if (originalDocument?.markedControl && parentAddress !== originalDocument.documentUrl) throw Error('stale_frame');
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
     const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
     if (readerArgs.driveFolderChoice && !panelInput) throw Error('invalid_input');
-    const driveTrashFileId = readerArgs.driveTrashFileId;
-    if (driveTrashFileId && !expectedPageUrl) throw Error('invalid_input');
     const googleRevisions = readerArgs.controlView === 'google-revisions';
     const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
     if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
@@ -1902,8 +1900,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu,
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
-        point: privateControlMatch ? observation.controls[0] : null } } : {}),
-      ...(driveTrashFileId ? { driveTrash: { fileId: driveTrashFileId, point: observation.controls[0] ?? null } } : {}) };
+        point: privateControlMatch ? observation.controls[0] : null } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
     const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
@@ -2367,8 +2364,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
     if (f.markedControl && (op !== 'click' || Object.keys(args).length !== 3 || !f.markedControl.point
       || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y)) throw Error('stale_frame');
-    if (f.driveTrash && (op !== 'click' || Object.keys(args).length !== 3 || !f.driveTrash.point
-      || args.x !== f.driveTrash.point.x || args.y !== f.driveTrash.point.y)) throw Error('stale_frame');
     if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
@@ -2700,21 +2695,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       let href;
       try { href = new URL(candidate, tab.url).href; } catch { throw attachmentNavigationBlocked('initial_url'); }
       return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal, link?.suggestedName);
-    }
-    if (f.driveTrash) {
-      // Hover can change Drive's currently selected row. Resolve the same
-      // file ID and exact hit after hover, before pressing the global button.
-      requestPacing.recordDispatch();
-      await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-      await captureTextValue({ driveTrashFileId: f.driveTrash.fileId, includeControls: true }, navigationStage, f);
-      signal?.throwIfAborted();
-      const live = frame?.driveTrash?.point;
-      if (!live || live.label !== f.driveTrash.point.label || live.x !== point.x || live.y !== point.y) throw Error('stale_frame');
-      assertInputCurrent(frame);
-      frame = undefined;
-      await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
-      return captureText({}, navigationStage);
     }
     if (op === 'click') {
       // Arm a fixed, isolated content adapter before this exact trusted click.

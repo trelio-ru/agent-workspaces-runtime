@@ -2,15 +2,26 @@ import { createUtf16TextPolicy } from "./trelio-context-search-matching.mjs";
 
 export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:\/[A-Za-z0-9_-]{1,28}){1,4}$/u.test(value);
 
-// A signed caller supplies exact DOM tokens. There is no selector language,
-// text inference or general attribute access on the browser command surface.
+// Signed callers supply exact markers or labels. A selection guard compares
+// one public metadata token in Chromium and never projects its attributes.
 export function validVisualControlMatch(match) {
   const markerKeys = ['id', 'className', 'descendantClass'];
-  return match && typeof match === 'object' && !Array.isArray(match)
-    && ['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox'].includes(match.role)
-    && markerKeys.some(key => Object.hasOwn(match, key))
-    && Object.keys(match).every(key => key === 'role' || markerKeys.includes(key)
-      && typeof match[key] === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(match[key]));
+  if (!match || typeof match !== 'object' || Array.isArray(match)
+    || !['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox'].includes(match.role)
+    || ![...markerKeys, 'labels'].some(key => Object.hasOwn(match, key))
+    || !Object.keys(match).every(key => ['role', 'labels', 'requiredSelection', ...markerKeys].includes(key))) return false;
+  if (!markerKeys.every(key => !Object.hasOwn(match, key)
+    || typeof match[key] === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(match[key]))) return false;
+  if (Object.hasOwn(match, 'labels') && (!Array.isArray(match.labels) || !match.labels.length || match.labels.length > 12
+    || !match.labels.every(label => typeof label === 'string' && label.length <= 120 && label.trim()
+      && label.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(label)))) return false;
+  if (!Object.hasOwn(match, 'requiredSelection')) return true;
+  const selected = match.requiredSelection;
+  return selected && typeof selected === 'object' && !Array.isArray(selected)
+    && Object.keys(selected).length === 3 && ['role', 'attribute', 'value'].every(key => Object.hasOwn(selected, key))
+    && ['row', 'option', 'tab', 'treeitem', 'gridcell'].includes(selected.role)
+    && typeof selected.attribute === 'string' && /^data-[a-z][a-z0-9-]{0,47}$/u.test(selected.attribute)
+    && typeof selected.value === 'string' && /^[A-Za-z0-9_-]{1,180}$/u.test(selected.value);
 }
 
 /** Signed selection of one public list, bounded to an explicit page. Only
@@ -442,6 +453,18 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const omittedValues = [...privateValues];
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
     if (controlMatch && protectedContent) return respond({ error: 'credential_form_visible' });
+    const selection = controlMatch?.requiredSelection;
+    if (selection) {
+      // The selected item may be nowhere near its toolbar button. Compare
+      // the sole selection and its public key separately on every capture,
+      // including the worker's capture immediately after hover.
+      const selected = source.querySelectorAll(`[role="${selection.role}"][aria-selected="true"]`);
+      if (selected.length !== 1 || hidden(selected[0]) || privateText(selected[0])
+        || containsPrivateValue(selection.value) || selected[0].getAttribute(selection.attribute) !== selection.value) {
+        return respond({ title: '', text: '', controls: [], nextOffset: null, scanLimited: false, nextControlsOffset: null });
+      }
+    }
+    const exactLabels = controlMatch?.labels?.map(label => normalize(label).toLowerCase());
     if (message.readGoogleSlideMap === true) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
       if (standaloneBrowser || sourceFrame || !semanticControls || location.origin !== 'https://docs.google.com'
@@ -475,28 +498,6 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         // A broken selector or a changed document cannot certify an empty list.
         return respond({ error: 'invalid_input' });
       }
-    }
-    if (message.driveTrashFileId !== undefined) {
-      // Drive presents a global button for whichever row is selected. Emit
-      // only that one control while the requested file is the sole selection.
-      if (embedded || protectedContent || !semanticControls || location.origin !== 'https://drive.google.com'
-        || !/^\/drive\/(?:u\/\d+\/)?(?:search|my-drive|folders\/[A-Za-z0-9_-]{12,180})$/u.test(location.pathname)) {
-        return respond({ error: 'invalid_input' });
-      }
-      const observation = { title: '', text: '', controls: [], nextOffset: null, scanLimited: false, nextControlsOffset: null };
-      const rows = [...document.querySelectorAll('[role="row"][aria-selected="true"]')];
-      if (rows.length !== 1 || hidden(rows[0]) || privateText(rows[0])
-        || rows[0].getAttribute('data-id') !== message.driveTrashFileId) return respond(observation);
-      const labels = /^(?:Отправить в корзину(?: Delete)?|Переместить в корзину(?: Delete)?|Move to (?:trash|bin)(?: Delete)?)$/iu;
-      const controls = [...document.querySelectorAll('button,[role="button"]')].flatMap(element => {
-        const label = normalize(element.getAttribute('aria-label') || element.innerText);
-        if (!labels.test(label) || hidden(element) || privateText(element) || element.matches(':disabled,[aria-disabled="true"]')) return [];
-        const rect = element.getBoundingClientRect();
-        const x = Math.round((rect.left + rect.right) / 2), y = Math.round((rect.top + rect.bottom) / 2);
-        if (rect.width < 2 || rect.height < 2 || !element.contains(document.elementFromPoint(x, y))) return [];
-        return [{ role: 'button', label, x, y }];
-      });
-      return respond(controls.length === 1 ? { ...observation, controls } : observation);
     }
     if (message.driveFolderChoice !== undefined) {
       // Only a signed same-origin input panel on an exact Drive viewer may
@@ -767,7 +768,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const semanticRole = semanticControls && (['combobox', 'option', 'checkbox', 'radio', 'menuitem'].includes(ariaRole) ? ariaRole
         : nativeControl.tagName === 'INPUT' && ['checkbox', 'radio'].includes(nativeControl.type) ? nativeControl.type : null);
       const role = rowsOnly ? 'row' : listItemsOnly ? 'listitem' : semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
-      if (controlMatch && role !== controlMatch.role) continue;
+      if (controlMatch && (role !== controlMatch.role
+        || exactLabels && !exactLabels.includes(normalize(observedLabel).toLowerCase()))) continue;
       const focused = !observedLabel && element === unnamedFocus && role === 'textbox';
       if (!label && !focused && (!controlMatch || observedLabel)) { if (toggle) controlStats.unlabelled++; continue; }
       if (['textbox', 'select', 'combobox'].includes(role) && !seenElements.has(nativeControl)) for (const check of message.checks || []) {

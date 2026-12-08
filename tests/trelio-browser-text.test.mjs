@@ -271,43 +271,21 @@ test('Drive move folder control only accepts an exact folder and the signed pick
   }
 });
 
-test('Drive Trash exposes the button only for one selected row with the requested ID', () => {
-  const expectedPageUrl = 'https://drive.google.com/drive/search?q=Same';
-  const driveTrashFileId = 'synthetic_trash_file_123';
-  const args = { expectedPageUrl, driveTrashFileId, includeControls: true };
+test('a selected control requires an exact page and bounded public markers', () => {
+  const expectedPageUrl = 'https://example.test/items';
+  const requiredSelection = { role: 'row', attribute: 'data-record-key', value: 'sample-1' };
+  const controlMatch = { role: 'button', labels: ['Archiver', 'Archive'], requiredSelection };
+  const args = { expectedPageUrl, controlMatch };
   assert.equal(validVisualArguments('read-text', args), true);
-  assert.equal(validVisualArguments('read-text', { ...args, controlQuery: 'Remove' }), false);
-  assert.equal(validVisualArguments('read-text', { ...args, driveTrashFileId: 'not/a/file' }), false);
-
-  let handler;
-  const element = attrs => ({ parentElement: null, closest: () => null, matches: () => false,
-    getAttribute: name => attrs[name] ?? null, getClientRects: () => [{}],
-    getBoundingClientRect: () => ({ left: 10, top: 10, right: 110, bottom: 30, width: 100, height: 20 }),
-    contains(target) { return this === target; } });
-  const wanted = element({ 'data-id': driveTrashFileId, 'aria-label': 'Same' });
-  const other = element({ 'data-id': 'synthetic_other_file_123', 'aria-label': 'Same' });
-  const button = element({ 'aria-label': 'Отправить в корзину Delete' });
-  const remove = element({ 'aria-label': 'Remove' });
-  let selected = [wanted], buttons = [button], hit = button;
-  const context = vm.createContext({ URL, URLSearchParams, TextEncoder,
-    location: new URL(expectedPageUrl), getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
-    chrome: { runtime: { id: 'synthetic-extension', onMessage: { addListener(value) { handler = value; } } } },
-    document: { body: {}, elementFromPoint: () => hit, querySelectorAll: selector =>
-      selector === '[role="row"][aria-selected="true"]' ? selected : selector === 'button,[role="button"]' ? buttons : [] },
-  });
-  vm.runInContext(buildTextObserverScript(false, true), context);
-  const read = () => { let response;
-    handler({ kind: 'read_rendered_text', driveTrashFileId, includeControls: true }, { id: 'synthetic-extension' }, result => { response = result; });
-    return response.controls.length;
-  };
-  assert.equal(read(), 1);
-  selected = [other];
-  assert.equal(read(), 0);
-  selected = [other, wanted];
-  assert.equal(read(), 0);
-  selected = [wanted];
-  buttons = [remove]; hit = remove;
-  assert.equal(read(), 0);
+  assert.equal(validVisualArguments('read-text', { controlMatch }), false);
+  assert.equal(validVisualArguments('read-text', { ...args, controlQuery: 'Archive' }), false);
+  assert.equal(validVisualArguments('read-text', { ...args, controlMatch: { role: 'button', id: 'archive', requiredSelection } }), true);
+  assert.equal(validVisualArguments('read-text', { ...args, controlMatch: { ...controlMatch, labels: [' '] } }), false);
+  for (const change of [{ role: 'textbox' }, { attribute: 'value' }, { value: 'another/item' }, { selector: 'tr' }]) {
+    assert.equal(validVisualArguments('read-text', { ...args, controlMatch: {
+      ...controlMatch, requiredSelection: { ...requiredSelection, ...change },
+    } }), false);
+  }
 });
 
 test('native exact page controls survive safe reads and refuse a same-document route change', {
@@ -336,6 +314,29 @@ test('native exact page controls survive safe reads and refuse a same-document r
     if (request.url === '/switch') { response.end(switchRoute ? 'yes' : 'no'); return; }
     if (request.url === '/changed') { reportChanged(); response.end('ok'); return; }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (request.url === '/selection') {
+      response.end(`<!doctype html><title>Selections</title>
+        <div role="grid">
+          <div role="row" id="first" data-record-key="sample-1" aria-selected="true">Same title</div>
+          <div role="row" id="second" data-record-key="sample-2" aria-selected="false">Same title</div>
+        </div>
+        <button onclick="selectRows(false,true)">Other row</button>
+        <button onclick="selectRows(true,true)">Both rows</button>
+        <button onclick="selectRows(true,false)">First row</button>
+        <button aria-label="Archiver" onclick="show('Archived first')">Archive</button>
+        <button aria-label="Archiver tout" onclick="show('Wrong action')">Archive all</button>
+        <button aria-label="Archiver après survol" onmouseenter="selectRows(false,true);show('Hover changed selection')"
+          onclick="show('Unexpected click')">Archive on hover test</button>
+        <p id="evidence"></p>
+        <script>
+          function selectRows(first, second) {
+            document.getElementById('first').setAttribute('aria-selected', String(first));
+            document.getElementById('second').setAttribute('aria-selected', String(second));
+          }
+          function show(message) { document.getElementById('evidence').textContent = message; }
+        </script>`);
+      return;
+    }
     response.end(`<!doctype html><title>Results</title><button onclick="this.textContent='Unexpected click'">Resolve result</button>
       <table role="grid" aria-rowcount="1"><tr aria-rowindex="1"><td>Result one</td></tr></table>
       <script>history.replaceState(null, '', '/results?q=caller%20secret-fixture');
@@ -371,6 +372,42 @@ test('native exact page controls survive safe reads and refuse a same-document r
   const after = await browser.call('read-text', { expectedPageUrl: origin + '/results?q=different' });
   assert.equal(after.pageVerified, true);
   assert.doesNotMatch(after.text, /Unexpected click/u);
+
+  const selectionUrl = origin + '/selection';
+  assert.equal((await browser.call('navigate', { url: selectionUrl })).state, 'ready');
+  const observeArchive = async (labels = ['archiver', 'Archive']) => {
+    const observed = await browser.call('read-text', { expectedPageUrl: selectionUrl, controlMatch: {
+      role: 'button', labels, requiredSelection: { role: 'row', attribute: 'data-record-key', value: 'sample-1' },
+    } });
+    assert.equal(observed.state, 'ready', observed.reason);
+    assert.equal(observed.pageVerified, true);
+    assert.doesNotMatch(JSON.stringify(observed), /sample-[12]|data-record-key|Same title/u);
+    return observed;
+  };
+  const clickControl = async (observed, label) => {
+    const item = observed.controls.find(control => control.label === label);
+    assert.ok(item, label);
+    return browser.call('click', { frameId: observed.frameId, x: item.x, y: item.y });
+  };
+  const chooseRow = async label => {
+    const current = await browser.call('read-text', { expectedPageUrl: selectionUrl });
+    assert.equal((await clickControl(current, label)).state, 'ready');
+  };
+  const archive = await observeArchive();
+  assert.deepEqual(archive.controls.map(control => control.label), ['Archiver']);
+  const archived = await clickControl(archive, 'Archiver');
+  assert.equal(archived.state, 'ready', archived.reason);
+  assert.match(archived.text, /Archived first/u);
+  await chooseRow('Other row');
+  assert.deepEqual((await observeArchive()).controls, []);
+  await chooseRow('Both rows');
+  assert.deepEqual((await observeArchive()).controls, []);
+  await chooseRow('First row');
+  const hover = await observeArchive(['Archiver après survol']);
+  assert.equal((await clickControl(hover, 'Archiver après survol')).reason, 'stale_frame');
+  const observedHover = await browser.call('read-text', { expectedPageUrl: selectionUrl });
+  assert.match(observedHover.text, /Hover changed selection/u);
+  assert.doesNotMatch(observedHover.text, /Unexpected click/u);
 });
 
 test('native public list follows committed redirects and preserves result order below the fold', {

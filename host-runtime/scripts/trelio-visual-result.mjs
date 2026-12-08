@@ -467,7 +467,7 @@ fields['download-attachment'].push('sheetPdfExport');
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
-fields['read-text'].push('readGoogleSlideMap', 'driveTrashFileId');
+fields['read-text'].push('readGoogleSlideMap');
 fields['read-text'].push('controlMatch');
 fields['download-attachment'].push('internalOfficeExport');
 fields['download-attachment'].push('internalDriveRead');
@@ -488,15 +488,13 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && !Object.hasOwn(args, 'expectedButtonLabel'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'controlMatch') || validVisualControlMatch(args.controlMatch)
+      && (!args.controlMatch.requiredSelection || Object.hasOwn(args, 'expectedPageUrl'))
       && Object.keys(args).every(key => ['controlMatch', 'expectedPageUrl'].includes(key)))
     && (!Object.hasOwn(args, 'driveFolderChoice') || exact(args.driveFolderChoice, ['folderId', 'action'])
       && typeof args.driveFolderChoice.folderId === 'string' && /^[A-Za-z0-9_-]{12,180}$/u.test(args.driveFolderChoice.folderId)
       && ['select', 'move'].includes(args.driveFolderChoice.action)
       && args.embeddedControlPath === '/picker/minpick/main' && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
-    && (!Object.hasOwn(args, 'driveTrashFileId') || typeof args.driveTrashFileId === 'string'
-      && /^[A-Za-z0-9_-]{12,180}$/u.test(args.driveTrashFileId) && Object.hasOwn(args, 'expectedPageUrl')
-      && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'readGoogleSlideMap') || args.readGoogleSlideMap === true
       && Object.keys(args).every(key => ['readGoogleSlideMap', 'offset'].includes(key))
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000))
