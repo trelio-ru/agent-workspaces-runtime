@@ -2318,6 +2318,9 @@ Public search uses the [signed browser recovery contract](docs/visual-browser.md
 Return control in the same tab only for the exact query after the work guards
 are restored. Report CAPTCHA from fresh visible evidence, never from HTTP or
 manual state alone. Preserve the protected sign-in flow and request pacing.
+Общая подсказка о многошаговой CAPTCHA приходит в инструкциях локального и
+desktop MCP. Проверяй её доставку для обычного браузера и навыков через
+[контракт](docs/visual-browser.md#standalone-browser).
 
 ## Git workflow
 

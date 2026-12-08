@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
-import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
+import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, createKimiMcpHandler, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
   RemoteMcpHostError, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
 import { createMacosBridgeKeychainPreparation, MacosKeychainHelperError, TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
@@ -295,6 +295,26 @@ test("Codex recovers one exact ordinary write with native admission and never re
   assert.deepEqual(observations[0].input, write);
   assert.equal(observations[0].toolName, "mcp__trelio__" + name);
   assert.equal(observations[0].metadata, metadata);
+});
+
+test("local and desktop MCP routes explain how to finish a multi-stage CAPTCHA", async () => {
+  const connection = { instructions: () => "Server approval rules" };
+  const options = { connect: () => connection };
+  const routes = [
+    ["local", handleLocalMcpMessage],
+    ["Codex remote", createCodexMcpHandler(options)],
+    ["Codex unified", createCodexUnifiedMcpHandler(options)],
+    ["desktop OAuth", createDesktopOAuthMcpHandler("generic", options)],
+    ["Kimi Work", createKimiMcpHandler({ connection })],
+    ["MultiTool", createKimiMcpHandler({ connection, multiTool: true })],
+  ];
+  for (const [name, handle] of routes) {
+    const { result } = await handle(frame("initialize"), { clientInfo });
+    const instructions = result.instructions;
+    assert.equal(instructions.match(/Approved CAPTCHA:/gu)?.length, 1, name);
+    assert.match(instructions, /reread each step, screenshot puzzles/u, name);
+    assert.match(instructions, /complete in-tab, verify original result/u, name);
+  }
 });
 
 test("unified Codex keeps per-call admission, local continuations and independent App routes", async () => {

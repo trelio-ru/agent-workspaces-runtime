@@ -390,6 +390,12 @@ const AGENT_SKILL_PACKAGE_FORMAT = "trelio-agent-skill-package/v1";
 const AGENT_SKILL_ENCRYPTED_PACKAGE_FORMAT = "trelio-company-encrypted-skill-package/v1";
 const AGENT_SKILL_PACKAGE_MIME_TYPE = "application/vnd.trelio.agent-skill-package+json";
 
+// Browser mode and provider markup vary. The agent follows the site's visible
+// steps through the existing controls and checks the original operation.
+// Keep this guidance in the host-owned layer so generated server instructions
+// and signed provider packages do not need separate copies.
+const CAPTCHA_CONTINUATION_INSTRUCTIONS = "Approved CAPTCHA: reread each step, screenshot puzzles, complete in-tab, verify original result.";
+
 /**
  * MCP `initialize.instructions` is the always-on routing layer for this plugin.
  *
@@ -411,6 +417,7 @@ export const AGENT_SKILL_ROUTING_INSTRUCTIONS = [
   // Web lookup runs in the client, so only the agent sees whether the result
   // contains the needed page. Publish the fallback before it chooses a tool.
   "If web lookup can't read a needed public page or returns only snippets, open the same URL with use_trelio_browser when available and permitted by skill routing.",
+  CAPTCHA_CONTINUATION_INSTRUCTIONS,
   "Explicit development/debug/audit/release in the named canonical repo permits maintainer tools and bounded read-only probes. Checkout alone is insufficient. Preserve scope/ACL, protected secret delivery, no logging, output bounds and external mutation authority. Ordinary company work uses the catalog. See the selected skill and external-services.md.",
   "Default to Russian unless the user chose another language. State blockers and next steps. Preserve exact quotes and links, label translations, and keep commands, fields, tool names and error codes untranslated.",
 ].join("\n\n");
@@ -9569,7 +9576,8 @@ export const createKimiMcpHandler = ({
     try {
       if (message.method === "initialize") return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
         serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
-        capabilities: { tools: { listChanged: true } }, instructions: instructions + connection.instructions() });
+        capabilities: { tools: { listChanged: true } },
+        instructions: [instructions + connection.instructions(), CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n") });
       if (message.method === "ping") return reply({});
       if (message.method === "tools/list") {
         try { return reply({ tools: [...stableTools, ...(await nativeCatalogue(signal)).map(publicTool)] }); }
@@ -10142,7 +10150,7 @@ const codexInstructions = (upstream, unified) => {
     + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "")
       .replace(/Trelio runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
       .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "");
-  if (!unified) return instructions;
+  if (!unified) return [instructions, CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n");
 
   // Backend versions already in production may still point to the bundled
   // reference. Substitute its current workflow on this transport only.
@@ -10202,7 +10210,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const authFailure = error => [authRequired, "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(error?.code);
   const instructions = upstream => {
     if (isCodex) return codexInstructions(upstream, unified);
-    const remoteInstructions = upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "");
+    const remoteInstructions = [upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, ""),
+      CAPTCHA_CONTINUATION_INSTRUCTIONS].filter(Boolean).join("\n\n");
     const login = "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. ";
     if (!isGeneric) return login + remoteInstructions;
     return login + "This client uses ordinary company policy without a verified model. "
