@@ -1800,6 +1800,70 @@ test('native Chromium derives PNG thumbnails from one attachment click and retai
   }
 });
 
+test('native Chromium rasterizes a downloaded SVG offscreen without exposing the source or fetching its links', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-svg-')));
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90">'
+    + '<rect width="160" height="90" fill="white"/><path d="M16 20h128m-128 24h128m-128 24h128" stroke="black" stroke-width="0.2"/>'
+    + '<a href="https://example.invalid/embedded-hyperlink"><rect x="16" y="78" width="8" height="6" fill="navy"/></a></svg>');
+  const requests = [];
+  let origin;
+  const server = http.createServer((request, response) => {
+    if (request.url === '/fixture' || request.url === '/external') {
+      requests.push(request.url);
+      const source = request.url === '/fixture' ? svg : Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90">'
+        + `<image width="160" height="90" href="${origin}/must-not-fetch"/></svg>`);
+      response.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Content-Length': source.length,
+        'Content-Disposition': 'attachment; filename="original.svg"' });
+      response.end(source);
+      return;
+    }
+    if (request.url !== '/') { requests.push(request.url); response.writeHead(404).end(); return; }
+    response.writeHead(200, { 'Content-Type': 'text/html' });
+    response.end('<!doctype html><link rel="icon" href="data:,"><h1>SVG fixture</h1>'
+      + '<a href="/fixture">Self-contained SVG</a><br><a href="/external">External image SVG</a>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    origin = `http://127.0.0.1:${server.address().port}`;
+    const root = fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url));
+    browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ root, install: false }),
+      store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} }, origins: [origin],
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), attachmentDownloads: true,
+      attachmentFilePolicy: { origins: [] }, observationMode: 'text', semanticControls: true, presentation: 'hidden',
+      lease: { deadlineAt: Date.now() + 105_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    const opened = await browser.call('navigate', { url: origin });
+    assert.equal(opened.state, 'ready', opened.reason);
+    const get = async label => {
+      const frame = await browser.call('read-text', { includeControls: true });
+      assert.equal(frame.state, 'ready', frame.reason);
+      assert.match(frame.text, /SVG fixture/u);
+      const control = frame.controls.find(control => control.label === label);
+      assert.ok(control);
+      return browser.call('download-attachment', { frameId: frame.frameId, x: control.x, y: control.y, svgThumbnail: 1600 });
+    };
+    const receipt = await get('Self-contained SVG');
+    assert.equal(receipt.state, 'ready', receipt.reason);
+    assert.equal(receipt.kind, 'trelio.browser-png-file/v1');
+    assert.equal(receipt.sourceSha256, createHash('sha256').update(svg).digest('hex'));
+    assert.deepEqual([receipt.width, receipt.height], [1600, 900]);
+    const file = await fs.readFile(receipt.filePath);
+    assert.deepEqual([file.readUInt32BE(16), file.readUInt32BE(20)], [1600, 900]);
+    assert.equal(receipt.sha256, createHash('sha256').update(file).digest('hex'));
+    assert.equal((await get('External image SVG')).reason, 'attachment_unsupported');
+    assert.deepEqual(requests, ['/fixture', '/external']);
+    assert.deepEqual(await fs.readdir(path.join(directory, 'attachments')), [path.basename(receipt.filePath)]);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
 test('explicit incoming attachment uses browser transport, preserves the chat and delivers only verified local bytes', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 150_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-attachment-')));
   const pdf = Buffer.from('%PDF-1.7\nSYNTHETIC_ATTACHMENT_NOT_MCP_TEXT\n%%EOF\n'), text = Buffer.from('Synthetic incoming document\n');

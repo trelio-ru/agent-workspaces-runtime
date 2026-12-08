@@ -2,7 +2,7 @@ import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabB
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
+import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 import { visualAttachmentRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, pngCodec, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, pngCodec, svgWire, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -46,8 +46,11 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     },
     chrome: {
       ...(drivePickerProbe ? { scripting: { executeScript: drivePickerProbe } } : {}),
-      ...(drivePickerProbe || pngCodec ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
-      runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } } },
+      ...(drivePickerProbe || pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
+      ...(svgWire ? { offscreen: { createDocument: svgWire.open, closeDocument: svgWire.close } } : {}),
+      runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } },
+        ...(svgWire ? { getURL: name => 'chrome-extension://fixture/' + name,
+          sendMessage: message => svgWire.send(JSON.parse(JSON.stringify(message)), runtimeMessage) } : {}) },
       contentSettings: { notifications: {
         async set(value) { policy.push(JSON.parse(JSON.stringify(value))); if (policyFailure === 'write') throw Error('PRIVATE_NOTIFICATION_ERROR'); },
         async get() { return { setting: policyFailure === 'read' ? 'ask' : 'block' }; },
@@ -174,7 +177,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
-    attachmentDownloads: Boolean(drivePickerProbe || pngCodec),
+    attachmentDownloads: Boolean(drivePickerProbe || pngCodec || svgWire),
     assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -312,6 +315,131 @@ test('a private PNG derivative fits the original raster without touching its bro
   const standalone = await dialogWorker({ pngCodec, standaloneBrowser: true });
   assert.deepEqual(await standalone.dispatch('fit-png-image', fit(960, 540, 200)), { state: 'error', reason: 'attachment_unsupported' });
   assert.equal(decoded, 4);
+});
+
+test('a private SVG render accepts one same-extension result and closes only its own offscreen page', async () => {
+  const lifecycle = [];
+  const verified = { state: 'ready', width: 1600, height: 900, file: { mimeType: 'image/png', dataBase64: 'cG5n' } };
+  const source = { dataBase64: 'PHN2Zy8+', maxEdge: 1600 };
+  const expectedSender = { id: 'fixture', url: 'chrome-extension://fixture/svg-rasterizer.html' };
+  let outcome = verified, openFails = false;
+  const svgWire = {
+    async open(options) {
+      lifecycle.push('open');
+      assert.equal(options.url, 'svg-rasterizer.html');
+      assert.deepEqual(Array.from(options.reasons), ['BLOBS']);
+      if (openFails) throw Error('unowned existing document');
+    },
+    async close() { lifecycle.push('close'); },
+    async send(message, receive) {
+      lifecycle.push('send');
+      assert.equal(message.kind, 'trelio-svg-rasterizer-request');
+      assert.equal(message.dataBase64, source.dataBase64);
+      assert.equal(message.maxEdge, source.maxEdge);
+      const { requestId } = message;
+      const result = { kind: 'trelio-svg-rasterizer-result', requestId, result: outcome };
+      const acknowledge = value => lifecycle.push(value ? 'result' : 'error');
+      receive(result, { ...expectedSender, url: 'https://example.test/svg-rasterizer.html' }, acknowledge);
+      receive(result, { ...expectedSender, id: 'wrong-extension' }, acknowledge);
+      receive(result, { ...expectedSender, tab: { id: 1 } }, acknowledge);
+      receive({ ...result, requestId: randomUUID() }, expectedSender, acknowledge);
+      receive(result, expectedSender, acknowledge);
+      receive(result, expectedSender, acknowledge);
+      return true;
+    },
+  };
+  const worker = await dialogWorker({ svgWire });
+  const browserCommands = worker.nativeCommands.length;
+  assert.deepEqual(await worker.dispatch('fit-svg-image', source), verified);
+  assert.deepEqual(lifecycle.splice(0), ['open', 'send', 'result', 'close']);
+  outcome = { state: 'error', reason: 'attachment_too_large' };
+  assert.deepEqual(await worker.dispatch('fit-svg-image', source), outcome);
+  assert.deepEqual(lifecycle.splice(0), ['open', 'send', 'result', 'close']);
+  openFails = true;
+  assert.deepEqual(await worker.dispatch('fit-svg-image', source), { state: 'error', reason: 'attachment_unsupported' });
+  assert.deepEqual(lifecycle.splice(0), ['open']);
+  assert.equal(worker.nativeCommands.length, browserCommands);
+  assert.deepEqual(await worker.dispatch('fit-svg-image', { ...source, url: 'https://example.test' }),
+    { state: 'error', reason: 'attachment_unsupported' });
+  assert.deepEqual(lifecycle, []);
+});
+
+test('the isolated SVG receiver checks XML and external dependencies before static image decode', async () => {
+  const namespaceURI = 'http://www.w3.org/2000/svg';
+  const root = { localName: 'svg', namespaceURI, attributes: [] };
+  const element = (localName, fields) => ({ localName,
+    attributes: Object.entries(fields).map(([name, value]) => ({ name, localName: name.split(':').at(-1), value })) });
+  const localSvg = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+  const embeds = [
+    element('image', { href: 'data:image/png;base64,ZW1iZWRkZWQ=' }),
+    element('use', { 'xlink:href': '#object' }),
+    element('a', { href: 'https://example.test/ordinary-link' }),
+    element('rect', { style: 'fill:url("#local-pattern")' }),
+  ];
+  async function render(svg, { child, namespace = namespaceURI, xmlError = false, tainted = false } = {}) {
+    let receive, decodes = 0, revoked = 0, parsed = 0, replies = 0;
+    const sent = new Promise(resolve => {
+      const context = {
+        Uint8Array, TextDecoder, Blob, atob, btoa,
+        chrome: { runtime: { id: 'fixture', getURL: name => 'chrome-extension://fixture/' + name,
+          onMessage: { addListener(listener) { receive = listener; } },
+          async sendMessage(message) { resolve(JSON.parse(JSON.stringify(message))); } } },
+        DOMParser: class { parseFromString(_value, contentType) {
+          assert.equal(contentType, 'image/svg+xml');
+          parsed++;
+          return { documentElement: { ...root, namespaceURI: namespace }, doctype: null,
+            getElementsByTagNameNS: () => xmlError ? [1] : [],
+            getElementsByTagName: () => child ? [root, child] : [root, ...embeds] };
+        } },
+        URL: { createObjectURL(blob) { assert.equal(blob.type, 'image/svg+xml'); return 'blob:closed'; },
+          revokeObjectURL(url) { assert.equal(url, 'blob:closed'); revoked++; } },
+        Image: class {
+          naturalWidth = 160;
+          naturalHeight = 90;
+          async decode() { assert.equal(this.src, 'blob:closed'); decodes++; }
+        },
+        OffscreenCanvas: class {
+          constructor(width, height) { assert.equal(width, 1600); assert.equal(height, 900); }
+          getContext() { return { drawImage() {} }; }
+          async convertToBlob() {
+            if (tainted) throw Error('arbitrary native security failure');
+            return new Blob(['png'], { type: 'image/png' });
+          }
+        },
+      };
+      vm.runInNewContext(`(${visualSvgOffscreenDocument.toString()})();`, context);
+      const message = { kind: 'trelio-svg-rasterizer-request', requestId: randomUUID(), deadlineAt: Date.now() + 1000,
+        maxEdge: 1600, dataBase64: Buffer.from(svg).toString('base64') };
+      const sender = { id: 'fixture', url: 'chrome-extension://fixture/worker.js' };
+      const respond = () => { replies++; };
+      receive(message, { ...sender, url: 'https://example.test/worker.js' }, respond);
+      receive(message, sender, respond);
+      receive(message, sender, respond);
+    });
+    const message = await sent;
+    assert.equal(message.kind, 'trelio-svg-rasterizer-result');
+    assert.equal(replies, 1);
+    return { result: message.result, decodes, revoked, parsed };
+  }
+  assert.deepEqual(await render(localSvg), {
+    result: { state: 'ready', width: 1600, height: 900, file: { mimeType: 'image/png', dataBase64: 'cG5n' } },
+    decodes: 1, revoked: 1, parsed: 1,
+  });
+  const refusal = { state: 'error', reason: 'attachment_unsupported' };
+  for (const options of [
+    { child: element('image', { href: 'https://example.test/pixel.png' }) },
+    { child: element('use', { 'xlink:href': 'other.svg#shape' }) },
+    { child: element('rect', { fill: 'url(https://example.test/pattern.svg#shape)' }) },
+    { child: { ...element('style', {}), textContent: '@\\69mport "other.css"' } },
+    { child: { ...element('style', {}), textContent: '.x { stroke:u\\72 l("other.svg") }' } },
+    { namespace: null }, { xmlError: true },
+  ]) {
+    assert.deepEqual(await render(localSvg, options), { result: refusal, decodes: 0, revoked: 0, parsed: 1 });
+  }
+  assert.deepEqual(await render('<!DOCTYPE svg SYSTEM "https://example.test/dtd">' + localSvg),
+    { result: refusal, decodes: 0, revoked: 0, parsed: 0 });
+  assert.deepEqual(await render(localSvg, { tainted: true }),
+    { result: refusal, decodes: 1, revoked: 1, parsed: 1 });
 });
 
 test('one managed worker spaces mixed navigation, clicks, Enter and submit with the same dispatch clock', async () => {

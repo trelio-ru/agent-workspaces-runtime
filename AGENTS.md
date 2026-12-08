@@ -70,6 +70,9 @@ publication tooling также остаются вне этого публичн
   Use the isolated Chromium decoder only after the original click and MIME
   checks. A separate local receipt binds the source and retained image by
   SHA-256 and confirms the output dimensions. See [incoming attachments](docs/visual-browser.md#входящие-вложения).
+  Signed `svgThumbnail` consumes an explicit original in a closed offscreen
+  extension image decoder. Keep SVG out of page DOM and retained files.
+  External render dependencies fail closed. Only the derived PNG is delivered.
 
 - After a protected fill, the shared form reader still returns redacted text
   and current controls from the same document. Keep pixels and rendered value

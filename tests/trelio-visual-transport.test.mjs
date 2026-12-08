@@ -523,6 +523,53 @@ test('PNG thumbnail crosses the typed handler as a closed JSON file receipt', as
   }
 });
 
+test('SVG thumbnail request uses the exact native file click and excludes other attachment modes', () => {
+  const operation = 'download-attachment';
+  const point = { frameId: randomUUID(), x: 0, y: 1 };
+  const args = { ...point, svgThumbnail: 256 };
+  for (const svgThumbnail of [1, 256, 2048]) {
+    assert.equal(validVisualArguments(operation, { ...point, svgThumbnail }), true);
+  }
+  for (const svgThumbnail of [0, -1, 1.5, 2049, '256', null, undefined]) {
+    assert.equal(validVisualArguments(operation, { ...point, svgThumbnail }), false);
+  }
+  for (const patch of [{ frameId: 'stale' }, { frameId: undefined }, { x: -1 }, { y: -1 }, { x: 0.5 }, { y: undefined }]) {
+    assert.equal(validVisualArguments(operation, { ...args, ...patch }), false);
+  }
+  for (const otherOperation of ['click', 'download-audio', 'screenshot']) {
+    assert.equal(validVisualArguments(otherOperation, args), false);
+  }
+  for (const mode of [{ pngThumbnail: 256 }, { inlineMimeType: 'text/csv' }, { temporaryMimeType: 'image/png' },
+    { internalOfficeExport: 'xlsx' }, { internalDriveRead: true }, { driveVersionDownload: true }, { sheetPdfExport: true }]) {
+    const [field] = Object.keys(mode);
+    assert.equal(validVisualArguments(operation, { ...point, ...mode }), true, field);
+    assert.equal(validVisualArguments(operation, { ...args, ...mode }), false, field);
+  }
+});
+
+test('SVG thumbnail result requires the exact longest edge with PNG replies still bounded by a maximum', () => {
+  const operation = 'download-attachment';
+  const point = { frameId: randomUUID(), x: 0, y: 1 };
+  const receipt = pngThumbnailReceipt();
+  for (const [width, height, svgThumbnail] of [[256, 128, 256], [128, 256, 256], [1, 1, 1], [128, 2048, 2048]]) {
+    const derivative = { ...receipt, width, height };
+    assert.equal(validateVisualCommandResult(derivative, operation, { ...point, svgThumbnail }), derivative);
+  }
+  for (const svgThumbnail of [255, 257, 2049, '256', undefined]) {
+    assert.throws(() => validateVisualCommandResult(receipt, operation, { ...point, svgThumbnail }), invalidVisualResult);
+  }
+  const args = { ...point, svgThumbnail: 256 };
+  assert.throws(() => validateVisualCommandResult(receipt, 'click', args), invalidVisualResult);
+  assert.throws(() => validateVisualCommandResult(pngFileReceipt(), operation, args), invalidVisualResult);
+  assert.equal(validateVisualCommandResult(receipt, operation, { ...point, pngThumbnail: 257 }), receipt);
+
+  const fixture = colorProfileFixture();
+  for (const reply of [visualStatus('error', 'attachment_unsupported', { sessionId: receipt.sessionId }),
+    visualStatus('ready', 'none', { sessionId: receipt.sessionId }), fixture.frame(fixture.plain)]) {
+    assert.equal(validateVisualCommandResult(reply, operation, args), reply);
+  }
+});
+
 function colorProfileFixture() {
   const chunk = (type, data) => {
     const bytes = Buffer.alloc(data.length + 12);

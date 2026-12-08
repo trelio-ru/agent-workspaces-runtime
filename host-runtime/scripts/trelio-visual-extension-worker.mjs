@@ -100,6 +100,158 @@ export function projectEmbeddedControlPoint(route, childPoint) {
   return { x, y, embedding };
 }
 
+/** Materialized only into the closed-CSP offscreen extension document. The
+ * parsed SVG never enters a live document. An image element loads only the
+ * local Blob in static image mode, then Chromium encodes its pixels as PNG.
+ */
+export function visualSvgOffscreenDocument() {
+  const maxBytes = 4 * 1024 * 1024;
+  const maxOutputBytes = 20 * 1024 * 1024;
+  const svgNamespace = 'http://www.w3.org/2000/svg';
+  const parserErrorNamespace = 'http://www.mozilla.org/newlayout/xml/parsererror.xml';
+  const workerUrl = chrome.runtime.getURL('worker.js');
+  const cssPresentationFields = new Set(['clip-path', 'color-profile', 'cursor', 'fill', 'filter', 'marker', 'marker-start',
+    'marker-mid', 'marker-end', 'mask', 'stroke', 'style']);
+  const embeddedImage = /^image\/(?:png|jpeg|gif|webp|avif|bmp|tiff|x-icon|svg\+xml)$/iu;
+  let used = false;
+
+  function checkDeadline(deadlineAt) {
+    if (!Number.isSafeInteger(deadlineAt) || Date.now() >= deadlineAt) throw Error('attachment_unsupported');
+  }
+  function forbidDoctype(xml) {
+    // XML permits a DTD only in its prolog. Skip comments and processing
+    // instructions there, without parsing or expanding a declaration.
+    let offset = 0;
+    for (;;) {
+      const start = xml.indexOf('<', offset);
+      if (start === -1) return;
+      if (xml.startsWith('<!DOCTYPE', start) || xml.startsWith('<?xml-stylesheet', start)) throw Error('attachment_unsupported');
+      const ending = xml.startsWith('<!--', start) ? '-->' : xml.startsWith('<?', start) ? '?>' : null;
+      if (!ending) return;
+      const end = xml.indexOf(ending, start + (ending === '-->' ? 4 : 2));
+      if (end === -1) return;
+      offset = end + ending.length;
+    }
+  }
+  function reviewResources(xml, limits, depth = 0) {
+    // Secure image mode and the extension CSP forbid live external requests.
+    // This review protects fidelity: a resource skipped by Chromium cannot
+    // silently become a successful, apparently complete derivative.
+    if (depth > 8 || (limits.remaining -= xml.length) < 0) throw Error('attachment_too_large');
+    forbidDoctype(xml);
+    const parsed = new DOMParser().parseFromString(xml, 'image/svg+xml');
+    if (parsed.doctype || parsed.documentElement?.localName !== 'svg' || parsed.documentElement.namespaceURI !== svgNamespace
+      || parsed.getElementsByTagNameNS(parserErrorNamespace, 'parsererror').length) throw Error('attachment_unsupported');
+    const reviewLink = (value, css = false) => {
+      const target = value.trim();
+      if (target.startsWith('#')) return;
+      const data = /^data:([^;,]+)([^,]*),/iu.exec(target);
+      if (!data) throw Error('attachment_unsupported');
+      const [, mime, parameters] = data;
+      if (!css && !embeddedImage.test(mime)) throw Error('attachment_unsupported');
+      if (mime.toLowerCase() !== 'image/svg+xml') return;
+      const payload = decodeURIComponent(target.slice(data[0].length));
+      const nestedSvg = /;base64$/iu.test(parameters)
+        ? new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(payload), char => char.charCodeAt(0))) : payload;
+      reviewResources(nestedSvg, limits, depth + 1);
+    };
+    const cssEscapes = /\\(?:([0-9A-Fa-f]{1,6})(?:\r\n|[\t\r\n\f ])?|([^\r\n\f]))/gu;
+    const reviewCss = css => {
+      const tokens = /\/\*[\s\S]*?\*\/|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|'[^'\\]*(?:\\[\s\S][^'\\]*)*'|(?:[\w@-]|\\(?:[0-9A-Fa-f]{1,6}(?:\r\n|[\t\r\n\f ])?|[^\r\n\f]))+/gu;
+      for (let token; (token = tokens.exec(css));) {
+        const [raw] = token;
+        if (raw.startsWith('/*') || raw.startsWith('"') || raw.startsWith("'")) continue;
+        const name = raw.replace(cssEscapes, (_, hex, char) => char ?? String.fromCodePoint(parseInt(hex, 16))).toLowerCase();
+        if (name === '@import') throw Error('attachment_unsupported');
+        if (name !== 'url' || css[tokens.lastIndex] !== '(') continue;
+        let start = tokens.lastIndex + 1;
+        while (/[\t\r\n\f ]/u.test(css[start] ?? '')) start++;
+        const quote = ['"', "'"].includes(css[start]) ? css[start++] : undefined;
+        const end = css.indexOf(quote ?? ')', start);
+        const value = css.slice(start, end);
+        // Refuse ambiguous CSS escapes inside resource arguments. Plain
+        // quoted data URIs may themselves contain parentheses.
+        if (end === -1 || /\\/u.test(value) || !quote && /["'(]/u.test(value)) throw Error('attachment_unsupported');
+        let close = end + Number(Boolean(quote));
+        while (/[\t\r\n\f ]/u.test(css[close] ?? '')) close++;
+        if (css[close] !== ')') throw Error('attachment_unsupported');
+        reviewLink(value, true);
+        tokens.lastIndex = close + 1;
+      }
+    };
+    for (const element of parsed.getElementsByTagName('*')) {
+      for (const attribute of element.attributes) {
+        if (attribute.localName === 'href' && element.localName !== 'a') reviewLink(attribute.value);
+        if (attribute.name === 'xml:base' && attribute.value.trim()) throw Error('attachment_unsupported');
+        if (cssPresentationFields.has(attribute.name)) reviewCss(attribute.value);
+      }
+      if (element.localName === 'style') reviewCss(element.textContent);
+    }
+  }
+  async function render({ dataBase64, maxEdge, deadlineAt }) {
+    checkDeadline(deadlineAt);
+    if (typeof dataBase64 !== 'string' || !Number.isInteger(maxEdge) || maxEdge < 1 || maxEdge > 2048) {
+      throw Error('attachment_unsupported');
+    }
+    if (dataBase64.length > Math.ceil(maxBytes / 3) * 4) throw Error('attachment_too_large');
+    const binary = atob(dataBase64);
+    if (binary.length > maxBytes) throw Error('attachment_too_large');
+    if (!binary.length || btoa(binary) !== dataBase64) throw Error('attachment_unsupported');
+    const bytes = new Uint8Array(binary.length);
+    let imageUrl;
+    try {
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const xml = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      // Base64 in the outer file can contain its own SVG. Keep recursive
+      // inspection bounded separately from the original's byte limit.
+      reviewResources(xml, { remaining: 2 * maxBytes });
+      imageUrl = URL.createObjectURL(new Blob([bytes], { type: 'image/svg+xml' }));
+    } finally { bytes.fill(0); }
+    try {
+      const image = new Image();
+      image.src = imageUrl;
+      await image.decode();
+      checkDeadline(deadlineAt);
+      const { naturalWidth, naturalHeight } = image;
+      if (!naturalWidth || !naturalHeight) throw Error('attachment_unsupported');
+      const scale = maxEdge / Math.max(naturalWidth, naturalHeight);
+      const width = Math.max(1, Math.round(naturalWidth * scale));
+      const height = Math.max(1, Math.round(naturalHeight * scale));
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext('2d');
+      if (!context) throw Error('attachment_unsupported');
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(image, 0, 0, width, height);
+      const png = await canvas.convertToBlob({ type: 'image/png' });
+      if (png.size > maxOutputBytes) throw Error('attachment_too_large');
+      if (png.type !== 'image/png' || !png.size) throw Error('attachment_unsupported');
+      const output = new Uint8Array(await png.arrayBuffer());
+      try {
+        checkDeadline(deadlineAt);
+        let encoded = '';
+        for (let i = 0; i < output.length; i += 49152) encoded += btoa(String.fromCharCode(...output.subarray(i, i + 49152)));
+        return { state: 'ready', file: { dataBase64: encoded, mimeType: 'image/png' }, width, height };
+      } finally { output.fill(0); }
+    } finally { URL.revokeObjectURL(imageUrl); }
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (used || sender.id !== chrome.runtime.id || sender.url !== workerUrl || sender.tab
+      || message?.kind !== 'trelio-svg-rasterizer-request' || typeof message.requestId !== 'string'
+      || !/^[0-9a-f-]{36}$/u.test(message.requestId)
+      || Object.keys(message).sort().join(',') !== 'dataBase64,deadlineAt,kind,maxEdge,requestId') return;
+    // Consume this document's only request before starting any decode. A
+    // separate result message lets the worker validate our sender URL as well.
+    used = true;
+    respond(true);
+    void render(message).catch(error => ({ state: 'error',
+      reason: error?.message === 'attachment_too_large' ? 'attachment_too_large' : 'attachment_unsupported' }))
+      .then(result => chrome.runtime.sendMessage({ kind: 'trelio-svg-rasterizer-result', requestId: message.requestId, result }))
+      .catch(() => {});
+  });
+}
+
 export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink, readablePageUrl, embeddedControl) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
@@ -107,6 +259,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     'secret-browser-observe', 'secret-browser-bind', 'secret-browser-native', 'secret-browser-release',
   ]);
   const internalDownloads = ['read-inline-attachment', 'read-office-attachment', 'read-drive-attachment', 'read-temporary-attachment'];
+  let pendingSvgRaster;
   function credentialFormRefusal() {
     if (config.standaloneBrowser) return Error('credential_form_visible');
     // Signed adapters use the old reason in their authentication workflows.
@@ -400,6 +553,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (url.protocol === 'https:' && allowed(details.url) && details.statusCode >= 400 && details.statusCode <= 599) httpFailures.set(details.tabId, { origin: url.origin, httpStatus: details.statusCode });
   }, { urls: config.matches, types: ['main_frame'] });
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.kind === 'trelio-svg-rasterizer-result') {
+      const job = pendingSvgRaster;
+      if (!job || job.settled || job.requestId !== message.requestId || sender.id !== chrome.runtime.id || sender.tab
+        || sender.url !== chrome.runtime.getURL('svg-rasterizer.html')) return;
+      job.settled = true;
+      job.resolve(message.result);
+      respond(true);
+      return;
+    }
     if (sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0) return;
     if (message?.kind === 'trelio_visual_bootstrap') {
       // Acknowledging the internal page only says this listener is running.
@@ -538,6 +700,60 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (error?.message === 'attachment_too_large') throw error;
       throw Error('attachment_unsupported');
     } finally { bitmap?.close(); }
+  }
+  async function fitSvgImage(args, signal) {
+    if (!config.attachmentDownloads || config.standaloneBrowser || pendingSvgRaster
+      || !args || Object.keys(args).sort().join(',') !== 'dataBase64,maxEdge'
+      || !Number.isInteger(args.maxEdge) || args.maxEdge < 1 || args.maxEdge > 2048
+      || typeof args.dataBase64 !== 'string') throw Error('attachment_unsupported');
+    const { dataBase64, maxEdge } = args;
+    if (dataBase64.length > Math.ceil(4 * 1024 * 1024 / 3) * 4) throw Error('attachment_too_large');
+    const deadlineAt = config.deadlineAt;
+    const check = () => {
+      signal?.throwIfAborted();
+      if (stopping) throw Error('session_closed');
+      if (Date.now() >= deadlineAt) throw Error('lease_expired');
+    };
+    check();
+    const job = { requestId: crypto.randomUUID(), settled: false };
+    const result = new Promise(resolve => { job.resolve = resolve; });
+    pendingSvgRaster = job;
+    let abort, timer;
+    const stopped = new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal?.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => reject(Error('lease_expired')), Math.max(1, deadlineAt - Date.now()));
+    });
+    const render = (async () => {
+      try {
+        // Chrome permits one offscreen document per extension. Own this
+        // document only after successful creation, and keep the job fenced
+        // until its cleanup even if the caller's timeout or cancel wins.
+        await chrome.offscreen.createDocument({ url: 'svg-rasterizer.html', reasons: ['BLOBS'],
+          justification: 'Rasterize a downloaded vector image in a private local document' });
+        try {
+          check();
+          const accepted = await Promise.race([stopped, chrome.runtime.sendMessage({
+            kind: 'trelio-svg-rasterizer-request', requestId: job.requestId, dataBase64, maxEdge, deadlineAt,
+          })]);
+          if (accepted !== true) throw Error('attachment_unsupported');
+          const rendered = await Promise.race([stopped, result]);
+          check();
+          if (rendered?.state !== 'ready') throw Error(rendered?.reason === 'attachment_too_large'
+            ? 'attachment_too_large' : 'attachment_unsupported');
+          return rendered;
+        } finally { await chrome.offscreen.closeDocument().catch(() => {}); }
+      } catch (error) {
+        check();
+        if (error?.message === 'attachment_too_large') throw error;
+        throw Error('attachment_unsupported');
+      } finally {
+        signal?.removeEventListener('abort', abort);
+        clearTimeout(timer);
+        pendingSvgRaster = undefined;
+      }
+    })();
+    return Promise.race([stopped, render]);
   }
   function nativeAttachmentUrl(raw, origin) {
     try {
@@ -1536,6 +1752,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // This private wire command works on an already acquired byte stream.
     // It does not open a document, resume a dialog or consume a frame token.
     if (op === 'fit-png-image') return fitPngImage(args, signal);
+    if (op === 'fit-svg-image') return fitSvgImage(args, signal);
     if (['heartbeat', 'close-windows', 'restore-session-auth', 'snapshot-session-auth', 'manual'].includes(op)
       || secretBrowserOperations.has(op)) {
       if (op !== 'secret-browser-release' && secretBrowserOperations.has(op) && pendingExecution && !pendingExecution.settled)
@@ -3041,7 +3258,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return;
       }
       if (typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
-      const download = (['download-attachment', 'download-audio', 'fit-png-image'].includes(message.operation) || internalDownloads.includes(message.operation))
+      const download = (['download-attachment', 'download-audio', 'fit-png-image', 'fit-svg-image'].includes(message.operation) || internalDownloads.includes(message.operation))
         ? new AbortController() : null;
       if (download) {
         if (downloads.has(message.id)) return;

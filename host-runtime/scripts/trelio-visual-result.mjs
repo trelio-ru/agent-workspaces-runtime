@@ -340,14 +340,16 @@ export function validateVisualCommandResult(value, operation, args) {
         || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(file.sha256))) fail();
     return value;
   }
-  const thumbnail = operation === 'download-attachment' && thumbnailEdge(args?.pngThumbnail);
+  const png = operation === 'download-attachment' && thumbnailEdge(args?.pngThumbnail);
+  const svg = operation === 'download-attachment' && thumbnailEdge(args?.svgThumbnail);
   if (value?.kind === BROWSER_PNG_DERIVATIVE_KIND) {
-    if (!thumbnail || Math.max(value.width, value.height) > args.pngThumbnail) fail();
+    const edge = Math.max(value.width, value.height);
+    if (png ? edge > args.pngThumbnail : !svg || edge !== args.svgThumbnail) fail();
     return validateVisualResult(value);
   }
   const inline = operation === 'download-attachment' && args?.inlineMimeType === 'text/csv';
   if (value?.kind !== INLINE_TEXT_KIND) {
-    if ((inline || thumbnail) && value?.kind === BROWSER_FILE_KIND) fail();
+    if ((inline || png || svg) && value?.kind === BROWSER_FILE_KIND) fail();
     return validateVisualResult(value);
   }
   if (!inline || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'mimeType', 'text'])
@@ -518,7 +520,7 @@ fields['read-text'].push('controlMatch');
 fields['download-attachment'].push('internalOfficeExport');
 fields['download-attachment'].push('internalDriveRead');
 fields['download-attachment'].push('temporaryMimeType');
-fields['download-attachment'].push('pngThumbnail');
+fields['download-attachment'].push('pngThumbnail', 'svgThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
@@ -568,7 +570,7 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
   && (!Object.hasOwn(args, 'temporaryMimeType') || validVisualFileMimeType(args.temporaryMimeType)
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && Object.keys(args).length === 4)
-  && (!Object.hasOwn(args, 'pngThumbnail') || thumbnailEdge(args.pngThumbnail)
+  && ['pngThumbnail', 'svgThumbnail'].every(key => !Object.hasOwn(args, key) || thumbnailEdge(args[key])
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && Object.keys(args).length === 4)
   && (!Object.hasOwn(args, 'internalOfficeExport') || ['docx', 'xlsx', 'pptx'].includes(args.internalOfficeExport)
