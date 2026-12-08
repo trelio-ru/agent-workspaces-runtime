@@ -32,7 +32,7 @@ import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHum
 import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserControllerEnabled, parseBrowserControllerArguments,
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
-import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
+import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, LEGACY_SKILL_ACCOUNT_PROFILES, NATIVE_SKILL_ACCOUNT_PROFILES, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
@@ -384,7 +384,7 @@ const USE_MACOS_KEYCHAIN = process.platform === "darwin"
 export const workspaceBridgeClientProfile = (environment = process.env) => {
   const value = environment.TRELIO_WORKSPACE_CLIENT_PROFILE;
   if (value === undefined) return null;
-  if (!["kimi-work", "multitool", "mimo-desktop", "minimax-code", "generic"].includes(value)) throw new Error("TRELIO_WORKSPACE_CLIENT_PROFILE_INVALID");
+  if (!NATIVE_SKILL_ACCOUNT_PROFILES.includes(value)) throw new Error("TRELIO_WORKSPACE_CLIENT_PROFILE_INVALID");
   return value;
 };
 const WORKSPACE_CLIENT_PROFILE = workspaceBridgeClientProfile();
@@ -418,6 +418,29 @@ const LEGACY_HOME_CONFIG_DIRECTORY = path.join(
   "trelio",
   "workspace-bridge",
 );
+// Device accounts belong to the OS user. The desktop profile still owns OAuth,
+// pairing, admission and local bridge state. The new catalogue is separate
+// from all older client catalogues so a rolled-back client cannot discover
+// an imported UUID while addressing the wrong encrypted store.
+const skillProfileDirectory = profile => resolveWorkspaceBridgeConfigDirectory({
+  environment: { ...process.env, TRELIO_WORKSPACE_CLIENT_PROFILE: profile === "base" ? undefined : profile },
+});
+const PERSONAL_SKILL_STORAGE = {
+  directory: path.join(skillProfileDirectory("base"), "personal-skills"),
+  clientCatalogues: LEGACY_SKILL_ACCOUNT_PROFILES.map(profile => ({ profile, directory: skillProfileDirectory(profile) })),
+};
+
+/** Only a selected human account's host-owned locator changes this directory.
+ * Migrated accounts keep their existing ciphertext, OS key and active worker
+ * at the original address. New personal accounts use the ordinary device root.
+ * Guest, managed-assistant and standalone sessions retain their own paths. */
+export const resolveSkillVisualStorageDirectory = (environment = process.env) => {
+  const profile = environment.TRELIO_SKILL_VISUAL_STORAGE_PROFILE;
+  if (profile === undefined) return resolveWorkspaceBridgeConfigDirectory();
+  if (!LEGACY_SKILL_ACCOUNT_PROFILES.includes(profile)) throw new Error("VISUAL_IDENTITY_INVALID");
+  return skillProfileDirectory(profile);
+};
+
 const CONFIG_DIRECTORY = resolveWorkspaceBridgeConfigDirectory();
 const multiToolSkillReceiptDirectory = () => path.join(resolveWorkspaceBridgeConfigDirectory({
   environment: { ...process.env, TRELIO_WORKSPACE_CLIENT_PROFILE: "multitool" },
@@ -9884,6 +9907,7 @@ export const buildAgentSkillRuntimeEnvironment = ({
     TRELIO_SKILL_CONNECTION_CONFIG_JSON: _staleConnectionConfig,
     TRELIO_SKILL_RUNTIME_SESSION_ID: _staleSkillSession,
     TRELIO_SKILL_BROWSER_CHAT_OWNER: _staleBrowserChatOwner,
+    TRELIO_SKILL_VISUAL_STORAGE_PROFILE: _staleVisualStorageProfile,
     TRELIO_BROWSER_CONTROLLER_ENABLED: _staleBrowserController,
     TRELIO_BROWSER_CONTROLLER_ORIGIN: _staleBrowserControllerOrigin,
     TRELIO_BROWSER_SESSION_MODULE_URL: _staleBrowserSessionModuleUrl,
@@ -9977,13 +10001,15 @@ export const buildAgentSkillRuntimeEnvironment = ({
     normalizedGrantedEnvironment[key] = value;
   }
 
+  const selectedAccount = artifact.parsedPackage?.capabilities?.includes(ACCOUNT_CAPABILITY) && executionContext.account;
+  const { storageProfile, ...providerAccount } = selectedAccount || {};
   return {
     ...cleanEnvironment,
     // This binding comes only from the host catalogue after company selection.
     // The provider reference is value-free storage metadata, never a credential
     // or a replacement for the live company/member/connection identity below.
-    ...(artifact.parsedPackage?.capabilities?.includes(ACCOUNT_CAPABILITY) && executionContext.account
-      ? { TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify(executionContext.account) } : {}),
+    ...(selectedAccount ? { TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify(providerAccount) } : {}),
+    ...(storageProfile ? { TRELIO_SKILL_VISUAL_STORAGE_PROFILE: storageProfile } : {}),
     TRELIO_SKILL_ID: artifact.skillId,
     TRELIO_SKILL_RUNTIME_VERSION: artifact.runtimeVersion,
     TRELIO_SKILL_RUNTIME_ROOT: runtimeDirectory,
@@ -10066,7 +10092,9 @@ export const runMaterializedAgentSkill = async options => {
   if (!resource) return runMaterializedAgentSkillUnqueued(options, clock);
   const profile = currentWorkspaceExecutionProfile();
   if (profile && typeof profile.resolveSkillCatalogueDirectory !== 'function') denyWorkspaceExecutionProfile();
-  const root = profile ? await profile.resolveSkillCatalogueDirectory(CONFIG_DIRECTORY) : CONFIG_DIRECTORY;
+  const root = profile ? await profile.resolveSkillCatalogueDirectory(CONFIG_DIRECTORY)
+    : options.artifact.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
+      ? PERSONAL_SKILL_STORAGE.directory : CONFIG_DIRECTORY;
   const context = options.executionContext;
   const scope = resource.scope === 'device' ? ['device'] : context.account?.id
     ? ['account', context.account.id] : ['legacy', context.companyId, context.localIdentity?.memberId, context.localIdentity?.connectionId];
@@ -11462,7 +11490,7 @@ const supportsSkillVisualGuestProfile = artifact => {
 };
 
 export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, executionContext,
-  runtimeArguments, catalogueDirectory = CONFIG_DIRECTORY, existingInventoryOnly = false,
+  runtimeArguments, catalogueDirectory, existingInventoryOnly = false,
   discover = discoverSkillAccounts, output = value => process.stdout.write(`${JSON.stringify(value)}\n`) }) => {
   // Admission/signature checks belong to skillCommand above. This local syntax
   // pass must precede account I/O: even an empty legacy import writes a durable
@@ -11518,11 +11546,11 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   const scope = accountScope({ origin, skillId: artifact.skillId, companyId: executionContext.companyId,
     memberId: executionContext.localIdentity?.memberId,
     connectionId: executionContext.localIdentity?.connectionId ?? null });
-  if (assistant) {
-    if (typeof profile.resolveSkillCatalogueDirectory !== "function") denyWorkspaceExecutionProfile();
-    catalogueDirectory = await profile.resolveSkillCatalogueDirectory(catalogueDirectory);
-  }
-  const catalogue = createAccountCatalogue({ directory: catalogueDirectory, scope,
+  if (assistant && typeof profile.resolveSkillCatalogueDirectory !== "function") denyWorkspaceExecutionProfile();
+  const storage = assistant
+    ? { directory: await profile.resolveSkillCatalogueDirectory(catalogueDirectory ?? CONFIG_DIRECTORY) }
+    : catalogueDirectory === undefined ? PERSONAL_SKILL_STORAGE : { directory: catalogueDirectory };
+  const catalogue = createAccountCatalogue({ ...storage, scope,
     boundMutationsOnly: assistant && profile.interactiveLocal===true, io: {
     ensureDirectory: ensurePrivateDirectory, read: readPrivateJsonFile, write: writePrivateJsonFile,
     checkDirectory: directory => assertPrivatePathKind(directory, "directory"),
@@ -11592,12 +11620,11 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
  * interactive OS user's account state. */
 export const observeSkillAccount = async (identity) => {
   const profile = currentWorkspaceExecutionProfile();
-  let directory = CONFIG_DIRECTORY;
-  if (profile) {
-    if (typeof profile.resolveSkillCatalogueDirectory !== 'function') return { state: 'not_checked' };
-    directory = await profile.resolveSkillCatalogueDirectory(directory);
-  }
-  return createAccountCatalogue({ directory, scope: accountScope(identity), io: {
+  if (profile && typeof profile.resolveSkillCatalogueDirectory !== 'function') return { state: 'not_checked' };
+  const catalogue = profile
+    ? { directory: await profile.resolveSkillCatalogueDirectory(CONFIG_DIRECTORY) }
+    : PERSONAL_SKILL_STORAGE;
+  return createAccountCatalogue({ ...catalogue, scope: accountScope(identity), io: {
     checkDirectory: value => assertPrivatePathKind(value, 'directory'), read: readPrivateJsonFile,
   } }).observe();
 };

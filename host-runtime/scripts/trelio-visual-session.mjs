@@ -8,13 +8,13 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { resolveWorkspaceBridgeConfigDirectory, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
+import { resolveWorkspaceBridgeConfigDirectory, resolveSkillVisualStorageDirectory, workspaceBridgeClientProfile, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
 import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
 import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
   normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
-import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, browserExecutionDirectory, withBrowserAccountState } from './trelio-browser-session.mjs';
+import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { nodeChildEnvironment } from './trelio-local-path.mjs';
 import { withMirrorRetentionLock } from './trelio-mirror-retention.mjs';
@@ -126,6 +126,14 @@ export function visualSessionBinding(env = process.env) {
   let lease;
   try { lease = readBrowserSessionBinding({ environment: env, expectedSessionClass: 'protected-snapshot' }); }
   catch { throw new Error('VISUAL_IDENTITY_INVALID'); }
+  const currentProfile = workspaceBridgeClientProfile() ?? 'base';
+  const storageProfile = env.TRELIO_SKILL_VISUAL_STORAGE_PROFILE;
+  // A hook-free client used to get a separate implicit live browser from its
+  // separate root. Preserve that isolation when using another client's vault.
+  // An observed chat owner always wins and the original client's old lease
+  // remains reachable through its unchanged implicit address.
+  const executionOwner = browserExecutionOwner(env) || (account && storageProfile && currentProfile !== storageProfile
+    ? hash(['visual-client/v1', currentProfile]) : null);
   const binding = {
     origin: new URL(env.TRELIO_ORIGIN || 'https://trelio.ru').origin,
     skillId: env.TRELIO_SKILL_ID,
@@ -134,7 +142,7 @@ export function visualSessionBinding(env = process.env) {
     memberId: env.TRELIO_SKILL_MEMBER_ID,
     // Account storage remains reusable; a live browser and its close/input
     // authority belong to one observed execution owner only.
-    ...(browserExecutionOwner(env) ? { executionOwner: browserExecutionOwner(env) } : {}),
+    ...(executionOwner ? { executionOwner } : {}),
   };
   if ((guestProfile ? account !== null : !uuid.test(binding.accountId))
     || !uuid.test(binding.companyId) || !uuid.test(binding.memberId)
@@ -713,9 +721,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (fixture && !policy.fixtureOnly) throw new Error('VISUAL_IDENTITY_INVALID');
   // Native tests use an isolated directory and synthetic localhost. An Avito
   // invocation cannot enable fixture controls or select an arbitrary root.
-  const configDirectory = fixture?.directory || resolveWorkspaceBridgeConfigDirectory();
+  const configDirectory = fixture?.directory || (binding.accountId
+    ? resolveSkillVisualStorageDirectory(env) : resolveWorkspaceBridgeConfigDirectory());
   const accountDirectory = path.join(configDirectory, 'visual-browser', binding.scope);
-  const directory = standaloneScope ? accountDirectory : browserExecutionDirectory(accountDirectory, env);
+  const directory = binding.executionOwner
+    ? path.join(accountDirectory, 'sessions', binding.executionOwner) : accountDirectory;
   signal?.throwIfAborted();
   let startupStage = 'owner_prepare';
   try {

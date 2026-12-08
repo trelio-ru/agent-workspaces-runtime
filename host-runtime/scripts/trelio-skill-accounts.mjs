@@ -10,6 +10,10 @@ import path from 'node:path';
 
 export const ACCOUNT_CAPABILITY = 'local-accounts-v1';
 export const ACCOUNT_LIMIT = 64;
+// Same desktop profile values that isolate the client's OAuth and bridge
+// grants. These names also address the pre-sharing provider vaults on disk.
+export const NATIVE_SKILL_ACCOUNT_PROFILES = Object.freeze(['kimi-work', 'multitool', 'mimo-desktop', 'minimax-code', 'generic']);
+export const LEGACY_SKILL_ACCOUNT_PROFILES = Object.freeze(['base', ...NATIVE_SKILL_ACCOUNT_PROFILES]);
 export const ACCOUNT_MINIMUM_HOST_VERSION = '3.7.0';
 export const ACCOUNT_SETUP_REQUIRED = 'ACCOUNT_SETUP_REQUIRED';
 // Reserved for the bridge's own pre-dispatch refusal. Provider exits are
@@ -205,6 +209,17 @@ function validateState(value) {
       accountText(account.comment, 2000, { empty: true }) === account.comment, 'ACCOUNT_CATALOGUE_INVALID');
     ids.add(account.id);
   }
+  if (value.migratedClientProfiles !== undefined) {
+    requireThat(Array.isArray(value.migratedClientProfiles)
+      && new Set(value.migratedClientProfiles).size === value.migratedClientProfiles.length
+      && value.migratedClientProfiles.every(profile => LEGACY_SKILL_ACCOUNT_PROFILES.includes(profile)),
+    'ACCOUNT_CATALOGUE_INVALID');
+  }
+  if (value.storageProfiles !== undefined) {
+    requireThat(object(value.storageProfiles) && Object.entries(value.storageProfiles)
+      .every(([id, profile]) => ids.has(id) && NATIVE_SKILL_ACCOUNT_PROFILES.includes(profile)),
+    'ACCOUNT_CATALOGUE_INVALID');
+  }
   // Optional v1 provenance shares the SAME atomic catalogue file, but lives
   // outside account records. Older runtimes may spread an account record into
   // provider environment: a top-level receipt cannot leak through that older
@@ -240,6 +255,36 @@ function validateState(value) {
   return value;
 }
 
+/** Import the old catalogue as metadata only. Each UUID keeps its original
+ * vault and company/member bindings. We cannot merge two distinct vaults by
+ * label or pick one when independent catalogues selected different accounts.
+ * A marker is written with the data, so a later unbind/remove cannot be undone
+ * by an older client's retained copy. Old runtimes never see the shared file. */
+function mergeClientCatalogue(state, source, profile) {
+  const ids = new Set(state.accounts.map(account => account.id));
+  for (const account of source.accounts) {
+    requireThat(!ids.has(account.id), 'ACCOUNT_ID_CONFLICT');
+    state.accounts.push(account);
+    if (profile !== 'base') (state.storageProfiles ??= {})[account.id] = profile;
+  }
+  for (const [key, incoming] of Object.entries(source.bindings)) {
+    const current = state.bindings[key];
+    if (!current?.accountIds.length) {
+      state.bindings[key] = incoming;
+      continue;
+    }
+    if (!incoming.accountIds.length) continue;
+    if (implicitAccountId(current) !== implicitAccountId(incoming)) current.defaultAccountId = null;
+    current.accountIds = [...new Set([...current.accountIds, ...incoming.accountIds])];
+  }
+  for (const [key, imported] of Object.entries(source.imports)) {
+    if (!Object.hasOwn(state.imports, key)) state.imports[key] = imported;
+  }
+  // Invalidate any CAS revision taken against either pre-upgrade catalogue.
+  state.revision = Math.max(state.revision, source.revision);
+  (state.migratedClientProfiles ??= []).push(profile);
+}
+
 /** Parse the host selector before spawning a provider. Duplicate selectors are
  * errors, even when equal: an appended flag must never silently override one
  * embedded in an earlier approved command. Provider arguments stay in order. */
@@ -266,7 +311,7 @@ export function splitAccountArguments(args) {
 /** All I/O uses the host's existing owner/ACL-checked primitives. A lock never
  * expires while its process is alive. Unknown ownership fails closed; callers
  * cannot turn an I/O or permission error into an empty catalogue. */
-export function createAccountCatalogue({ directory, scope, io, boundMutationsOnly = false }) {
+export function createAccountCatalogue({ directory, scope, io, boundMutationsOnly = false, clientCatalogues = [] }) {
   requireThat(path.isAbsolute(directory) && HASH.test(scope.catalogue), 'ACCOUNT_SCOPE_INVALID');
   const root = path.join(directory, 'skill-accounts');
   const file = path.join(root, `${scope.catalogue}.json`);
@@ -381,25 +426,47 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
   // A managed account inventory must not create the directory or mark the
   // legacy import complete. An absent catalogue is a valid empty snapshot;
   // any ACL, I/O or format error in an existing one still propagates.
-  const readExisting = async () => {
+  const readExisting = async (parent = directory, nativeProfile = false) => {
+    const accountRoot = path.join(parent, 'skill-accounts');
+    const cataloguePath = path.join(accountRoot, `${scope.catalogue}.json`);
     try {
-      await io.checkDirectory(directory);
-      await io.checkDirectory(root);
-      await fs.lstat(file);
+      // An absent exact catalogue needs no Windows ACL worker. Before
+      // reading an existing native catalogue, verify its extra parent too.
+      await fs.lstat(cataloguePath);
+      if (nativeProfile) await io.checkDirectory(path.dirname(parent));
+      await io.checkDirectory(parent);
+      await io.checkDirectory(accountRoot);
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       throw error;
     }
-    return read();
+    return validateState(await io.read(cataloguePath, { maximumBytes: MAX_BYTES }));
   };
+  const importClientCatalogues = async state => {
+    for (const { profile, directory: legacyDirectory } of clientCatalogues) {
+      if (state.migratedClientProfiles?.includes(profile)) continue;
+      const source = await readExisting(legacyDirectory, profile !== 'base');
+      if (source) mergeClientCatalogue(state, source, profile);
+    }
+    return state;
+  };
+  const providerAccount = (state, account) => ({
+    id: account.id, name: account.name, comment: account.comment, providerRef: account.providerRef,
+    companyBinding: scope.company,
+    // Internal routing only. The signed child receives this locator separately
+    // from its original, compatible account JSON.
+    ...(clientCatalogues.length ? { storageProfile: state.storageProfiles?.[account.id] ?? 'base' } : {}),
+  });
   return {
     /** Startup discovery must be genuinely read-only: list() creates/hardens a
      * directory and importOnce() can spawn a provider. Inspect only an already
      * validated catalogue and this exact company/member binding. An absent or
      * not-yet-imported catalogue says nothing about legacy login state. */
     async observe() {
-      const state = await readExisting();
-      if (!state) return { state: 'not_checked', reason: 'catalogue_not_observed' };
+      const existing = await readExisting();
+      const state = await importClientCatalogues(existing ?? emptyState());
+      if (!existing && !state.migratedClientProfiles?.length)
+        return { state: 'not_checked', reason: 'catalogue_not_observed' };
       const current = binding(state);
       const count = current.accountIds.length;
       if (!count) {
@@ -443,8 +510,7 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
         // A local account can serve several companies. Never silently turn a
         // request made in one company into loss of every company's login.
         requireThat(!bindingEntries.some(([company]) => company !== scope.company) || allCompanies === true, 'ACCOUNT_USED_BY_OTHER_COMPANIES');
-        await cleanup({ id: account.id, name: account.name, comment: account.comment,
-          providerRef: account.providerRef, companyBinding: scope.company });
+        await cleanup(providerAccount(state, account));
         // Cleanup must return a verified provider receipt BEFORE metadata is
         // committed. A failed/unknown cleanup retains the account for recovery.
         state.accounts = state.accounts.filter(item => item.id !== id);
@@ -453,6 +519,7 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
           if (binding.defaultAccountId === id) binding.defaultAccountId = null;
         }
         delete state.creations?.[id];
+        delete state.storageProfiles?.[id];
         for (const [request, receipt] of Object.entries(state.bindingIntents ?? {}))
           if (receipt.accountId === id) delete state.bindingIntents[request];
         // Retain opaque import tombstones so an old on-disk locator cannot
@@ -548,10 +615,11 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       const account = find(state, selected);
       // Internal native-intent receipts never enter provider environment or
       // ordinary account list output. Keep the original public account shape.
-      return { id:account.id,name:account.name,comment:account.comment,providerRef:account.providerRef,companyBinding:scope.company };
+      return providerAccount(state, account);
     },
     async importOnce(discover) {
       return transaction(async state => {
+        await importClientCatalogues(state);
         // LEGACY: skill-personal-accounts-v1 (Trelio docs/legacy-registry.json).
         // Store a durable empty result as well. Unbinding must not re-import an
         // old account on the next call, and a failed probe must not mark success.

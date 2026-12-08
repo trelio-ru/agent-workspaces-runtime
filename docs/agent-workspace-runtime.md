@@ -4177,15 +4177,21 @@ checkout grants или доступа к браузеру и credentials. Manage
 
 ## Личные аккаунты навыков
 
+<a id="device-skill-account-catalogue"></a>
+
 Signed capability `local-accounts-v1` (host 3.7.0+) требует `local-session` и
 несовместима с `secret-checkout`. Host разрешает capability только после обычной
 проверки admission, scope, signature и package. Inherited account environment
 отбрасывается; текущие company/member/connection bindings никогда не заменяются
 идентичностью прежнего хранилища.
 
-`trelio-skill-accounts.mjs` владеет каталогом в
-`<config>/skill-accounts/<sha256(origin, skillId)>.json`: schemaVersion 1,
-revision, до 64 accounts и 512 company/member bindings. Название – 120 Unicode
+`trelio-skill-accounts.mjs` владеет личным каталогом всех поддерживаемых
+ИИ-клиентов одного пользователя ОС. Он хранится в
+`<device-config>/personal-skills/skill-accounts/<sha256(origin, skillId)>.json`.
+OAuth, pairing и runtime admission продолжают использовать профиль каждого
+клиента. Managed assistant сохраняет собственный scoped каталог. Формат
+личного каталога – schemaVersion 1, revision, до 64 accounts и 512
+company/member bindings. Название – 120 Unicode
 code points, комментарий – 2000 с переносами; весь файл – максимум 1 MiB.
 Индекс owner-only, atomic write/read-back, optimistic revision; concurrent
 writers сериализуются, подтверждённый dead PID восстанавливается без удаления
@@ -4196,6 +4202,18 @@ writers сериализуются, подтверждённый dead PID вос
 deadline и не повторяет изменение каталога. При существующем/непроверяемом lock
 исходная ACL/I/O ошибка сохраняется; отсутствие одного `owner.json` не разрешает
 удаление, смену ACL или обход проверки.
+
+На первой штатной операции с аккаунтом host объединяет точные каталоги
+прежних клиентов внутри транзакции. UUID, ссылки провайдера на хранилище
+и действующие company/member bindings сохраняются. Совпадение имени не
+объединяет аккаунты. Если два старых каталога выбирали разные аккаунты в
+одном scope, host сохраняет обе привязки и предлагает выбрать. Ревизия
+общего каталога старше импортированных ревизий. Повторный запуск применяет
+только ещё не импортированные каталоги, поэтому явная отвязка или удаление
+не отменяются. Стартовая сводка вычисляет то же наблюдение без записи и
+запуска провайдера. Старая версия клиента сохраняет исходный каталог.
+[Браузерный пароль и сессия](visual-browser.md#device-skill-accounts)
+остаются зашифрованными по прежнему адресу аккаунта.
 
 `account list` (alias `accounts`) возвращает id/name/comment/bound/default
 и revision. В обычной человеческой сессии из того же снимка вычисляется

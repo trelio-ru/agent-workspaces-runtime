@@ -601,6 +601,11 @@ publication tooling также остаются вне этого публичн
   [приоритет алгоритмического исполнения](docs/agent-workspace-runtime.md#algorithmic-execution).
 - Подробно комментируй нетривиальный код, особенно security, transport, ACL,
   credential и cross-platform решения.
+- [Личные аккаунты навыков](docs/agent-workspace-runtime.md#device-skill-account-catalogue)
+  общие для поддерживаемых ИИ-клиентов пользователя ОС. При миграции сохраняй
+  UUID, company/member bindings и исходный зашифрованный браузерный vault.
+  OAuth и runtime admission, гостевые и managed assistant профили остаются
+  раздельными.
 - [Гостевой визуальный профиль](docs/visual-browser.md#guest-browser-profile)
   включается подписанным opt-in. При пустой привязке обычный skill run
   использует отдельный scope компании и участника. Явный выбор аккаунта и

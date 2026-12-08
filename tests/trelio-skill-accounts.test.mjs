@@ -24,6 +24,152 @@ async function fixture(t) {
     scope: accountScope({ ...identity, ...overrides }), io }) };
 }
 
+test('Codex reuses the saved protected browser login from the same MultiTool account', async t => {
+  const fixtureDirectory = await fixture(t);
+  const directory = await fs.realpath(fixtureDirectory.directory);
+  const oldCli = path.join(directory, 'multitool.mjs');
+  const newCli = path.join(directory, 'codex.mjs');
+  const url = file => new URL(`../host-runtime/scripts/${file}.mjs`, import.meta.url).href;
+  const modules = `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs/promises';
+    import path from 'node:path';
+    import { accountScope, createAccountCatalogue } from ${JSON.stringify(url('trelio-skill-accounts'))};
+    import { assertPrivatePathKind, buildAgentSkillRuntimeEnvironment, ensurePrivateDirectory,
+      prepareSkillAccount, readPrivateJsonFile, resolveSkillVisualStorageDirectory,
+      resolveWorkspaceBridgeConfigDirectory, writePrivateJsonFile } from ${JSON.stringify(url('trelio-workspace'))};
+    import { ProtectedVisualStore, visualStorageScope } from ${JSON.stringify(url('trelio-visual-store'))};
+    import { authenticateVisualBrowser, configureVisualAuthentication, hasVisualAuthenticationCredentials,
+      normalizeVisualAuthentication, runVisualSession, visualSessionBinding }
+      from ${JSON.stringify(url('trelio-visual-session'))};
+    const identity = ${JSON.stringify({ ...identity, origin: 'https://trelio.ru' })}, id = ${JSON.stringify(crypto.randomUUID())};
+    const browserOrigin = 'https://auth.example.test';
+    const skill = { skillId: identity.skillId, runtimeVersion: '1.0.0', parsedPackage: {
+      capabilities: ['browser', 'local-accounts-v1', 'local-session'],
+      browserSession: { apiVersion: 1, sessionClass: 'protected-snapshot', leaseMs: 180000, manualAssist: true },
+    } };
+    const recipe = normalizeVisualAuthentication({ steps: [{ id: 'login', origin: browserOrigin,
+      challenge: '#login-form', fields: { login: '#user', password: '#password' }, submit: '#submit' }],
+      success: [{ origin: browserOrigin, selector: '#inbox' }] }, { origins: [browserOrigin] });
+    const credentialKey = Array(32).fill(17);
+    // Stand-in for the OS vault. A test failure cannot silently create another
+    // key when the second client reads the existing encrypted record.
+    class Entry {
+      async getSecret() { return [...credentialKey]; }
+      async setSecret() { assert.fail('native key must be reused'); }
+    }
+    const io = { checkDirectory: directory => assertPrivatePathKind(directory, 'directory'),
+      ensureDirectory: ensurePrivateDirectory, read: readPrivateJsonFile, write: writePrivateJsonFile };
+    const old = createAccountCatalogue({ directory: resolveWorkspaceBridgeConfigDirectory(),
+      scope: accountScope(identity), io });
+    const context = { origin: identity.origin, companyId: identity.companyId, localIdentity: { memberId: identity.memberId, connectionId: identity.connectionId } };
+    const scope = visualStorageScope({ ...identity, accountId: id });
+  `;
+  await fs.writeFile(oldCli, modules + `
+    await old.change({ operation: 'create', id, name: 'Existing account', expectedRevision: 0 });
+    const store = new ProtectedVisualStore({ directory: resolveWorkspaceBridgeConfigDirectory(), scope, AsyncEntry: Entry });
+    try {
+      await configureVisualAuthentication({ store, definition: recipe, setupTimeoutMs: 5000,
+        openBrowserFn: async raw => {
+          const url = new URL(raw);
+          await fetch(url);
+          const response = await fetch(url.origin + '/credential', { method: 'POST',
+            headers: { origin: url.origin, 'content-type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ nonce: url.searchParams.get('nonce'), decision: 'save',
+              login: 'SYNTHETIC_USER', password: 'SYNTHETIC_PASSWORD' }) });
+          assert.equal(response.status, 200);
+        } });
+      await store.write({ schemaVersion: 1, fixture: true });
+    } finally { store.close(); }
+  `);
+  await fs.writeFile(newCli, modules + `
+    const input = { origin: identity.origin, artifact: skill, runtimeDirectory: process.cwd(), executionContext: context,
+      discover: async () => [] };
+    await prepareSkillAccount({ ...input, runtimeArguments: ['account','list'], output: value => {
+      assert.equal(value.accountSelection.accountId, id);
+      assert.equal(value.accounts[0].bound, true);
+    } });
+    const { account } = await prepareSkillAccount({ ...input, runtimeArguments: ['status'] });
+    const env = buildAgentSkillRuntimeEnvironment({ ...input, executionContext: { ...context, account } });
+    assert.equal(env.TRELIO_WORKSPACE_CLIENT_PROFILE, undefined, 'Codex retains its own OAuth profile');
+    assert.equal(env.TRELIO_SKILL_VISUAL_STORAGE_PROFILE, 'multitool');
+    assert.equal((await runVisualSession({ origins: [browserOrigin], operation: 'status', env })).state, 'saved_unverified');
+    const location = resolveSkillVisualStorageDirectory(env);
+    const store = new ProtectedVisualStore({ directory: location, scope, AsyncEntry: Entry });
+    try {
+      assert.equal(await hasVisualAuthenticationCredentials(store, recipe), true);
+      const documentId = ${JSON.stringify(crypto.randomUUID())};
+      let fills = 0;
+      const result = await authenticateVisualBrowser({ store, definition: recipe, active() {}, wait: async () => {},
+        send: async (operation, args) => {
+          if (operation === 'authentication-probe') return fills
+            ? { state: 'success' } : { state: 'challenge', stepId: 'login', documentId };
+          assert.equal(operation, 'authentication-fill');
+          assert.equal(args.values.password, 'SYNTHETIC_PASSWORD');
+          assert.equal(args.documentId, documentId);
+          fills++;
+          return { state: 'submitted' };
+        },
+      });
+      assert.equal(result.state, 'saved_unverified');
+      assert.equal(fills, 1);
+      const legacyLive = visualSessionBinding({ ...env, TRELIO_SKILL_VISUAL_STORAGE_PROFILE: 'base' });
+      const sharedLive = visualSessionBinding(env);
+      assert.equal(sharedLive.scope, legacyLive.scope, 'the saved auth identity stays the same');
+      assert.notEqual(sharedLive.bindingHash, legacyLive.bindingHash, 'cross-client fallback cannot reuse a live browser');
+    } finally { store.close(); }
+    const codexOnly = new ProtectedVisualStore({ directory: resolveWorkspaceBridgeConfigDirectory(), scope, AsyncEntry: Entry });
+    await assert.rejects(fs.lstat(codexOnly.credentialsFile), { code: 'ENOENT' });
+  `);
+  const run = (file, profile) => promisify(execFile)(process.execPath, [file], {
+    cwd: directory, timeout: 25_000,
+    env: { ...process.env, HOME: directory, USERPROFILE: directory, LOCALAPPDATA: directory,
+      TRELIO_WORKSPACE_CLIENT_PROFILE: profile },
+  });
+  await run(oldCli, 'multitool');
+  await run(newCli);
+});
+
+test('desktop catalogues merge once by UUID and keep scope, conflicts and vault locations', async t => {
+  const { directory } = await fixture(t);
+  const scope = accountScope(identity);
+  const base = path.join(directory, 'legacy-base'), multitool = path.join(directory, 'legacy-multitool');
+  const clientCatalogues = [{ profile: 'base', directory: base }, { profile: 'multitool', directory: multitool }];
+  const other = accountScope({ ...identity, companyId: crypto.randomUUID() });
+  const third = accountScope({ ...identity, memberId: crypto.randomUUID() });
+  const old = (directory, scope) => createAccountCatalogue({ directory, scope, io });
+  const sharedDirectory = path.join(directory, 'device');
+  const device = (scope, sharedIo = io) => createAccountCatalogue({ directory: sharedDirectory, scope,
+    io: sharedIo, clientCatalogues });
+  const codexId = crypto.randomUUID(), multitoolId = crypto.randomUUID();
+  await old(base, other).change({ operation: 'create', id: codexId, name: 'Same label', expectedRevision: 0 });
+  await old(multitool, scope).change({ operation: 'create', id: multitoolId, name: 'Same label', expectedRevision: 0 });
+  // Each legacy client selected a different account in "other". Preserve both
+  // bindings, but do not switch either client's provider account silently.
+  await old(multitool, other).change({ operation: 'bind', id: multitoolId, expectedRevision: 1 });
+  const readOnly = device(scope, { ...io, ensureDirectory: () => assert.fail('startup must not create directories'),
+    write: () => assert.fail('startup must not publish the migration') });
+  assert.deepEqual(await readOnly.observe(), { state: 'account_saved', accountCount: 1, selection: 'default' });
+  await fs.access(sharedDirectory).then(() => assert.fail('unexpected shared catalogue'), error => assert.equal(error.code, 'ENOENT'));
+
+  await Promise.all([device(scope).importOnce(async () => []), device(other).importOnce(async () => [])]);
+  const list = await device(scope).list({ includeSelection: true });
+  assert.equal(list.revision > 2, true);
+  assert.deepEqual(list.accounts.map(({ id, bound }) => [id, bound]), [[codexId, false], [multitoolId, true]]);
+  assert.equal(list.accountSelection.accountId, multitoolId);
+  assert.equal((await device(scope).select()).storageProfile, 'multitool');
+  assert.equal((await device(other).select(codexId)).storageProfile, 'base');
+  assert.equal(Object.hasOwn(list.accounts[1], 'storageProfile'), false);
+  await assert.rejects(device(other).select(), { code: 'ACCOUNT_SELECTION_REQUIRED' });
+  await assert.rejects(device(third).select(multitoolId), { code: 'ACCOUNT_NOT_BOUND' });
+  await assert.rejects(device(scope).change({ operation: 'unbind', id: multitoolId, expectedRevision: 1 }),
+    { code: 'ACCOUNT_CATALOGUE_CONFLICT' });
+  await device(scope).change({ operation: 'unbind', id: multitoolId, expectedRevision: list.revision });
+  await device(scope).importOnce(() => assert.fail('a migrated scope cannot be imported again'));
+  await assert.rejects(device(scope).select(multitoolId), { code: 'ACCOUNT_NOT_BOUND' });
+  assert.equal((await old(multitool, scope).select()).id, multitoolId, 'legacy catalogue retained for older hosts');
+});
+
 test('ordinary managed account mutations check the current binding inside the same CAS transaction',async t=>{
   const {directory,make}=await fixture(t),catalogue=make(),accountId=crypto.randomUUID();
   await catalogue.change({operation:'create',id:accountId,name:'Own account',expectedRevision:0});
@@ -248,12 +394,17 @@ test('inherited account state is stripped and signed opt-in is required', () => 
   const executionContext = { companyId: company, releaseId: connection, localIdentity: { memberId: member },
     account: { id: crypto.randomUUID(), providerRef: null } };
   const options = { artifact, runtimeDirectory: '/test', executionContext,
-    inheritedEnvironment: { TRELIO_SKILL_ACCOUNT_JSON: 'forged' } };
+    inheritedEnvironment: { TRELIO_SKILL_ACCOUNT_JSON: 'forged', TRELIO_SKILL_VISUAL_STORAGE_PROFILE: 'multitool' } };
   assert.equal(buildAgentSkillRuntimeEnvironment(options).TRELIO_SKILL_ACCOUNT_JSON, undefined);
   artifact.parsedPackage.capabilities.push('local-accounts-v1');
   const env = buildAgentSkillRuntimeEnvironment(options);
   assert.deepEqual(JSON.parse(env.TRELIO_SKILL_ACCOUNT_JSON), executionContext.account);
   assert.equal(env.TRELIO_SKILL_COMPANY_ID, company);
+  assert.equal(env.TRELIO_SKILL_VISUAL_STORAGE_PROFILE, undefined);
+  const migrated = buildAgentSkillRuntimeEnvironment({ ...options,
+    executionContext: { ...executionContext, account: { ...executionContext.account, storageProfile: 'kimi-work' } } });
+  assert.equal(migrated.TRELIO_SKILL_VISUAL_STORAGE_PROFILE, 'kimi-work');
+  assert.deepEqual(JSON.parse(migrated.TRELIO_SKILL_ACCOUNT_JSON), executionContext.account);
 });
 
 
