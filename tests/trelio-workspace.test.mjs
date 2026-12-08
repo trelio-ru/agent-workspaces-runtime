@@ -6538,10 +6538,16 @@ test("plugin exposes folder-first onboarding and delegates local setup decisions
   );
   const normalized = onboardingSkill.replace(/\s+/gu, " ");
 
-  assert.deepEqual(codexManifest.interface.defaultPrompt, [
-    "Настрой Trelio Agent Workspaces для текущей рабочей папки.",
-    "Проверь установку Trelio Agent Workspaces и объясни, что мешает работе.",
-    "Возьми доступную задачу Trelio, выполни её, содержательно сообщи результат и сохрани материалы в рабочем пространстве.",
+  // The shell owns the public name. Check all three prompts verbatim for
+  // the tested shell generation while keeping the installed legacy shell
+  // compatible with the same folder-first runtime contract.
+  const { displayName, developerName, defaultPrompt } = codexManifest.interface;
+  assert.ok(["Trelio", "Fippo"].includes(developerName));
+  assert.equal(displayName, `${developerName} Agent Workspaces`);
+  assert.deepEqual(defaultPrompt, [
+    `Настрой ${displayName} для текущей рабочей папки.`,
+    `Проверь установку ${displayName} и объясни, что мешает работе.`,
+    `Возьми доступную задачу ${developerName}, выполни её, содержательно сообщи результат и сохрани материалы в рабочем пространстве.`,
   ]);
   const folderGateIndex = onboardingSkill.indexOf('id="confirm-the-working-folder-first"');
   const prerequisiteIndex = onboardingSkill.indexOf('id="check-prerequisites"');
