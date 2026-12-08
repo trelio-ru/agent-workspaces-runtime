@@ -332,6 +332,8 @@ test("unified Codex keeps per-call admission, local continuations and independen
     }),
   });
   const open = await handler(frame("initialize"), callContext);
+  assert.equal(open.result.serverInfo.name, "Trelio");
+  assert.equal(open.result.serverInfo.title, "Fippo");
   assert.match(open.result.instructions, /both Trelio routes.*mcp__trelio_runtime/u);
   assert.match(open.result.instructions, /compare new facts, decisions and deliverables with accepted context/iu);
   assert.match(open.result.instructions, /diagnose_trelio_installation with intent=folder_onboarding/u);
@@ -373,7 +375,9 @@ test("unified Codex keeps per-call admission, local continuations and independen
   assert.equal(remoteCalls.length, 4, "local App arguments never reach the remote transport");
 
   const listedResources = await handler(frame("resources/list"), callContext);
-  assert.ok(listedResources.result.resources.some(resource => resource.uri === encryptedUri));
+  const encryptedResource = listedResources.result.resources.find(resource => resource.uri === encryptedUri);
+  assert.equal(encryptedResource?.name, "trelio-local-task-proposals");
+  assert.equal(encryptedResource?.title, "Fippo encrypted task proposals");
   assert.ok(listedResources.result.resources.some(resource => resource.uri === nativeUri));
   for (const uri of [encryptedUri, nativeUri]) await handler(frame("resources/read", { uri }), callContext);
   assert.deepEqual(resources, [["local", encryptedUri], ["remote", nativeUri]]);

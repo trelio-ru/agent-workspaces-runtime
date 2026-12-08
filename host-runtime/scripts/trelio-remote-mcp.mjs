@@ -7927,6 +7927,7 @@ export const handleLocalMcpMessage = async (
         },
         serverInfo: {
           name: codexMcpRuntime ? CODEX_RUNTIME_LOCAL_SERVER : "trelio-remote-skills",
+          title: "Fippo",
           version: HOST_RUNTIME_VERSION,
         },
         // Server-wide instructions are intentionally returned by the static
@@ -7989,8 +7990,8 @@ export const handleLocalMcpMessage = async (
           mimeType: "text/html;profile=mcp-app", _meta: codexConnectionAppResource()._meta }, {
           uri: codexMcpUnified ? CODEX_LOCAL_PROPOSAL_RESOURCE_URI : TRELIO_LOCAL_PROPOSAL_RESOURCE_URI,
           name: "trelio-local-task-proposals",
-          title: "Trelio encrypted task proposals",
-          description: "Interactive review cards for locally decrypted Trelio proposals.",
+          title: "Fippo encrypted task proposals",
+          description: "Interactive review cards for locally decrypted Fippo proposals.",
           mimeType: TRELIO_LOCAL_PROPOSAL_RESOURCE_MIME_TYPE,
           _meta: buildLocalProposalAppResourceMeta(),
         }],
@@ -9567,7 +9568,7 @@ export const createKimiMcpHandler = ({
     const reply = result => ({ jsonrpc: "2.0", id: message.id, result });
     try {
       if (message.method === "initialize") return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
-        serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, version: getHostRuntimeVersion() },
+        serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
         capabilities: { tools: { listChanged: true } }, instructions: instructions + connection.instructions() });
       if (message.method === "ping") return reply({});
       if (message.method === "tools/list") {
@@ -10324,7 +10325,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         const bootstrapSignal = AbortSignal.any([AbortSignal.timeout(3_000), ...(signal ? [signal] : [])]);
         await connection.initialize?.(bootstrapSignal, observeStartupStage).catch(() => undefined);
         return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
-          serverInfo: { name: "Trelio", version: HOST_RUNTIME_VERSION },
+          serverInfo: { name: "Trelio", title: "Fippo", version: HOST_RUNTIME_VERSION },
           capabilities: { tools: { listChanged: true }, resources: {} },
           instructions: instructions(connection.instructions?.() ?? "") });
       }
