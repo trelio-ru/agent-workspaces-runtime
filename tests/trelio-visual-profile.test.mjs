@@ -26,12 +26,21 @@ test('managed profile seeds startup and browser isolation without changing other
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test('persistent caller disables sign-in without enabling visual session/tab restoration', async t => {
+test('messenger startup repairs a legacy owned profile without replacing its other preferences', async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'persistent-profile-startup-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  await prepareVisualProfileStartup(root, { restoreSessionOnFirstLaunch: false });
-  assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, 'Default', 'Preferences'))),
-    { signin: { allowed: false, allowed_on_next_startup: false } });
+  await prepareVisualProfileStartup(root);
+  const preferences = path.join(root, 'Default', 'Preferences');
+  const prior = {
+    session: { restore_on_startup: 5, urls_to_restore_on_startup: ['https://example.test/'] },
+    signin: { allowed: false, allowed_on_next_startup: false },
+    profile: { name: 'SYNTHETIC' },
+  };
+  await fs.writeFile(preferences, JSON.stringify(prior));
+  await prepareVisualProfileStartup(root, { restoreSessionOnExistingProfile: true });
+  assert.deepEqual(JSON.parse(await fs.readFile(preferences)), {
+    ...prior, session: { ...prior.session, restore_on_startup: 1 },
+  });
 });
 
 test('inactive Windows launch starts a restored maximized profile as a normal window', async t => {

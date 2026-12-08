@@ -1392,6 +1392,8 @@ publication tooling также остаются вне этого публичн
   control/profile/cleanup; reusable auth stays account-scoped with ciphertext
   CAS and private conflict retention. Fresh launches read the account head.
   Messenger profiles restore native session cookies after joined shutdown.
+  Seed the startup preference in new profiles and repair stopped owned messenger
+  profiles before launch. The first page still starts blank after provider guards.
   Indivisible SDK/device work uses the signed resource policy/common queue and
   logical leases, without replay or
   deadline renewal. See [parallel sessions](docs/visual-browser.md#parallel-skill-sessions).

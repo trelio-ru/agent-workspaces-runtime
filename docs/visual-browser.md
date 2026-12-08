@@ -294,8 +294,9 @@ browser profile и cleanup каждого владельца от account vault/
 stores в отдельный stopped profile каждого владельца. IndexedDB CryptoKeys
 переносятся native archive codec; cookies/storageState его не заменяют. History,
 password store, cache, downloads и файлы открытых вкладок не входят в fork.
-Chromium восстанавливает сессионные cookies из своей базы. Host запускает его
-без стартовых вкладок и открывает чистую страницу после установки правил
+Chromium восстанавливает сессионные cookies из своей базы. Host включает
+сохранение сессии в Preferences новых и прежних управляемых профилей до запуска.
+Host запускает Chromium без стартовых вкладок и открывает чистую страницу после установки правил
 навыка. После закрытия окна или Quit host дожидается завершения процесса до
 снимка, чтобы база cookies успела сохраниться.
 Опубликованный snapshot меняется только при совпадении base revision. Поздний

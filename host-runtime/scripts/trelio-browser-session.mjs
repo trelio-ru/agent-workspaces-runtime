@@ -1240,7 +1240,9 @@ export const withPersistentBrowserSession = async ({
     // borrow a user's browser profile. Load the shared helper only here, not
     // during pure signed-command admission/parser startup.
     const { prepareVisualProfileStartup } = await import('./trelio-visual-profile.mjs');
-    await prepareVisualProfileStartup(profileDirectory, { restoreSessionOnFirstLaunch: false });
+    // The preference keeps session cookies when Chromium closes its last
+    // window. The launch still starts without tabs and opens a blank page below.
+    await prepareVisualProfileStartup(profileDirectory, { restoreSessionOnExistingProfile: true });
     const resolvedBrowserExecutable = chromeExecutable || defaultBrowserExecutable();
     if (!fs.existsSync(resolvedBrowserExecutable)) {
       fail(

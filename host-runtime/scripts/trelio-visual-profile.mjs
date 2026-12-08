@@ -21,11 +21,11 @@ const directories = new Set(['Default/Local Storage', 'Default/LocalStorage', 'D
  * Managed profiles disable browser-level sign-in, separately from website
  * authentication: these profiles are not Chrome Sync/token-service archives.
  * Chromium copies the next-startup setting over `allowed` during startup, so
- * setting only `allowed` does not actually enforce this isolation. Persistent
- * callers keep their prior startup behavior: only visual snapshots need the
- * new-profile session-restore preference for native session cookies. */
-export async function prepareVisualProfileStartup(directory, { restoreSessionOnFirstLaunch = true, inactiveWindowsStartup = false, downloadDirectory } = {}) {
-  if (typeof restoreSessionOnFirstLaunch !== 'boolean' || typeof inactiveWindowsStartup !== 'boolean') throw invalid();
+ * setting only `allowed` does not actually enforce this isolation. Messenger
+ * profiles also repair the preference in stopped legacy profiles, where the
+ * previous default could discard cookies on window close. */
+export async function prepareVisualProfileStartup(directory, { restoreSessionOnExistingProfile = false, inactiveWindowsStartup = false, downloadDirectory } = {}) {
+  if (typeof restoreSessionOnExistingProfile !== 'boolean' || typeof inactiveWindowsStartup !== 'boolean') throw invalid();
   const target = path.join(directory, 'Default');
   await prepareVisualPrivateDirectory(target);
   const preferences = path.join(target, 'Preferences');
@@ -33,7 +33,7 @@ export async function prepareVisualProfileStartup(directory, { restoreSessionOnF
   // launch always replaces the destination with its own disposable directory,
   // so even an unmatched download cannot land in the user's Downloads.
   const download = downloadDirectory ? { default_directory: downloadDirectory, prompt_for_download: false } : undefined;
-  try { await fs.writeFile(preferences, JSON.stringify({ ...(restoreSessionOnFirstLaunch ? { session: { restore_on_startup: 1 } } : {}),
+  try { await fs.writeFile(preferences, JSON.stringify({ session: { restore_on_startup: 1 },
     signin: { allowed: false, allowed_on_next_startup: false }, ...(download ? { download } : {}) }), { flag: 'wx', mode: 0o600 }); }
   catch (error) {
     if (error.code !== 'EEXIST') throw error;
@@ -51,9 +51,11 @@ export async function prepareVisualProfileStartup(directory, { restoreSessionOnF
     const placement = value.browser?.window_placement;
     const resetMaximized = inactiveWindowsStartup && placement?.maximized === true;
     if (resetMaximized) placement.maximized = false;
-    if (download || resetMaximized || value.signin?.allowed !== false || value.signin?.allowed_on_next_startup !== false) {
+    const restoreSession = restoreSessionOnExistingProfile && value.session?.restore_on_startup !== 1;
+    if (download || resetMaximized || restoreSession || value.signin?.allowed !== false || value.signin?.allowed_on_next_startup !== false) {
       await writePrivateJsonFile(preferences,
         { ...value, signin: { ...value.signin, allowed: false, allowed_on_next_startup: false },
+          ...(restoreSession ? { session: { ...value.session, restore_on_startup: 1 } } : {}),
           ...(download ? { download: { ...value.download, ...download } } : {}) });
     }
   }
