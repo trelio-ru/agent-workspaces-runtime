@@ -94,14 +94,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const current = new URL(raw), target = new URL(expected);
       // The service may reserialize the exact query (e.g. '+' to '%20').
       // Compare all decoded parameters and the same route, never a subset.
-      // Drive can open the shared-drive catalogue with account slot zero in
-      // its path. Only that catalogue has this alias. It does not authorize
-      // another slot or a different Drive view.
-      const sharedDrivesAlias = target.origin === 'https://drive.google.com'
-        && target.pathname === '/drive/shared-drives' && !target.search
-        && current.pathname === '/drive/u/0/shared-drives';
       return !current.username && !current.password && !current.hash
-        && current.origin === target.origin && (current.pathname === target.pathname || sharedDrivesAlias)
+        && current.origin === target.origin && current.pathname === target.pathname
         && current.searchParams.toString() === target.searchParams.toString();
     } catch { return false; }
   }

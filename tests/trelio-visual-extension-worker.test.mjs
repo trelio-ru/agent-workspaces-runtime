@@ -308,36 +308,38 @@ test('a signed presentation route projects the committed slide fragment without 
   }
 });
 
-test('the exact Google shared drives page accepts slot zero and rejects other pages before reading or acting', async () => {
-  const origin = 'https://drive.google.com';
-  const canonical = origin + '/drive/shared-drives';
-  const alias = origin + '/drive/u/0/shared-drives';
-  const row = { role: 'row', label: 'Synthetic shared drive', rowIndex: 1, x: 220, y: 120 };
+test('exact page controls bind rows and input to the committed path', async () => {
+  const origin = 'https://example.test';
+  const opened = origin + '/account/active/catalogue';
+  const row = { role: 'row', label: 'Synthetic catalogue row', rowIndex: 1, x: 220, y: 120 };
   let replaceWhileReading = false, worker;
-  worker = await dialogWorker({ origins: ['https://example.test', origin], plainInput: true, textObservation() {
-    if (replaceWhileReading) worker.replaceCommittedUrl(origin + '/drive/my-drive');
+  worker = await dialogWorker({ origins: [origin, 'https://second.example.test'], plainInput: true, textObservation() {
+    if (replaceWhileReading) worker.replaceCommittedUrl(origin + '/home');
     return { controls: [row] };
   } });
-  assert.equal((await worker.dispatch('navigate', { url: alias })).state, 'ready');
-  const read = () => worker.dispatch('read-text', { expectedPageUrl: canonical, includeControls: true });
+  assert.equal((await worker.dispatch('navigate', { url: opened })).state, 'ready');
+  const unrelated = await worker.dispatch('read-text', { expectedPageUrl: origin + '/catalogue', includeControls: true });
+  assert.equal(unrelated.reason, 'stale_frame');
+  assert.equal(unrelated.controls, undefined);
+  const read = () => worker.dispatch('read-text', { expectedPageUrl: opened, includeControls: true });
   const page = await read();
   assert.equal(page.pageVerified, true);
   assert.equal(page.controls[0].label, row.label);
   assert.equal(page.pageUrl, undefined);
   assert.equal(page.documentReference, undefined);
 
-  worker.replaceCommittedUrl(origin + '/drive/u/1/shared-drives');
+  worker.replaceCommittedUrl(origin + '/account/another/catalogue');
   const staleClick = await worker.dispatch('click', { frameId: page.frameId, x: row.x, y: row.y });
   assert.equal(staleClick.reason, 'stale_frame');
   assert.equal(worker.counts().clicks, 0);
-  for (const other of [origin + '/drive/u/1/shared-drives', origin + '/drive/shared-with-me',
-    alias + '?q=other', 'https://example.test/drive/u/0/shared-drives']) {
+  for (const other of [origin + '/account/another/catalogue', origin + '/other',
+    opened + '?q=other', 'https://second.example.test/account/active/catalogue']) {
     worker.replaceCommittedUrl(other);
     const refused = await read();
     assert.equal(refused.reason, 'stale_frame');
     assert.equal(refused.controls, undefined);
   }
-  worker.replaceCommittedUrl(alias);
+  worker.replaceCommittedUrl(opened);
   replaceWhileReading = true;
   assert.equal((await read()).reason, 'stale_frame');
   assert.equal(worker.counts().clicks, 0);

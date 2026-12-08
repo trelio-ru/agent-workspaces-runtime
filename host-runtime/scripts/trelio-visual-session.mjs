@@ -415,7 +415,6 @@ export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_CONTROL_MATCH_API = 'trelio.visual-control-match/v1';
 export const VISUAL_EMBEDDED_TEXT_API = 'trelio.visual-embedded-text/v1';
 export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls/v1';
-export const VISUAL_DRIVE_SHARED_DRIVES_PAGE_API = 'trelio.visual-drive-shared-drives-page/v1';
 export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 export const VISUAL_ALT_SHIFT_S_API = 'trelio.visual-alt-shift-s/v1';
 export const VISUAL_FOCUSED_TEXTBOX_API = 'trelio.visual-focused-textbox/v1';
