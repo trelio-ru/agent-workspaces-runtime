@@ -1748,6 +1748,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
     const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
     if (readerArgs.driveFolderChoice && !panelInput) throw Error('invalid_input');
+    const driveTrashFileId = readerArgs.driveTrashFileId;
+    if (driveTrashFileId && !expectedPageUrl) throw Error('invalid_input');
     const googleRevisions = readerArgs.controlView === 'google-revisions';
     const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
     if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
@@ -1800,7 +1802,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
     if (!googleSlideMap && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
-      expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu };
+      expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu,
+      ...(driveTrashFileId ? { driveTrash: { fileId: driveTrashFileId, point: observation.controls[0] ?? null } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
     const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
@@ -2249,6 +2252,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('input_frame');
     let f = frame, point = args;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
+    if (f.driveTrash && (op !== 'click' || Object.keys(args).length !== 3 || !f.driveTrash.point
+      || args.x !== f.driveTrash.point.x || args.y !== f.driveTrash.point.y)) throw Error('stale_frame');
     if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
@@ -2525,6 +2530,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       let href;
       try { href = new URL(candidate, tab.url).href; } catch { throw attachmentNavigationBlocked('initial_url'); }
       return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal, link?.suggestedName);
+    }
+    if (f.driveTrash) {
+      // Hover can change Drive's currently selected row. Resolve the same
+      // file ID and exact hit after hover, before pressing the global button.
+      requestPacing.recordDispatch();
+      await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+      await captureTextValue({ driveTrashFileId: f.driveTrash.fileId, includeControls: true }, navigationStage, f);
+      signal?.throwIfAborted();
+      const live = frame?.driveTrash?.point;
+      if (!live || live.label !== f.driveTrash.point.label || live.x !== point.x || live.y !== point.y) throw Error('stale_frame');
+      assertInputCurrent(frame);
+      frame = undefined;
+      await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+      await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      return captureText({}, navigationStage);
     }
     if (op === 'click') {
       // Arm a fixed, isolated content adapter before this exact trusted click.

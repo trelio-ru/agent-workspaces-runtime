@@ -460,6 +460,28 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         return respond({ error: 'invalid_input' });
       }
     }
+    if (message.driveTrashFileId !== undefined) {
+      // Drive presents a global button for whichever row is selected. Emit
+      // only that one control while the requested file is the sole selection.
+      if (embedded || protectedContent || !semanticControls || location.origin !== 'https://drive.google.com'
+        || !/^\/drive\/(?:u\/\d+\/)?(?:search|my-drive|folders\/[A-Za-z0-9_-]{12,180})$/u.test(location.pathname)) {
+        return respond({ error: 'invalid_input' });
+      }
+      const observation = { title: '', text: '', controls: [], nextOffset: null, scanLimited: false, nextControlsOffset: null };
+      const rows = [...document.querySelectorAll('[role="row"][aria-selected="true"]')];
+      if (rows.length !== 1 || hidden(rows[0]) || privateText(rows[0])
+        || rows[0].getAttribute('data-id') !== message.driveTrashFileId) return respond(observation);
+      const labels = /^(?:Отправить в корзину(?: Delete)?|Переместить в корзину(?: Delete)?|Move to (?:trash|bin)(?: Delete)?)$/iu;
+      const controls = [...document.querySelectorAll('button,[role="button"]')].flatMap(element => {
+        const label = normalize(element.getAttribute('aria-label') || element.innerText);
+        if (!labels.test(label) || hidden(element) || privateText(element) || element.matches(':disabled,[aria-disabled="true"]')) return [];
+        const rect = element.getBoundingClientRect();
+        const x = Math.round((rect.left + rect.right) / 2), y = Math.round((rect.top + rect.bottom) / 2);
+        if (rect.width < 2 || rect.height < 2 || !element.contains(document.elementFromPoint(x, y))) return [];
+        return [{ role: 'button', label, x, y }];
+      });
+      return respond(controls.length === 1 ? { ...observation, controls } : observation);
+    }
     if (message.driveFolderChoice !== undefined) {
       // Only a signed same-origin input panel on an exact Drive viewer may
       // compare the folder ID attached to a rendered Google Picker row.

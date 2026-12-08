@@ -259,6 +259,45 @@ test('Drive move folder control only accepts an exact folder and the signed pick
   }
 });
 
+test('Drive Trash exposes the button only for one selected row with the requested ID', () => {
+  const expectedPageUrl = 'https://drive.google.com/drive/search?q=Same';
+  const driveTrashFileId = 'synthetic_trash_file_123';
+  const args = { expectedPageUrl, driveTrashFileId, includeControls: true };
+  assert.equal(validVisualArguments('read-text', args), true);
+  assert.equal(validVisualArguments('read-text', { ...args, controlQuery: 'Remove' }), false);
+  assert.equal(validVisualArguments('read-text', { ...args, driveTrashFileId: 'not/a/file' }), false);
+
+  let handler;
+  const element = attrs => ({ parentElement: null, closest: () => null, matches: () => false,
+    getAttribute: name => attrs[name] ?? null, getClientRects: () => [{}],
+    getBoundingClientRect: () => ({ left: 10, top: 10, right: 110, bottom: 30, width: 100, height: 20 }),
+    contains(target) { return this === target; } });
+  const wanted = element({ 'data-id': driveTrashFileId, 'aria-label': 'Same' });
+  const other = element({ 'data-id': 'synthetic_other_file_123', 'aria-label': 'Same' });
+  const button = element({ 'aria-label': 'Отправить в корзину Delete' });
+  const remove = element({ 'aria-label': 'Remove' });
+  let selected = [wanted], buttons = [button], hit = button;
+  const context = vm.createContext({ URL, URLSearchParams, TextEncoder,
+    location: new URL(expectedPageUrl), getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    chrome: { runtime: { id: 'synthetic-extension', onMessage: { addListener(value) { handler = value; } } } },
+    document: { body: {}, elementFromPoint: () => hit, querySelectorAll: selector =>
+      selector === '[role="row"][aria-selected="true"]' ? selected : selector === 'button,[role="button"]' ? buttons : [] },
+  });
+  vm.runInContext(buildTextObserverScript(false, true), context);
+  const read = () => { let response;
+    handler({ kind: 'read_rendered_text', driveTrashFileId, includeControls: true }, { id: 'synthetic-extension' }, result => { response = result; });
+    return response.controls.length;
+  };
+  assert.equal(read(), 1);
+  selected = [other];
+  assert.equal(read(), 0);
+  selected = [other, wanted];
+  assert.equal(read(), 0);
+  selected = [wanted];
+  buttons = [remove]; hit = remove;
+  assert.equal(read(), 0);
+});
+
 test('native exact page controls survive safe reads and refuse a same-document route change', {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
 }, async t => {

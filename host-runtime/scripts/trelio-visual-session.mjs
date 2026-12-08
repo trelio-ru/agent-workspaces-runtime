@@ -397,6 +397,7 @@ export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_GOOGLE_SLIDE_MAP_API = 'trelio.visual-google-slide-map/v1';
 export const VISUAL_INTERNAL_OFFICE_EXPORT_API = 'trelio.visual-internal-office-export/v1';
 export const VISUAL_INTERNAL_DRIVE_READ_API = 'trelio.visual-internal-drive-read/v1';
+export const VISUAL_DRIVE_TRASH_FILE_API = 'trelio.visual-drive-trash-file/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_ROW_DETAILS_API = 'trelio.visual-row-details/v1';

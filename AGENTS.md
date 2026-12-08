@@ -942,6 +942,8 @@ publication tooling также остаются вне этого публичн
   Drive's signed move picker compares the expected folder ID inside the
   rendered row. Its final input needs that exact row selected. Neither row
   metadata nor unrelated controls are exposed by this observation.
+  Drive's signed Trash control requires the exact file ID as the only selected
+  row. Recheck the selection and native button after hover and before pressing.
   Отдельный `controlPanelPaths` допускает чтение видимых элементов панели.
   Сверяй путь и попадание в обоих документах. Для ввода в нативную панель
   нужен отдельный подписанный `inputPanelPaths`. Привязывай действие к тому же
