@@ -398,6 +398,7 @@ export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_LIST_ITEMS_API = 'trelio.visual-list-items/v1';
 export const VISUAL_GOOGLE_REVISIONS_API = 'trelio.visual-google-revisions/v1';
+export const VISUAL_GOOGLE_REVISION_MENU_API = 'trelio.visual-google-revision-menu/v1';
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_EMBEDDED_TEXT_API = 'trelio.visual-embedded-text/v1';
 export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls/v1';
@@ -484,7 +485,7 @@ function validStandaloneVisualCommand(operation, args) {
   }
   if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
     return false;
-  if (operation === 'click' && Object.hasOwn(args, 'expectedButtonLabel')) return false;
+  if (operation === 'click' && (Object.hasOwn(args, 'expectedButtonLabel') || Object.hasOwn(args, 'selectedRevisionMenu'))) return false;
   // The standalone route offers the regular private-file delivery only.
   if (operation === 'download-attachment'
     && ['inlineMimeType', 'driveVersionDownload'].some(key => Object.hasOwn(args, key))) return false;
@@ -620,6 +621,8 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (args.driveVersionDownload && (standaloneScope || !attachmentFilePolicy || !origins.includes('https://drive.google.com'))) {
     return visualStatus('error', 'invalid_input');
   }
+  if (args.selectedRevisionMenu && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'
+    || !referenceRoutes.some(route => route.readGoogleRevisions))) return visualStatus('error', 'invalid_input');
   if (Object.hasOwn(args, 'expectedPageUrl') && (!semanticControls || observationMode !== 'text'
     || standaloneScope !== undefined || !origins.includes(new URL(args.expectedPageUrl).origin))) return visualStatus('error', 'invalid_input');
   // An exact read is scoped to the provider's explicit origin, even when its

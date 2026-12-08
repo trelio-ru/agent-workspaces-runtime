@@ -458,7 +458,7 @@ fields['paste-table'] = ['frameId', 'html'];
 fields['capture-copy-link'] = fields.click;
 // This optional target remains private to signed text-mode click requests.
 // Reference, download and ordinary navigation never accept a labelled click.
-fields.click = [...fields.click, 'expectedButtonLabel'];
+fields.click = [...fields.click, 'expectedButtonLabel', 'selectedRevisionMenu'];
 fields['download-attachment'] = [...fields['download-attachment'], 'driveVersionDownload'];
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
@@ -473,6 +473,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
       && args.expectedButtonLabel.trim().length > 0 && args.expectedButtonLabel.length <= 120
       && args.expectedButtonLabel.isWellFormed() && !/[\u0000-\u001f]/u.test(args.expectedButtonLabel))
+  && (!Object.hasOwn(args, 'selectedRevisionMenu') || args.selectedRevisionMenu === true
+    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && !Object.hasOwn(args, 'expectedButtonLabel'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)

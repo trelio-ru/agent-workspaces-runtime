@@ -112,6 +112,11 @@ test('only the signed Google route can request the closed revision card projecti
   const { googleRevisionHistory, ...ordinaryList } = result;
   assert.equal(googleRevisionHistory, true);
   assert.throws(() => validateTextResult(ordinaryList), /VISUAL_RESULT_INVALID/u);
+  const click = { frameId: result.frameId, x: card.x, y: card.y, selectedRevisionMenu: true };
+  assert.equal(validVisualArguments('click', click), true);
+  assert.equal(validVisualArguments('follow-link', click), false);
+  assert.equal(validVisualArguments('click', { ...click, expectedButtonLabel: 'More actions' }), false);
+  assert.equal(validVisualArguments('click', { ...click, selectedRevisionMenu: false }), false);
 });
 
 test('a Drive revision download flags only one reviewed file input', () => {

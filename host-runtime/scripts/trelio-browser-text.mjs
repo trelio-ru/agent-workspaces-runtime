@@ -220,7 +220,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const listViewport = { top, remaining: Math.max(0, Math.round(port.scrollHeight - port.clientHeight - top)), height };
     const cards = [...list.querySelectorAll(cardSelector)].filter(card => card.closest(listSelector) === list);
     const controls = [];
-    let matched = 0, scanLimited = cards.length > 1200;
+    let matched = 0, scanLimited = cards.length > 1200, privateRevisionMenu;
     for (const card of cards.slice(0, 1200)) {
       if (hidden(card)) continue;
       const rect = card.getBoundingClientRect();
@@ -252,12 +252,29 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const itemText = lines.filter(line => !currentLabel.test(line)).join('\n');
       if (containsPrivateValue(itemText)) { scanLimited = true; continue; }
       if (matched++ < offset || controls.length >= 5) continue;
-      controls.push({ role: 'listitem', label, itemText, x, y, itemTop: Math.max(0, Math.round(rect.top - bounds.top + top)),
+      const observed = { role: 'listitem', label, itemText, x, y, itemTop: Math.max(0, Math.round(rect.top - bounds.top + top)),
         selected: card.classList.contains('DocsSidebarComponentsSelectedTile'), current,
-        ...(entry.limited ? { itemTextLimited: true } : {}) });
+        ...(entry.limited ? { itemTextLimited: true } : {}) };
+      controls.push(observed);
+      if (!observed.selected) continue;
+      // The accessible name is repeated on other rows. Bind the real menu
+      // button to this selected card in the isolated renderer, and keep the
+      // DOM handles and button coordinates out of the public observation.
+      const menus = [...card.querySelectorAll('button,[role="button"]')].filter(button =>
+        button.closest('[role="listitem"]') === card && !hidden(button)
+        && !button.matches(':disabled,[aria-disabled="true"]')
+        && /^(?:More actions|More options|Дополнительные действия|Другие действия)$/u.test(normalize(button.getAttribute('aria-label'))));
+      if (menus.length !== 1) continue;
+      const [menu] = menus, button = menu.getBoundingClientRect();
+      const menuX = Math.floor((button.left + button.right) / 2), menuY = Math.floor((button.top + button.bottom) / 2);
+      if (menuY >= y0 && menuY < y1 && menu.contains(document.elementFromPoint(menuX, menuY))) {
+        privateRevisionMenu = { x: menuX, y: menuY, cardX: x, cardY: y,
+          key: JSON.stringify([panelHandle(card), panelHandle(menu), observed.itemTop, label, itemText, current]) };
+      }
     }
     return { title: '', text: '', controls, nextOffset: null, scanLimited, listViewport,
-      googleRevisionHistory: true, nextControlsOffset: matched > offset + 5 ? offset + 5 : null };
+      googleRevisionHistory: true, nextControlsOffset: matched > offset + 5 ? offset + 5 : null,
+      ...(!scanLimited && privateRevisionMenu && controls.filter(item => item.selected).length === 1 ? { privateRevisionMenu } : {}) };
   };
   const readLinkedItems = containsPrivateValue => {
     const { root, item, link, exclude, nextLink } = linkedItemPolicy;

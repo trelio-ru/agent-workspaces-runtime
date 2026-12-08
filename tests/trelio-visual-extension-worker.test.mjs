@@ -305,6 +305,39 @@ test('a signed presentation route projects the committed slide fragment without 
   }
 });
 
+test('a revision menu click stays with the same selected card and uses the fresh native menu point', async () => {
+  const source = 'https://example.test/document/d/document_1234/edit';
+  const card = { role: 'listitem', label: 'Previous version', itemText: 'Reviewer',
+    itemTop: 16, x: 620, y: 70, selected: true, current: false };
+  let key = 'original-handles', x = 756;
+  const worker = await dialogWorker({ plainInput: true, referenceRoutes: [
+    { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true },
+  ], textObservation(request) {
+    if (request.controlView !== 'google-revisions') return {};
+    assert.equal(request.googleRevisions, true);
+    return { title: '', text: '', googleRevisionHistory: true, controls: [card],
+      listViewport: { top: 0, remaining: 0, height: 100 }, nextControlsOffset: null,
+      privateRevisionMenu: { key, x, y: 68, cardX: card.x, cardY: card.y } };
+  } });
+  const read = () => worker.dispatch('read-text', { controlView: 'google-revisions', controlOffset: 5 });
+  const click = frameId => worker.dispatch('click', { frameId, x: card.x, y: card.y, selectedRevisionMenu: true });
+  const normal = await worker.dispatch('navigate', { url: source });
+  assert.equal(normal.state, 'ready');
+  assert.equal((await click(normal.frameId)).reason, 'stale_frame');
+  const first = await read();
+  assert.equal(first.googleRevisionHistory, true);
+  assert.ok(!JSON.stringify(first).includes('original-handles'));
+  key = 'replacement-handles';
+  assert.equal((await click(first.frameId)).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 0);
+  const second = await read();
+  x = 747;
+  assert.equal((await click(second.frameId)).state, 'ready');
+  assert.equal(worker.counts().clicks, 1);
+  const presses = worker.nativeCommands.filter(entry => entry.method === 'Input.dispatchMouseEvent' && entry.args.type === 'mousePressed');
+  assert.deepEqual(presses.map(({args}) => [args.x, args.y]), [[747, 68]]);
+});
+
 test('calendar link navigation reaches a visible same-origin conversation without sending page input', async () => {
   const home = 'https://example.test/mail/#chat/home';
   const conversation = 'https://example.test/mail/#chat/space/conversation';

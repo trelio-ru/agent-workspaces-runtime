@@ -1674,7 +1674,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (reply?.error === 'credential_form_visible') throw credentialFormRefusal();
     if (!reply || reply.error) throw Error(reply?.error === 'invalid_input' ? 'invalid_input'
       : reply?.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
-    const { privatePanel, ...observation } = reply;
+    const { privatePanel, privateRevisionMenu, ...observation } = reply;
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -1702,8 +1702,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       && !readerArgs.checks?.some(check => !observation.fieldChecks?.some(result => result.id === check.id && result.state === 'matches'))
       ? { ...privatePanel, path: panelPath, parent: parentAddress, controlQuery: readerArgs.controlQuery ?? '', checks: readerArgs.checks }
       : null;
+    const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
+      ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
     if (panelPath === undefined || panel) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
-      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl, panel };
+      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl, panel, revisionMenu };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
     const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
@@ -2066,6 +2068,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return { state: 'error', reason: 'manual_control_active', authenticationDiagnostic };
       }
     }
+    // The revision-menu intent can only consume a signed history frame.
+    // Other click routes can have their own permissions, including dialogs
+    // and secret follow-ups, which must not stand in for the selected card.
+    if (op === 'click' && args.selectedRevisionMenu === true && !frame?.revisionMenu) throw Error('stale_frame');
     const originalFillFrame = followingSecretClick?.observation;
     const followingFrame = originalFillFrame?.frameId === args.frameId ? originalFillFrame
       : frame?.privateDocument && frame.frameId === args.frameId ? frame : undefined;
@@ -2161,6 +2167,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         || observed.scanLimited || observed.credentialContentOmitted || matches?.length !== 1) throw Error('stale_frame');
       f = frame;
       point = matches[0];
+    }
+    if (op === 'click' && args.selectedRevisionMenu === true) {
+      if (config.standaloneBrowser || config.observationMode !== 'text') throw Error('invalid_input');
+      const reviewed = f.revisionMenu;
+      if (!reviewed || args.x !== reviewed.cardX || args.y !== reviewed.cardY) throw Error('stale_frame');
+      // Re-read the selected card after pacing. A different selected row, a
+      // replaced control, or a changed document must not inherit this click.
+      await captureTextValue({ controlView: 'google-revisions', controlOffset: reviewed.offset }, navigationStage, f);
+      signal?.throwIfAborted();
+      const live = frame?.revisionMenu;
+      if (!live || live.address !== reviewed.address || live.key !== reviewed.key) throw Error('stale_frame');
+      f = frame;
+      point = live;
     }
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
