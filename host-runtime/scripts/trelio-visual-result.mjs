@@ -466,6 +466,7 @@ export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
 fields['read-text'].push('readGoogleSlideMap');
 fields['download-attachment'].push('internalOfficeExport');
+fields['download-attachment'].push('internalDriveRead');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
@@ -507,6 +508,10 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
   && (!Object.hasOwn(args, 'internalOfficeExport') || ['docx', 'xlsx', 'pptx'].includes(args.internalOfficeExport)
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'inlineMimeType') && !Object.hasOwn(args, 'driveVersionDownload'))
+  && (!Object.hasOwn(args, 'internalDriveRead') || args.internalDriveRead === true
+    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && !Object.hasOwn(args, 'inlineMimeType') && !Object.hasOwn(args, 'driveVersionDownload')
+    && !Object.hasOwn(args, 'internalOfficeExport'))
   && (!Object.hasOwn(args, 'driveVersionDownload') || args.driveVersionDownload === true
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'inlineMimeType'))

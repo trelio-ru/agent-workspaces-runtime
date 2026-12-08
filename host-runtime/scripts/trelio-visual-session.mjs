@@ -396,6 +396,7 @@ export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v
 export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_GOOGLE_SLIDE_MAP_API = 'trelio.visual-google-slide-map/v1';
 export const VISUAL_INTERNAL_OFFICE_EXPORT_API = 'trelio.visual-internal-office-export/v1';
+export const VISUAL_INTERNAL_DRIVE_READ_API = 'trelio.visual-internal-drive-read/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_ROW_DETAILS_API = 'trelio.visual-row-details/v1';
@@ -493,7 +494,7 @@ function validStandaloneVisualCommand(operation, args) {
   if (operation === 'click' && (Object.hasOwn(args, 'expectedButtonLabel') || Object.hasOwn(args, 'selectedRevisionMenu'))) return false;
   // The standalone route offers the regular private-file delivery only.
   if (operation === 'download-attachment'
-    && ['inlineMimeType', 'driveVersionDownload', 'internalOfficeExport'].some(key => Object.hasOwn(args, key))) return false;
+    && ['inlineMimeType', 'driveVersionDownload', 'internalOfficeExport', 'internalDriveRead'].some(key => Object.hasOwn(args, key))) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
   const coordinate = value => Number.isSafeInteger(value) && value >= 0;
@@ -628,6 +629,10 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   }
   if (args.internalOfficeExport && (standaloneScope || !semanticControls || observationMode !== 'text'
     || !referenceRoutes.some(route => route.origin === 'https://docs.google.com' && route.suffix === '/edit'))) {
+    return visualStatus('error', 'invalid_input');
+  }
+  if (args.internalDriveRead && (standaloneScope || !attachmentFilePolicy || !semanticControls || observationMode !== 'text'
+    || !referenceRoutes.some(route => route.origin === 'https://drive.google.com' && route.suffix === '/view'))) {
     return visualStatus('error', 'invalid_input');
   }
   if (args.selectedRevisionMenu && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'

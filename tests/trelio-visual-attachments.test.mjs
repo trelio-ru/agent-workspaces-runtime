@@ -10,6 +10,15 @@ import { saveVisualAttachment, freezeVisualUploads } from '../host-runtime/scrip
 import { validateVisualCommandResult, validateVisualResult, parseVisualSkillOutput, visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { validVisualArguments, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 
+test('private Drive read-back accepts only the native file click shape', () => {
+  const bound = { frameId: randomUUID(), x: 1, y: 1, internalDriveRead: true };
+  assert.equal(validVisualArguments('download-attachment', bound), true);
+  for (const change of [{ frameId: 'unknown' }, { y: -1 }, { inlineMimeType: 'text/csv' },
+    { driveVersionDownload: true }, { internalOfficeExport: 'docx' }]) {
+    assert.equal(validVisualArguments('download-attachment', { ...bound, ...change }), false);
+  }
+});
+
 test('file-only destinations and diagnostic stages have a closed signed contract', () => {
   const origins = ['https://z.files.test', 'https://a.files.test'];
   assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins }, true), { origins: [...origins].sort() });

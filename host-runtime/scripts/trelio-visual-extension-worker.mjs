@@ -39,6 +39,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const secretBrowserOperations = new Set([
     'secret-browser-observe', 'secret-browser-bind', 'secret-browser-native', 'secret-browser-release',
   ]);
+  const internalDownloads = ['read-inline-attachment', 'read-office-attachment', 'read-drive-attachment'];
   function credentialFormRefusal() {
     if (config.standaloneBrowser) return Error('credential_form_visible');
     // Signed adapters use the old reason in their authentication workflows.
@@ -1322,8 +1323,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const resumed = await awaitExecution(original);
         if (currentDialog()) return resumed;
         // A later dialog answer has its own result. It may neither save the
-        // private inline read as an attachment nor receive its original bytes.
-        if (resumed?.file && !['read-inline-attachment', 'read-office-attachment'].includes(original.operation)) {
+        // original private read as a retained attachment or receive its bytes.
+        if (resumed?.file && !internalDownloads.includes(original.operation)) {
           return { ...resumed, completedOperation: original.operation };
         }
       }
@@ -1829,7 +1830,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Retain the original operation on pendingExecution; use precisely the
     // normal native download, origin checks and one reviewed click below.
     const internalOfficeExport = op === 'read-office-attachment';
-    if (op === 'read-inline-attachment' || internalOfficeExport) op = 'download-attachment';
+    const internalDriveRead = op === 'read-drive-attachment';
+    if (internalDownloads.includes(op)) op = 'download-attachment';
     // Cleanup remains available after the lease; it can only close this owned
     // profile's windows, never send new input or navigate an external page.
     if (Date.now() >= config.deadlineAt && !['close-windows', 'snapshot-session-auth', 'secret-browser-release'].includes(op)) throw Error('lease_expired');
@@ -2439,6 +2441,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           throw Error('invalid_input');
         }
       }
+      if (internalDriveRead && (config.standaloneBrowser || !config.attachmentFilePolicy
+        || !/^https:\/\/drive\.google\.com\/file\/(?:u\/\d+\/)?d\/[A-Za-z0-9_-]{12,180}\/view$/u.test(documentReference(f.documentUrl) ?? ''))) {
+        throw Error('invalid_input');
+      }
       const driveVersionDownload = args.driveVersionDownload === true;
       if (driveVersionDownload && (config.standaloneBrowser || !config.attachmentFilePolicy || origin !== 'https://drive.google.com')) {
         throw Error('invalid_input');
@@ -2683,7 +2689,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return;
       }
       if (typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment'].includes(message.operation)
+      const download = (['download-attachment', 'download-audio'].includes(message.operation) || internalDownloads.includes(message.operation))
         ? new AbortController() : null;
       if (download) {
         if (downloads.has(message.id)) return;
@@ -2718,7 +2724,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),
             ...(reason === 'document_blocked' && error.documentDiagnostic
               ? { documentDiagnostic: error.documentDiagnostic } : {}),
-            ...(['download-attachment', 'read-inline-attachment', 'read-office-attachment'].includes(message.operation) && reason === 'navigation_blocked' && error.attachmentDiagnostic
+            ...((message.operation === 'download-attachment' || internalDownloads.includes(message.operation)) && reason === 'navigation_blocked' && error.attachmentDiagnostic
               ? { attachmentDiagnostic: error.attachmentDiagnostic } : {}),
             ...(message.operation === 'download-audio' && reason === 'attachment_unsupported' && error.audioDiagnostic
               ? { audioDiagnostic: error.audioDiagnostic } : {}) } });

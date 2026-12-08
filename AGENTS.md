@@ -934,6 +934,8 @@ publication tooling также остаются вне этого публичн
   Slides filmstrip reads compare native page numbers, page IDs and selection.
   Return an order witness without authorizing input. Internal Office exports
   retain ordinary file validation and use only the current launch's private cache.
+  Drive upload read-back uses that private cache from the exact file viewer
+  under the same signed original download policy.
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.

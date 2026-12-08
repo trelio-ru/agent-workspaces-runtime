@@ -968,7 +968,7 @@ export class ExtensionVisualBrowser {
       const id = crypto.randomUUID();
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment'].includes(operation);
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment', 'read-drive-attachment'].includes(operation);
       const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -1421,6 +1421,7 @@ export class ExtensionVisualBrowser {
       let wireOperation = operation;
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
       if (args.internalOfficeExport) wireOperation = 'read-office-attachment';
+      if (args.internalDriveRead) wireOperation = 'read-drive-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const value = await this.#send(wireOperation, args, signal);
       signal?.throwIfAborted();
@@ -1488,11 +1489,11 @@ export class ExtensionVisualBrowser {
         const file = value.file && Object.hasOwn(value.file, 'nativeDownloadId')
           ? await readNativeVisualAttachment(this.#directory, value.file, !audioOnly && this.attachmentDownloads, allowOpaque)
           : value.file;
-        // A provider consumes internal Office bytes immediately. Its receipt
+        // A provider consumes internal export or verification bytes immediately. Its receipt
         // lives in the current launch's private directory, independent of the
         // retained files the user may still need. Both lanes keep the same
         // native content checks and bounded storage.
-        const directory = args.internalOfficeExport ? this.#directory : this.store.directory;
+        const directory = args.internalOfficeExport || args.internalDriveRead ? this.#directory : this.store.directory;
         return await saveVisualAttachment(directory, file, this.sessionId, { audioOnly, allowOpaque,
           inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport });
       }
