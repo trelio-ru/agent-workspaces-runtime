@@ -117,6 +117,10 @@ test('only the signed Google route can request the closed revision card projecti
   assert.equal(validVisualArguments('follow-link', click), false);
   assert.equal(validVisualArguments('click', { ...click, expectedButtonLabel: 'More actions' }), false);
   assert.equal(validVisualArguments('click', { ...click, selectedRevisionMenu: false }), false);
+  const folder = { frameId: result.frameId, step: 'root' };
+  assert.equal(validVisualArguments('drive-revision-folder', folder), true);
+  assert.equal(validVisualArguments('drive-revision-folder', { ...folder, step: 'any-folder' }), false);
+  assert.equal(validVisualArguments('drive-revision-folder', { ...folder, x: 10 }), false);
 });
 
 test('a Drive revision download flags only one reviewed file input', () => {

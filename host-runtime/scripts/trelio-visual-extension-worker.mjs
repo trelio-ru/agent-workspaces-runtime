@@ -1609,6 +1609,89 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     await pause(500);
     return captureDefault(navigationStage);
   }
+
+  async function clickDriveRevisionFolder(f, step, navigationStage, signal) {
+    const { tabId } = f;
+    if (config.standaloneBrowser || config.observationMode !== 'text' || !config.attachmentDownloads
+      || f.panel || f.privateDocument || f.credentialContentOmitted) throw Error('invalid_input');
+    await waitForAgentDispatch(signal, f);
+    await credentialGuard(tabId);
+    dialogGuards.delete(tabId);
+
+    const labels = {
+      locations: ['All locations', 'Все местоположения'],
+      root: ['My Drive', 'Мой диск'],
+      confirm: ['Select', 'Выбрать'],
+    }[step];
+    if (!labels) throw Error('invalid_input');
+    const parentAddress = f.documentUrl;
+    if (!documentReference(parentAddress, undefined, undefined, true)) throw Error('stale_frame');
+
+    const point = async () => {
+      signal?.throwIfAborted();
+      assertInputCurrent(f);
+
+      // The file editor and its folder picker have distinct origins. The
+      // fixed isolated reader runs in the direct Drive picker child itself;
+      // it returns only the location of one literal control, never file rows,
+      // field values or the iframe URL.
+      const children = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, args: [labels], world: 'ISOLATED',
+        func: names => {
+          if (self === top || window.parent !== top || location.origin !== 'https://drive.google.com'
+            || !location.pathname.startsWith('/picker/')) return null;
+          if ([...document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')].some(element =>
+            element.getClientRects().length && getComputedStyle(element).visibility === 'visible')) return { blocked: true };
+          const candidates = [...document.querySelectorAll('button,[role="button"],[role="tab"],[role="option"],[role="row"],[tabindex]')]
+            .filter(element => names.includes((element.getAttribute('aria-label') || element.innerText || '').trim().replace(/\s+/gu, ' '))
+              && !element.matches(':disabled,[aria-disabled="true"]'));
+          const clickable = candidates.flatMap(element => {
+            const rect = element.getBoundingClientRect();
+            const x = Math.floor((rect.left + rect.right) / 2), y = Math.floor((rect.top + rect.bottom) / 2);
+            return rect.width >= 2 && rect.height >= 2 && element.contains(document.elementFromPoint(x, y)) ? [{ x, y }] : [];
+          });
+          return { control: clickable.length === 1 ? clickable[0] : null };
+        } });
+      const active = children.filter(entry => entry.result);
+      if (active.some(entry => entry.result.blocked)) throw credentialFormRefusal();
+      if (active.length !== 1 || !active[0].result.control || !active[0].documentId) throw Error('panel_input_not_dispatched');
+      const [{ frameId: childId, documentId, result: { control } }] = active;
+      const [hit] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, args: [control], world: 'ISOLATED',
+        func: childPoint => {
+          const visible = [...document.querySelectorAll('iframe')].filter(element => {
+            const url = new URL(element.src, location.href);
+            return url.origin === 'https://drive.google.com' && url.pathname.startsWith('/picker/')
+              && element.getClientRects().length > 0;
+          });
+          if (visible.length !== 1) return null;
+          const [frame] = visible, rect = frame.getBoundingClientRect();
+          const x = Math.floor(rect.left + frame.clientLeft + childPoint.x);
+          const y = Math.floor(rect.top + frame.clientTop + childPoint.y);
+          return document.elementFromPoint(x, y) === frame ? { x, y } : null;
+        } });
+      if (!hit?.result) throw Error('panel_input_not_dispatched');
+      const current = (await command(tabId, 'Page.getFrameTree')).frameTree.frame;
+      signal?.throwIfAborted();
+      assertInputCurrent(f);
+      if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
+        || committedBrowserFrameUrl(current) !== parentAddress || currentDialog()) throw Error('panel_input_not_dispatched');
+      return { childId, documentId, ...hit.result };
+    };
+
+    const reviewed = await point();
+    if (frame !== f) throw Error('stale_frame');
+    frame = undefined;
+    observedFrameId = undefined;
+    const { x, y } = reviewed;
+    await command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    const live = await point();
+    if (live.childId !== reviewed.childId || live.documentId !== reviewed.documentId || live.x !== x || live.y !== y) {
+      throw Error('panel_input_not_dispatched');
+    }
+    requestPacing.recordDispatch();
+    await command(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+    await command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+    return captureDefault(navigationStage);
+  }
   async function observeFrame(read) {
     observedFrameId = undefined;
     const value = await requestPacing.observe(read);
@@ -1705,7 +1788,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
       ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
     if (panelPath === undefined || panel) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
-      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl, panel, revisionMenu };
+      at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
+      expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
     const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
@@ -2151,6 +2235,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('input_frame');
     let f = frame, point = args;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
+    if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.

@@ -456,6 +456,7 @@ fields['follow-link'] = fields.click;
 // deliberately absent from the standalone browser's argument surface.
 fields['paste-table'] = ['frameId', 'html'];
 fields['capture-copy-link'] = fields.click;
+fields['drive-revision-folder'] = ['frameId', 'step'];
 // This optional target remains private to signed text-mode click requests.
 // Reference, download and ordinary navigation never accept a labelled click.
 fields.click = [...fields.click, 'expectedButtonLabel', 'selectedRevisionMenu'];
@@ -464,6 +465,7 @@ export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
+  && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
     && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'paste-table' || uuid.test(args.frameId ?? '') && typeof args.html === 'string'

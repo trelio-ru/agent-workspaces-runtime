@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -44,6 +44,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       async convertToBlob() { return { async arrayBuffer() { return Uint8Array.of(1, 2, 3).buffer; } }; }
     },
     chrome: {
+      ...(drivePickerProbe ? { scripting: { executeScript: drivePickerProbe },
+        downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
       runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } } },
       contentSettings: { notifications: {
         async set(value) { policy.push(JSON.parse(JSON.stringify(value))); if (policyFailure === 'write') throw Error('PRIVATE_NOTIFICATION_ERROR'); },
@@ -162,6 +164,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
+    attachmentDownloads: Boolean(drivePickerProbe),
     assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -336,6 +339,38 @@ test('a revision menu click stays with the same selected card and uses the fresh
   assert.equal(worker.counts().clicks, 1);
   const presses = worker.nativeCommands.filter(entry => entry.method === 'Input.dispatchMouseEvent' && entry.args.type === 'mousePressed');
   assert.deepEqual(presses.map(({args}) => [args.x, args.y]), [[747, 68]]);
+});
+
+test('the revision folder picker rejects a replaced child before native input', async () => {
+  const source = 'https://example.test/document/d/document_1234/edit';
+  let checks = 0, replaceBetweenChecks = true;
+  const worker = await dialogWorker({ plainInput: true, referenceRoutes: [
+    { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true },
+  ], drivePickerProbe({ target, args }) {
+    if (target.allFrames) {
+      assert.deepEqual([...args[0]], ['My Drive', 'Мой диск']);
+      return [{ frameId: 0, result: null }, { frameId: 7, documentId: replaceBetweenChecks ? `different-${++checks}` : 'stable',
+        result: { control: { x: 23, y: 42 } } }];
+    }
+    assert.deepEqual([...target.frameIds], [0]);
+    assert.deepEqual({ ...args[0] }, { x: 23, y: 42 });
+    return [{ result: { x: 111, y: 242 } }];
+  } });
+  const original = await worker.dispatch('navigate', { url: source });
+  assert.equal(original.state, 'ready');
+  const chooseRoot = frameId => worker.dispatch('drive-revision-folder', { frameId, step: 'root' });
+  assert.equal((await chooseRoot(original.frameId)).reason, 'panel_input_not_dispatched');
+  assert.equal(worker.counts().clicks, 0);
+  replaceBetweenChecks = false;
+  const beforeAddressChange = await worker.dispatch('read-text');
+  worker.replaceCommittedUrl(source.replace('document_1234', 'different_document_5678'));
+  assert.equal((await chooseRoot(beforeAddressChange.frameId)).reason, 'panel_input_not_dispatched');
+  assert.equal(worker.counts().clicks, 0);
+  worker.replaceCommittedUrl(source);
+  const fresh = await worker.dispatch('read-text');
+  assert.equal((await chooseRoot(fresh.frameId)).state, 'ready');
+  const presses = worker.nativeCommands.filter(entry => entry.method === 'Input.dispatchMouseEvent' && entry.args.type === 'mousePressed');
+  assert.deepEqual(presses.map(({args}) => [args.x, args.y]), [[111, 242]]);
 });
 
 test('calendar link navigation reaches a visible same-origin conversation without sending page input', async () => {
