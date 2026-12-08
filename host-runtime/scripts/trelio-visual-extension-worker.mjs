@@ -39,7 +39,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const secretBrowserOperations = new Set([
     'secret-browser-observe', 'secret-browser-bind', 'secret-browser-native', 'secret-browser-release',
   ]);
-  const internalDownloads = ['read-inline-attachment', 'read-office-attachment', 'read-drive-attachment'];
+  const internalDownloads = ['read-inline-attachment', 'read-office-attachment', 'read-drive-attachment', 'read-temporary-attachment'];
   function credentialFormRefusal() {
     if (config.standaloneBrowser) return Error('credential_form_visible');
     // Signed adapters use the old reason in their authentication workflows.
@@ -1510,7 +1510,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (generation !== navigationGeneration(tab.id) || after.frameTree.frame.id !== tree.frameTree.frame.id
           || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId) throw Error('stale_frame');
         const frameId = crypto.randomUUID();
-        frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId, at: Date.now(), width, height, cssWidth: viewport.clientWidth, cssHeight: viewport.clientHeight };
+        frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+          documentUrl: committedBrowserFrameUrl(tree.frameTree.frame),
+          at: Date.now(), width, height, cssWidth: viewport.clientWidth, cssHeight: viewport.clientHeight };
         return { state: 'ready', frameId, width, height, scroll: { up: viewport.pageY > 1, down: viewport.pageY + viewport.clientHeight < content.y + content.height - 1, left: viewport.pageX > 1, right: viewport.pageX + viewport.clientWidth < content.x + content.width - 1 }, image: { mimeType: 'image/png', data: result.data } };
       }
       scale *= Math.min(1440 / width, 1000 / height);
@@ -1950,6 +1952,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // normal native download, origin checks and one reviewed click below.
     const internalOfficeExport = op === 'read-office-attachment';
     const internalDriveRead = op === 'read-drive-attachment';
+    const temporaryDownload = op === 'read-temporary-attachment';
     if (internalDownloads.includes(op)) op = 'download-attachment';
     // Cleanup remains available after the lease; it can only close this owned
     // profile's windows, never send new input or navigate an external page.
@@ -2562,6 +2565,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (config.attachmentDownloads !== true || pendingAttachment) throw Error('invalid_input');
       const generation = navigationGeneration(f.tabId);
       const origin = new URL(tab.url).origin;
+      const currentSource = async () => {
+        const source = (await command(f.tabId, 'Page.getFrameTree')).frameTree.frame;
+        if (source.id !== f.mainFrameId || source.loaderId !== f.loaderId
+          || committedBrowserFrameUrl(source) !== f.documentUrl) throw Error('stale_frame');
+      };
+      if (temporaryDownload) {
+        // The private receipt belongs only to a document on the signed
+        // caller's origin. Ordinary external navigation still grants no
+        // authority to request this internal read from that destination.
+        if (config.standaloneBrowser || f.credentialContentOmitted || f.privateDocument
+          || !f.documentUrl || !config.origins.includes(origin)) throw Error('invalid_input');
+        await currentSource();
+      }
       if (internalOfficeExport) {
         const reference = documentReference(f.documentUrl);
         const editorPath = { docx: 'document', xlsx: 'spreadsheets', pptx: 'presentation' }[args.internalOfficeExport];
@@ -2655,6 +2671,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
           signal?.throwIfAborted();
           assertInputCurrent(f);
+          if (temporaryDownload) {
+            // Pacing and hover can move a single-page site to another
+            // document without replacing Chromium's loader.
+            await currentSource();
+            signal?.throwIfAborted();
+            assertInputCurrent(f);
+          }
           // No native click after the temporary popup route has expired.
           if (Date.now() >= until) throw Error('attachment_link_required');
           pendingFileLink.inputAt = Date.now();

@@ -11,6 +11,17 @@ import { validateVisualCommandResult, validateVisualResult, parseVisualSkillOutp
 import { validVisualArguments, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { syntheticEpub, syntheticStoredZip } from './fixtures/visual-original-zips.mjs';
 
+test('temporary downloads use the exact native click and expected MIME', () => {
+  const args = { frameId: randomUUID(), x: 1, y: 1, temporaryMimeType: 'text/plain' };
+  assert.equal(validVisualArguments('download-attachment', args), true);
+  assert.equal(validVisualArguments('download-attachment', { ...args, temporaryMimeType: 'application/pdf' }), true);
+  assert.equal(validVisualArguments('click', args), false);
+  for (const change of [{ frameId: 'unknown' }, { y: -1 }, { temporaryMimeType: true }, { temporaryMimeType: 'text/html' },
+    { temporaryMimeType: '*/*' }, { inlineMimeType: 'text/csv' }, { internalOfficeExport: 'docx' }, { url: 'https://other.example/file' }]) {
+    assert.equal(validVisualArguments('download-attachment', { ...args, ...change }), false);
+  }
+});
+
 test('private Drive read-back accepts only the native file click shape', () => {
   const bound = { frameId: randomUUID(), x: 1, y: 1, internalDriveRead: true };
   assert.equal(validVisualArguments('download-attachment', bound), true);
@@ -415,6 +426,15 @@ test('maximum-size original uses canonical decoding and a full cache never evict
     assert.equal(path.dirname(internal.filePath), path.join(launch, 'attachments'));
     assert.equal(path.extname(internal.filePath), '.pptx');
     await assert.rejects(saveVisualAttachment(launch, pptx, sessionId, { internalOfficeExport: 'xlsx' }), {code:'attachment_unsupported'});
+    const text = Buffer.from('Temporary text from a native action');
+    const source = { mimeType: 'text/plain', dataBase64: text.toString('base64'), browserExtension: 'csv' };
+    const temporary = await saveVisualAttachment(launch, source, sessionId, { temporaryMimeType: 'text/plain' });
+    assert.deepEqual(await fs.readFile(temporary.filePath), text);
+    assert.equal(path.extname(temporary.filePath), '.txt');
+    assert.equal(temporary.mimeType, 'text/plain');
+    assert.equal(path.dirname(temporary.filePath), path.join(launch, 'attachments'));
+    await assert.rejects(saveVisualAttachment(launch, source, sessionId, { temporaryMimeType: 'text/csv' }), { code: 'attachment_unsupported' });
+    assert.equal((await fs.readdir(path.join(launch, 'attachments'))).length, 2);
     assert.equal((await fs.readdir(path.join(directory,'attachments'))).length,32); assert.equal((await fs.stat(receipt.filePath)).size,MAX_ATTACHMENT_BYTES);
   } finally { await fs.rm(directory,{recursive:true,force:true}); }
 });

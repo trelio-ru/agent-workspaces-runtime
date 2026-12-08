@@ -1871,6 +1871,7 @@ test('a native export from a hidden child frame returns the exact downloaded ori
         policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], observationMode: 'text',
         attachmentDownloads: true, lease: { deadlineAt: Date.now() + 105_000 }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
       assert.equal((await browser.call('navigate', { url: origin + '/' })).state, 'ready');
+      const retainedRoots = new Set();
       for (const [y, bytes, extension, mime] of [[70, original, '.PDF', 'application/pdf'], [130, original, '.PDF', 'application/pdf'],
         [190, packageBytes, '.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
         [250, packageBytes, '.ZIP', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']]) {
@@ -1884,10 +1885,34 @@ test('a native export from a hidden child frame returns the exact downloaded ori
         assert.match(path.basename(file.filePath), /^[a-f0-9-]{36}\./u);
         assert.equal(path.extname(file.filePath), extension);
         assert.doesNotMatch(JSON.stringify(file), /synthetic-provider-name|dataBase64|nativeDownloadId/u);
+        retainedRoots.add(path.dirname(file.filePath));
       }
       assert.deepEqual(events.filter(url => ['/original', '/package', '/declared-package'].includes(url)),
         ['/original', '/original', '/package', '/declared-package'],
         'each selected export requests the original once');
+
+      const readTemporaryPdf = async mime => {
+        const view = await browser.call('read-text');
+        const button = view.controls.find(control => control.label === 'Link');
+        assert.ok(button);
+        return browser.call('download-attachment', { frameId: view.frameId, x: button.x, y: button.y, temporaryMimeType: mime });
+      };
+      const temporary = await readTemporaryPdf('application/pdf');
+      assert.equal(temporary.kind, 'trelio.browser-file/v1', temporary.reason);
+      assert.deepEqual(await fs.readFile(temporary.filePath), original);
+      assert.equal(path.extname(temporary.filePath), '.pdf');
+      assert.equal(retainedRoots.has(path.dirname(temporary.filePath)), false);
+      const rejected = await readTemporaryPdf('text/plain');
+      assert.equal(rejected.reason, 'attachment_unsupported');
+      assert.equal((await fs.readdir(path.dirname(temporary.filePath))).length, 1);
+      const retainedCount = async () => (await Promise.all([...retainedRoots].map(root => fs.readdir(root))))
+        .reduce((count, entries) => count + entries.length, 0);
+      assert.equal(await retainedCount(), 4,
+        'the temporary path leaves the retained attachments alone');
+      await browser.close();
+      browser = undefined;
+      await assert.rejects(fs.stat(temporary.filePath), { code: 'ENOENT' });
+      assert.equal(await retainedCount(), 4);
     } finally {
       try { await browser?.close(); } finally {
         await fixture.stop();

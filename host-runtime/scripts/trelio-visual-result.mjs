@@ -5,6 +5,8 @@ import path from 'node:path';
 import { BROWSER_MAIL_REQUEST_KIND, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
 import { ProcessDiagnosticError, PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
 import { PROTECTED_PASSWORD_FIELD } from './trelio-browser-policy.mjs';
+const validVisualFileMimeType = value => typeof value === 'string' && value.length <= 128
+  && /^(?:audio\/(?:wav|mpeg|ogg|mp4|aac|flac)|image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|tab-separated-values|markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|epub\+zip|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u.test(value);
 // Keep path-only validation at the pure MCP boundary; file IO belongs to the
 // existing private browser attachment lifecycle, never a model projection.
 export function validVisualUploadFiles(files) {
@@ -347,7 +349,7 @@ export function validateVisualResult(value) {
       || typeof value.filePath !== 'string' || value.filePath.length > 4096 || !path.isAbsolute(value.filePath) || /[\x00-\x1f]/u.test(value.filePath)
       || !Number.isInteger(value.sizeBytes) || value.sizeBytes < 0 || (value.sizeBytes === 0 && !['text/csv', 'text/tab-separated-values', 'text/markdown', 'application/octet-stream'].includes(value.mimeType))
       || value.sizeBytes > 20 * 1024 * 1024 || !/^[0-9a-f]{64}$/u.test(value.sha256)
-      || typeof value.mimeType !== 'string' || value.mimeType.length > 128 || !/^(?:audio\/(?:wav|mpeg|ogg|mp4|aac|flac)|image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|tab-separated-values|markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|epub\+zip|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u.test(value.mimeType)
+      || !validVisualFileMimeType(value.mimeType)
       || !Number.isSafeInteger(value.expiresAt)) fail();
     return value;
   }
@@ -469,6 +471,7 @@ fields['read-text'].push('readGoogleSlideMap', 'driveTrashFileId');
 fields['read-text'].push('controlMatch');
 fields['download-attachment'].push('internalOfficeExport');
 fields['download-attachment'].push('internalDriveRead');
+fields['download-attachment'].push('temporaryMimeType');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
@@ -512,6 +515,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
         .some(key => Object.hasOwn(args, key))))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
+  && (!Object.hasOwn(args, 'temporaryMimeType') || validVisualFileMimeType(args.temporaryMimeType)
+    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && Object.keys(args).length === 4)
   && (!Object.hasOwn(args, 'internalOfficeExport') || ['docx', 'xlsx', 'pptx'].includes(args.internalOfficeExport)
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'inlineMimeType') && !Object.hasOwn(args, 'driveVersionDownload'))

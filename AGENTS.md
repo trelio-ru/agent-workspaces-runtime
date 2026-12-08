@@ -56,6 +56,10 @@ publication tooling также остаются вне этого публичн
   from the observed name and use a UUID for the basename. Both receivers infer
   the format from bytes when the site supplies no usable extension. See
   [original attachments](docs/visual-browser.md#входящие-вложения).
+  File inspection that the skill consumes immediately uses the shared
+  `temporaryMimeType` option. The skill names the expected format. The host
+  checks the same document, native download and actual file type, and retains
+  the private receipt only within the current Chromium launch.
 
 - After a protected fill, the shared form reader still returns redacted text
   and current controls from the same document. Keep pixels and rendered value

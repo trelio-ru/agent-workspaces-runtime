@@ -401,6 +401,7 @@ export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_GOOGLE_SLIDE_MAP_API = 'trelio.visual-google-slide-map/v1';
 export const VISUAL_INTERNAL_OFFICE_EXPORT_API = 'trelio.visual-internal-office-export/v1';
 export const VISUAL_INTERNAL_DRIVE_READ_API = 'trelio.visual-internal-drive-read/v1';
+export const VISUAL_TEMPORARY_DOWNLOAD_API = 'trelio.visual-temporary-download/v1';
 export const VISUAL_DRIVE_TRASH_FILE_API = 'trelio.visual-drive-trash-file/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
@@ -502,7 +503,7 @@ function validStandaloneVisualCommand(operation, args) {
   if (operation === 'click' && (Object.hasOwn(args, 'expectedButtonLabel') || Object.hasOwn(args, 'selectedRevisionMenu'))) return false;
   // The standalone route offers the regular private-file delivery only.
   if (operation === 'download-attachment'
-    && ['inlineMimeType', 'driveVersionDownload', 'internalOfficeExport', 'internalDriveRead', 'sheetPdfExport']
+    && ['inlineMimeType', 'driveVersionDownload', 'internalOfficeExport', 'internalDriveRead', 'sheetPdfExport', 'temporaryMimeType']
       .some(key => Object.hasOwn(args, key))) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
@@ -649,6 +650,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     || !referenceRoutes.some(route => route.origin === 'https://drive.google.com' && route.suffix === '/view'))) {
     return visualStatus('error', 'invalid_input');
   }
+  if (args.temporaryMimeType && standaloneScope !== undefined) return visualStatus('error', 'invalid_input');
   if (args.selectedRevisionMenu && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'
     || !referenceRoutes.some(route => route.readGoogleRevisions))) return visualStatus('error', 'invalid_input');
   if (operation === 'drive-revision-folder' && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'

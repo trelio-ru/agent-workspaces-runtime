@@ -226,7 +226,7 @@ function retainedDownloadExtension(extension) {
  * files last 24h, at most 32/200 MiB per personal account; cleanup never follows
  * links, deletes unknown entries, or evicts a fresh file another tool may read.
  */
-export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, internalOfficeExport } = {}) {
+export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, internalOfficeExport, temporaryMimeType } = {}) {
   const opaque = allowOpaque && !audioOnly && file?.explicitFile === true;
   const expectedFields = opaque ? 'dataBase64,explicitFile,mimeType' : 'dataBase64,mimeType';
   if (!file || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
@@ -253,6 +253,9 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
       return validateVisualCommandResult({ kind: INLINE_TEXT_KIND, state: 'ready', reason: 'none', sessionId,
         mimeType: inlineMimeType, text: bytes.toString('utf8') }, 'download-attachment', { inlineMimeType });
     }
+    // Internal parsing requests the actual decoded MIME. Never use a
+    // suggested filename to select the parser or to admit a different file.
+    if (temporaryMimeType && format.mimeType !== temporaryMimeType) throw fault('attachment_unsupported');
     const typedRoot = path.join(directory, 'attachments');
     const opaqueRoot = path.join(directory, 'opaque-attachments');
     const namedRoot = path.join(directory, 'attachments-by-extension');
@@ -260,7 +263,7 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     const browserExtension = retainedDownloadExtension(file.browserExtension);
     const selectedExtension = retainedDownloadExtension(file.sourceExtension)
       ?? (browserExtension?.toLowerCase() === 'zip' && format.extension !== 'zip' ? undefined : browserExtension);
-    const extension = internalOfficeExport || (!audioOnly && selectedExtension) || format.extension;
+    const extension = internalOfficeExport || (!temporaryMimeType && !audioOnly && selectedExtension) || format.extension;
     // Older runtimes already understand these suffixes in namedRoot, but
     // reject new extensions when sweeping the legacy typed cache.
     const root = extension !== format.extension || ['md', 'tsv', 'epub'].includes(format.extension)
@@ -971,7 +974,8 @@ export class ExtensionVisualBrowser {
       const id = crypto.randomUUID();
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment', 'read-drive-attachment'].includes(operation);
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment',
+        'read-drive-attachment', 'read-temporary-attachment'].includes(operation);
       const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -1200,7 +1204,8 @@ export class ExtensionVisualBrowser {
     if (operation === 'click' && Object.hasOwn(args || {}, 'expectedButtonLabel')
       && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));
-    if (operation === 'download-attachment' && !this.attachmentDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (operation === 'download-attachment' && (!this.attachmentDownloads || args.temporaryMimeType && this.standaloneBrowser))
+      return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-audio' && !this.audioDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
     const uploadWithReceipt = operation === 'upload-files-with-receipt';
     const upload = operation === 'upload-files' || uploadWithReceipt;
@@ -1427,6 +1432,7 @@ export class ExtensionVisualBrowser {
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
       if (args.internalOfficeExport) wireOperation = 'read-office-attachment';
       if (args.internalDriveRead) wireOperation = 'read-drive-attachment';
+      if (args.temporaryMimeType) wireOperation = 'read-temporary-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const value = await this.#send(wireOperation, args, signal);
       signal?.throwIfAborted();
@@ -1498,9 +1504,10 @@ export class ExtensionVisualBrowser {
         // lives in the current launch's private directory, independent of the
         // retained files the user may still need. Both lanes keep the same
         // native content checks and bounded storage.
-        const directory = args.internalOfficeExport || args.internalDriveRead ? this.#directory : this.store.directory;
+        const directory = args.internalOfficeExport || args.internalDriveRead || args.temporaryMimeType
+          ? this.#directory : this.store.directory;
         return await saveVisualAttachment(directory, file, this.sessionId, { audioOnly, allowOpaque,
-          inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport });
+          inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport, temporaryMimeType: args.temporaryMimeType });
       }
       if (operation === 'capture-copy-link') {
         if (Object.keys(value).sort().join() !== 'state,url') throw fault('invalid_input');
