@@ -1479,9 +1479,12 @@ test('manual window close and ready save once before unlocking images; crash pre
           state = await window.windowState();
         }
         assert.equal(state.minimized, true, 'Windows fixture withdrew the owned window');
-        assert.equal((await call('show-login')).state, 'manual_input_required');
-        assert.deepEqual(await window.windowState(), { state: 'fixture', count: 1, minimized: true, focused: false },
-          'explicit show signals the same Windows session and leaves unminimizing to the user');
+        const shown = await call('show-login');
+        assert.equal(shown.state, 'manual_input_required');
+        state = await window.windowState();
+        assert.equal(state.count, 1, 'explicit show reuses the same Windows window');
+        if (shown.manualWindowPresentation === 'focused') assert.equal(state.minimized, false);
+        else assert.equal(shown.manualWindowPresentation, 'attention_requested');
       }
       assert.equal((await call('show-login')).image, undefined);
       assert.equal((await call('screenshot')).reason, 'manual_control_active');

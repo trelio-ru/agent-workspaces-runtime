@@ -918,10 +918,11 @@ publication tooling также остаются вне этого публичн
 - Визуальные browser-навыки следуют [контракту](docs/visual-browser.md):
   Signed presentation по умолчанию windowed; hidden opt-in, owner pinning и
   видимый human setup сохраняют исходную lease и stop/save-before-relaunch.
-  macOS and Windows visible startup preserve OS foreground, including manual
-  setup. Setup/show-login signal the same owned window without requesting
-  focus or restoring minimized state. Native failure keeps the manual gate
-  and content private.
+  Ordinary visible startup and agent input preserve OS foreground. Only explicit
+  setup/show-login request focus for the owned manual window. Restore it when
+  minimized, use attention when foreground is not confirmed, and return the
+  presentation receipt without claiming sign-in. Native failure keeps the
+  manual gate and content private.
   Signed manualCompletion reuses the SAME manual stop/save gate after two stable
   readonly exact-origin/document observations; blockers/unknown/expiry never
   authorize close, input, credential access or lease renewal. Default remains off.

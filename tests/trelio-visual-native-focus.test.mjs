@@ -12,7 +12,7 @@ import { observeVisualForeground } from './fixtures/visual-foreground.mjs';
 
 // Keep this in its own suite so Windows ARM can observe the native desktop
 // and retry this fixture without running the long browser extension scenarios.
-test('native macOS and Windows windowed work and manual setup leave desktop focus unchanged', {
+test('native windowed work preserves desktop focus and explicit handoff presents the owned window', {
   skip: !['darwin', 'win32'].includes(process.platform) || process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1',
   timeout: 150_000,
 }, async t => {
@@ -41,16 +41,35 @@ test('native macOS and Windows windowed work and manual setup leave desktop focu
       const result = await browser.call(operation, { url: origin });
       assert.equal(result.state, operation === 'setup' ? 'manual_input_required' : 'ready',
         JSON.stringify({ reason: result.reason, diagnostic: result.diagnostic, diagnostics }));
-      assert.deepEqual(await window.windowState(), { state: 'fixture', count: 1, minimized: false, focused: false });
-      observer.assertUnchanged(`${operation} must preserve native foreground throughout startup`);
-      if (operation === 'setup') {
-        assert.equal((await browser.call('show-login')).state, 'manual_input_required');
-        assert.equal((await window.windowState()).focused, false);
+      const state = await window.windowState();
+      assert.equal(state.count, 1);
+      assert.equal(state.minimized, false);
+      if (operation === 'navigate') {
+        assert.equal(state.focused, false);
+        assert.equal(result.manualWindowPresentation, undefined);
+        const shown = await browser.call('show-login');
+        assert.equal(shown.reason, 'manual_window_not_open');
+        assert.equal(shown.manualWindowPresentation, undefined);
+        observer.assertUnchanged('ordinary navigation must preserve native foreground');
+      } else {
+        assert.ok(['focused', 'attention_requested'].includes(result.manualWindowPresentation));
+        t.diagnostic(`setup presentation: ${result.manualWindowPresentation}`);
+        if (result.manualWindowPresentation === 'focused') {
+          await observer.assertActivated(window.processId());
+        }
+        const shown = await browser.call('show-login');
+        assert.equal(shown.state, 'manual_input_required');
+        assert.equal(shown.sessionId, result.sessionId);
+        assert.equal((await browser.call('status')).manualWindowPresentation, shown.manualWindowPresentation);
+        t.diagnostic(`show-login presentation: ${shown.manualWindowPresentation}`);
+        if (shown.manualWindowPresentation === 'focused') {
+          await observer.assertActivated(window.processId());
+        }
         assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
       }
       await browser.close();
       browser = undefined;
-      observer.assertUnchanged(`${operation} must preserve native foreground through handoff and close`);
+      if (operation === 'navigate') observer.assertUnchanged('ordinary close must preserve native foreground');
     }
   } catch (error) {
     // Keep the first assertion/startup failure if closing also reports it.

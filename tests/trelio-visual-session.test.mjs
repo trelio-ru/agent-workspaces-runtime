@@ -796,6 +796,9 @@ test('standalone browser exercises every MCP operation against real pages and ch
   const ready = await call('wait');
   assert.equal(ready.state, 'ready', JSON.stringify({ reason: ready.reason, diagnostic: ready.diagnostic }));
   assert.equal((await readVisualOwner(path.join(active, 'owner.json'))).presentation, 'hidden');
+  const noHandoff = await call('show-login');
+  assert.equal(noHandoff.reason, 'manual_window_not_open');
+  assert.equal(noHandoff.manualWindowPresentation, undefined);
   assert.equal((await call('status', {}, sibling)).state, 'not_configured');
   assert.equal((await call('screenshot', {}, sibling)).reason, 'session_closed');
   const frame = await call('screenshot');
@@ -845,8 +848,17 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.equal((await call('status', {}, sibling)).state, 'not_configured');
 
   // A named entry created during this chat must not interrupt its live session.
-  assert.equal((await call('setup', { url: origin + '/fixture-login' })).state, 'manual_input_required');
-  assert.equal((await call('show-login')).state, 'manual_input_required');
+  const handoff = await call('setup', { url: origin + '/fixture-login' });
+  assert.equal(handoff.state, 'manual_input_required');
+  const shown = await call('show-login');
+  assert.equal(shown.state, 'manual_input_required');
+  assert.equal(shown.sessionId, handoff.sessionId);
+  if (process.env.TRELIO_VISUAL_FIXTURE_HEADLESS !== '1') {
+    for (const receipt of [handoff, shown]) {
+      assert.ok(['focused', 'attention_requested'].includes(receipt.manualWindowPresentation));
+      assert.match(receipt.instruction, /verify sign-in on the site/u);
+    }
+  }
   const manual = await call('screenshot');
   assert.equal(manual.reason, 'manual_control_active');
   assert.equal(manual.image, undefined);

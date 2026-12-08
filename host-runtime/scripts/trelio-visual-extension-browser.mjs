@@ -449,6 +449,7 @@ export async function freezeVisualUploads({ directory, files, deadlineAt, signal
 export class ExtensionVisualBrowser {
   #child; #childClosed = false; #server; #wss; #socket; #directory; #profile; #pending = new Map();
   #state = 'not_configured'; #manual = false; #saved = false; #closed = false;
+  #manualWindowPresentation;
   #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting; #finishing;
   #launchAbort = new AbortController(); #extensionReady = false;
   #cookies; #sessionCookies = []; #authHandshake = false; #authSnapshotReady = false;
@@ -503,7 +504,10 @@ export class ExtensionVisualBrowser {
   }
   #status(reason = 'none') {
     if (this.#mailAttempt && !this.#terminal && !this.#closed) return validateVisualResult(this.#mailAttempt.publicStatus());
-    return visualStatus(this.#state, this.#terminal || this.#setupReason || reason, { sessionId: this.sessionId, hasStoredSession: this.#saved,
+    const statusReason = this.#terminal || this.#setupReason || reason;
+    return visualStatus(this.#state, statusReason, { sessionId: this.sessionId, hasStoredSession: this.#saved,
+      ...(this.#state === 'manual_input_required' && statusReason === 'none' && this.#manualWindowPresentation
+        ? { manualWindowPresentation: this.#manualWindowPresentation } : {}),
       ...(this.#state === 'error' && this.#startupDiagnostic ? { diagnostic: this.#startupDiagnostic } : {}) });
   }
   enableAssistantBrowserSecrets() {
@@ -668,6 +672,7 @@ export class ExtensionVisualBrowser {
   }
   async #start(url, manual) {
     if (this.#child) return;
+    this.#manualWindowPresentation = undefined;
     this.#manualSearchParameter = manual ? this.#searchParameterForSetup(url) : undefined;
     this.#headless = visualBrowserHeadless(this.presentation, manual) || this.testHeadless;
     this.#state = 'preparing'; this.#manual = manual; this.#extensionReady = false; this.#authHandshake = false; this.#authSnapshotReady = false; this.#windowsClosed = false;
@@ -943,6 +948,7 @@ export class ExtensionVisualBrowser {
       tabs: () => this.#send('fixture-tab-budget'),
       minimize: () => this.#send('fixture-minimize-windows'),
       windowState: () => this.#send('fixture-window-state'),
+      processId: () => this.#child?.pid,
       running: () => Boolean(this.#child && this.#child.exitCode === null && this.#child.signalCode === null),
       close: () => this.#send('fixture-close-windows'), crash: () => this.#child?.kill('SIGKILL'),
     });
@@ -1108,9 +1114,10 @@ export class ExtensionVisualBrowser {
     }
   }
   async #presentManualWindow() {
-    // The extension handshake confirms transport only. Cold setup and re-show
-    // both signal the owned login window without activating it. A failed
-    // handoff keeps the manual input gate and does not open a second browser.
+    // Transport readiness alone says nothing about window presentation.
+    // Keep the latest handoff receipt for wait/status in the original session.
+    // A failed handoff keeps the manual input gate and cannot open another browser.
+    this.#manualWindowPresentation = undefined;
     const reply = await this.#send('manual').catch(() => null);
     if (this.#finishing) return this.#finishing;
     if (!this.#manual || this.#terminal || this.#closed) return this.#status();
@@ -1120,6 +1127,7 @@ export class ExtensionVisualBrowser {
       return this.#status();
     }
     if (this.#state !== 'manual_input_required') this.#watchManualCompletion();
+    this.#manualWindowPresentation = reply.manualWindowPresentation;
     this.#state = 'manual_input_required';
     if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
     return this.#status();
@@ -1380,7 +1388,14 @@ export class ExtensionVisualBrowser {
         return this.#status();
       }
       if (operation === 'ready') return this.#manual ? this.#finishManual() : this.#status();
-      if (operation === 'show-login') return this.#manual && this.#child ? this.#presentManualWindow() : this.#status();
+      if (operation === 'show-login') {
+        // A protected auth failure can gate a headless browser without ever
+        // opening a manual window. Re-show can only present a real handoff.
+        if (!this.#manual || !this.#child || this.#headless && !this.testHeadless) {
+          return visualStatus('error', 'manual_window_not_open', { sessionId: this.sessionId });
+        }
+        return this.#presentManualWindow();
+      }
       if (operation === 'setup' || operation === 'navigate') this.policy.navigate(args.url);
       if (operation === 'setup' && this.#child && (this.#headless && !this.testHeadless
         || !this.#manual && this.#searchParameterForSetup(args.url))) {

@@ -2291,15 +2291,41 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const tab = (await chrome.tabs.query({})).filter(tab => allowed(tab.url)).at(-1);
       if (!tab || !ownedWindows.has(tab.windowId)) throw Error('session_closed');
       activeStartup();
-      // Select the login tab inside its own window. Restoring a minimized
-      // window can activate it on Windows, so leave the window's state alone
-      // and use the dedicated attention API, which preserves desktop focus.
+      // Only explicit human handoff reaches this branch. Select the login tab
+      // first, then activate its owned window. Restore a minimized window
+      // without changing the state of a maximized/fullscreen one.
       if (!tab.active) await chrome.tabs.update(tab.id, { active: true });
+      const current = await chrome.windows.get(tab.windowId);
       activeStartup();
+      let onFocusChanged, focusTimer;
+      const observedFocus = new Promise(resolve => {
+        onFocusChanged = id => { if (id === tab.windowId) resolve(true); };
+      });
+      chrome.windows.onFocusChanged.addListener(onFocusChanged);
+      try {
+        const focused = await chrome.windows.update(tab.windowId, {
+          focused: true, ...(current.state === 'minimized' ? { state: 'normal' } : {}),
+        }).catch(() => undefined);
+        // Desktop activation is asynchronous. Listen before requesting it so a
+        // successful activation cannot be mistaken for an OS focus refusal.
+        const activated = focused?.id === tab.windowId && (
+          (focused.focused && focused.state !== 'minimized') || await Promise.race([
+            observedFocus, new Promise(resolve => { focusTimer = setTimeout(resolve, 750, false); }),
+          ]));
+        activeStartup();
+        if (activated && ownedWindows.has(tab.windowId)) {
+          return { state: 'manual_input_required', manualWindowPresentation: 'focused' };
+        }
+      } finally {
+        clearTimeout(focusTimer);
+        chrome.windows.onFocusChanged.removeListener(onFocusChanged);
+      }
+      // The OS can deny foreground to a background process. Signal the same
+      // window once and let the caller tell the human where to find it.
       const window = await chrome.windows.update(tab.windowId, { drawAttention: true });
       activeStartup();
       if (window.id !== tab.windowId || !ownedWindows.has(tab.windowId)) throw Error('session_closed');
-      return { state: 'manual_input_required' };
+      return { state: 'manual_input_required', manualWindowPresentation: 'attention_requested' };
     }
     if (op === 'ready') { manual = false; frame = undefined; await installRules(); return { state: 'saved_unverified' }; }
     if (op === 'close-windows' || (op === 'fixture-close-windows' && config.fixtureOnly)) {

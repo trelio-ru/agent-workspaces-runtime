@@ -4869,7 +4869,7 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Trelio browser",
-  description: "Reuse profileId. Read text or take a screenshot for a fresh frameId. Use select-option with control coordinates, optionIndex and optionLabel from read-text. Uploads take absolute paths. Recover autonomously with authorized access, continue independent work. Manual login only on request.",
+  description: "Reuse profileId. Read text or screenshot for frameId. Select options by index and label. Upload absolute paths. Navigate is headless. For authorized manual sign-in, call setup before asking for input. Recover or continue independent work.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {

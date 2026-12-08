@@ -102,6 +102,19 @@ test('a protected form refusal cannot carry a frame or page content', () => {
   }
 });
 
+test('a manual window receipt survives transport without form content or a claim that sign-in succeeded', () => {
+  const sessionId = randomUUID();
+  const receipt = visualStatus('manual_input_required', 'none', {
+    sessionId, manualWindowPresentation: 'attention_requested',
+  });
+  const [block] = visualMcpResult(parseVisualSkillOutput(JSON.stringify(receipt))).content;
+  assert.match(JSON.parse(block.text).instruction, /Foreground was not confirmed/u);
+  for (const extra of [{ state: 'ready' }, { reason: 'authentication_unknown' },
+    { manualWindowPresentation: 'PRIVATE' }, { frameId: randomUUID() }]) {
+    assert.throws(() => validateVisualResult({ ...receipt, ...extra }), /VISUAL_RESULT_INVALID/);
+  }
+});
+
 test('a signed skill reports a protected form without claiming manual handoff', () => {
   const sessionId = randomUUID();
   const native = visualStatus('error', 'manual_control_active', {

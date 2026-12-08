@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const macObserver = `
 import AppKit
@@ -140,6 +141,7 @@ export async function observeVisualForeground(signal) {
   const lines = createInterface({ input: child.stdout });
   let baseline, baselineActor, changes = 0;
   const changedActors = new Set();
+  const activated = new Set();
   const closed = new Promise(resolve => child.once('close', resolve));
   const started = new Promise((resolve, reject) => {
     child.once('error', reject);
@@ -156,6 +158,7 @@ export async function observeVisualForeground(signal) {
         resolve();
       } else if (pid !== baseline) {
         changes++;
+        activated.add(pid);
         if (event[2]) changedActors.add(event[2]);
       }
     });
@@ -163,6 +166,16 @@ export async function observeVisualForeground(signal) {
   try { await started; }
   catch (error) { stop(); throw error; }
   return {
+    async assertActivated(pid) {
+      // The OS notification can arrive after the extension's update response.
+      // On Windows the host PID belongs to the launch helper. The runner owns
+      // its desktop and the caller also verifies the exact Chromium window.
+      assert.ok(Number.isInteger(pid) && pid > 0, 'owned Chromium must have a process ID');
+      const observed = () => windows ? changedActors.has('chromium') : activated.has(pid);
+      const deadline = Date.now() + 2000;
+      while (!observed() && Date.now() < deadline) await sleep(25, undefined, { signal });
+      assert.ok(observed(), 'native foreground must corroborate the focused receipt for owned Chromium');
+    },
     assertUnchanged(message) {
       assert.equal(child.exitCode === null && child.signalCode === null, true, 'native foreground observer is still running');
       // Every activation away from the initial PID still fails. The closed

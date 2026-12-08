@@ -515,7 +515,8 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   };
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
-  assert.match(tool.description, /recover autonomously with authorized access, continue independent work/iu);
+  assert.match(tool.description, /recover or continue independent work/iu);
+  assert.match(tool.description, /for authorized manual sign-in, call setup before asking for input/iu);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));
@@ -572,7 +573,31 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     if (reason === "session_closed") assert.match(result.instruction, /with navigate in the same profile/u);
     if (reason === "stale_frame") assert.match(result.instruction, /read the current page/iu);
     assert.equal(result.instruction.includes("Call read-text on this page"), operation === "screenshot");
+    if (reason === "credential_form_visible") {
+      assert.match(result.instruction, /call setup with the known sign-in URL and the same profileId/u);
+      assert.match(result.instruction, /If manual sign-in needs consent, offer to open the login window/u);
+    }
   }
+  for (const [operation, manualWindowPresentation, expected] of [
+    ["setup", "focused", /window was brought forward/u],
+    ["wait", "attention_requested", /select Chromium in the Dock or taskbar/u],
+  ]) {
+    const response = await dispatch(threadId, {
+      operation, ...(operation === "setup" ? { args: { url: "https://site.test/sign-in" } } : {}),
+    }, {
+      runBrowser: async () => ({ kind: "trelio.visual-browser/v1", state: "manual_input_required",
+        reason: "none", sessionId, manualWindowPresentation }),
+    });
+    const result = JSON.parse(response.result.content[0].text);
+    assert.equal(result.manualWindowPresentation, manualWindowPresentation);
+    assert.match(result.instruction, expected);
+    assert.match(result.instruction, /verify sign-in on the site/u);
+  }
+  const pendingSetup = await dispatch(threadId, { operation: "setup", args: { url: "https://site.test/sign-in" } }, {
+    runBrowser: async () => ({ kind: "trelio.visual-browser/v1", state: "preparing", reason: "none", sessionId }),
+  });
+  assert.match(JSON.parse(pendingSetup.result.content[0].text).instruction,
+    /Call wait with the same profileId.*before asking for input/u);
   assert.match((await dispatch(undefined, click)).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   assert.match((await dispatch(threadId, click, { clientInfo: { name: "foreign-client" } })).result.content[0].text, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   for (const input of [

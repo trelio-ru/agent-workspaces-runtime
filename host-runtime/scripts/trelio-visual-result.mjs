@@ -37,7 +37,7 @@ const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'panel_
 // origin, selector or any claim that a failed navigation executed a click.
 for (const reason of ['navigation_download_link', 'navigation_frame_unavailable', 'navigation_link_missing', 'navigation_origin_mismatch']) reasons.add(reason);
 reasons.add('select_option_unavailable');
-reasons.add('captcha_visible');
+for (const reason of ['captcha_visible', 'manual_window_not_open']) reasons.add(reason);
 for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_control_required', 'upload_timed_out']) reasons.add(reason);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
@@ -55,7 +55,7 @@ for (const reason of siteDialogInstructions.keys()) reasons.add(reason);
 // The ordinary headless browser can stop observing one site while the chat
 // keeps working. Keep these instructions separate from signed skill handling.
 const standaloneRecoveryInstructions = new Map([
-  ['credential_form_visible', 'Keep the current page open and read the available text to follow the site result. Use an already authorized sign-in route if the next step requires authentication. Verify any previous submission before repeating it.'],
+  ['credential_form_visible', 'Keep the current page open. Use the authorized sign-in route if access is needed. For authorized manual sign-in, call setup with the known sign-in URL and the same profileId before asking the user to enter anything. If manual sign-in needs consent, offer to open the login window. Verify any previous submission before repeating it.'],
   ['stale_frame', 'Read the current page or take a fresh screenshot before the next action. Check the result of any previous submission first. Continue independent work if this step remains blocked.'],
   ['manual_control_active', 'Browser input or observation is blocked. Continue independent work. If the user already took control, leave that window with them. Otherwise leave this site pending and verify any previous submission before repeating it.'],
   ['site_dialog_document_unverified', 'A website dialog opened before the page could be verified. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
@@ -237,7 +237,12 @@ function validatePng(bytes, discardBrowserColorProfile = false) {
 }
 
 function validateResult(value, discardBrowserColorProfile) {
-  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic', 'manualWindowPresentation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  // The host can report the outcome of an explicit handoff without returning
+  // window identifiers or page content alongside the protected form.
+  if (value.manualWindowPresentation !== undefined && (value.state !== 'manual_input_required' || value.reason !== 'none'
+    || !uuid.test(value.sessionId ?? '') || !['focused', 'attention_requested'].includes(value.manualWindowPresentation)
+    || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession', 'manualWindowPresentation']))) fail();
   // Clipboard replies carry only a receipt. A screenshot could disclose the
   // text even if no value was serialized as a field.
   if (value.reason.startsWith('clipboard_') && (!uuid.test(value.sessionId ?? '')
@@ -395,16 +400,29 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   // and a real manual handoff. Preserve that uncertainty in the instruction.
   let standaloneInstruction;
   if (standaloneOperation) {
-    standaloneInstruction = standaloneRecoveryInstructions.get(value.reason);
+    standaloneInstruction = standaloneRecoveryInstructions.get(metadata.reason);
     // The headless browser did not hand its window to anyone. Its legacy
     // worker dialog state is an action refusal at the ordinary MCP boundary.
     if (siteDialogInstructions.has(value.reason)) metadata.state = 'error';
-    if (value.reason === 'credential_form_visible' && standaloneOperation !== 'read-text') {
+    if (metadata.reason === 'credential_form_visible' && standaloneOperation !== 'read-text') {
       standaloneInstruction = 'Call read-text on this page. ' + standaloneInstruction;
     }
-    if (!standaloneInstruction && ['error', 'manual_input_required'].includes(value.state)) {
-      standaloneInstruction = 'Use any available authorized recovery for this step. Continue independent work and leave unresolved results pending. Verify any previous submission before repeating it.';
-    }
+  }
+  // This is the last presentation result, not a live foreground observation.
+  // Completion still needs a same-session read; a displayed window proves no login.
+  let handoffInstruction;
+  if (value.manualWindowPresentation) {
+    const presentation = value.manualWindowPresentation === 'focused'
+      ? 'The login window was brought forward for manual input.'
+      : 'The login window is open. Foreground was not confirmed. Tell the user to select Chromium in the Dock or taskbar.';
+    handoffInstruction = presentation + ' Use the same session to observe completion and verify sign-in on the site. Do not start another setup.';
+  } else if (standaloneOperation === 'setup' && value.state === 'preparing') {
+    handoffInstruction = 'Call wait with the same profileId. Wait for the window presentation result before asking for input.';
+  } else if (value.reason === 'manual_window_not_open') {
+    handoffInstruction = 'There is no open manual window to show. Use the authorized sign-in flow. If it requires manual input, open the window with the original browser’s setup command before asking the user.';
+  } else if (standaloneOperation && value.state === 'manual_input_required' && value.reason === 'none') {
+    // Older workers can enter manual mode without a presentation receipt.
+    handoffInstruction = 'Manual input is pending, but window presentation was not confirmed. Use show-login to present the existing window if you have not tried it. If still unconfirmed, explain the limitation before asking for input.';
   }
   const dialogInstruction = visualSiteDialogInstruction(value.reason) ?? (value.reason === 'manual_control_active'
     && !value.authenticationDiagnostic ? 'Browser input or observation is blocked. Report manual control only if it was explicitly requested or observed. Verify the original site state before repeating an action.' : undefined);
@@ -417,7 +435,10 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
     metadata.message = 'Chromium ended the intercepted request before Trelio could finish blocking it. The frame could not be identified, so the current document is unavailable.';
     retirementInstruction = 'For an unfinished read, try one fresh navigation to the intended page with the same account. Verify any previous submission before repeating an action. If still blocked, include the browser explanation and document_blocked in the user-facing update.';
   }
-  const instruction = retirementInstruction ?? standaloneInstruction ?? dialogInstruction;
+  const standaloneFallback = standaloneOperation && ['error', 'manual_input_required'].includes(value.state)
+    ? 'Use any available authorized recovery for this step. Continue independent work and leave unresolved results pending. Verify any previous submission before repeating it.'
+    : undefined;
+  const instruction = retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction;
   if (instruction) metadata.instruction = instruction;
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },
