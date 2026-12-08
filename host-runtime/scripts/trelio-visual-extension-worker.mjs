@@ -896,7 +896,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (download.sheetPdfPath && mimeType !== 'application/pdf') throw refuse('unsupported_mime');
     const types = download.audioOnly
       ? /^(?:audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|opus|mp4|x-m4a|aac|aacp|flac|x-flac)|application\/(?:ogg|octet-stream))$/u
-      : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|rtf)|application\/(?:octet-stream|pdf|rtf|zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
+      : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|markdown|x-markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
     // A response advertised as an actual attachment can be stored as inert
     // bytes under the active file policy. Inline site resources and HTML views
     // remain on the existing narrow receiver or are rejected before body I/O.
@@ -949,11 +949,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Content-Length may describe the encoded transfer; IO reads decoded
       // bytes. Enforce the hard decoded budget independently, and compare the
       // declared size only for an identity/no-encoding response.
-      // A blank sheet may legitimately export a zero-byte CSV. Require an
-      // explicit successful empty *attachment* with an identity transfer.
+      // Blank sheets and documents may export empty CSV and Markdown files.
+      // Require an explicit successful empty attachment with an identity transfer.
       // An empty/truncated stream with any other metadata still fails closed.
       const identity = !headers.get('content-encoding') || headers.get('content-encoding') === 'identity';
-      const emptyFile = (mimeType === 'text/csv' || explicitFile) && length === '0' && identity && explicit;
+      const emptyFile = (['text/csv', 'text/markdown', 'text/x-markdown'].includes(mimeType) || explicitFile) && length === '0' && identity && explicit;
       if ((!total && !emptyFile) || (identity && length !== undefined && Number(length) !== total)) throw refuse('invalid_body');
       const bytes = new Uint8Array(total); let offset = 0;
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; chunk.fill(0); }

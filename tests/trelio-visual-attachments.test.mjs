@@ -130,6 +130,32 @@ test('inline CSV uses the private reply only and never creates or sweeps the att
   assert.throws(() => validateVisualCommandResult(ordinary, operation, args), { code: 'VISUAL_RESULT_INVALID' });
 });
 
+test('Markdown remains a private original in a rollback-safe cache', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-markdown-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const sessionId = randomUUID();
+  const bytes = Buffer.from('# Заголовок\n\n- Синтетическая строка\n');
+  const save = (data, mimeType = 'text/markdown') => saveVisualAttachment(directory, {
+    mimeType, dataBase64: data.toString('base64'),
+  }, sessionId);
+  const receipt = await save(bytes);
+  assert.equal(receipt.kind, 'trelio.browser-file/v1');
+  assert.equal(receipt.mimeType, 'text/markdown');
+  assert.equal(receipt.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(path.extname(receipt.filePath), '.md');
+  assert.equal(path.dirname(receipt.filePath), path.join(directory, 'attachments-by-extension'));
+  assert.deepEqual(await fs.readFile(receipt.filePath), bytes);
+  assert.doesNotMatch(JSON.stringify(receipt), /Синтетическая строка|dataBase64/u);
+  assert.equal((await save(Buffer.alloc(0))).sizeBytes, 0);
+  const alias = await save(bytes, 'text/x-markdown');
+  assert.equal(alias.mimeType, receipt.mimeType);
+  assert.equal(alias.sha256, receipt.sha256);
+  for (const data of [Buffer.from([0xff]), Buffer.from('<html>synthetic full document'), Buffer.alloc(2 * 1024 * 1024 + 1, 65)]) {
+    await assert.rejects(save(data), { code: 'attachment_unsupported' });
+  }
+  assert.equal(path.dirname((await save(bytes, 'text/plain')).filePath), path.join(directory, 'attachments'));
+});
+
 test('audio refusal diagnostics survive MCP with closed evidence only and never authorize a receipt', () => {
   const diagnostics = [
     { stage: 'audio_response', code: 'unsupported_status', httpStatus: 206 },

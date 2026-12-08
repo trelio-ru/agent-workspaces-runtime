@@ -1679,17 +1679,23 @@ test('document guard follows headerless redirects, blocks final files and isolat
 test('explicit incoming attachment uses browser transport, preserves the chat and delivers only verified local bytes', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 150_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-attachment-')));
   const pdf = Buffer.from('%PDF-1.7\nSYNTHETIC_ATTACHMENT_NOT_MCP_TEXT\n%%EOF\n'), text = Buffer.from('Synthetic incoming document\n');
+  const markdown = Buffer.from('# Синтетический заголовок\n\nОригинал в UTF-8.\n');
   const received = [], evidence = [];
   const server = http.createServer((request, response) => {
     received.push(request.url);
     if (request.url === '/redirect') { response.writeHead(302, { Location: '/file' }); response.end(); return; }
     if (request.url === '/file') { response.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename=untrusted-name.pdf; filename*=UTF-8\'\'%D0%A1%D0%BF%D0%B8%D1%81%D0%BE%D0%BA.PDF', 'Content-Length': pdf.length }); response.end(pdf); return; }
     if (request.url === '/csv') { response.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Disposition': 'attachment' }); response.end('id,city\r\n1,Test'); return; }
+    if (request.url === '/generated-markdown') {
+      response.writeHead(200, { 'Content-Type': 'text/x-markdown; charset=utf-8', 'Content-Length': markdown.length });
+      response.end(markdown);
+      return;
+    }
     if (request.url === '/text') { response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment', 'Content-Length': text.length }); response.end(text); return; }
     if (request.url === '/html') { response.writeHead(200, { 'Content-Type': 'text/html', 'Content-Disposition': 'attachment; filename=pretend.pdf' }); response.end('<html>SYNTHETIC_SOURCE_MUST_NOT_EXPORT</html>'); return; }
     if (request.url === '/fake') { response.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment' }); response.end('SYNTHETIC_NOT_PDF'); return; }
     if (request.url === '/large') { response.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment', 'Content-Length': 30 * 1024 * 1024 }); response.end(); return; }
-    const page = '<!doctype html><body style="font:25px sans-serif">Original synthetic chat<a target="_blank" download href="/redirect" style="position:absolute;left:30px;top:60px">PDF</a><a href="/csv" style="position:absolute;left:210px;top:120px">CSV</a><a href="/text" style="position:absolute;left:30px;top:120px">Text</a><a href="/html" style="position:absolute;left:30px;top:180px">HTML</a><a href="/fake" style="position:absolute;left:30px;top:240px">Invalid PDF</a><a href="/large" style="position:absolute;left:30px;top:300px">Large</a><button style="position:absolute;left:200px;top:60px" onclick="setTimeout(() =&gt; window.open(&quot;/file&quot;, &quot;_blank&quot;), 20)">Button file</button><script>Object.defineProperty(window,"open",{writable:false})</script>';
+    const page = '<!doctype html><body style="font:25px sans-serif">Original synthetic chat<a target="_blank" download href="/redirect" style="position:absolute;left:30px;top:60px">PDF</a><a href="/csv" style="position:absolute;left:210px;top:120px">CSV</a><a href="/generated-markdown" style="position:absolute;left:210px;top:180px">Markdown</a><a href="/text" style="position:absolute;left:30px;top:120px">Text</a><a href="/html" style="position:absolute;left:30px;top:180px">HTML</a><a href="/fake" style="position:absolute;left:30px;top:240px">Invalid PDF</a><a href="/large" style="position:absolute;left:30px;top:300px">Large</a><button style="position:absolute;left:200px;top:60px" onclick="setTimeout(() =&gt; window.open(&quot;/file&quot;, &quot;_blank&quot;), 20)">Button file</button><script>Object.defineProperty(window,"open",{writable:false})</script>';
     response.setHeader('Content-Type', 'text/html');
     if (request.url === '/rebuild-document') {
       // document.open removes startup page listeners without a fresh browser
@@ -1711,6 +1717,15 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
     assert.equal(csv.text, 'id,city\r\n1,Test');
     assert.equal(received.filter(url => url === '/csv').length, 1);
     await assert.rejects(fs.stat(path.join(directory, 'attachments')), { code: 'ENOENT' });
+    f = await browser.call('read-text');
+    const md = await browser.call('download-attachment', { frameId: f.frameId, x: 230, y: 195 });
+    assert.equal(md.mimeType, 'text/markdown', JSON.stringify({ state: md.state, reason: md.reason }));
+    assert.equal(path.extname(md.filePath), '.md');
+    assert.deepEqual(await fs.readFile(md.filePath), markdown);
+    assert.equal(received.filter(url => url === '/generated-markdown').length, 1);
+    assert.doesNotMatch(JSON.stringify(md), /Синтетический заголовок|dataBase64/u);
+    f = await browser.call('read-text');
+    assert.match(f.text, /Original synthetic chat/);
     f = await browser.call('read-text');
     const file = await browser.call('download-attachment', { frameId: f.frameId, x: 50, y: 75 });
     assert.equal(file.state, 'ready', JSON.stringify({ reason: file.reason })); assert.equal(file.kind, 'trelio.browser-file/v1');

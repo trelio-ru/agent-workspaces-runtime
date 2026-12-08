@@ -203,7 +203,11 @@ function formatGenericZip(bytes, entries) {
  * Original bytes remain intact; the model receives a local file receipt only.
  */
 export function visualAttachmentFormat(bytes, mimeType) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ATTACHMENT_BYTES || (!bytes.length && mimeType !== 'text/csv')) throw fault('attachment_too_large');
+  // Some browser exports still label a Markdown original as x-markdown.
+  // The alias uses the same UTF-8 validation and canonical receipt MIME.
+  if (mimeType === 'text/x-markdown') mimeType = 'text/markdown';
+  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ATTACHMENT_BYTES
+    || (!bytes.length && !['text/csv', 'text/markdown'].includes(mimeType))) throw fault('attachment_too_large');
   const starts = hex => bytes.subarray(0, hex.length / 2).toString('hex') === hex;
   const generic = mimeType === 'application/octet-stream';
   const accept = (mime, extension) => {
@@ -254,11 +258,12 @@ export function visualAttachmentFormat(bytes, mimeType) {
     if (odf && entries.has('mimetype') && entries.has('content.xml')) return { mimeType, extension: odf };
     if (generic || ['application/zip', 'application/x-zip-compressed'].includes(mimeType)) return formatGenericZip(bytes, entries);
   }
-  if (['text/plain', 'text/csv', 'application/rtf', 'text/rtf'].includes(mimeType) && bytes.length <= 2 * 1024 * 1024) {
+  const textExtension = { 'text/plain': 'txt', 'text/csv': 'csv', 'text/markdown': 'md', 'application/rtf': 'rtf', 'text/rtf': 'rtf' };
+  if (Object.hasOwn(textExtension, mimeType) && bytes.length <= 2 * 1024 * 1024) {
     const text = bytes.toString('utf8');
     if (!Buffer.from(text).equals(bytes) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text) || /^\s*(?:<!doctype\s+html|<html\b|<script\b|<\?xml)/iu.test(text)) throw fault('attachment_unsupported');
     if (mimeType.endsWith('rtf') && !text.startsWith('{\\rtf')) throw fault('attachment_unsupported');
-    return { mimeType, extension: mimeType === 'text/csv' ? 'csv' : mimeType.endsWith('rtf') ? 'rtf' : 'txt' };
+    return { mimeType, extension: textExtension[mimeType] };
   }
   throw fault('attachment_unsupported');
 }
