@@ -62,6 +62,28 @@ test('ordinary page URLs retain parameters and omit credential, CAPTCHA and sign
     controls: [], credentialContentOmitted: true, pageUrl: url }), /VISUAL_RESULT_INVALID/u);
 });
 
+test('roleless structural matches take only bounded class markers and project one empty-label point', () => {
+  const controlMatch = { role: 'rendered-item', className: 'card', descendantClass: 'selected-mark' };
+  assert.equal(validVisualArguments('read-text', { controlMatch }), true);
+  for (const match of [
+    { role: 'rendered-item', className: 'card' },
+    { role: 'rendered-item', descendantClass: 'selected-mark' },
+    { ...controlMatch, className: 'card > button' },
+    { ...controlMatch, id: 'alternate' },
+    { ...controlMatch, labels: ['Visible title'] },
+    { ...controlMatch, requiredSelection: { role: 'option', attribute: 'data-id', value: 'sample-1' } },
+  ]) assert.equal(validVisualArguments('read-text', { controlMatch: match }), false);
+
+  const control = { role: 'rendered-item', label: '', x: 200, y: 100 };
+  const observed = { ...sample(), title: '', text: '', controls: [control], nextControlsOffset: null };
+  assert.equal(validateTextResult(observed), observed);
+  for (const changes of [{ title: 'Private title' }, { text: 'Private content' }, { scanLimited: true },
+    { controls: [control, control] }, { controls: [{ ...control, label: 'Private label' }] },
+    { controls: [{ ...control, className: 'card' }] }, { privateControlMatch: 'renderer-handle' }]) {
+    assert.throws(() => validateTextResult({ ...observed, ...changes }), /VISUAL_RESULT_INVALID/u);
+  }
+});
+
 test('linked items accept only bounded rendered titles and safe URLs', () => {
   const url = 'https://search.example/results';
   const policy = { origin: 'https://search.example', paths: ['/results'], root: '#results',
@@ -1193,4 +1215,108 @@ test('native fixed text reader: read-only documents, paging, secrets, stale fram
       await fs.rm(fixture, { recursive: true, force: true });
     }
   }
+});
+
+test('native roleless HTML and SVG matches retain one exact hit-tested node through hover', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 155_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'rendered-marker-')));
+  const server = http.createServer((request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><title>PRIVATE_PAGE_TITLE</title>
+      <style>
+        article { display: inline-block; vertical-align: top; width: 130px; height: 85px; margin-right: 10px; background: lightblue; }
+        article > button { width: 100%; height: 60px; }
+        g { fill: lightgreen; }
+        text { fill: black; }
+      </style>
+      <article class="card-mark" data-private="PRIVATE_ATTRIBUTE" onclick="record('html')"><span class="active-flag">PRIVATE_ITEM_TEXT</span></article>
+      <article class="collision-card"><span class="active-flag">Same marker A</span></article>
+      <article class="collision-card"><span class="active-flag">Same marker B</span></article>
+      <article class="action-card"><span class="active-flag">Independent action</span><button onclick="record('wrong')">Open</button></article>
+      <svg width="740" height="155">
+        <g class="map-mark" tabindex="0" onclick="record('svg')"><rect x="247" y="18" width="130" height="90"/>
+          <text x="254" y="39" class="active-flag">PRIVATE_SVG_TEXT</text></g>
+        <g class="replace-mark" onclick="record('wrong')" onmouseenter="replaceItem(this)"><rect x="405" y="18" width="130" height="90"/>
+          <text x="411" y="39" class="active-flag">Replace</text></g>
+        <g class="cover-mark" onclick="record('wrong')" onmouseenter="coverItem(this)"><rect x="563" y="18" width="130" height="90"/>
+          <text x="569" y="39" class="active-flag">Cover</text></g>
+      </svg>
+      <p id="evidence"></p>
+      ${request.url === '/password' ? '<label>Passphrase<input type="password" value="PRIVATE_PASSWORD"></label>' : ''}
+      <script>
+        const evidence = document.getElementById('evidence');
+        function record(label) { evidence.append(' ' + label); }
+        function replaceItem(element) {
+          const clone = element.cloneNode(true);
+          clone.removeAttribute('onmouseenter');
+          element.replaceWith(clone);
+          record('replaced');
+        }
+        function coverItem(element) {
+          const box = element.getBoundingClientRect();
+          const cover = document.createElement('div');
+          cover.style.cssText = 'position:fixed;z-index:10;background:white';
+          Object.assign(cover.style, { left: box.x+'px', top: box.y+'px', width: box.width+'px', height: box.height+'px' });
+          cover.onclick = () => record('wrong');
+          document.body.append(cover);
+          record('covered');
+        }
+      </script>`);
+  });
+  let browser;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 135_000 } });
+  const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
+  const observe = className => browser.call('read-text', { controlMatch: {
+    role: 'rendered-item', className, descendantClass: 'active-flag',
+  } });
+  const click = frame => {
+    const [{ x, y }] = frame.controls;
+    return browser.call('click', { frameId: frame.frameId, x, y });
+  };
+  ready(await browser.call('navigate', { url: origin }));
+  for (const [className, evidence] of [['card-mark', 'html'], ['map-mark', 'svg']]) {
+    const observed = ready(await observe(className));
+    assert.deepEqual(observed.controls, [{ role: 'rendered-item', label: '', x: observed.controls[0]?.x, y: observed.controls[0]?.y }]);
+    assert.equal(observed.title, '');
+    assert.equal(observed.text, '');
+    assert.doesNotMatch(JSON.stringify(observed), /PRIVATE_|active-flag|card-mark|map-mark|privateControlMatch/u);
+    assert.match(ready(await click(observed)).text, new RegExp(evidence, 'u'));
+    assert.equal((await click(observed)).reason, 'stale_frame');
+  }
+  for (const className of ['collision-card', 'action-card']) {
+    const observed = ready(await observe(className));
+    assert.deepEqual(observed.controls, []);
+    assert.equal(observed.scanLimited, false);
+    assert.equal((await browser.call('click', { frameId: observed.frameId, x: 20, y: 20 })).reason, 'stale_frame');
+  }
+  for (const [className, hoverEvidence] of [['replace-mark', 'replaced'], ['cover-mark', 'covered']]) {
+    const observed = ready(await observe(className));
+    assert.equal(observed.controls.length, 1);
+    assert.equal((await click(observed)).reason, 'stale_frame');
+    const after = ready(await browser.call('read-text'));
+    assert.match(after.text, new RegExp(hoverEvidence, 'u'));
+    assert.doesNotMatch(after.text, /\bwrong\b/u);
+  }
+  ready(await browser.call('navigate', { url: origin + '/password' }));
+  const blocked = await observe('card-mark');
+  assert.equal(blocked.reason, 'manual_control_active');
+  assert.equal(blocked.frameId, undefined);
+  assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE_PASSWORD/u);
 });

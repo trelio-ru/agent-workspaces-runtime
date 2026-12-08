@@ -7,11 +7,15 @@ export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:
 export function validVisualControlMatch(match) {
   const markerKeys = ['id', 'className', 'descendantClass'];
   if (!match || typeof match !== 'object' || Array.isArray(match)
-    || !['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox'].includes(match.role)
+    || !['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox', 'rendered-item'].includes(match.role)
     || ![...markerKeys, 'labels'].some(key => Object.hasOwn(match, key))
     || !Object.keys(match).every(key => ['role', 'labels', 'requiredSelection', ...markerKeys].includes(key))) return false;
   if (!markerKeys.every(key => !Object.hasOwn(match, key)
     || typeof match[key] === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(match[key]))) return false;
+  // A roleless element needs both independent structural markers. It has no
+  // accessible label or selection state that the caller can use as evidence.
+  if (match.role === 'rendered-item') return Object.keys(match).length === 3
+    && Object.hasOwn(match, 'className') && Object.hasOwn(match, 'descendantClass');
   if (Object.hasOwn(match, 'labels') && (!Array.isArray(match.labels) || !match.labels.length || match.labels.length > 12
     || !match.labels.every(label => typeof label === 'string' && label.length <= 120 && label.trim()
       && label.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(label)))) return false;
@@ -616,10 +620,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
     // Narrow the candidates before the scan limit. Keep the same native
     // role, disabled state, privacy and hit-test checks as ordinary controls.
-    const markedSelector = controlMatch && `:is(${selector})`
+    const renderedMarker = controlMatch?.role === 'rendered-item';
+    const descendantMarker = controlMatch?.descendantClass && `[class~="${controlMatch.descendantClass}"]`;
+    const markedSelector = controlMatch && (renderedMarker ? '' : `:is(${selector})`)
       + (controlMatch.id ? `[id="${controlMatch.id}"]` : '')
       + (controlMatch.className ? `[class~="${controlMatch.className}"]` : '')
-      + (controlMatch.descendantClass ? `:has([class~="${controlMatch.descendantClass}"])` : '');
+      + (descendantMarker ? `:has(${descendantMarker})` : '');
+    const independentControl = renderedMarker && `${selector},a,summary,iframe,frame,object,embed,[aria-disabled="true"],`
+      + '[role~="tab" i],[role~="treeitem" i],[role~="switch" i],[role~="menuitemcheckbox" i],[role~="menuitemradio" i]';
     const allCandidates = includeControls && !(renderedItems && protectedContent)
       ? [...source.querySelectorAll(markedSelector || (rowsOnly ? rowSelector : listItemsOnly ? '[role="listitem"],li' : selector))] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
@@ -715,6 +723,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let matchedControlHandle;
     for (const element of candidates) {
       if (!semanticControls && controls.length >= 40) break;
+      if (renderedMarker && (!(element instanceof HTMLElement || element instanceof SVGElement)
+        || element.hasAttribute('role') || privateText(element))) continue;
       // Native checkbox/radio inputs are often 1px or clipped while their
       // associated label is the actual visible click target. Use that exact
       // HTML association, not a guessed parent or a site's CSS structure.
@@ -755,6 +765,19 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const hit = source.elementFromPoint(x - shiftX, y - shiftY);
       if (!hit || (hit !== point && !point.contains(hit))) { if (toggle) controlStats.occluded++; continue; }
       if (sourceFrame && document.elementFromPoint(x, y) !== sourceFrame) continue;
+      if (renderedMarker) {
+        // The point must belong to this visible item, not an embedded editor
+        // or a separate actionable descendant such as its own menu button.
+        // The worker repeats this rendering check on the same node after hover.
+        if (hit.closest(independentControl) || privateText(hit)) continue;
+        const markers = element.querySelectorAll(descendantMarker);
+        if (markers.length > 1200) { scanLimited = true; break; }
+        if (![...markers].some(marker => !hidden(marker) && !privateText(marker))) continue;
+        if (++matchedControls > 1) break;
+        matchedControlHandle = panelHandle(element);
+        controls.push({ role: 'rendered-item', label: '', x, y });
+        continue;
+      }
       // ARIA textboxes and plaintext-only editables are field values too.
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
@@ -854,6 +877,13 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       }
       controls.push(control);
       if (standaloneBrowser && !protectedContent && role === 'select') selects.push([control, element]);
+    }
+    if (renderedMarker) {
+      const unique = !scanLimited && matchedControls === 1;
+      // Geometry is useful only together with the private, one-click handle.
+      // Leave text, labels, markers and ambiguous points in the renderer.
+      return respond({ title: '', text: '', controls: unique ? controls : [], nextOffset: null,
+        scanLimited, nextControlsOffset: null, ...(unique ? { privateControlMatch: matchedControlHandle } : {}) });
     }
     let itemViewport;
     const [scrollport] = itemScrollports, [table] = rowTables;
@@ -1082,6 +1112,9 @@ export function validateTextResult(v) {
     const itemText = Object.hasOwn(c || {}, 'itemText'), itemTextLimited = Object.hasOwn(c || {}, 'itemTextLimited');
     const itemTop = Object.hasOwn(c || {}, 'itemTop');
     const focused = Object.hasOwn(c || {}, 'focused');
+    if (c?.role === 'rendered-item' && (!semantic || v.credentialContentOmitted || v.scanLimited || v.title !== '' || v.text !== ''
+      || v.controls.length !== 1 || v.nextControlsOffset !== null || v.nextOffset !== null
+      || c.label !== '' || !exact(c, ['role', 'label', 'x', 'y']))) fail();
     if (focused && (!semantic || v.credentialContentOmitted || c.role !== 'textbox' || c.label !== '' || c.focused !== true)) fail();
     if (itemText !== listMode || itemText && !string(c.itemText, 1600)
       || itemTextLimited && (!itemText || c.itemTextLimited !== true)
@@ -1097,7 +1130,7 @@ export function validateTextResult(v) {
     if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
       ...(hasRowIndex ? ['rowIndex'] : []), ...(hasCells ? ['cells'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
       ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...(revisions ? ['current'] : []), ...flags])
-      || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem'] : [])].includes(c.role)
+      || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem', 'rendered-item'] : [])].includes(c.role)
       || !string(c.label, listMode ? 480 : 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y)
       || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
     for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean'
