@@ -19,6 +19,16 @@ test('private Drive read-back accepts only the native file click shape', () => {
   }
 });
 
+test('Sheets PDF opt-in is exclusive and attached to one fresh file click', () => {
+  const args = { frameId: randomUUID(), x: 1, y: 1, sheetPdfExport: true };
+  assert.equal(validVisualArguments('download-attachment', args), true);
+  assert.equal(validVisualArguments('click', args), false);
+  for (const change of [{ frameId: 'unknown' }, { y: -1 }, { sheetPdfExport: false }, { sheetPdfExport: '/pdf' },
+    { inlineMimeType: 'text/csv' }, { driveVersionDownload: true }, { internalOfficeExport: 'docx' }, { internalDriveRead: true }]) {
+    assert.equal(validVisualArguments('download-attachment', { ...args, ...change }), false);
+  }
+});
+
 test('file-only destinations and diagnostic stages have a closed signed contract', () => {
   const origins = ['https://z.files.test', 'https://a.files.test'];
   assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins }, true), { origins: [...origins].sort() });

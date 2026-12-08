@@ -423,7 +423,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }, { urls: config.matches, types: ['main_frame', 'sub_frame', 'other'] }, ['responseHeaders']);
     chrome.downloads.onCreated.addListener(item => {
       const pending = pendingFileLink;
-      if (!pending?.inputAt || !nativeAttachmentUrl(item.url, pending.origin)
+      if (!pending?.inputAt || pending.sheetPdfPath || !nativeAttachmentUrl(item.url, pending.origin)
         || Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > attachmentByteLimit) {
         void chrome.downloads.cancel(item.id).catch(() => {});
       }
@@ -487,7 +487,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Fetch Document event. This receipt belongs to the reviewed click only
       // when Chrome names its original attached top frame or direct child.
       const pending = pendingFileLink;
-      if (pending?.inputAt && !pending.claimed && source.tabId === pending.tabId
+      if (pending?.inputAt && !pending.sheetPdfPath && !pending.claimed && source.tabId === pending.tabId
         && pending.generation === navigationGeneration(source.tabId) && Date.now() < pending.until
         && (params.frameId === pending.mainFrameId || childFrames.get(source.tabId)?.get(params.frameId) === pending.mainFrameId)
         && nativeAttachmentUrl(params.url, pending.origin)) {
@@ -558,14 +558,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Only one reviewed file-button click enables Document request-stage
       // routing. Some viewers use a same-tab navigation or a download iframe
       // instead of window.open. Cancel that exact GET before network dispatch,
-      // then reuse the ordinary main-document file receiver. Never inspect an
-      // XHR/body, replay a POST, or leave Request interception enabled at rest.
+      // then reuse the ordinary main-document file receiver. Sheets printing
+      // instead continues the original browser form submission once.
       if (!source.sessionId && params.responseStatusCode === undefined && params.responseHeaders === undefined && params.responseErrorReason === undefined) {
         const originalPending = pendingFileLink;
         void (async () => {
           const pending = originalPending;
-          if (!pending || pending.claimed || source.tabId !== pending.tabId || params.resourceType !== 'Document') {
+          if (!pending || source.tabId !== pending.tabId || params.resourceType !== 'Document') {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
+          }
+          if (pending.sheetPdfPath) {
+            await routeSheetPdfRequest(pending, params);
+            return;
+          }
+          if (pending.claimed) {
+            await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+            return;
           }
           const main = params.frameId === pending.mainFrameId;
           // Chromium can wait for either frame's provisional navigation
@@ -605,10 +613,35 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         })().catch(() => originalPending?.reject(Error('operation_failed')));
         return;
       }
-      // Fixed response-stage Document interception only; never request a body,
-      // evaluate site code or return headers/URLs through the pixels/text API.
+      // Only a positively identified incoming file may reach the bounded
+      // receiver. Ordinary documents never expose their body or raw headers.
       // DNR still bounds every main-frame destination and blocks attachments.
       void (async () => {
+        const pdf = pendingFileLink;
+        const request = pdf?.sheetPdfRequest;
+        if (request && source.tabId === pdf.tabId && !source.sessionId && params.requestId === request.requestId) {
+          try {
+            if (params.resourceType !== 'Document' || params.frameId !== request.frameId
+              || params.request?.method !== 'POST' || params.request.url !== request.url) throw Error('attachment_unsupported');
+            // Chromium can report a failed connection without an HTTP
+            // response. No format judgement or automatic retry applies.
+            if (params.responseErrorReason !== undefined) throw Error('operation_failed');
+            if (params.responseStatusCode === 307 && !pdf.downloadOnlyUrl) {
+              await prepareSheetPdfRedirect(pdf, params);
+              await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+              return;
+            }
+            await receiveAttachment(pdf, params);
+          } catch (error) {
+            // Never render or follow an error/redirect from a print form.
+            // Resolve the held navigation locally and keep the editor open.
+            await command(source.tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 204,
+              responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' })
+              .catch(() => command(source.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' }).catch(() => {}));
+            pdf.reject(error);
+          }
+          return;
+        }
         const download = pendingAttachment;
         if (download && source.tabId === download.tabId && !source.sessionId
             && params.frameId === download.mainFrameId && params.resourceType === 'Document') {
@@ -716,6 +749,59 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (frame?.tabId === source.tabId) frame = undefined;
     }
   });
+  async function routeSheetPdfRequest(print, params) {
+    const url = new URL(params.request.url);
+    const request = print.sheetPdfRequest;
+    const printRoute = url.origin === print.origin && /^\/spreadsheets\/d\/[^/]+\/pdf$/u.test(url.pathname);
+    const initial = printRoute && url.pathname === print.sheetPdfPath;
+    const destination = url.href === print.downloadOnlyUrl;
+    if (!printRoute && !destination) {
+      await command(print.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+      return;
+    }
+    // Both hops must be Chromium's original form navigation. It supplies
+    // the POST, request and frame identities. The skill never constructs a
+    // request, reads form data or retries a submission.
+    const original = !request && initial && print.inputAt
+      && childFrames.get(print.tabId)?.get(params.frameId) === print.mainFrameId;
+    const redirected = request && destination && !request.redirected && params.frameId === request.frameId
+      && (params.redirectedRequestId === request.requestId || (request.networkId && params.networkId === request.networkId));
+    if (params.request.method !== 'POST' || url.username || url.password || (!original && !redirected)) {
+      await command(print.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' });
+      if (!request) print.reject(Error('attachment_link_required'));
+      return;
+    }
+    try { print.check(); }
+    catch (error) {
+      // Explicitly stop a stale submission while it is still paused. Restoring
+      // the normal interception patterns is not a request cancellation.
+      await command(print.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' }).catch(() => {});
+      throw error;
+    }
+    print.sheetPdfRequest = { requestId: params.requestId, frameId: params.frameId, networkId: params.networkId,
+      url: url.href, redirected: Boolean(redirected) };
+    if (original) print.advance();
+    await command(print.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+  }
+  async function prepareSheetPdfRedirect(print, params) {
+    const locations = params.responseHeaders?.filter(header => header.name.toLowerCase() === 'location');
+    let target;
+    try { if (locations?.length === 1) target = new URL(locations[0].value, print.sheetPdfRequest.url); } catch { /* Invalid Location. */ }
+    const workbookId = print.sheetPdfPath.split('/')[3];
+    if (!target || target.protocol !== 'https:' || target.port || target.username || target.password || target.hash
+      || !target.hostname.endsWith('.googleusercontent.com')
+      || !config.attachmentRedirectDomains?.some(domain => target.hostname === domain || target.hostname.endsWith('.' + domain))
+      || !target.pathname.startsWith('/pdf/') || !target.pathname.split('/').includes(workbookId)) {
+      throw Error('attachment_unsupported');
+    }
+    print.check();
+    print.downloadOnlyUrl = await exactFileRuleUrl(target, 'redirect');
+    // Keep the reservation to the one CDN URL returned by the browser's 307.
+    // It only bypasses the attachment fallback for a PDF POST in this tab.
+    guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
+    await guardUpdate;
+    print.check();
+  }
   async function prepareAttachmentRedirect(download, params, sourceUrl) {
     const locations = params.responseHeaders.filter(header => header.name.toLowerCase() === 'location');
     if (locations.length !== 1 || typeof locations[0].value !== 'string' || !locations[0].value.trim()) {
@@ -807,6 +893,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (['content-type', 'content-length', 'content-disposition', 'content-encoding'].includes(name)) { if (headers.has(name)) throw refuse('invalid_headers'); headers.set(name, header.value); }
     }
     const mimeType = (headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+    if (download.sheetPdfPath && mimeType !== 'application/pdf') throw refuse('unsupported_mime');
     const types = download.audioOnly
       ? /^(?:audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|opus|mp4|x-m4a|aac|aacp|flac|x-flac)|application\/(?:ogg|octet-stream))$/u
       : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|rtf)|application\/(?:octet-stream|pdf|rtf|zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
@@ -814,7 +901,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // bytes under the active file policy. Inline site resources and HTML views
     // remain on the existing narrow receiver or are rejected before body I/O.
     const explicit = /^attachment(?:\s*;|$)/iu.test((headers.get('content-disposition') || '').trim());
-    const explicitFile = !download.audioOnly && Boolean(config.attachmentFilePolicy) && explicit;
+    // A Sheets print result must pass the PDF byte check at the host. The
+    // general opaque-original fallback must not persist a counterfeit PDF.
+    const explicitFile = !download.sheetPdfPath && !download.audioOnly && Boolean(config.attachmentFilePolicy) && explicit;
     if (download.explicitRequired && !explicitFile) throw refuse('unsupported_mime');
     if (!types.test(mimeType) && !explicitFile) {
       const families = { 'audio/webm': 'webm', 'video/webm': 'webm', 'audio/amr': 'amr', 'audio/3gpp': '3gpp' };
@@ -823,10 +912,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     const length = headers.get('content-length');
     if (length !== undefined && (!/^\d{1,10}$/u.test(length) || Number(length) > maximum)) throw Error('attachment_too_large');
-    const check = () => {
+    const check = download.check ?? (() => {
       download.signal?.throwIfAborted();
       if (pendingAttachment !== download || Date.now() >= download.until || Date.now() >= config.deadlineAt) throw Error('operation_failed');
-    };
+    });
     check();
     // Only valid response headers and actual body bytes renew this transfer.
     // The signed session expiry remains immutable, including on slow links.
@@ -883,7 +972,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' });
       check();
       const suggestedName = dispositionFilename(headers.get('content-disposition')) || download.suggestedName;
-      const sourceExtension = !download.audioOnly && (suggestedName ? downloadSuffix(suggestedName) : urlDownloadSuffix(params.request.url));
+      const sourceExtension = !download.sheetPdfPath && !download.audioOnly
+        && (suggestedName ? downloadSuffix(suggestedName) : urlDownloadSuffix(params.request.url));
       download.resolve({ state: 'ready', file: { mimeType, dataBase64, ...(explicitFile ? { explicitFile: true } : {}),
         ...(sourceExtension ? { sourceExtension } : {}) } });
     } finally {
@@ -2454,7 +2544,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (driveVersionDownload && (config.standaloneBrowser || !config.attachmentFilePolicy || origin !== 'https://drive.google.com')) {
         throw Error('invalid_input');
       }
-      const link = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
+      let sheetPdfPath;
+      if (args.sheetPdfExport) {
+        const workbook = /^https:\/\/docs\.google\.com(\/spreadsheets\/d\/[A-Za-z0-9_-]{12,180})\/edit(?:#gid=\d{1,14})?$/u
+          .exec(documentReference(f.documentUrl) ?? '');
+        if (!workbook || config.standaloneBrowser || !config.attachmentFilePolicy) throw Error('invalid_input');
+        sheetPdfPath = workbook[1] + '/pdf';
+      }
+      const link = sheetPdfPath ? undefined
+        : await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
       signal?.throwIfAborted();
       // A visible Blob link has no network body for Fetch to receive.
       // Let the exact requested click start the native browser transfer.
@@ -2477,6 +2575,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             generation, nonce, resolve, reject, claimed: false, until, origin, driveVersionDownload, suggestedName: link?.suggestedName,
             nativeExtensions: new Map(), responseExtensions: new Map() };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
+          if (sheetPdfPath) {
+            const print = pendingFileLink;
+            Object.assign(print, { sheetPdfPath, signal, check() {
+              signal?.throwIfAborted();
+              if (pendingFileLink !== print || Date.now() >= print.until) throw Error('operation_failed');
+              if (manual || authenticating || guardFailed || !guardedTabs.has(print.tabId)
+                || navigationGeneration(print.tabId) !== print.generation) throw Error('stale_frame');
+            }, advance() {
+              // Only the exact form request and then actual stream progress
+              // renew the idle timer. The signed session expiry remains fixed.
+              clearTimeout(linkTimer);
+              print.until = Math.min(config.deadlineAt, Date.now() + 30_000);
+              linkTimer = setTimeout(() => reject(Error('operation_failed')), Math.max(0, print.until - Date.now()));
+            } });
+          }
         });
         destination.catch(() => {});
         try {
@@ -2486,17 +2599,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           for (const { frame: child } of tree.frameTree.childFrames || []) {
             rememberChildFrame(f.tabId, child.id, f.mainFrameId);
           }
-          const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, { frameId: 0 });
-          if (!ack?.ready) throw Error('attachment_link_required');
-          assertInputCurrent(f);
-          // Install into the live top document at the point of use. The
-          // startup listener may have been destroyed by document.open().
-          // Chrome returns the result of this fixed function directly.
-          const [installed] = await chrome.scripting.executeScript({
-            target: { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
-            func: armAttachmentButton, args: [nonce, x, y, until],
-          });
-          if (installed?.result !== true) throw Error('attachment_link_required');
+          if (!sheetPdfPath) {
+            const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, { frameId: 0 });
+            if (!ack?.ready) throw Error('attachment_link_required');
+            assertInputCurrent(f);
+            // The ordinary popup router belongs to the live top document.
+            // Sheets submits its print form in a child and needs no router.
+            const [installed] = await chrome.scripting.executeScript({
+              target: { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
+              func: armAttachmentButton, args: [nonce, x, y, until],
+            });
+            if (installed?.result !== true) throw Error('attachment_link_required');
+          }
           intercepting = true;
           await command(f.tabId, 'Fetch.enable', { patterns: [
             { resourceType: 'Document', requestStage: 'Request' },
@@ -2514,16 +2628,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
           candidate = await destination;
+          if (sheetPdfPath) return candidate;
           if (candidate?.nativeUrl) {
             await command(f.tabId, 'Fetch.enable', documentResponses);
             intercepting = false;
             return await receiveNativeAttachment(pendingFileLink, candidate.nativeUrl, signal);
           }
         } finally {
+          const printRedirect = sheetPdfPath && pendingFileLink?.downloadOnlyUrl;
           clearTimeout(linkTimer); pendingFileLink = undefined;
           signal?.removeEventListener('abort', abort);
+          if (printRedirect) {
+            guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
+            await guardUpdate;
+          }
           if (intercepting) await command(f.tabId, 'Fetch.enable', documentResponses);
-          await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
+          if (!sheetPdfPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
         }
       }
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
@@ -2823,6 +2943,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         rules.push({ id: ruleId++, priority: 2, action: { type: 'allow' }, condition: {
           regexFilter: '^' + escapeRule(pendingAttachment.downloadOnlyUrl) + '$', isUrlFilterCaseSensitive: true,
           tabIds: [pendingAttachment.tabId], resourceTypes: ['main_frame'], requestMethods: ['get'],
+        } });
+      }
+      if (pendingFileLink?.sheetPdfPath && pendingFileLink.downloadOnlyUrl && guardedTabs.has(pendingFileLink.tabId)) {
+        rules.push({ id: ruleId++, priority: 4, action: { type: 'allow' }, condition: {
+          regexFilter: '^' + escapeRule(pendingFileLink.downloadOnlyUrl) + '$', isUrlFilterCaseSensitive: true,
+          tabIds: [pendingFileLink.tabId], resourceTypes: ['sub_frame'], requestMethods: ['post'],
+          responseHeaders: [{ header: 'content-type', values: ['application/pdf', 'application/pdf;*'] }],
         } });
       }
       // This profile and its signed navigation policy live for one browser

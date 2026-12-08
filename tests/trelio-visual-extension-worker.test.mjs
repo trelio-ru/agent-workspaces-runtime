@@ -1431,7 +1431,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
   assert.equal(JSON.stringify(sent).includes('PRIVATE_NATIVE_LOST_REPLY'), false);
 });
 
-test('one file-menu click routes only a fresh native GET without querying a paused frame', async () => {
+test('one file-menu click routes a native GET or the exact signed Sheets print submission', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
@@ -1441,6 +1441,9 @@ test('one file-menu click routes only a fresh native GET without querying a paus
   const direct = 'https://files.direct.test/fixture.svg?sig=PRIVATE_FILE_ID';
   const driveWarmup = 'https://drive.usercontent.google.com/auth_warmup?sig=PRIVATE_SETUP_ID';
   const driveFolder = 'https://drive.google.com/drive/folders/synthetic_folder';
+  const workbook = 'https://docs.google.com/spreadsheets/d/synthetic_book_123';
+  const sheetPdf = workbook + '/pdf?nonce=PRIVATE_PRINT_NONCE';
+  const printCdn = 'https://synthetic-sheets.googleusercontent.com/pdf/synthetic/synthetic_book_123/file?q=PRIVATE_PDF_TOKEN';
   const foreignCdn = cdn.replace('download.test', 'download.test.other');
   const redirectLocations = {
     'cdn-foreign': foreignCdn,
@@ -1449,7 +1452,7 @@ test('one file-menu click routes only a fresh native GET without querying a paus
     'cdn-invalid-location': 'https://[PRIVATE_MARKER',
     'cdn-too-long': direct + 'x'.repeat(1536),
   };
-  let exactFileRequests = 0, drivePreparations = 0, claimedWarmups = 0;
+  let exactFileRequests = 0, drivePreparations = 0, claimedWarmups = 0, printSubmissions = 0;
   const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
       runtime: { id: 'fixture', onMessage: events },
@@ -1473,7 +1476,7 @@ test('one file-menu click routes only a fresh native GET without querying a paus
           if (method === 'Fetch.enable') stages.push(args.patterns.map(p => p.requestStage).join(','));
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
             clicks++; paused = true;
-            if (mode === 'iframe' || mode === 'drive-version') {
+            if (mode === 'iframe' || mode === 'drive-version' || mode.startsWith('print-')) {
               // 1C creates the hidden iframe during the save action, after the
               // original tree was read and before the browser pauses its GET.
               nativeEvent({ tabId: 1 }, 'Page.frameAttached', { frameId: 'child', parentFrameId: 'main' });
@@ -1482,8 +1485,43 @@ test('one file-menu click routes only a fresh native GET without querying a paus
             queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', mode.startsWith('drive-')
               ? { requestId: 'drive-prep', frameId: mode === 'drive-version' ? 'child' : 'main', resourceType: 'Document',
                 request: { method: 'GET', url: driveWarmup } }
-              : { requestId: 'original-click', frameId: mode === 'iframe' ? 'child' : 'main', resourceType: 'Document',
+              : mode.startsWith('print-') ? {
+                requestId: 'native-print', frameId: mode === 'print-top' ? 'main' : 'child', resourceType: 'Document',
+                request: { method: 'POST', url: mode === 'print-other' ? sheetPdf.replace('synthetic_book_123', 'synthetic_book_456') : sheetPdf },
+              } : { requestId: 'original-click', frameId: mode === 'iframe' ? 'child' : 'main', resourceType: 'Document',
                 request: { method: mode === 'post' ? 'POST' : 'GET', url: mode === 'foreign' ? 'https://foreign.test/original' : 'https://example.test/original' } }));
+          }
+          if (method === 'Fetch.continueRequest' && args.requestId === 'native-print') {
+            assert.deepEqual(JSON.parse(JSON.stringify(args)), { requestId: 'native-print' });
+            const printRule = rules.find(rule => rule.condition.requestMethods?.includes('post'));
+            if (printRule) {
+              assert.deepEqual(JSON.parse(JSON.stringify(printRule.condition)), {
+                regexFilter: '^' + printCdn.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', isUrlFilterCaseSensitive: true,
+                tabIds: [1], resourceTypes: ['sub_frame'], requestMethods: ['post'],
+                responseHeaders: [{ header: 'content-type', values: ['application/pdf', 'application/pdf;*'] }],
+              });
+              queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+                requestId: 'native-print-result', redirectedRequestId: 'native-print', frameId: 'child', resourceType: 'Document',
+                request: { method: 'POST', url: printCdn },
+              }));
+              return {};
+            }
+            printSubmissions++;
+            queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+              requestId: 'native-print', frameId: mode === 'print-wrong-frame' ? 'main' : 'child', resourceType: 'Document',
+              request: { method: 'POST', url: sheetPdf },
+              responseStatusCode: mode === 'print-redirect' ? 302 : mode.startsWith('print-cdn') ? 307 : 200,
+              responseHeaders: mode.startsWith('print-cdn') ? [{ name: 'Location', value: mode === 'print-cdn-other'
+                ? printCdn.replace('synthetic_book_123', 'synthetic_book_456') : printCdn }]
+                : [{ name: 'Content-Type', value: mode === 'print-html' ? 'text/html' : 'application/pdf' }],
+            }));
+          }
+          if (method === 'Fetch.continueRequest' && args.requestId === 'native-print-result') {
+            queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+              requestId: args.requestId, frameId: 'child', resourceType: 'Document', request: { method: 'POST', url: printCdn },
+              ...(mode === 'print-cdn-reset' ? { responseErrorReason: 'ConnectionReset' }
+                : { responseStatusCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'application/pdf' }] }),
+            }));
           }
           if (method === 'Fetch.continueRequest' && args.requestId === 'drive-prep') {
             drivePreparations++;
@@ -1596,10 +1634,11 @@ test('one file-menu click routes only a fresh native GET without querying a paus
         receiveResult?.(message);
       }
     } };
-  startWorker({ origins: ['https://example.test', 'https://drive.google.com', 'https://drive.usercontent.google.com'],
-    domains: [], matches: ['https://example.test/*', 'https://drive.google.com/*', 'https://drive.usercontent.google.com/*'],
+  startWorker({ origins: ['https://example.test', 'https://drive.google.com', 'https://drive.usercontent.google.com', 'https://docs.google.com'],
+    domains: [], matches: ['https://example.test/*', 'https://drive.google.com/*', 'https://drive.usercontent.google.com/*', 'https://docs.google.com/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text',
-    attachmentDownloads: true, attachmentRedirectDomains: ['download.test'],
+    attachmentDownloads: true, attachmentRedirectDomains: ['download.test', 'googleusercontent.com'],
+    referenceRoutes: [{ origin: 'https://docs.google.com', prefix: '/spreadsheets/d/', suffix: '/edit', selector: 'gid' }],
     attachmentFilePolicy: { origins: ['https://files.direct.test'] }, deadlineAt: Date.now() + 120_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
@@ -1754,6 +1793,34 @@ test('one file-menu click routes only a fresh native GET without querying a paus
   const beforeForeign = clicks;
   assert.equal((await dispatch('download-attachment', { frameId: foreign.frameId, x: 10, y: 20, driveVersionDownload: true })).reason, 'invalid_input');
   assert.equal(clicks, beforeForeign);
+  const foreignPrint = await dispatch('read-text');
+  assert.equal((await dispatch('download-attachment', { frameId: foreignPrint.frameId, x: 10, y: 20, sheetPdfExport: true })).reason, 'invalid_input');
+  for (const [next, optIn, reason, submissions, streams] of [
+    ['print-ok', true, undefined, 1, 1],
+    ['print-ok', false, 'attachment_link_required', 0, 0],
+    ['print-other', true, 'attachment_link_required', 0, 0],
+    ['print-top', true, 'attachment_link_required', 0, 0],
+    ['print-wrong-frame', true, 'attachment_unsupported', 1, 0],
+    ['print-html', true, 'attachment_unsupported', 1, 0],
+    ['print-redirect', true, 'attachment_unsupported', 1, 0],
+    ['print-cdn-other', true, 'attachment_unsupported', 1, 0],
+    ['print-cdn-reset', true, 'operation_failed', 1, 0],
+    ['print-cdn', true, undefined, 1, 1],
+  ]) {
+    mode = next;
+    currentUrl = workbook + '/edit#gid=21';
+    const observed = await dispatch('read-text');
+    const before = [clicks, printSubmissions, reads];
+    const result = await dispatch('download-attachment', { frameId: observed.frameId, x: 10, y: 20,
+      ...(optIn ? { sheetPdfExport: true } : {}) });
+    assert.deepEqual([clicks - before[0], printSubmissions - before[1], reads - before[2]], [1, submissions, streams]);
+    assert.equal(result.reason, reason);
+    assert.equal(result.file?.mimeType, streams ? 'application/pdf' : undefined);
+    assert.equal(result.file?.dataBase64, streams ? 'AQID' : undefined);
+    assert.equal(currentUrl, workbook + '/edit#gid=21');
+    assert.equal(stages.at(-1), 'Response');
+    assert.ok(!rules.some(rule => rule.condition.requestMethods?.includes('post')), 'the PDF CDN rule is removed before the next browser action');
+  }
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 
