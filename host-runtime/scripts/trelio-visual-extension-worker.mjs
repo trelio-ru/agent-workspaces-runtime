@@ -33,7 +33,74 @@ export function visualDownloadSuffix(name) {
   return /^.+\.([a-z0-9][a-z0-9_+-]{0,217})$/iu.exec(leaf ?? '')?.[1];
 }
 
-export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink, readablePageUrl) {
+/** Fixed isolated-world hit test for a direct, route-bound child frame. */
+export function inspectEmbeddedControl(route, names, reviewedPoint) {
+  if (self === top || window.parent !== top || location.origin !== route.origin
+    || !location.pathname.startsWith(route.pathPrefix)) return null;
+  if ([...document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')].some(element =>
+    element.getClientRects().length && getComputedStyle(element).visibility === 'visible')) return { blocked: true };
+
+  const controlSelector = 'button,[role="button"],[role="tab"],[role="option"],[role="row"],[tabindex]';
+  const candidates = [...document.querySelectorAll(controlSelector)]
+    .filter(element => names.includes((element.getAttribute('aria-label') || element.innerText || '').trim().replace(/\s+/gu, ' '))
+      && !element.matches(':disabled,[aria-disabled="true"]'));
+  const reviewedHit = reviewedPoint && document.elementFromPoint(reviewedPoint.x, reviewedPoint.y);
+  const clickable = candidates.flatMap(element => {
+    const rect = element.getBoundingClientRect();
+    const x = Math.floor((rect.left + rect.right) / 2), y = Math.floor((rect.top + rect.bottom) / 2);
+    // Keep distinct visible candidates ambiguous. For the reviewed candidate
+    // the old point is also eligible when hover restyles its visual centre.
+    const centerHit = element.contains(document.elementFromPoint(x, y));
+    return rect.width >= 2 && rect.height >= 2 && (centerHit || reviewedHit && element.contains(reviewedHit)) ? [{ element, x, y }] : [];
+  });
+  if (clickable.length !== 1) return { control: null };
+  const [{ element, x, y }] = clickable;
+  const point = reviewedPoint ?? { x, y };
+  const hit = reviewedPoint ? reviewedHit : document.elementFromPoint(x, y);
+  if (!hit || !element.contains(hit)) return { control: null };
+
+  // The page cannot access this WeakMap in the isolated world. A replacement
+  // with the same label/rectangle earns a different identity. Also retain
+  // the nested action under the pointer, if the control contains one.
+  const handles = globalThis[Symbol.for('trelio.embedded-control-handles')] ??= new WeakMap();
+  const getHandle = node => {
+    // Same-document history can keep the DOM while changing the panel path.
+    // Bind that path privately so a different route cannot inherit input.
+    const saved = handles.get(node);
+    if (saved?.path === location.pathname) return saved.handle;
+    const handle = crypto.randomUUID();
+    handles.set(node, { path: location.pathname, handle });
+    return handle;
+  };
+  const nested = hit.closest(controlSelector + ',a[href],input,select,textarea');
+  const action = nested && element.contains(nested) ? nested : element;
+  return { control: { x: point.x, y: point.y, handle: getHandle(element), action: getHandle(action) } };
+}
+
+/** Project a reviewed child point through the exact visible embedding. */
+export function projectEmbeddedControlPoint(route, childPoint) {
+  const visible = [...document.querySelectorAll('iframe')].flatMap(frame => {
+    const url = new URL(frame.src, location.href);
+    return url.origin === route.origin && url.pathname.startsWith(route.pathPrefix)
+      && frame.getClientRects().length > 0 ? [{ frame, path: url.pathname }] : [];
+  });
+  if (visible.length !== 1) return null;
+  const [{ frame, path }] = visible;
+  const rect = frame.getBoundingClientRect();
+  const x = Math.floor(rect.left + frame.clientLeft + childPoint.x);
+  const y = Math.floor(rect.top + frame.clientTop + childPoint.y);
+  if (document.elementFromPoint(x, y) !== frame) return null;
+  // The parent can replace an iframe at the same origin and screen position
+  // after the child has replied. This binding retires the original projection.
+  const handles = globalThis[Symbol.for('trelio.embedded-frame-handles')] ??= new WeakMap();
+  const saved = handles.get(frame);
+  if (saved?.path === path) return { x, y, embedding: saved.handle };
+  const embedding = crypto.randomUUID();
+  handles.set(frame, { path, handle: embedding });
+  return { x, y, embedding };
+}
+
+export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink, readablePageUrl, embeddedControl) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
   const secretBrowserOperations = new Set([
@@ -1735,7 +1802,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const parentAddress = f.documentUrl;
     if (!documentReference(parentAddress, undefined, undefined, true)) throw Error('stale_frame');
 
-    const point = async () => {
+    const route = { origin: 'https://drive.google.com', pathPrefix: '/picker/' };
+    const point = async reviewedPoint => {
       signal?.throwIfAborted();
       assertInputCurrent(f);
 
@@ -1743,46 +1811,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // fixed isolated reader runs in the direct Drive picker child itself;
       // it returns only the location of one literal control, never file rows,
       // field values or the iframe URL.
-      const children = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, args: [labels], world: 'ISOLATED',
-        func: names => {
-          if (self === top || window.parent !== top || location.origin !== 'https://drive.google.com'
-            || !location.pathname.startsWith('/picker/')) return null;
-          if ([...document.querySelectorAll('input[type="password"],input[autocomplete="one-time-code" i]')].some(element =>
-            element.getClientRects().length && getComputedStyle(element).visibility === 'visible')) return { blocked: true };
-          const candidates = [...document.querySelectorAll('button,[role="button"],[role="tab"],[role="option"],[role="row"],[tabindex]')]
-            .filter(element => names.includes((element.getAttribute('aria-label') || element.innerText || '').trim().replace(/\s+/gu, ' '))
-              && !element.matches(':disabled,[aria-disabled="true"]'));
-          const clickable = candidates.flatMap(element => {
-            const rect = element.getBoundingClientRect();
-            const x = Math.floor((rect.left + rect.right) / 2), y = Math.floor((rect.top + rect.bottom) / 2);
-            return rect.width >= 2 && rect.height >= 2 && element.contains(document.elementFromPoint(x, y)) ? [{ x, y }] : [];
-          });
-          return { control: clickable.length === 1 ? clickable[0] : null };
-        } });
+      const children = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, args: [route, labels, reviewedPoint ?? null], world: 'ISOLATED',
+        func: embeddedControl.inspect });
       const active = children.filter(entry => entry.result);
       if (active.some(entry => entry.result.blocked)) throw credentialFormRefusal();
       if (active.length !== 1 || !active[0].result.control || !active[0].documentId) throw Error('panel_input_not_dispatched');
       const [{ frameId: childId, documentId, result: { control } }] = active;
-      const [hit] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, args: [control], world: 'ISOLATED',
-        func: childPoint => {
-          const visible = [...document.querySelectorAll('iframe')].filter(element => {
-            const url = new URL(element.src, location.href);
-            return url.origin === 'https://drive.google.com' && url.pathname.startsWith('/picker/')
-              && element.getClientRects().length > 0;
-          });
-          if (visible.length !== 1) return null;
-          const [frame] = visible, rect = frame.getBoundingClientRect();
-          const x = Math.floor(rect.left + frame.clientLeft + childPoint.x);
-          const y = Math.floor(rect.top + frame.clientTop + childPoint.y);
-          return document.elementFromPoint(x, y) === frame ? { x, y } : null;
-        } });
+      const [hit] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, args: [route, { x: control.x, y: control.y }],
+        world: 'ISOLATED', func: embeddedControl.project });
       if (!hit?.result) throw Error('panel_input_not_dispatched');
       const current = (await command(tabId, 'Page.getFrameTree')).frameTree.frame;
       signal?.throwIfAborted();
       assertInputCurrent(f);
       if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
         || committedBrowserFrameUrl(current) !== parentAddress || currentDialog()) throw Error('panel_input_not_dispatched');
-      return { childId, documentId, ...hit.result };
+      return { childId, documentId, control, ...hit.result };
     };
 
     const reviewed = await point();
@@ -1791,8 +1834,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     observedFrameId = undefined;
     const { x, y } = reviewed;
     await command(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-    const live = await point();
-    if (live.childId !== reviewed.childId || live.documentId !== reviewed.documentId || live.x !== x || live.y !== y) {
+    const live = await point({ x: reviewed.control.x, y: reviewed.control.y });
+    // Keep both levels of the original hit test. A centre shift alone is
+    // harmless, but a moved iframe or replaced native control needs review.
+    if (live.childId !== reviewed.childId || live.documentId !== reviewed.documentId
+      || live.embedding !== reviewed.embedding || live.x !== x || live.y !== y
+      || live.control.handle !== reviewed.control.handle || live.control.action !== reviewed.control.action) {
       throw Error('panel_input_not_dispatched');
     }
     requestPacing.recordDispatch();

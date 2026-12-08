@@ -2,7 +2,7 @@ import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabB
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
+import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 import { visualAttachmentRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
@@ -15,7 +15,7 @@ const startWorker = (config, context) => {
   // Each test preserves its own timers for native replies, leases and cleanup.
   let time = 0;
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()});`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, undefined, undefined, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} });`, context);
 };
 
 /** Execute the actual materialised worker with a native input whose reply is
@@ -434,27 +434,40 @@ test('a revision menu click stays with the same selected card and uses the fresh
   assert.deepEqual(presses.map(({args}) => [args.x, args.y]), [[747, 68]]);
 });
 
-test('the revision folder picker rejects a replaced child before native input', async () => {
+test('the revision folder picker reuses the reviewed point only inside the same child and element', async () => {
   const source = 'https://example.test/document/d/document_1234/edit';
-  let checks = 0, replaceBetweenChecks = true;
+  const route = { origin: 'https://drive.google.com', pathPrefix: '/picker/' };
+  let replacement = 'document';
   const worker = await dialogWorker({ plainInput: true, referenceRoutes: [
     { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true },
   ], drivePickerProbe({ target, args }) {
+    assert.deepEqual({ ...args[0] }, route);
     if (target.allFrames) {
-      assert.deepEqual([...args[0]], ['My Drive', 'Мой диск']);
-      return [{ frameId: 0, result: null }, { frameId: 7, documentId: replaceBetweenChecks ? `different-${++checks}` : 'stable',
-        result: { control: { x: 23, y: 42 } } }];
+      assert.deepEqual([...args[1]], ['My Drive', 'Мой диск']);
+      const afterHover = args[2] !== null;
+      if (afterHover) assert.deepEqual({ ...args[2] }, { x: 23, y: 42 });
+      return [{ frameId: 0, result: null }, { frameId: 7, documentId: afterHover && replacement === 'document' ? 'new-document' : 'stable',
+        result: { control: afterHover && replacement === 'occluded' ? null : {
+          x: 23, y: 42, handle: afterHover && replacement === 'element' ? 'new-element' : 'same-element',
+          action: afterHover && replacement === 'nested-action' ? 'new-action' : 'same-action',
+        } } }];
     }
     assert.deepEqual([...target.frameIds], [0]);
-    assert.deepEqual({ ...args[0] }, { x: 23, y: 42 });
-    return [{ result: { x: 111, y: 242 } }];
+    assert.deepEqual({ ...args[1] }, { x: 23, y: 42 });
+    return [{ result: { x: 111, y: 242, embedding: 'same-frame' } }];
   } });
   const original = await worker.dispatch('navigate', { url: source });
   assert.equal(original.state, 'ready');
   const chooseRoot = frameId => worker.dispatch('drive-revision-folder', { frameId, step: 'root' });
   assert.equal((await chooseRoot(original.frameId)).reason, 'panel_input_not_dispatched');
   assert.equal(worker.counts().clicks, 0);
-  replaceBetweenChecks = false;
+  for (const kind of ['element', 'nested-action', 'occluded']) {
+    replacement = kind;
+    const fresh = await worker.dispatch('read-text');
+    assert.equal((await chooseRoot(fresh.frameId)).reason, 'panel_input_not_dispatched', kind);
+    assert.equal(worker.counts().clicks, 0, kind);
+  }
+  replacement = null;
   const beforeAddressChange = await worker.dispatch('read-text');
   worker.replaceCommittedUrl(source.replace('document_1234', 'different_document_5678'));
   assert.equal((await chooseRoot(beforeAddressChange.frameId)).reason, 'panel_input_not_dispatched');

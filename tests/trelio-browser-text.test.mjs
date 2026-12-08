@@ -10,6 +10,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
 import { validVisualArguments } from '../host-runtime/scripts/trelio-visual-result.mjs';
+import { inspectEmbeddedControl, projectEmbeddedControlPoint } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
 
 // Synthetic published-document markup, not a copy of any provider page. The
@@ -1454,4 +1455,106 @@ test('native roleless HTML and SVG matches retain one exact hit-tested node thro
   assert.equal(blocked.reason, 'manual_control_active');
   assert.equal(blocked.frameId, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE_PASSWORD/u);
+});
+
+test('native embedded click keeps its reviewed hit through centre shift and refuses displaced or replaced targets', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 40_000,
+}, async t => {
+  const { loadVisualDependencies, ensureVisualChromium } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const panel = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    response.end(`<!doctype html><meta charset="utf-8"><style>
+      button { position:absolute; width:160px; height:85px; left:20px; top:25px; }
+      #other { left:400px; }
+      </style><button id="destination">Destination</button><button id="other">Other</button>
+      <p id="witness"></p><script>
+      const original = document.querySelector('#destination');
+      const witness = document.querySelector('#witness');
+      original.addEventListener('mouseenter', () => {
+        switch (location.pathname) {
+          case '/picker/inside':
+            original.style.left = '55px';
+            break;
+          case '/picker/outside':
+            original.style.left = '240px';
+            break;
+          case '/picker/replacement': {
+            const replacement = original.cloneNode(true);
+            replacement.addEventListener('click', () => witness.append(' WRONG'));
+            original.replaceWith(replacement);
+            break;
+          }
+          case '/picker/path-change':
+            history.replaceState(null, '', '/picker/new-route');
+            break;
+        }
+        witness.append(' HOVERED');
+      }, { once: true });
+      original.addEventListener('click', event => { if (event.isTrusted) witness.append(' CLICKED'); });
+      </script>`);
+  });
+  const start = server => new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const stop = async server => {
+    if (!server?.listening) return;
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  };
+  let outer, browser;
+  t.after(async () => {
+    try { await browser?.close(); }
+    finally { await Promise.all([stop(outer), stop(panel)]); }
+  });
+
+  await start(panel);
+  const route = { origin: `http://127.0.0.1:${panel.address().port}`, pathPrefix: '/picker/' };
+  outer = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+    response.end(`<!doctype html><iframe style="margin:30px;width:650px;height:370px;border:3px solid"
+      src="${route.origin}/picker${pathname}"></iframe>`);
+  });
+  await start(outer);
+  const outerUrl = `http://127.0.0.1:${outer.address().port}`;
+  const dependencies = await loadVisualDependencies({ install: false });
+  // This fixture uses Chromium's own isolated worlds and mouse. The worker
+  // suite separately checks the actual extension's signed route and dispatch.
+  browser = await dependencies.chromium.launch({ executablePath: await ensureVisualChromium(dependencies), headless: true });
+  const page = await browser.newPage();
+  const cdp = await page.context().newCDPSession(page);
+  const evaluate = async (contextId, func, ...args) => {
+    const source = `(${func.toString()})(${args.map(item => JSON.stringify(item)).join(',')})`;
+    const result = await cdp.send('Runtime.evaluate', { contextId, expression: source, returnByValue: true });
+    assert.equal(result.exceptionDetails, undefined, result.exceptionDetails?.exception?.description);
+    return result.result.value;
+  };
+  for (const mode of ['inside', 'outside', 'replacement', 'path-change']) {
+    await page.mouse.move(1, 1);
+    await page.goto(outerUrl + '/' + mode);
+    const { frameTree } = await cdp.send('Page.getFrameTree');
+    const world = async frameId => (await cdp.send('Page.createIsolatedWorld', { frameId, worldName: 'trelio embedded QA' })).executionContextId;
+    const mainWorld = await world(frameTree.frame.id);
+    const childWorld = await world(frameTree.childFrames[0].frame.id);
+    const read = point => evaluate(childWorld, inspectEmbeddedControl, route, ['Destination'], point ?? null);
+    const project = point => evaluate(mainWorld, projectEmbeddedControlPoint, route, point);
+    const { control: reviewed } = await read();
+    assert.ok(reviewed, mode);
+    const point = { x: reviewed.x, y: reviewed.y };
+    const screen = await project(point);
+    await page.mouse.move(screen.x, screen.y);
+    const witness = page.frameLocator('iframe').locator('#witness');
+    assert.match(await witness.textContent(), /HOVERED/u, mode);
+    const { control: live } = await read(point);
+    if (mode === 'inside') {
+      assert.notEqual((await read()).control.x, reviewed.x);
+      assert.deepEqual(live, reviewed);
+      assert.deepEqual(await project(point), screen);
+      await page.mouse.down();
+      await page.mouse.up();
+      assert.match(await witness.textContent(), /CLICKED/u, mode);
+    } else {
+      if (mode === 'outside') assert.equal(live, null);
+      else assert.notEqual(live.handle, reviewed.handle);
+      assert.doesNotMatch(await witness.textContent(), /CLICKED|WRONG/u, mode);
+    }
+  }
 });
