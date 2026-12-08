@@ -1569,6 +1569,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const recheck = async () => {
       const current = await chrome.tabs.sendMessage(tabId, { kind: 'read_rendered_text', includeControls: true,
         embeddedControlPath: panel.path, panelInput: true, controlQuery: panel.controlQuery, checks: panel.checks,
+        ...(panel.driveFolderChoice ? { driveFolderChoice: panel.driveFolderChoice } : {}),
         privateDocument: false, privateValues: [...(secretDocumentMasks.get(tabId)?.values ?? [])] }, { frameId: 0 });
       if (current?.error === 'credential_form_visible') throw credentialFormRefusal();
       const root = (await command(tabId, 'Page.getFrameTree')).frameTree.frame;
@@ -1743,6 +1744,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
     const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
+    if (readerArgs.driveFolderChoice && !panelInput) throw Error('invalid_input');
     const googleRevisions = readerArgs.controlView === 'google-revisions';
     const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
     if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
@@ -1783,7 +1785,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const panel = panelInput && privatePanel?.controls.length && !observation.scanLimited
       && observation.nextControlsOffset === null && !readerArgs.controlOffset
       && !readerArgs.checks?.some(check => !observation.fieldChecks?.some(result => result.id === check.id && result.state === 'matches'))
-      ? { ...privatePanel, path: panelPath, parent: parentAddress, controlQuery: readerArgs.controlQuery ?? '', checks: readerArgs.checks }
+      ? { ...privatePanel, path: panelPath, parent: parentAddress, controlQuery: readerArgs.controlQuery ?? '', checks: readerArgs.checks,
+        ...(readerArgs.driveFolderChoice ? { driveFolderChoice: readerArgs.driveFolderChoice } : {}) }
       : null;
     const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
       ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;

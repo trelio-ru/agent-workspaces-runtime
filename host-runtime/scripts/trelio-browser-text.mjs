@@ -420,6 +420,54 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         return respond({ error: 'invalid_input' });
       }
     }
+    if (message.driveFolderChoice !== undefined) {
+      // Only a signed same-origin input panel on an exact Drive viewer may
+      // compare the folder ID attached to a rendered Google Picker row.
+      // This separate view never exposes the row's DOM metadata or siblings.
+      if (!sourceFrame || !embeddedControls || message.panelInput !== true || protectedContent
+        || location.origin !== 'https://drive.google.com'
+        || !/^\/file(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{12,180}\/view$/u.test(location.pathname)
+        || embedded !== '/picker/minpick/main') return respond({ error: 'invalid_input' });
+      const { folderId, action } = message.driveFolderChoice;
+      const observation = { title: clean(document.title, 240), text: '', controls: [],
+        nextOffset: null, scanLimited: false, nextControlsOffset: null, embeddedControlPath: embedded };
+      const rows = [...source.querySelectorAll('table[role="grid"] tr[data-target-folder-id]')]
+        .filter(row => !hidden(row) && !privateText(row));
+      const matches = rows.filter(row => row.getAttribute('data-target-folder-id') === folderId);
+      if (matches.length !== 1) return respond(observation);
+      const [row] = matches;
+      let candidates;
+      if (action === 'select') {
+        candidates = [...row.cells].filter(cell => cell.getAttribute('name') === folderId);
+      } else {
+        // The global Move button may be enabled for an unrelated selection.
+        // Resolve it only while this very row is the sole selected folder.
+        const selected = rows.filter(item => item.getAttribute('aria-selected') === 'true');
+        if (selected.length !== 1 || selected[0] !== row) return respond(observation);
+        candidates = [...source.querySelectorAll('button,[role="button"]')].filter(button =>
+          ['Переместить', 'Move'].includes(normalize(button.getAttribute('aria-label') || button.innerText))
+          && !button.closest('tr[data-target-folder-id]'));
+      }
+      const frameRect = sourceFrame.getBoundingClientRect();
+      const shiftX = frameRect.left + sourceFrame.clientLeft, shiftY = frameRect.top + sourceFrame.clientTop;
+      const hit = candidates.flatMap(element => {
+        if (hidden(element) || privateText(element) || element.matches(':disabled,[aria-disabled="true"]')) return [];
+        const rect = element.getBoundingClientRect();
+        const x = Math.round(shiftX + (rect.left + rect.right) / 2);
+        const y = Math.round(shiftY + (rect.top + rect.bottom) / 2);
+        if (rect.width < 2 || rect.height < 2 || document.elementFromPoint(x, y) !== sourceFrame
+          || !element.contains(source.elementFromPoint(x - shiftX, y - shiftY))) return [];
+        return [{ element, x, y }];
+      });
+      if (hit.length !== 1 || sourceFrame.contentDocument !== source || source.URL !== sourceUrl) return respond(observation);
+      const [{ element, x, y }] = hit;
+      const label = action === 'select' ? 'Select Drive folder' : normalize(element.getAttribute('aria-label') || element.innerText);
+      const control = { role: 'button', label, x, y };
+      // The usual embedded-panel dispatcher rechecks this same row and button
+      // after pacing and after hover, before dispatching the native press.
+      return respond({ ...observation, controls: [control],
+        privatePanel: { document: panelHandle(source), controls: [{ ...control, id: panelHandle(element) }] } });
+    }
     let lines = [];
     const needle = query.toLocaleLowerCase();
     let visited = 0, characters = 0, scanLimited = protectedContent;

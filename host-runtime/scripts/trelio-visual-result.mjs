@@ -449,7 +449,7 @@ export function parseVisualSkillOutput(stdout) {
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 fields['upload-files-with-receipt'] = fields['upload-files'];
-fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems');
+fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems', 'driveFolderChoice');
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
@@ -479,6 +479,10 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'expectedButtonLabel'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
+    && (!Object.hasOwn(args, 'driveFolderChoice') || exact(args.driveFolderChoice, ['folderId', 'action'])
+      && typeof args.driveFolderChoice.folderId === 'string' && /^[A-Za-z0-9_-]{12,180}$/u.test(args.driveFolderChoice.folderId)
+      && ['select', 'move'].includes(args.driveFolderChoice.action)
+      && args.embeddedControlPath === '/picker/minpick/main' && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
     && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks

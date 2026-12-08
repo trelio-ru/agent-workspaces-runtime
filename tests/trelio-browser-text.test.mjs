@@ -228,6 +228,20 @@ test('embedded text stays read-only and control input requires its own signed ro
   assert.throws(() => normalize({ ...route, inputPanelPaths: ['/another-panel'] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
 });
 
+test('Drive move folder control only accepts an exact folder and the signed picker path', async () => {
+  const { validVisualArguments } = await import('../host-runtime/scripts/trelio-visual-result.mjs');
+  const choice = { folderId: 'synthetic_folder_1234', action: 'select' };
+  const args = { embeddedControlPath: '/picker/minpick/main', includeControls: true, driveFolderChoice: choice };
+  assert.equal(validVisualArguments('read-text', args), true);
+  assert.equal(validVisualArguments('read-text', { ...args, driveFolderChoice: { ...choice, action: 'move' } }), true);
+  for (const change of [{ embeddedControlPath: '/picker' }, { includeControls: false }, { controlQuery: 'Move' },
+    { driveFolderChoice: { ...choice, folderId: 'folder/invalid' } },
+    { driveFolderChoice: { ...choice, action: 'open' } },
+    { driveFolderChoice: { ...choice, selector: 'tr' } }]) {
+    assert.equal(validVisualArguments('read-text', { ...args, ...change }), false);
+  }
+});
+
 test('native exact page controls survive safe reads and refuse a same-document route change', {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
 }, async t => {

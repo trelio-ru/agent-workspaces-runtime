@@ -934,6 +934,9 @@ publication tooling также остаются вне этого публичн
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.
+  Drive's signed move picker compares the expected folder ID inside the
+  rendered row. Its final input needs that exact row selected. Neither row
+  metadata nor unrelated controls are exposed by this observation.
   Отдельный `controlPanelPaths` допускает чтение видимых элементов панели.
   Сверяй путь и попадание в обоих документах. Для ввода в нативную панель
   нужен отдельный подписанный `inputPanelPaths`. Привязывай действие к тому же
