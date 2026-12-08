@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -159,7 +159,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       close(){this.readyState=3;transport.push('transport_closed');this.onclose?.();}
     },
   };
-  startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
+  startWorker({ origins, domains: [], matches: origins.map(origin => origin + '/*'),
     initialUrl: manualSearchProbe ? 'https://example.test/search?q=exact+query' : 'https://example.test/',
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
@@ -306,6 +306,41 @@ test('a signed presentation route projects the committed slide fragment without 
     assert.equal(view.documentReference, expected);
     assert.doesNotMatch(JSON.stringify(view), /PRIVATE/u);
   }
+});
+
+test('the exact Google shared drives page accepts slot zero and rejects other pages before reading or acting', async () => {
+  const origin = 'https://drive.google.com';
+  const canonical = origin + '/drive/shared-drives';
+  const alias = origin + '/drive/u/0/shared-drives';
+  const row = { role: 'row', label: 'Synthetic shared drive', rowIndex: 1, x: 220, y: 120 };
+  let replaceWhileReading = false, worker;
+  worker = await dialogWorker({ origins: ['https://example.test', origin], plainInput: true, textObservation() {
+    if (replaceWhileReading) worker.replaceCommittedUrl(origin + '/drive/my-drive');
+    return { controls: [row] };
+  } });
+  assert.equal((await worker.dispatch('navigate', { url: alias })).state, 'ready');
+  const read = () => worker.dispatch('read-text', { expectedPageUrl: canonical, includeControls: true });
+  const page = await read();
+  assert.equal(page.pageVerified, true);
+  assert.equal(page.controls[0].label, row.label);
+  assert.equal(page.pageUrl, undefined);
+  assert.equal(page.documentReference, undefined);
+
+  worker.replaceCommittedUrl(origin + '/drive/u/1/shared-drives');
+  const staleClick = await worker.dispatch('click', { frameId: page.frameId, x: row.x, y: row.y });
+  assert.equal(staleClick.reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 0);
+  for (const other of [origin + '/drive/u/1/shared-drives', origin + '/drive/shared-with-me',
+    alias + '?q=other', 'https://example.test/drive/u/0/shared-drives']) {
+    worker.replaceCommittedUrl(other);
+    const refused = await read();
+    assert.equal(refused.reason, 'stale_frame');
+    assert.equal(refused.controls, undefined);
+  }
+  worker.replaceCommittedUrl(alias);
+  replaceWhileReading = true;
+  assert.equal((await read()).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 0);
 });
 
 test('a revision menu click stays with the same selected card and uses the fresh native menu point', async () => {

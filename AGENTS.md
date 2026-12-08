@@ -1276,6 +1276,8 @@ publication tooling также остаются вне этого публичн
   needs explicit empty identity attachment metadata. Signed document references project the top-frame ID and
   approved tab or slide selector only. Reconstruct the native top-frame URL
   with its split CDP fragment. See the same visual contract.
+  Общие диски сопоставляют короткий адрес с `/drive/u/0/shared-drives`.
+  Остальные маршруты и индексы аккаунта не считаются тем же списком.
   Embedded upload requires a signed direct same-origin picker pathname and
   pinned top editor reference, on the original native target and fresh frame.
   Native office-viewer fixture retains only fixed action phases, closed result
