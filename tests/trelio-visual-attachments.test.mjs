@@ -9,6 +9,7 @@ import { normalizeVisualAttachmentFilePolicy, visualAttachmentFormat, visualAudi
 import { saveVisualAttachment, freezeVisualUploads } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { validateVisualCommandResult, validateVisualResult, parseVisualSkillOutput, visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { validVisualArguments, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
+import { syntheticEpub, syntheticStoredZip } from './fixtures/visual-original-zips.mjs';
 
 test('private Drive read-back accepts only the native file click shape', () => {
   const bound = { frameId: randomUUID(), x: 1, y: 1, internalDriveRead: true };
@@ -175,6 +176,34 @@ test('TSV preserves original bytes in the rollback-safe attachment cache', async
   for (const bytes of [Buffer.from([0xff]), Buffer.from('<html>synthetic full document')]) {
     await assert.rejects(save(bytes), { code: 'attachment_unsupported' });
   }
+});
+
+test('EPUB uses its physical format marker and preserves the original publication bytes', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-epub-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const mimeType = 'application/epub+zip';
+  const bytes = syntheticEpub();
+  const marker = ['mimetype', mimeType];
+  const container = ['META-INF/container.xml', '<container/>'];
+  const disabledMarker = Buffer.from(bytes);
+  disabledMarker.writeUInt16LE(1, 6);
+  const badCrc = Buffer.from(bytes);
+  badCrc[38] ^= 1;
+  for (const invalid of [syntheticStoredZip([container, marker]), syntheticStoredZip([marker]), disabledMarker, badCrc]) {
+    assert.throws(() => visualAttachmentFormat(invalid, mimeType), { code: 'attachment_unsupported' });
+    assert.equal(visualAttachmentFormat(invalid, 'application/zip').mimeType, 'application/zip');
+  }
+  for (const declaredType of [mimeType, 'application/octet-stream', 'application/zip']) {
+    assert.deepEqual(visualAttachmentFormat(bytes, declaredType), { mimeType, extension: 'epub' });
+  }
+  const receipt = await saveVisualAttachment(directory, {
+    mimeType, dataBase64: bytes.toString('base64'),
+  }, randomUUID());
+  assert.equal(receipt.mimeType, mimeType);
+  assert.equal(receipt.sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(path.extname(receipt.filePath), '.epub');
+  assert.equal(path.dirname(receipt.filePath), path.join(directory, 'attachments-by-extension'));
+  assert.deepEqual(await fs.readFile(receipt.filePath), bytes);
 });
 
 test('audio refusal diagnostics survive MCP with closed evidence only and never authorize a receipt', () => {

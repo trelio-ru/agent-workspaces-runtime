@@ -391,6 +391,7 @@ export const VISUAL_AUDIO_DOWNLOAD_API = 'trelio.visual-audio-download/v1';
 export const VISUAL_ATTACHMENT_FILE_API = 'trelio.visual-attachment-file/v1';
 export const VISUAL_MARKDOWN_ATTACHMENT_API = 'trelio.visual-markdown-attachment/v1';
 export const VISUAL_TSV_ATTACHMENT_API = 'trelio.visual-tsv-attachment/v1';
+export const VISUAL_EPUB_ATTACHMENT_API = 'trelio.visual-epub-attachment/v1';
 export const VISUAL_DRIVE_VERSION_ATTACHMENT_API = 'trelio.visual-drive-version-attachment/v1';
 export const VISUAL_SHEETS_PDF_EXPORT_API = 'trelio.visual-sheets-pdf-export/v1';
 export { INLINE_TEXT_KIND as VISUAL_INLINE_TEXT_API } from './trelio-visual-result.mjs';

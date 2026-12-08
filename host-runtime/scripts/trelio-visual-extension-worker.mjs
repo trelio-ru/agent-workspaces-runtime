@@ -896,7 +896,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (download.sheetPdfPath && mimeType !== 'application/pdf') throw refuse('unsupported_mime');
     const types = download.audioOnly
       ? /^(?:audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|opus|mp4|x-m4a|aac|aacp|flac|x-flac)|application\/(?:ogg|octet-stream))$/u
-      : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|tab-separated-values|markdown|x-markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
+      : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|tab-separated-values|markdown|x-markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|epub\+zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
     // A response advertised as an actual attachment can be stored as inert
     // bytes under the active file policy. Inline site resources and HTML views
     // remain on the existing narrow receiver or are rejected before body I/O.

@@ -158,6 +158,7 @@ const officeZipTypes = [
 ];
 const openDocumentTypes = { 'application/vnd.oasis.opendocument.text': 'odt',
   'application/vnd.oasis.opendocument.spreadsheet': 'ods', 'application/vnd.oasis.opendocument.presentation': 'odp' };
+const epubMimeType = 'application/epub+zip';
 
 /** Read only a small format descriptor in memory. An invalid or oversized
  * descriptor leaves a valid ZIP unclassified. No paths or parts are extracted.
@@ -170,6 +171,18 @@ function readZipFormatDescriptor(bytes, entry) {
     if (body.length === entry.unpacked && crc32(body) === entry.crc) return body.toString('utf8');
   } catch { /* The format descriptor is optional evidence for a generic ZIP. */ }
   return '';
+}
+
+function hasEpubMarker(bytes, entries) {
+  const marker = entries.get('mimetype');
+  // EPUB identifies its format in the first physical ZIP member. Verify the
+  // local header as well as the directory entry, then read only that marker.
+  return marker?.local === 0 && marker.method === 0
+    && (bytes.readUInt16LE(6) & 1) === 0 && bytes.readUInt16LE(8) === 0
+    && bytes.readUInt16LE(26) === 8 && bytes.readUInt16LE(28) === 0
+    && bytes.subarray(30, 38).toString('utf8') === 'mimetype'
+    && entries.has('META-INF/container.xml')
+    && readZipFormatDescriptor(bytes, marker) === epubMimeType;
 }
 
 function formatGenericZip(bytes, entries) {
@@ -248,7 +261,7 @@ export function visualAttachmentFormat(bytes, mimeType) {
       const localLength = bytes.readUInt16LE(local + 26), localExtra = bytes.readUInt16LE(local + 28);
       if (local + 30 + localLength + localExtra + packed > start || !bytes.subarray(local + 30, local + 30 + localLength).equals(nameBytes)) throw fault('attachment_unsupported');
       const data = local + 30 + localLength + localExtra;
-      entries.set(name, { data, packed, unpacked, method, crc: bytes.readUInt32LE(offset + 16) });
+      entries.set(name, { local, data, packed, unpacked, method, crc: bytes.readUInt32LE(offset + 16) });
       offset = next;
     }
     if (offset !== end) throw fault('attachment_unsupported');
@@ -256,7 +269,11 @@ export function visualAttachmentFormat(bytes, mimeType) {
     if (office && entries.has('[Content_Types].xml') && entries.has(office[0])) return { mimeType, extension: office[3] };
     const odf = openDocumentTypes[mimeType];
     if (odf && entries.has('mimetype') && entries.has('content.xml')) return { mimeType, extension: odf };
-    if (generic || ['application/zip', 'application/x-zip-compressed'].includes(mimeType)) return formatGenericZip(bytes, entries);
+    const genericZip = generic || ['application/zip', 'application/x-zip-compressed'].includes(mimeType);
+    if ((mimeType === epubMimeType || genericZip) && hasEpubMarker(bytes, entries)) {
+      return { mimeType: epubMimeType, extension: 'epub' };
+    }
+    if (genericZip) return formatGenericZip(bytes, entries);
   }
   // TSV uses the same UTF-8 and size checks as existing text originals.
   // Preserve the supplied bytes, including literal tabs and line endings.

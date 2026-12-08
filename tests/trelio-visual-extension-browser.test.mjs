@@ -16,7 +16,7 @@ import { createVisualControlServer } from '../host-runtime/scripts/trelio-visual
 import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { normalizeAssistantPrivateBrowserArguments } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
-import { syntheticDocx } from './fixtures/visual-docx.mjs';
+import { syntheticDocx, syntheticEpub } from './fixtures/visual-original-zips.mjs';
 import vm from 'node:vm';
 
 test('signed hidden Chromium delivers a 680-row HTML table in one trusted paste', {
@@ -1676,16 +1676,20 @@ test('document guard follows headerless redirects, blocks final files and isolat
   }
 });
 
-test('native Chromium downloads exact TSV bytes and explicit empty sheets', {
+test('native Chromium downloads exact EPUB and TSV originals including empty sheets', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 90_000,
 }, async () => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-tsv-')));
-  const expected = new Map([['/stock', Buffer.from('Код\tГород\r\n001\tТверь\r\n')], ['/empty', Buffer.alloc(0)]]);
-  const mimeType = 'text/tab-separated-values';
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-originals-')));
+  const expected = new Map([
+    ['/stock', { bytes: Buffer.from('Код\tГород\r\n001\tТверь\r\n'), mimeType: 'text/tab-separated-values', extension: '.tsv' }],
+    ['/empty', { bytes: Buffer.alloc(0), mimeType: 'text/tab-separated-values', extension: '.tsv' }],
+    ['/book', { bytes: syntheticEpub(), mimeType: 'application/epub+zip', extension: '.epub' }],
+  ]);
   const downloads = [];
   const server = http.createServer((request, response) => {
-    const bytes = expected.get(request.url);
-    if (bytes) {
+    const original = expected.get(request.url);
+    if (original) {
+      const { bytes, mimeType } = original;
       downloads.push(request.url);
       response.writeHead(200, {
         'Content-Type': mimeType, 'Content-Length': bytes.length, 'Content-Disposition': 'attachment',
@@ -1696,7 +1700,8 @@ test('native Chromium downloads exact TSV bytes and explicit empty sheets', {
     response.writeHead(200, { 'Content-Type': 'text/html' });
     response.end('<!doctype html><main style="font:25px sans-serif">Synthetic sheets'
       + '<a href="/stock" style="position:absolute;left:30px;top:60px">Stock sheet</a>'
-      + '<a href="/empty" style="position:absolute;left:30px;top:120px">Empty sheet</a></main>');
+      + '<a href="/empty" style="position:absolute;left:30px;top:120px">Empty sheet</a>'
+      + '<a href="/book" style="position:absolute;left:30px;top:180px">Publication</a></main>');
   });
   let browser;
   try {
@@ -1707,14 +1712,14 @@ test('native Chromium downloads exact TSV bytes and explicit empty sheets', {
       origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), attachmentDownloads: true,
       observationMode: 'text', lease: { deadlineAt: Date.now() + 80_000 }, testHeadless: process.env.TRELIO_VISUAL_EXTENSION_HEADED !== '1' });
     let frame = await browser.call('navigate', { url: origin + '/' });
-    for (const [source, y] of [['/stock', 75], ['/empty', 135]]) {
+    for (const [source, y] of [['/stock', 75], ['/empty', 135], ['/book', 195]]) {
       assert.equal(frame.state, 'ready');
       const file = await browser.call('download-attachment', { frameId: frame.frameId, x: 50, y });
+      const { bytes, mimeType, extension } = expected.get(source);
       assert.equal(file.mimeType, mimeType, JSON.stringify({ source, state: file.state, reason: file.reason }));
-      const bytes = expected.get(source);
       assert.equal(file.sizeBytes, bytes.length);
       assert.equal(file.sha256, createHash('sha256').update(bytes).digest('hex'));
-      assert.equal(path.extname(file.filePath), '.tsv');
+      assert.equal(path.extname(file.filePath), extension);
       assert.deepEqual(await fs.readFile(file.filePath), bytes);
       frame = await browser.call('read-text');
       assert.match(frame.text, /Synthetic sheets/u);
