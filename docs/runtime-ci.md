@@ -143,6 +143,9 @@ manifest assertions cover the current Code Mode registrations, the 3.3.0
 local MCP exception and the older hook registrations. Runtime release precedes
 shell rollout, so the bundled instruction checks also accept equivalent
 wording from the installed shell and the new candidate.
+For Claude's HTTP MCP manifest, the current endpoint is `https://fippo.to/mcp`.
+The check also accepts the exact previous `https://trelio.ru/mcp` endpoint
+and verifies the same transport and OAuth client in both generations.
 
 The native Linux browser lane probes the hosted Ubuntu suite over HTTPS before
 selecting the main archive or the Linux Kernel Archives mirror. It replaces

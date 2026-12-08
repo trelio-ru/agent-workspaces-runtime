@@ -6127,9 +6127,15 @@ test("plugin manifests stay internally synchronized without coupling runtime rel
       args: [...claudeLocalMcp.args, "--desktop-oauth", "claude-code"],
     });
   } else {
-    assert.deepEqual(claudeRemote, {
+    // The current shell points to Fippo. The previous shell can still use
+    // Trelio, so allow both exact endpoints while checking the rest as before.
+    const { url, ...httpServer } = claudeRemote;
+    assert.ok(
+      ["https://fippo.to/mcp", "https://trelio.ru/mcp"].includes(url),
+      "Claude HTTP MCP must use the current Fippo endpoint or the previous Trelio endpoint.",
+    );
+    assert.deepEqual(httpServer, {
       type: "http",
-      url: "https://trelio.ru/mcp",
       oauth: { clientId: "trelio_agent_workspaces_v1" },
     });
   }
