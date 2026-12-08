@@ -1150,6 +1150,16 @@ Alt на Windows/Linux и Option на macOS вместе с Shift. Для вво
 которые действительно получили фокус. Значение остаётся внутри Chromium.
 Защищённые формы и standalone browser сохраняют прежнюю проекцию.
 
+`VISUAL_UNLABELLED_TEXTBOXES_API === 'trelio.visual-unlabelled-textboxes/v1'`
+поддерживает `read-text({includeUnlabelledTextboxes: true})` в подписанном
+навыке. В обычном кадре вместе с соседними кнопками появляются видимые
+редактируемые `<input type="text">`, `<input type="search">` и `<textarea>`
+без имени. У них пустая подпись и координаты, а у поля с фокусом также есть
+`focused: true`. Значения полей остаются в Chromium. Геометрия, видимость и
+попадание в реальный элемент проверяются как у остальных контролов. Чтение
+ограничено основным документом разрешённого origin навыка. Оно недоступно
+для защищённых форм, standalone browser и специальных проекций.
+
 Chromium может активировать приложение при создании новой вкладки даже от
 background mouse click. Поэтому фиксированный isolated-world content adapter
 перед exact координатным click вооружает одноразовый обработчик trusted event.

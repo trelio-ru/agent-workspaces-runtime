@@ -613,7 +613,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
-    const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView } = message;
+    const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView,
+      includeUnlabelledTextboxes } = message;
     const controlMatch = message.controlMatch;
     if (controlMatch !== undefined && (!controlMatchValid(controlMatch) || !semanticControls || standaloneBrowser
       || !includeControls || query || offset || controlQuery || controlOffset || controlView || message.checks
@@ -627,6 +628,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const renderedItems = rowsOnly || listItemsOnly;
     if (controlView !== undefined && (!renderedItems || !semanticControls || standaloneBrowser || !includeControls || message.checks
       || readList && !message.listFieldPolicy)) return respond({ error: 'invalid_input' });
+    if (includeUnlabelledTextboxes !== undefined && (includeUnlabelledTextboxes !== true || !includeControls
+      || !semanticControls || standaloneBrowser || controlView || controlMatch || message.checks
+      || message.embeddedControlPath !== undefined || message.embeddedTextPath !== undefined)) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
     // The worker can mark an existing document after protected input even
     // when it contains only an ordinary username field or a changed form.
@@ -676,7 +680,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     const omittedValues = [...privateValues];
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
-    if (controlMatch && protectedContent) return respond({ error: 'credential_form_visible' });
+    if ((controlMatch || includeUnlabelledTextboxes) && protectedContent) return respond({ error: 'credential_form_visible' });
     const selection = controlMatch?.requiredSelection;
     if (selection) {
       // The selected item may be nowhere near its toolbar button. Compare
@@ -950,8 +954,15 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // textbox. Expose where focus went for that one visible business field,
     // without treating the field value or surrounding text as its label.
     const active = source.activeElement;
+    // A provider can ask for real native text and search fields whose labels
+    // live on a surrounding widget. Their coordinates and empty labels come
+    // from the same frame and hit-test as the neighbouring controls. Never
+    // fall back to DOM values or guess a text box from an unrelated ARIA role.
+    const unlabelledEditableTextbox = element => includeUnlabelledTextboxes && !element.readOnly
+      && (element.tagName === 'INPUT' && ['text', 'search'].includes(element.type) || element.tagName === 'TEXTAREA');
     const unnamedFocus = semanticControls && !standaloneBrowser && !protectedContent
       && (active?.tagName === 'INPUT' && active.type === 'text' && !active.readOnly
+        || active && unlabelledEditableTextbox(active)
         || active?.isContentEditable && active !== document.body) ? active : null;
     // An editable tab label can lack a semantic role. Include only that
     // single focused element, subject to the same visibility and hit test.
@@ -1038,7 +1049,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (controlMatch && (role !== controlMatch.role
         || exactLabels && !exactLabels.includes(normalize(observedLabel).toLowerCase()))) continue;
       const focused = !observedLabel && element === unnamedFocus && role === 'textbox';
-      if (!label && !focused && (!controlMatch || observedLabel)) { if (toggle) controlStats.unlabelled++; continue; }
+      const unlabelledTextbox = !observedLabel && role === 'textbox' && unlabelledEditableTextbox(element);
+      if (!label && !focused && !unlabelledTextbox && (!controlMatch || observedLabel)) { if (toggle) controlStats.unlabelled++; continue; }
       if (['textbox', 'select', 'combobox'].includes(role) && !seenElements.has(nativeControl)) for (const check of message.checks || []) {
         if (label !== check.label) continue;
         const result = checkedFields.get(check.id); result.count++;

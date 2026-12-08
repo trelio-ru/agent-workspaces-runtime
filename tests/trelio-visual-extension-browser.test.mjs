@@ -115,6 +115,78 @@ test('signed hidden Chromium opens a sheet menu through a fresh Alt+Shift+S fram
   }
 });
 
+test('signed hidden Chromium can discover and use the unlabelled search field in an open document panel', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-unlabelled-search-')));
+  const server = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    if (request.url === '/login-form') {
+      response.end('<input type="text"><input type="password" value="PASSWORD_FIXTURE">');
+      return;
+    }
+    response.end(`<!doctype html><input type="search" value="OUTSIDE_VALUE"><button>Search</button>
+      <main>Document top</main><dialog><form><input id="field" type="search" value="UNNAMED_INITIAL_VALUE">
+      <button autofocus>Search this document</button>
+      <input disabled value="DISABLED_VALUE"><input readonly value="READONLY_VALUE"><input hidden value="HIDDEN_VALUE">
+      </form></dialog><script>
+        const dialog = document.querySelector('dialog'), field = document.querySelector('#field');
+        dialog.showModal();
+        document.querySelector('form').addEventListener('submit', event => {
+          event.preventDefault();
+          if (event.isTrusted && field.value === 'IV-B') {
+            dialog.close();
+            document.querySelector('main').textContent = 'Requested section IV-B begins here.';
+          }
+        });
+      </script>`);
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({ install: false });
+    browser = new ExtensionVisualBrowser({ dependencies, store: { directory, async read() {},
+      async prepare() {}, async write() {}, close() {} }, origins: [origin],
+    policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), presentation: 'hidden',
+    observationMode: 'text', semanticControls: true, lease: { deadlineAt: Date.now() + 85_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    const ready = value => { assert.equal(value.state, 'ready', value.reason); return value; };
+    const opening = ready(await browser.call('navigate', { url: origin }));
+    assert.ok(opening.controls.some(control => control.label === 'Search this document'));
+    assert.ok(!opening.controls.some(control => control.role === 'textbox' && !control.label));
+    const findEditable = async () => {
+      const observed = ready(await browser.call('read-text', { includeUnlabelledTextboxes: true }));
+      const fields = observed.controls.filter(control => control.role === 'textbox' && !control.label);
+      assert.equal(fields.length, 1, 'only the editable field in the active panel is actionable');
+      assert.doesNotMatch(JSON.stringify(observed), /(?:UNNAMED_INITIAL|OUTSIDE|DISABLED|READONLY|HIDDEN)_VALUE/u);
+      return { observed, field: fields[0] };
+    };
+    const { observed, field } = await findEditable();
+    assert.equal(field.focused, undefined);
+    ready(await browser.call('click', { frameId: observed.frameId, x: field.x, y: field.y }));
+    const focused = await findEditable();
+    assert.equal(focused.field.focused, true);
+    let frame = ready(await browser.call('key', { frameId: focused.observed.frameId,
+      key: process.platform === 'darwin' ? 'Meta+A' : 'Control+A' }));
+    frame = ready(await browser.call('type-text', { frameId: frame.frameId, text: 'IV-B' }));
+    frame = ready(await browser.call('submit', { action: 'key', key: 'Enter', frameId: frame.frameId }));
+    assert.match(frame.text, /Requested section IV-B begins here\./u);
+    ready(await browser.call('request-ready', { frameId: frame.frameId }));
+
+    await browser.call('navigate', { url: `${origin}/login-form` });
+    const blocked = await browser.call('read-text', { includeUnlabelledTextboxes: true });
+    assert.equal(blocked.reason, 'manual_control_active');
+    assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
+    assert.doesNotMatch(JSON.stringify(blocked), /PASSWORD_FIXTURE/u);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('standalone headless Chromium selects a native discount option and saves the intended amount once', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 140_000,
 }, async t => {

@@ -2153,7 +2153,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const parentAddress = committedBrowserFrameUrl(tree.frameTree.frame);
     const controlMatch = readerArgs.controlMatch;
     const scrollport = controlMatch?.role === 'scrollport';
-    if (controlMatch && (config.standaloneBrowser || privateDocument || controlMatch.requiredSelection && !expectedPageUrl
+    const showUnlabelledTextboxes = readerArgs.includeUnlabelledTextboxes === true;
+    if ((controlMatch || showUnlabelledTextboxes) && (config.standaloneBrowser || privateDocument || controlMatch?.requiredSelection && !expectedPageUrl
       || scrollport && !documentReference(parentAddress)
       || !config.origins.includes(new URL(parentAddress).origin))) throw Error('invalid_input');
     if (originalDocument?.markedControl && parentAddress !== originalDocument.documentUrl) throw Error('stale_frame');
@@ -2216,7 +2217,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId
       || expectedDocumentUrl && committedBrowserFrameUrl(after.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const { credentialContentOmitted } = observation;
-    if (controlMatch && committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress) throw Error('stale_frame');
+    if ((controlMatch || showUnlabelledTextboxes) && committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress) throw Error('stale_frame');
     if (expectedPageUrl && (credentialContentOmitted
       || !matchesExpectedPage(committedBrowserFrameUrl(after.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;

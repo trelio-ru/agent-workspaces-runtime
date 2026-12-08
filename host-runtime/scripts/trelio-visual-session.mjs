@@ -432,6 +432,7 @@ export const VISUAL_COPIED_REFERENCE_API = 'trelio.visual-copied-reference/v1';
 export const VISUAL_COPIED_DISCUSSION_API = 'trelio.visual-copied-discussion/v1';
 export const VISUAL_ALT_SHIFT_S_API = 'trelio.visual-alt-shift-s/v1';
 export const VISUAL_FOCUSED_TEXTBOX_API = 'trelio.visual-focused-textbox/v1';
+export const VISUAL_UNLABELLED_TEXTBOXES_API = 'trelio.visual-unlabelled-textboxes/v1';
 export const VISUAL_EMBEDDED_CONTROL_READ_API = 'trelio.visual-embedded-control-read/v1';
 export const VISUAL_EMBEDDED_CONTROL_INPUT_API = 'trelio.visual-embedded-control-input/v1';
 // Signed provider opt-in; ordinary CLI/MCP arguments never select this policy.
@@ -506,7 +507,7 @@ function validStandaloneVisualCommand(operation, args) {
     return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
       && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'embeddedControlPath')
       && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems')
-      && !Object.hasOwn(args, 'controlMatch')
+      && !Object.hasOwn(args, 'controlMatch') && !Object.hasOwn(args, 'includeUnlabelledTextboxes')
       && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
@@ -615,7 +616,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     && (typeof requestedProfileAuthentication !== 'boolean' || requestedProfileAuthentication && !externalNavigation)) return visualStatus('error', 'invalid_input');
   if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || !semanticControls && operation === 'read-text'
     && ['controlQuery', 'controlOffset', 'controlView'].some(key => Object.hasOwn(args || {}, key))) return visualStatus('error', 'invalid_input');
-  if (Object.hasOwn(args || {}, 'controlMatch') && (!semanticControls || standaloneScope !== undefined
+  if (['controlMatch', 'includeUnlabelledTextboxes'].some(key => Object.hasOwn(args || {}, key)) && (!semanticControls || standaloneScope !== undefined
     || !validVisualArguments(operation, args))) return visualStatus('error', 'invalid_input');
   // Validate the signed comparison policy before identity/storage/browser I/O.
   // Its canonical form is pinned to the SAME live owner as disclosure mode.

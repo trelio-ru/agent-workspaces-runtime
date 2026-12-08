@@ -518,6 +518,7 @@ export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
 fields['read-text'].push('readOrderedItems');
 fields['read-text'].push('controlMatch');
+fields['read-text'].push('includeUnlabelledTextboxes');
 fields['download-attachment'].push('temporaryMimeType');
 fields['download-attachment'].push('pngThumbnail', 'svgThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
@@ -534,6 +535,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && args.expectedButtonLabel.trim().length > 0 && args.expectedButtonLabel.length <= 120
       && args.expectedButtonLabel.isWellFormed() && !/[\u0000-\u001f]/u.test(args.expectedButtonLabel))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
+    && (!Object.hasOwn(args, 'includeUnlabelledTextboxes') || args.includeUnlabelledTextboxes === true
+      && args.includeControls !== false && !['controlView', 'controlMatch', 'checks', 'embeddedTextPath', 'embeddedControlPath',
+        'expectedDocumentUrl', 'readLinkedItems', 'readOrderedItems'].some(key => Object.hasOwn(args, key)))
     && (!Object.hasOwn(args, 'controlMatch') || validVisualControlMatch(args.controlMatch)
       && (!args.controlMatch.requiredSelection || Object.hasOwn(args, 'expectedPageUrl'))
       && Object.keys(args).every(key => ['controlMatch', 'expectedPageUrl'].includes(key)))

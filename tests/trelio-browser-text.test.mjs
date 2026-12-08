@@ -402,6 +402,17 @@ test('semantic controls retain closed state metadata and never accept field valu
   assert.throws(() => validateTextResult({ ...sample(), controls: [control] }), /VISUAL_RESULT_INVALID/);
 });
 
+test('discovery of unlabelled textboxes is an explicit ordinary control read', () => {
+  const args = { includeUnlabelledTextboxes: true };
+  assert.equal(validVisualArguments('read-text', args), true);
+  assert.equal(validVisualArguments('read-text', { ...args, controlOffset: 40 }), true);
+  for (const extra of [{ includeUnlabelledTextboxes: false }, { includeControls: false }, { controlView: 'rows' },
+    { controlMatch: { role: 'button', id: 'check' } }, { embeddedControlPath: '/frame' }, { readLinkedItems: true }]) {
+    assert.equal(validVisualArguments('read-text', { ...args, ...extra }), false);
+  }
+  assert.equal(validVisualArguments('click', { ...args, frameId: sample().frameId, x: 10, y: 20 }), false);
+});
+
 test('native option observations retain exact labels, state and indices within the existing byte envelope', () => {
   const options = [
     { index: 0, label: 'Два одинаковых пункта 🌎', selected: false, disabled: true },
@@ -1542,6 +1553,44 @@ test('the actual fixed observer does not read href without signed external-navig
     if (!includeTargets) assert.equal(hrefReads, 0, 'legacy observation must not even inspect the link destination');
   }
 });
+test('the isolated text observer keeps unlabelled coordinates and button labels in one observation', () => {
+  let handler;
+  const control = (tagName, x, fields = {}) => ({ tagName, parentElement: null,
+    closest: () => null, getAttribute: name => name === 'aria-label' ? fields.label ?? null : null,
+    getClientRects: () => [{}], contains: () => false,
+    getBoundingClientRect: () => ({ left: x, right: x + 20, top: 20, bottom: 40, width: 20, height: 20 }),
+    get value() { throw new Error('ordinary discovery must not even inspect field values'); }, ...fields });
+  const query = control('INPUT', 120, { type: 'search' });
+  const background = control('INPUT', 180, { type: 'text' });
+  const readonly = control('INPUT', 220, { type: 'text', readOnly: true });
+  const find = control('BUTTON', 260, { label: 'Search current panel' });
+  const password = control('INPUT', 300, { type: 'password', value: 'PROTECTED_VALUE' });
+  const page = { title: 'Search', body: {}, activeElement: find, createTreeWalker: () => ({ nextNode: () => null }),
+    querySelectorAll: selector => selector.includes('input[type="password"]') ? [] : [query, background, readonly, find],
+    elementFromPoint: x => ({ 130: query, 190: find, 230: readonly, 270: find })[x] };
+  const context = vm.createContext({ TextEncoder, innerWidth: 1440, innerHeight: 900,
+    NodeFilter: { SHOW_TEXT: 4 }, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    chrome: { runtime: { id: 'synthetic-extension', onMessage: { addListener(value) { handler = value; } } } }, document: page });
+  vm.runInContext(buildTextObserverScript(false, true, null, true), context);
+  const read = args => { let result;
+    handler({ kind: 'read_rendered_text', ...args }, { id: 'synthetic-extension' }, value => { result = value; });
+    return JSON.parse(JSON.stringify(result));
+  };
+  assert.deepEqual(read({}).controls, [{ role: 'button', label: 'Search current panel', x: 270, y: 30 }]);
+  const options = { includeUnlabelledTextboxes: true };
+  const observed = read(options);
+  assert.deepEqual(observed.controls, [
+    { role: 'textbox', label: '', x: 130, y: 30 },
+    { role: 'button', label: 'Search current panel', x: 270, y: 30 },
+  ]);
+  page.activeElement = query;
+  assert.equal(read(options).controls[0].focused, true);
+  page.querySelectorAll = () => [password];
+  assert.deepEqual(read(options), { error: 'credential_form_visible' });
+  vm.runInContext(buildTextObserverScript(false, true, null, false, true), context);
+  assert.deepEqual(read(options), { error: 'invalid_input' });
+});
+
 test('isolated observer pages and metadata keep emoji whole using the packaged common policy', () => {
   let handler;
   const source = 'a'.repeat(5999) + '💗👍🏽👨‍👩‍👧‍👦🇷🇺' + 'z'.repeat(6100);
