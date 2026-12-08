@@ -288,8 +288,8 @@ test('a selected control requires an exact page and bounded public markers', () 
   }
 });
 
-test('native exact page controls survive safe reads and refuse a same-document route change', {
-  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+test('native exact page controls and field checks refuse stale routes and protected forms', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 120_000,
 }, async t => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
@@ -314,6 +314,12 @@ test('native exact page controls survive safe reads and refuse a same-document r
     if (request.url === '/switch') { response.end(switchRoute ? 'yes' : 'no'); return; }
     if (request.url === '/changed') { reportChanged(); response.end('ok'); return; }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (request.url === '/password' || request.url === '/otp') {
+      const credential = request.url === '/otp' ? 'autocomplete="one-time-code"' : 'type="password"';
+      response.end(`<!doctype html><label>Record title<input value="PRIVATE_RECORD_VALUE"></label>
+        <input ${credential} value="PRIVATE_CREDENTIAL_VALUE">`);
+      return;
+    }
     if (request.url === '/selection') {
       response.end(`<!doctype html><title>Selections</title>
         <div role="grid">
@@ -338,6 +344,8 @@ test('native exact page controls survive safe reads and refuse a same-document r
       return;
     }
     response.end(`<!doctype html><title>Results</title><button onclick="this.textContent='Unexpected click'">Resolve result</button>
+      <label>Record title<input value="PRIVATE_RECORD_VALUE"></label>
+      <button onclick="this.textContent='Record saved'">Save record</button>
       <table role="grid" aria-rowcount="1"><tr aria-rowindex="1"><td>Result one</td></tr></table>
       <script>history.replaceState(null, '', '/results?q=caller%20secret-fixture');
       const handle = setInterval(async () => {
@@ -353,7 +361,10 @@ test('native exact page controls survive safe reads and refuse a same-document r
   browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
     origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
-    observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 } });
+    observationMode: 'text', semanticControls: true, fieldCheckPolicy: { origins: [origin], labels: ['Record title'] },
+    // Include the native pacing slots for the same-page save and both
+    // credential-form navigations before running the original row scenario.
+    testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 105_000 } });
   assert.equal((await browser.call('navigate', { url: firstUrl })).state, 'ready');
   assert.equal((await browser.call('read-text', { expectedPageUrl: firstUrl.replace('q=', 'token=') })).reason, 'invalid_input');
   const rows = await browser.call('read-text', { expectedPageUrl: firstUrl, controlView: 'rows' });
@@ -361,7 +372,22 @@ test('native exact page controls survive safe reads and refuse a same-document r
   assert.equal(rows.pageVerified, true);
   assert.equal(rows.controls.find(row => row.rowIndex === 1).label, 'Result one');
   assert.doesNotMatch(JSON.stringify(rows), /secret-fixture/u);
-  const buttons = await browser.call('read-text', { expectedPageUrl: firstUrl, controlQuery: 'Resolve result' });
+  const checks = [{ id: 'title', label: 'Record title', match: 'equals', values: ['PRIVATE_RECORD_VALUE'] }];
+  const readArgs = { expectedPageUrl: firstUrl, checks, controlQuery: 'Save record' };
+  assert.equal((await browser.call('read-text', { ...readArgs, expectedPageUrl: 'https://other.example/results' })).reason, 'invalid_input');
+  assert.equal((await browser.call('read-text', { ...readArgs, checks: [{ ...checks[0], label: 'Password' }] })).reason, 'invalid_input');
+  const reviewed = await browser.call('read-text', readArgs);
+  assert.equal(reviewed.state, 'ready', reviewed.reason);
+  assert.equal(reviewed.pageVerified, true);
+  assert.deepEqual(reviewed.fieldChecks, [{ id: 'title', state: 'matches' }]);
+  assert.doesNotMatch(JSON.stringify(reviewed), /PRIVATE_RECORD_VALUE|secret-fixture/u);
+  const save = reviewed.controls.find(item => item.label === 'Save record');
+  const saved = await browser.call('click', { frameId: reviewed.frameId, x: save.x, y: save.y });
+  assert.equal(saved.state, 'ready', saved.reason);
+  assert.match(saved.text, /Record saved/u);
+
+  const buttons = await browser.call('read-text', { ...readArgs, controlQuery: 'Resolve result' });
+  assert.equal(buttons.pageVerified, true);
   const { x, y } = buttons.controls.find(item => item.label === 'Resolve result');
   switchRoute = true;
   const deadline = AbortSignal.timeout(8000);
@@ -372,6 +398,18 @@ test('native exact page controls survive safe reads and refuse a same-document r
   const after = await browser.call('read-text', { expectedPageUrl: origin + '/results?q=different' });
   assert.equal(after.pageVerified, true);
   assert.doesNotMatch(after.text, /Unexpected click/u);
+
+  for (const pathname of ['/password', '/otp']) {
+    const expectedPageUrl = origin + pathname;
+    assert.equal((await browser.call('navigate', { url: expectedPageUrl })).state, 'ready');
+    const blocked = await browser.call('read-text', { ...readArgs, expectedPageUrl });
+    assert.equal(blocked.reason, 'manual_control_active');
+    assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
+    assert.equal(blocked.pageVerified, undefined);
+    assert.equal(blocked.fieldChecks, undefined);
+    assert.equal(blocked.frameId, undefined);
+    assert.doesNotMatch(JSON.stringify(blocked), /PRIVATE_(?:CREDENTIAL|RECORD)_VALUE/u);
+  }
 
   const selectionUrl = origin + '/selection';
   assert.equal((await browser.call('navigate', { url: selectionUrl })).state, 'ready');
@@ -607,8 +645,13 @@ test('native embedded details keep signed read and input on the exact panel and 
 });
 
 test('business comparisons are closed signed policy and return enums only', () => {
+  const expectedPageUrl = 'https://example.test/items';
+  const checks = [{ id: 'date', label: 'Start date', match: 'equals', values: ['2030-05-12'] }];
+  assert.equal(validVisualArguments('read-text', { expectedPageUrl, checks }), true);
+  assert.equal(validVisualArguments('read-text', { expectedPageUrl, checks, controlView: 'rows' }), false);
+  assert.equal(validVisualArguments('read-text', { expectedPageUrl, checks, embeddedControlPath: '/pane' }), false);
   const policy = normalizeBusinessFieldPolicy({ origins: ['https://example.test'], labels: ['Start date'] }, ['https://example.test']);
-  const check = { id: 'date', label: 'Start date', match: 'equals', values: ['2030-05-12'] };
+  const [check] = checks;
   assert.ok(validBusinessFieldChecks([check], policy));
   for (const invalid of [[{ ...check, label: 'Password' }], [{ ...check, selector: 'input' }],
     [{ ...check, match: 'regex' }], [check, check], []]) assert.equal(validBusinessFieldChecks(invalid, policy), false);
@@ -616,6 +659,9 @@ test('business comparisons are closed signed policy and return enums only', () =
   assert.throws(() => normalizeBusinessFieldPolicy({ origins: ['https://foreign.test'], labels: ['Start date'] }, ['https://example.test']));
   const value = { ...sample(), nextControlsOffset: null, fieldChecks: [{ id: 'date', state: 'matches' }] };
   assert.equal(validateTextResult(value), value);
+  const page = { ...value, pageVerified: true };
+  assert.equal(validateTextResult(page), page);
+  assert.throws(() => validateTextResult({ ...page, credentialContentOmitted: true }), /VISUAL_RESULT_INVALID/u);
   for (const fieldChecks of [[{ id: 'date', state: 'matches', value: 'PRIVATE' }], [{ id: 'date', state: 'unknown' }]])
     assert.throws(() => validateTextResult({ ...value, fieldChecks }));
 });

@@ -503,8 +503,10 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && (['rows', 'row-details'].includes(args.controlView) || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()
         || args.controlView === 'google-revisions' && !['query', 'offset', 'controlQuery', 'expectedDocumentUrl', 'expectedPageUrl', 'readLinkedItems']
           .some(key => Object.hasOwn(args, key))))
+    // Field comparisons use the existing signed policy for the main frame.
+    // Exact-page evidence still excludes separate document and panel reads.
     && (!Object.hasOwn(args, 'expectedPageUrl') || validExpectedPageUrl(args.expectedPageUrl)
-      && !['expectedDocumentUrl', 'embeddedTextPath', 'embeddedControlPath', 'checks'].some(key => Object.hasOwn(args, key)))
+      && !['expectedDocumentUrl', 'embeddedTextPath', 'embeddedControlPath'].some(key => Object.hasOwn(args, key)))
     && (!Object.hasOwn(args, 'embeddedControlPath') || validEmbeddedTextPath(args.embeddedControlPath)
       && args.includeControls === true && !['embeddedTextPath', 'controlView', 'expectedDocumentUrl']
         .some(key => Object.hasOwn(args, key)))

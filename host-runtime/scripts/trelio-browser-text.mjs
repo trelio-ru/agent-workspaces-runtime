@@ -1014,8 +1014,10 @@ export function validateTextResult(v) {
         || typeof item.url !== 'string' || readableLinkUrl(item.url) !== item.url)) fail();
   }
   const semantic = Object.hasOwn(v, 'nextControlsOffset');
+  // A verified page can also report the signed comparisons from its own
+  // main-frame reader. Their enums still pass the independent shape below.
   if (Object.hasOwn(v, 'pageVerified') && (v.pageVerified !== true || !semantic
-    || v.credentialContentOmitted || v.verifiedDocumentUrl || v.embeddedTextPath || v.embeddedControlPath || v.fieldChecks)) fail();
+    || v.credentialContentOmitted || v.verifiedDocumentUrl || v.embeddedTextPath || v.embeddedControlPath)) fail();
   if (semantic && v.nextControlsOffset !== null && (!Number.isInteger(v.nextControlsOffset) || v.nextControlsOffset < 1 || v.nextControlsOffset > 1200)) fail();
   if (Object.hasOwn(v, 'controlStats') && (!semantic || !exact(v.controlStats, ['toggles', 'hidden', 'disabled', 'geometry', 'occluded', 'unlabelled', 'projected'])
     || Object.values(v.controlStats).some(count => !Number.isInteger(count) || count < 0 || count > 1200))) fail();
