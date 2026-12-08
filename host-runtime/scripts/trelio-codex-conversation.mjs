@@ -974,22 +974,23 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
   }
 };
 
-/** A manually selected MultiTool project has already gone through the signed
+/** The selected MultiTool folder has already gone through the company-level
  * folder plan. Register it before opening the browser so cancellation never
  * sends the user back through the folder picker. No Run is required. */
-export const confirmMultiToolBrowser = async (origin, { companySlug, projectSlug, folderPath }, dependencies = {}) => {
-  if (!safeDesktopProjectPath(folderPath)
-    || (projectSlug !== undefined && (typeof projectSlug !== "string" || projectSlug.length > 120
-      || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(projectSlug)))) {
+export const confirmMultiToolBrowser = async (origin, { companySlug, folderPath }, dependencies = {}) => {
+  if (!safeDesktopProjectPath(folderPath)) {
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
   }
   const { bridge, filesystem } = await wizardDependencies(dependencies);
   const selected = await filesystem.realpath(folderPath).catch(() => null);
   const folder = selected && await (dependencies.inspect ?? inspectCodexLaunchFolder)(selected, { bridge, filesystem });
   if (folder?.state !== "bound" || folder.folderPath !== selected
-    || folder.company.slug !== companySlug || (projectSlug && folder.project?.slug !== projectSlug)) {
+    || folder.company.slug !== companySlug) {
     throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
   }
+  // A legacy project-bound folder stays usable for existing chats. Register
+  // company setup only after the local managed binding matches that scope.
+  if (folder.project) throw wizardError("DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT");
   const { MULTITOOL_FOLDER_LOADER } = await import("./trelio-folder-onboarding.mjs");
   const loader = await filesystem.lstat(path.join(selected, MULTITOOL_FOLDER_LOADER)).catch(() => null);
   if (!loader?.isFile() || loader.isSymbolicLink()) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");

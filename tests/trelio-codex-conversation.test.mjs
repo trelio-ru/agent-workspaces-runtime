@@ -30,14 +30,14 @@ import {ASSISTANT_WORKSPACE_DRAFT_TOOLS} from '../host-runtime/scripts/trelio-as
 const id = "11111111-1111-4111-8111-111111111111";
 const snapshot = { conversationId: id, title: "Старое название", expectedStateHash: "a".repeat(64) };
 
-test("MultiTool registers the exact managed project before the browser step and retains it after expiry", async t => {
+test("MultiTool registers the company folder before the browser step and retains it after expiry", async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "multitool-first-setup-")));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   await fs.mkdir(path.join(root, ".gigatool", "plugins"), { recursive: true });
   await fs.writeFile(path.join(root, ".gigatool", "plugins", "trelio.js"), "");
-  const company = { slug: "company" }, project = { slug: "project" };
-  const folder = { state: "bound", folderPath: root, company, project };
-  const args = { companySlug: company.slug, projectSlug: project.slug, folderPath: root };
+  const company = { slug: "company" };
+  const folder = { state: "bound", folderPath: root, company };
+  const args = { companySlug: company.slug, folderPath: root };
   const events = [];
   let cancel = true;
   const dependencies = {
@@ -61,8 +61,10 @@ test("MultiTool registers the exact managed project before the browser step and 
   const foreignPath = process.platform === "win32" ? "/same-drive/relative" : "C:\\Work\\Project";
   await assert.rejects(confirmMultiToolBrowser(origin, { ...args, folderPath: foreignPath }, dependencies),
     { code: "DESKTOP_BROWSER_CONFIRMATION_INVALID" });
-  await assert.rejects(confirmMultiToolBrowser(origin, { ...args, projectSlug: "wrong" }, dependencies),
-    { code: "DESKTOP_BROWSER_FOLDER_UNAVAILABLE" });
+  await assert.rejects(confirmMultiToolBrowser(origin, args, {
+    ...dependencies,
+    inspect: async () => ({ ...folder, project: { slug: "legacy-project" } }),
+  }), { code: "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT" });
   assert.deepEqual(events, []);
   assert.deepEqual(await confirmMultiToolBrowser(origin, args, dependencies),
     { connected: false, folderRegistered: true, code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });

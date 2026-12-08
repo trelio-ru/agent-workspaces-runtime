@@ -7017,14 +7017,13 @@ const handleToolCallWithoutSkillHints = async (
         && workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE === "multitool";
       if (!Object.hasOwn(providers, clientKind)
         || (registerFolder && !registerMultiToolFolder && (clientKind !== "codex" || !codexFolderSetupClient))
-        || (Object.hasOwn(folderOnboarding, "projectSlug") && !registerMultiToolFolder)
         || Object.keys(rawArguments).some(key => !["clientKind", "intent", "folderOnboarding"].includes(key))
-        || Object.keys(folderOnboarding).some(key => !["companySlug", "confirmBrowser", "folderPath", "projectSlug"].includes(key))) {
+        || Object.keys(folderOnboarding).some(key => !["companySlug", "confirmBrowser", "folderPath"].includes(key))) {
         throw new RemoteMcpHostError("DESKTOP_BROWSER_CONFIRMATION_INVALID", "Недопустимый запрос на подтверждение компьютера.");
       }
       try {
-        const { companySlug, projectSlug, folderPath } = folderOnboarding;
-        if (registerMultiToolFolder) return buildTextResult(await confirmMultiToolBrowser(origin, { companySlug, projectSlug, folderPath }, { signal }));
+        const { companySlug, folderPath } = folderOnboarding;
+        if (registerMultiToolFolder) return buildTextResult(await confirmMultiToolBrowser(origin, { companySlug, folderPath }, { signal }));
         if (registerFolder) return buildTextResult(await confirmCodexFolderBrowser(origin, { companySlug, folderPath }, { signal, codexThreadId }));
         if (clientKind === "deepseek-harness" && confirmHarnessBrowser) {
           return buildTextResult(await confirmHarnessBrowser(companySlug, signal));
@@ -7034,6 +7033,10 @@ const handleToolCallWithoutSkillHints = async (
       } catch (error) {
         if (registerMultiToolFolder && error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
         const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "DESKTOP_BROWSER_CONFIRMATION_FAILED";
+        if (registerMultiToolFolder && code === "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT") {
+          throw new RemoteMcpHostError(code,
+            "Папка Мультитула связана с проектом. Перед подтверждением браузера настройте привязку этой папки только к выбранной компании через intent=folder_onboarding.");
+        }
         if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_CONFLICT") {
           throw new RemoteMcpHostError(code,
             "Выбранная папка уже связана с другой компанией или проектом. Выберите папку для этой компании.");

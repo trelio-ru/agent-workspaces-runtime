@@ -95,7 +95,8 @@ OAuth и runtime proof подтверждаются отдельными live re
 optional `readTarget={companySlug,projectSlug?,taskNumber?}` задаёт известную
 задачу/область. `liveVerification.read.nextCall` готовит одно обычное прямое чтение;
 пустой `ALL_TOOLS` не является отказом, фактический результат остаётся `not_checked`.
-Старые явные привязки папки обновляются тем же scope/CAS refresh после protected read.
+Диагностическое обновление сохраняет прежнюю область привязки, включая старые
+привязки к проекту, через CAS refresh после protected read.
 До MCP initialize
 Codex-host автоматически удаляет из пользовательского `config.toml` exact
 legacy-регистрацию `mcp_servers.trelio-mcp` вместе с её дочерними таблицами.
@@ -105,7 +106,7 @@ legacy-регистрацию `mcp_servers.trelio-mcp` вместе с её до
 `mcp__trelio_mcp__*` в свой tool catalog.
 Тот же tool с `intent=folder_onboarding` классифицирует один exact
 client-selected root, служебный Git и активные instruction-файлы. После выбора
-company/project он возвращает preview и CAS-bound `folder_onboarding_apply` для
+компании он возвращает preview и CAS-bound `folder_onboarding_apply` для
 trusted host. Модель не анализирует refs/objects и не пишет
 `AGENTS.md`/`CLAUDE.md`/`.gitignore` самостоятельно; runtime проверяет итог и
 откатывает ещё принадлежащие ему записи при ошибке.

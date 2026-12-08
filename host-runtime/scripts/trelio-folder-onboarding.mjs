@@ -1349,6 +1349,16 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
     throw new TrelioFolderOnboardingError("TRELIO_FOLDER_ONBOARDING_INVALID_INPUT", "Folder binding requires a supported exact client.");
   }
   const refreshOnly = rawInput.userExplicitlyRequestedInstructionRefresh === true;
+  // Both planning and apply rebuild this state. Refuse a new project binding
+  // even when an already copied request or an older plan still contains one.
+  // Diagnostic refresh can retain a legacy project only after the exact
+  // existing scope is checked against the file snapshot below.
+  if (!refreshOnly && rawInput.project != null) {
+    throw new TrelioFolderOnboardingError(
+      "TRELIO_FOLDER_ONBOARDING_INVALID_INPUT",
+      "Рабочая папка привязывается только к компании. Повторите настройку без folderOnboarding.project.",
+    );
+  }
   const { gitPath, ...inspection } = await inspectFolder({
     folderPath: rawInput.folderPath,
     filesystem,

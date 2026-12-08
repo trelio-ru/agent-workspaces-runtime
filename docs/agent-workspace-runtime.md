@@ -5245,8 +5245,8 @@ MCP `trelio`. Та же проекция применяется к выдаче 
 
 До первого Run локальный метод `diagnose_trelio_installation` с
 `clientKind=multitool`, `intent=onboarding` и
-`folderOnboarding={companySlug,projectSlug?,folderPath,confirmBrowser:true}`
-проверяет точную managed папку с загрузчиком. Он использует обычный device
-pairing и подтверждает регистрацию папки через read-back до открытия
+`folderOnboarding={companySlug,folderPath,confirmBrowser:true}`
+проверяет точную managed папку с загрузчиком и привязкой к компании.
+Он использует обычный device pairing и подтверждает регистрацию папки через read-back до открытия
 страницы привязки браузера. При отмене или истечении подтверждения
 `folderRegistered=true` сохраняет результат первого шага.

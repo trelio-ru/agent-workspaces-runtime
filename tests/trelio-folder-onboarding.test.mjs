@@ -68,8 +68,8 @@ const writeTurnDiffTree = async (root, ...paths) => {
 
 const binding = {
   company: { name: "Тестовая компания", slug: "test-company" },
-  project: { name: "Рабочий проект", slug: "work-project" },
 };
+const legacyProject = { name: "Рабочий проект", slug: "work-project" };
 
 const mockMultiToolLauncher = async () => {
   const pluginRoot = await makeRoot();
@@ -86,6 +86,10 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     await fs.writeFile(path.join(root, "AGENTS.md"), personal);
     const native = ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(clientKind);
     const { dependencies } = clientKind === "multitool" ? await mockMultiToolLauncher() : {};
+    await assert.rejects(handleToolCall("https://trelio.example", "diagnose_trelio_installation", {
+      clientKind, intent: "folder_onboarding",
+      folderOnboarding: { folderPath: root, ...binding, project: legacyProject },
+    }), { code: "TRELIO_FOLDER_ONBOARDING_INVALID_INPUT" });
     const response = await handleToolCall("https://trelio.example", "diagnose_trelio_installation", {
       clientKind, intent: "folder_onboarding", folderOnboarding: { folderPath: root, ...binding },
     }, dependencies ? { folderOnboardingPrepare: (input) => prepareTrelioFolderOnboarding(input, dependencies) } : {});
@@ -110,7 +114,6 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     assert.equal(current, personal + "\n" + [
       "<!-- trelio-agent-workspaces:start -->", "## Trelio", "",
       'Папка привязана к компании «Тестовая компания» (`test-company`). Это контекст работы, а не привязка Git-репозитория.', "",
-      'Работа ограничена проектом «Рабочий проект» (`work-project`).', "",
       "Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.",
       "<!-- trelio-agent-workspaces:end -->", "",
     ].join("\n"));
@@ -118,7 +121,7 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     if (native) await assert.rejects(fs.stat(path.join(root, "CLAUDE.md")), { code: "ENOENT" });
     if (clientKind === "multitool") {
       assert.equal(result.nextAction.code, "RESTART_MULTITOOL_AND_START_NEW_CHAT");
-      assert.deepEqual(await readMultiToolExtensionScope(root), { companySlug: binding.company.slug, projectSlug: binding.project.slug });
+      assert.deepEqual(await readMultiToolExtensionScope(root), { companySlug: binding.company.slug });
     }
     const healthy = await prepareTrelioFolderDiagnostic({ folderPath: root }, clientKind);
     assert.equal(healthy.status, "ready");
@@ -412,13 +415,20 @@ test("native clients reject a Codex override instead of claiming an unloaded bin
   assert.deepEqual(await fs.readdir(root), ["AGENTS.override.md"]);
 });
 
-const configuredRoot = async (instructionTarget = "AGENTS.md") => {
+const configuredRoot = async (instructionTarget = "AGENTS.md", project = null) => {
   const root = await makeRoot();
   if (instructionTarget === "AGENTS.override.md") {
     await fs.writeFile(path.join(root, instructionTarget), "# Active\n");
   }
   const prepared = await prepareTrelioFolderOnboarding({ folderPath: root, instructionTarget, ...binding });
   await applyTrelioFolderOnboarding(prepared.plan.apply.arguments.parameters);
+  if (project) {
+    // Fixture for a managed project binding written by a previously released runtime.
+    const file = path.join(root, instructionTarget);
+    const content = await fs.readFile(file, "utf8");
+    await fs.writeFile(file, content.replace("Для любого запроса",
+      `Работа ограничена проектом «${project.name}» (\`${project.slug}\`).\n\nДля любого запроса`));
+  }
   return root;
 };
 
@@ -509,7 +519,7 @@ test("legacy scope parsing rejects mixed, duplicated and malformed declarations 
 });
 
 test("diagnostic refresh replaces the published direct-only rule and preserves personal bytes", async () => {
-  const root = await configuredRoot();
+  const root = await configuredRoot("AGENTS.md", legacyProject);
   const current = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
   // This was written by the signed runtime even when the client used the
   // new stdio MCP. Fresh setup and refresh must agree on the replacement.
@@ -553,8 +563,19 @@ test("diagnostics refresh the existing active override without changing the base
   assert.equal(await fs.readFile(path.join(root, "AGENTS.md"), "utf8"), "# Inactive base\n");
 });
 
+test("company setup repairs a legacy project scope in place and preserves local instructions", async () => {
+  const root = await configuredRoot("AGENTS.md", legacyProject);
+  const file = path.join(root, "AGENTS.md");
+  await fs.appendFile(file, "\n# Personal rule\n");
+  const { plan } = await prepareTrelioFolderOnboarding({ folderPath: root, ...binding });
+  await applyTrelioFolderOnboarding(plan.apply.arguments.parameters);
+  assert.deepEqual((await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex")).scope,
+    { companySlug: binding.company.slug });
+  assert.match(await fs.readFile(file, "utf8"), /# Personal rule/u);
+});
+
 test("instruction refresh rejects rebinding, malformed project scope and concurrent edits", async () => {
-  const root = await configuredRoot();
+  const root = await configuredRoot("AGENTS.md", legacyProject);
   const { outdated } = await makeTemplateOutdated(root);
   const diagnostic = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
   const parameters = diagnostic.refresh.action.arguments.parameters;
@@ -697,6 +718,12 @@ test("ordinary folder onboarding prepares and applies one exact reusable plan", 
     [["AGENTS.md", "create"], ["CLAUDE.md", "create"]],
   );
 
+  // Apply must reject a project from a stale or modified setup request as
+  // well as rejecting it during preparation.
+  await assert.rejects(applyTrelioFolderOnboarding({
+    ...prepared.plan.apply.arguments.parameters, project: legacyProject,
+  }), { code: "TRELIO_FOLDER_ONBOARDING_INVALID_INPUT" });
+  assert.deepEqual(await fs.readdir(root), []);
   const applied = await applyTrelioFolderOnboarding({
     ...prepared.plan.apply.arguments.parameters,
   });
