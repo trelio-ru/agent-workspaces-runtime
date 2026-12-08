@@ -261,9 +261,9 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     const selectedExtension = retainedDownloadExtension(file.sourceExtension)
       ?? (browserExtension?.toLowerCase() === 'zip' && format.extension !== 'zip' ? undefined : browserExtension);
     const extension = internalOfficeExport || (!audioOnly && selectedExtension) || format.extension;
-    // Older runtimes already understand custom suffixes in namedRoot, but
-    // would reject a Markdown leaf when sweeping the legacy typed cache.
-    const root = extension !== format.extension || format.extension === 'md'
+    // Older runtimes already understand these suffixes in namedRoot, but
+    // would reject Markdown or TSV when sweeping the legacy typed cache.
+    const root = extension !== format.extension || ['md', 'tsv'].includes(format.extension)
       ? namedRoot : format.extension === 'bin' ? opaqueRoot : typedRoot;
     await prepareVisualPrivateDirectory(root);
     let count = 0, total = 0;

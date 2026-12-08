@@ -1279,12 +1279,14 @@ Chromium. Для `origin_not_allowed` поле `originSha256`, если оно �
 разрешает повтор, смену маршрута или расширение области.
 
 Host независимо проверяет bytes/MIME: PDF, PNG/JPEG/GIF/WebP/BMP/TIFF,
-DOC/XLS/PPT, DOCX/XLSX/PPTX, ODT/ODS/ODP, UTF-8 TXT/CSV/RTF, Markdown и ZIP.
+DOC/XLS/PPT, DOCX/XLSX/PPTX, ODT/ODS/ODP, UTF-8 TXT/CSV/TSV/RTF, Markdown и ZIP.
 `trelio.visual-markdown-attachment/v1` поддерживает обычную квитанцию
 `text/markdown` для UTF-8 файлов до 2 МиБ, включая входной `text/x-markdown`.
 Пустой Markdown выдаётся при явном
 пустом вложении без сжатия. `.md` находится в отдельном каталоге расширений,
-совместимом с откатом рантайма. Для octet-stream
+совместимом с откатом рантайма. `trelio.visual-tsv-attachment/v1` выдаёт
+исходный TSV как `text/tab-separated-values` в том же каталоге расширений.
+Пустой TSV требует явного пустого вложения без сжатия. Для octet-stream
 тип определяется по сигнатуре, не server filename. ZIP directory ограничен
 5000 entries/200 МиБ declared expanded size, запрещает traversal, encryption,
 symlink и ZIP64. Для ZIP с общим MIME читается только ограниченный по размеру

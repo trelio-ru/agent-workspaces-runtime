@@ -156,6 +156,27 @@ test('Markdown remains a private original in a rollback-safe cache', async t => 
   assert.equal(path.dirname((await save(bytes, 'text/plain')).filePath), path.join(directory, 'attachments'));
 });
 
+test('TSV preserves original bytes in the rollback-safe attachment cache', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-tsv-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const mimeType = 'text/tab-separated-values';
+  const sessionId = randomUUID();
+  const save = bytes => saveVisualAttachment(directory, { mimeType, dataBase64: bytes.toString('base64') }, sessionId);
+  for (const bytes of [Buffer.from('SKU\tГород\r\n001\tТверь\r\n'), Buffer.alloc(0)]) {
+    const receipt = await save(bytes);
+    assert.equal(receipt.kind, 'trelio.browser-file/v1');
+    assert.equal(receipt.mimeType, mimeType);
+    assert.equal(receipt.sizeBytes, bytes.length);
+    assert.equal(receipt.sha256, createHash('sha256').update(bytes).digest('hex'));
+    assert.equal(path.extname(receipt.filePath), '.tsv');
+    assert.equal(path.dirname(receipt.filePath), path.join(directory, 'attachments-by-extension'));
+    assert.deepEqual(await fs.readFile(receipt.filePath), bytes);
+  }
+  for (const bytes of [Buffer.from([0xff]), Buffer.from('<html>synthetic full document')]) {
+    await assert.rejects(save(bytes), { code: 'attachment_unsupported' });
+  }
+});
+
 test('audio refusal diagnostics survive MCP with closed evidence only and never authorize a receipt', () => {
   const diagnostics = [
     { stage: 'audio_response', code: 'unsupported_status', httpStatus: 206 },

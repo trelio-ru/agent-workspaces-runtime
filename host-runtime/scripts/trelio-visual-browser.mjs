@@ -207,7 +207,7 @@ export function visualAttachmentFormat(bytes, mimeType) {
   // The alias uses the same UTF-8 validation and canonical receipt MIME.
   if (mimeType === 'text/x-markdown') mimeType = 'text/markdown';
   if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ATTACHMENT_BYTES
-    || (!bytes.length && !['text/csv', 'text/markdown'].includes(mimeType))) throw fault('attachment_too_large');
+    || (!bytes.length && !['text/csv', 'text/tab-separated-values', 'text/markdown'].includes(mimeType))) throw fault('attachment_too_large');
   const starts = hex => bytes.subarray(0, hex.length / 2).toString('hex') === hex;
   const generic = mimeType === 'application/octet-stream';
   const accept = (mime, extension) => {
@@ -258,7 +258,10 @@ export function visualAttachmentFormat(bytes, mimeType) {
     if (odf && entries.has('mimetype') && entries.has('content.xml')) return { mimeType, extension: odf };
     if (generic || ['application/zip', 'application/x-zip-compressed'].includes(mimeType)) return formatGenericZip(bytes, entries);
   }
-  const textExtension = { 'text/plain': 'txt', 'text/csv': 'csv', 'text/markdown': 'md', 'application/rtf': 'rtf', 'text/rtf': 'rtf' };
+  // TSV uses the same UTF-8 and size checks as existing text originals.
+  // Preserve the supplied bytes, including literal tabs and line endings.
+  const textExtension = { 'text/plain': 'txt', 'text/csv': 'csv', 'text/tab-separated-values': 'tsv',
+    'text/markdown': 'md', 'application/rtf': 'rtf', 'text/rtf': 'rtf' };
   if (Object.hasOwn(textExtension, mimeType) && bytes.length <= 2 * 1024 * 1024) {
     const text = bytes.toString('utf8');
     if (!Buffer.from(text).equals(bytes) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/u.test(text) || /^\s*(?:<!doctype\s+html|<html\b|<script\b|<\?xml)/iu.test(text)) throw fault('attachment_unsupported');
