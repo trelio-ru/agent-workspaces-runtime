@@ -1135,7 +1135,7 @@ export const inspectBundledPlugin = async ({
     if (manifest.value?.name !== "trelio-agent-workspaces") issues.push("ANTIGRAVITY_MANIFEST_INVALID");
     const remote = mcp.value?.mcpServers?.trelio;
     const local = mcp.value?.mcpServers?.["trelio-remote-skills"];
-    if (remote?.serverUrl !== "https://trelio.ru/mcp"
+    if (!["https://trelio.ru/mcp", "https://fippo.to/mcp"].includes(remote?.serverUrl)
       || remote?.oauth?.clientId !== "trelio_antigravity_agent_workspaces_v1"
       || !path.isAbsolute(String(local?.command || ""))
       || JSON.stringify(local?.args) !== JSON.stringify([path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "mcp"])

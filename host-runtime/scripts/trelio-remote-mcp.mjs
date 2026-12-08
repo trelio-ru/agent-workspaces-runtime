@@ -124,7 +124,7 @@ import {
 } from "./trelio-folder-onboarding.mjs";
 import {
   RemoteMcpOAuthError,
-  TRELIO_NATIVE_OAUTH_CLIENT_IDS,
+  TRELIO_NATIVE_OAUTH_CLIENT_IDS, TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE, FIPPO_MCP_METADATA_URL,
   connectRemoteMcpOAuth,
   oauthHttpJson,
   readRemoteMcpOAuthMetadata,
@@ -1704,7 +1704,11 @@ export const resolveSafeRemoteMcpEndpoint = async (
 
 const resolveFixedTrelioEndpoint = async (rawEndpoint) => {
   const endpoint = new URL(rawEndpoint);
-  if (endpoint.origin !== DEFAULT_ORIGIN || endpoint.username || endpoint.password || endpoint.hash) {
+  // Only the Fippo MCP resource and its own discovery endpoint are new.
+  // Authorization, token exchange and registration still use the fixed issuer.
+  const allowed = endpoint.origin === DEFAULT_ORIGIN
+    || endpoint.href === FIPPO_MCP_RESOURCE || endpoint.href === FIPPO_MCP_METADATA_URL;
+  if (!allowed || endpoint.username || endpoint.password || endpoint.hash) {
     throw new RemoteMcpHostError(
       "REMOTE_MCP_ENDPOINT_BLOCKED",
       "Встроенное подключение использует только HTTPS origin Trelio.",
@@ -8684,7 +8688,6 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
   const name = "trelio-deepseek-harness";
   const inject = ["tools", "llm"];
   const ORIGIN = DEFAULT_ORIGIN;
-  const RESOURCE = `${ORIGIN}/mcp`;
   const PROTOCOL = "2025-03-26";
   const MAX_TOOLS = 512;
   const MAX_ARGUMENT_BYTES = 512 * 1024;
@@ -8920,45 +8923,66 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     // MultiTool's onboarding verifies task reads and Workspace lifecycle.
     // Consent for these capabilities never requests unrelated domain writes.
     const multiToolScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
-    // The pinned Codex origin, client and resource identify the private grant
-    // independently of the server's current list of obtainable scopes. That
-    // list is needed to request consent, not to use an already issued bearer.
-    const fixedCodexGrant = isCodex ? { fixedCodexGrant: { clientId: publicProfile.id, resource: RESOURCE } } : null;
-    let configuration, identity, session, initializing, sequence = 0;
-    const config = () => configuration ??= { schemaVersion: 3, endpoint: RESOURCE, protocolVersion: PROTOCOL,
-      headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: { type: "oauth2_pkce", scopes: [] } };
-    const readMetadata = async signal => {
+    let scopes, activeRoute, session, initializing, sequence = 0;
+    const nativeVault = (isLegacy) => vault ?? createRemoteMcpOAuthVault({ nativeClient,
+      namespace: `native-trelio-${nativeClient}-v1${isLegacy ? "" : "-fippo"}`, credentialFile:
+        path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient,
+          ...(isLegacy ? [] : ["fippo"]), "credential.json") });
+    const legacyVault = nativeVault(true);
+    const fippoVault = nativeVault(false);
+    const readScopes = async signal => {
+      if (scopes) return scopes;
       const response = await readRemoteMcpOAuthMetadata(`${ORIGIN}/.well-known/oauth-authorization-server`, {
         httpJson, signal, resolveEndpoint: resolveFixedTrelioEndpoint,
       });
-      const scopes = response.body?.scopes_supported;
-      if (response.body?.issuer !== ORIGIN || !Array.isArray(scopes) || !scopes.length || scopes.length > 128
-          || scopes.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) {
-        throw fail("TRELIO_HARNESS_OAUTH_METADATA_INVALID", "Trelio не предоставил актуальный каталог OAuth scopes.");
+      const supported = response.body?.scopes_supported;
+      if (response.body?.issuer !== ORIGIN || !Array.isArray(supported) || !supported.length || supported.length > 128
+          || supported.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) {
+        throw fail("TRELIO_HARNESS_OAUTH_METADATA_INVALID", "Fippo не предоставил актуальный каталог OAuth scopes.");
       }
-      if (isMultiTool && !multiToolScopes.every(scope => scopes.includes(scope))) {
-        throw fail("TRELIO_MULTITOOL_SCOPES_UNAVAILABLE", "Trelio не предоставил разрешения для папки.");
+      if (isMultiTool && !multiToolScopes.every(scope => supported.includes(scope))) {
+        throw fail("TRELIO_MULTITOOL_SCOPES_UNAVAILABLE", "Fippo не предоставил разрешения для папки.");
       }
-      config().authentication.scopes = isMultiTool ? multiToolScopes : [...new Set(scopes)].sort();
-      identity = { remoteMcp: { configFingerprint: crypto.createHash("sha256")
-        .update(JSON.stringify({ endpoint: RESOURCE, protocolVersion: PROTOCOL, scopes: config().authentication.scopes,
-          ...(publicProfile ? { nativeClient } : {}) })).digest("hex") } };
-      return identity;
+      return scopes = isMultiTool ? multiToolScopes : [...new Set(supported)].sort();
     };
-    const store = vault ?? createRemoteMcpOAuthVault({ nativeClient,
-      namespace: `native-trelio-${nativeClient}-v1`, credentialFile:
-        path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient, "credential.json") });
-    const credential = async (signal, onStage) => {
-      if (!fixedCodexGrant && !identity) {
+    const grantIdentity = (resource) => ({ remoteMcp: { configFingerprint: crypto.createHash("sha256")
+      .update(JSON.stringify({ endpoint: resource, protocolVersion: PROTOCOL, scopes,
+        ...(publicProfile ? { nativeClient } : {}) })).digest("hex") } });
+    const lookupIdentity = (resource) => isCodex
+      ? { fixedCodexGrant: { clientId: publicProfile.id, resource } } : grantIdentity(resource);
+    const selectGrant = async (signal, onStage) => {
+      if (activeRoute) {
+        const { store, target } = activeRoute;
+        onStage?.("credential_store");
+        const current = await store.read(ORIGIN, target, { signal, onStage });
+        return { ...activeRoute, current };
+      }
+      if (!isCodex && !scopes) {
         onStage?.("oauth_metadata");
-        await readMetadata(signal);
+        await readScopes(signal);
       }
       throwIfAborted(signal);
       onStage?.("credential_store");
-      const current = await store.read(ORIGIN, fixedCodexGrant ?? identity, { signal, onStage });
+      const legacy = await legacyVault.read(ORIGIN, lookupIdentity(TRELIO_LEGACY_MCP_RESOURCE), { signal, onStage });
+      throwIfAborted(signal);
+      // A retained grant, even one that needs renewed consent, stays on its
+      // original audience. A fresh profile gets a separate OS credential cell.
+      const resource = legacy ? TRELIO_LEGACY_MCP_RESOURCE : FIPPO_MCP_RESOURCE;
+      const route = activeRoute ??= { resource, store: legacy ? legacyVault : fippoVault, target: lookupIdentity(resource) };
+      const current = route.resource === resource && legacy ? legacy
+        : await route.store.read(ORIGIN, route.target, { signal, onStage });
+      return { ...route, current };
+    };
+    const config = () => ({ schemaVersion: 3, endpoint: activeRoute.resource, protocolVersion: PROTOCOL,
+      headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: {
+        type: "oauth2_pkce", scopes: scopes ?? [],
+        ...(activeRoute.resource === FIPPO_MCP_RESOURCE ? { clientIssuer: ORIGIN } : {}),
+      } });
+    const credential = async (signal, onStage) => {
+      const { current } = await selectGrant(signal, onStage);
       throwIfAborted(signal);
       if (!current || current.expiresAt <= Date.now()) throw fail(publicProfile?.authRequired ?? "TRELIO_HARNESS_AUTH_REQUIRED",
-        "Подключите Trelio инструментом trelio_connect. Вход выполняется только в браузере.");
+        "Подключите Fippo инструментом trelio_connect. Вход выполняется только в браузере.");
       return current.accessToken;
     };
     // This connection is pinned to Trelio's own MCP endpoint. The provider
@@ -9108,18 +9132,18 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
     };
     const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
-      const target = fixedCodexGrant ?? await withOAuthTimeoutStage("metadata", () => readMetadata(signal));
-      const current = await store.read(ORIGIN, target, { signal });
+      const { resource, store, target, current } = await selectGrant(signal);
+      throwIfAborted(signal);
       if (reauthorize || !current || current.expiresAt <= Date.now()) {
-        const authorizationTarget = fixedCodexGrant
-          ? await withOAuthTimeoutStage("metadata", () => readMetadata(signal)) : target;
+        await withOAuthTimeoutStage("metadata", () => readScopes(signal));
         const created = await connectOAuth(config(), { signal, onManualAuthorization, onAuthorizationReceived,
           resolveEndpoint: resolveFixedTrelioEndpoint,
-          clientName: publicProfile?.name ?? "Trelio – DeepSeek Harness", resource: RESOURCE,
+          clientName: publicProfile?.name ?? "Trelio – DeepSeek Harness", resource,
+          ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: FIPPO_MCP_METADATA_URL } : {}),
           ...(publicProfile ? { publicClientId: publicProfile.id } : {}),
           maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
         throwIfAborted(signal);
-        await store.write(ORIGIN, authorizationTarget, fixedCodexGrant ? { ...created, resource: RESOURCE } : created);
+        await store.write(ORIGIN, grantIdentity(resource), { ...created, resource });
         const saved = await store.read(ORIGIN, target, { signal });
         if (!saved || saved.accessToken !== created.accessToken) throw fail("TRELIO_HARNESS_AUTH_STORE_FAILED", "OAuth не подтверждён системным хранилищем.");
       }

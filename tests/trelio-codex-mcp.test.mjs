@@ -213,7 +213,8 @@ test("standalone and split Codex reuse the same saved grant without OAuth metada
   const connect = () => createHarnessConnection({ nativeClient: "codex", vault,
     httpJson: () => assert.fail("a saved Codex grant must not need OAuth metadata"),
     connectOAuth: () => assert.fail("switching registrations must not start browser OAuth"),
-    httpRequest: async ({ payload, credential }) => {
+    httpRequest: async ({ config, payload, credential }) => {
+      assert.equal(config.endpoint, "https://trelio.ru/mcp");
       assert.equal(credential, "existing-fixture-grant");
       if (payload.method === "tools/call") authorized.push(payload.params.name);
       const result = payload.method === "initialize" ? { protocolVersion: "2025-03-26" }

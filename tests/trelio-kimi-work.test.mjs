@@ -195,6 +195,9 @@ for (const { nativeClient, clientId } of [
   test(`${nativeClient} connects through the real S256/state/loopback OAuth engine and its own vault cell`, async () => {
     let credential, authorize, exchange, registered, writes = 0, dcrCalls = 0;
     const httpJson = async (url, options = {}) => {
+      if (url === "https://fippo.to/.well-known/oauth-protected-resource/mcp") {
+        return { body: { resource: "https://fippo.to/mcp", authorization_servers: [origin] } };
+      }
       if (url.includes(".well-known")) return { body: metadata };
       if (url === metadata.registration_endpoint) {
         dcrCalls++;
@@ -213,14 +216,16 @@ for (const { nativeClient, clientId } of [
         openBrowserFn: async url => {
           authorize = new URL(url);
           assert.equal(authorize.searchParams.get("client_id"), clientId);
-          assert.equal(authorize.searchParams.get("resource"), `${origin}/mcp`);
+          assert.equal(authorize.origin, origin);
+          assert.equal(authorize.searchParams.get("resource"), "https://fippo.to/mcp");
           const callback = new URL(authorize.searchParams.get("redirect_uri"));
           assert.equal(callback.hostname, "127.0.0.1"); assert.equal(callback.pathname, "/callback");
           callback.searchParams.set("state", authorize.searchParams.get("state"));
           callback.searchParams.set("code", "synthetic-code");
           const response = await fetch(callback); assert.equal(response.status, 200);
         } }),
-      httpRequest: async ({ payload, credential: token }) => {
+      httpRequest: async ({ config, payload, credential: token }) => {
+        assert.equal(config.endpoint, "https://fippo.to/mcp");
         assert.equal(token, `synthetic-${nativeClient}-oauth`);
         if (!payload.id) return { body: null };
         return { sessionId: "synthetic-mcp", message: { jsonrpc: "2.0", id: payload.id,
@@ -252,7 +257,7 @@ for (const { nativeClient, clientId } of [
     if (nativeClient === "generic") assert.deepEqual(registered.redirect_uris, [authorize.searchParams.get("redirect_uri")]);
     assert.equal(writes, 1);
     assert.equal(exchange.get("client_id"), clientId);
-    assert.equal(exchange.get("resource"), `${origin}/mcp`);
+    assert.equal(exchange.get("resource"), "https://fippo.to/mcp");
     assert.equal(exchange.get("redirect_uri"), authorize.searchParams.get("redirect_uri"));
     assert.equal(crypto.createHash("sha256").update(exchange.get("code_verifier")).digest("base64url"), authorize.searchParams.get("code_challenge"));
     assert.equal((await connection.connect(signal())).saving, "not_checked");

@@ -5207,7 +5207,10 @@ and folder materials through the existing bridge.
 Канал использует собственный public OAuth client
 `trelio_multitool_agent_workspaces_v1` и общий с Kimi Work native OAuth S256.
 Список фиксированных client ID общий для адаптера и проверки OAuth.
-Каждый фиксированный профиль привязан к точному resource `https://trelio.ru/mcp`.
+Новый профиль использует `https://fippo.to/mcp`. Сохранённое подключение
+к `https://trelio.ru/mcp` продолжает использовать прежнюю audience, в том числе
+при повторном согласии. OAuth issuer остаётся `https://trelio.ru`; хост хранит
+разрешения разных ресурсов в отдельных ячейках ОС.
 Начальный grant
 запрашивает `mcp:read`, `mcp:workspaces:read` и `mcp:workspaces:write`.
 Keychain, pairing, реестр Run и encrypted device имеют собственную namespace.

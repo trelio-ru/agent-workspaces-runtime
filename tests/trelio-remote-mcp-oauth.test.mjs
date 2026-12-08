@@ -328,7 +328,7 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
     const tokenGate = new Promise(resolve => { releaseToken = resolve; });
     const fakeAddress = "240.0.0.42";
     t.mock.method(dns, "lookup", async hostname => {
-      assert.equal(hostname, "trelio.ru");
+      assert.ok(["trelio.ru", "fippo.to"].includes(hostname));
       return { address: fakeAddress, family: 4 };
     });
     const checkNativeEndpoint = async (url, resolveEndpoint) => {
@@ -341,6 +341,9 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       // Exercise the resolver that production supplies to OAuth discovery,
       // registration and exchange. Only the DNS answer and HTTP peer are fake.
       await checkNativeEndpoint(url, resolveEndpoint);
+      if (url === "https://fippo.to/.well-known/oauth-protected-resource/mcp") {
+        return { body: { resource: "https://fippo.to/mcp", authorization_servers: ["https://trelio.ru"] } };
+      }
       if (url.includes(".well-known")) return { body: { issuer: "https://trelio.ru",
         authorization_endpoint: "https://trelio.ru/authorize", token_endpoint: "https://trelio.ru/token",
         registration_endpoint: "https://trelio.ru/register", code_challenge_methods_supported: ["S256"],
@@ -350,6 +353,7 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       assert.equal(url, "https://trelio.ru/token");
       exchanges++;
       const params = new URLSearchParams(request.body);
+      assert.equal(params.get("resource"), "https://fippo.to/mcp");
       assert.equal(params.get("code"), "synthetic-manual-code");
       assert.equal(createHash("sha256").update(params.get("code_verifier")).digest("base64url"), authorization.searchParams.get("code_challenge"));
       await tokenGate;
@@ -363,6 +367,7 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
           throw new BrowserOpenError("safe diagnostic", { stage: "shell_execute", nativeCode: 5, exitCode: 1 });
         } }),
       httpRequest: async ({ config, payload }, { resolveEndpoint }) => {
+        assert.equal(config.endpoint, "https://fippo.to/mcp");
         await checkNativeEndpoint(config.endpoint, resolveEndpoint);
         await assert.rejects(resolveEndpoint("https://other.example/mcp"), { code: "REMOTE_MCP_ENDPOINT_BLOCKED" });
         return { message: { jsonrpc: "2.0", id: payload.id,
@@ -375,6 +380,8 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       assert.equal(pending.status, "awaiting_authorization");
       assert.equal(pending.connected, false);
       assert.equal(pending.authorizationUrl, authorization.href);
+      assert.equal(authorization.origin, "https://trelio.ru");
+      assert.equal(authorization.searchParams.get("resource"), "https://fippo.to/mcp");
       assert.equal(pending.browser.nativeCode, 5);
       assert.ok(Date.parse(pending.expiresAt) > Date.now() + 590_000);
       tool.abort(); // The completed call no longer owns the live listener.

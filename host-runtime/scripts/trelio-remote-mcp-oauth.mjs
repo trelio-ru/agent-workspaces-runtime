@@ -39,7 +39,9 @@ export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
   antigravity: getDesktopOAuthProfile("antigravity").id,
   multitool: "trelio_multitool_agent_workspaces_v1",
 });
-const TRELIO_NATIVE_OAUTH_RESOURCE = "https://trelio.ru/mcp";
+export const TRELIO_LEGACY_MCP_RESOURCE = "https://trelio.ru/mcp";
+export const FIPPO_MCP_RESOURCE = "https://fippo.to/mcp";
+export const FIPPO_MCP_METADATA_URL = "https://fippo.to/.well-known/oauth-protected-resource/mcp";
 
 export class RemoteMcpOAuthError extends Error {
   constructor(code, message, diagnostics, oauthStage) {
@@ -660,7 +662,8 @@ export const connectRemoteMcpOAuth = async (
   // The native Trelio shortcut remains a separate host-owned profile. The
   // external preregistered client ID comes from the validated provider release.
   if (publicClientId !== null && (usesStaticClient || !Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).includes(publicClientId)
-    || config.endpoint !== TRELIO_NATIVE_OAUTH_RESOURCE || resource !== TRELIO_NATIVE_OAUTH_RESOURCE)) {
+    || config.endpoint !== resource
+    || ![TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE].includes(resource))) {
     throw fail("REMOTE_MCP_OAUTH_PROFILE_INVALID", "Недопустимый public OAuth profile.");
   }
   const metadata = await withOAuthTimeoutStage("metadata", () =>

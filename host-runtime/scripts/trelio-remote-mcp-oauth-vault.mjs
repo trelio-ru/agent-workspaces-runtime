@@ -152,7 +152,8 @@ export const createRemoteMcpOAuthVault = ({
       // token exchange both targeted the fixed MCP resource. The live server
       // still verifies the actual audience and grants for every request.
       return record.issuer === origin && record.clientId === clientId
-        && (record.resource === undefined || record.resource === resource) ? record : null;
+        && (record.resource === resource
+          || (record.resource === undefined && resource === "https://trelio.ru/mcp")) ? record : null;
     }
     if (record.fingerprint !== resolved.remoteMcp.configFingerprint) return null;
     return record;
