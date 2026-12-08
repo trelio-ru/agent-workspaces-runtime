@@ -308,6 +308,62 @@ test('a signed presentation route projects the committed slide fragment without 
   }
 });
 
+test('ordered items read the bound route and expire any input permission across same-document changes', async () => {
+  const origin = 'https://example.test';
+  const signedUrl = origin + '/records/d/document_1234/edit';
+  const policy = { root: [{ id: 'sections' }], item: { role: 'tab' }, idPrefix: 'record-' };
+  const readArgs = { readOrderedItems: true, offset: 0 };
+  const reads = [];
+  let action = 'normal', worker;
+  const page = { offset: 0, total: 2, ids: ['overview', 'history'], selectedId: 'history', orderSha256: 'a'.repeat(64) };
+  worker = await dialogWorker({ plainInput: true, leaseMs: 120_000, referenceRoutes: [
+    { origin, prefix: '/records/d/', suffix: '/edit', selector: 'tab', orderedItems: policy },
+    { origin, prefix: '/other/d/', suffix: '/edit', selector: 'tab' },
+  ], textObservation(message) {
+    if (!message.readOrderedItems) return undefined;
+    reads.push(JSON.parse(JSON.stringify(message)));
+    if (action === 'credential') return true;
+    if (action === 'replace') worker.replaceCommittedUrl(signedUrl + '?tab=t.overview');
+    const orderedItems = action === 'mismatch' ? { ...page, selectedId: 'overview' } : page;
+    return { title: '', text: '', controls: [], nextControlsOffset: null, orderedItems };
+  } });
+  const navigate = url => worker.dispatch('navigate', { url });
+  const read = () => worker.dispatch('read-text', readArgs);
+  const input = frameId => worker.dispatch('click', { frameId, x: 25, y: 25 });
+  const ordinary = await navigate(signedUrl + '?tab=t.history&tracking=PRIVATE_TRAIL');
+  assert.equal(ordinary.state, 'ready');
+  const view = await read();
+  assert.equal(view.state, 'ready', view.reason);
+  assert.deepEqual(view.orderedItems, page);
+  assert.deepEqual(reads[0].orderedItemsPolicy, policy);
+  assert.equal(view.documentReference, signedUrl + '?tab=t.history');
+  assert.doesNotMatch(JSON.stringify(view), /PRIVATE_TRAIL|orderedItemsPolicy|sections/u);
+  assert.equal((await input(view.frameId)).reason, 'stale_frame');
+  assert.equal((await input(ordinary.frameId)).reason, 'stale_frame');
+  assert.equal((await worker.dispatch('key', { frameId: view.frameId, key: 'Enter' })).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 0);
+
+  for (const [mode, reason] of [['credential', 'manual_control_active'], ['mismatch', 'stale_frame'], ['replace', 'stale_frame']]) {
+    action = mode;
+    const result = await read();
+    assert.equal(result.reason, reason);
+    assert.equal(result.orderedItems, undefined);
+  }
+  const previous = reads.length;
+  worker.replaceCommittedUrl(signedUrl + '?tab=t.overview&tab=t.history');
+  assert.equal((await read()).reason, 'invalid_input');
+  worker.replaceCommittedUrl(signedUrl);
+  assert.equal((await read()).reason, 'stale_frame');
+  worker.replaceCommittedUrl(signedUrl.replace('/records/', '/other/') + '?tab=t.history');
+  assert.equal((await read()).reason, 'invalid_input');
+  assert.equal(reads.length, previous);
+
+  const standalone = await dialogWorker({ standaloneBrowser: true,
+    referenceRoutes: [{ origin, prefix: '/records/d/', suffix: '/edit', selector: 'tab', orderedItems: policy }] });
+  assert.equal((await standalone.dispatch('navigate', { url: signedUrl + '?tab=t.history' })).state, 'ready');
+  assert.equal((await standalone.dispatch('read-text', readArgs)).reason, 'invalid_input');
+});
+
 test('exact page controls bind rows and input to the committed path', async () => {
   const origin = 'https://example.test';
   const opened = origin + '/account/active/catalogue';

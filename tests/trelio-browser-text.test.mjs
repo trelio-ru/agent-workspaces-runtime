@@ -118,6 +118,38 @@ test('Google slide order stays tied to the selected slide and provides no input 
   assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, includeControls: true }), false);
 });
 
+test('ordered items accept a closed signed route and return only bounded IDs', () => {
+  const origin = 'https://library.example';
+  const policy = { root: [{ id: 'sections' }], item: { tag: 'section', role: 'tab' }, idPrefix: 'section-' };
+  const route = { origin, prefix: '/library/d/', suffix: '/view', selector: 'tab', orderedItems: policy };
+  assert.deepEqual(normalizeVisualReferenceRoutes([route], [origin], 'text'), [route]);
+  for (const change of [{ selector: 'none' }, { origin: 'https://foreign.example' }, { orderedItems: undefined },
+    ...[{ root: [{ id: 'sections] *' }] }, { item: { selector: 'section' } }, { item: { role: 'tab, input' } },
+      { idPath: [{ attribute: 'value' }] }, { idPath: Array(5).fill({ tag: 'g' }) },
+      { indexSeparator: '-' }, { selectedClass: 'selected current' }].map(change => ({ orderedItems: { ...policy, ...change } }))]) {
+    assert.throws(() => normalizeVisualReferenceRoutes([{ ...route, ...change }], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
+  }
+  const args = { readOrderedItems: true, offset: 120 };
+  assert.equal(validVisualArguments('read-text', args), true);
+  for (const change of [{ offset: 1.5 }, { offset: 1200 }, { offset: -1 }, { readOrderedItems: false },
+    { orderedItemsPolicy: policy }, { controlMatch: { role: 'button', id: 'outside' } }, { includeControls: false }]) {
+    assert.equal(validVisualArguments('read-text', { ...args, ...change }), false);
+  }
+  const orderedItems = { offset: 0, total: 2, ids: ['overview', 'history'], selectedId: 'history', orderSha256: 'a'.repeat(64) };
+  const documentReference = origin + '/library/d/document_1234/view?tab=t.history';
+  const frame = { ...sample(), title: '', text: '', controls: [], nextControlsOffset: null, documentReference, orderedItems };
+  assert.equal(validateTextResult(frame), frame);
+  assert.equal(validateTextResult({ ...frame, orderedItems: null, scanLimited: true }).orderedItems, null);
+  for (const change of [{ documentReference: documentReference.replace('.history', '.overview') },
+    { documentReference: documentReference + '&unrelated=secret' }, { nextOffset: 2 }, { pageUrl: documentReference },
+    { controls: sample().controls }, { text: 'form value' }, { linkedItems: { state: 'complete', items: [] } },
+    { orderedItems: { ...orderedItems, ids: ['history', 'history'] } }, { orderedItems: { ...orderedItems, ids: ['overview', 'changes'] } },
+    { orderedItems: { ...orderedItems, total: 1201 } },
+    { orderedItems: { ...orderedItems, rawElement: 'private' } }]) {
+    assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
+  }
+});
+
 test('text projection rejects extra data, excessive content and invalid coordinates', () => {
   assert.equal(validateTextResult(sample()).kind, TEXT_KIND);
   for (const change of [{ html: '<div>' }, { text: 'a'.repeat(6001) }, { controls: [{ ...sample().controls[0], x: 1440 }] }, { controls: [{ ...sample().controls[0], value: 'SECRET' }] }, { scanLimited: 'false' }, { nextOffset: -1 }, { sessionId: 'invalid' }]) assert.throws(() => validateTextResult({ ...sample(), ...change }), /VISUAL_RESULT_INVALID/);
@@ -521,6 +553,109 @@ test('native public list follows committed redirects and preserves result order 
   assert.equal(protectedPage.pageUrl, undefined);
   const outsideList = await browser.call('read-text', { readLinkedItems: true });
   assert.deepEqual(outsideList.linkedItems, { state: 'unavailable', items: [] });
+});
+
+test('native ordered items read HTML and SVG lists through the same signed shape', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'ordered-items-')));
+  const htmlPath = '/library/d/document_1234/view';
+  const svgPath = '/gallery/d/collection_1234/view';
+  const htmlIds = Array.from({ length: 121 }, (_, index) => `chapter-${index + 1}`);
+  const svgIds = ['tamarind', 'rambutan'];
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (url.pathname === htmlPath) {
+      const withCredential = url.searchParams.get('fixture') === 'credential';
+      const duplicate = url.searchParams.get('fixture') === 'duplicate';
+      return response.end(`<!doctype html><title>PRIVATE_HTML_TITLE</title><ul id="shelf" role="tablist">
+        <li class="chapter" hidden role="tab" id="entry-hidden" aria-selected="true">PRIVATE_HIDDEN_MARKER</li>
+        ${htmlIds.map((id, index) => `<li class="chapter" role="tab" id="entry-${duplicate && index === 1 ? htmlIds[0] : id}"
+          aria-selected="${index === 120}">PRIVATE_SECTION_TEXT</li>`).join('')}</ul>
+        ${withCredential ? '<label>Access code <input autocomplete="one-time-code" value="PRIVATE_CODE"></label>' : ''}`);
+    }
+    return response.end(`<!doctype html><title>PRIVATE_SVG_TITLE</title><main id="previews">
+      <svg class="rail" width="260" height="155">
+        ${svgIds.map((id, index) => `<g class="preview" transform="translate(0 ${index * 70})">
+          <text y="15" class="position ${index === 1 ? 'current' : ''}">${index + 1}</text>
+          <g><svg x="24" y="1" width="180" height="65">
+            <g><g id="view-${index}-${id}"><rect width="100" height="50"/>
+              <g id="view-${index}-object-unrelated"><text y="22">PRIVATE_SVG_OBJECT</text></g>
+            </g></g>
+          </svg></g></g>`).join('')}
+      </svg></main>`);
+  });
+  let browser;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const resources = [
+    { origin, prefix: '/library/d/', suffix: '/view', selector: 'tab',
+      orderedItems: { root: [{ id: 'shelf' }], item: { tag: 'li', className: 'chapter', role: 'tab' }, idPrefix: 'entry-' } },
+    { origin, prefix: '/gallery/d/', suffix: '/view', selector: 'slide',
+      orderedItems: { root: [{ id: 'previews' }, { tag: 'svg', className: 'rail' }], item: { tag: 'g', className: 'preview' },
+        idPrefix: 'view-', indexSeparator: '-', idPath: [{ tag: 'g' }, { tag: 'svg' }, { tag: 'g' }, { tag: 'g' }],
+        number: { tag: 'text', className: 'position' }, selectedClass: 'current' } },
+  ];
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), externalNavigation: true,
+    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 },
+    referenceRoutes: resources });
+  const navigate = async relative => {
+    const result = await browser.call('navigate', { url: origin + relative });
+    assert.equal(result.state, 'ready', result.reason);
+    return result;
+  };
+  const read = offset => browser.call('read-text', { readOrderedItems: true, offset });
+  const digest = ids => createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+  const htmlAddress = htmlPath + '?tab=t.chapter-121';
+  const ordinary = await navigate(htmlAddress + '&tracking=PRIVATE_TRAIL');
+  const first = await read(0);
+  assert.equal(first.state, 'ready', first.reason);
+  assert.deepEqual(first.orderedItems, { offset: 0, total: 121, ids: htmlIds.slice(0, 120),
+    selectedId: 'chapter-121', orderSha256: digest(htmlIds) });
+  assert.equal(first.nextOffset, 120);
+  const last = await read(first.nextOffset);
+  assert.deepEqual(last.orderedItems, { ...first.orderedItems, offset: 120, ids: htmlIds.slice(120) });
+  assert.equal(last.nextOffset, null);
+  assert.equal(last.documentReference, origin + htmlAddress);
+  assert.deepEqual(last.controls, []);
+  assert.doesNotMatch(JSON.stringify(last), /PRIVATE_|shelf|entry-/u);
+  for (const { frameId } of [ordinary, first, last]) {
+    assert.equal((await browser.call('click', { frameId, x: 25, y: 25 })).reason, 'stale_frame');
+  }
+  await navigate(htmlAddress + '&fixture=duplicate');
+  const duplicate = await read(0);
+  assert.equal(duplicate.orderedItems, null);
+  assert.equal(duplicate.scanLimited, true);
+
+  const svgAddress = svgPath + '#slide=id.rambutan';
+  await navigate(svgAddress);
+  const svg = await read(0);
+  assert.equal(svg.state, 'ready', svg.reason);
+  assert.equal(svg.documentReference, origin + svgAddress);
+  assert.deepEqual(svg.orderedItems, { offset: 0, total: 2, ids: svgIds, selectedId: 'rambutan', orderSha256: digest(svgIds) });
+  assert.doesNotMatch(JSON.stringify(svg), /PRIVATE_|view-1-|object-unrelated/u);
+  await navigate(svgPath + '#slide=id.tamarind');
+  assert.equal((await read(0)).reason, 'stale_frame');
+  await navigate(htmlAddress + '&fixture=credential');
+  const credential = await read(0);
+  assert.equal(credential.reason, 'manual_control_active');
+  assert.equal(credential.authenticationDiagnostic, 'credential_form_visible');
+  assert.equal(credential.orderedItems, undefined);
+  assert.doesNotMatch(JSON.stringify(credential), /PRIVATE_CODE/u);
 });
 
 test('native embedded details keep signed read and input on the exact panel and live control', {

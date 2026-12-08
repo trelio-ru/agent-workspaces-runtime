@@ -51,6 +51,37 @@ const googleRevisionOrigin = 'https://docs.google.com';
 const googleRevisionRoutes = ['/document/d/', '/spreadsheets/d/', '/presentation/d/'];
 const googleRevisionReference = /^https:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[A-Za-z0-9_-]{12,180}\/edit(?:[?#]|$)/u;
 
+// Only the signed route can provide this shape. Literals identify visible
+// elements; there is no expression language or caller-selected attribute.
+function normalizeOrderedItemsPolicy(value) {
+  const markerKeys = ['tag', 'id', 'className', 'role'];
+  const token = input => typeof input === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(input);
+  const marker = input => {
+    const keys = markerKeys.filter(key => Object.hasOwn(input ?? {}, key));
+    if (!keys.length || !exact(input, keys) || !keys.every(key => key === 'tag'
+      ? typeof input.tag === 'string' && /^[a-z][a-z0-9-]{0,27}$/u.test(input.tag) : token(input[key]))) {
+      throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+    }
+    return Object.fromEntries(keys.map(key => [key, input[key]]));
+  };
+  const markers = (items, max) => {
+    if (!Array.isArray(items) || items.length < 1 || items.length > max) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+    return Array.from(items, marker);
+  };
+  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass'].filter(key => Object.hasOwn(value ?? {}, key));
+  if (!exact(value, ['root', 'item', 'idPrefix', ...optional])
+    || typeof value.idPrefix !== 'string' || !/^[A-Za-z0-9_-]{1,48}$/u.test(value.idPrefix)
+    || optional.includes('selectedClass') && !token(value.selectedClass)
+    || optional.includes('indexSeparator') && (!optional.includes('number') || !['-', '_'].includes(value.indexSeparator))) {
+    throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  }
+  return { root: markers(value.root, 3), item: marker(value.item), idPrefix: value.idPrefix,
+    ...(optional.includes('idPath') ? { idPath: markers(value.idPath, 4) } : {}),
+    ...(optional.includes('number') ? { number: marker(value.number) } : {}),
+    ...(optional.includes('indexSeparator') ? { indexSeparator: value.indexSeparator } : {}),
+    ...(optional.includes('selectedClass') ? { selectedClass: value.selectedClass } : {}) };
+}
+
 /** A signed route projects an opaque file ID from a verified top frame.
  * The caller cannot request arbitrary URL components or credential keys. */
 export function normalizeVisualReferenceRoutes(value, origins, observationMode) {
@@ -61,15 +92,17 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
   return value.map(route => {
     const panels = route?.readPanelPaths, controls = route?.controlPanelPaths, inputs = route?.inputPanelPaths;
     const revisions = route?.readGoogleRevisions;
+    const hasOrderedItems = Object.hasOwn(route ?? {}, 'orderedItems');
     const routeKeys = ['origin', 'prefix', 'selector', 'suffix', ...(panels === undefined ? [] : ['readPanelPaths']),
       ...(controls === undefined ? [] : ['controlPanelPaths']), ...(inputs === undefined ? [] : ['inputPanelPaths']),
-      ...(revisions === undefined ? [] : ['readGoogleRevisions'])];
+      ...(revisions === undefined ? [] : ['readGoogleRevisions']), ...(hasOrderedItems ? ['orderedItems'] : [])];
     if (!route || typeof route !== 'object' || Array.isArray(route)
       || Object.keys(route).sort().join() !== routeKeys.sort().join()
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
       || !/^\/(?:[a-zA-Z0-9_-]{1,28}\/){1,4}$/u.test(route.prefix) || typeof route.suffix !== 'string'
       || !/^(?:\/[a-zA-Z0-9_-]{1,28})?$/u.test(route.suffix)
       || !['none', 'tab', 'gid', 'slide'].includes(route.selector)
+      || hasOrderedItems && route.selector === 'none'
       || panels !== undefined && !validPanels(panels)
       || controls !== undefined && !validPanels(controls)
       || revisions !== undefined && (revisions !== true || route.origin !== googleRevisionOrigin
@@ -83,7 +116,8 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
     return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector,
       ...(panels ? { readPanelPaths: [...panels].sort() } : {}),
       ...(controls ? { controlPanelPaths: [...controls].sort() } : {}),
-      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}), ...(revisions ? { readGoogleRevisions: true } : {}) };
+      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}), ...(revisions ? { readGoogleRevisions: true } : {}),
+      ...(hasOrderedItems ? { orderedItems: normalizeOrderedItemsPolicy(route.orderedItems) } : {}) };
   });
 }
 
@@ -365,6 +399,13 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const nextUrl = nextUrls.length === 1 && nextUrls[0];
     return { state: partial ? 'partial' : 'complete', items, ...(nextUrl ? { nextUrl } : {}) };
   };
+  const pageOrderedIds = async (ids, selectedId, offset) => {
+    // Every page witnesses the same full rendered order. Providers compare
+    // this digest to discard pages collected before a same-document change.
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(ids)));
+    const orderSha256 = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return { offset, total: ids.length, ids: ids.slice(offset, offset + 120), selectedId, orderSha256 };
+  };
   const readGoogleSlideMap = async (offset, containsPrivateValue) => {
     const filmstrips = [...document.querySelectorAll('#filmstrip svg.punch-filmstrip-thumbnails')].filter(node => !hidden(node));
     if (filmstrips.length !== 1) return null;
@@ -385,11 +426,50 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (number.classList.contains('punch-filmstrip-selected-thumbnail-pagenumber')) selected.push(id);
     }
     if (offset >= slides.length || new Set(slides).size !== slides.length || selected.length !== 1) return null;
-    // Hash the full visible order even when returning one bounded page. The
-    // caller compares this witness between pages and around the PPTX export.
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(slides)));
-    const orderSha256 = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
-    return { offset, total: slides.length, slideIds: slides.slice(offset, offset + 120), selectedId: selected[0], orderSha256 };
+    const { ids: slideIds, total, selectedId, orderSha256 } = await pageOrderedIds(slides, selected[0], offset);
+    return { offset, total, slideIds, selectedId, orderSha256 };
+  };
+  const readOrderedItems = async (policy, offset, containsPrivateValue) => {
+    // The extension worker chooses a normalized recipe from the route that
+    // owns the current top frame. Compose CSS only from those exact literals.
+    const selector = ({ tag = '', id, className, role }) => tag + (id ? `[id="${id}"]` : '')
+      + (className ? `[class~="${className}"]` : '') + (role ? `[role="${role}"]` : '');
+    const visible = element => !hidden(element) && !privateText(element);
+    const candidates = document.querySelectorAll(policy.root.map(selector).join(' '));
+    if (candidates.length > 1200) return null;
+    const roots = [...candidates].filter(visible);
+    if (roots.length !== 1) return null;
+
+    const items = roots[0].querySelectorAll(selector(policy.item));
+    if (items.length > 1200) return null;
+    const idPath = policy.idPath && ':scope > ' + policy.idPath.map(selector).join(' > ') + '[id]';
+    const numberPath = policy.number && ':scope > ' + selector(policy.number);
+    const ids = [], checked = new Set();
+    let selectedId;
+    const soleVisible = (node, path) => {
+      const matches = node.querySelectorAll(path);
+      if (matches.length > 1200) return null;
+      const children = [...matches].filter(visible);
+      return children.length === 1 ? children[0] : null;
+    };
+    for (const item of items) {
+      if (hidden(item)) continue;
+      if (privateText(item)) return null;
+      const index = ids.length;
+      const number = numberPath && soleVisible(item, numberPath);
+      if (numberPath && (!number || visibleControlText(number) !== String(index + 1))) return null;
+      const node = idPath ? soleVisible(item, idPath) : item;
+      const prefix = policy.idPrefix + (policy.indexSeparator === undefined ? '' : index + policy.indexSeparator);
+      const id = node?.id?.startsWith(prefix) ? node.id.slice(prefix.length) : '';
+      if (!/^[A-Za-z0-9_-]{1,120}$/u.test(id) || containsPrivateValue(id) || checked.has(id)) return null;
+      checked.add(id);
+      ids.push(id);
+      if (policy.selectedClass ? (number || item).classList.contains(policy.selectedClass) : item.getAttribute('aria-selected') === 'true') {
+        if (selectedId !== undefined) return null;
+        selectedId = id;
+      }
+    }
+    return selectedId === undefined || offset >= ids.length ? null : pageOrderedIds(ids, selectedId, offset);
   };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
@@ -480,6 +560,20 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         respond({ title: '', text: '', controls: [], nextControlsOffset: null,
           nextOffset: googleSlideMap && next < googleSlideMap.total ? next : null,
           scanLimited: googleSlideMap === null, googleSlideMap });
+      }, () => respond({ error: 'invalid_input' }));
+      return true;
+    }
+    if (message.readOrderedItems === true) {
+      if (protectedContent) return respond({ error: 'credential_form_visible' });
+      if (standaloneBrowser || sourceFrame || !semanticControls || !message.orderedItemsPolicy
+        || query || controlQuery || controlOffset || controlView || message.checks || offset >= 1200) {
+        return respond({ error: 'invalid_input' });
+      }
+      readOrderedItems(message.orderedItemsPolicy, offset, containsPrivateValue).then(orderedItems => {
+        const next = orderedItems && offset + orderedItems.ids.length;
+        respond({ title: '', text: '', controls: [], nextControlsOffset: null,
+          nextOffset: orderedItems && next < orderedItems.total ? next : null,
+          scanLimited: orderedItems === null, orderedItems });
       }, () => respond({ error: 'invalid_input' }));
       return true;
     }
@@ -1015,6 +1109,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
     ...(Object.hasOwn(v || {}, 'googleRevisionHistory') ? ['googleRevisionHistory'] : []),
     ...(Object.hasOwn(v || {}, 'googleSlideMap') ? ['googleSlideMap'] : []),
+    ...(Object.hasOwn(v || {}, 'orderedItems') ? ['orderedItems'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedControlPath') ? ['embeddedControlPath'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
@@ -1083,6 +1178,27 @@ export function validateTextResult(v) {
       || !reference[1] || map.selectedId !== reference[1] || !/^[a-f0-9]{64}$/u.test(map.orderSha256)
       || v.nextOffset !== (map.offset + map.slideIds.length < map.total ? map.offset + map.slideIds.length : null))) fail();
     if (map === null && v.nextOffset !== null) fail();
+  }
+  if (Object.hasOwn(v, 'orderedItems')) {
+    const map = v.orderedItems;
+    if (!semantic || !v.documentReference || v.text !== '' || v.title !== '' || v.controls.length || v.nextControlsOffset !== null
+      || v.scanLimited !== (map === null) || ['controlStats', 'rowViewport', 'rowDetails', 'listViewport', 'googleRevisionHistory',
+        'googleSlideMap', 'embeddedTextPath', 'embeddedControlPath', 'fieldChecks', 'credentialContentOmitted',
+        'linkTargetsLimited', 'linkedItems', 'pageUrl', 'pageVerified', 'verifiedDocumentUrl'].some(key => Object.hasOwn(v, key))) fail();
+    const reference = new URL(v.documentReference);
+    const selection = /^(?:\?tab=t\.([A-Za-z0-9_-]{1,80})|#gid=(\d{1,14})|#slide=id\.([A-Za-z0-9_-]{1,120}))$/u
+      .exec(reference.search + reference.hash);
+    const selectedId = selection?.slice(1).find(Boolean);
+    if (!selectedId) fail();
+    if (map === null) {
+      if (v.nextOffset !== null) fail();
+    } else if (!exact(map, ['offset', 'total', 'ids', 'selectedId', 'orderSha256'])
+      || !Number.isInteger(map.offset) || map.offset < 0 || !Number.isInteger(map.total) || map.total <= map.offset || map.total > 1200
+      || !Array.isArray(map.ids) || map.ids.length !== Math.min(map.total - map.offset, 120)
+      || new Set(map.ids).size !== map.ids.length || map.ids.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/u.test(id))
+      || map.total === map.ids.length && !map.ids.includes(selectedId)
+      || map.selectedId !== selectedId || !/^[a-f0-9]{64}$/u.test(map.orderSha256)
+      || v.nextOffset !== (map.offset + map.ids.length < map.total ? map.offset + map.ids.length : null)) fail();
   }
   if (Object.hasOwn(v, 'embeddedTextPath') && (!semantic || !validEmbeddedTextPath(v.embeddedTextPath)
     || !v.documentReference || v.controls.length || v.credentialContentOmitted

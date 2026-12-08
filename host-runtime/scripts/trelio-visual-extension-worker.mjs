@@ -55,7 +55,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!navigationGenerations.has(tabId)) navigationGenerations.set(tabId, ++nextNavigationGeneration);
     return navigationGenerations.get(tabId);
   }
-  function documentReference(raw, panelPath, panelPolicy = 'readPanelPaths', googleRevisions = false) {
+  function projectDocumentReference(raw, panelPath, panelPolicy = 'readPanelPaths', googleRevisions = false) {
     if (!raw || !config.referenceRoutes?.length) return undefined;
     const url = new URL(raw);
     if (url.username || url.password) return undefined;
@@ -68,25 +68,36 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Rebuild the approved link without copying other query/fragment data
       // from the browser address or disclosing the identity of the profile.
       const reference = new URL(route.origin + route.prefix + id + route.suffix);
+      let selectedId;
       if (route.selector === 'tab') {
         const tabs = url.searchParams.getAll('tab');
         if (tabs.length > 1 || (tabs.length && !/^t\.[A-Za-z0-9_-]{1,80}$/u.test(tabs[0]))) return undefined;
-        if (tabs.length) reference.searchParams.set('tab', tabs[0]);
+        if (tabs.length) {
+          reference.searchParams.set('tab', tabs[0]);
+          selectedId = tabs[0].slice(2);
+        }
       } else if (route.selector === 'gid') {
         const selected = /^#gid=(\d{1,14})$/u.exec(url.hash)?.[1];
         const query = url.searchParams.getAll('gid');
         if (query.length > 1 || (query.length && !/^\d{1,14}$/u.test(query[0])) || (selected && query.length && selected !== query[0])) return undefined;
-        if (selected || query.length) reference.hash = 'gid=' + (selected || query[0]);
+        selectedId = selected || query[0];
+        if (selectedId) reference.hash = 'gid=' + selectedId;
       } else if (route.selector === 'slide') {
         // Google Slides stores its selected page in the top-frame fragment.
         // Only one native object ID survives. Tracking/other anchors never do.
         const slides = new URLSearchParams(url.hash.slice(1)).getAll('slide');
         if (slides.length > 1 || slides.length && !/^id\.[A-Za-z0-9_-]{1,120}$/u.test(slides[0])) return undefined;
-        if (slides.length) reference.hash = 'slide=' + slides[0];
+        if (slides.length) {
+          reference.hash = 'slide=' + slides[0];
+          selectedId = slides[0].slice(3);
+        }
       }
-      return reference.href.length <= 512 ? reference.href : undefined;
+      return reference.href.length <= 512 ? { reference: reference.href, route, documentId: id, selectedId } : undefined;
     }
     return undefined;
+  }
+  function documentReference(...args) {
+    return projectDocumentReference(...args)?.reference;
   }
   function matchesExpectedPage(raw, expected) {
     if (raw === expected) return true;
@@ -1792,7 +1803,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function observeFrame(read) {
     observedFrameId = undefined;
     const value = await requestPacing.observe(read);
-    if (value.state === 'ready') observedFrameId = value.frameId;
+    if (value.state === 'ready' && !Object.hasOwn(value, 'orderedItems')) observedFrameId = value.frameId;
     return value;
   }
   async function captureTextValue(args = {}, navigationStage, originalDocument) {
@@ -1851,11 +1862,25 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const googleSlideMap = readerArgs.readGoogleSlideMap === true;
     if (googleSlideMap && (config.standaloneBrowser || privateDocument
       || !/^https:\/\/docs\.google\.com\/presentation\/d\//u.test(documentReference(parentAddress) ?? ''))) throw Error('invalid_input');
+    let orderedTarget;
+    if (readerArgs.readOrderedItems === true) {
+      // The confirmed route chooses the recipe and selected ID. The caller
+      // cannot supply either to the rendered observer through read-text.
+      orderedTarget = projectDocumentReference(parentAddress);
+      if (config.standaloneBrowser || !orderedTarget?.route.orderedItems) throw Error('invalid_input');
+      if (privateDocument) throw credentialFormRefusal();
+      if (!orderedTarget.selectedId) throw Error('stale_frame');
+    }
     const privateValues = [...(secretDocumentMasks.get(tab.id)?.values ?? [])];
+    // A site may echo a credential in an otherwise valid URL after leaving
+    // the masked document. The sequence reader must not disclose that ID.
+    if (orderedTarget && privateValues.some(value => orderedTarget.documentId.includes(value)
+      || orderedTarget.selectedId.includes(value))) throw credentialFormRefusal();
     const reply = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
       // Redact the complete document when it contains a protected input.
       // Keep stripping known copies after navigation as sites may echo them.
+      ...(orderedTarget ? { orderedItemsPolicy: orderedTarget.route.orderedItems } : {}),
       privateDocument, privateValues, panelInput, googleRevisions }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
@@ -1883,7 +1908,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
     if (googleSlideMap && (!Object.hasOwn(observation, 'googleSlideMap')
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
-    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions || googleSlideMap || controlMatch) dialogGuards.delete(tab.id);
+    // An SPA may change selection without changing its loader. Reject that
+    // read instead of pairing an older DOM order with the new URL selector.
+    if (orderedTarget && (credentialContentOmitted || !Object.hasOwn(observation, 'orderedItems')
+      || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress
+      || observation.orderedItems !== null && observation.orderedItems?.selectedId !== orderedTarget.selectedId)) throw Error('stale_frame');
+    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions || googleSlideMap || orderedTarget || controlMatch) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     // Read-only panels keep the old non-actionable receipt. Input needs its
     // own route grant, a complete single page of controls and a private live
@@ -1896,14 +1926,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       : null;
     const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
       ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
-    if (!googleSlideMap && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+    if (!googleSlideMap && !orderedTarget && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu,
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
         point: privateControlMatch ? observation.controls[0] : null } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
-    const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
+    const reference = credentialContentOmitted ? undefined : orderedTarget?.reference || revisionReference || documentReference(observedUrl);
     if (observation.googleSlideMap && !reference?.endsWith('#slide=id.' + observation.googleSlideMap.selectedId)) throw Error('stale_frame');
     // Same-document browser history can move between slides without replacing
     // the loader. Never attach a new slide ID to controls observed on the old one.
@@ -1918,7 +1948,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ...(expectedPageUrl ? { pageVerified: true } : {}) };
     // History changes can keep the same loader. Suppress address evidence
     // when it cannot be tied to the exact document that produced the text.
-    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions && !googleSlideMap
+    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions && !googleSlideMap && !orderedTarget
       && !expectedDocumentUrl && !expectedPageUrl && observedUrl === committedBrowserFrameUrl(tree.frameTree.frame)
       && readablePageUrl?.(observedUrl);
     // Optional address metadata must not turn a full text observation into a

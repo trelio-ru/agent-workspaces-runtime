@@ -1189,6 +1189,8 @@ export class ExtensionVisualBrowser {
     // or an authenticated local client. Private transport commands are never
     // public aliases for model-selected debugger methods.
     if (args?.readLinkedItems && !this.linkedItemPolicy) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (args?.readOrderedItems && (this.standaloneBrowser || !this.semanticControls
+      || !this.referenceRoutes.some(route => route.orderedItems))) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (!validBusinessFieldChecks(args?.checks, this.fieldCheckPolicy)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (Object.hasOwn(args || {}, 'expectedPageUrl') && (!validVisualArguments(operation, args)
       || !this.semanticControls || this.observationMode !== 'text' || this.standaloneBrowser

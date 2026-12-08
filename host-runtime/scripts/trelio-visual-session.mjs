@@ -399,6 +399,7 @@ export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect
 export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v1';
 export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_GOOGLE_SLIDE_MAP_API = 'trelio.visual-google-slide-map/v1';
+export const VISUAL_ORDERED_ITEMS_API = 'trelio.visual-ordered-items/v1';
 export const VISUAL_INTERNAL_OFFICE_EXPORT_API = 'trelio.visual-internal-office-export/v1';
 export const VISUAL_INTERNAL_DRIVE_READ_API = 'trelio.visual-internal-drive-read/v1';
 export const VISUAL_TEMPORARY_DOWNLOAD_API = 'trelio.visual-temporary-download/v1';
@@ -637,6 +638,8 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   }
   catch { return visualStatus('error', 'invalid_input'); }
   if (['wait', 'close', 'disconnect'].includes(operation) ? !args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length : !validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
+  if (args.readOrderedItems && (standaloneScope !== undefined || !semanticControls
+    || !referenceRoutes.some(route => route.orderedItems))) return visualStatus('error', 'invalid_input');
   if (args.driveVersionDownload && (standaloneScope || !attachmentFilePolicy || !origins.includes('https://drive.google.com'))) {
     return visualStatus('error', 'invalid_input');
   }
