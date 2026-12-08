@@ -54,12 +54,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!navigationGenerations.has(tabId)) navigationGenerations.set(tabId, ++nextNavigationGeneration);
     return navigationGenerations.get(tabId);
   }
-  function documentReference(raw, panelPath, panelPolicy = 'readPanelPaths') {
+  function documentReference(raw, panelPath, panelPolicy = 'readPanelPaths', googleRevisions = false) {
     if (!raw || !config.referenceRoutes?.length) return undefined;
     const url = new URL(raw);
     if (url.username || url.password) return undefined;
     for (const route of config.referenceRoutes) {
       if (panelPath !== undefined && !route[panelPolicy]?.includes(panelPath)) continue;
+      if (googleRevisions && !route.readGoogleRevisions) continue;
       if (url.origin !== route.origin || !url.pathname.startsWith(route.prefix) || !url.pathname.endsWith(route.suffix)) continue;
       const id = url.pathname.slice(route.prefix.length, url.pathname.length - route.suffix.length);
       if (!/^[A-Za-z0-9_-]{12,180}$/u.test(id)) continue;
@@ -1650,12 +1651,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
     const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
+    const googleRevisions = readerArgs.controlView === 'google-revisions';
+    const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
+    if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
     const privateValues = [...(secretDocumentMasks.get(tab.id)?.values ?? [])];
     const reply = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
       // Redact the complete document when it contains a protected input.
       // Keep stripping known copies after navigation as sites may echo them.
-      privateDocument, privateValues, panelInput }, { frameId: 0 });
+      privateDocument, privateValues, panelInput, googleRevisions }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
     if (reply?.error === 'credential_form_visible') throw credentialFormRefusal();
@@ -1677,7 +1681,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // native site dialog. Also omit references from the protected document.
     if (panelPath !== undefined && ((panelControls ? observation.embeddedControlPath : observation.embeddedTextPath) !== panelPath
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
-    if (credentialContentOmitted === true || panelPath !== undefined) dialogGuards.delete(tab.id);
+    if (googleRevisions && (observation.googleRevisionHistory !== true
+      || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
+    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     // Read-only panels keep the old non-actionable receipt. Input needs its
     // own route grant, a complete single page of controls and a private live
@@ -1691,7 +1697,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument, expectedPageUrl, panel };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
-    const reference = credentialContentOmitted ? undefined : documentReference(observedUrl);
+    const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
     // Same-document browser history can move between slides without replacing
     // the loader. Never attach a new slide ID to controls observed on the old one.
     if (reference && /#slide=/u.test(reference)
@@ -1705,7 +1711,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ...(expectedPageUrl ? { pageVerified: true } : {}) };
     // History changes can keep the same loader. Suppress address evidence
     // when it cannot be tied to the exact document that produced the text.
-    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined
+    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions
       && !expectedDocumentUrl && !expectedPageUrl && observedUrl === committedBrowserFrameUrl(tree.frameTree.frame)
       && readablePageUrl?.(observedUrl);
     // Optional address metadata must not turn a full text observation into a

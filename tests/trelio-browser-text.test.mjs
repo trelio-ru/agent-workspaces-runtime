@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
+import { validVisualArguments } from '../host-runtime/scripts/trelio-visual-result.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
 
 // Synthetic published-document markup, not a copy of any provider page. The
@@ -81,6 +82,36 @@ test('linked items accept only bounded rendered titles and safe URLs', () => {
 test('text projection rejects extra data, excessive content and invalid coordinates', () => {
   assert.equal(validateTextResult(sample()).kind, TEXT_KIND);
   for (const change of [{ html: '<div>' }, { text: 'a'.repeat(6001) }, { controls: [{ ...sample().controls[0], x: 1440 }] }, { controls: [{ ...sample().controls[0], value: 'SECRET' }] }, { scanLimited: 'false' }, { nextOffset: -1 }, { sessionId: 'invalid' }]) assert.throws(() => validateTextResult({ ...sample(), ...change }), /VISUAL_RESULT_INVALID/);
+});
+test('only the signed Google route can request the closed revision card projection', () => {
+  const origin = 'https://docs.google.com';
+  const route = { origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true };
+  assert.deepEqual(normalizeVisualReferenceRoutes([route], [origin], 'text'), [route]);
+  for (const change of [{ origin: 'https://other.example' }, { prefix: '/file/d/' }, { suffix: '/view' },
+    { readGoogleRevisions: false }]) {
+    const changed = { ...route, ...change };
+    assert.throws(() => normalizeVisualReferenceRoutes([changed], [changed.origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
+  }
+  const args = { controlView: 'google-revisions', includeControls: true, controlOffset: 5 };
+  assert.equal(validVisualArguments('read-text', args), true);
+  for (const field of [{ controlQuery: 'value' }, { includeControls: false }, { embeddedControlPath: '/pane' },
+    { expectedPageUrl: origin + '/public' }]) assert.equal(validVisualArguments('read-text', { ...args, ...field }), false);
+
+  const card = { role: 'listitem', label: 'Previous version', itemText: 'Reviewer',
+    itemTop: 16, x: 1200, y: 70, selected: true, current: false };
+  const result = { ...sample(), title: '', text: '', controls: [card], nextControlsOffset: null,
+    documentReference: origin + '/document/d/synthetic_item_01/edit?tab=t.0',
+    googleRevisionHistory: true, listViewport: { top: 0, remaining: 0, height: 100 } };
+  assert.deepEqual(validateTextResult(result), result);
+  for (const change of [{ googleRevisionHistory: undefined }, { documentReference: undefined }, { title: 'Unrelated page title' },
+    { documentReference: 'https://other.example/document/d/synthetic_item_01/edit' },
+    { controls: [{ ...card, current: 'false' }] }, { controls: [{ ...card, itemTop: undefined }] },
+    { controls: [{ ...card, value: 'editable draft' }] }, { pageUrl: result.documentReference }]) {
+    assert.throws(() => validateTextResult({ ...result, ...change }), /VISUAL_RESULT_INVALID/u);
+  }
+  const { googleRevisionHistory, ...ordinaryList } = result;
+  assert.equal(googleRevisionHistory, true);
+  assert.throws(() => validateTextResult(ordinaryList), /VISUAL_RESULT_INVALID/u);
 });
 test('semantic controls retain closed state metadata and never accept field values or legacy capability widening', () => {
   const control = { role: 'checkbox', label: 'Calendar', checked: true, x: 20, y: 30 };

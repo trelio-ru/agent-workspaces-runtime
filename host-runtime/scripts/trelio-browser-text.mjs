@@ -21,6 +21,10 @@ export function normalizeLinkedItemPolicy(value, origins) {
     item: value.item, link: value.link, exclude: value.exclude, nextLink: value.nextLink };
 }
 
+const googleRevisionOrigin = 'https://docs.google.com';
+const googleRevisionRoutes = ['/document/d/', '/spreadsheets/d/', '/presentation/d/'];
+const googleRevisionReference = /^https:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[A-Za-z0-9_-]{12,180}\/edit(?:[?#]|$)/u;
+
 /** A signed route projects an opaque file ID from a verified top frame.
  * The caller cannot request arbitrary URL components or credential keys. */
 export function normalizeVisualReferenceRoutes(value, origins, observationMode) {
@@ -30,8 +34,10 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
     && panels.every(validEmbeddedTextPath) && new Set(panels).size === panels.length;
   return value.map(route => {
     const panels = route?.readPanelPaths, controls = route?.controlPanelPaths, inputs = route?.inputPanelPaths;
+    const revisions = route?.readGoogleRevisions;
     const routeKeys = ['origin', 'prefix', 'selector', 'suffix', ...(panels === undefined ? [] : ['readPanelPaths']),
-      ...(controls === undefined ? [] : ['controlPanelPaths']), ...(inputs === undefined ? [] : ['inputPanelPaths'])];
+      ...(controls === undefined ? [] : ['controlPanelPaths']), ...(inputs === undefined ? [] : ['inputPanelPaths']),
+      ...(revisions === undefined ? [] : ['readGoogleRevisions'])];
     if (!route || typeof route !== 'object' || Array.isArray(route)
       || Object.keys(route).sort().join() !== routeKeys.sort().join()
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
@@ -40,6 +46,8 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
       || !['none', 'tab', 'gid', 'slide'].includes(route.selector)
       || panels !== undefined && !validPanels(panels)
       || controls !== undefined && !validPanels(controls)
+      || revisions !== undefined && (revisions !== true || route.origin !== googleRevisionOrigin
+        || !googleRevisionRoutes.includes(route.prefix) || route.suffix !== '/edit')
       || inputs !== undefined && (!validPanels(inputs) || !inputs.every(path => controls?.includes(path)))) {
       throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     }
@@ -49,7 +57,7 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
     return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector,
       ...(panels ? { readPanelPaths: [...panels].sort() } : {}),
       ...(controls ? { controlPanelPaths: [...controls].sort() } : {}),
-      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}) };
+      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}), ...(revisions ? { readGoogleRevisions: true } : {}) };
   });
 }
 
@@ -197,6 +205,60 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const root = document.scrollingElement;
     return root?.scrollHeight > root?.clientHeight ? root : styledPort ?? root;
   };
+  const readGoogleRevisions = (offset, containsPrivateValue) => {
+    const sidebarSelector = '.appsDocsRevisionsWizSidebarRevisionsSidebar[role="complementary"]';
+    const listSelector = '.appsDocsRevisionsWizSidebarRevisionsTilesList[role="list"]';
+    const cardSelector = '.appsDocsRevisionsWizSidebarRevisionTile [role="listitem"]';
+    const lists = [...document.querySelectorAll(`${sidebarSelector} ${listSelector}`)].filter(el => !hidden(el));
+    if (lists.length !== 1) return { error: 'embedded_panel_unavailable' };
+    const [list] = lists;
+    const port = itemScrollport(list);
+    const bounds = port.getBoundingClientRect();
+    const height = Math.min(innerHeight, port.clientHeight);
+    if (height < 1) return { error: 'embedded_panel_unavailable' };
+    const top = Math.max(0, Math.round(port.scrollTop));
+    const listViewport = { top, remaining: Math.max(0, Math.round(port.scrollHeight - port.clientHeight - top)), height };
+    const cards = [...list.querySelectorAll(cardSelector)].filter(card => card.closest(listSelector) === list);
+    const controls = [];
+    let matched = 0, scanLimited = cards.length > 1200;
+    for (const card of cards.slice(0, 1200)) {
+      if (hidden(card)) continue;
+      const rect = card.getBoundingClientRect();
+      const y0 = Math.max(rect.top, bounds.top, 0), y1 = Math.min(rect.bottom, bounds.top + port.clientHeight, innerHeight);
+      const x = Math.round(Math.max(rect.left, 0) + 10), y = Math.floor((y0 + y1) / 2);
+      if (y1 - y0 < 2 || rect.right <= 0 || rect.left >= innerWidth) continue;
+      // Use the card gutter rather than the editable title, disclosure arrow
+      // or action menu. A covered card cannot attest a revision selection.
+      const hit = x < Math.min(rect.right, innerWidth) && document.elementFromPoint(x, y);
+      if (!hit || hit.closest('[role="listitem"]') !== card || hit.closest('button,input,textarea,a,[role="button"],[aria-expanded]')) {
+        scanLimited = true;
+        continue;
+      }
+      const titles = [...card.querySelectorAll('.appsDocsRevisionsWizSidebarRevisionTitleTextbox textarea')]
+        .filter(field => field.closest('[role="listitem"]') === card && !hidden(field));
+      // Google paints the revision label as a textarea value. This exception
+      // is specific to visible, unfocused titles inside signed revision cards.
+      const label = titles.length === 1 && titles[0] !== document.activeElement ? normalize(titles[0].value) : '';
+      const staticData = card.querySelector('.appsDocsRevisionsWizSidebarStaticElements');
+      if (!label || label.length > 480 || containsPrivateValue(label) || !staticData || hidden(staticData)) {
+        scanLimited = true;
+        continue;
+      }
+      const entry = listItemText(staticData, containsPrivateValue);
+      // Filter the localized current-version badge out of the author lines.
+      const currentLabel = /^(?:Current version|Текущая версия)$/u;
+      const lines = entry.text.split('\n');
+      const current = lines.some(line => currentLabel.test(line));
+      const itemText = lines.filter(line => !currentLabel.test(line)).join('\n');
+      if (containsPrivateValue(itemText)) { scanLimited = true; continue; }
+      if (matched++ < offset || controls.length >= 5) continue;
+      controls.push({ role: 'listitem', label, itemText, x, y, itemTop: Math.max(0, Math.round(rect.top - bounds.top + top)),
+        selected: card.classList.contains('DocsSidebarComponentsSelectedTile'), current,
+        ...(entry.limited ? { itemTextLimited: true } : {}) });
+    }
+    return { title: '', text: '', controls, nextOffset: null, scanLimited, listViewport,
+      googleRevisionHistory: true, nextControlsOffset: matched > offset + 5 ? offset + 5 : null };
+  };
   const readLinkedItems = containsPrivateValue => {
     const { root, item, link, exclude, nextLink } = linkedItemPolicy;
     const roots = [...document.querySelectorAll(root)].filter(element => !hidden(element) && !privateText(element));
@@ -239,9 +301,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
     const rowsOnly = controlView === 'rows', listItemsOnly = controlView === 'list-items';
-    const renderedItems = rowsOnly || listItemsOnly;
+    const revisionsOnly = controlView === 'google-revisions';
+    const renderedItems = rowsOnly || listItemsOnly || revisionsOnly;
     if (controlView !== undefined && (!renderedItems || !semanticControls || standaloneBrowser || !includeControls || message.checks
-      || listItemsOnly && !controlQuery.trim())) return respond({ error: 'invalid_input' });
+      || listItemsOnly && !controlQuery.trim() || revisionsOnly && message.googleRevisions !== true)) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
     // The worker can mark an existing document after protected input even
     // when it contains only an ordinary username field or a changed form.
@@ -291,6 +354,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     const omittedValues = [...privateValues];
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
+    if (revisionsOnly) {
+      if (protectedContent) return respond({ error: 'credential_form_visible' });
+      return respond(readGoogleRevisions(controlOffset, containsPrivateValue));
+    }
     if (message.readLinkedItems === true) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
       if (!linkedItemPolicy || sourceFrame || location.origin !== linkedItemPolicy.origin
@@ -690,6 +757,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
     ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
+    ...(Object.hasOwn(v || {}, 'googleRevisionHistory') ? ['googleRevisionHistory'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedControlPath') ? ['embeddedControlPath'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
@@ -751,6 +819,9 @@ export function validateTextResult(v) {
   const listMode = Object.hasOwn(v, 'listViewport') || v.controls.some(control => control?.role === 'listitem');
   if (listMode && (!semantic || v.text !== '' || v.nextOffset !== null || v.rowViewport || v.credentialContentOmitted
     || v.controls.length > 5 || v.controls.some(control => control?.role !== 'listitem'))) fail();
+  const revisions = Object.hasOwn(v, 'googleRevisionHistory');
+  if (revisions && (v.googleRevisionHistory !== true || v.title !== '' || !v.listViewport || !googleRevisionReference.test(v.documentReference)
+    || v.embeddedTextPath || v.embeddedControlPath || v.verifiedDocumentUrl || v.pageUrl || v.pageVerified || v.fieldChecks || v.linkedItems)) fail();
   if (Object.hasOwn(v, 'credentialContentOmitted') && (v.credentialContentOmitted !== true
     || !v.scanLimited || v.title !== '' || v.documentReference || v.fieldChecks
     || v.controls.some(control => Object.hasOwn(control ?? {}, 'url') || Object.hasOwn(control ?? {}, 'options') || control?.role === 'row'))) fail();
@@ -768,13 +839,15 @@ export function validateTextResult(v) {
       || itemTop && (!itemText || !Number.isInteger(c.itemTop) || c.itemTop < 0 || c.itemTop > 99_999_999)) fail();
     if (hasRowIndex && (c.role !== 'row' || !Number.isInteger(c.rowIndex) || c.rowIndex < 1 || c.rowIndex > 99_999_999)) fail();
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
+    if (revisions && (!itemTop || typeof c?.selected !== 'boolean' || typeof c?.current !== 'boolean')) fail();
     if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
       ...(hasRowIndex ? ['rowIndex'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
-      ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...flags])
+      ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...(revisions ? ['current'] : []), ...flags])
       || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem'] : [])].includes(c.role)
       || !string(c.label, listMode ? 480 : 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y)
       || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
-    for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean' || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option', 'row']).includes(c.role)) fail();
+    for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean'
+      || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option', 'row', ...(revisions ? ['listitem'] : [])]).includes(c.role)) fail();
     if (hasOptions && (c.role !== 'select' || !Array.isArray(c.options) || !c.options.length
       || c.options.some((option, position) => !exact(option, ['index', 'label', 'selected', 'disabled'])
         || !Number.isSafeInteger(option.index) || option.index < 0 || position > 0 && option.index <= c.options[position - 1].index

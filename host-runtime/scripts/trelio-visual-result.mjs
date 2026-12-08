@@ -476,7 +476,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
     && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks
-      && (args.controlView === 'rows' || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()))
+      && (args.controlView === 'rows' || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()
+        || args.controlView === 'google-revisions' && !['query', 'offset', 'controlQuery', 'expectedDocumentUrl', 'expectedPageUrl', 'readLinkedItems']
+          .some(key => Object.hasOwn(args, key))))
     && (!Object.hasOwn(args, 'expectedPageUrl') || validExpectedPageUrl(args.expectedPageUrl)
       && !['expectedDocumentUrl', 'embeddedTextPath', 'embeddedControlPath', 'checks'].some(key => Object.hasOwn(args, key)))
     && (!Object.hasOwn(args, 'embeddedControlPath') || validEmbeddedTextPath(args.embeddedControlPath)

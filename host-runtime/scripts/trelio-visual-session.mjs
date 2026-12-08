@@ -396,6 +396,7 @@ export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_LIST_ITEMS_API = 'trelio.visual-list-items/v1';
+export const VISUAL_GOOGLE_REVISIONS_API = 'trelio.visual-google-revisions/v1';
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_EMBEDDED_TEXT_API = 'trelio.visual-embedded-text/v1';
 export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls/v1';
@@ -599,6 +600,9 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (operation === 'read-text' && Object.hasOwn(args || {}, 'embeddedControlPath')
     && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
       || !referenceRoutes.some(route => route.controlPanelPaths?.includes(args.embeddedControlPath)))) return visualStatus('error', 'invalid_input');
+  if (operation === 'read-text' && args?.controlView === 'google-revisions'
+    && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
+      || !referenceRoutes.some(route => route.readGoogleRevisions))) return visualStatus('error', 'invalid_input');
   try { manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: Boolean(fixture) }); }
   catch { return visualStatus('error', 'invalid_input'); }
   if (fieldCheckPolicy && !semanticControls || !validBusinessFieldChecks(args?.checks, fieldCheckPolicy)) return visualStatus('error', 'invalid_input');
