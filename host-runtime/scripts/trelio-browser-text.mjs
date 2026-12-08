@@ -2,6 +2,17 @@ import { createUtf16TextPolicy } from "./trelio-context-search-matching.mjs";
 
 export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:\/[A-Za-z0-9_-]{1,28}){1,4}$/u.test(value);
 
+// A signed caller supplies exact DOM tokens. There is no selector language,
+// text inference or general attribute access on the browser command surface.
+export function validVisualControlMatch(match) {
+  const markerKeys = ['id', 'className', 'descendantClass'];
+  return match && typeof match === 'object' && !Array.isArray(match)
+    && ['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox'].includes(match.role)
+    && markerKeys.some(key => Object.hasOwn(match, key))
+    && Object.keys(match).every(key => key === 'role' || markerKeys.includes(key)
+      && typeof match[key] === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(match[key]));
+}
+
 /** Signed selection of one public list, bounded to an explicit page. Only
  * the selector policy can be supplied by a provider. The model can ask for
  * its results without selecting a DOM scope or arbitrary attributes. */
@@ -114,7 +125,7 @@ export function visualOptionLabel(option) {
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
-  standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null) {
+  standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null, controlMatchValid = validVisualControlMatch) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   // Keep the live iframe document and controls in the isolated renderer.
   // A replaced node can have the same label and coordinates but must not
@@ -368,6 +379,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
     const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView } = message;
+    const controlMatch = message.controlMatch;
+    if (controlMatch !== undefined && (!controlMatchValid(controlMatch) || !semanticControls || standaloneBrowser
+      || !includeControls || query || offset || controlQuery || controlOffset || controlView || message.checks
+      || message.embeddedControlPath !== undefined || message.embeddedTextPath !== undefined)) return respond({ error: 'invalid_input' });
     if (typeof query !== 'string' || query.length > 120 || typeof includeControls !== 'boolean' || !Number.isInteger(offset) || offset < 0 || offset > 100_000) return respond({ error: 'invalid_input' });
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
@@ -426,6 +441,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     const omittedValues = [...privateValues];
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
+    if (controlMatch && protectedContent) return respond({ error: 'credential_form_visible' });
     if (message.readGoogleSlideMap === true) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
       if (standaloneBrowser || sourceFrame || !semanticControls || location.origin !== 'https://docs.google.com'
@@ -534,7 +550,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const needle = query.toLocaleLowerCase();
     let visited = 0, characters = 0, scanLimited = protectedContent;
     const walker = source.createTreeWalker(source.body || source.documentElement, NodeFilter.SHOW_TEXT);
-    for (let node; !listItemsOnly && (node = walker.nextNode());) {
+    for (let node; !listItemsOnly && !controlMatch && (node = walker.nextNode());) {
       if (++visited > 20_000 || characters >= 100_000) { scanLimited = true; break; }
       const parent = node.parentElement;
       if (!parent || privateText(parent) || hidden(parent)) continue;
@@ -597,8 +613,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // long toolbar must not hide an already-open Download menu past item 40.
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
+    // Narrow the candidates before the scan limit. Keep the same native
+    // role, disabled state, privacy and hit-test checks as ordinary controls.
+    const markedSelector = controlMatch && `:is(${selector})`
+      + (controlMatch.id ? `[id="${controlMatch.id}"]` : '')
+      + (controlMatch.className ? `[class~="${controlMatch.className}"]` : '')
+      + (controlMatch.descendantClass ? `:has([class~="${controlMatch.descendantClass}"])` : '');
     const allCandidates = includeControls && !(renderedItems && protectedContent)
-      ? [...source.querySelectorAll(rowsOnly ? rowSelector : listItemsOnly ? '[role="listitem"],li' : selector)] : [];
+      ? [...source.querySelectorAll(markedSelector || (rowsOnly ? rowSelector : listItemsOnly ? '[role="listitem"],li' : selector))] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
     // The child has its own viewport. Translate its hit-tested point to the
     // parent and check it again there, so clipped and covered iframe controls
@@ -685,10 +707,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         || active?.isContentEditable && active !== document.body) ? active : null;
     // An editable tab label can lack a semantic role. Include only that
     // single focused element, subject to the same visibility and hit test.
-    if (includeControls && !renderedItems && unnamedFocus && !candidates.includes(unnamedFocus)) candidates.unshift(unnamedFocus);
+    if (includeControls && !controlMatch && !renderedItems && unnamedFocus && !candidates.includes(unnamedFocus)) candidates.unshift(unnamedFocus);
     const priority = element => element === unnamedFocus ? 2 : Number(element.getAttribute('role') === 'menuitem');
     candidates.sort((a, b) => priority(b) - priority(a));
     const itemScrollports = new Set(), rowTables = new Set();
+    let matchedControlHandle;
     for (const element of candidates) {
       if (!semanticControls && controls.length >= 40) break;
       // Native checkbox/radio inputs are often 1px or clipped while their
@@ -744,8 +767,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const semanticRole = semanticControls && (['combobox', 'option', 'checkbox', 'radio', 'menuitem'].includes(ariaRole) ? ariaRole
         : nativeControl.tagName === 'INPUT' && ['checkbox', 'radio'].includes(nativeControl.type) ? nativeControl.type : null);
       const role = rowsOnly ? 'row' : listItemsOnly ? 'listitem' : semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
+      if (controlMatch && role !== controlMatch.role) continue;
       const focused = !observedLabel && element === unnamedFocus && role === 'textbox';
-      if (!label && !focused) { if (toggle) controlStats.unlabelled++; continue; }
+      if (!label && !focused && (!controlMatch || observedLabel)) { if (toggle) controlStats.unlabelled++; continue; }
       if (['textbox', 'select', 'combobox'].includes(role) && !seenElements.has(nativeControl)) for (const check of message.checks || []) {
         if (label !== check.label) continue;
         const result = checkedFields.get(check.id); result.count++;
@@ -766,13 +790,14 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (listScrollport) itemScrollports.add(listScrollport);
       seenElements.add(nativeControl);
       const identity = JSON.stringify([role, label, x, y]);
-      if (seenControls.has(identity)) continue;
+      if (!controlMatch && seenControls.has(identity)) continue;
       seenControls.add(identity);
       // Scan to the SAME fixed bound even after the page is full. Pagination
       // makes ambiguity and partial coverage explicit; no selector, DOM tree,
       // field value or arbitrary script crosses this boundary.
       if (semanticControls && (matchedControls++ < controlOffset || controls.length >= pageSize)) continue;
       const control = { role, label, x, y };
+      if (controlMatch) matchedControlHandle = panelHandle(element);
       if (focused) control.focused = true;
       if (toggle) controlStats.projected++;
       if (semanticControls && ['checkbox', 'radio', 'option', 'row'].includes(role)) {
@@ -852,6 +877,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // This metadata stays in the extension worker. The public renderer
       // result contains only the ordinary labels, coordinates and enums.
       ...(panelActions ? { privatePanel: { document: panelHandle(source), controls: panelActions } } : {}),
+      ...(controlMatch && !scanLimited && matchedControls === 1 ? { privateControlMatch: matchedControlHandle } : {}),
       ...(itemViewport ? listItemsOnly ? { listViewport: itemViewport } : { rowViewport: itemViewport } : {}),
       ...(rowDetails && !protectedContent ? { rowDetails: true } : {}),
       ...(protectedContent ? { credentialContentOmitted: true } : {}),
@@ -1091,4 +1117,4 @@ export function validateTextResult(v) {
  */
 export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
   redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)});`;
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()});`;

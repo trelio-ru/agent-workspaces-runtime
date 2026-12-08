@@ -100,6 +100,18 @@ test('text projection rejects extra data, excessive content and invalid coordina
   assert.equal(validateTextResult(sample()).kind, TEXT_KIND);
   for (const change of [{ html: '<div>' }, { text: 'a'.repeat(6001) }, { controls: [{ ...sample().controls[0], x: 1440 }] }, { controls: [{ ...sample().controls[0], value: 'SECRET' }] }, { scanLimited: 'false' }, { nextOffset: -1 }, { sessionId: 'invalid' }]) assert.throws(() => validateTextResult({ ...sample(), ...change }), /VISUAL_RESULT_INVALID/);
 });
+test('structural matching accepts only explicit role and exact DOM tokens from the signed caller', () => {
+  const controlMatch = { role: 'menuitem', descendantClass: 'stable-icon-2' };
+  assert.equal(validVisualArguments('read-text', { controlMatch }), true);
+  assert.equal(validVisualArguments('read-text', { controlMatch, expectedPageUrl: 'https://example.test/items' }), true);
+  for (const match of [{ role: 'menuitem' }, { ...controlMatch, id: 'target"],[value="secret' },
+    { ...controlMatch, role: 'textbox' }, { ...controlMatch, selector: ':has(input)' }, { ...controlMatch, className: 'one two' }]) {
+    assert.equal(validVisualArguments('read-text', { controlMatch: match }), false);
+  }
+  assert.equal(validVisualArguments('read-text', { controlMatch, controlQuery: 'Text' }), false);
+  assert.equal(validVisualArguments('click', { controlMatch, frameId: sample().frameId, x: 10, y: 10 }), false);
+  assert.throws(() => validateTextResult({ ...sample(), privateControlMatch: 'renderer-handle' }), /VISUAL_RESULT_INVALID/u);
+});
 test('only the signed Google route can request the closed revision card projection', () => {
   const origin = 'https://docs.google.com';
   const route = { origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true };
@@ -580,6 +592,16 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'semantic-controls-')));
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (req.url === '/marked') {
+      res.end(`<!doctype html><p>Unrelated rendered text</p>
+        <button id="main-action" onclick="this.textContent='MAIN_CLICKED'">Ouvrir</button>
+        <button class="alternate" role="menuitem" onclick="this.textContent='ICON_CLICKED'"><span class="icon-open">開く</span></button>
+        <button class="common-action">Duplicate one</button><button class="common-action">Duplicate two</button>
+        <button id="hidden-match" hidden>Invisible</button><button id="disabled-match" disabled>Disabled</button>
+        <button id="hover-target" onmouseenter="this.replaceWith(this.cloneNode(true))"
+          onclick="document.body.textContent='UNSAFE_CLICK'">Moves on hover</button>`);
+      return;
+    }
     if (req.url === '/password') { res.end('<label>Start date<input value="2030-05-12"></label><input type="password" value="PRIVATE_PASSWORD">'); return; }
     if (req.url === '/cards') {
       res.end('<!doctype html><div role="list" style="height:530px;width:500px;overflow-y:auto">'
@@ -674,6 +696,8 @@ test('native semantic controls page past long toolbars, follow layout changes an
   const blocked = await browser.call('read-text', { checks: [check('date', 'Start date', ['2030-05-12'])] });
   assert.equal(blocked.reason, 'manual_control_active', 'field comparisons retain their legacy refusal');
   assert.equal(blocked.authenticationDiagnostic, 'credential_form_visible');
+  assert.equal((await browser.call('read-text', { controlMatch: { role: 'button', id: 'main-action' } })).reason,
+    'manual_control_active', 'structural matching must refuse credential forms');
   frame = ready(await browser.call('read-text', { controlView: 'rows' }));
   assert.deepEqual(frame.controls, []);
   assert.equal(frame.rowViewport, undefined);
@@ -725,6 +749,35 @@ test('native semantic controls page past long toolbars, follow layout changes an
   assert.equal(blocked.fieldChecks, undefined);
   assert.doesNotMatch(JSON.stringify(blocked), /2030-05-12|PRIVATE_PASSWORD/);
   assert.doesNotMatch(JSON.stringify(frame), /PRIVATE_CHECK_VALUE|PRIVATE_DRAFT_VALUE|PRIVATE_CLIPPED_VALUE|PRIVATE_LABEL_DRAFT/);
+
+  ready(await browser.call('navigate', { url: origin + '/marked' }));
+  const observeMarker = async controlMatch => ready(await browser.call('read-text', { controlMatch }));
+  const markedClick = (observation, index = 0) => {
+    const { x, y } = observation.controls[index];
+    return browser.call('click', { frameId: observation.frameId, x, y });
+  };
+  for (const id of ['hidden-match', 'disabled-match']) {
+    assert.deepEqual((await observeMarker({ role: 'button', id })).controls, []);
+  }
+  const duplicate = await observeMarker({ role: 'button', className: 'common-action' });
+  assert.equal(duplicate.controls.length, 2);
+  assert.equal((await markedClick(duplicate)).reason, 'stale_frame');
+
+  const main = await observeMarker({ role: 'button', id: 'main-action' });
+  assert.deepEqual(main.controls.map(item => item.label), ['Ouvrir']);
+  assert.equal(main.text, '');
+  assert.doesNotMatch(JSON.stringify(main), /main-action|privateControlMatch|Unrelated rendered text/u);
+  assert.equal((await browser.call('key', { frameId: main.frameId, key: 'Enter' })).reason, 'stale_frame');
+  assert.match(ready(await markedClick(main)).text, /MAIN_CLICKED/u);
+  assert.equal((await markedClick(main)).reason, 'stale_frame');
+
+  const icon = await observeMarker({ role: 'menuitem', className: 'alternate', descendantClass: 'icon-open' });
+  assert.deepEqual(icon.controls.map(item => item.label), ['開く']);
+  assert.match(ready(await markedClick(icon)).text, /ICON_CLICKED/u);
+
+  const hover = await observeMarker({ role: 'button', id: 'hover-target' });
+  assert.equal((await markedClick(hover)).reason, 'stale_frame');
+  assert.doesNotMatch(ready(await browser.call('read-text')).text, /UNSAFE_CLICK/u);
 });
 test('visible link handoff is generic, canonical and excludes credential/callback references', () => {
   for (const url of ['https://documents.example/contract.docx?download=1', 'https://social.example/post/123#section',

@@ -411,6 +411,7 @@ export const VISUAL_GOOGLE_REVISION_MENU_API = 'trelio.visual-google-revision-me
 export const VISUAL_DRIVE_REVISION_FOLDER_API = 'trelio.visual-drive-revision-folder/v1';
 export const VISUAL_DRIVE_MOVE_FOLDER_API = 'trelio.visual-drive-move-folder/v1';
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
+export const VISUAL_CONTROL_MATCH_API = 'trelio.visual-control-match/v1';
 export const VISUAL_EMBEDDED_TEXT_API = 'trelio.visual-embedded-text/v1';
 export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls/v1';
 export const VISUAL_DRIVE_SHARED_DRIVES_PAGE_API = 'trelio.visual-drive-shared-drives-page/v1';
@@ -491,6 +492,7 @@ function validStandaloneVisualCommand(operation, args) {
     return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
       && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'embeddedControlPath')
       && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems') && !Object.hasOwn(args, 'readGoogleSlideMap')
+      && !Object.hasOwn(args, 'controlMatch')
       && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
@@ -599,6 +601,8 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     && (typeof requestedProfileAuthentication !== 'boolean' || requestedProfileAuthentication && !externalNavigation)) return visualStatus('error', 'invalid_input');
   if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || !semanticControls && operation === 'read-text'
     && ['controlQuery', 'controlOffset', 'controlView'].some(key => Object.hasOwn(args || {}, key))) return visualStatus('error', 'invalid_input');
+  if (Object.hasOwn(args || {}, 'controlMatch') && (!semanticControls || standaloneScope !== undefined
+    || !validVisualArguments(operation, args))) return visualStatus('error', 'invalid_input');
   // Validate the signed comparison policy before identity/storage/browser I/O.
   // Its canonical form is pinned to the SAME live owner as disclosure mode.
   try {

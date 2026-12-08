@@ -1,4 +1,4 @@
-import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, validExpectedPageUrl } from './trelio-browser-text.mjs';
+import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, validExpectedPageUrl, validVisualControlMatch } from './trelio-browser-text.mjs';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
@@ -466,6 +466,7 @@ export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
 fields['read-text'].push('readGoogleSlideMap', 'driveTrashFileId');
+fields['read-text'].push('controlMatch');
 fields['download-attachment'].push('internalOfficeExport');
 fields['download-attachment'].push('internalDriveRead');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
@@ -483,6 +484,8 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'expectedButtonLabel'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
+    && (!Object.hasOwn(args, 'controlMatch') || validVisualControlMatch(args.controlMatch)
+      && Object.keys(args).every(key => ['controlMatch', 'expectedPageUrl'].includes(key)))
     && (!Object.hasOwn(args, 'driveFolderChoice') || exact(args.driveFolderChoice, ['folderId', 'action'])
       && typeof args.driveFolderChoice.folderId === 'string' && /^[A-Za-z0-9_-]{12,180}$/u.test(args.driveFolderChoice.folderId)
       && ['select', 'move'].includes(args.driveFolderChoice.action)

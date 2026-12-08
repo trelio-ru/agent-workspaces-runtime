@@ -1841,6 +1841,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const panelControls = Object.hasOwn(readerArgs, 'embeddedControlPath');
     const panelPath = panelControls ? readerArgs.embeddedControlPath : readerArgs.embeddedTextPath;
     const parentAddress = committedBrowserFrameUrl(tree.frameTree.frame);
+    const controlMatch = readerArgs.controlMatch;
+    if (controlMatch && (config.standaloneBrowser || privateDocument
+      || !config.origins.includes(new URL(parentAddress).origin))) throw Error('invalid_input');
+    if (originalDocument?.markedControl && parentAddress !== originalDocument.documentUrl) throw Error('stale_frame');
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
     const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
@@ -1864,7 +1868,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (reply?.error === 'credential_form_visible') throw credentialFormRefusal();
     if (!reply || reply.error) throw Error(reply?.error === 'invalid_input' ? 'invalid_input'
       : reply?.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
-    const { privatePanel, privateRevisionMenu, ...observation } = reply;
+    const { privatePanel, privateRevisionMenu, privateControlMatch, ...observation } = reply;
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -1873,6 +1877,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId
       || expectedDocumentUrl && committedBrowserFrameUrl(after.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const { credentialContentOmitted } = observation;
+    if (controlMatch && committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress) throw Error('stale_frame');
     if (expectedPageUrl && (credentialContentOmitted
       || !matchesExpectedPage(committedBrowserFrameUrl(after.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
@@ -1884,7 +1889,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
     if (googleSlideMap && (!Object.hasOwn(observation, 'googleSlideMap')
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
-    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions || googleSlideMap) dialogGuards.delete(tab.id);
+    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions || googleSlideMap || controlMatch) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     // Read-only panels keep the old non-actionable receipt. Input needs its
     // own route grant, a complete single page of controls and a private live
@@ -1900,6 +1905,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!googleSlideMap && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu,
+      ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
+        point: privateControlMatch ? observation.controls[0] : null } } : {}),
       ...(driveTrashFileId ? { driveTrash: { fileId: driveTrashFileId, point: observation.controls[0] ?? null } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
@@ -1925,6 +1932,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // budget failure. Reserve the existing host-added reason/session fields.
     if (pageUrl && new TextEncoder().encode(JSON.stringify({ ...result, pageUrl })).length <= 39_880) result.pageUrl = pageUrl;
     return result;
+  }
+  async function refreshMarkedControl(original, navigationStage, signal) {
+    // Keep the opaque renderer handle and full document address private.
+    // Moving the same control is safe. A replacement with the same DOM
+    // attributes can only be used from a new, separately observed frame.
+    await captureTextValue({ controlMatch: original.markedControl.match }, navigationStage, original);
+    signal?.throwIfAborted();
+    if (!frame?.markedControl?.point || frame.markedControl.handle !== original.markedControl.handle) {
+      frame = undefined;
+      throw Error('stale_frame');
+    }
+    return frame;
   }
   async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the
@@ -2349,6 +2368,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('input_frame');
     let f = frame, point = args;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
+    if (f.markedControl && (op !== 'click' || Object.keys(args).length !== 3 || !f.markedControl.point
+      || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y)) throw Error('stale_frame');
     if (f.driveTrash && (op !== 'click' || Object.keys(args).length !== 3 || !f.driveTrash.point
       || args.x !== f.driveTrash.point.x || args.y !== f.driveTrash.point.y)) throw Error('stale_frame');
     if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
@@ -2356,6 +2377,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
     if (op === 'click' || op === 'select-option' || op === 'paste-table' || op === 'capture-copy-link' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
+    if (f.markedControl) {
+      f = await refreshMarkedControl(f, navigationStage, signal);
+      point = f.markedControl.point;
+    }
     if (op === 'click' && args.expectedButtonLabel !== undefined) {
       if (config.standaloneBrowser || config.observationMode !== 'text' || f.credentialContentOmitted) throw Error('invalid_input');
       // The toolbar can move in the SAME document while input is paced.
@@ -2388,10 +2413,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Review the controls of a redacted form like any other current frame.
     // Its separate capture and clipboard code still keeps field values local.
     const guardedDocumentId = await credentialGuard(tab.id, f.credentialContentOmitted === true);
-    if (f.expectedPageUrl) {
+    if (f.expectedPageUrl || f.markedControl) {
       const current = (await command(tab.id, 'Page.getFrameTree')).frameTree.frame;
       if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
-        || !matchesExpectedPage(committedBrowserFrameUrl(current), f.expectedPageUrl)) throw Error('stale_frame');
+        || f.expectedPageUrl && !matchesExpectedPage(committedBrowserFrameUrl(current), f.expectedPageUrl)
+        || f.markedControl && committedBrowserFrameUrl(current) !== f.documentUrl) throw Error('stale_frame');
     }
     // The guard is an asynchronous native message. Navigation, document
     // refusal or detach can retire the frame while its reply is pending.
@@ -2688,6 +2714,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         requestPacing.recordDispatch();
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
         assertInputCurrent(f);
+        if (f.markedControl) {
+          // Hover may replace a control in the same document. Keep the
+          // normal link/navigation guard and consume this recheck before
+          // pressing only the still-visible node at the same point.
+          try {
+            const live = await refreshMarkedControl(f, navigationStage, signal);
+            if (live.markedControl.point.x !== point.x || live.markedControl.point.y !== point.y) throw Error('stale_frame');
+            assertInputCurrent(live);
+          } finally { frame = undefined; }
+        }
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
         await pause(100);
