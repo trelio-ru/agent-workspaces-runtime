@@ -11,10 +11,10 @@ import {
   TrelioFolderOnboardingError,
   applyTrelioFolderOnboarding,
   buildMultiToolExtensionSource,
-  createTrelioMultiToolExtension,
   ensureWorkingFolderGitIgnore,
   MULTITOOL_FOLDER_LOADER,
   MULTITOOL_CHAT_RECEIPT_FIELD,
+  MULTITOOL_SCOPE_TOOL_NAME,
   MULTITOOL_SKILL_RECEIPT_FIELD,
   MULTITOOL_SKILL_RECEIPT_TTL_MS,
   prepareTrelioFolderOnboarding,
@@ -181,43 +181,88 @@ test("MultiTool adds the stable loader to an already bound folder and loads a ne
   assert.equal(await fs.readFile(extension, "utf8"), "// Local plugin\n");
 });
 
-test("MultiTool extension gates the first tool until the exact encrypted project read finishes", async () => {
-  const scope = { companySlug: "test-company", projectSlug: "work-project" };
-  const hooks = createTrelioMultiToolExtension({
-    client: { session: {
-      get: async ({ path: { id } }) => ({ data: { ...(id === "child" ? { parentID: "new" } : {}) } }),
-      messages: async ({ path: { id } }) => ({ data: id === "old" ? [{}] : [] }),
-    } },
-  }, scope);
-  const before = hooks["tool.execute.before"];
-  const after = hooks["tool.execute.after"];
-  const read = { sessionID: "new", callID: "1", tool: "trelio_get_agent_instructions" };
-  const local = { ...read, callID: "2", tool: "trelio_continue_trelio_local_action" };
-  for (const sessionID of ["old", "child", "new"]) {
-    await hooks["chat.message"]({ sessionID });
-    const call = before({ sessionID, callID: "delegate", tool: "task" }, { args: {} });
-    if (sessionID === "new") await assert.rejects(call, /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
-    else await call;
-  }
-  const original = { args: { companySlug: "other" } };
-  await before(read, original);
-  assert.deepEqual(original.args, scope);
-  const continuation = { schemaVersion: 1, route: "action", parameters: {
-    companySlug: scope.companySlug, nativeTool: "get_agent_instructions", arguments: { ...scope, includeHistory: false },
-  } };
-  await after(read, { structuredContent: { code: "MCP_LOCAL_CONTEXT_REQUIRED", providerSelection: {
-    provider: "local_company_context", server: "trelio", tool: "continue_trelio_local_action",
-    nativeTool: "get_agent_instructions", arguments: continuation,
-  } } });
-  await assert.rejects(before({ ...read, tool: "task" }, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
-  const localArgs = { args: {} };
-  await before(local, localArgs);
-  assert.deepEqual(localArgs.args, continuation);
-  await after(local, { structuredContent: {
-    company: { slug: scope.companySlug }, project: { slug: scope.projectSlug }, effective: { compiledMarkdown: "# Rules" },
-  } });
-  await before({ ...read, tool: "task" }, { args: {} });
-});
+for (const encrypted of [false, true]) {
+  test(`MultiTool transfers complete ${encrypted ? "encrypted project" : "plain company"} rules through the native extension`, async () => {
+    const root = await makeRoot();
+    const source = buildMultiToolExtensionSource(root, root);
+    const { createTrelioMultiToolExtension: factory } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+    const scope = { companySlug: "test-company", ...(encrypted && { projectSlug: "work-project" }) };
+    const hooks = factory({ client: { session: {
+      get: async ({ path: { id } }) => ({ data: id === "child" ? { parentID: "chat" } : { id } }),
+    } } }, scope);
+    const read = { sessionID: "chat", callID: "1", tool: `trelio_${MULTITOOL_SCOPE_TOOL_NAME}` };
+    const browser = { ...read, callID: "browser", tool: "browser_tabs_list" };
+    const prompt = async (sessionID) => {
+      const output = { system: [] };
+      await hooks["experimental.chat.system.transform"]({ sessionID }, output);
+      return output.system.join("\n");
+    };
+
+    // The report was a 51 KiB one-line JSON result. Use UTF-8 bytes that
+    // exceed that result and verify both independent Markdown fields to EOF.
+    const workingRulesMarkdown = "Действующее правило.\n".repeat(1800) + "Последнее рабочее правило.";
+    const personalProfileMarkdown = "Личное предпочтение.\n".repeat(40) + "Конец профиля.";
+    const payload = { company: { slug: scope.companySlug }, project: scope.projectSlug ? { slug: scope.projectSlug } : null,
+      effective: { compiledMarkdown: workingRulesMarkdown }, personalProfile: { effective: { compiledMarkdown: personalProfileMarkdown } },
+      current: { instructionsMarkdown: "Редактируемая версия для другого режима." },
+      unfiledQueue: { companySlug: scope.companySlug, count: 0 },
+    };
+    const nativeResult = { structuredContent: payload, content: [{ type: "text", text: JSON.stringify(payload) }] };
+    const continuation = { schemaVersion: 1, route: "action", parameters: {
+      companySlug: scope.companySlug, nativeTool: "get_agent_instructions", arguments: { ...scope, includeHistory: false },
+    } };
+    const route = { structuredContent: { code: "MCP_LOCAL_CONTEXT_REQUIRED", providerSelection: {
+      provider: "local_company_context", server: "trelio", tool: "continue_trelio_local_action",
+      nativeTool: "get_agent_instructions", arguments: continuation,
+    } } };
+    let localReads = 0;
+    const handler = createKimiMcpHandler({ multiTool: true, connection: createMultiToolConnection({
+      native: { listTools: async () => [{ name: "get_agent_instructions" }], call: async (name, args) => {
+        assert.equal(name, "get_agent_instructions");
+        assert.deepEqual(args, scope);
+        return encrypted ? route : nativeResult;
+      } },
+      local: async (message) => {
+        assert.ok(encrypted);
+        assert.equal(message.params.name, "continue_trelio_local_action");
+        assert.deepEqual(message.params.arguments, continuation);
+        localReads++;
+        return { result: nativeResult };
+      },
+    }) });
+    const mcp = async (method, params) => (await handler({ jsonrpc: "2.0", id: 1, method, params })).result;
+    const call = (name, args) => mcp("tools/call", { name, arguments: args });
+    assert.ok((await mcp("tools/list")).tools.some(tool => tool.name === MULTITOOL_SCOPE_TOOL_NAME));
+    // Standalone read/edit tools keep their wire contract and do not silently
+    // replace whichever pinned Workspace instructions the model is using.
+    assert.deepEqual(JSON.parse((await call("get_agent_instructions", scope)).content[0].text), payload);
+
+    await hooks["chat.message"]({ sessionID: "child" });
+    await hooks["tool.execute.before"]({ ...browser, sessionID: "child" }, { args: {} });
+    assert.equal(await prompt("child"), "");
+    await hooks["chat.message"]({ sessionID: read.sessionID });
+    assert.match(await prompt(read.sessionID), /trelio_multitool_scope_authority/u);
+    await assert.rejects(hooks["tool.execute.before"](browser, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
+    const output = { args: { companySlug: "other", knownInstructionRevisionKey: "old" } };
+    await hooks["tool.execute.before"](read, output);
+    assert.deepEqual(output.args, scope);
+    const native = await call(MULTITOOL_SCOPE_TOOL_NAME, output.args);
+    assert.equal(localReads, encrypted ? 2 : 0);
+    assert.deepEqual(native.content, [{ type: "text", text: JSON.stringify({
+      kind: "multitool-scope-read", unfiledQueue: payload.unfiledQueue,
+    }) }]);
+    await hooks["tool.execute.after"]({ ...read, callID: "different" }, native);
+    await assert.rejects(hooks["tool.execute.before"](browser, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
+    await hooks["tool.execute.after"](read, native);
+    await assert.rejects(hooks["tool.execute.before"](browser, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
+    assert.ok((await prompt(read.sessionID)).endsWith(`${workingRulesMarkdown}\n\n${personalProfileMarkdown}`));
+    assert.equal(await prompt("another-chat"), "");
+    await hooks["tool.execute.before"](browser, { args: {} });
+    await hooks["experimental.compaction.autocontinue"]({ sessionID: read.sessionID });
+    assert.match(await prompt(read.sessionID), /trelio_multitool_scope_authority/u);
+    await assert.rejects(hooks["tool.execute.before"](browser, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
+  });
+}
 
 test("Managed assistant open and inspect preserve the closed subprocess receipt", async () => {
   const materialized = await makeRoot();

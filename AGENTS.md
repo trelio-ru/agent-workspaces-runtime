@@ -2896,9 +2896,11 @@ Windows bootstraps and MultiTool receipt storage use the existing private ACL
 path, and native launch folders require a drive-qualified absolute path.
 Explicit folder setup adds the stable project extension adapter after the binding, with CAS and no replacement of unfamiliar files. The adapter
 loads only the selected signed module and exact managed scope. The extension
-uses MultiTool's original MCP and enforces first-read tool ordering in a fresh
-top-level chat. The original native rules read completes its exact encrypted
-hop before delivering authority. Exact MultiTool open/inspect routes omit chat
+uses MultiTool's original MCP and gates the first observed top-level turn
+until the system prompt contains the complete rules and profile. The native
+scope read completes its exact encrypted hop before delivering structured
+authority to the extension and emits a small text receipt for the tool viewer.
+After compaction the extension loads fresh scope authority. Exact MultiTool open/inspect routes omit chat
 cwd. The shared Workspace action handler builds one `authorityReadPlan` for human
 MCP clients from locally materialized rules and profile, using the same bounds
 as the snapshot writer. Preserve stdout and the completed action when the plan

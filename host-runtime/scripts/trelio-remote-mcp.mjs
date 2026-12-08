@@ -116,8 +116,10 @@ import {
   prepareTrelioFolderOnboarding,
   prepareTrelioFolderDiagnostic,
   projectFolderGitHistoryBlocker,
+  multiToolScopeMatches,
   readMultiToolScopeContinuation,
   isMultiToolBoundSkillAction,
+  MULTITOOL_SCOPE_TOOL_NAME,
   MULTITOOL_SKILL_RECEIPT_FIELD,
   MULTITOOL_CHAT_RECEIPT_FIELD,
   TrelioFolderOnboardingError,
@@ -9780,6 +9782,37 @@ const multiToolUnavailable = () => Object.assign(new Error("Tool unavailable in 
 const exactKeys = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
+const multiToolScopeTool = {
+  name: MULTITOOL_SCOPE_TOOL_NAME,
+  description: "Load the managed folder's effective rules and personal profile through the MultiTool extension when it requests this startup read.",
+  inputSchema: { type: "object", additionalProperties: false, required: ["companySlug"], properties: {
+    companySlug: { type: "string" }, projectSlug: { type: "string" },
+  } },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
+
+const projectMultiToolScopeAuthority = (result, scope) => {
+  // Keep the native denial and its ordinary OAuth/ACL recovery. Only a
+  // complete, freshly resolved snapshot may enter the extension's system prompt.
+  if (result.isError) return result;
+  const payload = result.structuredContent;
+  const workingRulesMarkdown = payload?.effective?.compiledMarkdown;
+  const personalProfileMarkdown = payload?.personalProfile?.effective?.compiledMarkdown;
+  if (!multiToolScopeMatches({ companySlug: payload?.company?.slug, projectSlug: payload?.project?.slug }, scope)
+    || !workingRulesMarkdown || typeof workingRulesMarkdown !== "string" || typeof personalProfileMarkdown !== "string") {
+    const code = payload?.code ?? "TRELIO_MULTITOOL_SCOPE_READ_FAILED";
+    return { isError: true, structuredContent: { code }, content: [{ type: "text", text: code }] };
+  }
+  // The client extension consumes structuredContent before the engine builds
+  // its model-facing TextContent preview. Keep this receipt small regardless
+  // of rules length, and retain any independent live queue context in text.
+  const receipt = { kind: "multitool-scope-read", ...(payload.unfiledQueue && { unfiledQueue: payload.unfiledQueue }) };
+  return {
+    structuredContent: { kind: "multitool-scope-authority", ...scope, workingRulesMarkdown, personalProfileMarkdown },
+    content: [{ type: "text", text: JSON.stringify(receipt) }],
+  };
+};
+
 const projectText = (result, nativeTool) => {
   // The facade sees the server-selected native tool (or exact local
   // continuation), so it can enforce the same final skill delivery budget.
@@ -9874,6 +9907,15 @@ export const createMultiToolConnection = ({
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
   };
 
+  const readScope = async (args, signal) => {
+    const result = projectDesktopLocalResult(await native.call("get_agent_instructions", args, signal),
+      "multitool", { workspaceToolName: workspaceTool.name });
+    const continuation = readMultiToolScopeContinuation(result.structuredContent, args);
+    // Keep the server-selected hop on the same request. The local dispatcher
+    // still validates the original arguments, membership and device access.
+    return continuation ? execute(TRELIO_LOCAL_ACTION_TOOL.name, continuation, signal) : result;
+  };
+
   const linkObservedOpen = async (result, operation, parameters, chat, signal) => {
     const opened = result.structuredContent;
     if (result.isError || operation !== "open" || !chat || opened?.authorityReadPlan?.state !== "ready") return;
@@ -9890,6 +9932,15 @@ export const createMultiToolConnection = ({
   };
 
   const invoke = async (name, args, signal, ownedTransferProgress) => {
+    if (name === MULTITOOL_SCOPE_TOOL_NAME) {
+      // This alias exposes only an exact read. It does not accept editing,
+      // revision reuse or a caller-selected local continuation.
+      const { companySlug, projectSlug } = args;
+      const scope = { companySlug, ...(projectSlug === undefined ? {} : { projectSlug }) };
+      if (!exactKeys(args, Object.keys(scope)) || typeof companySlug !== "string"
+        || (projectSlug !== undefined && typeof projectSlug !== "string")) throw multiToolUnavailable();
+      return projectMultiToolScopeAuthority(await readScope(scope, signal), scope);
+    }
     let multiToolSkillOwner = null;
     if (Object.hasOwn(args, MULTITOOL_SKILL_RECEIPT_FIELD)) {
       const { [MULTITOOL_SKILL_RECEIPT_FIELD]: receipt, ...input } = args;
@@ -9926,16 +9977,10 @@ export const createMultiToolConnection = ({
     // The backend records the distinct OAuth attestation independently. Set
     // the presentation client label here so a default cannot imply Codex.
     const input = name === "prepare_agent_workspace_run" ? { ...args, clientKind: "multitool" } : args;
-    const result = projectDesktopLocalResult(await native.call(name, input, signal), "multitool", { workspaceToolName: workspaceTool.name });
-    if (name === "get_agent_instructions" && typeof args?.companySlug === "string"
-      && !args.forEditing && !args.includeHistory) {
-      const continuation = readMultiToolScopeContinuation(result.structuredContent, args);
-      // A routing envelope is not loaded authority. This single exact read
-      // can complete its selected local hop on the original MCP request,
-      // before MultiTool gives the result back to the model. The local
-      // dispatcher still performs its ordinary scope, ACL and device checks.
-      if (continuation) return projectText(await execute(TRELIO_LOCAL_ACTION_TOOL.name, continuation, signal), name);
-    }
+    const result = name === "get_agent_instructions" && typeof args?.companySlug === "string"
+      && !args.forEditing && !args.includeHistory
+      ? await readScope(input, signal)
+      : projectDesktopLocalResult(await native.call(name, input, signal), "multitool", { workspaceToolName: workspaceTool.name });
     return projectText(projectPreparation(name, result, workspaceTool.name), name);
   };
 
@@ -9944,7 +9989,7 @@ export const createMultiToolConnection = ({
     async listTools(signal, { toolNames } = {}) {
       // Even for local names, keep the existing live OAuth/session gate.
       const remote = await native.listTools(signal, { toolNames });
-      return [...operationTools, ...localTools, ...remote.filter(tool => !localNames.has(tool.name))]
+      return [multiToolScopeTool, ...operationTools, ...localTools, ...remote.filter(tool => !localNames.has(tool.name))]
         .filter(tool => !toolNames || toolNames.includes(tool.name));
     },
     async call(name, args, signal) {

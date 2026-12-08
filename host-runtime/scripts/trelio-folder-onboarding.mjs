@@ -479,6 +479,8 @@ export function multiToolScopeMatches(args, expected) {
     && (args?.projectSlug ?? null) === (expected.projectSlug ?? null);
 }
 
+export const MULTITOOL_SCOPE_TOOL_NAME = "multitool_scope_authority";
+
 export function readMultiToolScopeContinuation(payload, scope) {
   const selection = payload?.providerSelection;
   const input = selection?.arguments;
@@ -571,10 +573,11 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder) {
     'import { createHash, randomUUID } from "node:crypto";',
     'import fs from "node:fs/promises";',
     'import path from "node:path";',
+    `const MULTITOOL_SCOPE_TOOL_NAME = ${JSON.stringify(MULTITOOL_SCOPE_TOOL_NAME)};`,
     `const MULTITOOL_SKILL_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_SKILL_RECEIPT_FIELD)};`,
     `const MULTITOOL_CHAT_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_CHAT_RECEIPT_FIELD)};`,
     `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
-    ...[multiToolScopeMatches, readMultiToolScopeContinuation, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
+    ...[multiToolScopeMatches, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
       isMultiToolProjectDirectory, issueMultiToolSkillCallReceipt, attestMultiToolChatOpen, createTrelioMultiToolExtension].map(definition => definition.toString()),
     `export { createSignedExtension as createTrelioMultiToolExtension };`,
     `function createSignedExtension(context, scope) {
@@ -586,8 +589,7 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder) {
 }
 
 export function createTrelioMultiToolExtension({ client }, scope, attestSkillCall, attestChatOpen) {
-  const READ = "trelio_get_agent_instructions";
-  const CONTINUE = "trelio_continue_trelio_local_action";
+  const READ = `trelio_${MULTITOOL_SCOPE_TOOL_NAME}`;
 
   const readPayload = (result) => {
     if (result?.structuredContent && typeof result.structuredContent === "object") {
@@ -603,53 +605,60 @@ export function createTrelioMultiToolExtension({ client }, scope, attestSkillCal
   };
 
   const sessions = new Map();
+  const startRead = (sessionID) => sessions.set(sessionID, {});
   const logCode = (payload) => /^[A-Z][A-Z0-9_]{0,90}$/u.test(payload?.code ?? "")
     ? payload.code : "TRELIO_MULTITOOL_SCOPE_READ_FAILED";
 
   return {
     "chat.message": async ({ sessionID }) => {
-      // MultiTool calls this before persisting the message. Use its own SDK
-      // so attaching the extension to an existing project leaves old and
-      // delegated sessions alone, including across an application restart.
+      // The exact authority lives in this extension instance, so the first
+      // human turn after reopening a chat also loads a fresh snapshot.
       const previousAttempt = sessions.get(sessionID);
       if (previousAttempt) {
         // A later user turn can retry the read after the user restores access.
-        if (previousAttempt.failure) sessions.set(sessionID, { tool: READ, args: scope });
+        if (previousAttempt.failure) startRead(sessionID);
         return;
       }
       const { data: session } = await client.session.get({ path: { id: sessionID } });
-      if (!session || session.parentID) return;
-      const { data: previous } = await client.session.messages({
-        path: { id: sessionID }, query: { limit: 1 },
-      });
-      if (Array.isArray(previous) && previous.length === 0 && !sessions.has(sessionID)) {
-        sessions.set(sessionID, { tool: READ, args: scope });
-      }
+      if (session && !session.parentID && !sessions.has(sessionID)) startRead(sessionID);
     },
     "experimental.chat.system.transform": async ({ sessionID }, output) => {
       const state = sessions.get(sessionID);
       if (!state) return;
-      if (state.failure) {
+      if (state.authority) {
+        // MultiTool truncates TextContent after calling tool.execute.after.
+        // Supply the complete native rules here, outside tool-output previews
+        // and without storing another copy of them on disk. A Run uses its
+        // independently materialized, pinned instructions and profile.
+        const { workingRulesMarkdown, personalProfileMarkdown } = state.authority;
+        output.system.push([
+          "Правила и личный профиль из защищённого чтения области папки. В Agent Run применяй его закреплённые версии.",
+          workingRulesMarkdown, personalProfileMarkdown,
+        ].filter(Boolean).join("\n\n"));
+        state.authorityDelivered = true;
+      } else if (state.failure) {
         output.system.push("Стартовое чтение правил компании завершилось ошибкой " + state.failure
           + ". Сообщи об этом без делегирования, других инструментов или ответа по существу.");
       } else {
         output.system.push("На этом запросе нужен только вызов инструмента. Правила привязанной компании ещё не загружены. "
           + "До текста пользователю, других инструментов или делегирования вызови ровно один инструмент "
-          + state.tool + " с аргументами " + JSON.stringify(state.args) + ". "
+          + READ + " с аргументами " + JSON.stringify(scope) + ". "
           + "Это обязательный стартовый шаг даже для вопросов без упоминания Трелио. "
           + "До завершения защищённого чтения не отправляй текст, даже если пользователь попросил отвечать только текстом или числом.");
       }
     },
     "tool.execute.before": async ({ tool, sessionID, callID }, output) => {
       const state = sessions.get(sessionID);
-      if (state) {
-        if (state.failure || tool !== state.tool || state.callID) {
+      // Other calls generated alongside the bootstrap must wait for the next
+      // model request. The raw MCP reply alone does not give the model rules.
+      if (state && !state.authorityDelivered) {
+        if (state.failure || tool !== READ || state.callID) {
           throw new Error(state.failure ?? "TRELIO_MULTITOOL_SCOPE_READ_REQUIRED");
         }
-        // Never let a model guess the scope or reformulate the local
-        // continuation. Keep the original native MCP request and approval flow.
+        // Scope comes from the signed binding. The bootstrap tool completes
+        // the backend-selected encrypted continuation in the same MCP call.
         for (const key of Object.keys(output.args)) delete output.args[key];
-        Object.assign(output.args, structuredClone(state.args));
+        Object.assign(output.args, structuredClone(scope));
         state.callID = callID;
         return;
       }
@@ -676,23 +685,21 @@ export function createTrelioMultiToolExtension({ client }, scope, attestSkillCal
     },
     "tool.execute.after": async ({ tool, sessionID, callID }, result) => {
       const state = sessions.get(sessionID);
-      if (!state || state.tool !== tool || state.callID !== callID) return;
+      if (tool !== READ || !state || state.callID !== callID) return;
       const payload = readPayload(result);
-      const continuation = tool === READ ? readMultiToolScopeContinuation(payload, scope) : null;
-      if (continuation) {
-        sessions.set(sessionID, { tool: CONTINUE, args: continuation });
-        return;
-      }
-      if (!result?.isError && multiToolScopeMatches({
-        companySlug: payload?.company?.slug, projectSlug: payload?.project?.slug,
-      }, scope) && typeof payload.effective?.compiledMarkdown === "string"
-        && payload.effective.compiledMarkdown.length > 0) {
-        // Actual rules are in the native tool result now. Leave normal
-        // follow-ups and later context reloads to the working-folder rules.
-        sessions.delete(sessionID);
+      if (!result?.isError && payload?.kind === "multitool-scope-authority" && multiToolScopeMatches(payload, scope)
+        && typeof payload.workingRulesMarkdown === "string" && payload.workingRulesMarkdown.length > 0
+        && typeof payload.personalProfileMarkdown === "string") {
+        const { workingRulesMarkdown, personalProfileMarkdown } = payload;
+        state.authority = { workingRulesMarkdown, personalProfileMarkdown };
       } else {
         sessions.set(sessionID, { failure: logCode(payload) });
       }
+    },
+    "experimental.compaction.autocontinue": async ({ sessionID }) => {
+      // The next pass needs live scope authority again. Do this after the
+      // compactor finishes, so the pending-read prompt never enters its input.
+      if (sessions.has(sessionID)) startRead(sessionID);
     },
     event: ({ event }) => {
       if (event.type === "session.deleted") sessions.delete(event.properties?.info?.id);
