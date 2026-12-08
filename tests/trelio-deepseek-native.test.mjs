@@ -282,20 +282,26 @@ test("continuation recovery is per agent, bounded, exact and shares ordinary sco
   assert.throws(() => cache.remember(a, "get_task", { ...input, companySlug: "other" }, r, 1200), { code: "LOCAL_CONTEXT_INVALID_INPUT" });
 });
 
-test("fixed-origin connection reuses vault, negotiates once and never retries business calls", async () => {
-  let stored = null, logins = 0, calls = 0, initializations = 0;
+test("a fresh DeepSeek connection uses Fippo, reuses its grant and never retries business calls", async () => {
+  const grants = new Map();
+  let logins = 0, calls = 0, initializations = 0;
   const connection = createHarnessConnection({
-    vault: { read: async () => stored, write: async (_origin, _identity, value) => { stored = value; } },
+    vault: {
+      read: async (_origin, identity) => grants.get(identity.remoteMcp.configFingerprint) ?? null,
+      write: async (_origin, identity, value) => { grants.set(identity.remoteMcp.configFingerprint, value); },
+    },
     httpJson: async url => { assert.equal(url, "https://trelio.ru/.well-known/oauth-authorization-server");
       return { body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }; },
     connectOAuth: async (config, options) => {
-      logins++; assert.equal(config.endpoint, "https://trelio.ru/mcp");
+      logins++; assert.equal(config.endpoint, "https://fippo.to/mcp");
       assert.equal(options.resource, config.endpoint);
+      assert.equal(config.authentication.clientIssuer, "https://trelio.ru");
       assert.equal(options.clientName, "Trelio – DeepSeek Harness");
       return { accessToken: "synthetic-native-token", expiresAt: Date.now() + 10_000 };
     },
     httpRequest: async ({ payload, credential, config }) => {
       assert.equal(credential, "synthetic-native-token");
+      assert.equal(config.endpoint, "https://fippo.to/mcp");
       assert.ok(config.headers["x-trelio-host-runtime-version"]);
       if (payload.method === "initialize") { initializations++; return { message: { jsonrpc: "2.0", id: payload.id,
         result: { protocolVersion: "2025-03-26", instructions: "full" } } }; }
