@@ -66,6 +66,10 @@ publication tooling также остаются вне этого публичн
   `temporaryMimeType` option. The skill names the expected format. The host
   checks the same document, native download and actual file type, and retains
   the private receipt only within the current Chromium launch.
+  Signed `pngThumbnail` fits a downloaded PNG inside a requested pixel edge.
+  Use the isolated Chromium decoder only after the original click and MIME
+  checks. A separate local receipt binds the source and retained image by
+  SHA-256 and confirms the output dimensions. See [incoming attachments](docs/visual-browser.md#входящие-вложения).
 
 - After a protected fill, the shared form reader still returns redacted text
   and current controls from the same document. Keep pixels and rendered value

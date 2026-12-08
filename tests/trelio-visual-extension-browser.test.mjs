@@ -17,6 +17,7 @@ import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mj
 import { normalizeAssistantPrivateBrowserArguments } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
 import { syntheticDocx, syntheticEpub } from './fixtures/visual-original-zips.mjs';
+import { syntheticPng } from './fixtures/visual-test-png.mjs';
 import vm from 'node:vm';
 
 test('signed hidden Chromium delivers a 680-row HTML table in one trusted paste', {
@@ -1732,6 +1733,69 @@ test('native Chromium downloads exact EPUB and TSV originals including empty she
     if (browser) await browser.close().catch(() => browser.abort());
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
+test('native Chromium derives PNG thumbnails from one attachment click and retains a private file receipt', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-png-')));
+  const landscape = syntheticPng(960, 540), portrait = syntheticPng(540, 960);
+  const downloads = [];
+  const server = http.createServer((request, response) => {
+    const bytes = { '/landscape': landscape, '/portrait': portrait }[request.url];
+    if (bytes) {
+      downloads.push(request.url);
+      response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': bytes.length,
+        'Content-Disposition': 'attachment; filename="original.png"' });
+      response.end(bytes);
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/html' });
+    response.end('<!doctype html><main><h1>Thumbnails fixture</h1>'
+      + '<a href="/landscape">Landscape original</a><br><a href="/portrait">Portrait original</a></main>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const root = fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url));
+    browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ root, install: false }),
+      store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} }, origins: [origin],
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), attachmentDownloads: true,
+      observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 105_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    const opened = await browser.call('navigate', { url: origin });
+    assert.equal(opened.state, 'ready', opened.reason);
+    for (const [label, original, maxEdge, width, height] of [
+      ['Landscape original', landscape, 800, 800, 450],
+      ['Portrait original', portrait, 200, 113, 200],
+      ['Landscape original', landscape, 1600, 960, 540],
+    ]) {
+      const frame = await browser.call('read-text', { includeControls: true });
+      assert.equal(frame.state, 'ready', frame.reason);
+      assert.match(frame.text, /Thumbnails fixture/u);
+      const control = frame.controls.find(control => control.label === label);
+      assert.ok(control);
+      const file = await browser.call('download-attachment', { frameId: frame.frameId, x: control.x, y: control.y, pngThumbnail: maxEdge });
+      assert.equal(file.state, 'ready', file.reason);
+      assert.equal(file.kind, 'trelio.browser-png-file/v1');
+      assert.equal(file.sourceSha256, createHash('sha256').update(original).digest('hex'));
+      assert.deepEqual([file.width, file.height], [width, height]);
+      const saved = await fs.readFile(file.filePath);
+      assert.equal(file.sizeBytes, saved.length);
+      assert.equal(file.sha256, createHash('sha256').update(saved).digest('hex'));
+      assert.deepEqual([saved.readUInt32BE(16), saved.readUInt32BE(20)], [width, height]);
+    }
+    assert.deepEqual(downloads, ['/landscape', '/portrait', '/landscape']);
+    assert.equal((await fs.readdir(path.join(directory, 'attachments'))).length, 3);
+    const after = await browser.call('read-text');
+    assert.match(after.text, /Thumbnails fixture/u);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });

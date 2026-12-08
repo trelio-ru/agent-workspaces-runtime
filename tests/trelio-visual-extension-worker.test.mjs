@@ -22,7 +22,7 @@ const startWorker = (config, context) => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, pngCodec, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -35,17 +35,18 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   let monotonicTime = 0;
   const dispatchTimes = [];
   const context = { URL, URLSearchParams, Date: clock, TextEncoder, Uint8Array, DataView, performance, atob, btoa, crypto: { randomUUID, subtle: webcrypto.subtle },
+    Blob, createImageBitmap: pngCodec?.decode,
     testPacing: { now: () => monotonicTime, random: () => 0, async sleep(ms) { await onPacingWait?.(ms); monotonicTime += ms; } },
     // Keep real event-loop yields. Advance the monotonic timer by the actual
     // requested duration so the production pacing loop runs without wall time.
     setTimeout(fn, ms) { return setTimeout(() => { monotonicTime += ms; fn(); }, 0); }, clearTimeout,
-    OffscreenCanvas: class {
+    OffscreenCanvas: pngCodec?.Canvas ?? class {
       getContext() { return { fillRect() {}, fillText(value) { raster.push(value); } }; }
       async convertToBlob() { return { async arrayBuffer() { return Uint8Array.of(1, 2, 3).buffer; } }; }
     },
     chrome: {
-      ...(drivePickerProbe ? { scripting: { executeScript: drivePickerProbe },
-        downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
+      ...(drivePickerProbe ? { scripting: { executeScript: drivePickerProbe } } : {}),
+      ...(drivePickerProbe || pngCodec ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
       runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } } },
       contentSettings: { notifications: {
         async set(value) { policy.push(JSON.parse(JSON.stringify(value))); if (policyFailure === 'write') throw Error('PRIVATE_NOTIFICATION_ERROR'); },
@@ -173,7 +174,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
-    attachmentDownloads: Boolean(drivePickerProbe),
+    attachmentDownloads: Boolean(drivePickerProbe || pngCodec),
     assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -242,6 +243,75 @@ test('ordinary protected capture refuses a document replacement during its crede
   const observation = await worker.dispatch('screenshot');
   assert.deepEqual(observation, { state: 'error', reason: 'stale_frame' });
   assert.equal(worker.nativeCommands.some(command => command.method === 'Page.captureScreenshot'), false);
+});
+
+test('a private PNG derivative fits the original raster without touching its browser document', async () => {
+  function pngHeader(width, height) {
+    // Test the admission boundary independently of native PNG decompression.
+    const bytes = Buffer.alloc(33);
+    Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex').copy(bytes);
+    bytes.writeUInt32BE(width, 16);
+    bytes.writeUInt32BE(height, 20);
+    return bytes;
+  }
+  const rasters = [];
+  let decoded = 0, closed = 0;
+  const pngCodec = {
+    async decode(blob, options) {
+      assert.equal(blob.type, 'image/png');
+      assert.equal(options.imageOrientation, 'none');
+      decoded++;
+      const source = Buffer.from(await blob.arrayBuffer());
+      return { width: source.readUInt32BE(16), height: source.readUInt32BE(20), close() { closed++; } };
+    },
+    Canvas: class {
+      constructor(width, height) { this.width = width; this.height = height; }
+      getContext(type) {
+        assert.equal(type, '2d');
+        return { drawImage(bitmap, x, y, width, height) {
+          assert.ok(this.imageSmoothingEnabled);
+          assert.equal(this.imageSmoothingQuality, 'high');
+          assert.equal(x, 0);
+          assert.equal(y, 0);
+          rasters.push([bitmap.width, bitmap.height, width, height]);
+        } };
+      }
+      async convertToBlob({ type }) {
+        assert.equal(type, 'image/png');
+        return new Blob([pngHeader(this.width, this.height)], { type });
+      }
+    },
+  };
+  const worker = await dialogWorker({ pngCodec });
+  const initialBrowserState = [worker.nativeCommands.length, worker.tabUpdates.length, worker.networkRules.length];
+  const fit = (width, height, maxEdge) => ({ dataBase64: pngHeader(width, height).toString('base64'), maxEdge });
+  for (const [sourceWidth, sourceHeight, maxEdge, width, height] of [
+    [960, 540, 200, 200, 113], [540, 960, 200, 113, 200], [1, 4096, 1, 1, 1], [32, 16, 800, 32, 16],
+  ]) {
+    assert.deepEqual(await worker.dispatch('fit-png-image', fit(sourceWidth, sourceHeight, maxEdge)), {
+      state: 'ready', file: { dataBase64: pngHeader(width, height).toString('base64'), mimeType: 'image/png' }, width, height,
+    });
+    assert.deepEqual(rasters.at(-1), [sourceWidth, sourceHeight, width, height]);
+  }
+  for (const [args, reason] of [
+    [{ ...fit(960, 540, 200), url: 'https://other.example.test/' }, 'attachment_unsupported'],
+    [{ dataBase64: Buffer.alloc(33).toString('base64'), maxEdge: 800 }, 'attachment_unsupported'],
+    [{ ...fit(960, 540, 200), dataBase64: fit(960, 540, 200).dataBase64 + '\n' }, 'attachment_unsupported'],
+    [fit(960, 540, 0), 'attachment_unsupported'],
+    [fit(960, 540, 2049), 'attachment_unsupported'],
+    [fit(0, 960, 200), 'attachment_unsupported'],
+    [fit(4097, 1, 200), 'attachment_too_large'],
+    [fit(4096, 4096, 200), 'attachment_too_large'],
+  ]) {
+    assert.deepEqual(await worker.dispatch('fit-png-image', args), { state: 'error', reason });
+  }
+  assert.equal(decoded, 4);
+  assert.equal(closed, 4);
+  assert.deepEqual([worker.nativeCommands.length, worker.tabUpdates.length, worker.networkRules.length], initialBrowserState);
+
+  const standalone = await dialogWorker({ pngCodec, standaloneBrowser: true });
+  assert.deepEqual(await standalone.dispatch('fit-png-image', fit(960, 540, 200)), { state: 'error', reason: 'attachment_unsupported' });
+  assert.equal(decoded, 4);
 });
 
 test('one managed worker spaces mixed navigation, clicks, Enter and submit with the same dispatch clock', async () => {

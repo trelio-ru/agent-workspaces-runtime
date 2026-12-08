@@ -25,12 +25,15 @@ export function validVisualUploadFiles(files) {
 // paths, HTML, URLs, headers, selectors or arbitrary structured payloads.
 export const VISUAL_RESULT_KIND = 'trelio.visual-browser/v1';
 export const BROWSER_FILE_KIND = 'trelio.browser-file/v1';
+export const BROWSER_PNG_DERIVATIVE_KIND = 'trelio.browser-png-file/v1';
+export const MAX_VISUAL_THUMBNAIL_EDGE = 2048;
 export const UPLOAD_RECEIPT_KIND = 'trelio.browser-upload-receipt/v1';
 export const COPIED_REFERENCE_KIND = 'trelio.browser-copied-reference/v1';
 export const INLINE_TEXT_KIND = 'trelio.browser-inline-text/v1';
 export const MAX_VISUAL_INLINE_TEXT_BYTES = 2 * 1024 * 1024;
 export const MAX_VISUAL_PNG_BYTES = 2 * 1024 * 1024;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const thumbnailEdge = value => Number.isInteger(value) && value >= 1 && value <= MAX_VISUAL_THUMBNAIL_EDGE;
 const states = new Set(['not_configured', 'preparing', 'manual_input_required', 'saved_unverified', 'ready', 'closed', 'error']);
 const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'document_blocked', 'lease_expired', 'operation_failed', 'bootstrap_failed', 'storage_unavailable', 'storage_corrupt', 'session_busy', 'session_closed', 'browser_process_lost', 'invalid_input', 'http_document_failure', 'request_not_reviewed', 'request_not_ready', 'observation_mode_mismatch', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'attachment_limit_reached']);
 // Link preflight uses closed codes: it cannot return a private href, frame
@@ -236,6 +239,15 @@ function validatePng(bytes, discardBrowserColorProfile = false) {
   return colorProfile ? Buffer.concat(retained) : bytes;
 }
 
+// Rendered bytes can be retained as a file, but cannot carry ancillary text,
+// appended content, or dimensions that differ from the worker's result.
+export function normalizeVisualThumbnailPng(bytes, width, height) {
+  if (!thumbnailEdge(width) || !thumbnailEdge(height) || bytes.length < 33
+    || bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a'
+    || bytes.readUInt32BE(16) !== width || bytes.readUInt32BE(20) !== height) fail();
+  return validatePng(bytes, true);
+}
+
 function validateResult(value, discardBrowserColorProfile) {
   if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic', 'manualWindowPresentation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
   // The host can report the outcome of an explicit handoff without returning
@@ -328,9 +340,14 @@ export function validateVisualCommandResult(value, operation, args) {
         || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(file.sha256))) fail();
     return value;
   }
+  const thumbnail = operation === 'download-attachment' && thumbnailEdge(args?.pngThumbnail);
+  if (value?.kind === BROWSER_PNG_DERIVATIVE_KIND) {
+    if (!thumbnail || Math.max(value.width, value.height) > args.pngThumbnail) fail();
+    return validateVisualResult(value);
+  }
   const inline = operation === 'download-attachment' && args?.inlineMimeType === 'text/csv';
   if (value?.kind !== INLINE_TEXT_KIND) {
-    if (inline && value?.kind === BROWSER_FILE_KIND) fail();
+    if ((inline || thumbnail) && value?.kind === BROWSER_FILE_KIND) fail();
     return validateVisualResult(value);
   }
   if (!inline || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'mimeType', 'text'])
@@ -349,12 +366,18 @@ export function validateVisualResult(value) {
     try { parseBrowserMailHandle(value.handle); } catch { fail(); }
     return value;
   }
-  if (value?.kind === BROWSER_FILE_KIND) {
-    if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'filePath', 'sizeBytes', 'sha256', 'mimeType', 'expiresAt']) || value.state !== 'ready' || value.reason !== 'none' || !uuid.test(value.sessionId)
+  const derivative = value?.kind === BROWSER_PNG_DERIVATIVE_KIND;
+  if (value?.kind === BROWSER_FILE_KIND || derivative) {
+    const fields = ['kind', 'state', 'reason', 'sessionId', 'filePath', 'sizeBytes', 'sha256', 'mimeType', 'expiresAt'];
+    if (derivative) fields.push('sourceSha256', 'width', 'height');
+    if (!exact(value, fields) || value.state !== 'ready' || value.reason !== 'none' || !uuid.test(value.sessionId)
       || typeof value.filePath !== 'string' || value.filePath.length > 4096 || !path.isAbsolute(value.filePath) || /[\x00-\x1f]/u.test(value.filePath)
       || !Number.isInteger(value.sizeBytes) || value.sizeBytes < 0 || (value.sizeBytes === 0 && !['text/csv', 'text/tab-separated-values', 'text/markdown', 'application/octet-stream'].includes(value.mimeType))
       || value.sizeBytes > 20 * 1024 * 1024 || !/^[0-9a-f]{64}$/u.test(value.sha256)
       || !validVisualFileMimeType(value.mimeType)
+      || derivative && (value.mimeType !== 'image/png' || typeof value.sourceSha256 !== 'string'
+        || typeof value.sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(value.sourceSha256)
+        || !thumbnailEdge(value.width) || !thumbnailEdge(value.height))
       || !Number.isSafeInteger(value.expiresAt)) fail();
     return value;
   }
@@ -454,7 +477,8 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
 // Only the skill-run transport may interpret this marker. A malformed visual
 // attempt fails closed instead of falling back to echoing its original stdout.
 export function parseVisualSkillOutput(stdout) {
-  if (typeof stdout !== 'string' || (!stdout.includes(VISUAL_RESULT_KIND) && !stdout.includes(TEXT_KIND) && !stdout.includes(BROWSER_FILE_KIND) && !stdout.includes(BROWSER_MAIL_REQUEST_KIND) && !stdout.includes(INLINE_TEXT_KIND))) return null;
+  const kinds = [VISUAL_RESULT_KIND, TEXT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, BROWSER_MAIL_REQUEST_KIND];
+  if (typeof stdout !== 'string' || !kinds.some(kind => stdout.includes(kind)) && !stdout.includes(INLINE_TEXT_KIND)) return null;
   if (Buffer.byteLength(stdout) > 3 * 1024 * 1024) fail();
   let value;
   try { value = JSON.parse(stdout); } catch { fail(); }
@@ -463,7 +487,7 @@ export function parseVisualSkillOutput(stdout) {
   if (value?.kind === INLINE_TEXT_KIND) fail();
   // Ordinary provider data may mention the protocol in prose. Only its exact
   // top-level marker opts into closed browser projection; legacy JSON stays unchanged.
-  if (value?.kind !== VISUAL_RESULT_KIND && value?.kind !== TEXT_KIND && value?.kind !== BROWSER_FILE_KIND && value?.kind !== BROWSER_MAIL_REQUEST_KIND) return null;
+  if (!kinds.includes(value?.kind)) return null;
   return validateVisualResult(value);
 }
 
@@ -494,6 +518,7 @@ fields['read-text'].push('controlMatch');
 fields['download-attachment'].push('internalOfficeExport');
 fields['download-attachment'].push('internalDriveRead');
 fields['download-attachment'].push('temporaryMimeType');
+fields['download-attachment'].push('pngThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
@@ -541,6 +566,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
   && (!Object.hasOwn(args, 'temporaryMimeType') || validVisualFileMimeType(args.temporaryMimeType)
+    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && Object.keys(args).length === 4)
+  && (!Object.hasOwn(args, 'pngThumbnail') || thumbnailEdge(args.pngThumbnail)
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && Object.keys(args).length === 4)
   && (!Object.hasOwn(args, 'internalOfficeExport') || ['docx', 'xlsx', 'pptx'].includes(args.internalOfficeExport)

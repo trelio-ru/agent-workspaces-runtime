@@ -14,7 +14,7 @@ import { visualCookieState } from './trelio-visual-cookie-state.mjs';
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
-import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
+import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
@@ -221,16 +221,49 @@ function retainedDownloadExtension(extension) {
     && !active.test(extension) ? extension : undefined;
 }
 
+async function deriveVisualPng(bytes, originalBase64, maxEdge, resizePng) {
+  if (bytes.length < 33 || bytes.toString('ascii', 12, 16) !== 'IHDR') throw fault('attachment_unsupported');
+  const sourceWidth = bytes.readUInt32BE(16), sourceHeight = bytes.readUInt32BE(20);
+  if (!sourceWidth || !sourceHeight) throw fault('attachment_unsupported');
+  if (Math.max(sourceWidth, sourceHeight) > 4096 || sourceWidth * sourceHeight > 12_000_000) throw fault('attachment_too_large');
+  const scale = Math.min(1, maxEdge / Math.max(sourceWidth, sourceHeight));
+  const width = Math.max(1, Math.round(sourceWidth * scale));
+  const height = Math.max(1, Math.round(sourceHeight * scale));
+
+  // The decoder sees only bytes from the original authenticated download.
+  // Its output must prove the requested geometry before collecting quota or
+  // giving the caller a path. No frame or browser state becomes part of it.
+  const rendered = await resizePng(originalBase64, maxEdge);
+  if (rendered?.state === 'error') throw fault(rendered.reason === 'attachment_too_large'
+    ? 'attachment_too_large' : 'attachment_unsupported');
+  if (rendered?.state !== 'ready' || Object.keys(rendered).sort().join() !== 'file,height,state,width'
+    || rendered.width !== width || rendered.height !== height || !rendered.file
+    || Object.keys(rendered.file).sort().join() !== 'dataBase64,mimeType'
+    || rendered.file.mimeType !== 'image/png' || typeof rendered.file.dataBase64 !== 'string'
+    || rendered.file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4) throw fault('attachment_unsupported');
+  const png = Buffer.from(rendered.file.dataBase64, 'base64');
+  try {
+    if (png.length > MAX_ATTACHMENT_BYTES || png.toString('base64') !== rendered.file.dataBase64) throw fault('attachment_unsupported');
+    const result = normalizeVisualThumbnailPng(png, width, height);
+    if (result !== png) png.fill(0);
+    return { bytes: result, evidence: { width, height, sourceSha256: crypto.createHash('sha256').update(bytes).digest('hex') } };
+  } catch {
+    png.fill(0);
+    throw fault('attachment_unsupported');
+  }
+}
+
 /** Private bounded delivery, independent of auth snapshots and browser close.
  * No server filename/path, raw HTTP header or URL becomes a local path. Fresh
  * files last 24h, at most 32/200 MiB per personal account; cleanup never follows
  * links, deletes unknown entries, or evicts a fresh file another tool may read.
  */
-export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, internalOfficeExport, temporaryMimeType } = {}) {
+export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, internalOfficeExport, temporaryMimeType, pngThumbnail, resizePng } = {}) {
   const opaque = allowOpaque && !audioOnly && file?.explicitFile === true;
   const expectedFields = opaque ? 'dataBase64,explicitFile,mimeType' : 'dataBase64,mimeType';
   if (!file || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
   const bytes = Buffer.from(file.dataBase64, 'base64');
+  let retainedBytes = bytes, derivative;
   try {
     // Canonical round-trip rejects whitespace/invalid alphabet/padding without
     // a quantified regex whose backtracking stack can grow with a 20 MiB file.
@@ -256,6 +289,12 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     // Internal parsing requests the actual decoded MIME. Never use a
     // suggested filename to select the parser or to admit a different file.
     if (temporaryMimeType && format.mimeType !== temporaryMimeType) throw fault('attachment_unsupported');
+    if (pngThumbnail !== undefined) {
+      if (format.mimeType !== 'image/png' || typeof resizePng !== 'function') throw fault('attachment_unsupported');
+      const { bytes: rendered, evidence } = await deriveVisualPng(bytes, file.dataBase64, pngThumbnail, resizePng);
+      retainedBytes = rendered;
+      derivative = evidence;
+    }
     const typedRoot = path.join(directory, 'attachments');
     const opaqueRoot = path.join(directory, 'opaque-attachments');
     const namedRoot = path.join(directory, 'attachments-by-extension');
@@ -263,7 +302,7 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     const browserExtension = retainedDownloadExtension(file.browserExtension);
     const selectedExtension = retainedDownloadExtension(file.sourceExtension)
       ?? (browserExtension?.toLowerCase() === 'zip' && format.extension !== 'zip' ? undefined : browserExtension);
-    const extension = internalOfficeExport || (!temporaryMimeType && !audioOnly && selectedExtension) || format.extension;
+    const extension = internalOfficeExport || (!temporaryMimeType && !audioOnly && !derivative && selectedExtension) || format.extension;
     // Older runtimes already understand these suffixes in namedRoot, but
     // reject new extensions when sweeping the legacy typed cache.
     const root = extension !== format.extension || ['md', 'tsv', 'epub'].includes(format.extension)
@@ -290,17 +329,20 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
         else { count++; total += stat.size; }
       }
     }
-    if (count >= 32 || total + bytes.length > 200 * 1024 * 1024) throw fault('attachment_limit_reached');
+    if (count >= 32 || total + retainedBytes.length > 200 * 1024 * 1024) throw fault('attachment_limit_reached');
     const filePath = path.join(root, `${crypto.randomUUID()}.${extension}`);
-    const receipt = validateVisualResult({ kind: BROWSER_FILE_KIND, state: 'ready', reason: 'none', sessionId, filePath, sizeBytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex'), mimeType: format.mimeType, expiresAt: now + ttl });
+    const receipt = validateVisualResult({ kind: derivative ? BROWSER_PNG_DERIVATIVE_KIND : BROWSER_FILE_KIND,
+      state: 'ready', reason: 'none', sessionId, filePath, sizeBytes: retainedBytes.length,
+      sha256: crypto.createHash('sha256').update(retainedBytes).digest('hex'), mimeType: format.mimeType,
+      expiresAt: now + ttl, ...derivative });
     let created = false;
     try {
       const handle = await fs.open(filePath, 'wx', 0o600); created = true;
-      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      try { await handle.writeFile(retainedBytes); await handle.sync(); } finally { await handle.close(); }
       await assertPrivatePathKind(filePath, 'file');
       return receipt;
     } catch (error) { if (created) await fs.unlink(filePath).catch(() => {}); throw error; }
-  } finally { bytes.fill(0); }
+  } finally { retainedBytes.fill(0); if (retainedBytes !== bytes) bytes.fill(0); }
 }
 
 /** Import a completed Chromium file from this launch only. The worker sends a
@@ -982,7 +1024,7 @@ export class ExtensionVisualBrowser {
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
       const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment',
-        'read-drive-attachment', 'read-temporary-attachment'].includes(operation);
+        'read-drive-attachment', 'read-temporary-attachment', 'fit-png-image'].includes(operation);
       const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -1215,7 +1257,8 @@ export class ExtensionVisualBrowser {
     if (operation === 'click' && Object.hasOwn(args || {}, 'expectedButtonLabel')
       && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));
-    if (operation === 'download-attachment' && (!this.attachmentDownloads || args.temporaryMimeType && this.standaloneBrowser))
+    if (operation === 'download-attachment' && (!this.attachmentDownloads
+      || (args.temporaryMimeType || args.pngThumbnail) && this.standaloneBrowser))
       return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-audio' && !this.audioDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
     const uploadWithReceipt = operation === 'upload-files-with-receipt';
@@ -1452,7 +1495,8 @@ export class ExtensionVisualBrowser {
       if (args.internalDriveRead) wireOperation = 'read-drive-attachment';
       if (args.temporaryMimeType) wireOperation = 'read-temporary-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
-      const value = await this.#send(wireOperation, args, signal);
+      const { pngThumbnail, ...wireArgs } = args;
+      const value = await this.#send(wireOperation, wireArgs, signal);
       signal?.throwIfAborted();
       // The form guard can refuse any ordinary observation or framed input.
       // Password outcome evidence remains private to the protected screenshot.
@@ -1524,8 +1568,15 @@ export class ExtensionVisualBrowser {
         // native content checks and bounded storage.
         const directory = args.internalOfficeExport || args.internalDriveRead || args.temporaryMimeType
           ? this.#directory : this.store.directory;
+        const resizePng = pngThumbnail === undefined ? undefined : async (dataBase64, maxEdge) => {
+          const rendered = await this.#send('fit-png-image', { dataBase64, maxEdge }, signal);
+          signal?.throwIfAborted();
+          if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
+          return rendered;
+        };
         return await saveVisualAttachment(directory, file, this.sessionId, { audioOnly, allowOpaque,
-          inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport, temporaryMimeType: args.temporaryMimeType });
+          inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport, temporaryMimeType: args.temporaryMimeType,
+          pngThumbnail, resizePng });
       }
       if (operation === 'capture-copy-link') {
         if (Object.keys(value).sort().join() !== 'state,url') throw fault('invalid_input');

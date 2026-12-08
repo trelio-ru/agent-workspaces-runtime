@@ -471,6 +471,74 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
   });
   const attachmentByteLimit = 20 * 1024 * 1024;
+  function encodeAttachmentBase64(bytes) {
+    // Each nonfinal segment is a multiple of three bytes, so concatenation
+    // preserves canonical base64 without an unbounded spread/call stack.
+    let dataBase64 = '';
+    for (let i = 0; i < bytes.length; i += 49152) dataBase64 += btoa(String.fromCharCode(...bytes.subarray(i, i + 49152)));
+    return dataBase64;
+  }
+  async function fitPngImage(args, signal) {
+    if (!config.attachmentDownloads || config.standaloneBrowser
+      || !args || Object.keys(args).sort().join(',') !== 'dataBase64,maxEdge'
+      || !Number.isInteger(args.maxEdge) || args.maxEdge < 1 || args.maxEdge > 2048
+      || typeof args.dataBase64 !== 'string') throw Error('attachment_unsupported');
+    const { dataBase64, maxEdge } = args;
+    if (dataBase64.length > Math.ceil(attachmentByteLimit / 3) * 4) throw Error('attachment_too_large');
+    const check = () => {
+      signal?.throwIfAborted();
+      if (stopping) throw Error('session_closed');
+      if (Date.now() >= config.deadlineAt) throw Error('lease_expired');
+    };
+    check();
+    let bitmap;
+    try {
+      const binary = atob(dataBase64);
+      if (binary.length > attachmentByteLimit) throw Error('attachment_too_large');
+      if (binary.length < 33 || btoa(binary) !== dataBase64) throw Error('attachment_unsupported');
+      // Check the signature, fixed IHDR layout and allocation limits before
+      // the browser's image decoder sees any data. The Blob cannot reference
+      // a page, path or URL, and only the PNG decoder is needed here.
+      const header = new DataView(Uint8Array.from(binary.slice(0, 24), value => value.charCodeAt(0)).buffer);
+      if (header.getUint32(0) !== 0x89504e47 || header.getUint32(4) !== 0x0d0a1a0a
+        || header.getUint32(8) !== 13 || header.getUint32(12) !== 0x49484452) throw Error('attachment_unsupported');
+      const sourceWidth = header.getUint32(16), sourceHeight = header.getUint32(20);
+      if (!sourceWidth || !sourceHeight) throw Error('attachment_unsupported');
+      if (sourceWidth > 4096 || sourceHeight > 4096 || sourceWidth * sourceHeight > 12_000_000) throw Error('attachment_too_large');
+      const source = new Uint8Array(binary.length);
+      let blob;
+      try {
+        for (let i = 0; i < binary.length; i++) source[i] = binary.charCodeAt(i);
+        blob = new Blob([source], { type: 'image/png' });
+      } finally { source.fill(0); }
+      bitmap = await createImageBitmap(blob, { imageOrientation: 'none' });
+      check();
+      if (bitmap.width !== sourceWidth || bitmap.height !== sourceHeight) throw Error('attachment_unsupported');
+      const scale = Math.min(1, maxEdge / Math.max(sourceWidth, sourceHeight));
+      const width = Math.max(1, Math.round(sourceWidth * scale));
+      const height = Math.max(1, Math.round(sourceHeight * scale));
+      const canvas = new OffscreenCanvas(width, height);
+      const context = canvas.getContext('2d');
+      if (!context) throw Error('attachment_unsupported');
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(bitmap, 0, 0, width, height);
+      // Re-encode pixels only. Never preserve embedded source metadata or
+      // create a browser frame that could be used for page input.
+      const output = await canvas.convertToBlob({ type: 'image/png' });
+      if (output.size > attachmentByteLimit) throw Error('attachment_too_large');
+      if (output.type !== 'image/png' || !output.size) throw Error('attachment_unsupported');
+      const bytes = new Uint8Array(await output.arrayBuffer());
+      try {
+        check();
+        return { state: 'ready', file: { dataBase64: encodeAttachmentBase64(bytes), mimeType: 'image/png' }, width, height };
+      } finally { bytes.fill(0); }
+    } catch (error) {
+      check();
+      if (error?.message === 'attachment_too_large') throw error;
+      throw Error('attachment_unsupported');
+    } finally { bitmap?.close(); }
+  }
   function nativeAttachmentUrl(raw, origin) {
     try {
       const url = new URL(raw);
@@ -1036,11 +1104,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if ((!total && !emptyFile) || (identity && length !== undefined && Number(length) !== total)) throw refuse('invalid_body');
       const bytes = new Uint8Array(total); let offset = 0;
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; chunk.fill(0); }
-      let dataBase64 = '';
+      let dataBase64;
       try {
-        // Each nonfinal segment is a multiple of three bytes, so concatenation
-        // preserves canonical base64 without an unbounded spread/call stack.
-        for (let i = 0; i < total; i += 49152) dataBase64 += btoa(String.fromCharCode(...bytes.subarray(i, i + 49152)));
+        dataBase64 = encodeAttachmentBase64(bytes);
       } finally { bytes.fill(0); }
       check();
       // 204 cancels document replacement while preserving the current chat.
@@ -1467,6 +1533,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   async function executeWithDialogs(op, args, navigationStage, signal) {
     signal?.throwIfAborted();
+    // This private wire command works on an already acquired byte stream.
+    // It does not open a document, resume a dialog or consume a frame token.
+    if (op === 'fit-png-image') return fitPngImage(args, signal);
     if (['heartbeat', 'close-windows', 'restore-session-auth', 'snapshot-session-auth', 'manual'].includes(op)
       || secretBrowserOperations.has(op)) {
       if (op !== 'secret-browser-release' && secretBrowserOperations.has(op) && pendingExecution && !pendingExecution.settled)
@@ -2972,7 +3041,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return;
       }
       if (typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
-      const download = (['download-attachment', 'download-audio'].includes(message.operation) || internalDownloads.includes(message.operation))
+      const download = (['download-attachment', 'download-audio', 'fit-png-image'].includes(message.operation) || internalDownloads.includes(message.operation))
         ? new AbortController() : null;
       if (download) {
         if (downloads.has(message.id)) return;

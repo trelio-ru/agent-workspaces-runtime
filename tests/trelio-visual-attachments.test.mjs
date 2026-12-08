@@ -10,6 +10,7 @@ import { saveVisualAttachment, freezeVisualUploads } from '../host-runtime/scrip
 import { validateVisualCommandResult, validateVisualResult, parseVisualSkillOutput, visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { validVisualArguments, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { syntheticEpub, syntheticStoredZip } from './fixtures/visual-original-zips.mjs';
+import { pngTestChunk, syntheticPng } from './fixtures/visual-test-png.mjs';
 
 test('temporary downloads use the exact native click and expected MIME', () => {
   const args = { frameId: randomUUID(), x: 1, y: 1, temporaryMimeType: 'text/plain' };
@@ -20,6 +21,44 @@ test('temporary downloads use the exact native click and expected MIME', () => {
     { temporaryMimeType: '*/*' }, { inlineMimeType: 'text/csv' }, { internalOfficeExport: 'docx' }, { url: 'https://other.example/file' }]) {
     assert.equal(validVisualArguments('download-attachment', { ...args, ...change }), false);
   }
+});
+
+test('a thumbnail preserves source provenance and puts only verified PNG bytes in the file cache', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-png-derivative-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const sessionId = randomUUID(), root = path.join(directory, 'attachments');
+  const source = syntheticPng(8, 16), resized = syntheticPng(3, 5);
+  const mimeType = 'image/png', dataBase64 = source.toString('base64');
+  const original = { mimeType, dataBase64, sourceExtension: 'JPG' };
+  const ready = (bytes, width = 3, height = 5) => ({ state: 'ready', width, height,
+    file: { mimeType, dataBase64: bytes.toString('base64') } });
+  const save = (file, resizePng) => saveVisualAttachment(directory, file, sessionId, { pngThumbnail: 5, resizePng });
+  await assert.rejects(save({ mimeType: 'text/plain', dataBase64: Buffer.from('not PNG').toString('base64') },
+    () => assert.fail('non-image bytes must not reach the renderer')), { code: 'attachment_unsupported' });
+  const huge = Buffer.from(source);
+  huge.writeUInt32BE(5000, 16);
+  await assert.rejects(save({ mimeType, dataBase64: huge.toString('base64') },
+    () => assert.fail('source dimensions must be bounded before decode')), { code: 'attachment_too_large' });
+  for (const result of [ready(resized, 4), ready(source), ready(Buffer.concat([resized, Buffer.from('suffix')])),
+    ready(Buffer.concat([resized.subarray(0, -12), pngTestChunk('tEXt', Buffer.from('name\0value')), resized.subarray(-12)]))]) {
+    await assert.rejects(save(original, async () => result), { code: 'attachment_unsupported' });
+  }
+  assert.deepEqual(await fs.readdir(directory), []);
+
+  const receipt = await save(original, async (input, maxEdge) => {
+    assert.equal(input, dataBase64);
+    assert.equal(maxEdge, 5);
+    return ready(resized);
+  });
+  assert.deepEqual(await fs.readFile(receipt.filePath), resized);
+  assert.equal(receipt.kind, 'trelio.browser-png-file/v1');
+  assert.equal(receipt.sessionId, sessionId);
+  assert.equal(receipt.sourceSha256, createHash('sha256').update(source).digest('hex'));
+  assert.equal(receipt.sha256, createHash('sha256').update(resized).digest('hex'));
+  assert.deepEqual([receipt.width, receipt.height], [3, 5]);
+  assert.equal(receipt.sizeBytes, resized.length);
+  assert.equal(path.extname(receipt.filePath), '.png');
+  assert.deepEqual(await fs.readdir(root), [path.basename(receipt.filePath)]);
 });
 
 test('private Drive read-back accepts only the native file click shape', () => {

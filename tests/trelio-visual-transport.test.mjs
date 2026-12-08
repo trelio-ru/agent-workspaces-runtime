@@ -9,7 +9,8 @@ import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { visualFrame, parseVisualSkillOutput, visualStatus, validateVisualResult, validateVisualCommandResult, visualMcpResult, normalizeBrowserVisualResult,
+import { BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, validVisualArguments,
+  visualFrame, parseVisualSkillOutput, visualStatus, validateVisualResult, validateVisualCommandResult, visualMcpResult, normalizeBrowserVisualResult,
   visualStartupDiagnostic, visualStartupPhase, visualStartupReason } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { visualSessionBinding, createVisualControlServer, runVisualSession } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { prepareVisualPrivateDirectory, runVisualChild, visualChildEnvironment, loadVisualDependencies,
@@ -424,6 +425,101 @@ test('incoming original crosses the typed handler as a file receipt without stdo
     assert.equal(result.content.length,1); assert.equal(JSON.parse(result.content[0].text).filePath,visual.filePath);
     assert.doesNotMatch(JSON.stringify(result),/stdout|dataBase64|responseHeaders|cookies/);
     assert.throws(()=>parseVisualSkillOutput(JSON.stringify({...visual,body:'SYNTHETIC_SOURCE'})),/VISUAL_RESULT_INVALID/);
+  }
+});
+
+const pngDownload = 'download-attachment';
+const pngFileReceipt = () => ({
+  kind: BROWSER_FILE_KIND, state: 'ready', reason: 'none', sessionId: randomUUID(),
+  filePath: path.join(os.tmpdir(), 'synthetic-download.png'), mimeType: 'image/png',
+  sizeBytes: 123, sha256: 'a'.repeat(64), expiresAt: Date.now() + 60_000,
+});
+const pngThumbnailReceipt = () => ({
+  ...pngFileReceipt(), kind: BROWSER_PNG_DERIVATIVE_KIND, sourceSha256: 'b'.repeat(64), width: 256, height: 128,
+});
+const invalidVisualResult = { code: 'VISUAL_RESULT_INVALID' };
+
+test('PNG thumbnail request binds one native file click and excludes other attachment modes', () => {
+  const point = { frameId: randomUUID(), x: 0, y: 1 };
+  const args = { ...point, pngThumbnail: 256 };
+  for (const pngThumbnail of [1, 256, 2048]) {
+    assert.equal(validVisualArguments(pngDownload, { ...point, pngThumbnail }), true);
+  }
+  for (const pngThumbnail of [0, -1, 1.5, 2049, '256', null, undefined]) {
+    assert.equal(validVisualArguments(pngDownload, { ...point, pngThumbnail }), false);
+  }
+  for (const patch of [{ frameId: 'stale' }, { frameId: undefined }, { x: -1 }, { y: -1 }, { x: 0.5 }, { y: undefined }]) {
+    assert.equal(validVisualArguments(pngDownload, { ...args, ...patch }), false);
+  }
+  for (const operation of ['click', 'download-audio', 'screenshot']) {
+    assert.equal(validVisualArguments(operation, args), false);
+  }
+  for (const mode of [{ inlineMimeType: 'text/csv' }, { temporaryMimeType: 'image/png' },
+    { internalOfficeExport: 'xlsx' }, { internalDriveRead: true }, { driveVersionDownload: true }, { sheetPdfExport: true }]) {
+    assert.equal(validVisualArguments(pngDownload, { ...point, ...mode }), true);
+    assert.equal(validVisualArguments(pngDownload, { ...args, ...mode }), false);
+  }
+});
+
+test('PNG thumbnail result is scoped to the requested attachment and maximum dimension', () => {
+  assert.equal(BROWSER_PNG_DERIVATIVE_KIND, 'trelio.browser-png-file/v1');
+  const receipt = pngThumbnailReceipt();
+  const point = { frameId: randomUUID(), x: 0, y: 1 };
+  const args = { ...point, pngThumbnail: 256 };
+  assert.equal(validateVisualCommandResult(receipt, pngDownload, args), receipt);
+  for (const dimensions of [[1, 1, 1], [640, 2048, 2048], [2048, 320, 2048], [30, 18, 100]]) {
+    const [width, height, pngThumbnail] = dimensions;
+    const value = { ...receipt, width, height };
+    assert.equal(validateVisualCommandResult(value, pngDownload, { ...point, pngThumbnail }), value);
+  }
+  for (const [operation, input] of [['click', args], [pngDownload, point], [pngDownload, { ...args, pngThumbnail: 255 }],
+    [pngDownload, { ...args, pngThumbnail: 2049 }], [pngDownload, { ...args, pngThumbnail: '256' }]]) {
+    assert.throws(() => validateVisualCommandResult(receipt, operation, input), invalidVisualResult);
+  }
+  assert.throws(() => validateVisualCommandResult({ ...receipt, width: 128, height: 257 }, pngDownload, args),
+    invalidVisualResult, 'portrait images also use their longest side');
+
+  const ordinary = pngFileReceipt();
+  assert.equal(validateVisualCommandResult(ordinary, pngDownload, point), ordinary);
+  assert.throws(() => validateVisualCommandResult(ordinary, pngDownload, args), invalidVisualResult);
+
+  // An unsuccessful or non-download click retains its ordinary reply.
+  const fixture = colorProfileFixture();
+  const frame = fixture.frame(fixture.plain);
+  for (const reply of [visualStatus('error', 'attachment_unsupported', { sessionId: receipt.sessionId }),
+    visualStatus('ready', 'none', { sessionId: receipt.sessionId }), frame]) {
+    assert.equal(validateVisualCommandResult(reply, pngDownload, args), reply);
+  }
+});
+
+test('PNG thumbnail crosses the typed handler as a closed JSON file receipt', async () => {
+  const receipt = pngThumbnailReceipt();
+  const { kind, ...metadata } = receipt;
+  assert.deepEqual(parseVisualSkillOutput(JSON.stringify(receipt)), receipt);
+  assert.deepEqual(visualMcpResult(receipt), { content: [{ type: 'text', text: JSON.stringify(metadata) }] });
+  const input = { schemaVersion: 1, operation: 'skill_run', parameters: { companyId: randomUUID(),
+    skillId: 'synthetic-visual-fixture', releaseId: randomUUID(),
+    arguments: [pngDownload, '--frameId', randomUUID(), '--x', '0', '--y', '1', '--pngThumbnail', '256'] } };
+  const result = await handleToolCall('https://example.test', 'continue_trelio_workspace_action', input, {
+    workspaceActionOperation: (origin, args) => handleTrelioWorkspaceActionOperation(origin, args, {
+      runBridge: async () => ({ stdout: JSON.stringify(receipt), stderr: '' }),
+    }),
+  });
+  assert.equal(result.content.length, 1);
+  assert.equal(result.content[0].type, 'text');
+  assert.deepEqual(JSON.parse(result.content[0].text), metadata);
+  assert.equal(parseVisualSkillOutput(JSON.stringify({ prose: 'Mentions ' + kind })), null);
+  for (const patch of [{ width: undefined }, { width: '256' }, { width: 0 },
+    { height: 1.5 }, { height: 2049 }, { sizeBytes: 0 }, { mimeType: 'image/jpeg' }, { filePath: 'relative.png' },
+    { sourceSha256: undefined }, { sourceSha256: 'a'.repeat(63) }, { sourceSha256: 'A'.repeat(64) },
+    { sourceSha256: [receipt.sourceSha256] }, { frameId: randomUUID() }, { image: { data: 'synthetic' } },
+    { origin: 'https://view.example' }, { dataBase64: 'synthetic' }]) {
+    const malformed = { ...receipt, ...patch };
+    const [field, value] = Object.entries(patch)[0];
+    const label = field + ' (' + typeof value + ')';
+    assert.throws(() => validateVisualResult(malformed), invalidVisualResult, label);
+    assert.throws(() => parseVisualSkillOutput(JSON.stringify(malformed)), invalidVisualResult, label);
+    assert.throws(() => visualMcpResult(malformed), invalidVisualResult, label);
   }
 });
 
