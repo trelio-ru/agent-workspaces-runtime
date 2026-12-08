@@ -396,6 +396,7 @@ export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v
 export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
+export const VISUAL_ROW_DETAILS_API = 'trelio.visual-row-details/v1';
 export const VISUAL_LIST_ITEMS_API = 'trelio.visual-list-items/v1';
 export const VISUAL_GOOGLE_REVISIONS_API = 'trelio.visual-google-revisions/v1';
 export const VISUAL_GOOGLE_REVISION_MENU_API = 'trelio.visual-google-revision-menu/v1';

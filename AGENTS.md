@@ -928,6 +928,9 @@ publication tooling также остаются вне этого публичн
   Signed row observations use visible cells and native ARIA state. Capturing a
   site's Copy Link result binds one fresh click to the same signed document and
   returns only a route-approved file URL. See [visual controls](docs/visual-browser.md).
+  Signed row details pair each rendered data cell with a visible column header
+  inside the same table. Keep cells bound to their row, preserve the existing
+  private text policy and omit ambiguous columns, hidden content and IDs.
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.

@@ -182,6 +182,23 @@ test('signed rows preserve duplicate labels and accept only rendered row metadat
     /VISUAL_RESULT_INVALID/u);
 });
 
+test('signed row details keep a bounded set of visible column labels and values', () => {
+  const cells = [{ column: 3, label: 'Owner', value: 'Shared account' }, { column: 5, label: 'Size', value: '12 KB' }];
+  const row = { role: 'row', label: 'File', x: 10, y: 20, rowIndex: 2, cells };
+  const result = { ...sample(), text: '', controls: [row], nextControlsOffset: null, rowDetails: true };
+  assert.equal(validVisualArguments('read-text', { controlView: 'row-details' }), true);
+  assert.equal(validVisualArguments('read-text', { controlView: 'row-details', includeControls: false }), false);
+  assert.deepEqual(validateTextResult(result).controls[0].cells, cells);
+  for (const control of [{ ...row, role: 'button' }, { ...row, cells: [...cells].reverse() },
+    { ...row, cells: [cells[0], cells[0]] }, { ...row, cells: [{ ...cells[0], value: 'x'.repeat(121) }] },
+    { ...row, cells: [{ ...cells[0], id: 'UNRENDERED_FILE_ID' }] }]) {
+    assert.throws(() => validateTextResult({ ...result, controls: [control] }), /VISUAL_RESULT_INVALID/u);
+  }
+  const { rowDetails, ...ordinary } = result;
+  assert.equal(rowDetails, true);
+  assert.throws(() => validateTextResult(ordinary), /VISUAL_RESULT_INVALID/u);
+});
+
 test('signed list cards preserve bounded text without accepting ordinary controls or protected content', () => {
   const card = { role: 'listitem', label: 'Discussion status: Open', x: 10, y: 20, itemTop: 14,
     itemText: 'Opening message\nOne visible reply' };
@@ -510,9 +527,10 @@ test('native semantic controls page past long toolbars, follow layout changes an
     }
     if (req.url === '/rows') {
       res.end(`<!doctype html><table role="grid" style="width:600px">
-        <tr><th>Название</th></tr>
-        <tr aria-rowindex="1" aria-selected="false"><td></td><td>Одинаково</td></tr>
-        <tr aria-rowindex="2" aria-selected="true"><td></td><td>Одинаково <input value="UNRENDERED_DRAFT" hidden></td></tr>
+        <tr><th></th><th>Название</th><th>Owner</th><th>Size</th></tr>
+        <tr aria-rowindex="1" aria-selected="false"><td></td><td>Одинаково</td><td>First owner</td><td>1 KB</td></tr>
+        <tr aria-rowindex="2" aria-selected="true"><td></td><td>Одинаково <input value="UNRENDERED_DRAFT" hidden></td>
+          <td>Second owner <span hidden>UNRENDERED_OWNER</span></td><td>15 B</td></tr>
         <tr hidden aria-rowindex="3"><td>UNRENDERED_ROW</td></tr>
       </table>
       <button onclick="navigator.clipboard.writeText('https://files.test/files/public_item_01/view?tracking=PRIVATE_SOURCE')">Copy link</button>`);
@@ -596,6 +614,13 @@ test('native semantic controls page past long toolbars, follow layout changes an
     { label: 'Одинаково', role: 'row', rowIndex: 2, selected: true },
   ]);
   assert.doesNotMatch(JSON.stringify(frame), /UNRENDERED_DRAFT|UNRENDERED_ROW/u);
+  frame = ready(await browser.call('read-text', { controlView: 'row-details' }));
+  assert.equal(frame.rowDetails, true);
+  assert.deepEqual(frame.controls.map(row => row.cells), [
+    [{ column: 3, label: 'Owner', value: 'First owner' }, { column: 4, label: 'Size', value: '1 KB' }],
+    [{ column: 3, label: 'Owner', value: 'Second owner' }, { column: 4, label: 'Size', value: '15 B' }],
+  ]);
+  assert.doesNotMatch(JSON.stringify(frame), /UNRENDERED_/u);
   for (let attempt = 0; attempt < 2; attempt++) {
     frame = ready(await browser.call('read-text', { controlQuery: 'Copy link' }));
     const [{ x, y }] = frame.controls;

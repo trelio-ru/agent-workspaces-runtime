@@ -192,6 +192,34 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     return { text, limited };
   };
+  const rowGroupSelector = 'table,[role="grid"],[role="treegrid"],[role="table"]';
+  const rowSelector = '[role="row"],tr';
+  const headerSelector = '[role="columnheader"],th:not([scope="row"]):not([scope="rowgroup"])';
+  const dataCellSelector = 'td,[role="gridcell"],[role="cell"],[role="rowheader"]';
+  const tableCells = row => [...row.children].filter(cell => cell.matches(dataCellSelector + ',' + headerSelector));
+  const visibleCellText = (cell, containsPrivateValue) => {
+    if (privateText(cell) || hidden(cell)) return '';
+    const r = cell.getBoundingClientRect();
+    const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
+    const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
+    const hit = document.elementFromPoint(x, y);
+    if (!hit || !cell.contains(hit)) return '';
+    const entry = listItemText(cell, containsPrivateValue);
+    // Keep an entire display value or omit it. Long or protected text must
+    // never become a misleading prefix or expose a fragment of a value.
+    const value = entry.text.replace(/\s+/gu, ' ').trim();
+    return !entry.limited && value.length <= 120 && !containsPrivateValue(value) ? value : '';
+  };
+  const singleColumn = cell => {
+    const span = cell.getAttribute('aria-colspan') ?? cell.getAttribute('colspan');
+    return span === null || span === '1';
+  };
+  const cellIndex = (cell, siblings) => {
+    const index = cell.getAttribute('aria-colindex');
+    if (!singleColumn(cell)) return 0;
+    if (index !== null) return /^[1-9]\d{0,3}$/u.test(index) ? Number(index) : 0;
+    return siblings.indexOf(cell) + 1;
+  };
   const itemScrollport = element => {
     let styledPort;
     for (let parent = element.parentElement; parent; parent = parent.parentElement) {
@@ -317,7 +345,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (typeof query !== 'string' || query.length > 120 || typeof includeControls !== 'boolean' || !Number.isInteger(offset) || offset < 0 || offset > 100_000) return respond({ error: 'invalid_input' });
     if (typeof controlQuery !== 'string' || controlQuery.length > 120 || !Number.isInteger(controlOffset) || controlOffset < 0 || controlOffset > 1200
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
-    const rowsOnly = controlView === 'rows', listItemsOnly = controlView === 'list-items';
+    const rowDetails = controlView === 'row-details';
+    const rowsOnly = controlView === 'rows' || rowDetails, listItemsOnly = controlView === 'list-items';
     const revisionsOnly = controlView === 'google-revisions';
     const renderedItems = rowsOnly || listItemsOnly || revisionsOnly;
     if (controlView !== undefined && (!renderedItems || !semanticControls || standaloneBrowser || !includeControls || message.checks
@@ -439,7 +468,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (needle) for (let i = 0; i < lines.length; i++) if (lines[i].toLocaleLowerCase().includes(needle)) for (let j = Math.max(0, i - 2); j <= Math.min(lines.length - 1, i + 2); j++) selected.add(j);
     // A structured list carries text only inside the selected cards. Avoid
     // repeating the rest of the document in that response.
-    const all = listItemsOnly ? '' : (needle ? lines.filter((_, i) => selected.has(i)) : lines).join('\n');
+    const all = listItemsOnly || rowDetails ? '' : (needle ? lines.filter((_, i) => selected.has(i)) : lines).join('\n');
     let page;
     try { page = readUtf16TextChunk(all, offset, 6000); }
     catch { return respond({ error: 'invalid_input' }); }
@@ -459,7 +488,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
     const allCandidates = includeControls && !(renderedItems && protectedContent)
-      ? [...source.querySelectorAll(rowsOnly ? '[role="row"],tr' : listItemsOnly ? '[role="listitem"],li' : selector)] : [];
+      ? [...source.querySelectorAll(rowsOnly ? rowSelector : listItemsOnly ? '[role="listitem"],li' : selector)] : [];
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
     // The child has its own viewport. Translate its hit-tested point to the
     // parent and check it again there, so clipped and covered iframe controls
@@ -471,10 +500,49 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const candidates = allCandidates.slice(0, 1200), controlNeedle = controlQuery.toLocaleLowerCase();
     // Five card texts plus labels fit the fixed closed byte envelope even
     // when every character uses its largest UTF-8 encoding for its length.
-    const pageSize = listItemsOnly ? 5 : 40;
+    const pageSize = listItemsOnly ? 5 : rowDetails ? 8 : 40;
     let matchedControls = 0;
     const seenControls = new Set();
     const seenElements = new Set();
+    const rowHeadings = new Map();
+    function cellsWithHeaders(row, nameCell) {
+      const table = row.closest(rowGroupSelector);
+      if (!table) return [];
+      if (!rowHeadings.has(table)) {
+        const headings = new Map(), ambiguous = new Set();
+        for (const header of [...table.querySelectorAll(headerSelector)].slice(0, 1200)) {
+          if (header.closest(rowGroupSelector) !== table || !header.parentElement?.matches(rowSelector)) continue;
+          const label = visibleCellText(header, containsPrivateValue);
+          const siblings = tableCells(header.parentElement);
+          const index = cellIndex(header, siblings);
+          if (!index || !label || ambiguous.has(index)) continue;
+          if (headings.has(index)) {
+            headings.delete(index);
+            ambiguous.add(index);
+            continue;
+          }
+          const indexed = header.hasAttribute('aria-colindex');
+          const width = index === siblings.indexOf(header) + 1 && siblings.every(singleColumn) ? siblings.length : 0;
+          headings.set(index, { label, width, indexed });
+        }
+        rowHeadings.set(table, headings);
+      }
+      const headings = rowHeadings.get(table), cells = tableCells(row);
+      const positional = cells.every(singleColumn);
+      const result = [];
+      for (const cell of cells) {
+        if (cell === nameCell || !cell.matches(dataCellSelector) || cell.matches(headerSelector)) continue;
+        const column = cellIndex(cell, cells), heading = headings.get(column);
+        // ARIA grids may render just some columns. Only explicit indexes
+        // survive that change. For positional columns the row widths agree.
+        const aligned = positional && heading?.width === cells.length && column === cells.indexOf(cell) + 1;
+        if (!heading || !(heading.indexed && cell.hasAttribute('aria-colindex') || aligned)) continue;
+        const value = visibleCellText(cell, containsPrivateValue);
+        if (value && !result.some(entry => entry.column === column)) result.push({ column, label: heading.label, value });
+        if (result.length === 4) break;
+      }
+      return result.sort((a, b) => a.column - b.column);
+    }
     const controlStats = { toggles: 0, hidden: 0, disabled: 0, geometry: 0, occluded: 0, unlabelled: 0, projected: 0 };
     const checkedFields = new Map((message.checks || []).map(check => [check.id, { count: 0, matches: false }]));
     const nearbyLabels = new Map();
@@ -527,7 +595,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         // The click point belongs to that cell, away from row action buttons.
         if (privateText(element) || hidden(element)) continue;
         for (const cell of element.children) {
-          if (!cell.matches('td,[role="gridcell"],[role="cell"],[role="rowheader"]') || privateText(cell) || hidden(cell)) continue;
+          if (!cell.matches(dataCellSelector) || privateText(cell) || hidden(cell)) continue;
           const label = visibleControlText(cell);
           if (label) { point = cell; rowLabel = label; break; }
         }
@@ -581,7 +649,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       }
       if (rowsOnly) {
         itemScrollports.add(itemScrollport(element));
-        rowTables.add(element.closest('table,[role="grid"],[role="treegrid"],[role="table"]'));
+        rowTables.add(element.closest(rowGroupSelector));
       }
       if (controlNeedle && !label.toLocaleLowerCase().includes(controlNeedle)) continue;
       const listScrollport = listItemsOnly ? itemScrollport(element) : null;
@@ -614,6 +682,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (role === 'row') {
         const rowIndex = element.getAttribute('aria-rowindex');
         if (/^[1-9]\d{0,7}$/u.test(rowIndex ?? '')) control.rowIndex = Number(rowIndex);
+        if (rowDetails) control.cells = cellsWithHeaders(element, point);
       }
       if (role === 'listitem') {
         const entry = listItemText(element, containsPrivateValue);
@@ -674,6 +743,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // result contains only the ordinary labels, coordinates and enums.
       ...(panelActions ? { privatePanel: { document: panelHandle(source), controls: panelActions } } : {}),
       ...(itemViewport ? listItemsOnly ? { listViewport: itemViewport } : { rowViewport: itemViewport } : {}),
+      ...(rowDetails && !protectedContent ? { rowDetails: true } : {}),
       ...(protectedContent ? { credentialContentOmitted: true } : {}),
       ...(semanticControls ? { nextControlsOffset: matchedControls > controlOffset + pageSize ? controlOffset + pageSize : null, controlStats } : {}),
       ...(message.checks ? { fieldChecks: [...checkedFields].map(([id, value]) => ({ id,
@@ -773,6 +843,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'nextControlsOffset') ? ['nextControlsOffset'] : []),
     ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
     ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
+    ...(Object.hasOwn(v || {}, 'rowDetails') ? ['rowDetails'] : []),
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
     ...(Object.hasOwn(v || {}, 'googleRevisionHistory') ? ['googleRevisionHistory'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
@@ -833,6 +904,10 @@ export function validateTextResult(v) {
   if (Object.hasOwn(v, 'embeddedControlPath') && (!semantic || !validEmbeddedTextPath(v.embeddedControlPath)
     || !v.documentReference || v.credentialContentOmitted || v.linkedItems || v.listViewport || v.rowViewport
     || v.verifiedDocumentUrl || v.controls.some(control => Object.hasOwn(control ?? {}, 'url')))) fail();
+  const detailMode = Object.hasOwn(v, 'rowDetails');
+  if (detailMode && (v.rowDetails !== true || !semantic || v.text !== '' || v.nextOffset !== null
+    || v.credentialContentOmitted || v.embeddedTextPath || v.embeddedControlPath || v.controls.length > 8
+    || v.controls.some(control => control?.role !== 'row'))) fail();
   const listMode = Object.hasOwn(v, 'listViewport') || v.controls.some(control => control?.role === 'listitem');
   if (listMode && (!semantic || v.text !== '' || v.nextOffset !== null || v.rowViewport || v.credentialContentOmitted
     || v.controls.length > 5 || v.controls.some(control => control?.role !== 'listitem'))) fail();
@@ -847,6 +922,7 @@ export function validateTextResult(v) {
     const hasUrl = Object.hasOwn(c || {}, 'url');
     const hasOptions = Object.hasOwn(c || {}, 'options');
     const hasRowIndex = Object.hasOwn(c || {}, 'rowIndex');
+    const hasCells = Object.hasOwn(c || {}, 'cells');
     const itemText = Object.hasOwn(c || {}, 'itemText'), itemTextLimited = Object.hasOwn(c || {}, 'itemTextLimited');
     const itemTop = Object.hasOwn(c || {}, 'itemTop');
     const focused = Object.hasOwn(c || {}, 'focused');
@@ -855,10 +931,15 @@ export function validateTextResult(v) {
       || itemTextLimited && (!itemText || c.itemTextLimited !== true)
       || itemTop && (!itemText || !Number.isInteger(c.itemTop) || c.itemTop < 0 || c.itemTop > 99_999_999)) fail();
     if (hasRowIndex && (c.role !== 'row' || !Number.isInteger(c.rowIndex) || c.rowIndex < 1 || c.rowIndex > 99_999_999)) fail();
+    if (hasCells !== detailMode || hasCells && (!Array.isArray(c.cells) || c.cells.length > 4
+      || c.cells.some((cell, index) => !exact(cell, ['column', 'label', 'value'])
+        || !Number.isInteger(cell.column) || cell.column < 1 || cell.column > 9999
+        || index > 0 && cell.column <= c.cells[index - 1].column
+        || !string(cell.label, 120) || !cell.label || !string(cell.value, 120) || !cell.value))) fail();
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
     if (revisions && (!itemTop || typeof c?.selected !== 'boolean' || typeof c?.current !== 'boolean')) fail();
     if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
-      ...(hasRowIndex ? ['rowIndex'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
+      ...(hasRowIndex ? ['rowIndex'] : []), ...(hasCells ? ['cells'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
       ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...(revisions ? ['current'] : []), ...flags])
       || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem'] : [])].includes(c.role)
       || !string(c.label, listMode ? 480 : 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y)
