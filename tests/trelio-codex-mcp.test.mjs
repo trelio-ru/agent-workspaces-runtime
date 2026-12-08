@@ -359,7 +359,8 @@ test("unified Codex keeps per-call admission, local continuations and independen
   assert.match(open.result.instructions, /diagnose_trelio_installation with intent=folder_onboarding/u);
   assert.match(open.result.instructions, /get_company_private_agent_skill_authoring_contract/u);
   assert.doesNotMatch(open.result.instructions, /workspace-context-review\.md|trelio-diagnostics|external-services\.md/u);
-  assert.match(open.result.instructions, /returns only snippets, open the same URL with use_trelio_browser when available and permitted by skill routing/u);
+  assert.match(open.result.instructions, /Named services: skillQueries before external calls/u);
+  assert.match(open.result.instructions, /Unreadable\/snippet-only web result: open same public URL via use_trelio_browser if available and skill routing permits/u);
   const listed = await handler(frame("tools/list"), callContext);
   const names = listed.result.tools.map(tool => tool.name);
   assert.equal(new Set(names).size, names.length);
