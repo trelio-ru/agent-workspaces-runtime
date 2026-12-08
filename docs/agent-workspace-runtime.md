@@ -4625,7 +4625,7 @@ workspace/session ID, без доступа к Trelio credential. Host реги�
 доступные managed roots прежним codec, получает команду для своего paired
 устройства и возвращает в renderer workspace ID и черновик либо точный session
 ID. Перед открытием сверяется текущее состояние в Harness. Первая строка
-черновика содержит название Trelio Agent Workspaces и каноническую ссылку на
+черновика содержит название Fippo Agent Workspaces и каноническую ссылку на
 задачу. Сразу после ссылки идёт обычный пробел, затем отдельная строка ввода,
 как в черновиках Codex и Claude Code. Невидимый U+2060 (WORD JOINER) после
 пробела защищает его при удалении переносов, а второй U+2060 сохраняет пустую
@@ -4729,7 +4729,8 @@ budget, rather than merely reading a cached selection. Closed forwarded
 `mcp --kimi-work remote|local` selectors are checked at both executable boundaries;
 old/unknown runtime selectors refuse without starting ordinary local MCP.
 Native registration and installation remain Work's ordinary user-facing flow.
-The generated manifest declares the canonical public Trelio icon via
+The generated manifest uses the Fippo name in its setup prompt and the
+canonical public Fippo icon via
 `interface.iconUrl`. New installs receive it with the import. For an existing
 install, register the new import under the same plugin ID and apply the update
 in Work. The native manifest version is independent of the signed runtime version.

@@ -51,8 +51,10 @@ test("Kimi installer prepares a fresh signed launch after Plugin Builder updates
   const originalManifest = await fs.readFile(manifestPath, "utf8");
   const manifest = JSON.parse(originalManifest);
   assert.equal(manifest.name, "trelio-agent-workspaces");
-  assert.equal(manifest.version, "0.1.1");
-  assert.equal(manifest.interface.iconUrl, "https://trelio.ru/favicon-v2.png");
+  assert.equal(manifest.version, "0.1.2");
+  assert.equal(manifest.interface.displayName, "Fippo Agent Workspaces");
+  assert.equal(manifest.interface.iconUrl, "https://fippo.to/favicon-v2.png");
+  assert.match(manifest.systemPrompt, /Use Fippo in Kimi Work.*trelio_connect/u);
   assert.deepEqual(Object.keys(manifest.mcpServers), ["trelio", "trelio-remote-skills"]);
   assert.equal(manifest.hooks, undefined);
   assert.equal(manifest.mcpServers.trelio.command, path.basename(process.execPath));

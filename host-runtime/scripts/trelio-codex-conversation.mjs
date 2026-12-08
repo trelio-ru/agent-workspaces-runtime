@@ -1132,7 +1132,7 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
     ? path.join(os.homedir(), "Trelio") : path.join(os.homedir(), "Documents", "Trelio");
   const state = { stage: "folder",
     folderPath: project?.folderPath ?? previous.folderPath ?? path.join(suggestedRoot, context.company.slug),
-    displayName: previous.displayName ?? `Trelio · ${context.company.name}`.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, ""),
+    displayName: previous.displayName ?? `Fippo · ${context.company.name}`.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, ""),
     createFolder: project ? false : previous.createFolder ?? true,
     ...(supportsCodexChromeRecovery(dependencies.platform) ? { chromeRecoveryAvailable: true } : {}) };
   if (threadId) state.selection = project ? "current" : null;
@@ -1900,8 +1900,12 @@ export const createDeepseekDesktopNavigation = ({
       // Match the browser launchers: the first U+2060 protects the space
       // immediately after the URL from trimming, even if newlines are dropped.
       // The second keeps the editable paragraph visually empty but present.
+      // The public draft link can migrate without changing the paired origin
+      // used by the private bridge or the folder identity checks above.
+      const taskLink = ["https://trelio.ru", "https://fippo.ru"].includes(taskUrl.origin)
+        ? new URL(taskUrl.pathname, "https://fippo.to").href : taskUrl.href;
       return reply({ kind: "start", workspaceId: selected.workspaceId,
-        prompt: `Trelio Agent Workspaces ${taskUrl.href} \u2060\n\n\u2060` });
+        prompt: `Fippo Agent Workspaces ${taskLink} \u2060\n\n\u2060` });
     } catch {
       return reply(null, 503);
     } finally {

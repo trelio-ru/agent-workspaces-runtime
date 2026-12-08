@@ -2837,7 +2837,7 @@ Kimi Work uses its own default-allow OAuth profile and the SAME bridge/data
 plane, without foreign hooks. The installer generates a fresh private import
 from signed code so Plugin Builder can update metadata without blocking later
 installs. Preserve all previously handed-off paths and legacy digest bundles.
-Kimi branding belongs to the generated manifest. Use the canonical public icon
+Kimi branding belongs to the generated manifest. Use the Fippo prompt and public icon
 and the native plugin's own version for updates through Kimi Work.
 The initial tool list includes exact discovery and invocation alongside OAuth.
 Check live exact tool definitions and retain the same invocation guards for
