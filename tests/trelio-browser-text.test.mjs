@@ -79,6 +79,23 @@ test('linked items accept only bounded rendered titles and safe URLs', () => {
   }
 });
 
+test('Google slide order stays tied to the selected slide and provides no input controls', () => {
+  const map = { offset: 0, total: 2, slideIds: ['p', 'second'], selectedId: 'second', orderSha256: 'a'.repeat(64) };
+  const documentReference = 'https://docs.google.com/presentation/d/synthetic_deck_1234/edit#slide=id.second';
+  const frame = { ...sample(), title: '', text: '', controls: [], nextControlsOffset: null,
+    documentReference, googleSlideMap: map, nextOffset: null };
+  assert.equal(validateTextResult(frame), frame);
+  assert.equal(validateTextResult({ ...frame, scanLimited: true, googleSlideMap: null }).googleSlideMap, null);
+  for (const change of [{ documentReference: documentReference.replace('.second', '.p') },
+    { googleSlideMap: { ...map, slideIds: ['p', 'p'] } }, { googleSlideMap: { ...map, total: 3 } },
+    { controls: sample().controls }, { text: 'not a slide map' }]) {
+    assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
+  }
+  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, offset: 120 }), true);
+  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, offset: -1 }), false);
+  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, includeControls: true }), false);
+});
+
 test('text projection rejects extra data, excessive content and invalid coordinates', () => {
   assert.equal(validateTextResult(sample()).kind, TEXT_KIND);
   for (const change of [{ html: '<div>' }, { text: 'a'.repeat(6001) }, { controls: [{ ...sample().controls[0], x: 1440 }] }, { controls: [{ ...sample().controls[0], value: 'SECRET' }] }, { scanLimited: 'false' }, { nextOffset: -1 }, { sessionId: 'invalid' }]) assert.throws(() => validateTextResult({ ...sample(), ...change }), /VISUAL_RESULT_INVALID/);

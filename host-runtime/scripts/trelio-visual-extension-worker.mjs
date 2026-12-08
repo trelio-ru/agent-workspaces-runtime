@@ -1323,7 +1323,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (currentDialog()) return resumed;
         // A later dialog answer has its own result. It may neither save the
         // private inline read as an attachment nor receive its original bytes.
-        if (resumed?.file && original.operation !== 'read-inline-attachment') return { ...resumed, completedOperation: original.operation };
+        if (resumed?.file && !['read-inline-attachment', 'read-office-attachment'].includes(original.operation)) {
+          return { ...resumed, completedOperation: original.operation };
+        }
       }
       // The original command may already have settled with the earlier dialog
       // observation. Never return that spent frame after answering: observe the
@@ -1748,6 +1750,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const googleRevisions = readerArgs.controlView === 'google-revisions';
     const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
     if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
+    const googleSlideMap = readerArgs.readGoogleSlideMap === true;
+    if (googleSlideMap && (config.standaloneBrowser || privateDocument
+      || !/^https:\/\/docs\.google\.com\/presentation\/d\//u.test(documentReference(parentAddress) ?? ''))) throw Error('invalid_input');
     const privateValues = [...(secretDocumentMasks.get(tab.id)?.values ?? [])];
     const reply = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
@@ -1777,7 +1782,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
     if (googleRevisions && (observation.googleRevisionHistory !== true
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
-    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions) dialogGuards.delete(tab.id);
+    if (googleSlideMap && (!Object.hasOwn(observation, 'googleSlideMap')
+      || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
+    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions || googleSlideMap) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     // Read-only panels keep the old non-actionable receipt. Input needs its
     // own route grant, a complete single page of controls and a private live
@@ -1790,12 +1797,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       : null;
     const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
       ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
-    if (panelPath === undefined || panel) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+    if (!googleSlideMap && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
     const reference = credentialContentOmitted ? undefined : revisionReference || documentReference(observedUrl);
+    if (observation.googleSlideMap && !reference?.endsWith('#slide=id.' + observation.googleSlideMap.selectedId)) throw Error('stale_frame');
     // Same-document browser history can move between slides without replacing
     // the loader. Never attach a new slide ID to controls observed on the old one.
     if (reference && /#slide=/u.test(reference)
@@ -1809,7 +1817,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ...(expectedPageUrl ? { pageVerified: true } : {}) };
     // History changes can keep the same loader. Suppress address evidence
     // when it cannot be tied to the exact document that produced the text.
-    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions
+    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions && !googleSlideMap
       && !expectedDocumentUrl && !expectedPageUrl && observedUrl === committedBrowserFrameUrl(tree.frameTree.frame)
       && readablePageUrl?.(observedUrl);
     // Optional address metadata must not turn a full text observation into a
@@ -1820,7 +1828,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the
     // normal native download, origin checks and one reviewed click below.
-    if (op === 'read-inline-attachment') op = 'download-attachment';
+    const internalOfficeExport = op === 'read-office-attachment';
+    if (op === 'read-inline-attachment' || internalOfficeExport) op = 'download-attachment';
     // Cleanup remains available after the lease; it can only close this owned
     // profile's windows, never send new input or navigate an external page.
     if (Date.now() >= config.deadlineAt && !['close-windows', 'snapshot-session-auth', 'secret-browser-release'].includes(op)) throw Error('lease_expired');
@@ -2423,6 +2432,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (config.attachmentDownloads !== true || pendingAttachment) throw Error('invalid_input');
       const generation = navigationGeneration(f.tabId);
       const origin = new URL(tab.url).origin;
+      if (internalOfficeExport) {
+        const reference = documentReference(f.documentUrl);
+        const editorPath = { docx: 'document', xlsx: 'spreadsheets', pptx: 'presentation' }[args.internalOfficeExport];
+        if (config.standaloneBrowser || !editorPath || !reference?.startsWith(`https://docs.google.com/${editorPath}/d/`)) {
+          throw Error('invalid_input');
+        }
+      }
       const driveVersionDownload = args.driveVersionDownload === true;
       if (driveVersionDownload && (config.standaloneBrowser || !config.attachmentFilePolicy || origin !== 'https://drive.google.com')) {
         throw Error('invalid_input');
@@ -2667,7 +2683,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         return;
       }
       if (typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment'].includes(message.operation)
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment'].includes(message.operation)
         ? new AbortController() : null;
       if (download) {
         if (downloads.has(message.id)) return;
@@ -2702,7 +2718,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),
             ...(reason === 'document_blocked' && error.documentDiagnostic
               ? { documentDiagnostic: error.documentDiagnostic } : {}),
-            ...(['download-attachment', 'read-inline-attachment'].includes(message.operation) && reason === 'navigation_blocked' && error.attachmentDiagnostic
+            ...(['download-attachment', 'read-inline-attachment', 'read-office-attachment'].includes(message.operation) && reason === 'navigation_blocked' && error.attachmentDiagnostic
               ? { attachmentDiagnostic: error.attachmentDiagnostic } : {}),
             ...(message.operation === 'download-audio' && reason === 'attachment_unsupported' && error.audioDiagnostic
               ? { audioDiagnostic: error.audioDiagnostic } : {}) } });

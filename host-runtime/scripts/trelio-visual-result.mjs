@@ -464,6 +464,8 @@ fields['download-attachment'] = [...fields['download-attachment'], 'driveVersion
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
+fields['read-text'].push('readGoogleSlideMap');
+fields['download-attachment'].push('internalOfficeExport');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
@@ -484,6 +486,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && ['select', 'move'].includes(args.driveFolderChoice.action)
       && args.embeddedControlPath === '/picker/minpick/main' && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
+    && (!Object.hasOwn(args, 'readGoogleSlideMap') || args.readGoogleSlideMap === true
+      && Object.keys(args).every(key => ['readGoogleSlideMap', 'offset'].includes(key))
+      && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000))
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
     && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks
       && (['rows', 'row-details'].includes(args.controlView) || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()
@@ -499,6 +504,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
         .some(key => Object.hasOwn(args, key))))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
+  && (!Object.hasOwn(args, 'internalOfficeExport') || ['docx', 'xlsx', 'pptx'].includes(args.internalOfficeExport)
+    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && !Object.hasOwn(args, 'inlineMimeType') && !Object.hasOwn(args, 'driveVersionDownload'))
   && (!Object.hasOwn(args, 'driveVersionDownload') || args.driveVersionDownload === true
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'inlineMimeType'))

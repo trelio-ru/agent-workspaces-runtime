@@ -931,6 +931,9 @@ publication tooling также остаются вне этого публичн
   Signed row details pair each rendered data cell with a visible column header
   inside the same table. Keep cells bound to their row, preserve the existing
   private text policy and omit ambiguous columns, hidden content and IDs.
+  Slides filmstrip reads compare native page numbers, page IDs and selection.
+  Return an order witness without authorizing input. Internal Office exports
+  retain ordinary file validation and use only the current launch's private cache.
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.

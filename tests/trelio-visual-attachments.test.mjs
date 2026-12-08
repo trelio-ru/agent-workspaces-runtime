@@ -311,6 +311,15 @@ test('maximum-size original uses canonical decoding and a full cache never evict
     await assert.rejects(saveVisualAttachment(directory,{...input,dataBase64:input.dataBase64+'\n'},sessionId),{code:'attachment_unsupported'});
     for (let i=1;i<32;i++) await fs.writeFile(path.join(directory,'attachments',`${randomUUID()}.txt`),'synthetic',{mode:0o600});
     await assert.rejects(saveVisualAttachment(directory,{mimeType:'text/plain',dataBase64:Buffer.from('extra').toString('base64')},sessionId),{code:'attachment_limit_reached'});
+    const launch = path.join(directory, 'owned-launch');
+    await fs.mkdir(launch, { mode: 0o700 });
+    const pptx = { mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      dataBase64: zip(['[Content_Types].xml', 'ppt/presentation.xml']).toString('base64'), browserExtension: 'zip' };
+    const internal = await saveVisualAttachment(launch, pptx, sessionId, { internalOfficeExport: 'pptx' });
+    assert.equal(internal.mimeType, pptx.mimeType);
+    assert.equal(path.dirname(internal.filePath), path.join(launch, 'attachments'));
+    assert.equal(path.extname(internal.filePath), '.pptx');
+    await assert.rejects(saveVisualAttachment(launch, pptx, sessionId, { internalOfficeExport: 'xlsx' }), {code:'attachment_unsupported'});
     assert.equal((await fs.readdir(path.join(directory,'attachments'))).length,32); assert.equal((await fs.stat(receipt.filePath)).size,MAX_ATTACHMENT_BYTES);
   } finally { await fs.rm(directory,{recursive:true,force:true}); }
 });

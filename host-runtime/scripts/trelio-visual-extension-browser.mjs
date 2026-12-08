@@ -226,7 +226,7 @@ function retainedDownloadExtension(extension) {
  * files last 24h, at most 32/200 MiB per personal account; cleanup never follows
  * links, deletes unknown entries, or evicts a fresh file another tool may read.
  */
-export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType } = {}) {
+export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, internalOfficeExport } = {}) {
   const opaque = allowOpaque && !audioOnly && file?.explicitFile === true;
   const expectedFields = opaque ? 'dataBase64,explicitFile,mimeType' : 'dataBase64,mimeType';
   if (!file || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
@@ -256,10 +256,11 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     const typedRoot = path.join(directory, 'attachments');
     const opaqueRoot = path.join(directory, 'opaque-attachments');
     const namedRoot = path.join(directory, 'attachments-by-extension');
+    if (internalOfficeExport && format.extension !== internalOfficeExport) throw fault('attachment_unsupported');
     const browserExtension = retainedDownloadExtension(file.browserExtension);
     const selectedExtension = retainedDownloadExtension(file.sourceExtension)
       ?? (browserExtension?.toLowerCase() === 'zip' && format.extension !== 'zip' ? undefined : browserExtension);
-    const extension = (!audioOnly && selectedExtension) || format.extension;
+    const extension = internalOfficeExport || (!audioOnly && selectedExtension) || format.extension;
     const root = extension !== format.extension ? namedRoot : format.extension === 'bin' ? opaqueRoot : typedRoot;
     await prepareVisualPrivateDirectory(root);
     let count = 0, total = 0;
@@ -967,7 +968,7 @@ export class ExtensionVisualBrowser {
       const id = crypto.randomUUID();
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment'].includes(operation);
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment'].includes(operation);
       const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -1419,6 +1420,7 @@ export class ExtensionVisualBrowser {
       // a private read as a normal file download if the owner spans an upgrade.
       let wireOperation = operation;
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
+      if (args.internalOfficeExport) wireOperation = 'read-office-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const value = await this.#send(wireOperation, args, signal);
       signal?.throwIfAborted();
@@ -1486,7 +1488,13 @@ export class ExtensionVisualBrowser {
         const file = value.file && Object.hasOwn(value.file, 'nativeDownloadId')
           ? await readNativeVisualAttachment(this.#directory, value.file, !audioOnly && this.attachmentDownloads, allowOpaque)
           : value.file;
-        return await saveVisualAttachment(this.store.directory, file, this.sessionId, { audioOnly, allowOpaque, inlineMimeType: args.inlineMimeType });
+        // A provider consumes internal Office bytes immediately. Its receipt
+        // lives in the current launch's private directory, independent of the
+        // retained files the user may still need. Both lanes keep the same
+        // native content checks and bounded storage.
+        const directory = args.internalOfficeExport ? this.#directory : this.store.directory;
+        return await saveVisualAttachment(directory, file, this.sessionId, { audioOnly, allowOpaque,
+          inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport });
       }
       if (operation === 'capture-copy-link') {
         if (Object.keys(value).sort().join() !== 'state,url') throw fault('invalid_input');

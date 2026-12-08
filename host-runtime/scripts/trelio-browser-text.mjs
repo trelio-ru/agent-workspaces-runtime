@@ -339,6 +339,32 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const nextUrl = nextUrls.length === 1 && nextUrls[0];
     return { state: partial ? 'partial' : 'complete', items, ...(nextUrl ? { nextUrl } : {}) };
   };
+  const readGoogleSlideMap = async (offset, containsPrivateValue) => {
+    const filmstrips = [...document.querySelectorAll('#filmstrip svg.punch-filmstrip-thumbnails')].filter(node => !hidden(node));
+    if (filmstrips.length !== 1) return null;
+    const slides = [], selected = [];
+    for (const thumbnail of filmstrips[0].querySelectorAll('g.punch-filmstrip-thumbnail')) {
+      if (hidden(thumbnail)) continue;
+      const number = thumbnail.querySelector(':scope > text.punch-filmstrip-thumbnail-pagenumber');
+      const position = slides.length + 1;
+      // The visible page number and the root of its rendered SVG must agree.
+      // A child object in the same thumbnail has a similar ID prefix, but
+      // belongs inside the root group and can never supply the slide ID.
+      if (!number || hidden(number) || normalize(number.textContent) !== String(position)) return null;
+      const root = thumbnail.querySelector(':scope > g > svg > g > g[id]');
+      const prefix = `filmstrip-slide-${position - 1}-`;
+      const id = root?.id.startsWith(prefix) ? root.id.slice(prefix.length) : '';
+      if (!/^[A-Za-z0-9_-]{1,120}$/u.test(id) || containsPrivateValue(id)) return null;
+      slides.push(id);
+      if (number.classList.contains('punch-filmstrip-selected-thumbnail-pagenumber')) selected.push(id);
+    }
+    if (offset >= slides.length || new Set(slides).size !== slides.length || selected.length !== 1) return null;
+    // Hash the full visible order even when returning one bounded page. The
+    // caller compares this witness between pages and around the PPTX export.
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(slides)));
+    const orderSha256 = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    return { offset, total: slides.length, slideIds: slides.slice(offset, offset + 120), selectedId: selected[0], orderSha256 };
+  };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
     const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView } = message;
@@ -400,6 +426,20 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     const omittedValues = [...privateValues];
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
+    if (message.readGoogleSlideMap === true) {
+      if (protectedContent) return respond({ error: 'credential_form_visible' });
+      if (standaloneBrowser || sourceFrame || !semanticControls || location.origin !== 'https://docs.google.com'
+        || !/^\/presentation(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{12,180}\/edit$/u.test(location.pathname)) {
+        return respond({ error: 'invalid_input' });
+      }
+      readGoogleSlideMap(offset, containsPrivateValue).then(googleSlideMap => {
+        const next = googleSlideMap && offset + googleSlideMap.slideIds.length;
+        respond({ title: '', text: '', controls: [], nextControlsOffset: null,
+          nextOffset: googleSlideMap && next < googleSlideMap.total ? next : null,
+          scanLimited: googleSlideMap === null, googleSlideMap });
+      }, () => respond({ error: 'invalid_input' }));
+      return true;
+    }
     if (revisionsOnly) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
       return respond(readGoogleRevisions(controlOffset, containsPrivateValue));
@@ -894,6 +934,7 @@ export function validateTextResult(v) {
     ...(Object.hasOwn(v || {}, 'rowDetails') ? ['rowDetails'] : []),
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
     ...(Object.hasOwn(v || {}, 'googleRevisionHistory') ? ['googleRevisionHistory'] : []),
+    ...(Object.hasOwn(v || {}, 'googleSlideMap') ? ['googleSlideMap'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedControlPath') ? ['embeddedControlPath'] : []),
     ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
@@ -946,6 +987,21 @@ export function validateTextResult(v) {
   if (!exact(v.scroll, ['up', 'down', 'left', 'right']) || Object.values(v.scroll).some(x => typeof x !== 'boolean')) fail();
   if (!string(v.title, 240) || !string(v.text, 6000) || typeof v.scanLimited !== 'boolean' || (v.nextOffset !== null && (!Number.isInteger(v.nextOffset) || v.nextOffset < 1 || v.nextOffset > 106_000))) fail();
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
+  if (Object.hasOwn(v, 'googleSlideMap')) {
+    const map = v.googleSlideMap;
+    const reference = /^https:\/\/docs\.google\.com\/presentation\/d\/[A-Za-z0-9_-]{12,180}\/edit(?:#slide=id\.([A-Za-z0-9_-]{1,120}))?$/u.exec(v.documentReference);
+    if (!reference || v.text !== '' || v.title !== '' || v.controls.length || v.nextControlsOffset !== null
+      || v.credentialContentOmitted || v.pageUrl || v.verifiedDocumentUrl || v.pageVerified || v.embeddedTextPath || v.embeddedControlPath
+      || v.scanLimited !== (map === null)) fail();
+    if (map !== null && (!exact(map, ['offset', 'total', 'slideIds', 'selectedId', 'orderSha256'])
+      || !Number.isInteger(map.offset) || map.offset < 0 || !Number.isInteger(map.total) || map.total <= map.offset
+      || !Array.isArray(map.slideIds) || map.slideIds.length !== Math.min(map.total - map.offset, 120)
+      || new Set(map.slideIds).size !== map.slideIds.length
+      || map.slideIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/u.test(id))
+      || !reference[1] || map.selectedId !== reference[1] || !/^[a-f0-9]{64}$/u.test(map.orderSha256)
+      || v.nextOffset !== (map.offset + map.slideIds.length < map.total ? map.offset + map.slideIds.length : null))) fail();
+    if (map === null && v.nextOffset !== null) fail();
+  }
   if (Object.hasOwn(v, 'embeddedTextPath') && (!semantic || !validEmbeddedTextPath(v.embeddedTextPath)
     || !v.documentReference || v.controls.length || v.credentialContentOmitted
     || v.nextControlsOffset !== null || v.fieldChecks || v.listViewport || v.rowViewport || v.verifiedDocumentUrl || v.embeddedControlPath)) fail();
