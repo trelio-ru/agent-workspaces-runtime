@@ -92,9 +92,16 @@ test('Codex reuses the saved protected browser login from the same MultiTool acc
     const { account } = await prepareSkillAccount({ ...input, runtimeArguments: ['status'] });
     const env = buildAgentSkillRuntimeEnvironment({ ...input, executionContext: { ...context, account } });
     assert.equal(env.TRELIO_WORKSPACE_CLIENT_PROFILE, undefined, 'Codex retains its own OAuth profile');
-    assert.equal(env.TRELIO_SKILL_VISUAL_STORAGE_PROFILE, 'multitool');
-    assert.equal((await runVisualSession({ origins: [browserOrigin], operation: 'status', env })).state, 'saved_unverified');
-    const location = resolveSkillVisualStorageDirectory(env);
+    assert.equal(JSON.parse(env.TRELIO_SKILL_ACCOUNT_JSON).storageProfile, 'multitool');
+    // Match a signed adapter that forwards its existing exact account and
+    // lease variables across a subprocess boundary (for example webmail).
+    const browserEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
+      key === 'TRELIO_SKILL_ACCOUNT_JSON' || key === 'TRELIO_SKILL_ID' ||
+      key === 'TRELIO_SKILL_COMPANY_ID' || key === 'TRELIO_SKILL_MEMBER_ID' ||
+      key.startsWith('TRELIO_BROWSER_SESSION_')));
+    assert.equal((await runVisualSession({ origins: [browserOrigin], operation: 'status', env: browserEnv })).state, 'saved_unverified');
+    const sharedLive = visualSessionBinding(browserEnv);
+    const location = resolveSkillVisualStorageDirectory(sharedLive.storageProfile);
     const store = new ProtectedVisualStore({ directory: location, scope, AsyncEntry: Entry });
     try {
       assert.equal(await hasVisualAuthenticationCredentials(store, recipe), true);
@@ -113,8 +120,9 @@ test('Codex reuses the saved protected browser login from the same MultiTool acc
       });
       assert.equal(result.state, 'saved_unverified');
       assert.equal(fills, 1);
-      const legacyLive = visualSessionBinding({ ...env, TRELIO_SKILL_VISUAL_STORAGE_PROFILE: 'base' });
-      const sharedLive = visualSessionBinding(env);
+      const legacyLive = visualSessionBinding({ ...browserEnv, TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({
+        ...JSON.parse(browserEnv.TRELIO_SKILL_ACCOUNT_JSON), storageProfile: 'base',
+      }) });
       assert.equal(sharedLive.scope, legacyLive.scope, 'the saved auth identity stays the same');
       assert.notEqual(sharedLive.bindingHash, legacyLive.bindingHash, 'cross-client fallback cannot reuse a live browser');
     } finally { store.close(); }
@@ -394,17 +402,18 @@ test('inherited account state is stripped and signed opt-in is required', () => 
   const executionContext = { companyId: company, releaseId: connection, localIdentity: { memberId: member },
     account: { id: crypto.randomUUID(), providerRef: null } };
   const options = { artifact, runtimeDirectory: '/test', executionContext,
-    inheritedEnvironment: { TRELIO_SKILL_ACCOUNT_JSON: 'forged', TRELIO_SKILL_VISUAL_STORAGE_PROFILE: 'multitool' } };
+    inheritedEnvironment: { TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ storageProfile: 'multitool' }) } };
   assert.equal(buildAgentSkillRuntimeEnvironment(options).TRELIO_SKILL_ACCOUNT_JSON, undefined);
   artifact.parsedPackage.capabilities.push('local-accounts-v1');
   const env = buildAgentSkillRuntimeEnvironment(options);
   assert.deepEqual(JSON.parse(env.TRELIO_SKILL_ACCOUNT_JSON), executionContext.account);
   assert.equal(env.TRELIO_SKILL_COMPANY_ID, company);
-  assert.equal(env.TRELIO_SKILL_VISUAL_STORAGE_PROFILE, undefined);
-  const migrated = buildAgentSkillRuntimeEnvironment({ ...options,
-    executionContext: { ...executionContext, account: { ...executionContext.account, storageProfile: 'kimi-work' } } });
-  assert.equal(migrated.TRELIO_SKILL_VISUAL_STORAGE_PROFILE, 'kimi-work');
-  assert.deepEqual(JSON.parse(migrated.TRELIO_SKILL_ACCOUNT_JSON), executionContext.account);
+  const migratedInput = { ...options,
+    executionContext: { ...executionContext, account: { ...executionContext.account, storageProfile: 'kimi-work' } } };
+  assert.deepEqual(JSON.parse(buildAgentSkillRuntimeEnvironment(migratedInput).TRELIO_SKILL_ACCOUNT_JSON), executionContext.account);
+  artifact.parsedPackage.browserSession = { sessionClass: 'protected-snapshot', leaseMs: 180000 };
+  assert.deepEqual(JSON.parse(buildAgentSkillRuntimeEnvironment(migratedInput).TRELIO_SKILL_ACCOUNT_JSON),
+    migratedInput.executionContext.account);
 });
 
 

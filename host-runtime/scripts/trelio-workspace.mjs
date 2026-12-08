@@ -434,8 +434,7 @@ const PERSONAL_SKILL_STORAGE = {
  * Migrated accounts keep their existing ciphertext, OS key and active worker
  * at the original address. New personal accounts use the ordinary device root.
  * Guest, managed-assistant and standalone sessions retain their own paths. */
-export const resolveSkillVisualStorageDirectory = (environment = process.env) => {
-  const profile = environment.TRELIO_SKILL_VISUAL_STORAGE_PROFILE;
+export const resolveSkillVisualStorageDirectory = profile => {
   if (profile === undefined) return resolveWorkspaceBridgeConfigDirectory();
   if (!LEGACY_SKILL_ACCOUNT_PROFILES.includes(profile)) throw new Error("VISUAL_IDENTITY_INVALID");
   return skillProfileDirectory(profile);
@@ -9907,7 +9906,6 @@ export const buildAgentSkillRuntimeEnvironment = ({
     TRELIO_SKILL_CONNECTION_CONFIG_JSON: _staleConnectionConfig,
     TRELIO_SKILL_RUNTIME_SESSION_ID: _staleSkillSession,
     TRELIO_SKILL_BROWSER_CHAT_OWNER: _staleBrowserChatOwner,
-    TRELIO_SKILL_VISUAL_STORAGE_PROFILE: _staleVisualStorageProfile,
     TRELIO_BROWSER_CONTROLLER_ENABLED: _staleBrowserController,
     TRELIO_BROWSER_CONTROLLER_ORIGIN: _staleBrowserControllerOrigin,
     TRELIO_BROWSER_SESSION_MODULE_URL: _staleBrowserSessionModuleUrl,
@@ -10003,13 +10001,17 @@ export const buildAgentSkillRuntimeEnvironment = ({
 
   const selectedAccount = artifact.parsedPackage?.capabilities?.includes(ACCOUNT_CAPABILITY) && executionContext.account;
   const { storageProfile, ...providerAccount } = selectedAccount || {};
+  // Some signed providers delegate browser work to a child that forwards only
+  // the existing account/lease envelope. Keep the value-free storage selector
+  // inside that account binding for protected browsers, where it is needed.
+  if (storageProfile && browserSession?.sessionClass === "protected-snapshot")
+    providerAccount.storageProfile = storageProfile;
   return {
     ...cleanEnvironment,
     // This binding comes only from the host catalogue after company selection.
     // The provider reference is value-free storage metadata, never a credential
     // or a replacement for the live company/member/connection identity below.
     ...(selectedAccount ? { TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify(providerAccount) } : {}),
-    ...(storageProfile ? { TRELIO_SKILL_VISUAL_STORAGE_PROFILE: storageProfile } : {}),
     TRELIO_SKILL_ID: artifact.skillId,
     TRELIO_SKILL_RUNTIME_VERSION: artifact.runtimeVersion,
     TRELIO_SKILL_RUNTIME_ROOT: runtimeDirectory,

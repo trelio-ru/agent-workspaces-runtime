@@ -127,7 +127,7 @@ export function visualSessionBinding(env = process.env) {
   try { lease = readBrowserSessionBinding({ environment: env, expectedSessionClass: 'protected-snapshot' }); }
   catch { throw new Error('VISUAL_IDENTITY_INVALID'); }
   const currentProfile = workspaceBridgeClientProfile() ?? 'base';
-  const storageProfile = env.TRELIO_SKILL_VISUAL_STORAGE_PROFILE;
+  const storageProfile = account?.storageProfile;
   // A hook-free client used to get a separate implicit live browser from its
   // separate root. Preserve that isolation when using another client's vault.
   // An observed chat owner always wins and the original client's old lease
@@ -150,7 +150,8 @@ export function visualSessionBinding(env = process.env) {
   // Only a selected account can reuse a disk snapshot across its explicitly
   // bound companies. A guest's snapshot stays within the current membership.
   const scope = guestProfile ? visualGuestStorageScope(binding) : visualStorageScope(binding);
-  return { ...binding, scope, bindingHash: hash(binding), deadlineAt: lease.deadlineAt };
+  return { ...binding, scope, bindingHash: hash(binding), deadlineAt: lease.deadlineAt,
+    ...(storageProfile !== undefined ? { storageProfile } : {}) };
 }
 
 function validOwner(owner, binding) {
@@ -721,8 +722,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (fixture && !policy.fixtureOnly) throw new Error('VISUAL_IDENTITY_INVALID');
   // Native tests use an isolated directory and synthetic localhost. An Avito
   // invocation cannot enable fixture controls or select an arbitrary root.
-  const configDirectory = fixture?.directory || (binding.accountId
-    ? resolveSkillVisualStorageDirectory(env) : resolveWorkspaceBridgeConfigDirectory());
+  const configDirectory = fixture?.directory || resolveSkillVisualStorageDirectory(binding.storageProfile);
   const accountDirectory = path.join(configDirectory, 'visual-browser', binding.scope);
   const directory = binding.executionOwner
     ? path.join(accountDirectory, 'sessions', binding.executionOwner) : accountDirectory;

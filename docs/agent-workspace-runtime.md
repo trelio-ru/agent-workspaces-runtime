@@ -4208,7 +4208,7 @@ deadline и не повторяет изменение каталога. При 
 и действующие company/member bindings сохраняются. Совпадение имени не
 объединяет аккаунты. Если два старых каталога выбирали разные аккаунты в
 одном scope, host сохраняет обе привязки и предлагает выбрать. Ревизия
-общего каталога старше импортированных ревизий. Повторный запуск применяет
+общего каталога больше импортированных ревизий. Повторный запуск применяет
 только ещё не импортированные каталоги, поэтому явная отвязка или удаление
 не отменяются. Стартовая сводка вычисляет то же наблюдение без записи и
 запуска провайдера. Старая версия клиента сохраняет исходный каталог.
@@ -4312,7 +4312,10 @@ fail-closed правилу, без сброса или adoption. Отдельн�
 selector отклоняется, дубликат тоже. Без selector используется default либо
 единственный bound account; иначе требуется выбор. Глобального active account
 нет. Provider получает host-only `TRELIO_SKILL_ACCOUNT_JSON` с id, name, comment,
-opaque providerRef и companyBinding. Новый account хранится по UUID; imported
+opaque providerRef и companyBinding. Для signed protected browser этот же
+envelope может содержать value-free `storageProfile`, чтобы адаптер мог
+передать проверенный locator своему подпроцессу без новых переменных среды.
+Новый account хранится по UUID; imported
 providerRef адресует прежние файлы, AES AAD и OS key. Credentials в индекс не
 входят, providerRef не возвращается моделью в list. Обычные permissions, live
 company config, sensitive OS unlock и sending guards сохраняются. Provider

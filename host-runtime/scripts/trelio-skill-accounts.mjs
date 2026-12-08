@@ -453,8 +453,8 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
   const providerAccount = (state, account) => ({
     id: account.id, name: account.name, comment: account.comment, providerRef: account.providerRef,
     companyBinding: scope.company,
-    // Internal routing only. The signed child receives this locator separately
-    // from its original, compatible account JSON.
+    // Internal routing only. The ordinary account list never includes the
+    // locator, and only the signed protected browser consumes it.
     ...(clientCatalogues.length ? { storageProfile: state.storageProfiles?.[account.id] ?? 'base' } : {}),
   });
   return {
