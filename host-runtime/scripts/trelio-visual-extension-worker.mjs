@@ -575,13 +575,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           if (!main && !directChild) {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
           }
-          pending.claimed = true;
           // The pre-click loader was exact. A committed root navigation
           // advances its generation, so even a reused frame ID cannot admit
           // the new document while the old click is pending.
           const stale = Date.now() >= pending.until || pending.generation !== navigationGeneration(pending.tabId)
             || manual || authenticating;
           const url = new URL(params.request?.url);
+          // Drive prepares its account in a child frame before the selected
+          // revision starts downloading. Let that one known GET run under
+          // the ordinary document guard. It cannot claim the file request
+          // or widen the origins, loader, time or byte limits of this click.
+          if (pending.driveVersionDownload && !stale && directChild && params.request?.method === 'GET'
+            && url.origin === 'https://drive.usercontent.google.com' && url.pathname === '/auth_warmup' && allowed(url.href)) {
+            await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
+            return;
+          }
+          pending.claimed = true;
           if (stale || params.request?.method !== 'GET' || (!allowed(url.href) && !fileOnlyOrigin(url))) {
             await command(source.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' });
             pending.reject(Error(stale ? 'stale_frame' : 'attachment_link_required')); return;
@@ -2306,11 +2315,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (op === 'download-attachment') {
       if (config.attachmentDownloads !== true || pendingAttachment) throw Error('invalid_input');
       const generation = navigationGeneration(f.tabId);
+      const origin = new URL(tab.url).origin;
+      const driveVersionDownload = args.driveVersionDownload === true;
+      if (driveVersionDownload && (config.standaloneBrowser || !config.attachmentFilePolicy || origin !== 'https://drive.google.com')) {
+        throw Error('invalid_input');
+      }
       const link = await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
       signal?.throwIfAborted();
       // A visible Blob link has no network body for Fetch to receive.
       // Let the exact requested click start the native browser transfer.
-      const origin = new URL(tab.url).origin;
       let candidate = link?.url;
       if (candidate?.startsWith('blob:') && nativeAttachmentUrl(candidate, origin)) candidate = undefined;
       if (!candidate) {
@@ -2327,7 +2340,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
-            generation, nonce, resolve, reject, claimed: false, until, origin, suggestedName: link?.suggestedName,
+            generation, nonce, resolve, reject, claimed: false, until, origin, driveVersionDownload, suggestedName: link?.suggestedName,
             nativeExtensions: new Map(), responseExtensions: new Map() };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
         });

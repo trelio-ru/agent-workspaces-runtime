@@ -1371,6 +1371,8 @@ test('one file-menu click routes only a fresh native GET without querying a paus
   const WorkerDate = class extends Date { static now() { return Date.now() + clockShift; } };
   const cdn = 'https://files.download.test/export?sig=PRIVATE_REDIRECT_ID';
   const direct = 'https://files.direct.test/fixture.svg?sig=PRIVATE_FILE_ID';
+  const driveWarmup = 'https://drive.usercontent.google.com/auth_warmup?sig=PRIVATE_SETUP_ID';
+  const driveFolder = 'https://drive.google.com/drive/folders/synthetic_folder';
   const foreignCdn = cdn.replace('download.test', 'download.test.other');
   const redirectLocations = {
     'cdn-foreign': foreignCdn,
@@ -1379,7 +1381,7 @@ test('one file-menu click routes only a fresh native GET without querying a paus
     'cdn-invalid-location': 'https://[PRIVATE_MARKER',
     'cdn-too-long': direct + 'x'.repeat(1536),
   };
-  let exactFileRequests = 0;
+  let exactFileRequests = 0, drivePreparations = 0, claimedWarmups = 0;
   const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
       runtime: { id: 'fixture', onMessage: events },
@@ -1403,20 +1405,29 @@ test('one file-menu click routes only a fresh native GET without querying a paus
           if (method === 'Fetch.enable') stages.push(args.patterns.map(p => p.requestStage).join(','));
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
             clicks++; paused = true;
-            if (mode === 'iframe') {
+            if (mode === 'iframe' || mode === 'drive-version') {
               // 1C creates the hidden iframe during the save action, after the
               // original tree was read and before the browser pauses its GET.
               nativeEvent({ tabId: 1 }, 'Page.frameAttached', { frameId: 'child', parentFrameId: 'main' });
             }
             if (mode === 'navigate') nativeEvent({ tabId: 1 }, 'Page.navigatedWithinDocument', { frameId: 'main' });
+            queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', mode.startsWith('drive-')
+              ? { requestId: 'drive-prep', frameId: mode === 'drive-version' ? 'child' : 'main', resourceType: 'Document',
+                request: { method: 'GET', url: driveWarmup } }
+              : { requestId: 'original-click', frameId: mode === 'iframe' ? 'child' : 'main', resourceType: 'Document',
+                request: { method: mode === 'post' ? 'POST' : 'GET', url: mode === 'foreign' ? 'https://foreign.test/original' : 'https://example.test/original' } }));
+          }
+          if (method === 'Fetch.continueRequest' && args.requestId === 'drive-prep') {
+            drivePreparations++;
             queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
-              requestId: 'original-click', frameId: mode === 'iframe' ? 'child' : 'main', resourceType: 'Document',
-              request: { method: mode === 'post' ? 'POST' : 'GET', url: mode === 'foreign' ? 'https://foreign.test/original' : 'https://example.test/original' },
+              requestId: 'drive-version-bytes', frameId: 'main', resourceType: 'Document',
+              request: { method: 'GET', url: 'https://example.test/original' },
             }));
           }
           if (method === 'Fetch.fulfillRequest' || method === 'Fetch.failRequest') {
             paused = false;
             if (method === 'Fetch.fulfillRequest') {
+              if (args.requestId === 'drive-prep') claimedWarmups++;
               if (mode.startsWith('direct')) currentUrl = 'https://example.test/original';
               assert.equal(args.responseCode, 204);
               assert.deepEqual(JSON.parse(JSON.stringify(args.responseHeaders)), [{ name: 'Cache-Control', value: 'no-store' }]);
@@ -1493,6 +1504,10 @@ test('one file-menu click routes only a fresh native GET without querying a paus
                 : [{ name: 'Content-Type', value: 'application/octet-stream' }],
             }));
           }
+          if (currentUrl === driveWarmup) queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+            requestId: 'drive-viewer', frameId: 'main', resourceType: 'Document', responseStatusCode: 200,
+            request: { url: driveWarmup, method: 'GET' }, responseHeaders: [{ name: 'Content-Type', value: 'text/html' }],
+          }));
           return { id: 1, url: currentUrl, status: 'complete' };
         },
         async sendMessage(_id, message) {
@@ -1513,7 +1528,8 @@ test('one file-menu click routes only a fresh native GET without querying a paus
         receiveResult?.(message);
       }
     } };
-  startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
+  startWorker({ origins: ['https://example.test', 'https://drive.google.com', 'https://drive.usercontent.google.com'],
+    domains: [], matches: ['https://example.test/*', 'https://drive.google.com/*', 'https://drive.usercontent.google.com/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text',
     attachmentDownloads: true, attachmentRedirectDomains: ['download.test'],
     attachmentFilePolicy: { origins: ['https://files.direct.test'] }, deadlineAt: Date.now() + 120_000 }, context);
@@ -1639,6 +1655,37 @@ test('one file-menu click routes only a fresh native GET without querying a paus
   assert.equal((await dispatch('read-text')).state, 'ready');
   assert.equal(sent.some(message => message.id === id), false, 'a cancelled transfer cannot return a file later');
   assert.equal(rules.some(rule => rule.condition.tabIds), false);
+
+  slowRead = null;
+  mode = 'drive-version';
+  currentUrl = driveFolder;
+  const driveFrame = await dispatch('read-text');
+  const driveClickCount = clicks;
+  const drive = await dispatch('download-attachment', { frameId: driveFrame.frameId, x: 10, y: 20, driveVersionDownload: true });
+  assert.equal(drive.file?.dataBase64, 'AQID');
+  assert.equal(drivePreparations, 1, 'the direct child authentication GET stays in its own frame');
+  assert.equal(claimedWarmups, 0);
+  assert.equal(clicks, driveClickCount + 1);
+  assert.equal(stages.at(-1), 'Response');
+
+  // An ordinary download and a top-frame GET retain their original
+  // viewer handling even when the response comes from the same origin.
+  for (const [next, optedIn] of [['drive-version', false], ['drive-top-frame', true]]) {
+    mode = next;
+    currentUrl = driveFolder;
+    const observed = await dispatch('read-text');
+    const result = await dispatch('download-attachment', { frameId: observed.frameId, x: 10, y: 20,
+      ...(optedIn ? { driveVersionDownload: true } : {}) });
+    assert.equal(result.state, 'ready');
+    assert.equal(result.file, undefined);
+  }
+  assert.equal(drivePreparations, 1);
+  assert.equal(claimedWarmups, 2);
+  currentUrl = 'https://example.test/';
+  const foreign = await dispatch('read-text');
+  const beforeForeign = clicks;
+  assert.equal((await dispatch('download-attachment', { frameId: foreign.frameId, x: 10, y: 20, driveVersionDownload: true })).reason, 'invalid_input');
+  assert.equal(clicks, beforeForeign);
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 

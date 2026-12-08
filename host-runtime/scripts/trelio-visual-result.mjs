@@ -457,8 +457,9 @@ fields['follow-link'] = fields.click;
 fields['paste-table'] = ['frameId', 'html'];
 fields['capture-copy-link'] = fields.click;
 // This optional target remains private to signed text-mode click requests.
-// Reference, download and ordinary navigation operations retain the old shape.
+// Reference, download and ordinary navigation never accept a labelled click.
 fields.click = [...fields.click, 'expectedButtonLabel'];
+fields['download-attachment'] = [...fields['download-attachment'], 'driveVersionDownload'];
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
@@ -489,6 +490,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
         .some(key => Object.hasOwn(args, key))))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
+  && (!Object.hasOwn(args, 'driveVersionDownload') || args.driveVersionDownload === true
+    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && !Object.hasOwn(args, 'inlineMimeType'))
   && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'authenticate-mail' || Object.keys(args).length === 1 && typeof args.mailAccountId === 'string' && uuid.test(args.mailAccountId))
   && (operation !== 'select-option' || typeof args.frameId === 'string'

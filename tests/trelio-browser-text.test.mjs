@@ -113,6 +113,15 @@ test('only the signed Google route can request the closed revision card projecti
   assert.equal(googleRevisionHistory, true);
   assert.throws(() => validateTextResult(ordinaryList), /VISUAL_RESULT_INVALID/u);
 });
+
+test('a Drive revision download flags only one reviewed file input', () => {
+  const args = { frameId: sample().frameId, x: 10, y: 20, driveVersionDownload: true };
+  assert.equal(validVisualArguments('download-attachment', args), true);
+  assert.equal(validVisualArguments('download-attachment', { ...args, driveVersionDownload: false }), false);
+  assert.equal(validVisualArguments('download-attachment', { ...args, inlineMimeType: 'text/csv' }), false);
+  assert.equal(validVisualArguments('download-attachment', { ...args, frameId: '' }), false);
+  assert.equal(validVisualArguments('click', args), false);
+});
 test('semantic controls retain closed state metadata and never accept field values or legacy capability widening', () => {
   const control = { role: 'checkbox', label: 'Calendar', checked: true, x: 20, y: 30 };
   const value = { ...sample(), nextControlsOffset: null, controls: [control,

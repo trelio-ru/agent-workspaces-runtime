@@ -389,6 +389,7 @@ export async function closeVisualExecutionSessions({ companyId, runtimeSessionId
 
 export const VISUAL_AUDIO_DOWNLOAD_API = 'trelio.visual-audio-download/v1';
 export const VISUAL_ATTACHMENT_FILE_API = 'trelio.visual-attachment-file/v1';
+export const VISUAL_DRIVE_VERSION_ATTACHMENT_API = 'trelio.visual-drive-version-attachment/v1';
 export { INLINE_TEXT_KIND as VISUAL_INLINE_TEXT_API } from './trelio-visual-result.mjs';
 export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect/v1';
 export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v1';
@@ -484,9 +485,9 @@ function validStandaloneVisualCommand(operation, args) {
   if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
     return false;
   if (operation === 'click' && Object.hasOwn(args, 'expectedButtonLabel')) return false;
-  // The provider-only inline CSV result has a different delivery boundary.
-  // The standalone command returns a private local file receipt only.
-  if (operation === 'download-attachment' && Object.hasOwn(args, 'inlineMimeType')) return false;
+  // The standalone route offers the regular private-file delivery only.
+  if (operation === 'download-attachment'
+    && ['inlineMimeType', 'driveVersionDownload'].some(key => Object.hasOwn(args, key))) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
   const coordinate = value => Number.isSafeInteger(value) && value >= 0;
@@ -616,6 +617,9 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   }
   catch { return visualStatus('error', 'invalid_input'); }
   if (['wait', 'close', 'disconnect'].includes(operation) ? !args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length : !validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
+  if (args.driveVersionDownload && (standaloneScope || !attachmentFilePolicy || !origins.includes('https://drive.google.com'))) {
+    return visualStatus('error', 'invalid_input');
+  }
   if (Object.hasOwn(args, 'expectedPageUrl') && (!semanticControls || observationMode !== 'text'
     || standaloneScope !== undefined || !origins.includes(new URL(args.expectedPageUrl).origin))) return visualStatus('error', 'invalid_input');
   // An exact read is scoped to the provider's explicit origin, even when its
