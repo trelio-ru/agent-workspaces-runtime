@@ -2197,7 +2197,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const panelPath = panelControls ? readerArgs.embeddedControlPath : readerArgs.embeddedTextPath;
     const parentAddress = committedBrowserFrameUrl(tree.frameTree.frame);
     const controlMatch = readerArgs.controlMatch;
+    const scrollport = controlMatch?.role === 'scrollport';
     if (controlMatch && (config.standaloneBrowser || privateDocument || controlMatch.requiredSelection && !expectedPageUrl
+      || scrollport && !documentReference(parentAddress)
       || !config.origins.includes(new URL(parentAddress).origin))) throw Error('invalid_input');
     if (originalDocument?.markedControl && parentAddress !== originalDocument.documentUrl) throw Error('stale_frame');
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
@@ -2301,7 +2303,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ...(expectedPageUrl ? { pageVerified: true } : {}) };
     // History changes can keep the same loader. Suppress address evidence
     // when it cannot be tied to the exact document that produced the text.
-    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions && !googleSlideMap && !orderedTarget
+    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions && !googleSlideMap && !orderedTarget && !scrollport
       && !expectedDocumentUrl && !expectedPageUrl && observedUrl === committedBrowserFrameUrl(tree.frameTree.frame)
       && readablePageUrl?.(observedUrl);
     // Optional address metadata must not turn a full text observation into a
@@ -2320,6 +2322,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       throw Error('stale_frame');
     }
     return frame;
+  }
+  async function verifyMarkedControlAfterHover(original, point, navigationStage, signal) {
+    try {
+      const live = await refreshMarkedControl(original, navigationStage, signal);
+      if (live.markedControl.point.x !== point.x || live.markedControl.point.y !== point.y) throw Error('stale_frame');
+      assertInputCurrent(live);
+      return live.markedControl.point;
+    } finally { frame = undefined; }
   }
   async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the
@@ -2773,8 +2783,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
     const discussionLink = op === 'capture-copy-link' && args.discussionLink === true;
     if (discussionLink && !['button', 'menuitem'].includes(f.markedControl?.match.role)) throw Error('stale_frame');
-    if (f.markedControl && ((!discussionLink && (op !== 'click' || Object.keys(args).length !== 3))
-      || !f.markedControl.point || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y)) throw Error('stale_frame');
+    if (f.markedControl) {
+      const scrollport = f.markedControl.match.role === 'scrollport';
+      const permitted = scrollport
+        ? op === 'scroll' && Object.keys(args).length === 4 && !Object.hasOwn(args, 'deltaX') && args.deltaY !== 0
+        : discussionLink || op === 'click' && Object.keys(args).length === 3;
+      if (!permitted || !f.markedControl.point || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y) throw Error('stale_frame');
+    }
     if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
@@ -3126,11 +3141,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           // Hover may replace a control in the same document. Keep the
           // normal link/navigation guard and consume this recheck before
           // pressing only the still-visible node at the same point.
-          try {
-            const live = await refreshMarkedControl(f, navigationStage, signal);
-            if (live.markedControl.point.x !== point.x || live.markedControl.point.y !== point.y) throw Error('stale_frame');
-            assertInputCurrent(live);
-          } finally { frame = undefined; }
+          await verifyMarkedControlAfterHover(f, point, navigationStage, signal);
         }
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
@@ -3147,6 +3158,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       navigationStage?.('input_mouse_move');
       await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
       assertInputCurrent(f);
+      // Hover can replace a scroll area or place another element over it.
+      // Repeat the same hit test before the single native vertical wheel.
+      if (f.markedControl) {
+        const { viewport } = await verifyMarkedControlAfterHover(f, point, navigationStage, signal);
+        // At the edge Chromium can direct the wheel to an ancestor. Limit
+        // the delta to the distance the marked scrollport can still consume.
+        if (args.deltaY < -viewport.top || args.deltaY > viewport.remaining) throw Error('stale_frame');
+      }
       navigationStage?.('input_mouse_wheel');
       await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaY: args.deltaY, deltaX: args.deltaX ?? 0 });
     } else if (op === 'capture-copy-link') {

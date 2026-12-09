@@ -7,14 +7,14 @@ export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:
 export function validVisualControlMatch(match) {
   const markerKeys = ['id', 'className', 'descendantClass'];
   if (!match || typeof match !== 'object' || Array.isArray(match)
-    || !['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox', 'rendered-item'].includes(match.role)
+    || !['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox', 'rendered-item', 'scrollport'].includes(match.role)
     || ![...markerKeys, 'labels'].some(key => Object.hasOwn(match, key))
     || !Object.keys(match).every(key => ['role', 'labels', 'requiredSelection', ...markerKeys].includes(key))) return false;
   if (!markerKeys.every(key => !Object.hasOwn(match, key)
     || typeof match[key] === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(match[key]))) return false;
-  // A roleless element needs both independent structural markers. It has no
-  // accessible label or selection state that the caller can use as evidence.
-  if (match.role === 'rendered-item') return Object.keys(match).length === 3
+  // Structural targets need both independent class markers. Their labels
+  // and descendants never supply a caller-controlled action or field value.
+  if (['rendered-item', 'scrollport'].includes(match.role)) return Object.keys(match).length === 3
     && Object.hasOwn(match, 'className') && Object.hasOwn(match, 'descendantClass');
   if (Object.hasOwn(match, 'labels') && (!Array.isArray(match.labels) || !match.labels.length || match.labels.length > 12
     || !match.labels.every(label => typeof label === 'string' && label.length <= 120 && label.trim()
@@ -314,6 +314,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (index !== null) return /^[1-9]\d{0,3}$/u.test(index) ? Number(index) : 0;
     return siblings.indexOf(cell) + 1;
   };
+  const hasVerticalOverflow = element => element.clientHeight > 0 && element.scrollHeight > element.clientHeight
+    && /^(?:auto|scroll|overlay)$/u.test(getComputedStyle(element).overflowY);
   const itemScrollport = element => {
     let styledPort;
     for (let parent = element.parentElement; parent; parent = parent.parentElement) {
@@ -326,6 +328,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     const root = document.scrollingElement;
     return root?.scrollHeight > root?.clientHeight ? root : styledPort ?? root;
+  };
+  const verticalViewport = element => {
+    const { scrollHeight, clientHeight, scrollTop } = element;
+    const top = Math.max(0, Math.round(scrollTop));
+    return { top, remaining: Math.max(0, scrollHeight - clientHeight - top), height: Math.min(innerHeight, clientHeight) };
   };
   const readGoogleRevisions = (offset, containsPrivateValue) => {
     const sidebarSelector = '.appsDocsRevisionsWizSidebarRevisionsSidebar[role="complementary"]';
@@ -790,8 +797,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // Narrow the candidates before the scan limit. Keep the same native
     // role, disabled state, privacy and hit-test checks as ordinary controls.
     const renderedMarker = controlMatch?.role === 'rendered-item';
+    const scrollMarker = controlMatch?.role === 'scrollport';
+    const structuralMarker = renderedMarker || scrollMarker;
     const descendantMarker = controlMatch?.descendantClass && `[class~="${controlMatch.descendantClass}"]`;
-    const markedSelector = controlMatch && (renderedMarker ? '' : `:is(${selector})`)
+    const markedSelector = controlMatch && (structuralMarker ? '' : `:is(${selector})`)
       + (controlMatch.id ? `[id="${controlMatch.id}"]` : '')
       + (controlMatch.className ? `[class~="${controlMatch.className}"]` : '')
       + (descendantMarker ? `:has(${descendantMarker})` : '');
@@ -894,6 +903,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (!semanticControls && controls.length >= 40) break;
       if (renderedMarker && (!(element instanceof HTMLElement || element instanceof SVGElement)
         || element.hasAttribute('role') || privateText(element))) continue;
+      if (scrollMarker && (!(element instanceof HTMLElement) || privateText(element)
+        || !hasVerticalOverflow(element))) continue;
       // Native checkbox/radio inputs are often 1px or clipped while their
       // associated label is the actual visible click target. Use that exact
       // HTML association, not a guessed parent or a site's CSS structure.
@@ -934,17 +945,19 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const hit = source.elementFromPoint(x - shiftX, y - shiftY);
       if (!hit || (hit !== point && !point.contains(hit))) { if (toggle) controlStats.occluded++; continue; }
       if (sourceFrame && document.elementFromPoint(x, y) !== sourceFrame) continue;
-      if (renderedMarker) {
-        // The point must belong to this visible item, not an embedded editor
-        // or a separate actionable descendant such as its own menu button.
-        // The worker repeats this rendering check on the same node after hover.
-        if (hit.closest(independentControl) || privateText(hit)) continue;
+      if (structuralMarker) {
+        // A click must hit the item itself. A wheel must hit this scrollport
+        // without entering a nested scrolling area or an embedded document.
+        // The worker checks the same node again after hover.
+        if (privateText(hit) || (renderedMarker && hit.closest(independentControl))) continue;
+        if (scrollMarker && (hit.closest('iframe,frame,embed,object')
+          || hit !== element && (hasVerticalOverflow(hit) || itemScrollport(hit) !== element))) continue;
         const markers = element.querySelectorAll(descendantMarker);
         if (markers.length > 1200) { scanLimited = true; break; }
         if (![...markers].some(marker => !hidden(marker) && !privateText(marker))) continue;
         if (++matchedControls > 1) break;
         matchedControlHandle = panelHandle(element);
-        controls.push({ role: 'rendered-item', label: '', x, y });
+        controls.push({ role: controlMatch.role, label: '', x, y, ...(scrollMarker && { viewport: verticalViewport(element) }) });
         continue;
       }
       // ARIA textboxes and plaintext-only editables are field values too.
@@ -1047,9 +1060,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       controls.push(control);
       if (standaloneBrowser && !protectedContent && role === 'select') selects.push([control, element]);
     }
-    if (renderedMarker) {
+    if (structuralMarker) {
       const unique = !scanLimited && matchedControls === 1;
-      // Geometry is useful only together with the private, one-click handle.
+      // Geometry is useful only together with the private, one-use handle.
       // Leave text, labels, markers and ambiguous points in the renderer.
       return respond({ title: '', text: '', controls: unique ? controls : [], nextOffset: null,
         scanLimited, nextControlsOffset: null, ...(unique ? { privateControlMatch: matchedControlHandle } : {}) });
@@ -1057,13 +1070,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let itemViewport;
     const [scrollport] = itemScrollports, [table] = rowTables;
     if (itemScrollports.size === 1 && scrollport?.clientHeight > 0) {
-      const { scrollHeight, clientHeight, scrollTop } = scrollport;
       // The document itself can be static while this list scrolls. A page of
       // matching controls also cannot tell the caller where the list ends.
       // Keep geometry independent of the label filter and its result offset.
-      const top = Math.max(0, Math.round(scrollTop));
-      itemViewport = { top, remaining: Math.max(0, scrollHeight - clientHeight - top),
-        height: Math.min(innerHeight, clientHeight) };
+      itemViewport = verticalViewport(scrollport);
       if (rowTables.size === 1 && table) {
         const count = table.getAttribute('aria-rowcount');
         if (/^(?:0|[1-9]\d{0,7})$/u.test(count ?? '')) itemViewport.rowCount = Number(count);
@@ -1214,6 +1224,7 @@ export function validateTextResult(v) {
         || typeof item.url !== 'string' || readableLinkUrl(item.url) !== item.url)) fail();
   }
   const semantic = Object.hasOwn(v, 'nextControlsOffset');
+  const geometry = value => Number.isInteger(value) && value >= 0 && value <= 99_999_999;
   // A verified page can also report the signed comparisons from its own
   // main-frame reader. Their enums still pass the independent shape below.
   if (Object.hasOwn(v, 'pageVerified') && (v.pageVerified !== true || !semantic
@@ -1225,7 +1236,6 @@ export function validateTextResult(v) {
     const viewport = v[key];
     const hasCount = key === 'rowViewport' && Object.hasOwn(viewport ?? {}, 'rowCount');
     const hasBusy = key === 'rowViewport' && Object.hasOwn(viewport ?? {}, 'busy');
-    const geometry = value => Number.isInteger(value) && value >= 0 && value <= 99_999_999;
     if (!semantic || v.credentialContentOmitted
       || !exact(viewport, ['top', 'remaining', 'height', ...(hasCount ? ['rowCount'] : []), ...(hasBusy ? ['busy'] : [])])
       || !geometry(viewport.top) || !geometry(viewport.remaining) || !geometry(viewport.height) || !viewport.height || viewport.height > v.height
@@ -1303,9 +1313,12 @@ export function validateTextResult(v) {
     const itemText = Object.hasOwn(c || {}, 'itemText'), itemTextLimited = Object.hasOwn(c || {}, 'itemTextLimited');
     const itemTop = Object.hasOwn(c || {}, 'itemTop');
     const focused = Object.hasOwn(c || {}, 'focused');
-    if (c?.role === 'rendered-item' && (!semantic || v.credentialContentOmitted || v.scanLimited || v.title !== '' || v.text !== ''
+    const scrollport = c?.role === 'scrollport';
+    if ((c?.role === 'rendered-item' || scrollport) && (!semantic || v.credentialContentOmitted || v.scanLimited || v.title !== '' || v.text !== ''
       || v.controls.length !== 1 || v.nextControlsOffset !== null || v.nextOffset !== null
-      || c.label !== '' || !exact(c, ['role', 'label', 'x', 'y']))) fail();
+      || c.label !== '' || !exact(c, ['role', 'label', 'x', 'y', ...(scrollport ? ['viewport'] : [])]))) fail();
+    if (scrollport && (!v.documentReference || v.pageUrl || !exact(c.viewport, ['top', 'remaining', 'height'])
+      || !Object.values(c.viewport).every(geometry) || c.viewport.height < 1 || c.viewport.height > v.height)) fail();
     if (focused && (!semantic || v.credentialContentOmitted || c.role !== 'textbox' || c.label !== '' || c.focused !== true)) fail();
     if (itemText !== listMode || itemText && !string(c.itemText, 1600)
       || itemTextLimited && (!itemText || c.itemTextLimited !== true)
@@ -1318,10 +1331,10 @@ export function validateTextResult(v) {
         || !string(cell.label, 120) || !cell.label || !string(cell.value, 120) || !cell.value))) fail();
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
     if (revisions && (!itemTop || typeof c?.selected !== 'boolean' || typeof c?.current !== 'boolean')) fail();
-    if (!exact(c, ['role', 'label', 'x', 'y', ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
+    if (!exact(c, ['role', 'label', 'x', 'y', ...(scrollport ? ['viewport'] : []), ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
       ...(hasRowIndex ? ['rowIndex'] : []), ...(hasCells ? ['cells'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
       ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...(revisions ? ['current'] : []), ...flags])
-      || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem', 'rendered-item'] : [])].includes(c.role)
+      || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem', 'rendered-item', 'scrollport'] : [])].includes(c.role)
       || !string(c.label, listMode ? 480 : 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y)
       || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
     for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean'

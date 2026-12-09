@@ -428,6 +428,7 @@ export const VISUAL_EMBEDDED_ITEM_ACTION_API = 'trelio.visual-embedded-item-acti
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_CONTROL_MATCH_API = 'trelio.visual-control-match/v1';
 export const VISUAL_RENDERED_CONTROL_MATCH_API = 'trelio.visual-rendered-control-match/v1';
+export const VISUAL_SCROLLPORT_MATCH_API = 'trelio.visual-scrollport-match/v1';
 export const VISUAL_SELECTED_CONTROL_MATCH_API = 'trelio.visual-selected-control-match/v1';
 export const VISUAL_EMBEDDED_TEXT_API = 'trelio.visual-embedded-text/v1';
 export const VISUAL_EXACT_PAGE_CONTROLS_API = 'trelio.visual-exact-page-controls/v1';

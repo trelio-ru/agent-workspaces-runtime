@@ -100,6 +100,131 @@ test('roleless structural matches take only bounded class markers and project on
   }
 });
 
+test('a marked scrollport projects only bounded vertical geometry on an exact document', () => {
+  const controlMatch = { role: 'scrollport', className: 'strip', descendantClass: 'thumbs' };
+  assert.equal(validVisualArguments('read-text', { controlMatch }), true);
+  for (const match of [{ role: 'scrollport', className: 'strip' }, { ...controlMatch, labels: ['title'] },
+    { ...controlMatch, className: 'strip iframe' }, { ...controlMatch, id: 'alternate' }]) {
+    assert.equal(validVisualArguments('read-text', { controlMatch: match }), false);
+  }
+  const control = { role: 'scrollport', label: '', x: 200, y: 100,
+    viewport: { top: 10, remaining: 1000, height: 100 } };
+  const frame = { ...sample(), title: '', text: '', controls: [control], nextControlsOffset: null,
+    documentReference: 'https://docs.example/presentation/d/slides_fixture/edit#slide=id.p1' };
+  assert.equal(validateTextResult(frame), frame);
+  for (const changes of [{ documentReference: undefined }, { pageUrl: frame.documentReference },
+    { controls: [{ ...control, viewport: { ...control.viewport, remaining: -1 } }] },
+    { controls: [{ ...control, viewport: { ...control.viewport, marker: 'private' } }] },
+    { controls: [{ ...control, label: 'private title' }] }, { controls: [control, control] }]) {
+    assert.throws(() => validateTextResult({ ...frame, ...changes }), /VISUAL_RESULT_INVALID/u);
+  }
+});
+
+test('native marked scrollport scrolls once and refuses a covered or replaced viewport',
+  { skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 140_000 }, async t => {
+    const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+    const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+    const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-marked-scrollport-')));
+    const keyFile = path.join(directory, 'leaf.key'), certFile = path.join(directory, 'leaf.pem');
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+    const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+    const testTlsSpki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+    const server = https.createServer({ key, cert }, (request, response) => {
+      const current = new URL(request.url, 'https://127.0.0.1');
+      const variant = current.searchParams.get('case');
+      response.setHeader('content-type', 'text/html');
+      const position = variant === 'cover' ? 350 : variant === 'replace' ? 650 : 20;
+      const enter = variant === 'cover' || variant === 'replace' ? ` onmouseenter="disturb(this,'${variant}')"` : '';
+      const contents = `<svg class="thumbs" width="160" height="1500" style="display:block">
+        <text x="4" y="18">PRIVATE_TEXT_IN_SCROLLPORT</text></svg>`;
+      const strip = `<div class="strip" onclick="record('clicked')" ${enter}
+        style="position:absolute;left:${position}px;top:24px;width:180px;height:210px;overflow-y:auto"
+        onscroll="record('wheel')">${contents}</div>`;
+      response.end(`<!doctype html><title>PRIVATE_TITLE</title>${strip}
+        ${variant === 'duplicate' ? strip.replace('left:20px', 'left:330px') : ''}
+        <p id="evidence"></p>
+        <script>
+          function record(value) { document.querySelector('#evidence').append(' ' + value); }
+          function disturb(port, variant) {
+            if (variant === 'replace') {
+              const next = port.cloneNode(true);
+              next.removeAttribute('onmouseenter');
+              port.replaceWith(next);
+            } else {
+              const cover = document.createElement('div'), rect = port.getBoundingClientRect();
+              Object.assign(cover.style, { position:'fixed', zIndex:10, left:rect.x+'px', top:rect.y+'px',
+                width:rect.width+'px', height:rect.height+'px', background:'white' });
+              document.body.append(cover);
+            }
+            record(variant);
+          }
+        </script>`);
+    });
+    let browser;
+    t.after(async () => {
+      await browser?.close().catch(() => browser.abort());
+      if (server.listening) {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+      }
+      await fs.rm(directory, { recursive: true, force: true });
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const origin = `https://127.0.0.1:${server.address().port}`;
+    const route = origin + '/presentation/d/stable_fixture_id/edit';
+    const reference = route + '#slide=id.p1';
+    browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+      store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+      origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+      referenceRoutes: [{ origin, prefix: '/presentation/d/', suffix: '/edit', selector: 'slide' }],
+      observationMode: 'text', semanticControls: true, presentation: 'hidden', testTlsSpki,
+      lease: { deadlineAt: Date.now() + 125_000 } });
+    const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
+    const observe = () => browser.call('read-text', { controlMatch: { role: 'scrollport', className: 'strip', descendantClass: 'thumbs' } });
+    const wheel = (frame, extra = {}) => {
+      const [{ x, y }] = frame.controls;
+      return browser.call('scroll', { frameId: frame.frameId, x, y, deltaY: 400, ...extra });
+    };
+    ready(await browser.call('navigate', { url: reference }));
+    const first = ready(await observe());
+    const [point] = first.controls;
+    assert.equal(first.documentReference, reference);
+    assert.deepEqual(point.viewport, { top: 0, remaining: 1290, height: 210 });
+    assert.doesNotMatch(JSON.stringify(first), /PRIVATE_|thumbs|privateControlMatch|pageUrl/u);
+    assert.equal((await browser.call('click', { frameId: first.frameId, x: point.x, y: point.y })).reason, 'stale_frame');
+    assert.equal((await wheel(first, { x: point.x + 1 })).reason, 'stale_frame');
+    assert.equal((await wheel(first, { deltaX: 2 })).reason, 'stale_frame');
+    assert.equal((await wheel(first, { deltaY: -10 })).reason, 'stale_frame');
+    const fresh = ready(await observe());
+    assert.equal(fresh.controls[0].viewport.top, 0);
+    ready(await wheel(fresh));
+    assert.equal((await wheel(fresh)).reason, 'stale_frame');
+    let after;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      after = ready(await observe());
+      if (after.controls[0].viewport.top > 0) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(after.documentReference, reference);
+    assert.equal(after.controls[0].viewport.top, 400);
+    assert.match(ready(await browser.call('read-text')).text, /wheel/u);
+    for (const variant of ['cover', 'replace']) {
+      ready(await browser.call('navigate', { url: route + '?case=' + variant + '#slide=id.p1' }));
+      const observed = ready(await observe());
+      assert.equal(observed.controls.length, 1);
+      assert.equal((await wheel(observed)).reason, 'stale_frame');
+      const evidence = ready(await browser.call('read-text')).text;
+      assert.match(evidence, new RegExp(variant, 'u'));
+      assert.doesNotMatch(evidence, /\b(?:wheel|clicked)\b/u);
+    }
+    ready(await browser.call('navigate', { url: route + '?case=duplicate#slide=id.p1' }));
+    assert.deepEqual(ready(await observe()).controls, []);
+    ready(await browser.call('navigate', { url: origin + '/unbound' }));
+    assert.equal((await observe()).reason, 'invalid_input');
+  });
+
 test('linked items accept only bounded rendered titles and safe URLs', () => {
   const url = 'https://search.example/results';
   const policy = { origin: 'https://search.example', paths: ['/results'], root: '#results',
