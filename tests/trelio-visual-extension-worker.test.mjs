@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
-import { visualAttachmentRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+import { visualAttachmentRouter, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
@@ -15,21 +15,21 @@ const startWorker = (config, context) => {
   // Each test preserves its own timers for native replies, leases and cleanup.
   let time = 0;
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, undefined, undefined, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} });`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, undefined, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} });`, context);
 };
 
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, pngCodec, svgWire, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
   const openTabs = new Set([1]);
   let windowCreated, windowRemoved, windowFocused, tabCreated, beforeRequest, beforeRedirect, headersReceived, detached, runtimeMessage, connections = 0, selectedTab = 1;
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
-  let navigateDocument;
+  let navigateDocument, copyNonce;
   const open = (type = nextType, message = 'Send the reviewed message?', extra = {}) => nativeEvent({ tabId: 1 }, 'Page.javascriptDialogOpening',
     { type, message, url: currentUrl, ...extra });
   let monotonicTime = 0;
@@ -46,6 +46,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     },
     chrome: {
       ...(drivePickerProbe ? { scripting: { executeScript: drivePickerProbe } } : {}),
+      ...(copiedLink ? { scripting: { async executeScript() { return [{ result: true }]; } } } : {}),
       ...(drivePickerProbe || pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
       ...(svgWire ? { offscreen: { createDocument: svgWire.open, closeDocument: svgWire.close } } : {}),
       runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } },
@@ -87,6 +88,11 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
             clicks++;
+            if (copyNonce) {
+              runtimeMessage({ kind: 'route_copied_link', nonce: copyNonce, ...copiedLink() },
+                { id: 'fixture', tab: { id: 1 }, frameId: 0, origin: new URL(currentUrl).origin });
+              return {};
+            }
             if (plainInput) return {};
             if (uploadChooser) {
               nativeEvent({ tabId: 1, ...(uploadChooser.outOfProcess ? { sessionId: 'foreign' } : {}) }, 'Page.fileChooserOpened',
@@ -159,6 +165,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
           if (message.kind.startsWith('protected-password-')) return protectedFormProbe?.(message.kind);
           if (message.kind === 'arm_link_click') await armLink?.();
+          if (message.kind === 'arm_link_copy') { copyNonce = message.nonce; return { ready: true }; }
+          if (message.kind === 'cancel_link_copy') { copyNonce = undefined; return {}; }
           if (message.kind === 'resolve_navigation_link') return resolveNavigationLink?.(message);
           if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
           const observation = message.kind === 'read_rendered_text' && await textObservation?.(message);
@@ -178,7 +186,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
     attachmentDownloads: Boolean(drivePickerProbe || pngCodec || svgWire),
-    assistantBrowserSecrets, referenceRoutes, fileUploads: !!uploadChooser, fileUploadPickerPaths,
+    assistantBrowserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
@@ -753,6 +761,37 @@ test('exact read binds the canonical main document before and after extraction w
   assert.equal(worker.navigation.filter(address => address === url).length, 1);
   assert.equal(worker.counts().clicks + worker.counts().keys, 0);
   assert.equal((await worker.dispatch('read-text')).verifiedDocumentUrl, undefined, 'ordinary observation remains compatible');
+});
+
+test('discussion copy rejects an echoed credential after leaving the protected document', async () => {
+  const origin = 'https://example.test';
+  const url = origin + '/document/d/fixture_comments_01/edit';
+  const privateValue = 'fixture_private_value';
+  let discussionId = 'Thread_123';
+  const point = { x: 25, y: 30 };
+  const worker = await dialogWorker({ assistantBrowserSecrets: true,
+    referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab' }],
+    textObservation: message => message.controlMatch ? { controls: [{ role: 'menuitem', label: 'Link to this comment', ...point }],
+      privateControlMatch: 'current-menu-item', nextControlsOffset: null } : undefined,
+    copiedLink: () => ({ url, discussionId }) });
+  const before = await worker.dispatch('read-text');
+  const handle = randomUUID();
+  assert.equal((await worker.dispatch('secret-browser-bind', { handle, targetUrl: origin + '/', expiry: Date.now() + 8000 })).state, 'bound');
+  assert.equal((await worker.dispatch('secret-browser-native', { handle, method: 'Runtime.evaluate', params: {
+    contextId: 9, returnByValue: true, expression: 'globalThis.__trelioSecretBrowserApply(' + JSON.stringify({ login: privateValue }) + ')',
+  } })).state, 'accepted');
+  assert.equal((await worker.dispatch('secret-browser-release', { handle, allowFollowingClick: true })).state, 'released');
+  assert.equal((await worker.dispatch('click', { frameId: before.frameId, ...point })).state, 'ready');
+  assert.equal((await worker.dispatch('navigate', { url })).state, 'ready');
+  const capture = async () => {
+    const observed = await worker.dispatch('read-text', { controlMatch: { role: 'menuitem', id: 'copy-discussion' } });
+    assert.equal(observed.documentReference, url);
+    return worker.dispatch('capture-copy-link', { frameId: observed.frameId, ...point, discussionLink: true });
+  };
+  assert.deepEqual(await capture(), { state: 'ready', url, discussionId });
+  discussionId = 'echo_' + privateValue;
+  assert.deepEqual(await capture(), { state: 'error', reason: 'navigation_blocked' });
+  assert.doesNotMatch(JSON.stringify(worker.sent), new RegExp(privateValue, 'u'));
 });
 
 test('only a signed same-origin child picker on the exact top editor can receive a staged file', async () => {

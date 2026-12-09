@@ -323,10 +323,12 @@ export function validateVisualCommandResult(value, operation, args) {
   if (value?.authenticationDiagnostic !== undefined
     && value.authenticationDiagnostic !== 'credential_form_visible' && operation !== 'screenshot') fail();
   if (value?.kind === COPIED_REFERENCE_KIND) {
-    if (operation !== 'capture-copy-link' || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'url'])
+    const discussion = args?.discussionLink === true;
+    if (operation !== 'capture-copy-link' || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'url', ...(discussion ? ['discussionId'] : [])])
       || value.state !== 'ready' || value.reason !== 'none' || !uuid.test(value.sessionId)
       || typeof value.url !== 'string' || value.url.length > 512 || !value.url.startsWith('https://')
-      || /[?#]/u.test(value.url) || readableLinkUrl(value.url) !== value.url) fail();
+      || /[?#]/u.test(value.url) || readableLinkUrl(value.url) !== value.url
+      || discussion && (typeof value.discussionId !== 'string' || !/^[A-Za-z0-9_-]{1,180}$/u.test(value.discussionId))) fail();
     return value;
   }
   if (value?.kind === UPLOAD_RECEIPT_KIND) {
@@ -504,7 +506,7 @@ fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
 // deliberately absent from the standalone browser's argument surface.
 fields['paste-table'] = ['frameId', 'html'];
-fields['capture-copy-link'] = fields.click;
+fields['capture-copy-link'] = [...fields.click, 'discussionLink'];
 fields['drive-revision-folder'] = ['frameId', 'step'];
 // This optional target remains private to signed text-mode click requests.
 // Reference, download and ordinary navigation never accept a labelled click.
@@ -524,7 +526,8 @@ fields['download-attachment'].push('pngThumbnail', 'svgThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
   && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
-    && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
+    && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
+    && (!Object.hasOwn(args, 'discussionLink') || args.discussionLink === true))
   && (operation !== 'paste-table' || uuid.test(args.frameId ?? '') && typeof args.html === 'string'
     && args.html.length > 0 && args.html.isWellFormed() && !args.html.includes('\0'))
   && (operation !== 'click' || !Object.hasOwn(args, 'expectedButtonLabel')

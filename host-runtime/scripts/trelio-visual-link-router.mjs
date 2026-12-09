@@ -36,9 +36,9 @@ export function visualLinkRouter() {
       if (typeof nonce !== 'string' || nonce.length !== 36) return;
       const listener = event => {
         if (event.source !== window || event.data?.nonce !== nonce || event.data.kind !== 'trelio_link_copied') return;
-        const url = event.data.url;
+        const { url, discussionId } = event.data;
         release();
-        void chrome.runtime.sendMessage({ kind: 'route_copied_link', nonce, url });
+        void chrome.runtime.sendMessage({ kind: 'route_copied_link', nonce, url, ...(discussionId !== undefined && { discussionId }) });
       };
       const release = () => {
         clearTimeout(timer);
@@ -154,31 +154,40 @@ export function visualAttachmentRouter(nonce, x, y, until) {
 /** Capture the value passed by the site's genuine Copy Link button. The
  * original browser clipboard is never read and the intercepted URL is not
  * written to it. Only a fixed function runs in the page for one click. */
-export function visualCopyLinkRouter(nonce, x, y, until) {
+export function visualCopyLinkRouter(nonce, x, y, until, discussionLink = false) {
   const clipboard = navigator.clipboard;
   const original = clipboard?.writeText;
   if (!clipboard || typeof original !== 'function' || Date.now() >= until) return false;
+  // Keep the native control in this realm. A trusted event at the same
+  // point can otherwise hit a replacement menu item during mouse input.
+  const target = discussionLink && document.elementFromPoint(x, y)?.closest('button,[role="button"],[role="menuitem"]');
+  if (discussionLink && !target) return false;
   const descriptor = Object.getOwnPropertyDescriptor(clipboard, 'writeText');
   if (descriptor && !descriptor.configurable && !descriptor.writable) return false;
   let armed = false, active = true, timer;
   function capture(value) {
     if (!active || !armed || Date.now() >= until) return Reflect.apply(original, this, [value]);
     disarm();
-    let url = '';
+    let url = '', discussionId;
     if (typeof value === 'string' && value.length <= 2048) try {
       const parsed = new URL(value);
       if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
-        // Sharing/tracking parameters never become a captured link. The
-        // worker independently projects only a signed file reference.
+        // The signed discussion recipe projects the one native root ID.
+        // Sharing keys, tracking parameters and anchors stay in this document.
+        if (discussionLink) {
+          const ids = parsed.searchParams.getAll('disco');
+          if (ids.length === 1 && /^[A-Za-z0-9_-]{1,180}$/u.test(ids[0])) discussionId = ids[0];
+        }
         parsed.search = ''; parsed.hash = '';
         url = parsed.href;
       }
     } catch { /* No ordinary link was provided by the click. */ }
-    window.postMessage({ kind: 'trelio_link_copied', nonce, url }, location.origin);
+    window.postMessage({ kind: 'trelio_link_copied', nonce, url, ...(discussionId !== undefined && { discussionId }) }, location.origin);
     return Promise.resolve();
   }
   function observe(event) {
-    if (event.isTrusted && Date.now() < until && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2) armed = true;
+    if (event.isTrusted && Date.now() < until && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2
+      && (!discussionLink || event.composedPath().includes(target))) armed = true;
   }
   function cancel(event) {
     if (event.source === window && event.data?.kind === 'trelio_link_copy_cancel' && event.data.nonce === nonce) disarm();

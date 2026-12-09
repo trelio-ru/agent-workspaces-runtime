@@ -9,7 +9,7 @@ import vm from 'node:vm';
 import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
-import { validVisualArguments } from '../host-runtime/scripts/trelio-visual-result.mjs';
+import { validVisualArguments, validateVisualCommandResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
 
@@ -40,6 +40,21 @@ test('exact document evidence has a closed HTTPS shape across the text-result bo
   assert.equal(validateTextResult({ ...sample(), verifiedDocumentUrl: url }).verifiedDocumentUrl, url);
   for (const invalid of [true, url + '#', url + '?', url + '?code=private', url.replace('https:', 'http:'), url.replace('documents.', 'user@documents.')]) {
     assert.throws(() => validateTextResult({ ...sample(), verifiedDocumentUrl: invalid }), /VISUAL_RESULT_INVALID/);
+  }
+});
+
+test('only an explicit signed copy request admits a bounded native discussion ID', () => {
+  const request = { frameId: sample().frameId, x: 10, y: 20, discussionLink: true };
+  const receipt = { kind: 'trelio.browser-copied-reference/v1', state: 'ready', reason: 'none',
+    sessionId: sample().sessionId, url: 'https://docs.google.com/document/d/fixture_document_01/edit', discussionId: 'Root_123-45' };
+  assert.equal(validVisualArguments('capture-copy-link', request), true);
+  assert.equal(validVisualArguments('capture-copy-link', { ...request, discussionLink: false }), false);
+  assert.equal(validVisualArguments('click', request), false);
+  assert.equal(validateVisualCommandResult(receipt, 'capture-copy-link', request), receipt);
+  assert.throws(() => validateVisualCommandResult(receipt, 'capture-copy-link', {}), /VISUAL_RESULT_INVALID/u);
+  for (const patch of [{ discussionId: undefined }, { discussionId: 'bad/path' },
+    { url: receipt.url + '?disco=Root_123-45' }, { resourceKey: 'private' }]) {
+    assert.throws(() => validateVisualCommandResult({ ...receipt, ...patch }, 'capture-copy-link', request), /VISUAL_RESULT_INVALID/u);
   }
 });
 
@@ -366,7 +381,7 @@ test('a selected control requires an exact page and bounded public markers', () 
 });
 
 test('native exact page controls and field checks refuse stale routes and protected forms', {
-  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 120_000,
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 155_000,
 }, async t => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
@@ -395,6 +410,18 @@ test('native exact page controls and field checks refuse stale routes and protec
       const credential = request.url === '/otp' ? 'autocomplete="one-time-code"' : 'type="password"';
       response.end(`<!doctype html><label>Record title<input value="PRIVATE_RECORD_VALUE"></label>
         <input ${credential} value="PRIVATE_CREDENTIAL_VALUE">`);
+      return;
+    }
+    if (request.url === '/document/d/fixture_comments_01/edit') {
+      response.end(`<!doctype html><title>Comments</title>
+        <button role="menuitem" id="copy-discussion" onclick="copy(this)">Link to this comment</button>
+        <button role="menuitem" id="other-discussion" onclick="copy(this, '/document/d/fixture_comments_02/edit')">Foreign comment link</button>
+        <button role="menuitem" id="ambiguous-discussion" onclick="copy(this, location.pathname, '&disco=SECOND')">Ambiguous comment link</button>
+        <output></output>
+        <script>function copy(button, path = location.pathname, extra = '') {
+          document.querySelector('output').textContent = button.id;
+          navigator.clipboard.writeText(location.origin + path + '?disco=Root_123-45&resourcekey=PRIVATE_KEY' + extra + '#private');
+        }</script>`);
       return;
     }
     if (request.url === '/selection') {
@@ -439,9 +466,10 @@ test('native exact page controls and field checks refuse stale routes and protec
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
     origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
     observationMode: 'text', semanticControls: true, fieldCheckPolicy: { origins: [origin], labels: ['Record title'] },
-    // Include the native pacing slots for the same-page save and both
-    // credential-form navigations before running the original row scenario.
-    testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 105_000 } });
+    referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab' }], captureCopyLink: true,
+    // Include the native pacing slots for credential forms, exact row
+    // actions and all three signed copy attempts.
+    testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 140_000 } });
   assert.equal((await browser.call('navigate', { url: firstUrl })).state, 'ready');
   assert.equal((await browser.call('read-text', { expectedPageUrl: firstUrl.replace('q=', 'token=') })).reason, 'invalid_input');
   const rows = await browser.call('read-text', { expectedPageUrl: firstUrl, controlView: 'rows' });
@@ -523,6 +551,25 @@ test('native exact page controls and field checks refuse stale routes and protec
   const observedHover = await browser.call('read-text', { expectedPageUrl: selectionUrl });
   assert.match(observedHover.text, /Hover changed selection/u);
   assert.doesNotMatch(observedHover.text, /Unexpected click/u);
+
+  const commentFile = origin + '/document/d/fixture_comments_01/edit';
+  assert.equal((await browser.call('navigate', { url: commentFile })).state, 'ready');
+  const capture = async (id, discussionLink = true) => {
+    const observed = await browser.call('read-text', id
+      ? { controlMatch: { role: 'menuitem', id } } : { controlQuery: 'Link to this comment' });
+    assert.equal(observed.state, 'ready', observed.reason);
+    assert.equal(observed.controls.length, 1);
+    const [{ x, y }] = observed.controls;
+    return browser.call('capture-copy-link', { frameId: observed.frameId, x, y, ...(discussionLink && { discussionLink }) });
+  };
+  assert.equal((await capture(undefined)).reason, 'stale_frame', 'an unmarked menu item cannot copy a discussion ID');
+  const discussion = await capture('copy-discussion');
+  assert.equal(discussion.state, 'ready', discussion.reason);
+  assert.equal(discussion.discussionId, 'Root_123-45');
+  assert.equal(discussion.url, commentFile);
+  assert.doesNotMatch(JSON.stringify(discussion), /PRIVATE_KEY|#private|disco=/u);
+  assert.equal((await capture('other-discussion')).reason, 'navigation_blocked');
+  assert.equal((await capture('ambiguous-discussion')).reason, 'navigation_blocked');
 });
 
 test('native public list follows committed redirects and preserves result order below the fold', {

@@ -1605,9 +1605,10 @@ export class ExtensionVisualBrowser {
           pngThumbnail, svgThumbnail, resizePng });
       }
       if (operation === 'capture-copy-link') {
-        if (Object.keys(value).sort().join() !== 'state,url') throw fault('invalid_input');
+        const discussion = args.discussionLink === true;
+        if (Object.keys(value).sort().join() !== (discussion ? 'discussionId,state,url' : 'state,url')) throw fault('invalid_input');
         return validateVisualCommandResult({ kind: COPIED_REFERENCE_KIND, state: 'ready', reason: 'none',
-          sessionId: this.sessionId, url: value.url }, operation, args);
+          sessionId: this.sessionId, url: value.url, ...(discussion && { discussionId: value.discussionId }) }, operation, args);
       }
       if (uploadWithReceipt) {
         // A pre-existing browser dialog may yield a ready observation even

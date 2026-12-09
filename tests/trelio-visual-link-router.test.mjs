@@ -13,9 +13,10 @@ test('one trusted Copy Link click returns only the URL path and restores normal 
   const native = async value => { writes.push(value); };
   const clipboard = Object.create({ writeText: native });
   const nonce = '00000000-0000-4000-8000-000000000001';
-  const arm = () => vm.runInNewContext(`(${visualCopyLinkRouter.toString()})(nonce, 10, 20, Date.now() + 1000)`,
-    { navigator: { clipboard }, window, nonce, location: { origin: 'https://files.test' }, URL, Date, setTimeout, clearTimeout });
-  const click = patch => listeners.get('click')({ isTrusted: true, clientX: 10, clientY: 20, ...patch });
+  const target = {}, document = { elementFromPoint: () => ({ closest: () => target }) };
+  const arm = (discussionLink = false) => vm.runInNewContext(`(${visualCopyLinkRouter.toString()})(nonce, 10, 20, Date.now() + 1000, discussionLink)`,
+    { navigator: { clipboard }, window, document, nonce, discussionLink, location: { origin: 'https://files.test' }, URL, Date, setTimeout, clearTimeout });
+  const click = patch => listeners.get('click')({ isTrusted: true, clientX: 10, clientY: 20, composedPath: () => [target], ...patch });
   assert.equal(arm(), true);
   click({ isTrusted: false });
   await clipboard.writeText('ordinary before click');
@@ -24,11 +25,12 @@ test('one trusted Copy Link click returns only the URL path and restores normal 
   assert.equal(messages.length, 0);
   const armedWrite = clipboard.writeText;
   click({});
-  await clipboard.writeText('https://files.test/path?tracking=private#private');
+  await clipboard.writeText('https://files.test/path?tracking=private&disco=legacy_hidden#private');
   assert.equal(messages.length, 1);
   assert.equal(messages[0].kind, 'trelio_link_copied');
   assert.equal(messages[0].nonce, nonce);
   assert.equal(messages[0].url, 'https://files.test/path');
+  assert.equal(messages[0].discussionId, undefined);
   assert.equal(clipboard.writeText, native);
   await armedWrite('cached copy after consumption');
   assert.deepEqual(writes, ['ordinary before click', 'ordinary outside target', 'cached copy after consumption']);
@@ -36,6 +38,25 @@ test('one trusted Copy Link click returns only the URL path and restores normal 
   listeners.get('message')({ source: window, data: { kind: 'trelio_link_copy_cancel', nonce } });
   assert.equal(clipboard.writeText, native);
   assert.equal(listeners.size, 0);
+
+  assert.equal(arm(true), true);
+  click({ composedPath: () => [{}] });
+  await clipboard.writeText('ordinary copy by a replacement node');
+  assert.equal(messages.length, 1, 'a replacement at the same point does not produce a receipt');
+  listeners.get('message')({ source: window, data: { kind: 'trelio_link_copy_cancel', nonce } });
+  for (const [query, expected] of [
+    ['tracking=private&disco=Thread_1-2', 'Thread_1-2'],
+    ['disco=Thread_1-2&disco=Thread_1-2', undefined],
+    ['disco=not%20an%20id', undefined],
+    ['tracking=private', undefined],
+  ]) {
+    assert.equal(arm(true), true);
+    click({});
+    await clipboard.writeText('https://files.test/path?' + query + '#private');
+    assert.equal(messages.at(-1).url, 'https://files.test/path');
+    assert.equal(messages.at(-1).discussionId, expected);
+    assert.equal(clipboard.writeText, native);
+  }
 });
 
 for (const fixtureOnly of [false, true]) test(`audio arm diagnostics cannot replace a page method or authorize input (fixture=${fixtureOnly})`, () => {

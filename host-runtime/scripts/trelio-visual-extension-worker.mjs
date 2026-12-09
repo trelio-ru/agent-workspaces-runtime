@@ -595,7 +595,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // credential or non-file path crosses the worker's signed policy.
       const url = typeof message.url === 'string' && message.url.length <= 512 && allowed(message.url)
         ? documentReference(message.url) : undefined;
-      pendingCopyLink.resolve({ url });
+      if (pendingCopyLink.discussionDocument) {
+        const { discussionId } = message;
+        // A discussion ID is scoped to the file whose menu was clicked.
+        // Even another otherwise admitted editor file is a different target.
+        if (url !== pendingCopyLink.discussionDocument || typeof discussionId !== 'string'
+          || !/^[A-Za-z0-9_-]{1,180}$/u.test(discussionId)) {
+          pendingCopyLink.resolve({});
+          return;
+        }
+        // The lifetime mask also covers credentials echoed by the site
+        // after leaving the original protected document.
+        const privateValues = [...(secretDocumentMasks.get(sender.tab.id)?.values ?? [])];
+        pendingCopyLink.resolve(privateValues.some(value => url.includes(value) || discussionId.includes(value))
+          ? {} : { url, discussionId });
+      } else pendingCopyLink.resolve({ url });
       return;
     }
     if (message?.kind === 'route_attachment_open' && pendingFileLink?.tabId === sender.tab.id && pendingFileLink.nonce === message.nonce) {
@@ -2757,8 +2771,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('input_frame');
     let f = frame, point = args;
     if (!f || f.passwordPoint || f.frameId !== args.frameId || Date.now() - f.at > 60_000) throw Error('stale_frame');
-    if (f.markedControl && (op !== 'click' || Object.keys(args).length !== 3 || !f.markedControl.point
-      || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y)) throw Error('stale_frame');
+    const discussionLink = op === 'capture-copy-link' && args.discussionLink === true;
+    if (discussionLink && !['button', 'menuitem'].includes(f.markedControl?.match.role)) throw Error('stale_frame');
+    if (f.markedControl && ((!discussionLink && (op !== 'click' || Object.keys(args).length !== 3))
+      || !f.markedControl.point || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y)) throw Error('stale_frame');
     if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
@@ -3135,10 +3151,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaY: args.deltaY, deltaX: args.deltaX ?? 0 });
     } else if (op === 'capture-copy-link') {
       if (!config.captureCopyLink || !armCopyLink || f.credentialContentOmitted) throw Error('invalid_input');
-      const sourceOrigin = new URL(tab.url).origin;
+      const source = new URL(tab.url);
+      const sourceOrigin = source.origin;
       // Following ordinary web links can take a signed session outside the
       // provider. The temporary MAIN-world adapter belongs only to its origins.
       if (!config.origins.includes(sourceOrigin)) throw Error('navigation_blocked');
+      const discussionDocument = discussionLink ? documentReference(sourceOrigin + source.pathname) : undefined;
+      if (discussionLink && !discussionDocument) throw Error('navigation_blocked');
       const currentTop = async () => {
         const current = (await command(f.tabId, 'Page.getFrameTree')).frameTree.frame;
         if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
@@ -3149,17 +3168,25 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const until = Math.min(config.deadlineAt, Date.now() + 3500);
       let timer;
       const copied = new Promise(resolve => {
-        pendingCopyLink = { nonce, tabId: f.tabId, origin: sourceOrigin, generation: f.generation, resolve, dispatched: false };
+        pendingCopyLink = { nonce, tabId: f.tabId, origin: sourceOrigin, generation: f.generation, resolve, dispatched: false, discussionDocument };
         timer = setTimeout(resolve, Math.max(0, until - Date.now()));
       });
       try {
         const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_link_copy', nonce, until }, { frameId: 0 });
         if (!ack?.ready) throw Error('clipboard_empty');
         const [armed] = await chrome.scripting.executeScript({ target: { tabId: f.tabId, frameIds: [0] },
-          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until] });
+          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until, discussionLink] });
         if (armed?.result !== true) throw Error('clipboard_empty');
-        signal?.throwIfAborted();
         await currentTop();
+        if (discussionLink) {
+          // Arming is asynchronous. A replaced menu item must not inherit
+          // this copy, even if its label and position were reused.
+          try {
+            const live = await refreshMarkedControl(f, navigationStage, signal);
+            if (live.markedControl.point.x !== point.x || live.markedControl.point.y !== point.y) throw Error('stale_frame');
+          } finally { frame = undefined; }
+        }
+        signal?.throwIfAborted();
         assertInputCurrent(f);
         if (Date.now() >= until) throw Error('clipboard_empty');
         requestPacing.recordDispatch();
@@ -3171,7 +3198,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         await currentTop();
         if (!reply) throw Error('clipboard_empty');
         if (!reply.url) throw Error('navigation_blocked');
-        return { state: 'ready', url: reply.url };
+        return { state: 'ready', ...reply };
       } finally {
         clearTimeout(timer);
         pendingCopyLink = undefined;
