@@ -2,6 +2,7 @@ import path from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { readCodexTranscript, parseCodexMcpOutput } from "./trelio-instruction-reuse.mjs";
 import { CODEX_RUNTIME_LOCAL_NAMESPACE, CODEX_RUNTIME_REMOTE_NAMESPACE } from "./trelio-codex-routing.mjs";
+import { MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -32,6 +33,9 @@ export const recoverSelectedContinuation = ({ method, original, result, input })
     || input.schemaVersion !== 1 || envelope.route !== input.route || !record(envelope.parameters)) return null;
   const { arguments: seed, ...route } = envelope.parameters;
   const { arguments: supplied, ...requested } = input.parameters;
+  // The result cursor belongs to the local delivery layer. Match the rest
+  // of the route and recover the same original native input before reading.
+  if (input.route !== "workspace" && MCP_RESULT_PAGE_TOOLS.has(method)) delete requested.responsePage;
   if (!record(seed) || !record(supplied) || canonical(route) !== canonical(requested)) return null;
   const authored = clean(original);
   if (authored.companySlug !== undefined && (typeof authored.companySlug !== "string"

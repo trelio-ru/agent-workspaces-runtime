@@ -5226,6 +5226,40 @@ test("server-selected private task operations reuse the exact local native trans
   }
 });
 
+test("local MCP pages an oversized decoded read and rechecks the exact provider request", async () => {
+  const transcript = "\\".repeat(2_000_000);
+  const payload = { source: { contentText: transcript, sizeBytes: 2_000_000 } };
+  const parameters = { companySlug: "protected-company", operation: "native_read", nativeTool: "get_meeting_source",
+    arguments: { meetingId: "11111111-1111-4111-8111-111111111111", sourceId: "22222222-2222-4222-8222-222222222222" } };
+  let reads = 0;
+  const call = (route, responsePage) => handleToolCall("https://trelio.example", "continue_trelio_local_action",
+    { schemaVersion: 1, route, parameters: { ...parameters, ...(responsePage ? { responsePage } : {}) } }, {
+      textCompatibility: true,
+      localContextOperation: async (_origin, input) => {
+        assert.deepEqual(input, parameters);
+        reads++;
+        // TextContent is serialized again by the JSON-RPC envelope.
+        return payload;
+      },
+      localActionOperation: async (_origin, input) => {
+        const { operation: _op, ...expected } = parameters;
+        assert.deepEqual(input, expected);
+        reads++;
+        return { structuredContent: payload, content: [{ type: "text", text: JSON.stringify(payload) }] };
+      },
+    });
+  for (const route of ["context", "action"]) {
+    const first = await call(route);
+    assert.equal(first.structuredContent.responseKind, "mcp_read_page");
+    const second = await call(route, first.structuredContent.nextPage);
+    assert.equal(second.structuredContent.offset, Number(first.structuredContent.nextPage.split(".")[1]));
+    assert.equal(first.structuredContent.text + second.structuredContent.text,
+      JSON.stringify(payload).slice(0, Number(second.structuredContent.nextPage.split(".")[1])));
+    assert.ok(Buffer.byteLength(JSON.stringify(second)) < 64 * 1024);
+  }
+  assert.equal(reads, 4);
+});
+
 test("human search preparation keeps its original query and exact poll through the real MCP dispatcher", async () => {
   const { createCompanySearchOperations } = await import("../host-runtime/scripts/trelio-workspace-finish-progress.mjs");
   let release, launches = 0;

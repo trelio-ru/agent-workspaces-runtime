@@ -8,8 +8,124 @@ const AGENT_SKILL_CAPTCHA_INSTRUCTIONS = [
     "If approval is declined or unavailable, use ordinary manual handoff in the original surface. Discard the browser approval if its context changes or cannot be verified. Independent browser or tool permissions still apply. If the outcome is unknown, use read-back in the original surface before any further action; never replay or switch providers automatically.",
 ].join(" ");
 const AGENT_SKILL_BROWSER_INPUT_INSTRUCTIONS = "Browser skills with type-text: read authorized work text from the source window. Focus the destination field in the selected skill and account. Within the skill's input limit, pass the entire text, preserving line breaks, in one type-text call with the fresh frameId and the declared text parameter. Use protected input for passwords, codes and other secrets. Verify the inserted text before a separately authorized send or save.";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 export const MCP_RESPONSE_PROJECTION_VERSION = 4;
+// Remote host reads at most 4 MiB including the JSON-RPC envelope and
+// framing. Keep space for that framing and measure the *serialized* result
+// after delivery selection, including escaped and duplicated text.
+export const MCP_READ_RESULT_MAX_BYTES = 4 * 1024 * 1024 - 16 * 1024;
+export const MCP_REGISTRY_ROW_PAGE_BYTES = 256 * 1024;
+const MCP_READ_PAGE_MAX_CHARACTERS = 4096;
+export const MCP_READ_PAGE_CURSOR_PATTERN = /^([0-9a-f]{64})\.([1-9][0-9]{0,9})$/u;
+export const MCP_RESULT_PAGE_TOOLS = new Set([
+    "fetch", "get_registry", "get_contact", "get_knowledge_base_page", "get_regular_work",
+    "get_meeting", "get_meeting_source", "get_task_activity", "get_task_sections",
+    "get_workspace", "get_agent_workspace", "get_agent_workspace_by_scope",
+    "get_project_meta", "get_task_create_meta", "get_agent_instructions",
+    "list_recent_activity", "list_company_activity", "list_project_objects",
+    "list_projects", "list_project_tasks", "list_my_tasks", "list_notifications",
+    "list_contacts", "list_regular_work", "list_agent_workspace_revisions", "list_registries",
+    "list_workspaces", "get_agent_workspace_file", "read_workspace_revision_file", "download_attachment",
+]);
+const serializedBytes = (json) => Buffer.byteLength(json, "utf8");
+/** A continuation is a new ordinary read. This layer sees only its already
+ * authorized result and never caches payloads, dispatches tools or grants
+ * access. The revision covers the entire projected result, so reordered or
+ * changed content cannot be joined to an older page. */
+export const boundMcpReadResult = (toolName, result, rawCursor, options = {}) => {
+    const envelope = record(result);
+    if (!envelope || envelope.isError === true)
+        return result;
+    const encoded = JSON.stringify(result);
+    if (rawCursor === undefined && serializedBytes(encoded) <= MCP_READ_RESULT_MAX_BYTES)
+        return result;
+    const failure = (code, message) => ({ isError: true,
+        structuredContent: { code, retryable: false }, content: [{ type: "text", text: message }] });
+    // Only a reviewed data read can be replayed by the caller. Never transform
+    // hidden App state, resource blocks, action grants or independent media.
+    const pageable = options.pageable !== false && MCP_RESULT_PAGE_TOOLS.has(toolName)
+        && !own(envelope, "_meta") && Array.isArray(envelope.content)
+        && envelope.content.every(block => record(block)?.type === "text" && !own(record(block), "_meta"));
+    if (!pageable)
+        return failure("MCP_READ_RESULT_TOO_LARGE", "This read exceeds the MCP delivery limit. Request a smaller page or select only the required fields.");
+    // Prefer one canonical payload. Verified transport summaries and exact
+    // duplicate TextContent may be recreated by the caller after assembly.
+    const content = envelope.content;
+    const structured = record(envelope.structuredContent);
+    let contentsOnly = structured;
+    if (content.length === 1 && typeof content[0]?.text === "string") {
+        try {
+            const text = JSON.parse(content[0].text);
+            if (!structured)
+                contentsOnly = text;
+            else if (!equal(text, structured) && !["trelio-structured-content-summary", "trelio-local-structured-content-summary"]
+                .includes(String(record(text)?.kind)))
+                contentsOnly = envelope;
+        }
+        catch {
+            contentsOnly = envelope;
+        }
+    }
+    else {
+        contentsOnly = envelope;
+    }
+    const body = JSON.stringify(contentsOnly ?? envelope);
+    const hash = options.localKey ? createHmac("sha256", options.localKey) : createHash("sha256");
+    const revision = hash.update(toolName).update("\0").update(body).digest("hex");
+    const cursor = typeof rawCursor === "string" ? MCP_READ_PAGE_CURSOR_PATTERN.exec(rawCursor) : null;
+    const offset = cursor ? Number(cursor[2]) : 0;
+    if (rawCursor !== undefined && (cursor?.[1] !== revision || offset >= body.length
+        || /[\udc00-\udfff]/u.test(body[offset] ?? ""))) {
+        return failure("MCP_READ_PAGE_CHANGED", "The read changed or its cursor is invalid. Repeat the original read without responsePage.");
+    }
+    const start = offset;
+    let end = Math.min(start + MCP_READ_PAGE_MAX_CHARACTERS, body.length);
+    // Offsets are UTF-16 indices in the serialized text. A split is never
+    // allowed between the two code units of a supplementary character.
+    if (/[\udc00-\udfff]/u.test(body[end] ?? ""))
+        end--;
+    const resultPage = {
+        schemaVersion: 1,
+        responseKind: "mcp_read_page",
+        tool: toolName,
+        encoding: "json-text",
+        revision,
+        offset: start,
+        totalCharacters: body.length,
+        text: body.slice(start, end),
+        nextPage: end === body.length ? null : `${revision}.${end}`,
+        instruction: options.localKey
+            ? "Repeat the same local read, keeping its arguments. Copy nextPage into the local continuation parameters.responsePage. Join text in order and parse JSON after the last page."
+            : "Repeat the same tool with the same arguments and put nextPage in responsePage. Join text in order and parse JSON after the last page.",
+    };
+    return { structuredContent: resultPage, content: [{ type: "text", text: JSON.stringify(resultPage) }] };
+};
+/** Prefer complete rows and the ordinary row-offset API. If even the first
+ * row exceeds the soft target, retain it verbatim for the exact response
+ * continuation; silently dropping cells or advancing past it would be loss. */
+export const boundMcpRegistryRows = (payload) => {
+    const page = record(payload.page);
+    const rows = payload.rows;
+    if (!page || typeof page.offset !== "number" || typeof page.total !== "number" || !Array.isArray(rows))
+        return payload;
+    let bytes = 2;
+    let count = 0;
+    for (const row of rows) {
+        const rowBytes = serializedBytes(JSON.stringify(row)) + 1;
+        if (count > 0 && bytes + rowBytes > MCP_REGISTRY_ROW_PAGE_BYTES)
+            break;
+        bytes += rowBytes;
+        count++;
+    }
+    if (count === rows.length)
+        return payload;
+    return {
+        ...payload,
+        rows: rows.slice(0, count),
+        page: { ...page, limit: count, requestedLimit: page.requestedLimit ?? page.limit,
+            nextOffset: page.offset + count, limitedByBytes: true },
+    };
+};
 /**
  * Compatibility for a host which forwards only TextContent to its model.
  * Apply AFTER semantic projection/local hydration. Only structuredContent is
@@ -1717,6 +1833,18 @@ const withSkillRuntimeOnboarding = (payload) => {
 };
 /** Preserve the existing explicit full mode and every unclassified response. */
 export const projectMcpAgentPayload = (toolName, value, rawArguments = {}) => {
+    const object = record(value);
+    if (object && (toolName === "get_registry" || toolName === "fetch")) {
+        const document = record(object.document);
+        const registry = record(document?.payload);
+        if (document && registry && document.type === "registry") {
+            const bounded = projectMcpAgentPayloadBase("get_registry", boundMcpRegistryRows(registry), rawArguments);
+            if (bounded !== registry)
+                value = { ...object, document: { ...document, payload: bounded } };
+        }
+        else if (toolName === "get_registry")
+            value = boundMcpRegistryRows(object);
+    }
     const skillPayload = toolName === "get_agent_skill" ? record(value) : null;
     const projected = projectMcpAgentPayloadBase(toolName, skillPayload ? withSkillRuntimeOnboarding(skillPayload) : value, rawArguments);
     const payload = record(projected);

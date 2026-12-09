@@ -17,6 +17,7 @@ import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-s
  */
 import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmMultiToolBrowser, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
 import crypto from "node:crypto";
+import { boundMcpReadResult, MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { cleanNativeRuntimeToolArguments, prepareCodexMcpToolArguments, prepareNativeRuntimeToolArguments } from "./trelio-runtime-session.mjs";
 import { recoverSelectedContinuation, validateLocalContinuationArguments } from "./trelio-local-continuation.mjs";
@@ -203,6 +204,9 @@ const remoteMcpHttpStatuses = new WeakMap();
 const remoteMcpOAuthChallenges = new WeakMap();
 const REMOTE_MCP_CREDENTIAL_SCHEMA_VERSION = 1;
 const MAX_REMOTE_RESPONSE_BYTES = 4 * 1024 * 1024;
+// Local cursor revisions are opaque per-process commitments. Never send a
+// digest of decrypted content to the backend or put it into persisted state.
+const localMcpReadPageKey = crypto.randomBytes(32);
 const MAX_REMOTE_TOOL_COUNT = 64;
 const MAX_CREDENTIAL_BYTES = 16 * 1024;
 const REMOTE_MCP_CONTEXT_OPERATIONS = {
@@ -6694,7 +6698,7 @@ const handleToolCallWithoutSkillHints = async (
   } = {},
 ) => {
   throwIfAborted(signal);
-  const runLocalContextRoute = async (routeArguments, operationId) => {
+  const runLocalContextRoute = async (routeArguments, operationId, responsePage) => {
     // A poll changes only waiting. Completed values retain the same semantic
     // projection, selection refs and exact fetch continuation as a direct read.
     const readArguments = routeArguments.operation === "search_poll"
@@ -6718,22 +6722,23 @@ const handleToolCallWithoutSkillHints = async (
       provider: providerResult?.provider,
     });
     const result = buildTextResult(providerResult);
-    const nativeTool = readArguments?.operation === "native_read"
-      ? routeArguments.nativeTool : routeArguments?.operation === "get_task" ? "get_task" : "";
-    return compactLocalNativeMcpResult(
+    const nativeTool = readArguments.operation === "native_read" ? routeArguments.nativeTool : readArguments.operation;
+    const compact = compactLocalNativeMcpResult(
       nativeTool,
       result,
       routeArguments?.arguments ?? routeArguments,
       textCompatibility,
     );
+    const delivered = deliverLocalMcpResult(compact, textCompatibility, nativeTool);
+    return boundMcpReadResult(nativeTool, delivered, responsePage, { localKey: localMcpReadPageKey });
   };
-  const runLocalNativeActionRoute = async (routeArguments) => {
+  const runLocalNativeActionRoute = async (routeArguments, responsePage) => {
     // Unlike the read/search helpers this continuation must preserve the
     // native CallToolResult envelope, including isError, structuredContent
     // and MCP App metadata. The local handler hydrates only protected values.
     // The legacy action route also carries proposal-context reads; their
     // provider must reach the hook even though the native envelope omits it.
-    return compactLocalNativeMcpResult(
+    const result = compactLocalNativeMcpResult(
       routeArguments?.nativeTool,
       await localActionOperation(origin, routeArguments, {
         signal,
@@ -6749,6 +6754,12 @@ const handleToolCallWithoutSkillHints = async (
       routeArguments?.arguments,
       textCompatibility,
     );
+    // This dispatcher also handles mutations. Only the exact reviewed reads
+    // can return a continuation, never an action receipt or proposal App.
+    return MCP_RESULT_PAGE_TOOLS.has(routeArguments?.nativeTool)
+      ? boundMcpReadResult(routeArguments.nativeTool,
+        deliverLocalMcpResult(result, textCompatibility, routeArguments.nativeTool), responsePage, { localKey: localMcpReadPageKey })
+      : result;
   };
   const runLocalProposalContextRoute = async (routeArguments) => {
     const result = await proposalOperation(
@@ -6824,7 +6835,7 @@ const handleToolCallWithoutSkillHints = async (
         nativeTool: parameters.nativeTool,
         operation: parameters.operation,
         arguments: nativeArguments,
-      }, parameters.searchOperationId);
+      }, parameters.searchOperationId, parameters.responsePage);
     }
     if (rawArguments.route === "action" || nativeInstructionRead) {
       return runLocalNativeActionRoute({
@@ -6839,7 +6850,7 @@ const handleToolCallWithoutSkillHints = async (
         ...(parameters.localFilePath !== undefined
           ? { localFilePath: parameters.localFilePath }
           : {}),
-      });
+      }, parameters.responsePage);
     }
     if (rawArguments.route === "proposal_context") {
       const proposalKindByNativeTool = new Map([
