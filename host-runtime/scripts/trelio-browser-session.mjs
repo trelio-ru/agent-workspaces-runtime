@@ -346,12 +346,24 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   if (![profileDirectory, lockPath].every(value => typeof value === 'string' && path.isAbsolute(value))) {
     fail('BROWSER_SESSION_STATE_INVALID', 'The persistent profile is invalid.');
   }
-  const { prepareVisualPrivateDirectory } = await import('./trelio-visual-bootstrap.mjs');
+  const { prepareVisualPrivateDirectory, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } = await import('./trelio-visual-bootstrap.mjs');
   const { readPrivateJsonFile, writePrivateJsonFile } = await import('./trelio-workspace.mjs');
   const { snapshotVisualProfile, restoreVisualProfile } = await import('./trelio-visual-profile.mjs');
   const root = path.join(path.dirname(profileDirectory), 'parallel-profiles', createHash('sha256').update(profileDirectory).digest('hex'));
   await prepareVisualPrivateDirectory(root);
-  const own = path.join(root, 'sessions', owner), profile = path.join(own, 'profile');
+  const own = path.join(root, 'sessions', owner);
+  let profile = path.join(own, 'profile');
+  if (process.platform === 'win32') {
+    // Chromium opens files below the SQLite path, including the network
+    // migration marker. These can exceed Win32 MAX_PATH even when Node can
+    // copy the entire archive and open its database file. Use the same short
+    // per-user root as the visual worker. Hash both the account and owner
+    // through their directory so different chats still get distinct profiles.
+    const name = 'm-' + createHash('sha256').update(own).digest('hex').slice(0, 32);
+    const launchRoot = validateWindowsVisualLaunchRoot(windowsVisualLaunchRoot(), name);
+    await prepareVisualPrivateDirectory(launchRoot);
+    profile = path.join(launchRoot, name);
+  }
   // Validate the private parent before the outer browser lock uses it. The
   // account mutex also serializes Windows ACL hardening for concurrent callers.
   await withBrowserAccountState(root, () => prepareVisualPrivateDirectory(own));
@@ -384,7 +396,10 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
       await prepareVisualPrivateDirectory(path.dirname(lockPath));
       snapshot = await withExclusiveProfileLock(lockPath, 'Browser', () => snapshotVisualProfile(profileDirectory));
     }
-    const staging = path.join(own, `profile-${randomUUID()}.partial`);
+    // Keep staging on the target volume. The account archive and its CAS
+    // remain in their original owner directories even if Windows launches
+    // Chromium from a different drive.
+    const staging = path.join(path.dirname(profile), `profile-${randomUUID()}.partial`);
     await restoreVisualProfile(snapshot, staging);
     // Pin the exact source before making the working profile visible. A
     // stopped conflicting candidate is evidence only and never a launch base.

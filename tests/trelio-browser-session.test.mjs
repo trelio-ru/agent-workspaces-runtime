@@ -100,6 +100,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') }),
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') }),
   ]);
+  t.after(() => Promise.all([a, b].map(fork => fs.rmSync(fork.profileDirectory, { recursive: true, force: true }))));
   await Promise.all([a.initialize(), b.initialize()]);
   assert.notEqual(a.profileDirectory, b.profileDirectory);
   assert.notEqual(a.lockPath, b.lockPath);
@@ -109,7 +110,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
   fs.writeFileSync(state(a), 'synthetic-new-login');
   fs.writeFileSync(state(b), 'synthetic-stale-login');
   await a.publish(); await b.publish();
-  const retained = JSON.parse(fs.readFileSync(path.join(path.dirname(b.profileDirectory), 'snapshot.json')));
+  const retained = JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json')));
   const recovery = path.join(root, 'retained-evidence');
   await restoreVisualProfile(retained.snapshot, recovery);
   assert.equal(fs.readFileSync(state({ profileDirectory: recovery }), 'utf8'), 'synthetic-stale-login');
@@ -121,7 +122,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
   await b.publish();
   await a.initialize();
   assert.equal(fs.readFileSync(state(a), 'utf8'), 'synthetic-logout', 'a returning chat can advance the shared head, including logout');
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.profileDirectory), 'snapshot.json'))), retained);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json'))), retained);
 });
 
 test('shared protocol service gives chats separate leases, queues requests and never replays a lost final stop', async t => {

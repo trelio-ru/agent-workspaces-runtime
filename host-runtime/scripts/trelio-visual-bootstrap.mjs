@@ -204,14 +204,14 @@ export function windowsVisualLaunchRoot({ localAppData = process.env.LOCALAPPDAT
   return path.win32.join(localAppData || path.win32.join(userProfile, 'AppData', 'Local'), 'Trelio', 'v');
 }
 
-export function validateWindowsVisualLaunchRoot(root) {
+export function validateWindowsVisualLaunchRoot(root, relativeProfile = path.win32.join(windowsVisualRunPrefix + 'XXXXXX', 'profile')) {
   const normalized = path.win32.normalize(root);
   // Chromium needs a physical, drive-absolute path. The existing native ACL
   // check below separately rejects reparse points and unsafe directory owners.
   if (!/^[A-Za-z]:\\$/u.test(path.win32.parse(normalized).root)) {
     throw visualStartupFault({ stage: 'profile_prepare', code: 'storage_unavailable' });
   }
-  if (path.win32.join(normalized, windowsVisualRunPrefix + 'XXXXXX', 'profile').length > windowsChromiumProfileLimit) {
+  if (path.win32.join(normalized, relativeProfile).length > windowsChromiumProfileLimit) {
     throw visualStartupFault({ stage: 'profile_prepare', code: 'profile_path_too_long' });
   }
   return normalized;
