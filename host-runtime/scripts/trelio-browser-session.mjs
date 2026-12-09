@@ -1240,9 +1240,8 @@ export const withPersistentBrowserSession = async ({
     // borrow a user's browser profile. Load the shared helper only here, not
     // during pure signed-command admission/parser startup.
     const { prepareVisualProfileStartup } = await import('./trelio-visual-profile.mjs');
-    // The preference keeps session cookies when Chromium closes its last
-    // window. The launch still starts without tabs and opens a blank page below.
-    await prepareVisualProfileStartup(profileDirectory, { restoreSessionOnExistingProfile: true });
+    const windows = process.platform === 'win32';
+    await prepareVisualProfileStartup(profileDirectory, { sessionRestore: windows ? 'native-switch' : 'all-profiles' });
     const resolvedBrowserExecutable = chromeExecutable || defaultBrowserExecutable();
     if (!fs.existsSync(resolvedBrowserExecutable)) {
       fail(
@@ -1251,6 +1250,26 @@ export const withPersistentBrowserSession = async ({
       );
     }
     const { chromium } = loadPlaywright();
+    if (windows && !fs.existsSync(path.join(profileDirectory, 'Local State'))) {
+      // Chromium ignores --restore-last-session on a new profile and may
+      // discard a restore preference written outside its tracked pref store.
+      // Initialize a fresh profile headlessly before the first provider window.
+      // That first provider launch can then use the ordinary native switch
+      // both when reopening the profile and when closing its last window.
+      const setup = await chromium.launchPersistentContext(profileDirectory, {
+        ...backgroundPersistentLaunchOptions(profileDirectory, [], { headed: false }),
+        executablePath: resolvedBrowserExecutable, headless: true,
+        timeout: Math.max(1, binding.deadlineAt - Date.now()),
+      });
+      try {
+        // Request only the new profile's blank tab. No provider guard, account
+        // callback or navigation runs in this auxiliary browser process.
+        await setup.newPage();
+      } finally {
+        await setup.close();
+      }
+      if (binding.deadlineAt <= Date.now()) fail("BROWSER_SESSION_LEASE_EXPIRED", "Browser-session lease has expired.");
+    }
     // Signed adapters that deliberately select a UA retain that setting.
     let userAgentSwitch = null;
     if (!headed && !launchArguments.some(argument => /^--user-agent(?:=|$)/u.test(argument))) {

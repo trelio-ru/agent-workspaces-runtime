@@ -1463,6 +1463,9 @@ publication tooling также остаются вне этого публичн
   активирует и не скрывает чужие приложения. Launch policy и target binding
   проверяются deterministic tests и synthetic macOS focus smoke.
   Последующие `context.newPage` также неактивны; `bringToFront` не меняет фокус.
+  Новый Windows-профиль сначала открывает только пустую вкладку headless.
+  Рабочий запуск использует native restore switch для уже созданного профиля
+  без изменения защищённой настройки Chromium. [Контракт](docs/visual-browser.md).
   Явный `startInBackground=false` допустим только для согласованного ручного
   шага, когда пользователь попросил показать окно. Provider popup guards
   обязаны исключать самопроизвольное открытие foreground-окон.

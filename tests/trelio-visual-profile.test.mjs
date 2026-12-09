@@ -37,10 +37,24 @@ test('messenger startup repairs a legacy owned profile without replacing its oth
     profile: { name: 'SYNTHETIC' },
   };
   await fs.writeFile(preferences, JSON.stringify(prior));
-  await prepareVisualProfileStartup(root, { restoreSessionOnExistingProfile: true });
+  await prepareVisualProfileStartup(root, { sessionRestore: 'all-profiles' });
   assert.deepEqual(JSON.parse(await fs.readFile(preferences)), {
     ...prior, session: { ...prior.session, restore_on_startup: 1 },
   });
+});
+
+test('native startup switches leave Chromium in charge of the tracked restore preference', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'native-session-startup-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const preferences = path.join(root, 'Default', 'Preferences');
+  await prepareVisualProfileStartup(root, { sessionRestore: 'native-switch' });
+  const seeded = JSON.parse(await fs.readFile(preferences, 'utf8'));
+  assert.deepEqual(seeded, { signin: { allowed: false, allowed_on_next_startup: false } });
+
+  const existing = { ...seeded, session: { restore_on_startup: 5 } };
+  await fs.writeFile(preferences, JSON.stringify(existing));
+  await prepareVisualProfileStartup(root, { sessionRestore: 'native-switch' });
+  assert.deepEqual(JSON.parse(await fs.readFile(preferences, 'utf8')), existing);
 });
 
 test('inactive Windows launch starts a restored maximized profile as a normal window', async t => {
