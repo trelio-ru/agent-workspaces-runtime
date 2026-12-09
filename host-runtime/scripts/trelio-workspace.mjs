@@ -11479,6 +11479,37 @@ const supportsSkillAccountRemoval = artifact => {
     && marker.bytes.toString('utf8').trim() === '{"schemaVersion":1}';
 };
 
+// The standard Node visual adapter uses the host's protected browser store.
+// A native adapter (including a Python client with supplementary webmail)
+// can keep separate credentials, so its legacy signed removal hook still owns
+// cleanup. Managed assistant identities retain their existing removal route.
+const usesHostVisualAccountStorage = manifest => manifest?.capabilities?.includes(ACCOUNT_CAPABILITY)
+  && manifest.entrypoint?.interpreter === 'node' && manifest.browserSession?.sessionClass === 'protected-snapshot'
+  && manifest.browserSession.manualAssist === true;
+
+const removeHostVisualAccount = async ({ origin, skillId, account }) => {
+  // Use the same native-addon-compatible interpreter as browser commands, but
+  // a fixed host entry, no skill code, browser launch or provider connection.
+  // The host's selected account locator crosses only the private stdin pipe.
+  const executable = resolveVisualWorkerNode();
+  const { visualDependencyEnvironment } = await import('./trelio-visual-bootstrap.mjs');
+  const unverified = () => Object.assign(new Error('ACCOUNT_REMOVAL_UNVERIFIED'), { code: 'ACCOUNT_REMOVAL_UNVERIFIED' });
+  let stdout;
+  try {
+    ({ stdout } = await execFileWithInput(executable, [fileURLToPath(import.meta.url), 'visual-account-remove'], {
+      encoding: 'utf8', windowsHide: true, timeout: 240_000, maxBuffer: 1024,
+      env: nodeChildEnvironment(visualDependencyEnvironment(workspaceBridgeClientEnvironment()), executable),
+    }, JSON.stringify({ origin: new URL(origin).origin, skillId, accountId: account.id, storageProfile: account.storageProfile })));
+  } catch {
+    throw unverified();
+  }
+  if (stdout === 'active\n') {
+    throw Object.assign(new Error('ACCOUNT_SESSION_ACTIVE: Закройте окна браузера этого аккаунта и повторите удаление.'),
+      { code: 'ACCOUNT_SESSION_ACTIVE' });
+  }
+  if (stdout !== 'removed\n') throw unverified();
+};
+
 // Only this fixed, signed opt-in enables a company/member-scoped guest
 // browser. Resolve metadata and caller arguments cannot relax account setup.
 const supportsSkillVisualGuestProfile = artifact => {
@@ -11493,7 +11524,8 @@ const supportsSkillVisualGuestProfile = artifact => {
 
 export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, executionContext,
   runtimeArguments, catalogueDirectory, existingInventoryOnly = false,
-  discover = discoverSkillAccounts, output = value => process.stdout.write(`${JSON.stringify(value)}\n`) }) => {
+  discover = discoverSkillAccounts, eraseVisualAccount = removeHostVisualAccount,
+  output = value => process.stdout.write(`${JSON.stringify(value)}\n`) }) => {
   // Admission/signature checks belong to skillCommand above. This local syntax
   // pass must precede account I/O: even an empty legacy import writes a durable
   // marker and may spawn the provider. Help and malformed input need neither.
@@ -11533,7 +11565,10 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   if (command?.help) {
     output({ ok: true, help: command.help }); return { handled: true };
   }
-  if (command?.operation === 'remove' && !supportsSkillAccountRemoval(artifact))
+  const remove = command?.operation === 'remove';
+  const providerRemoval = remove && supportsSkillAccountRemoval(artifact);
+  const visualRemoval = remove && !providerRemoval && !profile && usesHostVisualAccountStorage(artifact.parsedPackage);
+  if (remove && !providerRemoval && !visualRemoval)
     throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
   const parsed = command ? null : splitAccountArguments(runtimeArguments);
   const allowUnboundGuest = !profile && !executionContext.companyConnection
@@ -11564,7 +11599,10 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   // authorized account CAS. Keep that path on its original migration logic.
   const taskInventory = (existingInventoryOnly || profile?.retiredReconcile) && profile?.kind === 'digital_assistant'
     && profile.interactiveLocal !== true && command?.operation === 'list';
-  if (!taskInventory && !profile?.retiredReconcile)
+  // Host removal acts on an existing UUID at the caller's catalogue revision.
+  // Discovering more accounts here could both start provider code and change
+  // that revision before we even try to erase the selected account.
+  if (!visualRemoval && !taskInventory && !profile?.retiredReconcile)
     await catalogue.importOnce(assistant ? async () => [] : () => discover({ artifact, runtimeDirectory, executionContext }));
   if (command?.operation === 'list') {
     // Managed identities retain their bound-only view and native setup route.
@@ -11591,6 +11629,14 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   if (command) {
     const result = command.operation === 'remove'
       ? await catalogue.remove({ ...command, cleanup: async account => {
+        if (visualRemoval) {
+          // An opaque imported locator may still name provider-owned state.
+          // The visual store only knows the exact host-owned account scope.
+          if (account.providerRef !== null)
+            throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
+          await eraseVisualAccount({ origin, skillId: artifact.skillId, account });
+          return;
+        }
         const captured = await runMaterializedAgentSkill({ artifact, runtimeDirectory,
           executionContext: { ...executionContext, account }, runtimeArguments: ['__trelio_account_remove'],
           captureOutput: true, captureMode: 'account_removal', timeoutMs: 20_000 });
@@ -23377,6 +23423,32 @@ if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "automatic-
     withPrivateProcessSession(() => runAutomaticLocalCleanup(normalizeOrigin(process.argv[3])))
       .catch(() => { process.exitCode = 1; });
   }
+} else if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "visual-account-remove") {
+  // Fixed host-to-host protocol. Only the canonical protected store can derive
+  // the key and scope; stdin never carries a filesystem path or credentials.
+  (async () => {
+    if (process.argv.length !== 3) throw new Error('ACCOUNT_REMOVAL_UNVERIFIED');
+    const chunks = []; let bytes = 0;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      if (bytes > 2048) throw new Error('ACCOUNT_REMOVAL_UNVERIFIED');
+      chunks.push(chunk);
+    }
+    const { origin, skillId, accountId, storageProfile } = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const { ProtectedVisualStore, visualStorageScope } = await import('./trelio-visual-store.mjs');
+    const { loadVisualDependencies } = await import('./trelio-visual-bootstrap.mjs');
+    const scope = visualStorageScope({ origin, skillId, accountId });
+    const directory = resolveSkillVisualStorageDirectory(storageProfile);
+    const { AsyncEntry } = await loadVisualDependencies();
+    const store = new ProtectedVisualStore({ directory, scope, AsyncEntry });
+    try {
+      await store.remove({ retire: true });
+      process.stdout.write('removed\n');
+    } catch (error) {
+      if (error.code !== 'VISUAL_STORAGE_CONFLICT') throw error;
+      process.stdout.write('active\n');
+    } finally { store.close(); }
+  })().catch(() => { process.exitCode = 1; });
 } else if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "local-form-render") {
   // Process-only protocol for non-JS skills. The parent must capture stdout in
   // a private pipe and serve it to the human, never forward it to MCP/logs.

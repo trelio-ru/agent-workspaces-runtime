@@ -167,13 +167,17 @@ test('parallel visual sessions share one key, retain conflicting encrypted state
   assert.deepEqual(await fresh.readCredentials(), { syntheticFence: 'pending' });
   const active = path.join(second.directory, 'sessions', 'b'.repeat(64), 'active');
   await fs.mkdir(active, { mode: 0o700 });
-  await assert.rejects(first.remove(), { code: 'VISUAL_STORAGE_CONFLICT' });
+  await assert.rejects(first.remove({ retire: true }), { code: 'VISUAL_STORAGE_CONFLICT' });
   assert.ok(key, 'a sibling claim protects its cached encryption key');
   await fs.rmdir(active);
   await fresh.forgetCredentials();
   await assert.rejects(first.writeCredentials({ syntheticFence: 'complete' }), { code: 'VISUAL_STORAGE_CONFLICT' });
-  await fresh.remove();
+  await fresh.remove({ retire: true });
   assert.equal(key, null);
   await assert.rejects(fs.stat(retained), { code: 'ENOENT' });
-
+  await assert.rejects(fs.stat(first.file), { code: 'ENOENT' });
+  await assert.rejects(first.write({ syntheticState: 'late worker' }), { code: 'VISUAL_ACCOUNT_REMOVED' });
+  await assert.rejects(make('d').prepare(), { code: 'VISUAL_ACCOUNT_REMOVED' });
+  assert.equal(creations, 1, 'a stale selection must not recreate the deleted key');
+  await fresh.remove({ retire: true });
 });

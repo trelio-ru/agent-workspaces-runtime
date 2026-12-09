@@ -4283,18 +4283,26 @@ skill/release и runtime session. Выполни этот вызов до пре
 `account remove --id UUID --expected-revision N --confirm` удаляет локальное
 подключение целиком. Чужая company/member binding требует явного
 `--all-companies`; имена других компаний не раскрываются. Это human-only операция:
-managed task/source profiles сохраняют прежний отказ setup. Provider должен
-включить в signed package `trelio-account-removal.json` с точным
-`{"schemaVersion":1}`; без marker host отказывает до account I/O.
-Тот же verified executor вызывает только фиксированный `__trelio_account_remove`
-с выбранным account environment, без stdin/grants, SDK fallback или shell.
-20 секунд, bounded private pipes и exact value-free receipt предшествуют
-удалению metadata. Provider владеет native session lock, безопасной очисткой и
-локальным tombstone против stale selected процессов. Каталог удерживает прежний
-lock и CAS, удаляет все bindings/defaults и receipts только после проверенной
-очистки. Ошибка сохраняет запись для восстановления; старые import keys остаются
-opaque tombstones и не создают аккаунт повторно. Ни Telegram account у provider,
-ни сообщения/история облачного сервиса этой локальной операцией не удаляются.
+managed task/source profiles сохраняют прежний отказ setup. Для личного
+аккаунта стандартного Node-адаптера `protected-snapshot` с `manualAssist`
+штатная очистка браузерного хранилища выполняется host без команды навыка и
+без повторного импорта. Host использует исходный профиль клиента и тот же
+account scope для snapshots, credentials и ключа ОС. Перед очисткой общий
+storage lock проверяет active claims всех окон этого аккаунта. При активном
+окне операция возвращает `ACCOUNT_SESSION_ACTIVE`. После проверки host ставит
+локальный tombstone, закрывающий дальнейшие записи и запуск на уже выбранном
+UUID, и очищает сохранённые данные. После сбоя очистку можно повторить.
+
+Для собственного хранилища прежний signed `trelio-account-removal.json` с
+точным `{"schemaVersion":1}` сохраняет приоритет: verified executor вызывает
+фиксированный `__trelio_account_remove` без stdin/grants, SDK fallback или shell.
+Provider подтверждает очистку точным value-free receipt в пределах 20 секунд и
+сам владеет своими locks и tombstone. Host не применяет браузерную очистку к
+opaque provider locator. В обоих маршрутах каталог удерживает прежний lock и
+CAS, удаляет bindings/defaults и receipts после подтверждённой очистки. Ошибка
+сохраняет запись для восстановления. Старые import keys остаются tombstones
+и не создают повторный аккаунт. Аккаунт у внешнего сервиса и его история
+сохраняются.
 
 Внутренний owner-authorized assistant setup использует ту же операцию create,
 lock и atomic write, добавляя optional v1-карту `creations` в корне каталога:

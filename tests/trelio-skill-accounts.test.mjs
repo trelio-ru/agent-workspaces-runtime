@@ -1004,6 +1004,47 @@ test('account remove runs the signed fixed provider through the real executor be
 });
 
 
+test('the standard host browser removes an unbound local account without provider erasure or discovery', async t => {
+  const { directory, make } = await fixture(t);
+  const catalogue = make(), old = crypto.randomUUID(), current = crypto.randomUUID();
+  await catalogue.change({ operation: 'create', id: old, name: 'Old login', expectedRevision: 0 });
+  await catalogue.change({ operation: 'create', id: current, name: 'Current login', expectedRevision: 1 });
+  await catalogue.change({ operation: 'default', id: current, expectedRevision: 2 });
+  await catalogue.change({ operation: 'unbind', id: old, expectedRevision: 3 });
+  const parsedPackage = {
+    entrypoint: { path: 'adapter-never-started.mjs', interpreter: 'node' },
+    capabilities: ['browser', 'local-session', 'local-accounts-v1'],
+    browserSession: { sessionClass: 'protected-snapshot', manualAssist: true }, files: [],
+  };
+  const result = [];
+  let eraseCalls = 0;
+  const input = { origin: identity.origin, artifact: { skillId: identity.skillId, parsedPackage },
+    runtimeDirectory: directory, catalogueDirectory: directory,
+    executionContext: { companyId: company, localIdentity: { memberId: member, connectionId: connection } },
+    runtimeArguments: ['account', 'remove', '--id', old, '--expected-revision', '4', '--confirm'],
+    discover() { assert.fail('Deletion must not run the provider importer'); },
+    async eraseVisualAccount({ origin, skillId, account }) {
+      assert.equal(origin, identity.origin);
+      assert.equal(skillId, identity.skillId);
+      assert.equal(account.id, old);
+      if (++eraseCalls === 1) throw new Error('test vault failed');
+    },
+    output: value => result.push(value),
+  };
+  // Native adapters may use the same browser descriptor for secondary webmail.
+  const hybrid = { ...parsedPackage, entrypoint: { path: 'native.py', interpreter: 'python3' } };
+  await assert.rejects(prepareSkillAccount({ ...input, artifact: { ...input.artifact, parsedPackage: hybrid } }),
+    { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
+  assert.equal(eraseCalls, 0);
+  await assert.rejects(prepareSkillAccount(input), /test vault failed/u);
+  const afterFailure = await catalogue.list();
+  assert.equal(afterFailure.revision, 4);
+  assert.equal(afterFailure.accounts.find(account => account.id === old).bound, false);
+  await prepareSkillAccount(input);
+  assert.deepEqual(result[0].accounts.map(account => [account.id, account.default]), [[current, true]]);
+  assert.equal(result[0].localSessionRemoved, true);
+});
+
 test('the signed SDK resource queues actual provider children before native dispatch without retry', async t => {
   const f = await monitorFixture(t, `import fs from 'node:fs/promises';import path from 'node:path';
     const claim=path.join(process.env.TRELIO_SKILL_RUNTIME_ROOT,'active-claim');

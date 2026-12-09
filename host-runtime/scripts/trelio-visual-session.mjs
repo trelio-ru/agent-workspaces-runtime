@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveWorkspaceBridgeConfigDirectory, resolveSkillVisualStorageDirectory, workspaceBridgeClientProfile, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
 import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
 import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
-  normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore } from './trelio-visual-store.mjs';
+  normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore, assertVisualAccountPresent } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
 import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, withBrowserAccountState } from './trelio-browser-session.mjs';
@@ -859,6 +859,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     // while another chat reserves its worker; browser work stays outside it.
     const claimed = await withBrowserAccountState(accountDirectory, async () => {
       signal?.throwIfAborted();
+      if (binding.accountId) await assertVisualAccountPresent(accountDirectory);
       try { await fs.mkdir(active, { mode: 0o700 }); }
       catch (error) { if (error.code === 'EEXIST') return false; throw error; }
       await prepareVisualPrivateDirectory(active);

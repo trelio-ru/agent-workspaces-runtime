@@ -11,6 +11,15 @@ const VAULT_OPERATION_MS = 15_000;
 const MACOS_SHARED_KEYCHAIN_READ_MS = 60_000;
 const invalid = code => Object.assign(new Error(code), { code });
 const envelopeRevision = envelope => Object.keys(envelope).length ? browserSnapshotRevision(JSON.stringify(envelope)) : null;
+const removedAccountFile = directory => path.join(directory, 'account-removed.json');
+
+// Check under the same lock as the deletion and worker reservation. A process
+// that selected the account before its catalogue CAS may still reach this store.
+export async function assertVisualAccountPresent(directory) {
+  try { await fs.lstat(removedAccountFile(directory)); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  throw invalid('VISUAL_ACCOUNT_REMOVED');
+}
 
 /** Native Keychain calls can remain inside an OS dialog after a N-API abort.
  * Enforce the same original deadline at the JS boundary instead of assuming
@@ -166,7 +175,7 @@ export class ProtectedVisualStore {
 
   init() { return withBrowserAccountState(this.directory, () => this.#init()); }
 
-  async #init() {
+  async #init({ allowRemoved = false } = {}) {
     // Windows validation also hardens DACLs. It is a write, not a harmless
     // preflight: every internal caller holds the SAME account transaction so
     // a second worker cannot alter parent ACLs while the first publishes a
@@ -190,6 +199,7 @@ export class ProtectedVisualStore {
     for (const directory of missing.reverse()) await ensurePrivateDirectory(directory);
     await ensurePrivateDirectory(this.directory);
     await assertPrivatePathKind(this.directory, 'directory');
+    if (!allowRemoved) await assertVisualAccountPresent(this.directory);
   }
 
   // This reports an in-flight native read. Only macOS can decide whether
@@ -329,22 +339,25 @@ export class ProtectedVisualStore {
     });
   }
 
-  // Explicit disconnect erases the account, so it must first prove that no
-  // chat (including a pre-upgrade worker) can later write with a cached key.
-  // Startup reserves its active claim under this SAME account transaction.
-  async remove() {
+  // Disconnect allows signing in again. Account removal retires the storage
+  // identity before deleting anything, so a partially failed removal can be
+  // retried without an old selection recreating the key or snapshot in between.
+  async remove({ retire = false } = {}) {
     return withBrowserAccountState(this.directory, async () => {
-      await this.#init();
-      for (const directory of await browserExecutionDirectories(this.directory)) {
+      await this.#init({ allowRemoved: retire });
+      const directories = await browserExecutionDirectories(this.directory);
+      for (const directory of directories) {
         try {
           await assertPrivatePathKind(path.join(directory, 'active'), 'directory');
           throw invalid('VISUAL_STORAGE_CONFLICT');
         } catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
-      await this.#entry.deleteCredential(AbortSignal.timeout(15_000));
+      if (retire) await writePrivateJsonFile(removedAccountFile(this.directory), { schemaVersion: 1 });
+      const signal = AbortSignal.timeout(VAULT_OPERATION_MS);
+      await awaitVisualVault(() => this.#entry.deleteCredential(signal), signal);
       await fs.rm(this.file, { force: true });
       await fs.rm(this.credentialsFile, { force: true });
-      for (const directory of (await browserExecutionDirectories(this.directory)).slice(1)) {
+      for (const directory of directories.slice(1)) {
         for (const file of ['state.enc', 'state-base.json']) {
           const candidate = path.join(directory, file);
           try { await assertPrivatePathKind(candidate, 'file'); await fs.unlink(candidate); }
