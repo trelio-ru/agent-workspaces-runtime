@@ -500,31 +500,29 @@ export function parseVisualSkillOutput(stdout) {
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 fields['upload-files-with-receipt'] = fields['upload-files'];
-fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems', 'driveFolderChoice', 'embeddedItemAction');
+fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems', 'embeddedItemAction');
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
 // deliberately absent from the standalone browser's argument surface.
 fields['paste-table'] = ['frameId', 'html'];
 fields['capture-copy-link'] = [...fields.click, 'discussionLink'];
-fields['drive-revision-folder'] = ['frameId', 'step'];
+fields['click-embedded-button'] = ['frameId', 'buttonId'];
 // This optional target remains private to signed text-mode click requests.
 // Reference, download and ordinary navigation never accept a labelled click.
-fields.click = [...fields.click, 'expectedButtonLabel', 'selectedRevisionMenu'];
-fields['download-attachment'] = [...fields['download-attachment'], 'driveVersionDownload'];
-fields['download-attachment'].push('sheetPdfExport');
+fields.click = [...fields.click, 'expectedButtonLabel'];
+fields['download-attachment'] = [...fields['download-attachment'], 'preparedAttachment'];
+fields['download-attachment'].push('pdfFormDownload');
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
-fields['read-text'].push('readGoogleSlideMap');
 fields['read-text'].push('readOrderedItems');
 fields['read-text'].push('controlMatch');
-fields['download-attachment'].push('internalOfficeExport');
-fields['download-attachment'].push('internalDriveRead');
 fields['download-attachment'].push('temporaryMimeType');
 fields['download-attachment'].push('pngThumbnail', 'svgThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
-  && (operation !== 'drive-revision-folder' || uuid.test(args.frameId ?? '') && ['locations', 'root', 'confirm'].includes(args.step))
+  && (operation !== 'click-embedded-button' || uuid.test(args.frameId ?? '')
+    && typeof args.buttonId === 'string' && /^[a-z][a-z0-9_-]{0,39}$/u.test(args.buttonId))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
     && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && (!Object.hasOwn(args, 'discussionLink') || args.discussionLink === true))
@@ -535,33 +533,23 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
       && args.expectedButtonLabel.trim().length > 0 && args.expectedButtonLabel.length <= 120
       && args.expectedButtonLabel.isWellFormed() && !/[\u0000-\u001f]/u.test(args.expectedButtonLabel))
-  && (!Object.hasOwn(args, 'selectedRevisionMenu') || args.selectedRevisionMenu === true
-    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
-    && !Object.hasOwn(args, 'expectedButtonLabel'))
   && (operation !== 'read-text' || (!Object.hasOwn(args, 'controlQuery') || typeof args.controlQuery === 'string' && args.controlQuery.length <= 120)
     && (!Object.hasOwn(args, 'controlMatch') || validVisualControlMatch(args.controlMatch)
       && (!args.controlMatch.requiredSelection || Object.hasOwn(args, 'expectedPageUrl'))
       && Object.keys(args).every(key => ['controlMatch', 'expectedPageUrl'].includes(key)))
-    && (!Object.hasOwn(args, 'driveFolderChoice') || exact(args.driveFolderChoice, ['folderId', 'action'])
-      && typeof args.driveFolderChoice.folderId === 'string' && /^[A-Za-z0-9_-]{12,180}$/u.test(args.driveFolderChoice.folderId)
-      && ['select', 'move'].includes(args.driveFolderChoice.action)
-      && args.embeddedControlPath === '/picker/minpick/main' && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'embeddedItemAction') || exact(args.embeddedItemAction, ['itemId', 'action'])
       && typeof args.embeddedItemAction.itemId === 'string' && /^[A-Za-z0-9_-]{1,180}$/u.test(args.embeddedItemAction.itemId)
       && ['activate', 'confirm'].includes(args.embeddedItemAction.action)
       && validEmbeddedTextPath(args.embeddedControlPath) && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
-    && (!Object.hasOwn(args, 'readGoogleSlideMap') || args.readGoogleSlideMap === true
-      && Object.keys(args).every(key => ['readGoogleSlideMap', 'offset'].includes(key))
-      && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000))
     && (!Object.hasOwn(args, 'readOrderedItems') || args.readOrderedItems === true
       && Object.keys(args).every(key => ['readOrderedItems', 'offset'].includes(key))
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset < 1200))
     && (!Object.hasOwn(args, 'controlOffset') || Number.isInteger(args.controlOffset) && args.controlOffset >= 0 && args.controlOffset <= 1200)
     && (!Object.hasOwn(args, 'controlView') || args.includeControls !== false && !args.checks
-      && (['rows', 'row-details'].includes(args.controlView) || args.controlView === 'list-items' && typeof args.controlQuery === 'string' && args.controlQuery.trim()
-        || args.controlView === 'google-revisions' && !['query', 'offset', 'controlQuery', 'expectedDocumentUrl', 'expectedPageUrl', 'readLinkedItems']
-          .some(key => Object.hasOwn(args, key))))
+      && (['rows', 'row-details'].includes(args.controlView) || args.controlView === 'list-items'
+        && (args.controlQuery?.trim() || !['query', 'offset', 'expectedDocumentUrl', 'expectedPageUrl', 'readLinkedItems']
+          .some(key => Object.hasOwn(args, key)))))
     // Field comparisons use the existing signed policy for the main frame.
     // Exact-page evidence still excludes separate document and panel reads.
     && (!Object.hasOwn(args, 'expectedPageUrl') || validExpectedPageUrl(args.expectedPageUrl)
@@ -574,25 +562,18 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
         .some(key => Object.hasOwn(args, key))))
   && (!Object.hasOwn(args, 'inlineMimeType') || args.inlineMimeType === 'text/csv'
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
-  && (!Object.hasOwn(args, 'temporaryMimeType') || validVisualFileMimeType(args.temporaryMimeType)
+  && (!Object.hasOwn(args, 'temporaryMimeType') || (args.temporaryMimeType === null || validVisualFileMimeType(args.temporaryMimeType))
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && Object.keys(args).length === 4)
   && ['pngThumbnail', 'svgThumbnail'].every(key => !Object.hasOwn(args, key) || thumbnailEdge(args[key])
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && Object.keys(args).length === 4)
-  && (!Object.hasOwn(args, 'internalOfficeExport') || ['docx', 'xlsx', 'pptx'].includes(args.internalOfficeExport)
-    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
-    && !Object.hasOwn(args, 'inlineMimeType') && !Object.hasOwn(args, 'driveVersionDownload'))
-  && (!Object.hasOwn(args, 'internalDriveRead') || args.internalDriveRead === true
-    && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
-    && !Object.hasOwn(args, 'inlineMimeType') && !Object.hasOwn(args, 'driveVersionDownload')
-    && !Object.hasOwn(args, 'internalOfficeExport'))
-  && (!Object.hasOwn(args, 'driveVersionDownload') || args.driveVersionDownload === true
+  && (!Object.hasOwn(args, 'preparedAttachment') || args.preparedAttachment === true
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !Object.hasOwn(args, 'inlineMimeType'))
-  && (!Object.hasOwn(args, 'sheetPdfExport') || args.sheetPdfExport === true
+  && (!Object.hasOwn(args, 'pdfFormDownload') || args.pdfFormDownload === true
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
-    && !['inlineMimeType', 'internalDriveRead', 'internalOfficeExport', 'driveVersionDownload'].some(key => Object.hasOwn(args, key)))
+    && !['inlineMimeType', 'preparedAttachment'].some(key => Object.hasOwn(args, key)))
   && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'authenticate-mail' || Object.keys(args).length === 1 && typeof args.mailAccountId === 'string' && uuid.test(args.mailAccountId))
   && (operation !== 'select-option' || typeof args.frameId === 'string'

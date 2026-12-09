@@ -949,8 +949,8 @@ publication tooling также остаются вне этого публичн
   the Chromium process-local clipboard. Keep the fresh frame, exact tab,
   before-input credential guard and one native dispatch. No desktop
   clipboard, standalone action or model-visible clipboard data.
-  Фиксированная клавиша Alt/Option+Shift+S открывает меню активного листа
-  в Google Таблицах. Ввод использует прежний свежий кадр и проверку доступа.
+  Фиксированная клавиша Alt/Option+Shift+S использует прежний свежий кадр
+  и проверку доступа. Результат сочетания определяет и сверяет навык.
   Безымянное обычное поле семантический кадр связывает с нативным фокусом
   только по геометрии, без передачи значения или изменения защиты форм.
   Cross-window work text uses one declared type-text call with the destination
@@ -963,11 +963,10 @@ publication tooling также остаются вне этого публичн
   Signed row details pair each rendered data cell with a visible column header
   inside the same table. Keep cells bound to their row, preserve the existing
   private text policy and omit ambiguous columns, hidden content and IDs.
-  Slides filmstrip reads compare native page numbers, page IDs and selection.
-  Return an order witness without authorizing input. Internal Office exports
-  retain ordinary file validation and use only the current launch's private cache.
-  Drive upload read-back uses that private cache from the exact file viewer
-  under the same signed original download policy.
+  Signed ordered lists compare the selected item with the observed address.
+  Return an order witness without authorizing input. Temporary exports and
+  original-file read-back retain ordinary file validation and use the current
+  launch's private cache under the exact signed route.
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.
@@ -975,9 +974,6 @@ publication tooling также остаются вне этого публичн
   its direct child, or require that exact item as the sole visible selection
   for a separate confirmation button. The signed skill supplies the markers.
   Recheck both documents and the same hit-tested control after hover.
-  Previously published picker callers retain their compatibility route.
-  Drive's signed Trash control requires the exact file ID as the only selected
-  row. Recheck the selection and native button after hover and before pressing.
   Отдельный `controlPanelPaths` допускает чтение видимых элементов панели.
   Сверяй путь и попадание в обоих документах. Для ввода в нативную панель
   нужен отдельный подписанный `inputPanelPaths`. Привязывай действие к тому же
@@ -1283,8 +1279,8 @@ publication tooling также остаются вне этого публичн
   остановки запроса. Она включает iframe, созданные самим кликом. Не читай
   дерево фреймов, пока Fetch держит их навигацию. Корневое поколение, signed
   URL policy и один исходный клик остаются общей границей.
-  PDF Google Таблиц продолжает нативную форму из прямого дочернего кадра
-  открытой книги по [подписанному контракту](docs/visual-browser.md).
+  PDF продолжает нативную форму из прямого дочернего кадра
+  открытого документа по [подписанному контракту](docs/visual-browser.md).
   Ответ привязан к исходному запросу и проходит файловую проверку.
   Для `window.open` достаточно возможности заменить дескриптор. Поддерживай
   configurable-функцию без writable и восстанавливай исходные флаги.
@@ -1382,22 +1378,20 @@ publication tooling также остаются вне этого публичн
   Режим list-items сохраняет границы видимых подписанных карточек, готовый
   текст и позицию в области прокрутки. Черновики и поля не входят в карточку.
   Подписанное копирование ссылки на комментарий принимает видимый
-  `controlMatch` и возвращает `discussionId` из единственного `disco`
-  в ссылке на тот же открытый файл.
+  `controlMatch` и возвращает `discussionId` из единственного параметра,
+  заданного подписанным маршрутом, в ссылке на тот же открытый файл.
   Остальные параметры закрыты. Квитанция не выдаёт право на действие в ветке.
   [Контракт](docs/visual-browser.md#ссылки-на-открытые-документы).
-  Режим google-revisions читает готовые карточки истории только на подписанном
-  маршруте Google Editors. Исключение для заголовка ограничено видимой
-  карточкой и полем вне фокуса. Грант не распространяется на диалоги.
-  Меню версии связано с выбранной карточкой и её собственной кнопкой.
-  Хост повторно сверяет их после паузы ввода и держит DOM-ссылки внутри Chromium.
-  Выбор «Мой диск» в копии версии читает только штатные кнопки дочерней
-  панели Drive. Источник, панель и точка ввода сверяются до нажатия.
+  Подписанное чтение list-items проецирует нужные поля карточки. Заголовок
+  ограничен видимым полем вне формы и фокуса. Значение строк определяет навык.
+  `controlMatch.withinSelectedItem` связывает обычный клик с контролом внутри
+  выбранной карточки. Хост повторно сверяет обе DOM-ссылки после наведения.
+  Подписанная кнопка в прямом дочернем фрейме берёт origin, путь и метки
+  из рецепта навыка. Родитель, дочерний документ и точка сверяются до нажатия.
   Смена центра при наведении допустима, если исходная точка остаётся в том
   же элементе и вложенном действии, в том же документе и iframe.
-  Подписанное скачивание версии с Диска оставляет служебный GET
-  `/auth_warmup` в его дочернем кадре под обычной политикой и ждёт
-  фактическое скачивание от того же клика.
+  Подписанное скачивание оставляет точный служебный GET из рецепта навыка
+  в его дочернем кадре под обычной политикой и ждёт файл от того же клика.
   Подписанный клик по метке кнопки обновляет её позицию после паузы ввода
   в исходном браузерном документе. При потере однозначной цели ввод закрыт.
   Signed external-navigation opt-in дополнительно выдаёт только видимые anchor

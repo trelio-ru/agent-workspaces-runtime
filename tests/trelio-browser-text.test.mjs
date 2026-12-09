@@ -8,7 +8,7 @@ import https from 'node:https';
 import vm from 'node:vm';
 import { createHash, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
+import { TEXT_KIND, buildTextObserverScript, readableLinkUrl, readablePageUrl, validateTextResult, projectVisualDocumentReference, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks } from '../host-runtime/scripts/trelio-browser-text.mjs';
 import { validVisualArguments, validateVisualCommandResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 const sample = () => ({ kind: TEXT_KIND, state: 'ready', reason: 'none', sessionId: '12345678-1234-4234-8234-123456789012', frameId: '12345678-1234-4234-8234-123456789013', width: 1440, height: 1000, scroll: { up: false, down: true, left: false, right: false }, title: 'Fixture', text: 'Объявление', controls: [{ role: 'button', label: 'Найти', x: 200, y: 100 }], nextOffset: null, scanLimited: false });
@@ -35,6 +35,9 @@ const readonlyDocumentFixture = () => `
   <label>Безопасная подпись<input><span contenteditable="false">READONLY_LABEL_SECRET</span></label>
   <div hidden contenteditable="false">READONLY_HIDDEN_SECRET</div>
   <div style="opacity:0" contenteditable="false">READONLY_INVISIBLE_SECRET</div>`;
+const tabSelector = { name: 'tab', source: 'query', target: 'query', prefix: 't.', format: 'opaque', maxLength: 80 };
+const slideSelector = { name: 'slide', source: 'fragment', target: 'fragment', prefix: 'id.', format: 'opaque', maxLength: 120 };
+
 test('exact document evidence has a closed HTTPS shape across the text-result boundary', () => {
   const url = 'https://documents.example/public/item';
   assert.equal(validateTextResult({ ...sample(), verifiedDocumentUrl: url }).verifiedDocumentUrl, url);
@@ -53,7 +56,7 @@ test('only an explicit signed copy request admits a bounded native discussion ID
   assert.equal(validateVisualCommandResult(receipt, 'capture-copy-link', request), receipt);
   assert.throws(() => validateVisualCommandResult(receipt, 'capture-copy-link', {}), /VISUAL_RESULT_INVALID/u);
   for (const patch of [{ discussionId: undefined }, { discussionId: 'bad/path' },
-    { url: receipt.url + '?disco=Root_123-45' }, { resourceKey: 'private' }]) {
+    { url: receipt.url + '?thread=Root_123-45' }, { resourceKey: 'private' }]) {
     assert.throws(() => validateVisualCommandResult({ ...receipt, ...patch }, 'capture-copy-link', request), /VISUAL_RESULT_INVALID/u);
   }
 });
@@ -178,7 +181,7 @@ test('native marked scrollport scrolls once and refuses a covered or replaced vi
     browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
       store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
       origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
-      referenceRoutes: [{ origin, prefix: '/presentation/d/', suffix: '/edit', selector: 'slide' }],
+      referenceRoutes: [{ origin, prefix: '/presentation/d/', suffix: '/edit', selector: slideSelector }],
       observationMode: 'text', semanticControls: true, presentation: 'hidden', testTlsSpki,
       lease: { deadlineAt: Date.now() + 125_000 } });
     const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
@@ -242,27 +245,15 @@ test('linked items accept only bounded rendered titles and safe URLs', () => {
   }
 });
 
-test('Google slide order stays tied to the selected slide and provides no input controls', () => {
-  const map = { offset: 0, total: 2, slideIds: ['p', 'second'], selectedId: 'second', orderSha256: 'a'.repeat(64) };
-  const documentReference = 'https://docs.google.com/presentation/d/synthetic_deck_1234/edit#slide=id.second';
-  const frame = { ...sample(), title: '', text: '', controls: [], nextControlsOffset: null,
-    documentReference, googleSlideMap: map, nextOffset: null };
-  assert.equal(validateTextResult(frame), frame);
-  assert.equal(validateTextResult({ ...frame, scanLimited: true, googleSlideMap: null }).googleSlideMap, null);
-  for (const change of [{ documentReference: documentReference.replace('.second', '.p') },
-    { googleSlideMap: { ...map, slideIds: ['p', 'p'] } }, { googleSlideMap: { ...map, total: 3 } },
-    { controls: sample().controls }, { text: 'not a slide map' }]) {
-    assert.throws(() => validateTextResult({ ...frame, ...change }), /VISUAL_RESULT_INVALID/u);
-  }
-  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, offset: 120 }), true);
-  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, offset: -1 }), false);
-  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, includeControls: true }), false);
+test('the text transport rejects the retired site-specific slide reader', () => {
+  assert.equal(validVisualArguments('read-text', { readGoogleSlideMap: true, offset: 0 }), false);
+  assert.throws(() => validateTextResult({ ...sample(), googleSlideMap: null }), /VISUAL_RESULT_INVALID/u);
 });
 
 test('ordered items accept a closed signed route and return only bounded IDs', () => {
   const origin = 'https://library.example';
   const policy = { root: [{ id: 'sections' }], item: { tag: 'section', role: 'tab' }, idPrefix: 'section-' };
-  const route = { origin, prefix: '/library/d/', suffix: '/view', selector: 'tab', orderedItems: policy };
+  const route = { origin, prefix: '/library/d/', suffix: '/view', selector: tabSelector, orderedItems: policy };
   assert.deepEqual(normalizeVisualReferenceRoutes([route], [origin], 'text'), [route]);
   const dotted = { ...route, orderedItems: { ...policy, idPrefix: 'chapter-container-t.' } };
   assert.deepEqual(normalizeVisualReferenceRoutes([dotted], [origin], 'text'), [dotted]);
@@ -271,7 +262,9 @@ test('ordered items accept a closed signed route and return only bounded IDs', (
   assert.deepEqual(normalizeVisualReferenceRoutes([tree], [origin], 'text'), [tree]);
   assert.throws(() => normalizeVisualReferenceRoutes([{ ...tree, orderedItems: { ...tree.orderedItems, selectedClass: 'selected' } }],
     [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
-  for (const change of [{ selector: 'none' }, { origin: 'https://foreign.example' }, { orderedItems: undefined },
+  for (const change of [{ selector: 'none' }, { selector: 'tab' }, { origin: 'https://foreign.example' }, { orderedItems: undefined },
+    { selector: { ...tabSelector, name: 'access_token' } }, { selector: { ...tabSelector, prefix: 'unsafe=' } },
+    { discussionParameter: 'resource-key' }, { discussionParameter: 'session' },
     ...[{ root: [{ id: 'sections] *' }] }, { item: { selector: 'section' } }, { item: { role: 'tab, input' } },
       { idPath: [{ attribute: 'value' }] }, { idPath: Array(5).fill({ tag: 'g' }) },
       { indexSeparator: '-' }, { selectedClass: 'selected current' }, { root: [{ id: 'sections.tab' }] },
@@ -297,6 +290,13 @@ test('ordered items accept a closed signed route and return only bounded IDs', (
   const documentReference = origin + '/library/d/document_1234/view?tab=t.history';
   const frame = { ...sample(), title: '', text: '', controls: [], nextControlsOffset: null, documentReference, orderedItems };
   assert.equal(validateTextResult(frame), frame);
+  assert.equal(validateTextResult(frame, [route]), frame);
+  assert.throws(() => validateTextResult(frame, [{ ...route, selector: { ...tabSelector, name: 'section' } }]), /VISUAL_RESULT_INVALID/u);
+  const otherProvider = { ...route, selector: { ...tabSelector, name: 'section', prefix: 'section.' } };
+  const otherReference = projectVisualDocumentReference(origin + '/library/d/document_1234/view?section=section.history&tracker=private', [otherProvider]);
+  assert.equal(otherReference.selectedId, 'history');
+  assert.equal(validateTextResult({ ...frame, documentReference: otherReference.reference }, [otherProvider]).documentReference,
+    origin + '/library/d/document_1234/view?section=section.history');
   assert.equal(validateTextResult({ ...frame, orderedItems: null, scanLimited: true }).orderedItems, null);
   for (const change of [{ documentReference: documentReference.replace('.history', '.overview') },
     { documentReference: documentReference + '&unrelated=secret' }, { nextOffset: 2 }, { pageUrl: documentReference },
@@ -324,50 +324,69 @@ test('structural matching accepts only explicit role and exact DOM tokens from t
   assert.equal(validVisualArguments('click', { controlMatch, frameId: sample().frameId, x: 10, y: 10 }), false);
   assert.throws(() => validateTextResult({ ...sample(), privateControlMatch: 'renderer-handle' }), /VISUAL_RESULT_INVALID/u);
 });
-test('only the signed Google route can request the closed revision card projection', () => {
-  const origin = 'https://docs.google.com';
-  const route = { origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true };
+test('only a signed route can supply list field projections and scoped controls', () => {
+  const origin = 'https://files.test';
+  const listFields = { rootPath: [{ role: 'complementary', className: 'records' }, { role: 'list' }],
+    itemPath: [{ className: 'record-group' }, { role: 'listitem' }], labelField: { className: 'record-title' }, details: { className: 'detail' },
+    selectedClass: 'selected' };
+  const route = { origin, prefix: '/files/', suffix: '/view', selector: 'none', listFields };
   assert.deepEqual(normalizeVisualReferenceRoutes([route], [origin], 'text'), [route]);
-  for (const change of [{ origin: 'https://other.example' }, { prefix: '/file/d/' }, { suffix: '/view' },
-    { readGoogleRevisions: false }]) {
+  for (const change of [{ origin: 'https://other.example' }, { listFields: false },
+    { listFields: { ...listFields, labelField: { selector: 'form textarea' } } },
+    { listFields: { ...listFields, currentLabels: [] } }]) {
     const changed = { ...route, ...change };
-    assert.throws(() => normalizeVisualReferenceRoutes([changed], [changed.origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
+    assert.throws(() => normalizeVisualReferenceRoutes([changed], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   }
-  const args = { controlView: 'google-revisions', includeControls: true, controlOffset: 5 };
+  const args = { controlView: 'list-items', includeControls: true, controlOffset: 5 };
   assert.equal(validVisualArguments('read-text', args), true);
-  for (const field of [{ controlQuery: 'value' }, { includeControls: false }, { embeddedControlPath: '/pane' },
+  for (const field of [{ includeControls: false }, { embeddedControlPath: '/pane' },
     { expectedPageUrl: origin + '/public' }]) assert.equal(validVisualArguments('read-text', { ...args, ...field }), false);
 
   const card = { role: 'listitem', label: 'Previous version', itemText: 'Reviewer',
-    itemTop: 16, x: 1200, y: 70, selected: true, current: false };
+    itemTop: 16, x: 1200, y: 70, selected: true };
   const result = { ...sample(), title: '', text: '', controls: [card], nextControlsOffset: null,
-    documentReference: origin + '/document/d/synthetic_item_01/edit?tab=t.0',
-    googleRevisionHistory: true, listViewport: { top: 0, remaining: 0, height: 100 } };
+    documentReference: origin + '/files/synthetic_item_01/view',
+    listFields: true, listViewport: { top: 0, remaining: 0, height: 100 } };
   assert.deepEqual(validateTextResult(result), result);
-  for (const change of [{ googleRevisionHistory: undefined }, { documentReference: undefined }, { title: 'Unrelated page title' },
-    { documentReference: 'https://other.example/document/d/synthetic_item_01/edit' },
-    { controls: [{ ...card, current: 'false' }] }, { controls: [{ ...card, itemTop: undefined }] },
+  for (const change of [{ listFields: undefined }, { documentReference: undefined }, { title: 'Unrelated page title' },
+    { documentReference: 'http://files.test/files/synthetic_item_01/view' },
+    { controls: [{ ...card, current: false }] }, { controls: [{ ...card, itemTop: undefined }] },
     { controls: [{ ...card, value: 'editable draft' }] }, { pageUrl: result.documentReference }]) {
     assert.throws(() => validateTextResult({ ...result, ...change }), /VISUAL_RESULT_INVALID/u);
   }
-  const { googleRevisionHistory, ...ordinaryList } = result;
-  assert.equal(googleRevisionHistory, true);
+  const { listFields: hasListFields, ...ordinaryList } = result;
+  assert.equal(hasListFields, true);
   assert.throws(() => validateTextResult(ordinaryList), /VISUAL_RESULT_INVALID/u);
-  const click = { frameId: result.frameId, x: card.x, y: card.y, selectedRevisionMenu: true };
-  assert.equal(validVisualArguments('click', click), true);
-  assert.equal(validVisualArguments('follow-link', click), false);
-  assert.equal(validVisualArguments('click', { ...click, expectedButtonLabel: 'More actions' }), false);
-  assert.equal(validVisualArguments('click', { ...click, selectedRevisionMenu: false }), false);
-  const folder = { frameId: result.frameId, step: 'root' };
-  assert.equal(validVisualArguments('drive-revision-folder', folder), true);
-  assert.equal(validVisualArguments('drive-revision-folder', { ...folder, step: 'any-folder' }), false);
-  assert.equal(validVisualArguments('drive-revision-folder', { ...folder, x: 10 }), false);
+  const controlMatch = { role: 'button', labels: ['More actions'], withinSelectedItem: result.frameId };
+  assert.equal(validVisualArguments('read-text', { controlMatch }), true);
+  assert.equal(validVisualArguments('read-text', { controlMatch: { ...controlMatch, withinSelectedItem: 'unbound' } }), false);
+  assert.equal(validVisualArguments('read-text', { controlMatch: { ...controlMatch,
+    requiredSelection: { role: 'row', attribute: 'data-id', value: 'sample' } } }), false);
+  assert.equal(validVisualArguments('click', { frameId: result.frameId, x: card.x, y: card.y, selectedCardMenu: true }), false);
+});
+
+test('direct child buttons require a signed origin, path and literal label list', () => {
+  const origin = 'https://editor.test', child = 'https://picker.test';
+  const button = { id: 'apply', origin: child, pathPrefix: '/chooser/', labels: ['Apply'] };
+  const route = { origin, prefix: '/docs/', suffix: '/edit', selector: 'none', embeddedButtons: [button] };
+  const normalize = value => normalizeVisualReferenceRoutes([value], [origin, child], 'text');
+  assert.deepEqual(normalize(route), [route]);
+  for (const change of [{ origin: 'https://foreign.test' }, { pathPrefix: '/chooser' }, { labels: [''] }, { selector: 'button' }]) {
+    assert.throws(() => normalize({ ...route, embeddedButtons: [{ ...button, ...change }] }),
+      /VISUAL_REFERENCE_POLICY_INVALID/u);
+  }
+  assert.throws(() => normalize({ ...route, embeddedButtons: [button, button] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
+  const args = { frameId: sample().frameId, buttonId: 'apply' };
+  assert.equal(validVisualArguments('click-embedded-button', args), true);
+  for (const extra of [{ buttonId: '../apply' }, { x: 10 }, { labels: ['Other'] }]) {
+    assert.equal(validVisualArguments('click-embedded-button', { ...args, ...extra }), false);
+  }
 });
 
 test('a Drive revision download flags only one reviewed file input', () => {
-  const args = { frameId: sample().frameId, x: 10, y: 20, driveVersionDownload: true };
+  const args = { frameId: sample().frameId, x: 10, y: 20, preparedAttachment: true };
   assert.equal(validVisualArguments('download-attachment', args), true);
-  assert.equal(validVisualArguments('download-attachment', { ...args, driveVersionDownload: false }), false);
+  assert.equal(validVisualArguments('download-attachment', { ...args, preparedAttachment: false }), false);
   assert.equal(validVisualArguments('download-attachment', { ...args, inlineMimeType: 'text/csv' }), false);
   assert.equal(validVisualArguments('download-attachment', { ...args, frameId: '' }), false);
   assert.equal(validVisualArguments('click', args), false);
@@ -469,17 +488,11 @@ test('embedded text stays read-only and control input requires its own signed ro
   assert.throws(() => normalize({ ...route, inputPanelPaths: ['/another-panel'] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
 });
 
-test('Drive move folder control only accepts an exact folder and the signed picker path', async () => {
-  const { validVisualArguments } = await import('../host-runtime/scripts/trelio-visual-result.mjs');
-  const choice = { folderId: 'synthetic_folder_1234', action: 'select' };
-  const args = { embeddedControlPath: '/picker/minpick/main', includeControls: true, driveFolderChoice: choice };
-  assert.equal(validVisualArguments('read-text', args), true);
-  assert.equal(validVisualArguments('read-text', { ...args, driveFolderChoice: { ...choice, action: 'move' } }), true);
-  for (const change of [{ embeddedControlPath: '/picker' }, { includeControls: false }, { controlQuery: 'Move' },
-    { driveFolderChoice: { ...choice, folderId: 'folder/invalid' } },
-    { driveFolderChoice: { ...choice, action: 'open' } },
-    { driveFolderChoice: { ...choice, selector: 'tr' } }]) {
-    assert.equal(validVisualArguments('read-text', { ...args, ...change }), false);
+test('a provider-specific picker command cannot bypass the signed item recipe', () => {
+  const args = { embeddedControlPath: '/picker/minpick/main', includeControls: true };
+  for (const action of ['select', 'move']) {
+    assert.equal(validVisualArguments('read-text', { ...args,
+      driveFolderChoice: { folderId: 'synthetic_folder_1234', action } }), false);
   }
 });
 
@@ -558,11 +571,11 @@ test('native exact page controls and field checks refuse stale routes and protec
       response.end(`<!doctype html><title>Comments</title>
         <button role="menuitem" id="copy-discussion" onclick="copy(this)">Link to this comment</button>
         <button role="menuitem" id="other-discussion" onclick="copy(this, '/document/d/fixture_comments_02/edit')">Foreign comment link</button>
-        <button role="menuitem" id="ambiguous-discussion" onclick="copy(this, location.pathname, '&disco=SECOND')">Ambiguous comment link</button>
+        <button role="menuitem" id="ambiguous-discussion" onclick="copy(this, location.pathname, '&thread=SECOND')">Ambiguous comment link</button>
         <output></output>
         <script>function copy(button, path = location.pathname, extra = '') {
           document.querySelector('output').textContent = button.id;
-          navigator.clipboard.writeText(location.origin + path + '?disco=Root_123-45&resourcekey=PRIVATE_KEY' + extra + '#private');
+          navigator.clipboard.writeText(location.origin + path + '?thread=Root_123-45&resourcekey=PRIVATE_KEY' + extra + '#private');
         }</script>`);
       return;
     }
@@ -608,7 +621,9 @@ test('native exact page controls and field checks refuse stale routes and protec
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
     origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
     observationMode: 'text', semanticControls: true, fieldCheckPolicy: { origins: [origin], labels: ['Record title'] },
-    referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab' }], captureCopyLink: true,
+    referenceRoutes: [
+      { origin, prefix: '/document/d/', suffix: '/edit', selector: 'none', discussionParameter: 'thread' },
+    ], captureCopyLink: true,
     // Include the native pacing slots for credential forms, exact row
     // actions and all three signed copy attempts.
     testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 140_000 } });
@@ -709,9 +724,103 @@ test('native exact page controls and field checks refuse stale routes and protec
   assert.equal(discussion.state, 'ready', discussion.reason);
   assert.equal(discussion.discussionId, 'Root_123-45');
   assert.equal(discussion.url, commentFile);
-  assert.doesNotMatch(JSON.stringify(discussion), /PRIVATE_KEY|#private|disco=/u);
+  assert.doesNotMatch(JSON.stringify(discussion), /PRIVATE_KEY|#private|thread=/u);
   assert.equal((await capture('other-discussion')).reason, 'navigation_blocked');
   assert.equal((await capture('ambiguous-discussion')).reason, 'navigation_blocked');
+});
+
+test('native signed card and child controls keep other field values private', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 90_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'record-cards-')));
+  const keyFile = path.join(directory, 'leaf.key'), certFile = path.join(directory, 'leaf.pem');
+  let browser, server;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server?.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+  const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+  const testTlsSpki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+  server = https.createServer({ key, cert }, (request, response) => {
+    response.setHeader('Content-Type', 'text/html; charset=utf-8');
+    if (request.url === '/chooser/embedded') {
+      response.end(`<!doctype html><button onclick="if (event.isTrusted) parent.document.querySelector('#choice').textContent = 'Chooser accepted'">Accept chooser</button>`);
+      return;
+    }
+    response.end(`<!doctype html><title>History</title>
+        <style>.card { position: relative; width: 400px; padding: 14px 28px }
+          .card button { position: absolute; right: 16px; top: 16px }
+          .card textarea { margin-left: 12px }</style>
+        <aside role="complementary" class="history"><div role="list">
+          <div class="group"><div role="listitem" class="card">
+            <div class="caption"><textarea>Latest report</textarea></div>
+            <div class="details">Current<br>Reviewer A</div>
+            <button aria-label="Options" onclick="document.querySelector('output').textContent = 'Wrong item'">Menu</button>
+          </div></div>
+          <div class="group"><div role="listitem" class="card selected">
+            <div class="caption"><textarea>Reviewed report</textarea></div>
+            <div class="details">Reviewer B</div>
+            <input value="PRIVATE_OTHER_FIELD">
+            <button aria-label="Options" onclick="openOptions(this)">Menu</button>
+          </div></div>
+        </div></aside><output></output><p id="choice"></p>
+        <iframe src="/chooser/embedded" style="display:block;width:500px;height:120px"></iframe>
+        <script>function openOptions(button) {
+          document.querySelector('output').textContent = 'Selected menu opened';
+          const caption = button.closest('[role=listitem]').querySelector('.caption');
+          caption.innerHTML = '<form><textarea>PRIVATE_FORM_FIELD</textarea></form>';
+        }</script>`);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `https://127.0.0.1:${server.address().port}`;
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+    observationMode: 'text', semanticControls: true, referenceRoutes: [{ origin, prefix: '/records/d/', suffix: '/view', selector: 'none',
+      embeddedButtons: [{ id: 'accept', origin, pathPrefix: '/chooser/', labels: ['Accept chooser'] }],
+      listFields: {
+        rootPath: [{ role: 'complementary', className: 'history' }, { role: 'list' }],
+        itemPath: [{ className: 'group' }, { role: 'listitem' }],
+        labelField: { className: 'caption' }, details: { className: 'details' }, selectedClass: 'selected',
+      } }],
+    testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 70_000 } });
+  const archiveUrl = origin + '/records/d/archive_1234/view';
+  assert.equal((await browser.call('navigate', { url: archiveUrl })).state, 'ready');
+  const cardArgs = { controlView: 'list-items' };
+  const cards = await browser.call('read-text', cardArgs);
+  assert.equal(cards.state, 'ready', cards.reason);
+  assert.deepEqual(cards.controls.map(({ label, selected, itemText }) => [label, selected, itemText]),
+    [['Latest report', false, 'Current\nReviewer A'], ['Reviewed report', true, 'Reviewer B']]);
+  assert.doesNotMatch(JSON.stringify(cards), /PRIVATE_|privateListSelection/u);
+  const menu = await browser.call('read-text', { controlMatch: { role: 'button', labels: ['Options'], withinSelectedItem: cards.frameId } });
+  assert.equal(menu.state, 'ready', menu.reason);
+  assert.equal(menu.controls.length, 1);
+  const { x, y } = menu.controls[0];
+  const menuResult = await browser.call('click', { frameId: menu.frameId, x, y });
+  assert.equal(menuResult.state, 'ready', menuResult.reason);
+  assert.match(menuResult.text, /Selected menu opened/u);
+  const cardsWithForm = await browser.call('read-text', cardArgs);
+  assert.equal(cardsWithForm.state, 'ready', cardsWithForm.reason);
+  assert.deepEqual(cardsWithForm.controls.map(({ label }) => label), ['Latest report']);
+  assert.doesNotMatch(JSON.stringify(cardsWithForm), /PRIVATE_/u);
+  const chooserFrame = await browser.call('read-text');
+  const accepted = await browser.call('click-embedded-button', { frameId: chooserFrame.frameId, buttonId: 'accept' });
+  assert.equal(accepted.state, 'ready', accepted.reason);
+  let observed = accepted;
+  for (let attempt = 0; attempt < 5 && !observed.text?.includes('Chooser accepted'); attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    observed = await browser.call('read-text');
+  }
+  assert.match(observed.text, /Chooser accepted/u);
 });
 
 test('native public list follows committed redirects and preserves result order below the fold', {
@@ -848,14 +957,14 @@ test('native ordered items read HTML and SVG lists through the same signed shape
     number: { tag: 'text', className: 'position' }, selectedClass: 'current', orderByNumber: true,
   };
   const resources = [
-    { origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab',
+    { origin, prefix: '/document/d/', suffix: '/edit', selector: tabSelector,
       orderedItems: { root: [{ tag: 'div', className: 'topLevelChapterContainerChaptered', role: 'tree' }],
         item: { tag: 'div', className: 'chapter-container' }, idPrefix: htmlIdPrefix,
         selectionPath: [{ tag: 'div', className: 'chapter-item' }, { role: 'treeitem', className: 'chapter-item-label-and-buttons-container' }],
         requireExpanded: { className: 'chapterItemArrowContainer' } } },
-    { origin, prefix: '/gallery/d/', suffix: '/view', selector: 'slide',
+    { origin, prefix: '/gallery/d/', suffix: '/view', selector: slideSelector,
       orderedItems: { ...numberedItems, indexSeparator: '-' } },
-    { origin, prefix: '/portfolio/d/', suffix: '/view', selector: 'slide', orderedItems: numberedItems },
+    { origin, prefix: '/portfolio/d/', suffix: '/view', selector: slideSelector, orderedItems: numberedItems },
   ];
   browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },

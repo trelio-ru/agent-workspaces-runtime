@@ -1,5 +1,5 @@
 import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
-import { buildTextObserverScript, visualOptionLabel, validateTextResult, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, readableLinkUrl, readablePageUrl } from './trelio-browser-text.mjs';
+import { buildTextObserverScript, visualOptionLabel, validateTextResult, projectVisualDocumentReference, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, readableLinkUrl, readablePageUrl } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
@@ -174,14 +174,14 @@ export async function waitVisualBrowserStopped(child, closed, deadlineAt) {
 // Loopback belongs to the private transport, never the navigation/content
 // policy. Explicit permission also covers Chrome Local Network Access checks;
 // CSP restricts connections to the one random-port authenticated host server.
-export function visualExtensionManifest(matches, port, observationMode = 'image', attachmentDownloads = false, audioDownloads = false, profileAuthentication = false, privateClipboard = false, captureCopyLink = false, vectorThumbnails = false) {
+export function visualExtensionManifest(matches, port, observationMode = 'image', attachmentDownloads = false, audioDownloads = false, profileAuthentication = false, privateClipboard = false, captureCopyLink = false, vectorThumbnails = false, embeddedButtons = false) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw fault('invalid_input');
   // Restore cookies for the isolated profile's identity hosts even when the
   // current pass cannot visit them. Content matches and navigation rules stay
   // scoped to the current pass. The extension cannot connect to another host.
   const cookieHosts = profileAuthentication ? ['http://*/*', 'https://*/*'] : [];
   return { manifest_version: 3, name: 'Trelio Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
-    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
+    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink || embeddedButtons ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
     background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', ...(observationMode === 'text' ? ['text-observer.js'] : []), ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' }, ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],
   };
@@ -263,7 +263,7 @@ async function deriveVisualPng(bytes, originalBase64, maxEdge, renderPng, vector
  * files last 24h, at most 32/200 MiB per personal account; cleanup never follows
  * links, deletes unknown entries, or evicts a fresh file another tool may read.
  */
-export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, internalOfficeExport, temporaryMimeType, pngThumbnail, svgThumbnail, resizePng } = {}) {
+export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, temporaryMimeType, pngThumbnail, svgThumbnail, resizePng } = {}) {
   const opaque = allowOpaque && !audioOnly && file?.explicitFile === true;
   const expectedFields = opaque ? 'dataBase64,explicitFile,mimeType' : 'dataBase64,mimeType';
   if (!file || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
@@ -315,11 +315,10 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     const typedRoot = path.join(directory, 'attachments');
     const opaqueRoot = path.join(directory, 'opaque-attachments');
     const namedRoot = path.join(directory, 'attachments-by-extension');
-    if (internalOfficeExport && format.extension !== internalOfficeExport) throw fault('attachment_unsupported');
     const browserExtension = retainedDownloadExtension(file.browserExtension);
     const selectedExtension = retainedDownloadExtension(file.sourceExtension)
       ?? (browserExtension?.toLowerCase() === 'zip' && format.extension !== 'zip' ? undefined : browserExtension);
-    const extension = internalOfficeExport || (!temporaryMimeType && !audioOnly && !derivative && selectedExtension) || format.extension;
+    const extension = (!temporaryMimeType && !audioOnly && !derivative && selectedExtension) || format.extension;
     // Older runtimes already understand these suffixes in namedRoot, but
     // reject new extensions when sweeping the legacy typed cache.
     const root = extension !== format.extension || ['md', 'tsv', 'epub'].includes(format.extension)
@@ -547,7 +546,7 @@ export class ExtensionVisualBrowser {
       || !semanticControls || !referenceRoutes.length)) throw fault('invalid_input');
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
-    attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads);
+    attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins);
     Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
     this.authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
     this.manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: policy.fixtureOnly });
@@ -901,10 +900,13 @@ export class ExtensionVisualBrowser {
     const privateClipboard = this.tablePaste && this.#headless && !manual && !this.standaloneBrowser;
     const captureCopyLink = this.captureCopyLink && this.#headless && !manual && !this.standaloneBrowser;
     const config = { privateClipboard, captureCopyLink, endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
-      redactCredentialForms, ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
+      semanticControls: this.semanticControls, redactCredentialForms,
+      ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
       ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
     const vectorThumbnails = !this.standaloneBrowser && this.attachmentFilePolicy !== null;
-    const manifest = visualExtensionManifest(matches, this.#server.address().port, textObserver ? 'text' : 'image', this.attachmentDownloads, this.audioDownloads, this.profileAuthentication, privateClipboard, captureCopyLink, vectorThumbnails);
+    const embeddedButtons = !manual && this.semanticControls && !this.standaloneBrowser
+      && this.referenceRoutes.some(route => route.embeddedButtons?.length);
+    const manifest = visualExtensionManifest(matches, this.#server.address().port, textObserver ? 'text' : 'image', this.attachmentDownloads, this.audioDownloads, this.profileAuthentication, privateClipboard, captureCopyLink, vectorThumbnails, embeddedButtons);
     await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
     if (vectorThumbnails) {
       // The hidden codec document can load only its fixed script and Blob
@@ -921,7 +923,7 @@ export class ExtensionVisualBrowser {
     // stay in host/extension RAM and the AEAD snapshot, never in worker source.
     const pageAddress = `url => (${readablePageUrl.toString()})(url, ${readableLinkUrl.toString()})`;
     const embeddedControl = `{ inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }`;
-    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()}, ${captureCopyLink ? visualCopyLinkRouter.toString() : 'null'}, ${pageAddress}, ${embeddedControl});`, { mode: 0o600 });
+    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()}, ${captureCopyLink ? visualCopyLinkRouter.toString() : 'null'}, ${pageAddress}, ${embeddedControl}, ${projectVisualDocumentReference.toString()});`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
@@ -1048,8 +1050,7 @@ export class ExtensionVisualBrowser {
       const id = crypto.randomUUID();
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-office-attachment',
-        'read-drive-attachment', 'read-temporary-attachment', 'fit-png-image', 'fit-svg-image'].includes(operation);
+      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-temporary-attachment', 'fit-png-image', 'fit-svg-image'].includes(operation);
       const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
@@ -1283,7 +1284,7 @@ export class ExtensionVisualBrowser {
       && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-attachment' && (!this.attachmentDownloads
-      || (args.temporaryMimeType || args.pngThumbnail || args.svgThumbnail) && this.standaloneBrowser
+      || (Object.hasOwn(args, 'temporaryMimeType') || args.pngThumbnail || args.svgThumbnail) && this.standaloneBrowser
       || args.svgThumbnail && !this.attachmentFilePolicy))
       return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-audio' && !this.audioDownloads) return Promise.resolve(visualStatus('error', 'invalid_input'));
@@ -1517,9 +1518,7 @@ export class ExtensionVisualBrowser {
       // a private read as a normal file download if the owner spans an upgrade.
       let wireOperation = operation;
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
-      if (args.internalOfficeExport) wireOperation = 'read-office-attachment';
-      if (args.internalDriveRead) wireOperation = 'read-drive-attachment';
-      if (args.temporaryMimeType) wireOperation = 'read-temporary-attachment';
+      if (Object.hasOwn(args, 'temporaryMimeType')) wireOperation = 'read-temporary-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const { pngThumbnail, svgThumbnail, ...wireArgs } = args;
       const value = await this.#send(wireOperation, wireArgs, signal);
@@ -1592,7 +1591,7 @@ export class ExtensionVisualBrowser {
         // lives in the current launch's private directory, independent of the
         // retained files the user may still need. Both lanes keep the same
         // native content checks and bounded storage.
-        const directory = args.internalOfficeExport || args.internalDriveRead || args.temporaryMimeType
+        const directory = Object.hasOwn(args, 'temporaryMimeType')
           ? this.#directory : this.store.directory;
         const resizePng = pngThumbnail === undefined && svgThumbnail === undefined ? undefined : async (dataBase64, maxEdge) => {
           const rendered = await this.#send(svgThumbnail === undefined ? 'fit-png-image' : 'fit-svg-image', { dataBase64, maxEdge }, signal);
@@ -1601,7 +1600,7 @@ export class ExtensionVisualBrowser {
           return rendered;
         };
         return await saveVisualAttachment(directory, file, this.sessionId, { audioOnly, allowOpaque,
-          inlineMimeType: args.inlineMimeType, internalOfficeExport: args.internalOfficeExport, temporaryMimeType: args.temporaryMimeType,
+          inlineMimeType: args.inlineMimeType, temporaryMimeType: args.temporaryMimeType,
           pngThumbnail, svgThumbnail, resizePng });
       }
       if (operation === 'capture-copy-link') {
@@ -1619,7 +1618,7 @@ export class ExtensionVisualBrowser {
           sessionId: this.sessionId, files: uploadFingerprints }, operation, args);
       }
       const response = { kind: value.kind || VISUAL_RESULT_KIND, sessionId: this.sessionId, reason: 'none', ...value };
-      return value.kind === TEXT_KIND ? validateTextResult(response) : normalizeBrowserVisualResult(response);
+      return value.kind === TEXT_KIND ? validateTextResult(response, this.referenceRoutes) : normalizeBrowserVisualResult(response);
     });
     this.#tail = result.catch(() => {});
     return result.catch(error => {

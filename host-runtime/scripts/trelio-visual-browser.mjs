@@ -1,4 +1,5 @@
 import { crc32, inflateRawSync } from 'node:zlib';
+import { validEmbeddedTextPath } from './trelio-browser-text.mjs';
 
 const fault = code => Object.assign(new Error(code), { code });
 const sourcePath = /\.(?:js|mjs|css|json|map|xml|txt|pdf|wasm|zip|exe|dmg)$/iu;
@@ -289,15 +290,24 @@ export function visualAttachmentFormat(bytes, mimeType) {
 }
 
 // File-only origins never join navigation, content script or credential scope.
-export function normalizeVisualAttachmentFilePolicy(value, attachmentDownloads) {
+export function normalizeVisualAttachmentFilePolicy(value, attachmentDownloads, browserOrigins = []) {
   if (value === null) return null;
   if (!attachmentDownloads || !value || typeof value !== 'object' || Array.isArray(value)
-    || Object.keys(value).join() !== 'origins'
+    || !Object.hasOwn(value, 'origins') || Object.keys(value).some(key => !['origins', 'preparation'].includes(key))
     || !Array.isArray(value.origins) || value.origins.length > 8
     || new Set(value.origins).size !== value.origins.length
     || value.origins.some(origin => typeof origin !== 'string' || origin.length > 261
       || !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/u.test(origin))) throw fault('invalid_input');
-  return { origins: [...value.origins].sort() };
+  const { preparation } = value;
+  if (Object.hasOwn(value, 'preparation') && (!preparation || Object.keys(preparation).sort().join() !== 'origin,path,sourceOrigin'
+    || !browserOrigins.includes(preparation.sourceOrigin) || !browserOrigins.includes(preparation.origin)
+    || !validEmbeddedTextPath(preparation.path))) throw fault('invalid_input');
+  // The preparation can run while a file dialog sits over a collection.
+  // Bind it to the browser's signed source origin and exact child endpoint,
+  // independently of the pathname used for an individual file reference.
+  return { origins: [...value.origins].sort(), ...(preparation && {
+    preparation: { sourceOrigin: preparation.sourceOrigin, origin: preparation.origin, path: preparation.path },
+  }) };
 }
 
 /** A redirect-only suffix never enters the content or session-cookie scope.

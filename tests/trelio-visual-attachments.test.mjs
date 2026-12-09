@@ -18,7 +18,7 @@ test('temporary downloads use the exact native click and expected MIME', () => {
   assert.equal(validVisualArguments('download-attachment', { ...args, temporaryMimeType: 'application/pdf' }), true);
   assert.equal(validVisualArguments('click', args), false);
   for (const change of [{ frameId: 'unknown' }, { y: -1 }, { temporaryMimeType: true }, { temporaryMimeType: 'text/html' },
-    { temporaryMimeType: '*/*' }, { inlineMimeType: 'text/csv' }, { internalOfficeExport: 'docx' }, { url: 'https://other.example/file' }]) {
+    { temporaryMimeType: '*/*' }, { inlineMimeType: 'text/csv' }, { temporaryOriginal: true }, { url: 'https://other.example/file' }]) {
     assert.equal(validVisualArguments('download-attachment', { ...args, ...change }), false);
   }
 });
@@ -61,21 +61,21 @@ test('a thumbnail preserves source provenance and puts only verified PNG bytes i
   assert.deepEqual(await fs.readdir(root), [path.basename(receipt.filePath)]);
 });
 
-test('private Drive read-back accepts only the native file click shape', () => {
-  const bound = { frameId: randomUUID(), x: 1, y: 1, internalDriveRead: true };
+test('a temporary original accepts only the native file click shape', () => {
+  const bound = { frameId: randomUUID(), x: 1, y: 1, temporaryMimeType: null };
   assert.equal(validVisualArguments('download-attachment', bound), true);
   for (const change of [{ frameId: 'unknown' }, { y: -1 }, { inlineMimeType: 'text/csv' },
-    { driveVersionDownload: true }, { internalOfficeExport: 'docx' }]) {
+    { preparedAttachment: true }, { temporaryMimeType: false }]) {
     assert.equal(validVisualArguments('download-attachment', { ...bound, ...change }), false);
   }
 });
 
 test('Sheets PDF opt-in is exclusive and attached to one fresh file click', () => {
-  const args = { frameId: randomUUID(), x: 1, y: 1, sheetPdfExport: true };
+  const args = { frameId: randomUUID(), x: 1, y: 1, pdfFormDownload: true };
   assert.equal(validVisualArguments('download-attachment', args), true);
   assert.equal(validVisualArguments('click', args), false);
-  for (const change of [{ frameId: 'unknown' }, { y: -1 }, { sheetPdfExport: false }, { sheetPdfExport: '/pdf' },
-    { inlineMimeType: 'text/csv' }, { driveVersionDownload: true }, { internalOfficeExport: 'docx' }, { internalDriveRead: true }]) {
+  for (const change of [{ frameId: 'unknown' }, { y: -1 }, { pdfFormDownload: false }, { pdfFormDownload: '/pdf' },
+    { inlineMimeType: 'text/csv' }, { preparedAttachment: true }, { temporaryMimeType: null }]) {
     assert.equal(validVisualArguments('download-attachment', { ...args, ...change }), false);
   }
 });
@@ -83,6 +83,14 @@ test('Sheets PDF opt-in is exclusive and attached to one fresh file click', () =
 test('file-only destinations and diagnostic stages have a closed signed contract', () => {
   const origins = ['https://z.files.test', 'https://a.files.test'];
   assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins }, true), { origins: [...origins].sort() });
+  const preparation = { sourceOrigin: 'https://app.example', origin: 'https://files.example', path: '/prepare' };
+  const browserOrigins = [preparation.sourceOrigin, preparation.origin];
+  assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins, preparation }, true, browserOrigins),
+    { origins: [...origins].sort(), preparation });
+  for (const change of [{ sourceOrigin: 'https://foreign.example' }, { origin: 'https://foreign.example' }, { path: '/prepare?extra=1' }]) {
+    assert.throws(() => normalizeVisualAttachmentFilePolicy({ origins, preparation: { ...preparation, ...change } }, true, browserOrigins),
+      { code: 'invalid_input' });
+  }
   assert.throws(() => normalizeVisualAttachmentFilePolicy({ origins }, false), { code: 'invalid_input' });
   for (const origin of ['https://localhost', 'https://127.0.0.1', 'https://a.files.test:443',
     'http://a.files.test', 'https://a.files.test/path', 'https://user@a.files.test']) {
@@ -460,11 +468,11 @@ test('maximum-size original uses canonical decoding and a full cache never evict
     await fs.mkdir(launch, { mode: 0o700 });
     const pptx = { mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
       dataBase64: zip(['[Content_Types].xml', 'ppt/presentation.xml']).toString('base64'), browserExtension: 'zip' };
-    const internal = await saveVisualAttachment(launch, pptx, sessionId, { internalOfficeExport: 'pptx' });
+    const internal = await saveVisualAttachment(launch, pptx, sessionId, { temporaryMimeType: pptx.mimeType });
     assert.equal(internal.mimeType, pptx.mimeType);
     assert.equal(path.dirname(internal.filePath), path.join(launch, 'attachments'));
     assert.equal(path.extname(internal.filePath), '.pptx');
-    await assert.rejects(saveVisualAttachment(launch, pptx, sessionId, { internalOfficeExport: 'xlsx' }), {code:'attachment_unsupported'});
+    await assert.rejects(saveVisualAttachment(launch, pptx, sessionId, { temporaryMimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), {code:'attachment_unsupported'});
     const text = Buffer.from('Temporary text from a native action');
     const source = { mimeType: 'text/plain', dataBase64: text.toString('base64'), browserExtension: 'csv' };
     const temporary = await saveVisualAttachment(launch, source, sessionId, { temporaryMimeType: 'text/plain' });

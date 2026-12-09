@@ -7,6 +7,12 @@ import { visualAttachmentRouter, visualCopyLinkRouter } from '../host-runtime/sc
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { projectVisualDocumentReference } from '../host-runtime/scripts/trelio-browser-text.mjs';
+
+const tabSelector = { name: 'tab', source: 'query', target: 'query', prefix: 't.', format: 'opaque', maxLength: 80 };
+const gidSelector = { name: 'gid', source: 'query-or-exact-fragment', target: 'fragment', prefix: '', format: 'decimal', maxLength: 14 };
+const slideSelector = { name: 'slide', source: 'fragment', target: 'fragment', prefix: 'id.', format: 'opaque', maxLength: 120 };
+
 // Materialize the same worker dependencies as the installed extension.
 const startWorker = (config, context) => {
   context.AbortController ??= AbortController;
@@ -15,14 +21,13 @@ const startWorker = (config, context) => {
   // Each test preserves its own timers for native replies, leases and cleanup.
   let time = 0;
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, undefined, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} });`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, undefined, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()});`, context);
 };
-
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, drivePickerProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -45,9 +50,9 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       async convertToBlob() { return { async arrayBuffer() { return Uint8Array.of(1, 2, 3).buffer; } }; }
     },
     chrome: {
-      ...(drivePickerProbe ? { scripting: { executeScript: drivePickerProbe } } : {}),
+      ...(embeddedButtonProbe ? { scripting: { executeScript: embeddedButtonProbe } } : {}),
       ...(copiedLink ? { scripting: { async executeScript() { return [{ result: true }]; } } } : {}),
-      ...(drivePickerProbe || pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
+      ...(pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
       ...(svgWire ? { offscreen: { createDocument: svgWire.open, closeDocument: svgWire.close } } : {}),
       runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } },
         ...(svgWire ? { getURL: name => 'chrome-extension://fixture/' + name,
@@ -185,7 +190,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
     observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
-    attachmentDownloads: Boolean(drivePickerProbe || pngCodec || svgWire),
+    attachmentDownloads: Boolean(pngCodec || svgWire),
+    semanticControls: !image,
     assistantBrowserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -486,8 +492,8 @@ test('a frame that expires during the pacing wait cannot dispatch native input',
 
 test('a signed editor route projects only the top document ID and its valid selected tab', async () => {
   const worker = await dialogWorker({ referenceRoutes: [
-    { origin: 'https://example.test', prefix: '/docs/d/', suffix: '/edit', selector: 'tab' },
-    { origin: 'https://example.test', prefix: '/sheets/d/', suffix: '/edit', selector: 'gid' },
+    { origin: 'https://example.test', prefix: '/docs/d/', suffix: '/edit', selector: tabSelector },
+    { origin: 'https://example.test', prefix: '/sheets/d/', suffix: '/edit', selector: gidSelector },
   ] });
   for (const [input, expected] of [
     ['/docs/d/document_1234/edit?state=PRIVATE&tab=t.2#PRIVATE', '/docs/d/document_1234/edit?tab=t.2'],
@@ -506,7 +512,7 @@ test('a signed editor route projects only the top document ID and its valid sele
 
 test('a signed presentation route projects the committed slide fragment without leaking other URL data', async () => {
   const worker = await dialogWorker({ splitFrameFragment: true, referenceRoutes: [
-    { origin: 'https://example.test', prefix: '/presentation/d/', suffix: '/edit', selector: 'slide' },
+    { origin: 'https://example.test', prefix: '/presentation/d/', suffix: '/edit', selector: slideSelector },
   ] });
   const deck = 'https://example.test/presentation/d/presentation_1234/edit';
   for (const [location, expected] of [
@@ -532,10 +538,13 @@ test('ordered items read the bound route and expire any input permission across 
   let action = 'normal', worker;
   const page = { offset: 0, total: 2, ids: ['overview', 'history'], selectedId: 'history', orderSha256: 'a'.repeat(64) };
   worker = await dialogWorker({ plainInput: true, leaseMs: 120_000, referenceRoutes: [
-    { origin, prefix: '/records/d/', suffix: '/edit', selector: 'tab', orderedItems: policy },
-    { origin, prefix: '/other/d/', suffix: '/edit', selector: 'tab' },
+    { origin, prefix: '/records/d/', suffix: '/edit', selector: tabSelector, orderedItems: policy },
+    { origin, prefix: '/other/d/', suffix: '/edit', selector: tabSelector },
   ], textObservation(message) {
-    if (!message.readOrderedItems) return undefined;
+    if (!message.readOrderedItems) {
+      if (action === 'replace') worker.replaceCommittedUrl(signedUrl + '?tab=t.overview');
+      return undefined;
+    }
     reads.push(JSON.parse(JSON.stringify(message)));
     if (action === 'credential') return true;
     if (action === 'replace') worker.replaceCommittedUrl(signedUrl + '?tab=t.overview');
@@ -558,6 +567,11 @@ test('ordered items read the bound route and expire any input permission across 
   assert.equal((await worker.dispatch('key', { frameId: view.frameId, key: 'Enter' })).reason, 'stale_frame');
   assert.equal(worker.counts().clicks, 0);
 
+  action = 'replace';
+  const staleText = await worker.dispatch('read-text');
+  assert.equal(staleText.reason, 'stale_frame');
+  assert.equal(staleText.documentReference, undefined);
+  worker.replaceCommittedUrl(signedUrl + '?tab=t.history');
   for (const [mode, reason] of [['credential', 'manual_control_active'], ['mismatch', 'stale_frame'], ['replace', 'stale_frame']]) {
     action = mode;
     const result = await read();
@@ -574,7 +588,7 @@ test('ordered items read the bound route and expire any input permission across 
   assert.equal(reads.length, previous);
 
   const standalone = await dialogWorker({ standaloneBrowser: true,
-    referenceRoutes: [{ origin, prefix: '/records/d/', suffix: '/edit', selector: 'tab', orderedItems: policy }] });
+    referenceRoutes: [{ origin, prefix: '/records/d/', suffix: '/edit', selector: tabSelector, orderedItems: policy }] });
   assert.equal((await standalone.dispatch('navigate', { url: signedUrl + '?tab=t.history' })).state, 'ready');
   assert.equal((await standalone.dispatch('read-text', readArgs)).reason, 'invalid_input');
 });
@@ -616,49 +630,62 @@ test('exact page controls bind rows and input to the committed path', async () =
   assert.equal(worker.counts().clicks, 0);
 });
 
-test('a revision menu click stays with the same selected card and uses the fresh native menu point', async () => {
+test('ordinary control matching binds a click to the previously observed selected list item', async () => {
   const source = 'https://example.test/document/d/document_1234/edit';
+  const recipe = { rootPath: [{ className: 'sidebar' }, { role: 'list' }], itemPath: [{ className: 'group' }, { role: 'listitem' }],
+    labelField: { className: 'caption' }, details: { className: 'details' }, selectedClass: 'active' };
   const card = { role: 'listitem', label: 'Previous version', itemText: 'Reviewer',
-    itemTop: 16, x: 620, y: 70, selected: true, current: false };
+    itemTop: 16, x: 620, y: 70, selected: true };
   let key = 'original-handles', x = 756;
   const worker = await dialogWorker({ plainInput: true, referenceRoutes: [
-    { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true },
+    { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: tabSelector, listFields: recipe },
   ], textObservation(request) {
-    if (request.controlView !== 'google-revisions') return {};
-    assert.equal(request.googleRevisions, true);
-    return { title: '', text: '', googleRevisionHistory: true, controls: [card],
-      listViewport: { top: 0, remaining: 0, height: 100 }, nextControlsOffset: null,
-      privateRevisionMenu: { key, x, y: 68, cardX: card.x, cardY: card.y } };
+    if (!request.controlView && !request.controlMatch) return {};
+    assert.deepEqual(JSON.parse(JSON.stringify(request.listFieldPolicy)), recipe);
+    if (request.controlMatch) {
+      assert.equal(request.listSelection.offset, 5);
+      if (request.listSelection.key !== key) return { error: 'embedded_panel_unavailable' };
+      return { title: '', text: '', controls: [{ role: 'button', label: 'Options', x, y: 68 }],
+        privateControlMatch: 'same-button', nextControlsOffset: null };
+    }
+    return { title: '', text: '', listFields: true, controls: [card],
+      listViewport: { top: 0, remaining: 0, height: 100 }, nextControlsOffset: null, privateListSelection: key };
   } });
-  const read = () => worker.dispatch('read-text', { controlView: 'google-revisions', controlOffset: 5 });
-  const click = frameId => worker.dispatch('click', { frameId, x: card.x, y: card.y, selectedRevisionMenu: true });
+  const read = () => worker.dispatch('read-text', { controlView: 'list-items', controlOffset: 5 });
+  const match = frame => worker.dispatch('read-text', { controlMatch: { role: 'button', labels: ['Options'], withinSelectedItem: frame.frameId } });
+  const click = frame => worker.dispatch('click', { frameId: frame.frameId, x: frame.controls[0].x, y: frame.controls[0].y });
   const normal = await worker.dispatch('navigate', { url: source });
   assert.equal(normal.state, 'ready');
-  assert.equal((await click(normal.frameId)).reason, 'stale_frame');
+  assert.equal((await match(normal)).reason, 'stale_frame');
   const first = await read();
-  assert.equal(first.googleRevisionHistory, true);
+  assert.equal(first.listFields, true);
   assert.ok(!JSON.stringify(first).includes('original-handles'));
+  const marked = await match(first);
+  assert.equal(marked.state, 'ready', marked.reason);
   key = 'replacement-handles';
-  assert.equal((await click(first.frameId)).reason, 'stale_frame');
+  assert.equal((await click(marked)).reason, 'stale_frame');
   assert.equal(worker.counts().clicks, 0);
   const second = await read();
+  const reviewed = await match(second);
+  assert.equal(reviewed.state, 'ready', reviewed.reason);
   x = 747;
-  assert.equal((await click(second.frameId)).state, 'ready');
+  assert.equal((await click(reviewed)).state, 'ready');
   assert.equal(worker.counts().clicks, 1);
   const presses = worker.nativeCommands.filter(entry => entry.method === 'Input.dispatchMouseEvent' && entry.args.type === 'mousePressed');
   assert.deepEqual(presses.map(({args}) => [args.x, args.y]), [[747, 68]]);
 });
 
-test('the revision folder picker reuses the reviewed point only inside the same child and element', async () => {
+test('a signed child button keeps the reviewed point in the same frame and element', async () => {
   const source = 'https://example.test/document/d/document_1234/edit';
-  const route = { origin: 'https://drive.google.com', pathPrefix: '/picker/' };
+  const route = { origin: 'https://picker.test', pathPrefix: '/chooser/' };
+  const button = { ...route, id: 'apply', labels: ['Apply change'] };
   let replacement = 'document';
-  const worker = await dialogWorker({ plainInput: true, referenceRoutes: [
-    { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: 'tab', readGoogleRevisions: true },
-  ], drivePickerProbe({ target, args }) {
+  const worker = await dialogWorker({ plainInput: true, origins: ['https://example.test', route.origin], referenceRoutes: [
+    { origin: 'https://example.test', prefix: '/document/d/', suffix: '/edit', selector: tabSelector, embeddedButtons: [button] },
+  ], embeddedButtonProbe({ target, args }) {
     assert.deepEqual({ ...args[0] }, route);
     if (target.allFrames) {
-      assert.deepEqual([...args[1]], ['My Drive', 'Мой диск']);
+      assert.deepEqual([...args[1]], button.labels);
       const afterHover = args[2] !== null;
       if (afterHover) assert.deepEqual({ ...args[2] }, { x: 23, y: 42 });
       return [{ frameId: 0, result: null }, { frameId: 7, documentId: afterHover && replacement === 'document' ? 'new-document' : 'stable',
@@ -673,23 +700,24 @@ test('the revision folder picker reuses the reviewed point only inside the same 
   } });
   const original = await worker.dispatch('navigate', { url: source });
   assert.equal(original.state, 'ready');
-  const chooseRoot = frameId => worker.dispatch('drive-revision-folder', { frameId, step: 'root' });
-  assert.equal((await chooseRoot(original.frameId)).reason, 'panel_input_not_dispatched');
+  const clickButton = frameId => worker.dispatch('click-embedded-button', { frameId, buttonId: 'apply' });
+  assert.equal((await worker.dispatch('click-embedded-button', { frameId: original.frameId, buttonId: 'foreign' })).reason, 'invalid_input');
+  assert.equal((await clickButton(original.frameId)).reason, 'panel_input_not_dispatched');
   assert.equal(worker.counts().clicks, 0);
   for (const kind of ['element', 'nested-action', 'occluded']) {
     replacement = kind;
     const fresh = await worker.dispatch('read-text');
-    assert.equal((await chooseRoot(fresh.frameId)).reason, 'panel_input_not_dispatched', kind);
+    assert.equal((await clickButton(fresh.frameId)).reason, 'panel_input_not_dispatched', kind);
     assert.equal(worker.counts().clicks, 0, kind);
   }
   replacement = null;
   const beforeAddressChange = await worker.dispatch('read-text');
   worker.replaceCommittedUrl(source.replace('document_1234', 'different_document_5678'));
-  assert.equal((await chooseRoot(beforeAddressChange.frameId)).reason, 'panel_input_not_dispatched');
+  assert.equal((await clickButton(beforeAddressChange.frameId)).reason, 'panel_input_not_dispatched');
   assert.equal(worker.counts().clicks, 0);
   worker.replaceCommittedUrl(source);
   const fresh = await worker.dispatch('read-text');
-  assert.equal((await chooseRoot(fresh.frameId)).state, 'ready');
+  assert.equal((await clickButton(fresh.frameId)).state, 'ready');
   const presses = worker.nativeCommands.filter(entry => entry.method === 'Input.dispatchMouseEvent' && entry.args.type === 'mousePressed');
   assert.deepEqual(presses.map(({args}) => [args.x, args.y]), [[111, 242]]);
 });
@@ -770,7 +798,7 @@ test('discussion copy rejects an echoed credential after leaving the protected d
   let discussionId = 'Thread_123';
   const point = { x: 25, y: 30 };
   const worker = await dialogWorker({ assistantBrowserSecrets: true,
-    referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab' }],
+    referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'none', discussionParameter: 'thread' }],
     textObservation: message => message.controlMatch ? { controls: [{ role: 'menuitem', label: 'Link to this comment', ...point }],
       privateControlMatch: 'current-menu-item', nextControlsOffset: null } : undefined,
     copiedLink: () => ({ url, discussionId }) });
@@ -805,7 +833,7 @@ test('only a signed same-origin child picker on the exact top editor can receive
     ['https://example.test/', 'https://example.test/picker', ['/picker'], false, false],
   ]) {
     const worker = await dialogWorker({ fileUploadPickerPaths, uploadChooser: { url, outOfProcess }, referenceRoutes: [
-      { origin: 'https://example.test', prefix: '/sheets/d/', suffix: '/edit', selector: 'gid' },
+      { origin: 'https://example.test', prefix: '/sheets/d/', suffix: '/edit', selector: gidSelector },
     ] });
     assert.equal((await worker.dispatch('navigate', { url: top })).state, 'ready');
     const frame = await worker.dispatch('read-text');
@@ -2002,8 +2030,13 @@ test('one file-menu click routes a native GET or the exact signed Sheets print s
     domains: [], matches: ['https://example.test/*', 'https://drive.google.com/*', 'https://drive.usercontent.google.com/*', 'https://docs.google.com/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text',
     attachmentDownloads: true, attachmentRedirectDomains: ['download.test', 'googleusercontent.com'],
-    referenceRoutes: [{ origin: 'https://docs.google.com', prefix: '/spreadsheets/d/', suffix: '/edit', selector: 'gid' }],
-    attachmentFilePolicy: { origins: ['https://files.direct.test'] }, deadlineAt: Date.now() + 120_000 }, context);
+    referenceRoutes: [
+      { origin: 'https://docs.google.com', prefix: '/spreadsheets/d/', suffix: '/edit', selector: gidSelector,
+        pdfForm: { pathSuffix: '/pdf', redirectPathPrefix: '/pdf/', redirectDomain: 'googleusercontent.com' } },
+    ],
+    attachmentFilePolicy: { origins: ['https://files.direct.test'],
+      preparation: { sourceOrigin: 'https://drive.google.com', origin: 'https://drive.usercontent.google.com', path: '/auth_warmup' },
+    }, deadlineAt: Date.now() + 120_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
   const waitForWorkerMessage = async (label, matches, startCommand) => {
@@ -2132,7 +2165,7 @@ test('one file-menu click routes a native GET or the exact signed Sheets print s
   currentUrl = driveFolder;
   const driveFrame = await dispatch('read-text');
   const driveClickCount = clicks;
-  const drive = await dispatch('download-attachment', { frameId: driveFrame.frameId, x: 10, y: 20, driveVersionDownload: true });
+  const drive = await dispatch('download-attachment', { frameId: driveFrame.frameId, x: 10, y: 20, preparedAttachment: true });
   assert.equal(drive.file?.dataBase64, 'AQID');
   assert.equal(drivePreparations, 1, 'the direct child authentication GET stays in its own frame');
   assert.equal(claimedWarmups, 0);
@@ -2146,7 +2179,7 @@ test('one file-menu click routes a native GET or the exact signed Sheets print s
     currentUrl = driveFolder;
     const observed = await dispatch('read-text');
     const result = await dispatch('download-attachment', { frameId: observed.frameId, x: 10, y: 20,
-      ...(optedIn ? { driveVersionDownload: true } : {}) });
+      ...(optedIn ? { preparedAttachment: true } : {}) });
     assert.equal(result.state, 'ready');
     assert.equal(result.file, undefined);
   }
@@ -2155,10 +2188,10 @@ test('one file-menu click routes a native GET or the exact signed Sheets print s
   currentUrl = 'https://example.test/';
   const foreign = await dispatch('read-text');
   const beforeForeign = clicks;
-  assert.equal((await dispatch('download-attachment', { frameId: foreign.frameId, x: 10, y: 20, driveVersionDownload: true })).reason, 'invalid_input');
+  assert.equal((await dispatch('download-attachment', { frameId: foreign.frameId, x: 10, y: 20, preparedAttachment: true })).reason, 'invalid_input');
   assert.equal(clicks, beforeForeign);
   const foreignPrint = await dispatch('read-text');
-  assert.equal((await dispatch('download-attachment', { frameId: foreignPrint.frameId, x: 10, y: 20, sheetPdfExport: true })).reason, 'invalid_input');
+  assert.equal((await dispatch('download-attachment', { frameId: foreignPrint.frameId, x: 10, y: 20, pdfFormDownload: true })).reason, 'invalid_input');
   for (const [next, optIn, reason, submissions, streams] of [
     ['print-ok', true, undefined, 1, 1],
     ['print-ok', false, 'attachment_link_required', 0, 0],
@@ -2176,7 +2209,7 @@ test('one file-menu click routes a native GET or the exact signed Sheets print s
     const observed = await dispatch('read-text');
     const before = [clicks, printSubmissions, reads];
     const result = await dispatch('download-attachment', { frameId: observed.frameId, x: 10, y: 20,
-      ...(optIn ? { sheetPdfExport: true } : {}) });
+      ...(optIn ? { pdfFormDownload: true } : {}) });
     assert.deepEqual([clicks - before[0], printSubmissions - before[1], reads - before[2]], [1, submissions, streams]);
     assert.equal(result.reason, reason);
     assert.equal(result.file?.mimeType, streams ? 'application/pdf' : undefined);

@@ -252,13 +252,13 @@ export function visualSvgOffscreenDocument() {
   });
 }
 
-export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink, readablePageUrl, embeddedControl) {
+export function visualExtensionWorker(config, cookieState, createPacing, createTabBudget, documentPolicy, committedBrowserFrameUrl, armAttachmentButton, downloadSuffix, armCopyLink, readablePageUrl, embeddedControl, projectReference) {
   const requestPacing = createPacing();
   const tabBudget = createTabBudget();
   const secretBrowserOperations = new Set([
     'secret-browser-observe', 'secret-browser-bind', 'secret-browser-native', 'secret-browser-release',
   ]);
-  const internalDownloads = ['read-inline-attachment', 'read-office-attachment', 'read-drive-attachment', 'read-temporary-attachment'];
+  const internalDownloads = ['read-inline-attachment', 'read-temporary-attachment'];
   let pendingSvgRaster;
   function credentialFormRefusal() {
     if (config.standaloneBrowser) return Error('credential_form_visible');
@@ -275,46 +275,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!navigationGenerations.has(tabId)) navigationGenerations.set(tabId, ++nextNavigationGeneration);
     return navigationGenerations.get(tabId);
   }
-  function projectDocumentReference(raw, panelPath, panelPolicy = 'readPanelPaths', googleRevisions = false) {
-    if (!raw || !config.referenceRoutes?.length) return undefined;
-    const url = new URL(raw);
-    if (url.username || url.password) return undefined;
-    for (const route of config.referenceRoutes) {
-      if (panelPath !== undefined && !route[panelPolicy]?.includes(panelPath)) continue;
-      if (googleRevisions && !route.readGoogleRevisions) continue;
-      if (url.origin !== route.origin || !url.pathname.startsWith(route.prefix) || !url.pathname.endsWith(route.suffix)) continue;
-      const id = url.pathname.slice(route.prefix.length, url.pathname.length - route.suffix.length);
-      if (!/^[A-Za-z0-9_-]{12,180}$/u.test(id)) continue;
-      // Rebuild the approved link without copying other query/fragment data
-      // from the browser address or disclosing the identity of the profile.
-      const reference = new URL(route.origin + route.prefix + id + route.suffix);
-      let selectedId;
-      if (route.selector === 'tab') {
-        const tabs = url.searchParams.getAll('tab');
-        if (tabs.length > 1 || (tabs.length && !/^t\.[A-Za-z0-9_-]{1,80}$/u.test(tabs[0]))) return undefined;
-        if (tabs.length) {
-          reference.searchParams.set('tab', tabs[0]);
-          selectedId = tabs[0].slice(2);
-        }
-      } else if (route.selector === 'gid') {
-        const selected = /^#gid=(\d{1,14})$/u.exec(url.hash)?.[1];
-        const query = url.searchParams.getAll('gid');
-        if (query.length > 1 || (query.length && !/^\d{1,14}$/u.test(query[0])) || (selected && query.length && selected !== query[0])) return undefined;
-        selectedId = selected || query[0];
-        if (selectedId) reference.hash = 'gid=' + selectedId;
-      } else if (route.selector === 'slide') {
-        // Google Slides stores its selected page in the top-frame fragment.
-        // Only one native object ID survives. Tracking/other anchors never do.
-        const slides = new URLSearchParams(url.hash.slice(1)).getAll('slide');
-        if (slides.length > 1 || slides.length && !/^id\.[A-Za-z0-9_-]{1,120}$/u.test(slides[0])) return undefined;
-        if (slides.length) {
-          reference.hash = 'slide=' + slides[0];
-          selectedId = slides[0].slice(3);
-        }
-      }
-      return reference.href.length <= 512 ? { reference: reference.href, route, documentId: id, selectedId } : undefined;
-    }
-    return undefined;
+  function projectDocumentReference(raw, panelPath, panelPolicy = 'readPanelPaths') {
+    return projectReference(raw, config.referenceRoutes, panelPath, panelPolicy);
   }
   function documentReference(...args) {
     return projectDocumentReference(...args)?.reference;
@@ -799,7 +761,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }, { urls: config.matches, types: ['main_frame', 'sub_frame', 'other'] }, ['responseHeaders']);
     chrome.downloads.onCreated.addListener(item => {
       const pending = pendingFileLink;
-      if (!pending?.inputAt || pending.sheetPdfPath || !nativeAttachmentUrl(item.url, pending.origin)
+      if (!pending?.inputAt || pending.pdfFormPath || !nativeAttachmentUrl(item.url, pending.origin)
         || Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > attachmentByteLimit) {
         void chrome.downloads.cancel(item.id).catch(() => {});
       }
@@ -863,7 +825,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Fetch Document event. This receipt belongs to the reviewed click only
       // when Chrome names its original attached top frame or direct child.
       const pending = pendingFileLink;
-      if (pending?.inputAt && !pending.sheetPdfPath && !pending.claimed && source.tabId === pending.tabId
+      if (pending?.inputAt && !pending.pdfFormPath && !pending.claimed && source.tabId === pending.tabId
         && pending.generation === navigationGeneration(source.tabId) && Date.now() < pending.until
         && (params.frameId === pending.mainFrameId || childFrames.get(source.tabId)?.get(params.frameId) === pending.mainFrameId)
         && nativeAttachmentUrl(params.url, pending.origin)) {
@@ -934,7 +896,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Only one reviewed file-button click enables Document request-stage
       // routing. Some viewers use a same-tab navigation or a download iframe
       // instead of window.open. Cancel that exact GET before network dispatch,
-      // then reuse the ordinary main-document file receiver. Sheets printing
+      // then reuse the ordinary main-document file receiver. PDF form downloads
       // instead continues the original browser form submission once.
       if (!source.sessionId && params.responseStatusCode === undefined && params.responseHeaders === undefined && params.responseErrorReason === undefined) {
         const originalPending = pendingFileLink;
@@ -943,8 +905,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           if (!pending || source.tabId !== pending.tabId || params.resourceType !== 'Document') {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
           }
-          if (pending.sheetPdfPath) {
-            await routeSheetPdfRequest(pending, params);
+          if (pending.pdfFormPath) {
+            await routePdfFormRequest(pending, params);
             return;
           }
           if (pending.claimed) {
@@ -966,12 +928,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           const stale = Date.now() >= pending.until || pending.generation !== navigationGeneration(pending.tabId)
             || manual || authenticating;
           const url = new URL(params.request?.url);
-          // Drive prepares its account in a child frame before the selected
-          // revision starts downloading. Let that one known GET run under
-          // the ordinary document guard. It cannot claim the file request
-          // or widen the origins, loader, time or byte limits of this click.
-          if (pending.driveVersionDownload && !stale && directChild && params.request?.method === 'GET'
-            && url.origin === 'https://drive.usercontent.google.com' && url.pathname === '/auth_warmup' && allowed(url.href)) {
+          // A signed auxiliary GET can prepare the tab without consuming
+          // the selected attachment. It still needs normal navigation authority.
+          if (pending.preparation && !stale && directChild && params.request?.method === 'GET'
+            && url.origin === pending.preparation.origin && url.pathname === pending.preparation.path && allowed(url.href)) {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
             return;
           }
@@ -994,7 +954,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // DNR still bounds every main-frame destination and blocks attachments.
       void (async () => {
         const pdf = pendingFileLink;
-        const request = pdf?.sheetPdfRequest;
+        const request = pdf?.pdfFormRequest;
         if (request && source.tabId === pdf.tabId && !source.sessionId && params.requestId === request.requestId) {
           try {
             if (params.resourceType !== 'Document' || params.frameId !== request.frameId
@@ -1003,7 +963,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // response. No format judgement or automatic retry applies.
             if (params.responseErrorReason !== undefined) throw Error('operation_failed');
             if (params.responseStatusCode === 307 && !pdf.downloadOnlyUrl) {
-              await prepareSheetPdfRedirect(pdf, params);
+              await preparePdfFormRedirect(pdf, params);
               await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
               return;
             }
@@ -1125,11 +1085,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (frame?.tabId === source.tabId) frame = undefined;
     }
   });
-  async function routeSheetPdfRequest(print, params) {
+  async function routePdfFormRequest(print, params) {
     const url = new URL(params.request.url);
-    const request = print.sheetPdfRequest;
-    const printRoute = url.origin === print.origin && /^\/spreadsheets\/d\/[^/]+\/pdf$/u.test(url.pathname);
-    const initial = printRoute && url.pathname === print.sheetPdfPath;
+    const request = print.pdfFormRequest;
+    const printRoute = url.origin === print.origin && url.pathname.startsWith(print.pdfRoutePrefix)
+      && url.pathname.endsWith(print.pdfPolicy.pathSuffix)
+      && /^[A-Za-z0-9_-]{12,180}$/u.test(url.pathname.slice(print.pdfRoutePrefix.length, -print.pdfPolicy.pathSuffix.length));
+    const initial = printRoute && url.pathname === print.pdfFormPath;
     const destination = url.href === print.downloadOnlyUrl;
     if (!printRoute && !destination) {
       await command(print.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
@@ -1154,20 +1116,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(print.tabId, 'Fetch.failRequest', { requestId: params.requestId, errorReason: 'Aborted' }).catch(() => {});
       throw error;
     }
-    print.sheetPdfRequest = { requestId: params.requestId, frameId: params.frameId, networkId: params.networkId,
+    print.pdfFormRequest = { requestId: params.requestId, frameId: params.frameId, networkId: params.networkId,
       url: url.href, redirected: Boolean(redirected) };
     if (original) print.advance();
     await command(print.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
   }
-  async function prepareSheetPdfRedirect(print, params) {
+  async function preparePdfFormRedirect(print, params) {
     const locations = params.responseHeaders?.filter(header => header.name.toLowerCase() === 'location');
     let target;
-    try { if (locations?.length === 1) target = new URL(locations[0].value, print.sheetPdfRequest.url); } catch { /* Invalid Location. */ }
-    const workbookId = print.sheetPdfPath.split('/')[3];
+    try { if (locations?.length === 1) target = new URL(locations[0].value, print.pdfFormRequest.url); } catch { /* Invalid Location. */ }
     if (!target || target.protocol !== 'https:' || target.port || target.username || target.password || target.hash
-      || !target.hostname.endsWith('.googleusercontent.com')
+      || !target.hostname.endsWith('.' + print.pdfPolicy.redirectDomain)
       || !config.attachmentRedirectDomains?.some(domain => target.hostname === domain || target.hostname.endsWith('.' + domain))
-      || !target.pathname.startsWith('/pdf/') || !target.pathname.split('/').includes(workbookId)) {
+      || !target.pathname.startsWith(print.pdfPolicy.redirectPathPrefix) || !target.pathname.split('/').includes(print.documentId)) {
       throw Error('attachment_unsupported');
     }
     print.check();
@@ -1269,7 +1230,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (['content-type', 'content-length', 'content-disposition', 'content-encoding'].includes(name)) { if (headers.has(name)) throw refuse('invalid_headers'); headers.set(name, header.value); }
     }
     const mimeType = (headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
-    if (download.sheetPdfPath && mimeType !== 'application/pdf') throw refuse('unsupported_mime');
+    if (download.pdfFormPath && mimeType !== 'application/pdf') throw refuse('unsupported_mime');
     const types = download.audioOnly
       ? /^(?:audio\/(?:wav|x-wav|wave|mpeg|mp3|ogg|opus|mp4|x-m4a|aac|aacp|flac|x-flac)|application\/(?:ogg|octet-stream))$/u
       : /^(?:image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|tab-separated-values|markdown|x-markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|epub\+zip|x-zip-compressed|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u;
@@ -1277,9 +1238,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // bytes under the active file policy. Inline site resources and HTML views
     // remain on the existing narrow receiver or are rejected before body I/O.
     const explicit = /^attachment(?:\s*;|$)/iu.test((headers.get('content-disposition') || '').trim());
-    // A Sheets print result must pass the PDF byte check at the host. The
+    // A PDF form result must pass the PDF byte check at the host. The
     // general opaque-original fallback must not persist a counterfeit PDF.
-    const explicitFile = !download.sheetPdfPath && !download.audioOnly && Boolean(config.attachmentFilePolicy) && explicit;
+    const explicitFile = !download.pdfFormPath && !download.audioOnly && Boolean(config.attachmentFilePolicy) && explicit;
     if (download.explicitRequired && !explicitFile) throw refuse('unsupported_mime');
     if (!types.test(mimeType) && !explicitFile) {
       const families = { 'audio/webm': 'webm', 'video/webm': 'webm', 'audio/amr': 'amr', 'audio/3gpp': '3gpp' };
@@ -1347,7 +1308,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' });
       check();
       const suggestedName = dispositionFilename(headers.get('content-disposition')) || download.suggestedName;
-      const sourceExtension = !download.sheetPdfPath && !download.audioOnly
+      const sourceExtension = !download.pdfFormPath && !download.audioOnly
         && (suggestedName ? downloadSuffix(suggestedName) : urlDownloadSuffix(params.request.url));
       download.resolve({ state: 'ready', file: { mimeType, dataBase64, ...(explicitFile ? { explicitFile: true } : {}),
         ...(sourceExtension ? { sourceExtension } : {}) } });
@@ -2043,7 +2004,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const recheck = async () => {
       const current = await chrome.tabs.sendMessage(tabId, { kind: 'read_rendered_text', includeControls: true,
         embeddedControlPath: panel.path, panelInput: true, controlQuery: panel.controlQuery, checks: panel.checks,
-        ...(panel.driveFolderChoice ? { driveFolderChoice: panel.driveFolderChoice } : {}),
         ...(panel.embeddedItemAction ? { embeddedItemAction: panel.embeddedItemAction, embeddedItemPolicy: panel.embeddedItemPolicy } : {}),
         privateDocument: false, privateValues: [...(secretDocumentMasks.get(tabId)?.values ?? [])] }, { frameId: 0 });
       if (current?.error === 'credential_form_visible') throw credentialFormRefusal();
@@ -2086,32 +2046,26 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return captureDefault(navigationStage);
   }
 
-  async function clickDriveRevisionFolder(f, step, navigationStage, signal) {
+  async function clickEmbeddedButton(f, buttonId, navigationStage, signal) {
     const { tabId } = f;
-    if (config.standaloneBrowser || config.observationMode !== 'text' || !config.attachmentDownloads
+    if (config.standaloneBrowser || config.observationMode !== 'text' || !config.semanticControls
       || f.panel || f.privateDocument || f.credentialContentOmitted) throw Error('invalid_input');
+    const parentAddress = f.documentUrl;
+    const recipe = projectDocumentReference(parentAddress)?.route.embeddedButtons?.find(button => button.id === buttonId);
+    if (!recipe) throw Error('invalid_input');
+    const { origin, pathPrefix, labels } = recipe;
+    const route = { origin, pathPrefix };
     await waitForAgentDispatch(signal, f);
     await credentialGuard(tabId);
     dialogGuards.delete(tabId);
 
-    const labels = {
-      locations: ['All locations', 'Все местоположения'],
-      root: ['My Drive', 'Мой диск'],
-      confirm: ['Select', 'Выбрать'],
-    }[step];
-    if (!labels) throw Error('invalid_input');
-    const parentAddress = f.documentUrl;
-    if (!documentReference(parentAddress, undefined, undefined, true)) throw Error('stale_frame');
-
-    const route = { origin: 'https://drive.google.com', pathPrefix: '/picker/' };
     const point = async reviewedPoint => {
       signal?.throwIfAborted();
       assertInputCurrent(f);
 
-      // The file editor and its folder picker have distinct origins. The
-      // fixed isolated reader runs in the direct Drive picker child itself;
-      // it returns only the location of one literal control, never file rows,
-      // field values or the iframe URL.
+      // The fixed isolated reader runs in the signed direct child, even
+      // across origins. It returns one literal control's private location,
+      // without exposing the child document, fields or DOM to the caller.
       const children = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, args: [route, labels, reviewedPoint ?? null], world: 'ISOLATED',
         func: embeddedControl.inspect });
       const active = children.filter(entry => entry.result);
@@ -2156,6 +2110,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   async function captureTextValue(args = {}, navigationStage, originalDocument) {
     const { expectedDocumentUrl, expectedPageUrl = originalDocument?.expectedPageUrl, ...readerArgs } = args;
+    const previousListFrame = readerArgs.controlMatch?.withinSelectedItem ? frame : undefined;
     frame = undefined;
     navigationStage?.('observe_tab');
     let tab = await selected();
@@ -2206,15 +2161,25 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
     const inputPanelRoute = panelControls && projectDocumentReference(parentAddress, panelPath, 'inputPanelPaths')?.route;
     const panelInput = Boolean(inputPanelRoute);
-    if (readerArgs.driveFolderChoice && !panelInput) throw Error('invalid_input');
     const embeddedItemPolicy = readerArgs.embeddedItemAction && inputPanelRoute?.embeddedItemActions?.find(recipe => recipe.path === panelPath);
     if (readerArgs.embeddedItemAction && !embeddedItemPolicy) throw Error('invalid_input');
-    const googleRevisions = readerArgs.controlView === 'google-revisions';
-    const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
-    if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
-    const googleSlideMap = readerArgs.readGoogleSlideMap === true;
-    if (googleSlideMap && (config.standaloneBrowser || privateDocument
-      || !/^https:\/\/docs\.google\.com\/presentation\/d\//u.test(documentReference(parentAddress) ?? ''))) throw Error('invalid_input');
+    const readList = readerArgs.controlView === 'list-items' && !readerArgs.controlQuery?.trim();
+    const scopedMatch = controlMatch?.withinSelectedItem;
+    const listTarget = readList || scopedMatch ? projectDocumentReference(parentAddress) : undefined;
+    const listFieldPolicy = listTarget?.route.listFields;
+    if ((readList || scopedMatch) && (config.standaloneBrowser || privateDocument || !listFieldPolicy)) throw Error('invalid_input');
+    let listSelection;
+    if (scopedMatch) {
+      // Start from the exact selected item the caller reviewed. Rechecks use
+      // that same private selection even after the control gets its own frame.
+      listSelection = originalDocument?.markedControl?.listSelection;
+      if (!originalDocument && previousListFrame?.frameId === scopedMatch && previousListFrame.tabId === tab.id
+        && previousListFrame.generation === generation && previousListFrame.mainFrameId === tree.frameTree.frame.id
+        && previousListFrame.loaderId === tree.frameTree.frame.loaderId && Date.now() - previousListFrame.at <= 60_000) {
+        listSelection = previousListFrame.listSelection;
+      }
+      if (!listSelection || listSelection.address !== parentAddress) throw Error('stale_frame');
+    }
     let orderedTarget;
     if (readerArgs.readOrderedItems === true) {
       // The confirmed route chooses the recipe and selected ID. The caller
@@ -2235,13 +2200,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Keep stripping known copies after navigation as sites may echo them.
       ...(orderedTarget ? { orderedItemsPolicy: orderedTarget.route.orderedItems } : {}),
       ...(embeddedItemPolicy ? { embeddedItemPolicy } : {}),
-      privateDocument, privateValues, panelInput, googleRevisions }, { frameId: 0 });
+      privateDocument, privateValues, panelInput, ...(listFieldPolicy && { listFieldPolicy }),
+      ...(listSelection && { listSelection: { key: listSelection.key, offset: listSelection.offset } }) }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
     if (reply?.error === 'credential_form_visible') throw credentialFormRefusal();
     if (!reply || reply.error) throw Error(reply?.error === 'invalid_input' ? 'invalid_input'
       : reply?.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
-    const { privatePanel, privateRevisionMenu, privateControlMatch, ...observation } = reply;
+    const { privatePanel, privateListSelection, privateControlMatch, ...observation } = reply;
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -2258,16 +2224,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // native site dialog. Also omit references from the protected document.
     if (panelPath !== undefined && ((panelControls ? observation.embeddedControlPath : observation.embeddedTextPath) !== panelPath
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
-    if (googleRevisions && (observation.googleRevisionHistory !== true
-      || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
-    if (googleSlideMap && (!Object.hasOwn(observation, 'googleSlideMap')
+    if (readList && (observation.listFields !== true
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress)) throw Error('stale_frame');
     // An SPA may change selection without changing its loader. Reject that
     // read instead of pairing an older DOM order with the new URL selector.
     if (orderedTarget && (credentialContentOmitted || !Object.hasOwn(observation, 'orderedItems')
       || committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress
       || observation.orderedItems !== null && observation.orderedItems?.selectedId !== orderedTarget.selectedId)) throw Error('stale_frame');
-    if (credentialContentOmitted === true || panelPath !== undefined || googleRevisions || googleSlideMap || orderedTarget || controlMatch) dialogGuards.delete(tab.id);
+    if (credentialContentOmitted === true || panelPath !== undefined || readList || orderedTarget || controlMatch) dialogGuards.delete(tab.id);
     else dialogGuards.set(tab.id, generation);
     // Read-only panels keep the old non-actionable receipt. Input needs its
     // own route grant, a complete single page of controls and a private live
@@ -2276,24 +2240,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       && observation.nextControlsOffset === null && !readerArgs.controlOffset
       && !readerArgs.checks?.some(check => !observation.fieldChecks?.some(result => result.id === check.id && result.state === 'matches'))
       ? { ...privatePanel, path: panelPath, parent: parentAddress, controlQuery: readerArgs.controlQuery ?? '', checks: readerArgs.checks,
-        ...(readerArgs.driveFolderChoice ? { driveFolderChoice: readerArgs.driveFolderChoice } : {}),
         ...(embeddedItemPolicy ? { embeddedItemAction: readerArgs.embeddedItemAction, embeddedItemPolicy } : {}) }
       : null;
-    const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
-      ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
-    if (!googleSlideMap && !orderedTarget && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
+    const observedSelection = readList && privateListSelection && !credentialContentOmitted && !observation.scanLimited
+      ? { key: privateListSelection, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;
+    if (!orderedTarget && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
-      expectedPageUrl, documentUrl: parentAddress, panel, revisionMenu,
+      expectedPageUrl, documentUrl: parentAddress, panel, listSelection: observedSelection,
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
-        point: privateControlMatch ? observation.controls[0] : null } } : {}) };
+        point: privateControlMatch ? observation.controls[0] : null, listSelection } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
     if (readerArgs.readLinkedItems && observedUrl !== committedBrowserFrameUrl(tree.frameTree.frame)) throw Error('stale_frame');
-    const reference = credentialContentOmitted ? undefined : orderedTarget?.reference || revisionReference || documentReference(observedUrl);
-    if (observation.googleSlideMap && !reference?.endsWith('#slide=id.' + observation.googleSlideMap.selectedId)) throw Error('stale_frame');
-    // Same-document browser history can move between slides without replacing
-    // the loader. Never attach a new slide ID to controls observed on the old one.
-    if (reference && /#slide=/u.test(reference)
-      && reference !== documentReference(committedBrowserFrameUrl(tree.frameTree.frame))) {
+    const reference = credentialContentOmitted ? undefined : orderedTarget?.reference || listTarget?.reference || documentReference(observedUrl);
+    // Same-document browser history can change selection without replacing
+    // the loader. Never attach a new reference to controls from the old view.
+    if (reference && reference !== documentReference(parentAddress)) {
       frame = undefined;
       throw Error('stale_frame');
     }
@@ -2303,7 +2264,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ...(expectedPageUrl ? { pageVerified: true } : {}) };
     // History changes can keep the same loader. Suppress address evidence
     // when it cannot be tied to the exact document that produced the text.
-    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !googleRevisions && !googleSlideMap && !orderedTarget && !scrollport
+    const pageUrl = !credentialContentOmitted && !privateDocument && !privateValues.length && panelPath === undefined && !listTarget && !orderedTarget && !scrollport
       && !expectedDocumentUrl && !expectedPageUrl && observedUrl === committedBrowserFrameUrl(tree.frameTree.frame)
       && readablePageUrl?.(observedUrl);
     // Optional address metadata must not turn a full text observation into a
@@ -2334,8 +2295,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function execute(op, args, navigationStage, signal) {
     // Retain the original operation on pendingExecution; use precisely the
     // normal native download, origin checks and one reviewed click below.
-    const internalOfficeExport = op === 'read-office-attachment';
-    const internalDriveRead = op === 'read-drive-attachment';
     const temporaryDownload = op === 'read-temporary-attachment';
     if (internalDownloads.includes(op)) op = 'download-attachment';
     // Cleanup remains available after the lease; it can only close this owned
@@ -2701,7 +2660,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // The revision-menu intent can only consume a signed history frame.
     // Other click routes can have their own permissions, including dialogs
     // and secret follow-ups, which must not stand in for the selected card.
-    if (op === 'click' && args.selectedRevisionMenu === true && !frame?.revisionMenu) throw Error('stale_frame');
     const originalFillFrame = followingSecretClick?.observation;
     const followingFrame = originalFillFrame?.frameId === args.frameId ? originalFillFrame
       : frame?.privateDocument && frame.frameId === args.frameId ? frame : undefined;
@@ -2790,7 +2748,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         : discussionLink || op === 'click' && Object.keys(args).length === 3;
       if (!permitted || !f.markedControl.point || args.x !== f.markedControl.point.x || args.y !== f.markedControl.point.y) throw Error('stale_frame');
     }
-    if (op === 'drive-revision-folder') return clickDriveRevisionFolder(f, args.step, navigationStage, signal);
+    if (op === 'click-embedded-button') return clickEmbeddedButton(f, args.buttonId, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
@@ -2811,19 +2769,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         || observed.scanLimited || observed.credentialContentOmitted || matches?.length !== 1) throw Error('stale_frame');
       f = frame;
       point = matches[0];
-    }
-    if (op === 'click' && args.selectedRevisionMenu === true) {
-      if (config.standaloneBrowser || config.observationMode !== 'text') throw Error('invalid_input');
-      const reviewed = f.revisionMenu;
-      if (!reviewed || args.x !== reviewed.cardX || args.y !== reviewed.cardY) throw Error('stale_frame');
-      // Re-read the selected card after pacing. A different selected row, a
-      // replaced control, or a changed document must not inherit this click.
-      await captureTextValue({ controlView: 'google-revisions', controlOffset: reviewed.offset }, navigationStage, f);
-      signal?.throwIfAborted();
-      const live = frame?.revisionMenu;
-      if (!live || live.address !== reviewed.address || live.key !== reviewed.key) throw Error('stale_frame');
-      f = frame;
-      point = live;
     }
     navigationStage?.('input_tab');
     const tab = await chrome.tabs.get(f.tabId); allowedNavigation(tab.url);
@@ -2993,29 +2938,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           || !f.documentUrl || !config.origins.includes(origin)) throw Error('invalid_input');
         await currentSource();
       }
-      if (internalOfficeExport) {
-        const reference = documentReference(f.documentUrl);
-        const editorPath = { docx: 'document', xlsx: 'spreadsheets', pptx: 'presentation' }[args.internalOfficeExport];
-        if (config.standaloneBrowser || !editorPath || !reference?.startsWith(`https://docs.google.com/${editorPath}/d/`)) {
-          throw Error('invalid_input');
-        }
-      }
-      if (internalDriveRead && (config.standaloneBrowser || !config.attachmentFilePolicy
-        || !/^https:\/\/drive\.google\.com\/file\/(?:u\/\d+\/)?d\/[A-Za-z0-9_-]{12,180}\/view$/u.test(documentReference(f.documentUrl) ?? ''))) {
+      if (args.temporaryMimeType === null && (!temporaryDownload || !config.attachmentFilePolicy || !documentReference(f.documentUrl))) {
         throw Error('invalid_input');
       }
-      const driveVersionDownload = args.driveVersionDownload === true;
-      if (driveVersionDownload && (config.standaloneBrowser || !config.attachmentFilePolicy || origin !== 'https://drive.google.com')) {
-        throw Error('invalid_input');
+      let preparation, pdfFormPath, printSource;
+      if (args.preparedAttachment) {
+        preparation = config.attachmentFilePolicy?.preparation;
+        if (config.standaloneBrowser || preparation?.sourceOrigin !== origin) throw Error('invalid_input');
+        await currentSource();
       }
-      let sheetPdfPath;
-      if (args.sheetPdfExport) {
-        const workbook = /^https:\/\/docs\.google\.com(\/spreadsheets\/d\/[A-Za-z0-9_-]{12,180})\/edit(?:#gid=\d{1,14})?$/u
-          .exec(documentReference(f.documentUrl) ?? '');
-        if (!workbook || config.standaloneBrowser || !config.attachmentFilePolicy) throw Error('invalid_input');
-        sheetPdfPath = workbook[1] + '/pdf';
+      if (args.pdfFormDownload) {
+        printSource = projectDocumentReference(f.documentUrl);
+        if (!printSource?.route.pdfForm || config.standaloneBrowser || !config.attachmentFilePolicy) throw Error('invalid_input');
+        const { route, documentId } = printSource;
+        pdfFormPath = route.prefix + documentId + route.pdfForm.pathSuffix;
       }
-      const link = sheetPdfPath ? undefined
+      const link = pdfFormPath ? undefined
         : await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
       signal?.throwIfAborted();
       // A visible Blob link has no network body for Fetch to receive.
@@ -3036,12 +2974,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
-            generation, nonce, resolve, reject, claimed: false, until, origin, driveVersionDownload, suggestedName: link?.suggestedName,
+            generation, nonce, resolve, reject, claimed: false, until, origin, preparation, suggestedName: link?.suggestedName,
             nativeExtensions: new Map(), responseExtensions: new Map() };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
-          if (sheetPdfPath) {
+          if (pdfFormPath) {
             const print = pendingFileLink;
-            Object.assign(print, { sheetPdfPath, signal, check() {
+            Object.assign(print, { pdfFormPath, signal, pdfRoutePrefix: printSource.route.prefix,
+              pdfPolicy: printSource.route.pdfForm, documentId: printSource.documentId, check() {
               signal?.throwIfAborted();
               if (pendingFileLink !== print || Date.now() >= print.until) throw Error('operation_failed');
               if (manual || authenticating || guardFailed || !guardedTabs.has(print.tabId)
@@ -3063,12 +3002,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           for (const { frame: child } of tree.frameTree.childFrames || []) {
             rememberChildFrame(f.tabId, child.id, f.mainFrameId);
           }
-          if (!sheetPdfPath) {
+          if (!pdfFormPath) {
             const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, { frameId: 0 });
             if (!ack?.ready) throw Error('attachment_link_required');
             assertInputCurrent(f);
             // The ordinary popup router belongs to the live top document.
-            // Sheets submits its print form in a child and needs no router.
+            // A signed PDF form runs directly in its child frame.
             const [installed] = await chrome.scripting.executeScript({
               target: { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
               func: armAttachmentButton, args: [nonce, x, y, until],
@@ -3099,14 +3038,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
           await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
           candidate = await destination;
-          if (sheetPdfPath) return candidate;
+          if (pdfFormPath) return candidate;
           if (candidate?.nativeUrl) {
             await command(f.tabId, 'Fetch.enable', documentResponses);
             intercepting = false;
             return await receiveNativeAttachment(pendingFileLink, candidate.nativeUrl, signal);
           }
         } finally {
-          const printRedirect = sheetPdfPath && pendingFileLink?.downloadOnlyUrl;
+          const printRedirect = pdfFormPath && pendingFileLink?.downloadOnlyUrl;
           clearTimeout(linkTimer); pendingFileLink = undefined;
           signal?.removeEventListener('abort', abort);
           if (printRedirect) {
@@ -3114,7 +3053,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             await guardUpdate;
           }
           if (intercepting) await command(f.tabId, 'Fetch.enable', documentResponses);
-          if (!sheetPdfPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
+          if (!pdfFormPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
         }
       }
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
@@ -3175,8 +3114,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Following ordinary web links can take a signed session outside the
       // provider. The temporary MAIN-world adapter belongs only to its origins.
       if (!config.origins.includes(sourceOrigin)) throw Error('navigation_blocked');
-      const discussionDocument = discussionLink ? documentReference(sourceOrigin + source.pathname) : undefined;
-      if (discussionLink && !discussionDocument) throw Error('navigation_blocked');
+      const discussion = discussionLink ? projectDocumentReference(sourceOrigin + source.pathname) : undefined;
+      const discussionParameter = discussion?.route.discussionParameter;
+      if (discussionLink && !discussionParameter) throw Error('navigation_blocked');
       const currentTop = async () => {
         const current = (await command(f.tabId, 'Page.getFrameTree')).frameTree.frame;
         if (current.id !== f.mainFrameId || current.loaderId !== f.loaderId
@@ -3187,14 +3127,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const until = Math.min(config.deadlineAt, Date.now() + 3500);
       let timer;
       const copied = new Promise(resolve => {
-        pendingCopyLink = { nonce, tabId: f.tabId, origin: sourceOrigin, generation: f.generation, resolve, dispatched: false, discussionDocument };
+        pendingCopyLink = { nonce, tabId: f.tabId, origin: sourceOrigin, generation: f.generation, resolve, dispatched: false, discussionDocument: discussion?.reference };
         timer = setTimeout(resolve, Math.max(0, until - Date.now()));
       });
       try {
         const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_link_copy', nonce, until }, { frameId: 0 });
         if (!ack?.ready) throw Error('clipboard_empty');
         const [armed] = await chrome.scripting.executeScript({ target: { tabId: f.tabId, frameIds: [0] },
-          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until, discussionLink] });
+          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until, discussionParameter ?? null] });
         if (armed?.result !== true) throw Error('clipboard_empty');
         await currentTop();
         if (discussionLink) {
@@ -3426,7 +3366,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           tabIds: [pendingAttachment.tabId], resourceTypes: ['main_frame'], requestMethods: ['get'],
         } });
       }
-      if (pendingFileLink?.sheetPdfPath && pendingFileLink.downloadOnlyUrl && guardedTabs.has(pendingFileLink.tabId)) {
+      if (pendingFileLink?.pdfFormPath && pendingFileLink.downloadOnlyUrl && guardedTabs.has(pendingFileLink.tabId)) {
         rules.push({ id: ruleId++, priority: 4, action: { type: 'allow' }, condition: {
           regexFilter: '^' + escapeRule(pendingFileLink.downloadOnlyUrl) + '$', isUrlFilterCaseSensitive: true,
           tabIds: [pendingFileLink.tabId], resourceTypes: ['sub_frame'], requestMethods: ['post'],

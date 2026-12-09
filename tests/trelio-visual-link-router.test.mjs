@@ -14,8 +14,8 @@ test('one trusted Copy Link click returns only the URL path and restores normal 
   const clipboard = Object.create({ writeText: native });
   const nonce = '00000000-0000-4000-8000-000000000001';
   const target = {}, document = { elementFromPoint: () => ({ closest: () => target }) };
-  const arm = (discussionLink = false) => vm.runInNewContext(`(${visualCopyLinkRouter.toString()})(nonce, 10, 20, Date.now() + 1000, discussionLink)`,
-    { navigator: { clipboard }, window, document, nonce, discussionLink, location: { origin: 'https://files.test' }, URL, Date, setTimeout, clearTimeout });
+  const arm = (discussionParameter = null) => vm.runInNewContext(`(${visualCopyLinkRouter.toString()})(nonce, 10, 20, Date.now() + 1000, discussionParameter)`,
+    { navigator: { clipboard }, window, document, nonce, discussionParameter, location: { origin: 'https://files.test' }, URL, Date, setTimeout, clearTimeout });
   const click = patch => listeners.get('click')({ isTrusted: true, clientX: 10, clientY: 20, composedPath: () => [target], ...patch });
   assert.equal(arm(), true);
   click({ isTrusted: false });
@@ -39,18 +39,18 @@ test('one trusted Copy Link click returns only the URL path and restores normal 
   assert.equal(clipboard.writeText, native);
   assert.equal(listeners.size, 0);
 
-  assert.equal(arm(true), true);
+  assert.equal(arm('thread'), true);
   click({ composedPath: () => [{}] });
   await clipboard.writeText('ordinary copy by a replacement node');
   assert.equal(messages.length, 1, 'a replacement at the same point does not produce a receipt');
   listeners.get('message')({ source: window, data: { kind: 'trelio_link_copy_cancel', nonce } });
   for (const [query, expected] of [
-    ['tracking=private&disco=Thread_1-2', 'Thread_1-2'],
-    ['disco=Thread_1-2&disco=Thread_1-2', undefined],
-    ['disco=not%20an%20id', undefined],
+    ['tracking=private&thread=Thread_1-2', 'Thread_1-2'],
+    ['thread=Thread_1-2&thread=Thread_1-2', undefined],
+    ['thread=not%20an%20id', undefined],
     ['tracking=private', undefined],
   ]) {
-    assert.equal(arm(true), true);
+    assert.equal(arm('thread'), true);
     click({});
     await clipboard.writeText('https://files.test/path?' + query + '#private');
     assert.equal(messages.at(-1).url, 'https://files.test/path');

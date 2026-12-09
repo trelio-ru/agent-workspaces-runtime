@@ -9,7 +9,7 @@ export function validVisualControlMatch(match) {
   if (!match || typeof match !== 'object' || Array.isArray(match)
     || !['button', 'menuitem', 'link', 'option', 'checkbox', 'radio', 'combobox', 'rendered-item', 'scrollport'].includes(match.role)
     || ![...markerKeys, 'labels'].some(key => Object.hasOwn(match, key))
-    || !Object.keys(match).every(key => ['role', 'labels', 'requiredSelection', ...markerKeys].includes(key))) return false;
+    || !Object.keys(match).every(key => ['role', 'labels', 'requiredSelection', 'withinSelectedItem', ...markerKeys].includes(key))) return false;
   if (!markerKeys.every(key => !Object.hasOwn(match, key)
     || typeof match[key] === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(match[key]))) return false;
   // Structural targets need both independent class markers. Their labels
@@ -19,6 +19,9 @@ export function validVisualControlMatch(match) {
   if (Object.hasOwn(match, 'labels') && (!Array.isArray(match.labels) || !match.labels.length || match.labels.length > 12
     || !match.labels.every(label => typeof label === 'string' && label.length <= 120 && label.trim()
       && label.isWellFormed() && !/[\x00-\x1f\x7f]/u.test(label)))) return false;
+  if (Object.hasOwn(match, 'withinSelectedItem') && (Object.hasOwn(match, 'requiredSelection')
+    || typeof match.withinSelectedItem !== 'string'
+    || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu.test(match.withinSelectedItem))) return false;
   if (!Object.hasOwn(match, 'requiredSelection')) return true;
   const selected = match.requiredSelection;
   return selected && typeof selected === 'object' && !Array.isArray(selected)
@@ -47,27 +50,24 @@ export function normalizeLinkedItemPolicy(value, origins) {
     item: value.item, link: value.link, exclude: value.exclude, nextLink: value.nextLink };
 }
 
-const googleRevisionOrigin = 'https://docs.google.com';
-const googleRevisionRoutes = ['/document/d/', '/spreadsheets/d/', '/presentation/d/'];
-const googleRevisionReference = /^https:\/\/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/[A-Za-z0-9_-]{12,180}\/edit(?:[?#]|$)/u;
+function normalizeReferenceMarker(value) {
+  const keys = ['tag', 'id', 'className', 'role'].filter(key => Object.hasOwn(value ?? {}, key));
+  if (!keys.length || !exact(value, keys) || !keys.every(key => typeof value[key] === 'string'
+    && (key === 'tag' ? /^[a-z][a-z0-9-]{0,27}$/u : /^[A-Za-z0-9_-]{1,120}$/u).test(value[key]))) {
+    throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  }
+  return Object.fromEntries(keys.map(key => [key, value[key]]));
+}
+
+function normalizeReferencePath(items, max) {
+  if (!Array.isArray(items) || items.length < 1 || items.length > max) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  return Array.from(items, normalizeReferenceMarker);
+}
 
 // Only the signed route can provide this shape. Literals identify visible
 // elements; there is no expression language or caller-selected attribute.
 function normalizeOrderedItemsPolicy(value) {
-  const markerKeys = ['tag', 'id', 'className', 'role'];
   const token = input => typeof input === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(input);
-  const marker = input => {
-    const keys = markerKeys.filter(key => Object.hasOwn(input ?? {}, key));
-    if (!keys.length || !exact(input, keys) || !keys.every(key => key === 'tag'
-      ? typeof input.tag === 'string' && /^[a-z][a-z0-9-]{0,27}$/u.test(input.tag) : token(input[key]))) {
-      throw Error('VISUAL_REFERENCE_POLICY_INVALID');
-    }
-    return Object.fromEntries(keys.map(key => [key, input[key]]));
-  };
-  const markers = (items, max) => {
-    if (!Array.isArray(items) || items.length < 1 || items.length > max) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
-    return Array.from(items, marker);
-  };
   const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass', 'selectionPath', 'requireExpanded', 'orderByNumber']
     .filter(key => Object.hasOwn(value ?? {}, key));
   // The prefix is removed with a literal comparison, outside any CSS
@@ -79,25 +79,17 @@ function normalizeOrderedItemsPolicy(value) {
     || optional.includes('orderByNumber') && (value.orderByNumber !== true || !optional.includes('number'))) {
     throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   }
-  return { root: markers(value.root, 3), item: marker(value.item), idPrefix: value.idPrefix,
-    ...(optional.includes('idPath') ? { idPath: markers(value.idPath, 4) } : {}),
-    ...(optional.includes('selectionPath') ? { selectionPath: markers(value.selectionPath, 4) } : {}),
-    ...(optional.includes('requireExpanded') ? { requireExpanded: marker(value.requireExpanded) } : {}),
-    ...(optional.includes('number') ? { number: marker(value.number) } : {}),
+  return { root: normalizeReferencePath(value.root, 3), item: normalizeReferenceMarker(value.item), idPrefix: value.idPrefix,
+    ...(optional.includes('idPath') ? { idPath: normalizeReferencePath(value.idPath, 4) } : {}),
+    ...(optional.includes('selectionPath') ? { selectionPath: normalizeReferencePath(value.selectionPath, 4) } : {}),
+    ...(optional.includes('requireExpanded') ? { requireExpanded: normalizeReferenceMarker(value.requireExpanded) } : {}),
+    ...(optional.includes('number') ? { number: normalizeReferenceMarker(value.number) } : {}),
     ...(optional.includes('indexSeparator') ? { indexSeparator: value.indexSeparator } : {}),
     ...(optional.includes('orderByNumber') ? { orderByNumber: true } : {}),
     ...(optional.includes('selectedClass') ? { selectedClass: value.selectedClass } : {}) };
 }
 
 function normalizeEmbeddedItemActions(value, allowedPaths) {
-  const marker = entry => {
-    const keys = ['tag', 'id', 'className', 'role'].filter(key => Object.hasOwn(entry ?? {}, key));
-    if (!keys.length || !exact(entry, keys) || !keys.every(key => typeof entry[key] === 'string'
-      && (key === 'tag' ? /^[a-z][a-z0-9-]{0,27}$/u : /^[A-Za-z0-9_-]{1,120}$/u).test(entry[key]))) {
-      throw Error('VISUAL_REFERENCE_POLICY_INVALID');
-    }
-    return Object.fromEntries(keys.map(key => [key, entry[key]]));
-  };
   const keyAttribute = value => typeof value === 'string' && /^data-[a-z][a-z0-9-]{0,47}$/u.test(value);
   if (!Array.isArray(value) || !value.length || value.length > 4) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   const paths = new Set();
@@ -110,9 +102,112 @@ function normalizeEmbeddedItemActions(value, allowedPaths) {
       || entry.confirmLabels.some(label => typeof label !== 'string' || !label.trim() || label.length > 120
         || !label.isWellFormed() || /[\x00-\x1f\x7f]/u.test(label))) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     paths.add(entry.path);
-    return { path: entry.path, root: marker(entry.root), item: marker(entry.item), itemKey: entry.itemKey,
-      activation: Array.from(entry.activation, marker), activationKey: entry.activationKey, confirmLabels: [...entry.confirmLabels] };
+    return { path: entry.path, root: normalizeReferenceMarker(entry.root), item: normalizeReferenceMarker(entry.item), itemKey: entry.itemKey,
+      activation: Array.from(entry.activation, normalizeReferenceMarker), activationKey: entry.activationKey, confirmLabels: [...entry.confirmLabels] };
   });
+}
+
+// A signed route may name literal buttons in a direct child frame. The
+// action receives only an ID, so a caller cannot substitute an origin,
+// selector or label at dispatch.
+function normalizeEmbeddedButtons(value, origins) {
+  if (!Array.isArray(value) || !value.length || value.length > 8) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  const ids = new Set();
+  return value.map(entry => {
+    if (!exact(entry, ['id', 'origin', 'pathPrefix', 'labels'])
+      || typeof entry.id !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/u.test(entry.id) || ids.has(entry.id)
+      || !origins.includes(entry.origin)
+      || typeof entry.pathPrefix !== 'string' || !/^\/(?:[A-Za-z0-9_-]{1,28}\/){1,4}$/u.test(entry.pathPrefix)
+      || !Array.isArray(entry.labels) || !entry.labels.length || entry.labels.length > 12
+      || entry.labels.some(label => typeof label !== 'string' || label.trim() !== label || !label || label.length > 120
+        || !label.isWellFormed() || /[\x00-\x1f\x7f]/u.test(label))) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+    ids.add(entry.id);
+    return { id: entry.id, origin: entry.origin, pathPrefix: entry.pathPrefix, labels: [...entry.labels] };
+  });
+}
+
+function normalizeListFields(value) {
+  if (!exact(value, ['rootPath', 'itemPath', 'labelField', 'details', 'selectedClass'])
+    || typeof value.selectedClass !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/u.test(value.selectedClass)) {
+    throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  }
+  return { rootPath: normalizeReferencePath(value.rootPath, 3), itemPath: normalizeReferencePath(value.itemPath, 3),
+    labelField: normalizeReferenceMarker(value.labelField), details: normalizeReferenceMarker(value.details),
+    selectedClass: value.selectedClass };
+}
+
+function normalizePdfForm(value) {
+  if (!exact(value, ['pathSuffix', 'redirectPathPrefix', 'redirectDomain'])
+    || !validEmbeddedTextPath(value.pathSuffix)
+    || typeof value.redirectPathPrefix !== 'string' || !/^\/(?:[A-Za-z0-9_-]{1,28}\/){1,4}$/u.test(value.redirectPathPrefix)
+    || typeof value.redirectDomain !== 'string' || value.redirectDomain.length > 253
+    || !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/u.test(value.redirectDomain)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  return { pathSuffix: value.pathSuffix, redirectPathPrefix: value.redirectPathPrefix, redirectDomain: value.redirectDomain };
+}
+
+function validReferenceParameter(name) {
+  // The same credential exclusions apply to a projected value as to a URL
+  // copied from a page. A sharing key is a credential even on a public route.
+  return typeof name === 'string' && /^[a-z][a-z0-9_-]{0,31}$/iu.test(name)
+    && !/^resourcekey$/iu.test(name.replace(/[-_]/gu, ''))
+    && readablePageUrl('https://example.invalid/?' + name + '=1') !== null;
+}
+
+function normalizeReferenceSelector(value) {
+  if (value === 'none') return value;
+  if (!exact(value, ['name', 'source', 'target', 'prefix', 'format', 'maxLength'])
+    || !validReferenceParameter(value.name)
+    || !['query', 'fragment', 'query-or-exact-fragment'].includes(value.source)
+    || !['query', 'fragment'].includes(value.target)
+    || value.source !== 'query-or-exact-fragment' && value.source !== value.target
+    || typeof value.prefix !== 'string' || value.prefix !== '' && !/^[A-Za-z0-9_-]{1,16}\.$/u.test(value.prefix)
+    || !['opaque', 'decimal'].includes(value.format)
+    || !Number.isInteger(value.maxLength) || value.maxLength < 1 || value.maxLength > 120) {
+    throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  }
+  return { ...value };
+}
+
+// Shared by the browser worker and host validation. Only the exact document
+// route and its declared selector survive. The selector is data and cannot
+// supply a regex, access other URL fields or copy arbitrary browser state.
+export function projectVisualDocumentReference(raw, routes, panelPath, panelPolicy = 'readPanelPaths') {
+  if (!raw || !routes?.length) return undefined;
+  const url = new URL(raw);
+  if (url.username || url.password) return undefined;
+  for (const route of routes) {
+    if (panelPath !== undefined && !route[panelPolicy]?.includes(panelPath)) continue;
+    if (url.origin !== route.origin || !url.pathname.startsWith(route.prefix) || !url.pathname.endsWith(route.suffix)) continue;
+    const id = url.pathname.slice(route.prefix.length, url.pathname.length - route.suffix.length);
+    if (!/^[A-Za-z0-9_-]{12,180}$/u.test(id)) continue;
+    const reference = new URL(route.origin + route.prefix + id + route.suffix);
+    let selectedId;
+    if (route.selector !== 'none') {
+      const { name, source, target, prefix, format, maxLength } = route.selector;
+      const valid = value => value.startsWith(prefix) && value.length - prefix.length <= maxLength
+        && (format === 'decimal' ? /^\d+$/u : /^[A-Za-z0-9_-]+$/u).test(value.slice(prefix.length));
+      const primary = source === 'fragment' ? new URLSearchParams(url.hash.slice(1)) : url.searchParams;
+      const values = primary.getAll(name);
+      if (values.length > 1 || values.length === 1 && !valid(values[0])) return undefined;
+      let selected = values[0];
+      // Some apps mirror the same selector as the entire fragment. A fragment
+      // containing other fields never contributes to that route's selection.
+      if (source === 'query-or-exact-fragment' && url.hash.startsWith('#' + name + '=')) {
+        const fragment = url.hash.slice(name.length + 2);
+        if (valid(fragment)) {
+          if (selected !== undefined && selected !== fragment) return undefined;
+          selected = fragment;
+        }
+      }
+      if (selected !== undefined) {
+        if (target === 'query') reference.searchParams.set(name, selected);
+        else reference.hash = name + '=' + selected;
+        selectedId = selected.slice(prefix.length);
+      }
+    }
+    return reference.href.length <= 512 ? { reference: reference.href, route, documentId: id, selectedId } : undefined;
+  }
+  return undefined;
 }
 
 /** A signed route projects an opaque file ID from a verified top frame.
@@ -124,35 +219,39 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
     && panels.every(validEmbeddedTextPath) && new Set(panels).size === panels.length;
   return value.map(route => {
     const panels = route?.readPanelPaths, controls = route?.controlPanelPaths, inputs = route?.inputPanelPaths;
-    const revisions = route?.readGoogleRevisions, itemActions = route?.embeddedItemActions;
+    const listFields = route?.listFields, itemActions = route?.embeddedItemActions, buttons = route?.embeddedButtons;
+    const pdfForm = route?.pdfForm, discussionParameter = route?.discussionParameter;
     const hasOrderedItems = Object.hasOwn(route ?? {}, 'orderedItems');
     const routeKeys = ['origin', 'prefix', 'selector', 'suffix', ...(panels === undefined ? [] : ['readPanelPaths']),
       ...(controls === undefined ? [] : ['controlPanelPaths']), ...(inputs === undefined ? [] : ['inputPanelPaths']),
-      ...(revisions === undefined ? [] : ['readGoogleRevisions']), ...(hasOrderedItems ? ['orderedItems'] : []),
-      ...(itemActions === undefined ? [] : ['embeddedItemActions'])];
+      ...(listFields === undefined ? [] : ['listFields']), ...(hasOrderedItems ? ['orderedItems'] : []),
+      ...(itemActions === undefined ? [] : ['embeddedItemActions']), ...(buttons === undefined ? [] : ['embeddedButtons']),
+      ...(pdfForm === undefined ? [] : ['pdfForm']),
+      ...(discussionParameter === undefined ? [] : ['discussionParameter'])];
     if (!route || typeof route !== 'object' || Array.isArray(route)
       || Object.keys(route).sort().join() !== routeKeys.sort().join()
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
       || !/^\/(?:[a-zA-Z0-9_-]{1,28}\/){1,4}$/u.test(route.prefix) || typeof route.suffix !== 'string'
       || !/^(?:\/[a-zA-Z0-9_-]{1,28})?$/u.test(route.suffix)
-      || !['none', 'tab', 'gid', 'slide'].includes(route.selector)
       || hasOrderedItems && route.selector === 'none'
+      || discussionParameter !== undefined && !validReferenceParameter(discussionParameter)
       || panels !== undefined && !validPanels(panels)
       || controls !== undefined && !validPanels(controls)
-      || revisions !== undefined && (revisions !== true || route.origin !== googleRevisionOrigin
-        || !googleRevisionRoutes.includes(route.prefix) || route.suffix !== '/edit')
       || inputs !== undefined && (!validPanels(inputs) || !inputs.every(path => controls?.includes(path)))) {
       throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     }
     const key = JSON.stringify([route.origin, route.prefix, route.suffix]);
     if (keys.has(key)) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     keys.add(key);
-    return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: route.selector,
+    return { origin: route.origin, prefix: route.prefix, suffix: route.suffix, selector: normalizeReferenceSelector(route.selector),
       ...(panels ? { readPanelPaths: [...panels].sort() } : {}),
       ...(controls ? { controlPanelPaths: [...controls].sort() } : {}),
-      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}), ...(revisions ? { readGoogleRevisions: true } : {}),
+      ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}), ...(listFields === undefined ? {} : { listFields: normalizeListFields(listFields) }),
       ...(hasOrderedItems ? { orderedItems: normalizeOrderedItemsPolicy(route.orderedItems) } : {}),
-      ...(itemActions === undefined ? {} : { embeddedItemActions: normalizeEmbeddedItemActions(itemActions, inputs) }) };
+      ...(itemActions === undefined ? {} : { embeddedItemActions: normalizeEmbeddedItemActions(itemActions, inputs) }),
+      ...(buttons === undefined ? {} : { embeddedButtons: normalizeEmbeddedButtons(buttons, origins) }),
+      ...(pdfForm === undefined ? {} : { pdfForm: normalizePdfForm(pdfForm) }),
+      ...(discussionParameter === undefined ? {} : { discussionParameter }) };
   });
 }
 
@@ -336,11 +435,15 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const top = Math.max(0, Math.round(scrollTop));
     return { top, remaining: Math.max(0, scrollHeight - clientHeight - top), height: Math.min(innerHeight, clientHeight) };
   };
-  const readGoogleRevisions = (offset, containsPrivateValue) => {
-    const sidebarSelector = '.appsDocsRevisionsWizSidebarRevisionsSidebar[role="complementary"]';
-    const listSelector = '.appsDocsRevisionsWizSidebarRevisionsTilesList[role="list"]';
-    const cardSelector = '.appsDocsRevisionsWizSidebarRevisionTile [role="listitem"]';
-    const lists = [...document.querySelectorAll(`${sidebarSelector} ${listSelector}`)].filter(el => !hidden(el));
+  const readListFields = (policy, offset, containsPrivateValue) => {
+    const selector = ({ tag = '', id, className, role }) => tag + (id ? `[id="${id}"]` : '')
+      + (className ? `[class~="${className}"]` : '') + (role ? `[role="${role}"]` : '');
+    const listSelector = selector(policy.rootPath.at(-1));
+    const itemSelector = selector(policy.itemPath.at(-1));
+    const cardSelector = policy.itemPath.map(selector).join(' ');
+    const titleSelector = selector(policy.labelField) + ' textarea';
+    const detailsSelector = selector(policy.details);
+    const lists = [...document.querySelectorAll(policy.rootPath.map(selector).join(' '))].filter(el => !hidden(el));
     if (lists.length !== 1) return { error: 'embedded_panel_unavailable' };
     const [list] = lists;
     const port = itemScrollport(list);
@@ -351,7 +454,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const listViewport = { top, remaining: Math.max(0, Math.round(port.scrollHeight - port.clientHeight - top)), height };
     const cards = [...list.querySelectorAll(cardSelector)].filter(card => card.closest(listSelector) === list);
     const controls = [];
-    let matched = 0, scanLimited = cards.length > 1200, privateRevisionMenu;
+    let matched = 0, scanLimited = cards.length > 1200, selectedCount = 0, selection;
     for (const card of cards.slice(0, 1200)) {
       if (hidden(card)) continue;
       const rect = card.getBoundingClientRect();
@@ -359,53 +462,40 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const x = Math.round(Math.max(rect.left, 0) + 10), y = Math.floor((y0 + y1) / 2);
       if (y1 - y0 < 2 || rect.right <= 0 || rect.left >= innerWidth) continue;
       // Use the card gutter rather than the editable title, disclosure arrow
-      // or action menu. A covered card cannot attest a revision selection.
+      // or action button. A covered item cannot attest an active selection.
       const hit = x < Math.min(rect.right, innerWidth) && document.elementFromPoint(x, y);
-      if (!hit || hit.closest('[role="listitem"]') !== card || hit.closest('button,input,textarea,a,[role="button"],[aria-expanded]')) {
+      if (!hit || hit.closest(itemSelector) !== card || hit.closest('button,input,textarea,a,[role="button"],[aria-expanded]')) {
         scanLimited = true;
         continue;
       }
-      const titles = [...card.querySelectorAll('.appsDocsRevisionsWizSidebarRevisionTitleTextbox textarea')]
-        .filter(field => field.closest('[role="listitem"]') === card && !hidden(field));
-      // Google paints the revision label as a textarea value. This exception
-      // is specific to visible, unfocused titles inside signed revision cards.
+      const titles = [...card.querySelectorAll(titleSelector)]
+        .filter(field => field.closest(itemSelector) === card && !field.closest('form') && !hidden(field));
+      // A signed card may use a visible, unfocused textarea as its label.
+      // This grant does not apply to a form or to any other field in the card.
       const label = titles.length === 1 && titles[0] !== document.activeElement ? normalize(titles[0].value) : '';
-      const staticData = card.querySelector('.appsDocsRevisionsWizSidebarStaticElements');
-      if (!label || label.length > 480 || containsPrivateValue(label) || !staticData || hidden(staticData)) {
+      const staticData = card.querySelector(detailsSelector);
+      if (!label || label.length > 480 || containsPrivateValue(label) || !staticData
+        || staticData.closest(itemSelector) !== card || hidden(staticData)) {
         scanLimited = true;
         continue;
       }
       const entry = listItemText(staticData, containsPrivateValue);
-      // Filter the localized current-version badge out of the author lines.
-      const currentLabel = /^(?:Current version|Текущая версия)$/u;
-      const lines = entry.text.split('\n');
-      const current = lines.some(line => currentLabel.test(line));
-      const itemText = lines.filter(line => !currentLabel.test(line)).join('\n');
+      const itemText = entry.text;
       if (containsPrivateValue(itemText)) { scanLimited = true; continue; }
+      const selected = card.classList.contains(policy.selectedClass);
+      if (selected) selectedCount++;
       if (matched++ < offset || controls.length >= 5) continue;
       const observed = { role: 'listitem', label, itemText, x, y, itemTop: Math.max(0, Math.round(rect.top - bounds.top + top)),
-        selected: card.classList.contains('DocsSidebarComponentsSelectedTile'), current,
+        selected,
         ...(entry.limited ? { itemTextLimited: true } : {}) };
       controls.push(observed);
-      if (!observed.selected) continue;
-      // The accessible name is repeated on other rows. Bind the real menu
-      // button to this selected card in the isolated renderer, and keep the
-      // DOM handles and button coordinates out of the public observation.
-      const menus = [...card.querySelectorAll('button,[role="button"]')].filter(button =>
-        button.closest('[role="listitem"]') === card && !hidden(button)
-        && !button.matches(':disabled,[aria-disabled="true"]')
-        && /^(?:More actions|More options|Дополнительные действия|Другие действия)$/u.test(normalize(button.getAttribute('aria-label'))));
-      if (menus.length !== 1) continue;
-      const [menu] = menus, button = menu.getBoundingClientRect();
-      const menuX = Math.floor((button.left + button.right) / 2), menuY = Math.floor((button.top + button.bottom) / 2);
-      if (menuY >= y0 && menuY < y1 && menu.contains(document.elementFromPoint(menuX, menuY))) {
-        privateRevisionMenu = { x: menuX, y: menuY, cardX: x, cardY: y,
-          key: JSON.stringify([panelHandle(card), panelHandle(menu), observed.itemTop, label, itemText, current]) };
-      }
+      // Carry the selected item privately. A later control observation may
+      // scope its ordinary match to this same item, including after hover.
+      if (selected && !entry.limited) selection = { card, itemSelector, key: JSON.stringify([panelHandle(card), observed.itemTop, label, itemText]) };
     }
-    return { title: '', text: '', controls, nextOffset: null, scanLimited, listViewport,
-      googleRevisionHistory: true, nextControlsOffset: matched > offset + 5 ? offset + 5 : null,
-      ...(!scanLimited && privateRevisionMenu && controls.filter(item => item.selected).length === 1 ? { privateRevisionMenu } : {}) };
+    return { observation: { title: '', text: '', controls, nextOffset: null, scanLimited, listViewport,
+      listFields: true, nextControlsOffset: matched > offset + 5 ? offset + 5 : null },
+    selection: !scanLimited && selectedCount === 1 ? selection : undefined };
   };
   const readLinkedItems = containsPrivateValue => {
     const { root, item, link, exclude, nextLink } = linkedItemPolicy;
@@ -448,29 +538,6 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(ids)));
     const orderSha256 = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
     return { offset, total: ids.length, ids: ids.slice(offset, offset + 120), selectedId, orderSha256 };
-  };
-  const readGoogleSlideMap = async (offset, containsPrivateValue) => {
-    const filmstrips = [...document.querySelectorAll('#filmstrip svg.punch-filmstrip-thumbnails')].filter(node => !hidden(node));
-    if (filmstrips.length !== 1) return null;
-    const slides = [], selected = [];
-    for (const thumbnail of filmstrips[0].querySelectorAll('g.punch-filmstrip-thumbnail')) {
-      if (hidden(thumbnail)) continue;
-      const number = thumbnail.querySelector(':scope > text.punch-filmstrip-thumbnail-pagenumber');
-      const position = slides.length + 1;
-      // The visible page number and the root of its rendered SVG must agree.
-      // A child object in the same thumbnail has a similar ID prefix, but
-      // belongs inside the root group and can never supply the slide ID.
-      if (!number || hidden(number) || normalize(number.textContent) !== String(position)) return null;
-      const root = thumbnail.querySelector(':scope > g > svg > g > g[id]');
-      const prefix = `filmstrip-slide-${position - 1}-`;
-      const id = root?.id.startsWith(prefix) ? root.id.slice(prefix.length) : '';
-      if (!/^[A-Za-z0-9_-]{1,120}$/u.test(id) || containsPrivateValue(id)) return null;
-      slides.push(id);
-      if (number.classList.contains('punch-filmstrip-selected-thumbnail-pagenumber')) selected.push(id);
-    }
-    if (offset >= slides.length || new Set(slides).size !== slides.length || selected.length !== 1) return null;
-    const { ids: slideIds, total, selectedId, orderSha256 } = await pageOrderedIds(slides, selected[0], offset);
-    return { offset, total, slideIds, selectedId, orderSha256 };
   };
   const readOrderedItems = async (policy, offset, containsPrivateValue) => {
     // The extension worker chooses a normalized recipe from the route that
@@ -556,10 +623,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       || !semanticControls && (Object.hasOwn(message, 'controlQuery') || Object.hasOwn(message, 'controlOffset'))) return respond({ error: 'invalid_input' });
     const rowDetails = controlView === 'row-details';
     const rowsOnly = controlView === 'rows' || rowDetails, listItemsOnly = controlView === 'list-items';
-    const revisionsOnly = controlView === 'google-revisions';
-    const renderedItems = rowsOnly || listItemsOnly || revisionsOnly;
+    const readList = listItemsOnly && !controlQuery.trim();
+    const renderedItems = rowsOnly || listItemsOnly;
     if (controlView !== undefined && (!renderedItems || !semanticControls || standaloneBrowser || !includeControls || message.checks
-      || listItemsOnly && !controlQuery.trim() || revisionsOnly && message.googleRevisions !== true)) return respond({ error: 'invalid_input' });
+      || readList && !message.listFieldPolicy)) return respond({ error: 'invalid_input' });
     if (!checksValid(message.checks, fieldPolicy) || message.checks && (!semanticControls || !fieldPolicy.origins.includes(location.origin))) return respond({ error: 'invalid_input' });
     // The worker can mark an existing document after protected input even
     // when it contains only an ordinary username field or a changed form.
@@ -622,20 +689,6 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       }
     }
     const exactLabels = controlMatch?.labels?.map(label => normalize(label).toLowerCase());
-    if (message.readGoogleSlideMap === true) {
-      if (protectedContent) return respond({ error: 'credential_form_visible' });
-      if (standaloneBrowser || sourceFrame || !semanticControls || location.origin !== 'https://docs.google.com'
-        || !/^\/presentation(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{12,180}\/edit$/u.test(location.pathname)) {
-        return respond({ error: 'invalid_input' });
-      }
-      readGoogleSlideMap(offset, containsPrivateValue).then(googleSlideMap => {
-        const next = googleSlideMap && offset + googleSlideMap.slideIds.length;
-        respond({ title: '', text: '', controls: [], nextControlsOffset: null,
-          nextOffset: googleSlideMap && next < googleSlideMap.total ? next : null,
-          scanLimited: googleSlideMap === null, googleSlideMap });
-      }, () => respond({ error: 'invalid_input' }));
-      return true;
-    }
     if (message.readOrderedItems === true) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
       if (standaloneBrowser || sourceFrame || !semanticControls || !message.orderedItemsPolicy
@@ -650,9 +703,15 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       }, () => respond({ error: 'invalid_input' }));
       return true;
     }
-    if (revisionsOnly) {
+    let selectedListItem;
+    if (readList || controlMatch?.withinSelectedItem) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
-      return respond(readGoogleRevisions(controlOffset, containsPrivateValue));
+      const observed = readListFields(message.listFieldPolicy, message.listSelection?.offset ?? controlOffset, containsPrivateValue);
+      if (observed.error) return respond({ error: observed.error });
+      if (readList) return respond({ ...observed.observation,
+        ...(observed.selection && { privateListSelection: observed.selection.key }) });
+      if (!observed.selection || observed.selection.key !== message.listSelection?.key) return respond({ error: 'embedded_panel_unavailable' });
+      selectedListItem = observed.selection;
     }
     if (message.readLinkedItems === true) {
       if (protectedContent) return respond({ error: 'credential_form_visible' });
@@ -670,43 +729,31 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         return respond({ error: 'invalid_input' });
       }
     }
-    if (message.driveFolderChoice !== undefined || message.embeddedItemAction !== undefined) {
+    if (message.embeddedItemAction !== undefined) {
       // The panel authorization, origin, credential and iframe checks above
       // are shared with ordinary embedded actions. The provider-signed recipe
       // describes identity and layout, never a document or a credential query.
       if (!sourceFrame || !embeddedControls || message.panelInput !== true || protectedContent) {
         return respond({ error: 'invalid_input' });
       }
-      const legacy = message.driveFolderChoice !== undefined;
-      let choice = message.embeddedItemAction, policy = message.embeddedItemPolicy;
-      if (legacy) {
-        // Compatibility with already published callers. The current route
-        // itself declares these markers through the generic signed policy.
-        if (location.origin !== 'https://drive.google.com'
-          || !/^\/file(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{12,180}\/view$/u.test(location.pathname)
-          || embedded !== '/picker/minpick/main') return respond({ error: 'invalid_input' });
-        const { folderId, action } = message.driveFolderChoice;
-        choice = { itemId: folderId, action: action === 'select' ? 'activate' : 'confirm' };
-        policy = { path: embedded, root: { tag: 'table', role: 'grid' }, item: { tag: 'tr' }, itemKey: 'data-target-folder-id',
-          activationKey: 'name', confirmLabels: ['Переместить', 'Move'] };
-      }
+      const { embeddedItemAction: choice, embeddedItemPolicy: policy } = message;
       if (!policy || policy.path !== embedded) return respond({ error: 'invalid_input' });
       const selector = ({ tag = '', id, className, role }) => tag + (id ? `[id="${id}"]` : '')
         + (className ? `[class~="${className}"]` : '') + (role ? `[role="${role}"]` : '');
       const rootSelector = selector(policy.root), itemSelector = `${selector(policy.item)}[${policy.itemKey}]`;
-      const observation = { title: legacy ? clean(document.title, 240) : '', text: '', controls: [],
+      const observation = { title: '', text: '', controls: [],
         nextOffset: null, scanLimited: false, nextControlsOffset: null, embeddedControlPath: embedded };
       const visibleItem = element => !hidden(element) && !privateText(element);
       const found = source.querySelectorAll(`${rootSelector} ${itemSelector}`);
-      if (!legacy && found.length > 1200) return respond({ ...observation, scanLimited: true });
+      if (found.length > 1200) return respond({ ...observation, scanLimited: true });
       const rows = [...found].filter(visibleItem);
-      const matches = !legacy && containsPrivateValue(choice.itemId) ? [] : rows.filter(row => row.getAttribute(policy.itemKey) === choice.itemId);
+      const matches = containsPrivateValue(choice.itemId) ? [] : rows.filter(row => row.getAttribute(policy.itemKey) === choice.itemId);
       if (matches.length !== 1) return respond(observation);
       const [row] = matches;
       const labelOf = button => normalize(button.getAttribute('aria-label') || button.innerText);
       let candidates;
       if (choice.action === 'activate') {
-        const targets = legacy ? row.cells : row.querySelectorAll(policy.activation.map(marker => ':scope > ' + selector(marker)).join(','));
+        const targets = row.querySelectorAll(policy.activation.map(marker => ':scope > ' + selector(marker)).join(','));
         candidates = [...targets].filter(element => element.getAttribute(policy.activationKey) === choice.itemId);
       } else {
         // An enabled global button cannot prove which item will receive it.
@@ -714,11 +761,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         const selected = rows.filter(item => item.getAttribute('aria-selected') === 'true');
         if (selected.length !== 1 || selected[0] !== row) return respond(observation);
         const buttons = source.querySelectorAll('button,[role="button"]');
-        if (!legacy && buttons.length > 1200) return respond({ ...observation, scanLimited: true });
+        if (buttons.length > 1200) return respond({ ...observation, scanLimited: true });
         const labels = policy.confirmLabels.map(normalize);
         candidates = [...buttons].filter(button => {
           const label = labelOf(button);
-          return labels.includes(label) && !button.closest(itemSelector) && (legacy || !containsPrivateValue(label));
+          return labels.includes(label) && !button.closest(itemSelector) && !containsPrivateValue(label);
         });
       }
       const frameRect = sourceFrame.getBoundingClientRect();
@@ -734,7 +781,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       });
       if (hit.length !== 1 || sourceFrame.contentDocument !== source || source.URL !== sourceUrl) return respond(observation);
       const [{ element, x, y }] = hit;
-      const label = choice.action === 'activate' ? legacy ? 'Select Drive folder' : '' : labelOf(element);
+      const label = choice.action === 'activate' ? '' : labelOf(element);
       const control = { role: 'button', label, x, y };
       // The ordinary embedded dispatcher resolves this same recipe again
       // after pacing and after hover. Keys and DOM never cross its receipt.
@@ -825,7 +872,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (semanticControls && allCandidates.length > 1200) scanLimited = true;
     // The child has its own viewport. Translate its hit-tested point to the
     // parent and check it again there, so clipped and covered iframe controls
-    // cannot be mistaken for visible actions on the spreadsheet beneath it.
+    // cannot be mistaken for visible actions on the document beneath it.
     const panelRect = sourceFrame?.getBoundingClientRect();
     const shiftX = panelRect ? panelRect.left + sourceFrame.clientLeft : 0;
     const shiftY = panelRect ? panelRect.top + sourceFrame.clientTop : 0;
@@ -915,6 +962,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let matchedControlHandle;
     for (const element of candidates) {
       if (!semanticControls && controls.length >= 40) break;
+      if (selectedListItem && element.closest(selectedListItem.itemSelector) !== selectedListItem.card) continue;
       if (renderedMarker && (!(element instanceof HTMLElement || element instanceof SVGElement)
         || element.hasAttribute('role') || privateText(element))) continue;
       if (scrollMarker && (!(element instanceof HTMLElement) || privateText(element)
@@ -1199,15 +1247,14 @@ export function validExpectedPageUrl(value) {
 const fail = () => { throw new Error('VISUAL_RESULT_INVALID'); };
 const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 const string = (v, max) => typeof v === 'string' && v.length <= max && v.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(v);
-export function validateTextResult(v) {
+export function validateTextResult(v, referenceRoutes) {
   if (!exact(v, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'title', 'text', 'controls', 'nextOffset', 'scanLimited',
     ...(Object.hasOwn(v || {}, 'nextControlsOffset') ? ['nextControlsOffset'] : []),
     ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
     ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
     ...(Object.hasOwn(v || {}, 'rowDetails') ? ['rowDetails'] : []),
     ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
-    ...(Object.hasOwn(v || {}, 'googleRevisionHistory') ? ['googleRevisionHistory'] : []),
-    ...(Object.hasOwn(v || {}, 'googleSlideMap') ? ['googleSlideMap'] : []),
+    ...(Object.hasOwn(v || {}, 'listFields') ? ['listFields'] : []),
     ...(Object.hasOwn(v || {}, 'orderedItems') ? ['orderedItems'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
     ...(Object.hasOwn(v || {}, 'embeddedControlPath') ? ['embeddedControlPath'] : []),
@@ -1263,32 +1310,23 @@ export function validateTextResult(v) {
   if (!exact(v.scroll, ['up', 'down', 'left', 'right']) || Object.values(v.scroll).some(x => typeof x !== 'boolean')) fail();
   if (!string(v.title, 240) || !string(v.text, 6000) || typeof v.scanLimited !== 'boolean' || (v.nextOffset !== null && (!Number.isInteger(v.nextOffset) || v.nextOffset < 1 || v.nextOffset > 106_000))) fail();
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
-  if (Object.hasOwn(v, 'googleSlideMap')) {
-    const map = v.googleSlideMap;
-    const reference = /^https:\/\/docs\.google\.com\/presentation\/d\/[A-Za-z0-9_-]{12,180}\/edit(?:#slide=id\.([A-Za-z0-9_-]{1,120}))?$/u.exec(v.documentReference);
-    if (!reference || v.text !== '' || v.title !== '' || v.controls.length || v.nextControlsOffset !== null
-      || v.credentialContentOmitted || v.pageUrl || v.verifiedDocumentUrl || v.pageVerified || v.embeddedTextPath || v.embeddedControlPath
-      || v.scanLimited !== (map === null)) fail();
-    if (map !== null && (!exact(map, ['offset', 'total', 'slideIds', 'selectedId', 'orderSha256'])
-      || !Number.isInteger(map.offset) || map.offset < 0 || !Number.isInteger(map.total) || map.total <= map.offset
-      || !Array.isArray(map.slideIds) || map.slideIds.length !== Math.min(map.total - map.offset, 120)
-      || new Set(map.slideIds).size !== map.slideIds.length
-      || map.slideIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,120}$/u.test(id))
-      || !reference[1] || map.selectedId !== reference[1] || !/^[a-f0-9]{64}$/u.test(map.orderSha256)
-      || v.nextOffset !== (map.offset + map.slideIds.length < map.total ? map.offset + map.slideIds.length : null))) fail();
-    if (map === null && v.nextOffset !== null) fail();
-  }
   if (Object.hasOwn(v, 'orderedItems')) {
     const map = v.orderedItems;
     if (!semantic || !v.documentReference || v.text !== '' || v.title !== '' || v.controls.length || v.nextControlsOffset !== null
-      || v.scanLimited !== (map === null) || ['controlStats', 'rowViewport', 'rowDetails', 'listViewport', 'googleRevisionHistory',
-        'googleSlideMap', 'embeddedTextPath', 'embeddedControlPath', 'fieldChecks', 'credentialContentOmitted',
+      || v.scanLimited !== (map === null) || ['controlStats', 'rowViewport', 'rowDetails', 'listViewport', 'listFields',
+        'embeddedTextPath', 'embeddedControlPath', 'fieldChecks', 'credentialContentOmitted',
         'linkTargetsLimited', 'linkedItems', 'pageUrl', 'pageVerified', 'verifiedDocumentUrl'].some(key => Object.hasOwn(v, key))) fail();
     const reference = new URL(v.documentReference);
-    const selection = /^(?:\?tab=t\.([A-Za-z0-9_-]{1,80})|#gid=(\d{1,14})|#slide=id\.([A-Za-z0-9_-]{1,120}))$/u
+    // At browser read-back, require the exact signed route. Later transport
+    // validation has only the receipt and verifies its single canonical pair.
+    const selection = /^[?#]([A-Za-z][A-Za-z0-9_-]{0,31})=(?:[A-Za-z0-9_-]{1,16}\.)?([A-Za-z0-9_-]{1,120})$/u
       .exec(reference.search + reference.hash);
-    const selectedId = selection?.slice(1).find(Boolean);
+    const selectedId = selection && validReferenceParameter(selection[1]) ? selection[2] : undefined;
     if (!selectedId) fail();
+    if (referenceRoutes !== undefined) {
+      const projected = projectVisualDocumentReference(v.documentReference, referenceRoutes);
+      if (!projected?.route.orderedItems || projected.reference !== v.documentReference || projected.selectedId !== selectedId) fail();
+    }
     if (map === null) {
       if (v.nextOffset !== null) fail();
     } else if (!exact(map, ['offset', 'total', 'ids', 'selectedId', 'orderSha256'])
@@ -1312,8 +1350,9 @@ export function validateTextResult(v) {
   const listMode = Object.hasOwn(v, 'listViewport') || v.controls.some(control => control?.role === 'listitem');
   if (listMode && (!semantic || v.text !== '' || v.nextOffset !== null || v.rowViewport || v.credentialContentOmitted
     || v.controls.length > 5 || v.controls.some(control => control?.role !== 'listitem'))) fail();
-  const revisions = Object.hasOwn(v, 'googleRevisionHistory');
-  if (revisions && (v.googleRevisionHistory !== true || v.title !== '' || !v.listViewport || !googleRevisionReference.test(v.documentReference)
+  const listFields = Object.hasOwn(v, 'listFields');
+  if (listFields && (v.listFields !== true || v.title !== '' || !v.listViewport || !v.documentReference
+    || new URL(v.documentReference).protocol !== 'https:'
     || v.embeddedTextPath || v.embeddedControlPath || v.verifiedDocumentUrl || v.pageUrl || v.pageVerified || v.fieldChecks || v.linkedItems)) fail();
   if (Object.hasOwn(v, 'credentialContentOmitted') && (v.credentialContentOmitted !== true
     || !v.scanLimited || v.title !== '' || v.documentReference || v.fieldChecks
@@ -1344,15 +1383,15 @@ export function validateTextResult(v) {
         || index > 0 && cell.column <= c.cells[index - 1].column
         || !string(cell.label, 120) || !cell.label || !string(cell.value, 120) || !cell.value))) fail();
     const flags = ['checked', 'selected'].filter(key => Object.hasOwn(c || {}, key));
-    if (revisions && (!itemTop || typeof c?.selected !== 'boolean' || typeof c?.current !== 'boolean')) fail();
+    if (listFields && (!itemTop || typeof c?.selected !== 'boolean')) fail();
     if (!exact(c, ['role', 'label', 'x', 'y', ...(scrollport ? ['viewport'] : []), ...(hasUrl ? ['url'] : []), ...(hasOptions ? ['options'] : []),
       ...(hasRowIndex ? ['rowIndex'] : []), ...(hasCells ? ['cells'] : []), ...(itemText ? ['itemText'] : []), ...(itemTextLimited ? ['itemTextLimited'] : []),
-      ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...(revisions ? ['current'] : []), ...flags])
+      ...(itemTop ? ['itemTop'] : []), ...(focused ? ['focused'] : []), ...flags])
       || !['link', 'button', 'textbox', 'select', ...(semantic ? ['combobox', 'option', 'checkbox', 'radio', 'menuitem', 'row', 'listitem', 'rendered-item', 'scrollport'] : [])].includes(c.role)
       || !string(c.label, listMode ? 480 : 120) || !Number.isInteger(c.x) || !Number.isInteger(c.y)
       || c.x < 0 || c.x >= v.width || c.y < 0 || c.y >= v.height) fail();
     for (const flag of flags) if (!semantic || typeof c[flag] !== 'boolean'
-      || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option', 'row', ...(revisions ? ['listitem'] : [])]).includes(c.role)) fail();
+      || !(flag === 'checked' ? ['checkbox', 'radio'] : ['option', 'row', ...(listFields ? ['listitem'] : [])]).includes(c.role)) fail();
     if (hasOptions && (c.role !== 'select' || !Array.isArray(c.options) || !c.options.length
       || c.options.some((option, position) => !exact(option, ['index', 'label', 'selected', 'disabled'])
         || !Number.isSafeInteger(option.index) || option.index < 0 || position > 0 && option.index <= c.options[position - 1].index

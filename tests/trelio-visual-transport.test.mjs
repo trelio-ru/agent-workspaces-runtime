@@ -455,7 +455,7 @@ test('PNG thumbnail request binds one native file click and excludes other attac
     assert.equal(validVisualArguments(operation, args), false);
   }
   for (const mode of [{ inlineMimeType: 'text/csv' }, { temporaryMimeType: 'image/png' },
-    { internalOfficeExport: 'xlsx' }, { internalDriveRead: true }, { driveVersionDownload: true }, { sheetPdfExport: true }]) {
+    { temporaryMimeType: null }, { preparedAttachment: true }, { pdfFormDownload: true }]) {
     assert.equal(validVisualArguments(pngDownload, { ...point, ...mode }), true);
     assert.equal(validVisualArguments(pngDownload, { ...args, ...mode }), false);
   }
@@ -540,7 +540,7 @@ test('SVG thumbnail request uses the exact native file click and excludes other 
     assert.equal(validVisualArguments(otherOperation, args), false);
   }
   for (const mode of [{ pngThumbnail: 256 }, { inlineMimeType: 'text/csv' }, { temporaryMimeType: 'image/png' },
-    { internalOfficeExport: 'xlsx' }, { internalDriveRead: true }, { driveVersionDownload: true }, { sheetPdfExport: true }]) {
+    { temporaryMimeType: null }, { preparedAttachment: true }, { pdfFormDownload: true }]) {
     const [field] = Object.keys(mode);
     assert.equal(validVisualArguments(operation, { ...point, ...mode }), true, field);
     assert.equal(validVisualArguments(operation, { ...args, ...mode }), false, field);

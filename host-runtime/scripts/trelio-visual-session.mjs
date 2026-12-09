@@ -401,30 +401,24 @@ export const VISUAL_ATTACHMENT_FILE_API = 'trelio.visual-attachment-file/v1';
 export const VISUAL_MARKDOWN_ATTACHMENT_API = 'trelio.visual-markdown-attachment/v1';
 export const VISUAL_TSV_ATTACHMENT_API = 'trelio.visual-tsv-attachment/v1';
 export const VISUAL_EPUB_ATTACHMENT_API = 'trelio.visual-epub-attachment/v1';
-export const VISUAL_DRIVE_VERSION_ATTACHMENT_API = 'trelio.visual-drive-version-attachment/v1';
-export const VISUAL_SHEETS_PDF_EXPORT_API = 'trelio.visual-sheets-pdf-export/v1';
+export const VISUAL_PREPARED_ATTACHMENT_API = 'trelio.visual-prepared-attachment/v1';
+export const VISUAL_PDF_FORM_DOWNLOAD_API = 'trelio.visual-pdf-form-download/v1';
 export { INLINE_TEXT_KIND as VISUAL_INLINE_TEXT_API } from './trelio-visual-result.mjs';
 export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect/v1';
-export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v1';
-export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
-export const VISUAL_GOOGLE_SLIDE_MAP_API = 'trelio.visual-google-slide-map/v1';
+export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v2';
 export const VISUAL_ORDERED_ITEMS_API = 'trelio.visual-ordered-items/v1';
 export const VISUAL_ORDERED_NUMBER_API = 'trelio.visual-ordered-number/v1';
 export const VISUAL_ORDERED_DOTTED_IDS_API = 'trelio.visual-ordered-dotted-ids/v1';
 export const VISUAL_ORDERED_DOCUMENT_TREE_API = 'trelio.visual-ordered-document-tree/v1';
-export const VISUAL_INTERNAL_OFFICE_EXPORT_API = 'trelio.visual-internal-office-export/v1';
-export const VISUAL_INTERNAL_DRIVE_READ_API = 'trelio.visual-internal-drive-read/v1';
-export const VISUAL_TEMPORARY_DOWNLOAD_API = 'trelio.visual-temporary-download/v1';
+export const VISUAL_TEMPORARY_DOWNLOAD_API = 'trelio.visual-temporary-download/v2';
 export const VISUAL_PNG_THUMBNAIL_API = 'trelio.visual-png-thumbnail/v1';
 export const VISUAL_SVG_THUMBNAIL_API = 'trelio.visual-svg-thumbnail/v1';
 export const VISUAL_ROW_CONTROLS_API = 'trelio.visual-row-controls/v1';
 export const VISUAL_ROW_VIEWPORT_API = 'trelio.visual-row-viewport/v1';
 export const VISUAL_ROW_DETAILS_API = 'trelio.visual-row-details/v1';
 export const VISUAL_LIST_ITEMS_API = 'trelio.visual-list-items/v1';
-export const VISUAL_GOOGLE_REVISIONS_API = 'trelio.visual-google-revisions/v1';
-export const VISUAL_GOOGLE_REVISION_MENU_API = 'trelio.visual-google-revision-menu/v1';
-export const VISUAL_DRIVE_REVISION_FOLDER_API = 'trelio.visual-drive-revision-folder/v1';
-export const VISUAL_DRIVE_MOVE_FOLDER_API = 'trelio.visual-drive-move-folder/v1';
+export const VISUAL_LIST_FIELDS_API = 'trelio.visual-list-fields/v1';
+export const VISUAL_EMBEDDED_BUTTON_API = 'trelio.visual-embedded-button/v1';
 export const VISUAL_EMBEDDED_ITEM_ACTION_API = 'trelio.visual-embedded-item-action/v1';
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_CONTROL_MATCH_API = 'trelio.visual-control-match/v1';
@@ -511,7 +505,7 @@ function validStandaloneVisualCommand(operation, args) {
     // exact-document assertions come from a skill's declared policy instead.
     return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
       && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'embeddedControlPath')
-      && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems') && !Object.hasOwn(args, 'readGoogleSlideMap')
+      && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems')
       && !Object.hasOwn(args, 'controlMatch')
       && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
@@ -519,10 +513,10 @@ function validStandaloneVisualCommand(operation, args) {
   }
   if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
     return false;
-  if (operation === 'click' && (Object.hasOwn(args, 'expectedButtonLabel') || Object.hasOwn(args, 'selectedRevisionMenu'))) return false;
+  if (operation === 'click' && Object.hasOwn(args, 'expectedButtonLabel')) return false;
   // The standalone route offers the regular private-file delivery only.
   if (operation === 'download-attachment'
-    && ['inlineMimeType', 'driveVersionDownload', 'internalOfficeExport', 'internalDriveRead', 'sheetPdfExport', 'temporaryMimeType', 'pngThumbnail', 'svgThumbnail']
+    && ['inlineMimeType', 'preparedAttachment', 'pdfFormDownload', 'temporaryMimeType', 'pngThumbnail', 'svgThumbnail']
       .some(key => Object.hasOwn(args, key))) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
@@ -639,9 +633,10 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (operation === 'read-text' && Object.hasOwn(args || {}, 'embeddedControlPath')
     && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
       || !referenceRoutes.some(route => route.controlPanelPaths?.includes(args.embeddedControlPath)))) return visualStatus('error', 'invalid_input');
-  if (operation === 'read-text' && args?.controlView === 'google-revisions'
+  if (operation === 'read-text' && (args?.controlView === 'list-items'
+    && (typeof args.controlQuery !== 'string' || !args.controlQuery.trim()) || args?.controlMatch?.withinSelectedItem)
     && (!semanticControls || standaloneScope || !validVisualArguments(operation, args)
-      || !referenceRoutes.some(route => route.readGoogleRevisions))) return visualStatus('error', 'invalid_input');
+      || !referenceRoutes.some(route => route.listFields))) return visualStatus('error', 'invalid_input');
   try { manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: Boolean(fixture) }); }
   catch { return visualStatus('error', 'invalid_input'); }
   if (fieldCheckPolicy && !semanticControls || !validBusinessFieldChecks(args?.checks, fieldCheckPolicy)) return visualStatus('error', 'invalid_input');
@@ -650,34 +645,25 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (operation === 'upload-files-with-receipt' && (!fileUploads || standaloneScope)) return visualStatus('error', 'invalid_input');
   try {
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
-    attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads);
+    attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
   }
   catch { return visualStatus('error', 'invalid_input'); }
   if (['wait', 'close', 'disconnect'].includes(operation) ? !args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length : !validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
   if (args.readOrderedItems && (standaloneScope !== undefined || !semanticControls
     || !referenceRoutes.some(route => route.orderedItems))) return visualStatus('error', 'invalid_input');
-  if (args.driveVersionDownload && (standaloneScope || !attachmentFilePolicy || !origins.includes('https://drive.google.com'))) {
-    return visualStatus('error', 'invalid_input');
-  }
-  if (args.sheetPdfExport && (standaloneScope || !attachmentFilePolicy || !semanticControls || observationMode !== 'text'
-    || !referenceRoutes.some(route => route.origin === 'https://docs.google.com'
-      && route.prefix === '/spreadsheets/d/' && route.suffix === '/edit'))) return visualStatus('error', 'invalid_input');
-  if (args.internalOfficeExport && (standaloneScope || !semanticControls || observationMode !== 'text'
-    || !referenceRoutes.some(route => route.origin === 'https://docs.google.com' && route.suffix === '/edit'))) {
-    return visualStatus('error', 'invalid_input');
-  }
-  if (args.internalDriveRead && (standaloneScope || !attachmentFilePolicy || !semanticControls || observationMode !== 'text'
-    || !referenceRoutes.some(route => route.origin === 'https://drive.google.com' && route.suffix === '/view'))) {
-    return visualStatus('error', 'invalid_input');
-  }
-  if ((args.temporaryMimeType || args.pngThumbnail) && standaloneScope !== undefined) return visualStatus('error', 'invalid_input');
+  if (args.preparedAttachment && (standaloneScope !== undefined
+    || !attachmentFilePolicy?.preparation)) return visualStatus('error', 'invalid_input');
+  if (args.pdfFormDownload && (standaloneScope !== undefined || !attachmentFilePolicy || !semanticControls || observationMode !== 'text'
+    || !referenceRoutes.some(route => route.pdfForm))) return visualStatus('error', 'invalid_input');
+  if (args.temporaryMimeType === null && (standaloneScope !== undefined || !attachmentFilePolicy || !semanticControls
+    || observationMode !== 'text' || !referenceRoutes.length)) return visualStatus('error', 'invalid_input');
+  if ((Object.hasOwn(args, 'temporaryMimeType') || args.pngThumbnail) && standaloneScope !== undefined) return visualStatus('error', 'invalid_input');
   if (args.svgThumbnail && (standaloneScope !== undefined || !attachmentFilePolicy)) return visualStatus('error', 'invalid_input');
-  if (args.selectedRevisionMenu && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'
-    || !referenceRoutes.some(route => route.readGoogleRevisions))) return visualStatus('error', 'invalid_input');
-  if (operation === 'drive-revision-folder' && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'
-    || !attachmentDownloads || !origins.includes('https://drive.google.com')
-    || !referenceRoutes.some(route => route.readGoogleRevisions))) return visualStatus('error', 'invalid_input');
+  if (operation === 'click-embedded-button' && (standaloneScope !== undefined || !semanticControls || observationMode !== 'text'
+    || !referenceRoutes.some(route => route.embeddedButtons?.some(button => button.id === args.buttonId)))) {
+    return visualStatus('error', 'invalid_input');
+  }
   if (Object.hasOwn(args, 'expectedPageUrl') && (!semanticControls || observationMode !== 'text'
     || standaloneScope !== undefined || !origins.includes(new URL(args.expectedPageUrl).origin))) return visualStatus('error', 'invalid_input');
   // An exact read is scoped to the provider's explicit origin, even when its
