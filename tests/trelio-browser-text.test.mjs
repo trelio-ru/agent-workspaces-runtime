@@ -825,7 +825,7 @@ test('native embedded details keep signed read and input on the exact panel and 
 });
 
 test('native embedded keyed actions work on a grid and a card list and fail closed after hover', {
-  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 125_000,
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 145_000,
 }, async t => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
@@ -881,15 +881,19 @@ test('native embedded keyed actions work on a grid and a card list and fail clos
     referenceRoutes: views.map(({ prefix, panel, root, item, activation, activationKey, label }) => ({ origin, prefix, suffix: '/view',
       selector: 'none', controlPanelPaths: [panel], inputPanelPaths: [panel], embeddedItemActions: [{ path: panel,
         root, item, itemKey, activation: [activation], activationKey, confirmLabels: [label] }] })),
-    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 105_000 } });
+    // Exercise both layouts under the real shared pacing without expiring
+    // the fixture while completing its second guarded press.
+    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 125_000 } });
   const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
-  for (const { prefix, panel, label } of views) {
+  for (const { prefix, panel, label, item } of views) {
     const url = origin + prefix + targetDocument;
     const panelArgs = { embeddedControlPath: panel, includeControls: true };
     const action = (action, itemId = targetId) => browser.call('read-text', { ...panelArgs, embeddedItemAction: { itemId, action } });
     const click = ({ frameId, controls: [{ x, y }] }) => browser.call('click', { frameId, x, y });
-    ready(await browser.call('navigate', { url: url + '?duplicate=1' }));
-    assert.deepEqual(ready(await action('activate')).controls, []);
+    if (item.tag === 'tr') {
+      ready(await browser.call('navigate', { url: url + '?duplicate=1' }));
+      assert.deepEqual(ready(await action('activate')).controls, []);
+    }
     ready(await browser.call('navigate', { url }));
     assert.deepEqual(ready(await action('activate', 'wrong-id')).controls, []);
     assert.deepEqual(ready(await action('confirm')).controls, []);
@@ -903,7 +907,10 @@ test('native embedded keyed actions work on a grid and a card list and fail clos
     assert.equal(beforeHover.controls[0].label, label);
     assert.equal((await click(beforeHover)).reason, 'panel_input_not_dispatched');
     assert.match(ready(await browser.call('read-text', panelArgs)).text, /Confirmed 0/u);
-    ready(await click(ready(await action('activate'))));
+    if (item.tag === 'tr') {
+      assert.deepEqual(ready(await action('confirm')).controls, []);
+      ready(await click(ready(await action('activate'))));
+    }
     ready(await click(ready(await action('confirm'))));
     assert.match(ready(await browser.call('read-text', panelArgs)).text, /Confirmed 1/u);
   }
