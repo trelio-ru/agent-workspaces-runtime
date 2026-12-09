@@ -68,14 +68,15 @@ function normalizeOrderedItemsPolicy(value) {
     if (!Array.isArray(items) || items.length < 1 || items.length > max) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     return Array.from(items, marker);
   };
-  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass', 'selectionPath', 'requireExpanded']
+  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass', 'selectionPath', 'requireExpanded', 'orderByNumber']
     .filter(key => Object.hasOwn(value ?? {}, key));
   // The prefix is removed with a literal comparison, outside any CSS
   // selector. A dot belongs to the prefix only, never the projected ID.
   if (!exact(value, ['root', 'item', 'idPrefix', ...optional])
     || typeof value.idPrefix !== 'string' || !/^[A-Za-z0-9_.-]{1,48}$/u.test(value.idPrefix)
     || optional.includes('selectedClass') && (!token(value.selectedClass) || optional.includes('selectionPath'))
-    || optional.includes('indexSeparator') && (!optional.includes('number') || !['-', '_'].includes(value.indexSeparator))) {
+    || optional.includes('indexSeparator') && (!optional.includes('number') || !['-', '_'].includes(value.indexSeparator))
+    || optional.includes('orderByNumber') && (value.orderByNumber !== true || !optional.includes('indexSeparator'))) {
     throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   }
   return { root: markers(value.root, 3), item: marker(value.item), idPrefix: value.idPrefix,
@@ -84,6 +85,7 @@ function normalizeOrderedItemsPolicy(value) {
     ...(optional.includes('requireExpanded') ? { requireExpanded: marker(value.requireExpanded) } : {}),
     ...(optional.includes('number') ? { number: marker(value.number) } : {}),
     ...(optional.includes('indexSeparator') ? { indexSeparator: value.indexSeparator } : {}),
+    ...(optional.includes('orderByNumber') ? { orderByNumber: true } : {}),
     ...(optional.includes('selectedClass') ? { selectedClass: value.selectedClass } : {}) };
 }
 
@@ -510,15 +512,24 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     for (const item of items) {
       if (itemHidden(item)) continue;
       if (privateText(item)) return null;
-      const index = ids.length;
+      let index = ids.length;
       const number = numberPath && soleVisible(item, numberPath);
-      if (numberPath && (!number || visibleControlText(number) !== String(index + 1))) return null;
+      const ordinal = number ? visibleControlText(number) : '';
+      if (policy.orderByNumber) {
+        // A virtualized list can append rendered windows in a different DOM
+        // order. Admit each visible ordinal only once and verify it against
+        // the independently encoded index of this item's own target ID.
+        if (!/^[1-9]\d{0,3}$/u.test(ordinal)) return null;
+        index = Number(ordinal) - 1;
+        if (index >= items.length || ids[index] !== undefined) return null;
+      }
+      if (numberPath && ordinal !== String(index + 1)) return null;
       const node = idPath ? soleVisible(item, idPath) : item;
       const prefix = policy.idPrefix + (policy.indexSeparator === undefined ? '' : index + policy.indexSeparator);
       const id = node?.id?.startsWith(prefix) ? node.id.slice(prefix.length) : '';
       if (!/^[A-Za-z0-9_-]{1,120}$/u.test(id) || containsPrivateValue(id) || checked.has(id)) return null;
       checked.add(id);
-      ids.push(id);
+      ids[index] = id;
       // The list wrapper can carry the ID while a direct descendant owns
       // selection. Never inherit selection from a nested item's own control.
       const selection = selectionPath ? soleVisible(item, selectionPath) : item;
@@ -528,7 +539,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         selectedId = id;
       }
     }
-    return selectedId === undefined || offset >= ids.length ? null : pageOrderedIds(ids, selectedId, offset);
+    // A selected item in a later window cannot prove the missing prefix.
+    return selectedId === undefined || checked.size !== ids.length || offset >= ids.length
+      ? null : pageOrderedIds(ids, selectedId, offset);
   };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;

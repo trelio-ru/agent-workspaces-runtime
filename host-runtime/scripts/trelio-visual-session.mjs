@@ -409,6 +409,7 @@ export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v
 export const VISUAL_SLIDE_REFERENCE_API = 'trelio.visual-slide-reference/v1';
 export const VISUAL_GOOGLE_SLIDE_MAP_API = 'trelio.visual-google-slide-map/v1';
 export const VISUAL_ORDERED_ITEMS_API = 'trelio.visual-ordered-items/v1';
+export const VISUAL_ORDERED_NUMBER_API = 'trelio.visual-ordered-number/v1';
 export const VISUAL_ORDERED_DOTTED_IDS_API = 'trelio.visual-ordered-dotted-ids/v1';
 export const VISUAL_ORDERED_DOCUMENT_TREE_API = 'trelio.visual-ordered-document-tree/v1';
 export const VISUAL_INTERNAL_OFFICE_EXPORT_API = 'trelio.visual-internal-office-export/v1';
