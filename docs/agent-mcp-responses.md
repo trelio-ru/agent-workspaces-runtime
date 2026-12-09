@@ -33,10 +33,12 @@ MCP App не изменяются. Поля пользовательских д�
   действием запрашиваются `sections=[instructions,execution]`; connection и
   publication – только для setup/provenance. `knownInstructionKey` подавляет
   повтор Markdown лишь пока полный exact текст остаётся в текущем context.
-- Workspace overview может содержать `runSnapshots.entries` и
-  `runs[].snapshotRefs`. Это полные снимки внутри одного ответа, а не cache:
-  каждый Run сохраняет свои pinned правила и их revision. Различные authority
-  fields не объединяются и не заменяются текущими инструкциями.
+- Компактный Workspace overview оставляет активные Run, недавнюю историю и
+  короткие превью checkpoint. `acceptedFilesRead` ведёт к постраничному
+  `get_workspace`. Продолжения списка файлов обходятся без истории и
+  манифестов. Exact HTTP overview запрашивает `view=compact` до расшифровки.
+  Явный `responseDetail=full` сохраняет полную аудиторскую выдачу и pinned
+  правила выбранных Run.
 - Task lists используют тот же lossless dictionary contract, что native MCP:
   envelope company/project заменяет exact дубли строк, а общие project/status/
   actor DTO лежат в `taskListEntities` и адресуются zero-based refs. Словарь

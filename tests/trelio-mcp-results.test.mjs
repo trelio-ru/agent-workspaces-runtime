@@ -7,6 +7,45 @@ import path from "node:path";
 import { projectMcpAgentPayload } from "../host-runtime/scripts/trelio-agent-response-projection.mjs";
 import { handleLocalMcpMessage } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
+test("local Workspace delivery bounds a legacy overview and retains the exact file continuation", () => {
+  const workspaceId = "11111111-1111-4111-8111-111111111111";
+  const workspaceHead = "a".repeat(40);
+  const workspace = { id: workspaceId, acceptedHead: workspaceHead };
+  const run = { id: "run", status: "accepted" };
+  const files = Array.from({ length: 9_000 }, (_, i) => ({ path: `work/${"long-folder/".repeat(40)}${i}.md` }));
+  const derivedArtifacts = Array.from({ length: 250 }, (_, i) => ({
+    artifactPath: `derived/report-${i}/text.md`,
+    manifestJson: { warnings: Array.from({ length: 25 }, () => "Строка для сверки с источником. ".repeat(25)) },
+  }));
+  const overview = {
+    workspace, runs: [run],
+    checkpoints: [{ runId: run.id, summary: "📄".repeat(513), filesChangedJson: files.slice(0, 70) }],
+    derivedArtifacts,
+  };
+  const envelope = payload => ({ structuredContent: payload,
+    content: [{ type: "text", text: JSON.stringify(payload) }] });
+  const bytes = result => Buffer.byteLength(JSON.stringify(result));
+  assert.ok(bytes(files) > 4 * 1024 * 1024 && bytes(derivedArtifacts) > 4 * 1024 * 1024);
+  for (const tool of ["get_agent_workspace", "get_agent_workspace_by_scope"]) {
+    const raw = { ...overview, acceptedFiles: files };
+    const { structuredContent } = compactLocalNativeMcpResult(tool, envelope(raw));
+    assert.ok(bytes(structuredContent) < 64 * 1024);
+    assert.deepEqual(structuredContent.acceptedFilesRead, { tool: "get_workspace", arguments: { workspaceId } });
+    assert.equal(structuredContent.acceptedFiles, undefined);
+    assert.equal(structuredContent.derivedArtifacts, undefined);
+    assert.equal(structuredContent.checkpoints[0].summary, "📄".repeat(512));
+    assert.equal(structuredContent.checkpoints[0].filesChangedJson, undefined);
+    assert.equal(projectMcpAgentPayload(tool, raw, { responseDetail: "full" }), raw);
+  }
+  const filesPage = { workspaceHead, offset: 100, total: files.length, nextArguments: { workspaceHead, offset: 200 } };
+  const acceptedFiles = files.slice(100, 200);
+  const source = { workspace, filesPage, overview: { ...overview, acceptedFiles } };
+  const delivered = compactLocalNativeMcpResult("get_workspace", envelope(source));
+  assert.ok(bytes(delivered) < 64 * 1024);
+  assert.deepEqual(delivered.structuredContent.filesPage, filesPage);
+  assert.deepEqual(delivered.structuredContent.overview, { workspace, acceptedFiles });
+});
+
 test("local exact task and final instruction page delivery preserve the chat title reminder", () => {
   const reminder = "Codex only: after assembling and verifying every instruction page, call codex_app__set_thread_title once with tasks[0].task.title";
   for (const [tool, payload] of [

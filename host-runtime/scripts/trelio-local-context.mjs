@@ -9631,6 +9631,10 @@ export const handleTrelioLocalContextOperation = async (
         const taskId = normalizeUuid(argumentsObject.taskId, "taskId");
         pathname = `/api/agent-workspaces/scopes/task/${taskId}`;
       }
+      // The exact HTTP reader can skip the heavy columns before local
+      // hydration. Older backends ignore the query; the portable projector
+      // still bounds their model-facing response after hydration.
+      if (argumentsObject.responseDetail !== "full") pathname += "?view=compact";
       const rawOverview = await readJson(await request(
         provider.requestOrigin,
         provider.token,

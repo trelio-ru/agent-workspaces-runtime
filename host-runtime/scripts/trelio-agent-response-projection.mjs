@@ -1082,6 +1082,7 @@ const RUN_SNAPSHOT_FIELDS = [
 const ACTIVE_RUN_STATUSES = new Set(["running", "waiting_for_human", "review"]);
 const WORKSPACE_RECENT_TERMINAL_RUN_LIMIT = 5;
 const WORKSPACE_RECENT_CHECKPOINT_LIMIT = 10;
+const WORKSPACE_CHECKPOINT_SUMMARY_LIMIT = 512;
 const WORKSPACE_INVENTORY_SOURCE_FIELDS = new Set([
     "id", "title", "description", "state", "ownerScope", "companyScopeReason",
     "company", "project", "accessSource", "updatedAt", "createdAt", "createdByMemberId",
@@ -1150,7 +1151,7 @@ const projectWorkspaceInventory = (payload) => {
     delete result.defaults;
     return result;
 };
-const projectWorkspaceOverview = (payload) => {
+const projectWorkspaceOverview = (payload, hasFilePage = false) => {
     if (!Array.isArray(payload.runs) || own(payload, "overviewSummary"))
         return payload;
     // Overview is a navigation/readiness read, not an authority-materialization
@@ -1186,10 +1187,27 @@ const projectWorkspaceOverview = (payload) => {
         return result;
     };
     const workspace = record(payload.workspace);
+    const { derivedArtifacts: _derivedArtifacts, acceptedFiles, ...overview } = payload;
     return {
-        ...payload,
+        ...overview,
+        // The domain reader has already bounded this inventory by accepted head,
+        // count and bytes. Overview-only tools delegate files to that same reader.
+        ...(hasFilePage && acceptedFiles !== undefined ? { acceptedFiles } : {}),
         runs: selectedRuns.map(compactRun),
-        checkpoints: selectedCheckpoints,
+        checkpoints: selectedCheckpoints.map((checkpoint) => {
+            const entry = record(checkpoint);
+            if (!entry)
+                return checkpoint;
+            // The count limit alone does not bound evidence, file paths or questions.
+            // Keep navigation and a Unicode-safe preview. Exact recovery owns the
+            // complete checkpoint, so this never changes a saved handoff.
+            const compact = withoutFields(entry, ["evidenceJson", "filesChangedJson", "openQuestionsJson", "nextActionJson"]);
+            if (typeof entry.summary !== "string" || entry.summary.length <= WORKSPACE_CHECKPOINT_SUMMARY_LIMIT) {
+                return compact;
+            }
+            const summary = Array.from(entry.summary).slice(0, WORKSPACE_CHECKPOINT_SUMMARY_LIMIT).join("");
+            return summary.length < entry.summary.length ? { ...compact, summary, summaryTruncated: true } : compact;
+        }),
         overviewSummary: {
             runsTotal: payload.runs.length,
             runsReturned: selectedRuns.length,
@@ -1198,7 +1216,7 @@ const projectWorkspaceOverview = (payload) => {
             activeRunsAreAlwaysIncluded: true,
         },
         deferredData: {
-            fields: ["completeRunHistory", "completeCheckpointHistory", "pinnedRunAuthoritySnapshots"],
+            fields: ["completeRunHistory", "completeCheckpointHistory", "pinnedRunAuthoritySnapshots", "derivedArtifacts"],
             tool: "get_agent_workspace",
             arguments: {
                 ...(typeof workspace?.id === "string" ? { workspaceId: workspace.id } : {}),
@@ -1206,6 +1224,9 @@ const projectWorkspaceOverview = (payload) => {
             },
             instruction: "Use responseDetail=full only for an explicit historical or pinned-authority audit. Ordinary Workspace navigation and Run recovery use this compact overview or the prepared bridge action.",
         },
+        ...(!hasFilePage && typeof workspace?.id === "string" ? {
+            acceptedFilesRead: { tool: "get_workspace", arguments: { workspaceId: workspace.id } },
+        } : {}),
     };
 };
 const projectAgentSecretInventory = (payload, args) => {
@@ -1730,13 +1751,21 @@ const projectBatch01Read = (toolName, payload, args) => {
         case "get_workspace":
             return mapFields(projectWorkspaceReadDuplicate(payload), {
                 workspace: (value) => withoutFields(value, ["createdAt", "createdByMemberId"]),
-                // Every accepted-file page carries the ordinary domain overview.
-                // The file page budget does not bound its Run snapshots or history.
-                // Apply the same navigation projection as get_agent_workspace and keep
-                // its exact audit continuation beside the bounded history it describes.
+                // A continuation carries only file-page data and ordinary metadata.
+                // Apply it to legacy nested responses too, so forwarding a raw
+                // overview cannot restore the first page's history or manifests.
                 overview: (value) => {
                     const overview = record(value);
-                    return overview ? projectWorkspaceOverview(overview) : value;
+                    if (!overview)
+                        return value;
+                    const offset = record(payload.filesPage)?.offset;
+                    if (typeof offset === "number" && offset > 0) {
+                        return withoutFields(overview, [
+                            "runs", "checkpoints", "derivedArtifacts", "clientConversations", "resultRetractions",
+                            "overviewSummary", "deferredData",
+                        ]);
+                    }
+                    return projectWorkspaceOverview(overview, true);
                 },
             });
         case "get_agent_workspace":
