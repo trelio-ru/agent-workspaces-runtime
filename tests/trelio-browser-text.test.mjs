@@ -825,7 +825,7 @@ test('native embedded details keep signed read and input on the exact panel and 
 });
 
 test('native embedded keyed actions work on a grid and a card list and fail closed after hover', {
-  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 145_000,
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 185_000,
 }, async t => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
@@ -881,9 +881,10 @@ test('native embedded keyed actions work on a grid and a card list and fail clos
     referenceRoutes: views.map(({ prefix, panel, root, item, activation, activationKey, label }) => ({ origin, prefix, suffix: '/view',
       selector: 'none', controlPanelPaths: [panel], inputPanelPaths: [panel], embeddedItemActions: [{ path: panel,
         root, item, itemKey, activation: [activation], activationKey, confirmLabels: [label] }] })),
-    // Exercise both layouts under the real shared pacing without expiring
-    // the fixture while completing its second guarded press.
-    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 125_000 } });
+    // Ten native navigations/click attempts share the real pacing, up to 15s
+    // between attempts, including the guarded hover. Leave 25s for startup
+    // and readback after the nine maximum pacing intervals.
+    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 160_000 } });
   const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
   for (const { prefix, panel, label, item } of views) {
     const url = origin + prefix + targetDocument;
@@ -906,6 +907,7 @@ test('native embedded keyed actions work on a grid and a card list and fail clos
     const beforeHover = ready(await action('confirm'));
     assert.equal(beforeHover.controls[0].label, label);
     assert.equal((await click(beforeHover)).reason, 'panel_input_not_dispatched');
+    assert.equal((await click(beforeHover)).reason, 'stale_frame');
     assert.match(ready(await browser.call('read-text', panelArgs)).text, /Confirmed 0/u);
     if (item.tag === 'tr') {
       assert.deepEqual(ready(await action('confirm')).controls, []);
