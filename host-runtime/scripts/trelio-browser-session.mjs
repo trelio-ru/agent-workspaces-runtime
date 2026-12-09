@@ -1240,8 +1240,9 @@ export const withPersistentBrowserSession = async ({
     // borrow a user's browser profile. Load the shared helper only here, not
     // during pure signed-command admission/parser startup.
     const { prepareVisualProfileStartup } = await import('./trelio-visual-profile.mjs');
-    const windows = process.platform === 'win32';
-    await prepareVisualProfileStartup(profileDirectory, { sessionRestore: windows ? 'native-switch' : 'all-profiles' });
+    const needsNativeRestoreSetting = await prepareVisualProfileStartup(profileDirectory, {
+      sessionRestore: process.platform === 'win32' ? 'native-settings' : 'all-profiles',
+    });
     const resolvedBrowserExecutable = chromeExecutable || defaultBrowserExecutable();
     if (!fs.existsSync(resolvedBrowserExecutable)) {
       fail(
@@ -1250,22 +1251,38 @@ export const withPersistentBrowserSession = async ({
       );
     }
     const { chromium } = loadPlaywright();
-    if (windows && !fs.existsSync(path.join(profileDirectory, 'Local State'))) {
-      // Chromium ignores --restore-last-session on a new profile and may
-      // discard a restore preference written outside its tracked pref store.
-      // Initialize a fresh profile headlessly before the first provider window.
-      // That first provider launch can then use the ordinary native switch
-      // both when reopening the profile and when closing its last window.
+    if (needsNativeRestoreSetting) {
+      // The restore command-line switch alone does not preserve the first
+      // website session when the last window closes on Windows. Set the same
+      // preference as Chromium's On startup page through its native Settings
+      // service, which owns the protected store and honours enforced policies.
+      // Use this owned profile under the same lock, before any provider action.
+      const remaining = () => Math.max(1, binding.deadlineAt - Date.now());
       const setup = await chromium.launchPersistentContext(profileDirectory, {
         ...backgroundPersistentLaunchOptions(profileDirectory, [], { headed: false }),
-        executablePath: resolvedBrowserExecutable, headless: true,
-        timeout: Math.max(1, binding.deadlineAt - Date.now()),
+        executablePath: resolvedBrowserExecutable, headless: true, timeout: remaining(),
       });
+      const setupTimer = setTimeout(() => { void setup.close().catch(() => undefined); }, remaining());
+      setupTimer.unref?.();
       try {
-        // Request only the new profile's blank tab. No provider guard, account
-        // callback or navigation runs in this auxiliary browser process.
-        await setup.newPage();
+        const settingsPage = await setup.newPage();
+        await settingsPage.goto('chrome://settings/onStartup', { timeout: remaining() });
+        await settingsPage.evaluate(async () => {
+          // Chromium derivatives may redirect to their own internal Settings.
+          // The setting is optional where that browser provides no native API.
+          if (!['chrome:', 'edge:'].includes(location.protocol) || location.hostname !== 'settings') return;
+          const settings = globalThis.chrome?.settingsPrivate;
+          if (!settings) return;
+          await new Promise(resolve => settings.setPref('session.restore_on_startup', 1, '', resolve));
+        });
+      } catch {
+        // A browser without this Settings surface can still open the skill
+        // with its ordinary profile lifetime. The lease and process exit below
+        // still fence the actual provider launch.
       } finally {
+        clearTimeout(setupTimer);
+        // Complete the ordinary Chromium shutdown before using the profile in a
+        // second process, so the protected preference is durably committed.
         await setup.close();
       }
       if (binding.deadlineAt <= Date.now()) fail("BROWSER_SESSION_LEASE_EXPIRED", "Browser-session lease has expired.");

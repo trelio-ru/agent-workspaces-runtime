@@ -43,17 +43,19 @@ test('messenger startup repairs a legacy owned profile without replacing its oth
   });
 });
 
-test('native startup switches leave Chromium in charge of the tracked restore preference', async t => {
+test('native startup setup leaves Chromium in charge of its tracked restore preference', async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'native-session-startup-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const preferences = path.join(root, 'Default', 'Preferences');
-  await prepareVisualProfileStartup(root, { sessionRestore: 'native-switch' });
+  assert.equal(await prepareVisualProfileStartup(root, { sessionRestore: 'native-settings' }), true);
   const seeded = JSON.parse(await fs.readFile(preferences, 'utf8'));
   assert.deepEqual(seeded, { signin: { allowed: false, allowed_on_next_startup: false } });
 
   const existing = { ...seeded, session: { restore_on_startup: 5 } };
   await fs.writeFile(preferences, JSON.stringify(existing));
-  await prepareVisualProfileStartup(root, { sessionRestore: 'native-switch' });
+  const secure = path.join(root, 'Default', 'Secure Preferences');
+  await fs.writeFile(secure, JSON.stringify({ session: { restore_on_startup: 1 } }), { mode: 0o600 });
+  assert.equal(await prepareVisualProfileStartup(root, { sessionRestore: 'native-settings' }), false);
   assert.deepEqual(JSON.parse(await fs.readFile(preferences, 'utf8')), existing);
 });
 

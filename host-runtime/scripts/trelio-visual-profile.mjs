@@ -22,10 +22,10 @@ const directories = new Set(['Default/Local Storage', 'Default/LocalStorage', 'D
  * authentication: these profiles are not Chrome Sync/token-service archives.
  * Chromium copies the next-startup setting over `allowed` during startup, so
  * setting only `allowed` does not actually enforce this isolation. On Windows,
- * persistent messenger launches use the native switch on an initialized profile
- * because Chromium can reject external writes to its tracked restore preference. */
+ * persistent messenger launches configure restore through the browser's own
+ * Settings service. Chromium can reject external writes to this tracked pref. */
 export async function prepareVisualProfileStartup(directory, { sessionRestore = 'new-profile', inactiveWindowsStartup = false, downloadDirectory } = {}) {
-  if (!['new-profile', 'all-profiles', 'native-switch'].includes(sessionRestore) || typeof inactiveWindowsStartup !== 'boolean') throw invalid();
+  if (!['new-profile', 'all-profiles', 'native-settings'].includes(sessionRestore) || typeof inactiveWindowsStartup !== 'boolean') throw invalid();
   const target = path.join(directory, 'Default');
   await prepareVisualPrivateDirectory(target);
   const preferences = path.join(target, 'Preferences');
@@ -33,7 +33,8 @@ export async function prepareVisualProfileStartup(directory, { sessionRestore = 
   // launch always replaces the destination with its own disposable directory,
   // so even an unmatched download cannot land in the user's Downloads.
   const download = downloadDirectory ? { default_directory: downloadDirectory, prompt_for_download: false } : undefined;
-  const session = sessionRestore === 'native-switch' ? {} : { session: { restore_on_startup: 1 } };
+  const nativeSettings = sessionRestore === 'native-settings';
+  const session = nativeSettings ? {} : { session: { restore_on_startup: 1 } };
   try { await fs.writeFile(preferences, JSON.stringify({ ...session,
     signin: { allowed: false, allowed_on_next_startup: false }, ...(download ? { download } : {}) }), { flag: 'wx', mode: 0o600 }); }
   catch (error) {
@@ -60,6 +61,12 @@ export async function prepareVisualProfileStartup(directory, { sessionRestore = 
           ...(download ? { download: { ...value.download, ...download } } : {}) });
     }
   }
+  if (!nativeSettings) return false;
+  // The protected file is already part of the native profile archive. Only
+  // consult the one setting to avoid launching the auxiliary browser again
+  // for a profile whose browser has saved the preference.
+  const tracked = await readPrivateJsonFile(path.join(target, 'Secure Preferences'), { maximumBytes: 4 * 1024 * 1024 });
+  return tracked.session?.restore_on_startup !== 1;
 }
 
 function permitted(name) {
