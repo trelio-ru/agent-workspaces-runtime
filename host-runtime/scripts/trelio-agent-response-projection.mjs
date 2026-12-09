@@ -1614,6 +1614,14 @@ const projectBatch01Read = (toolName, payload, args) => {
         case "get_workspace":
             return mapFields(projectWorkspaceReadDuplicate(payload), {
                 workspace: (value) => withoutFields(value, ["createdAt", "createdByMemberId"]),
+                // Every accepted-file page carries the ordinary domain overview.
+                // The file page budget does not bound its Run snapshots or history.
+                // Apply the same navigation projection as get_agent_workspace and keep
+                // its exact audit continuation beside the bounded history it describes.
+                overview: (value) => {
+                    const overview = record(value);
+                    return overview ? projectWorkspaceOverview(overview) : value;
+                },
             });
         case "get_agent_workspace":
         case "list_agent_workspace_revisions":

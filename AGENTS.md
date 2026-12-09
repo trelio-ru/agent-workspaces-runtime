@@ -38,6 +38,9 @@ publication tooling также остаются вне этого публичн
 
 - Encrypted local skill discovery preserves per-name results from the shared
   matcher under the [skill-awareness contract](docs/agent-workspace-runtime.md#skill-awareness).
+- The generated MCP projection compacts a nested Run overview on every
+  `get_workspace` file page. Audit continuation and accepted-file continuation
+  remain independent.
 
 - В общем браузерном механизме не кодируй имена, меню, признаки элементов
   и рабочие шаги отдельных навыков. Подписанный навык передаёт роль и точные
