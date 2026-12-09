@@ -309,12 +309,13 @@ test("native browser login survives window close and Quit, and existing chats re
       return Object.fromEntries(files.flatMap(name => {
         const file = path.join(directory, 'Default', name);
         if (!fs.existsSync(file)) return [];
-        const db = new DatabaseSync(file, { readOnly: true });
+        let db;
         try {
+          db = new DatabaseSync(file, { readOnly: true });
           const count = db.prepare('SELECT COUNT(*) AS count FROM cookies WHERE name = ?');
           return [[name, [count.get('fixture_session').count, count.get('fixture_persistent_control').count]]];
         } catch { return [[name, 'busy or unavailable']]; }
-        finally { db.close(); }
+        finally { db?.close(); }
       }));
     };
     const observe = async (label, directory, page) => {
@@ -322,7 +323,7 @@ test("native browser login survives window close and Quit, and existing chats re
       console.log('SYNTHETIC_AUTH_STAGE', label, JSON.stringify({
         preferences: preference(directory, 'Preferences'),
         securePreferences: preference(directory, 'Secure Preferences'),
-        db: storage(directory),
+        db: page ? null : storage(directory),
         seenInBrowser: cookies.some(cookie => cookie.name === 'fixture_session'),
         persistentInBrowser: cookies.some(cookie => cookie.name === 'fixture_persistent_control'),
       }));

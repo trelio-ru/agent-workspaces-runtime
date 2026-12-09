@@ -1267,15 +1267,19 @@ export const withPersistentBrowserSession = async ({
       try {
         const settingsPage = await setup.newPage();
         await settingsPage.goto('chrome://settings/onStartup', { timeout: remaining() });
-        await settingsPage.evaluate(async () => {
+        const settingResult = await settingsPage.evaluate(async () => {
           // Chromium derivatives may redirect to their own internal Settings.
           // The setting is optional where that browser provides no native API.
-          if (!['chrome:', 'edge:'].includes(location.protocol) || location.hostname !== 'settings') return;
+          if (!['chrome:', 'edge:'].includes(location.protocol) || location.hostname !== 'settings') return 'not-settings';
           const settings = globalThis.chrome?.settingsPrivate;
-          if (!settings) return;
-          await new Promise(resolve => settings.setPref('session.restore_on_startup', 1, '', resolve));
+          if (!settings) return 'unavailable';
+          const accepted = await new Promise(resolve => settings.setPref('session.restore_on_startup', 1, '', resolve));
+          const value = await new Promise(resolve => settings.getPref('session.restore_on_startup', pref => resolve(pref?.value)));
+          return { accepted, value };
         });
-      } catch {
+        console.log('SYNTHETIC_AUTH_STAGE SET_NATIVE', JSON.stringify(settingResult));
+      } catch (error) {
+        console.log('SYNTHETIC_AUTH_STAGE SET_NATIVE_FAILED', error.name);
         // A browser without this Settings surface can still open the skill
         // with its ordinary profile lifetime. The lease and process exit below
         // still fence the actual provider launch.
