@@ -10,12 +10,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        short: ['0', '1']
-    runs-on: windows-latest
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     env:
       TRELIO_VISUAL_NATIVE_TEST: '1'
-      SHORT_FIXTURE: ${{ matrix.short }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,9 +26,9 @@ jobs:
           run-id: 48246017144
           github-token: ${{ github.token }}
           path: host-runtime/scripts/native-private-process/bin
-      - name: Run exact native browser fixture with structural diagnostics
+      - name: Run exact native candidate tests
         shell: bash
         run: |
           npm run worktree:bootstrap
           npm ci --prefix host-runtime/scripts/visual-browser-dependencies --ignore-scripts --no-audit --no-fund
-          node --test --test-name-pattern='native browser login survives' tests/trelio-browser-session.test.mjs
+          node --test --test-name-pattern='native browser login survives|persistent browser forks resume' tests/trelio-browser-session.test.mjs

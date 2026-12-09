@@ -100,6 +100,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') }),
     prepareParallelBrowserProfile({ profileDirectory, lockPath, environment: env('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb') }),
   ]);
+  t.after(() => Promise.all([a, b].map(fork => fs.rmSync(fork.profileDirectory, { recursive: true, force: true }))));
   await Promise.all([a.initialize(), b.initialize()]);
   assert.notEqual(a.profileDirectory, b.profileDirectory);
   assert.notEqual(a.lockPath, b.lockPath);
@@ -109,7 +110,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
   fs.writeFileSync(state(a), 'synthetic-new-login');
   fs.writeFileSync(state(b), 'synthetic-stale-login');
   await a.publish(); await b.publish();
-  const retained = JSON.parse(fs.readFileSync(path.join(path.dirname(b.profileDirectory), 'snapshot.json')));
+  const retained = JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json')));
   const recovery = path.join(root, 'retained-evidence');
   await restoreVisualProfile(retained.snapshot, recovery);
   assert.equal(fs.readFileSync(state({ profileDirectory: recovery }), 'utf8'), 'synthetic-stale-login');
@@ -121,7 +122,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
   await b.publish();
   await a.initialize();
   assert.equal(fs.readFileSync(state(a), 'utf8'), 'synthetic-logout', 'a returning chat can advance the shared head, including logout');
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.profileDirectory), 'snapshot.json'))), retained);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json'))), retained);
 });
 
 test('shared protocol service gives chats separate leases, queues requests and never replays a lost final stop', async t => {
@@ -255,8 +256,7 @@ test("native browser login survives window close and Quit, and existing chats re
   skip: process.env.TRELIO_BROWSER_AUTH_SMOKE !== "1" && process.env.TRELIO_VISUAL_NATIVE_TEST !== "1",
   timeout: 90_000,
 }, async () => {
-  const temporary = process.env.SHORT_FIXTURE === '1' ? process.env.RUNNER_TEMP : os.tmpdir();
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(temporary, "trelio-persistent-auth-")));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-persistent-auth-")));
   const fixture = {
     profileDirectory: path.join(root, "profile"), downloadsDirectory: path.join(root, "downloads"),
     lockPath: path.join(root, "locks", "browser.lock"),
@@ -268,10 +268,7 @@ test("native browser login survives window close and Quit, and existing chats re
   const server = createServer((request, response) => {
     if (request.url === "/login") {
       loginVisits++;
-      response.setHeader("Set-Cookie", [
-        "fixture_session=ok; HttpOnly; Path=/",
-        "fixture_persistent_control=ok; Max-Age=3600; HttpOnly; Path=/",
-      ]);
+      response.setHeader("Set-Cookie", "fixture_session=ok; HttpOnly; Path=/");
     }
     if (request.url === "/logout") response.setHeader("Set-Cookie", "fixture_session=; Max-Age=0; Path=/");
     response.end(request.headers.cookie?.split("; ").includes("fixture_session=ok") ? "authenticated" : "signed out");
@@ -297,56 +294,14 @@ test("native browser login survives window close and Quit, and existing chats re
       const body = await (await page.goto(origin + pathname)).text();
       return body === "authenticated";
     };
-    // Inspect only this test's disposable profile. Report preference values
-    // and presence of the two fixture cookies, never their payload or database rows.
-    const { DatabaseSync } = await import('node:sqlite');
-    const preference = (directory, name) => {
-      const file = path.join(directory, 'Default', name);
-      return fs.existsSync(file)
-        ? JSON.parse(fs.readFileSync(file, 'utf8')).session?.restore_on_startup ?? null : null;
-    };
-    const storage = directory => {
-      const files = ['Network/Cookies', 'Cookies'];
-      return Object.fromEntries(files.flatMap(name => {
-        const file = path.join(directory, 'Default', name);
-        if (!fs.existsSync(file)) return [];
-        let db;
-        try {
-          db = new DatabaseSync(file, { readOnly: true });
-          const count = db.prepare('SELECT COUNT(*) AS count FROM cookies WHERE name = ?');
-          return [[name, [count.get('fixture_session').count, count.get('fixture_persistent_control').count]]];
-        } catch { return [[name, 'busy or unavailable']]; }
-        finally { db?.close(); }
-      }));
-    };
-    const observe = async (label, directory, page) => {
-      const cookies = page ? await page.context().cookies(origin) : [];
-      console.log('SYNTHETIC_AUTH_STAGE', label, JSON.stringify({
-        pathLengths: ['Default/Network/Cookies','Default/Secure Preferences'].map(name => path.join(directory, name).length),
-        preferences: preference(directory, 'Preferences'),
-        securePreferences: preference(directory, 'Secure Preferences'),
-        db: page ? null : storage(directory),
-        seenInBrowser: cookies.some(cookie => cookie.name === 'fixture_session'),
-        persistentInBrowser: cookies.some(cookie => cookie.name === 'fixture_persistent_control'),
-      }));
-    };
     // Simulate the legacy owner/manual login, then create the shared archive
     // from its stopped native profile and return to the same existing chat.
     await run(null, true, async page => {
       await read(page, "/login");
       assert.equal(await read(page), true);
-      await observe('BEFORE_FIRST_CLOSE', fixture.profileDirectory, page);
       await page.close();
     });
-    await observe('AFTER_FIRST_CLOSE', fixture.profileDirectory);
-    assert.equal(await run(owners[0], false, async page => {
-      const { createHash } = await import('node:crypto');
-      const hash = createHash('sha256').update(fixture.profileDirectory).digest('hex');
-      const owner = browserExecutionOwner({ TRELIO_SKILL_RUNTIME_SESSION_ID: owners[0] });
-      const fork = path.join(root, 'parallel-profiles', hash, 'sessions', owner, 'profile');
-      await observe('AFTER_SECOND_LAUNCH', fork, page);
-      return read(page);
-    }), true);
+    assert.equal(await run(owners[0], false, read), true);
     await run(owners[0], false, page => read(page, "/logout"));
     assert.equal(await run(owners[0], false, read), false);
 
