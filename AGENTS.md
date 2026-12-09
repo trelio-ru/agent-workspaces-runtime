@@ -968,9 +968,11 @@ publication tooling также остаются вне этого публичн
   Embedded properties use one visible same-origin frame on a signed exact
   document route. The text receipt carries the parent reference and never
   supplies coordinates or a frame that can authorize input.
-  Drive's signed move picker compares the expected folder ID inside the
-  rendered row. Its final input needs that exact row selected. Neither row
-  metadata nor unrelated controls are exposed by this observation.
+  Signed embedded item actions compare an opaque key in the visible item and
+  its direct child, or require that exact item as the sole visible selection
+  for a separate confirmation button. The signed skill supplies the markers.
+  Recheck both documents and the same hit-tested control after hover.
+  Previously published picker callers retain their compatibility route.
   Drive's signed Trash control requires the exact file ID as the only selected
   row. Recheck the selection and native button after hover and before pressing.
   Отдельный `controlPanelPaths` допускает чтение видимых элементов панели.

@@ -326,6 +326,28 @@ test('Drive move folder control only accepts an exact folder and the signed pick
   }
 });
 
+test('embedded item actions accept only one signed input-panel recipe and opaque item ID', () => {
+  const origin = 'https://files.test', panel = '/dialog/picker';
+  const recipe = { path: panel, root: { tag: 'table', role: 'grid' }, item: { tag: 'tr' }, itemKey: 'data-item-key',
+    activation: [{ tag: 'td' }, { tag: 'th' }], activationKey: 'name', confirmLabels: ['Apply'] };
+  const route = { origin, prefix: '/sources/', suffix: '/view', selector: 'none', controlPanelPaths: [panel], inputPanelPaths: [panel] };
+  const normalize = value => normalizeVisualReferenceRoutes([{ ...route, ...value }], [origin], 'text');
+  assert.deepEqual(normalize({ embeddedItemActions: [recipe] })[0].embeddedItemActions, [recipe]);
+  assert.throws(() => normalize({ embeddedItemActions: [recipe, recipe] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
+  assert.throws(() => normalize({ inputPanelPaths: undefined, embeddedItemActions: [recipe] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
+  for (const change of [{ path: '/another' }, { root: { className: 'one > two' } }, { itemKey: 'value' }, { activationKey: 'href' }]) {
+    assert.throws(() => normalize({ embeddedItemActions: [{ ...recipe, ...change }] }), /VISUAL_REFERENCE_POLICY_INVALID/u);
+  }
+  const embeddedItemAction = { itemId: 'target-item', action: 'confirm' };
+  const args = { embeddedControlPath: panel, includeControls: true, embeddedItemAction };
+  assert.equal(validVisualArguments('read-text', args), true);
+  for (const change of [{ includeControls: false }, { embeddedItemPolicy: recipe }, { controlQuery: 'Apply' },
+    { embeddedItemAction: { ...embeddedItemAction, itemId: 'target/item' } },
+    { embeddedItemAction: { ...embeddedItemAction, action: 'open' } }]) {
+    assert.equal(validVisualArguments('read-text', { ...args, ...change }), false);
+  }
+});
+
 test('a selected control requires an exact page and bounded public markers', () => {
   const expectedPageUrl = 'https://example.test/items';
   const requiredSelection = { role: 'row', attribute: 'data-record-key', value: 'sample-1' };
@@ -800,6 +822,91 @@ test('native embedded details keep signed read and input on the exact panel and 
   const result = await read('Select workbook');
   assert.match(result.text, /Picker selected/u);
   assert.doesNotMatch(result.text, /Unexpected moving click|Chosen URL/u);
+});
+
+test('native embedded keyed actions work on a grid and a card list and fail closed after hover', {
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 125_000,
+}, async t => {
+  const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
+  const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
+  const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'embedded-keyed-actions-')));
+  const itemKey = 'data-record-token';
+  const views = [
+    { prefix: '/files/', panel: '/chooser/grid', root: { tag: 'table', role: 'grid' }, item: { tag: 'tr' },
+      activation: { tag: 'td' }, activationKey: 'name', label: 'Move selection' },
+    { prefix: '/events/', panel: '/chooser/cards', root: { tag: 'section', className: 'items' }, item: { tag: 'article' },
+      activation: { tag: 'button', className: 'pick' }, activationKey: 'data-item-token', label: 'Apply selection' },
+  ];
+  const targetId = 'intended-item-123', decoyId = 'other-item-432', targetDocument = 'fixture_file_01/view';
+  const server = http.createServer((request, response) => {
+    const { pathname, searchParams, search } = new URL(request.url, 'http://fixture.invalid');
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    const view = views.find(({ panel }) => panel === pathname);
+    if (!view) {
+      const shape = views.find(({ prefix }) => pathname.startsWith(prefix)) ?? views[0];
+      return response.end(`<p>Parent viewer</p><iframe style="display:block;width:500px;height:340px" src="${shape.panel}${search}"></iframe>`);
+    }
+    const row = (id, selected) => `<${view.item.tag} ${itemKey}="${id}" aria-selected="${selected}">
+      <${view.activation.tag} class="pick" ${view.activationKey}="${id}">Same rendered name</${view.activation.tag}></${view.item.tag}>`;
+    const items = row(decoyId, true) + row(targetId, false) + (searchParams.has('duplicate') ? row(targetId, false) : '');
+    return response.end(`<!doctype html><p id="status">Confirmed 0</p>
+      <${view.root.tag} class="items" ${view.root.role ? 'role="grid"' : ''}>${items}</${view.root.tag}>
+      <button id="confirm">${view.label}</button><script>
+      const rows = [...document.querySelectorAll('[${itemKey}]')], choose = row => rows.forEach(item => item.setAttribute('aria-selected', String(item === row)));
+      for (const row of rows) row.querySelector('.pick').addEventListener('click', event => { if (event.isTrusted) choose(row); });
+      let presses = 0;
+      function observePress(button) { button.addEventListener('click', event => {
+        if (event.isTrusted) document.querySelector('#status').textContent = 'Confirmed ' + ++presses;
+      }); }
+      let button = document.querySelector('#confirm');
+      observePress(button);
+      button.addEventListener('mouseenter', () => {
+        if (${JSON.stringify(view.item.tag)} === 'tr') choose(rows[0]);
+        else { const replacement = button.cloneNode(true); observePress(replacement); button.replaceWith(replacement); }
+      }, { once: true });
+      </script>`);
+  });
+  let browser;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+    store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
+    origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+    referenceRoutes: views.map(({ prefix, panel, root, item, activation, activationKey, label }) => ({ origin, prefix, suffix: '/view',
+      selector: 'none', controlPanelPaths: [panel], inputPanelPaths: [panel], embeddedItemActions: [{ path: panel,
+        root, item, itemKey, activation: [activation], activationKey, confirmLabels: [label] }] })),
+    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 105_000 } });
+  const ready = frame => { assert.equal(frame.state, 'ready', frame.reason); return frame; };
+  for (const { prefix, panel, label } of views) {
+    const url = origin + prefix + targetDocument;
+    const panelArgs = { embeddedControlPath: panel, includeControls: true };
+    const action = (action, itemId = targetId) => browser.call('read-text', { ...panelArgs, embeddedItemAction: { itemId, action } });
+    const click = ({ frameId, controls: [{ x, y }] }) => browser.call('click', { frameId, x, y });
+    ready(await browser.call('navigate', { url: url + '?duplicate=1' }));
+    assert.deepEqual(ready(await action('activate')).controls, []);
+    ready(await browser.call('navigate', { url }));
+    assert.deepEqual(ready(await action('activate', 'wrong-id')).controls, []);
+    assert.deepEqual(ready(await action('confirm')).controls, []);
+    const activate = ready(await action('activate'));
+    assert.equal(activate.documentReference, url);
+    assert.equal(activate.controls[0].label, '');
+    assert.doesNotMatch(JSON.stringify(activate), /intended-item|other-item|Same rendered name|data-record-token|privatePanel/u);
+    ready(await click(activate));
+    assert.deepEqual(ready(await action('confirm', decoyId)).controls, []);
+    const beforeHover = ready(await action('confirm'));
+    assert.equal(beforeHover.controls[0].label, label);
+    assert.equal((await click(beforeHover)).reason, 'panel_input_not_dispatched');
+    assert.match(ready(await browser.call('read-text', panelArgs)).text, /Confirmed 0/u);
+    ready(await click(ready(await action('activate'))));
+    ready(await click(ready(await action('confirm'))));
+    assert.match(ready(await browser.call('read-text', panelArgs)).text, /Confirmed 1/u);
+  }
 });
 
 test('business comparisons are closed signed policy and return enums only', () => {

@@ -498,7 +498,7 @@ export function parseVisualSkillOutput(stdout) {
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 fields['upload-files-with-receipt'] = fields['upload-files'];
-fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems', 'driveFolderChoice');
+fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems', 'driveFolderChoice', 'embeddedItemAction');
 // Internal calendar-browser navigation uses the same fresh point as click.
 fields['follow-link'] = fields.click;
 // Provider-only clipboard data uses the private loopback transport. It is
@@ -543,6 +543,10 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
       && typeof args.driveFolderChoice.folderId === 'string' && /^[A-Za-z0-9_-]{12,180}$/u.test(args.driveFolderChoice.folderId)
       && ['select', 'move'].includes(args.driveFolderChoice.action)
       && args.embeddedControlPath === '/picker/minpick/main' && args.includeControls === true && Object.keys(args).length === 3)
+    && (!Object.hasOwn(args, 'embeddedItemAction') || exact(args.embeddedItemAction, ['itemId', 'action'])
+      && typeof args.embeddedItemAction.itemId === 'string' && /^[A-Za-z0-9_-]{1,180}$/u.test(args.embeddedItemAction.itemId)
+      && ['activate', 'confirm'].includes(args.embeddedItemAction.action)
+      && validEmbeddedTextPath(args.embeddedControlPath) && args.includeControls === true && Object.keys(args).length === 3)
     && (!Object.hasOwn(args, 'readLinkedItems') || args.readLinkedItems === true && Object.keys(args).length === 1)
     && (!Object.hasOwn(args, 'readGoogleSlideMap') || args.readGoogleSlideMap === true
       && Object.keys(args).every(key => ['readGoogleSlideMap', 'offset'].includes(key))

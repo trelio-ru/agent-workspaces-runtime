@@ -2030,6 +2030,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const current = await chrome.tabs.sendMessage(tabId, { kind: 'read_rendered_text', includeControls: true,
         embeddedControlPath: panel.path, panelInput: true, controlQuery: panel.controlQuery, checks: panel.checks,
         ...(panel.driveFolderChoice ? { driveFolderChoice: panel.driveFolderChoice } : {}),
+        ...(panel.embeddedItemAction ? { embeddedItemAction: panel.embeddedItemAction, embeddedItemPolicy: panel.embeddedItemPolicy } : {}),
         privateDocument: false, privateValues: [...(secretDocumentMasks.get(tabId)?.values ?? [])] }, { frameId: 0 });
       if (current?.error === 'credential_form_visible') throw credentialFormRefusal();
       const root = (await command(tabId, 'Page.getFrameTree')).frameTree.frame;
@@ -2187,8 +2188,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (originalDocument?.markedControl && parentAddress !== originalDocument.documentUrl) throw Error('stale_frame');
     if (panelPath !== undefined && (config.standaloneBrowser || privateDocument
       || !documentReference(parentAddress, panelPath, panelControls ? 'controlPanelPaths' : 'readPanelPaths'))) throw Error('invalid_input');
-    const panelInput = Boolean(panelControls && documentReference(parentAddress, panelPath, 'inputPanelPaths'));
+    const inputPanelRoute = panelControls && projectDocumentReference(parentAddress, panelPath, 'inputPanelPaths')?.route;
+    const panelInput = Boolean(inputPanelRoute);
     if (readerArgs.driveFolderChoice && !panelInput) throw Error('invalid_input');
+    const embeddedItemPolicy = readerArgs.embeddedItemAction && inputPanelRoute?.embeddedItemActions?.find(recipe => recipe.path === panelPath);
+    if (readerArgs.embeddedItemAction && !embeddedItemPolicy) throw Error('invalid_input');
     const googleRevisions = readerArgs.controlView === 'google-revisions';
     const revisionReference = googleRevisions && documentReference(parentAddress, undefined, undefined, true);
     if (googleRevisions && (config.standaloneBrowser || privateDocument || !revisionReference)) throw Error('invalid_input');
@@ -2214,6 +2218,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Redact the complete document when it contains a protected input.
       // Keep stripping known copies after navigation as sites may echo them.
       ...(orderedTarget ? { orderedItemsPolicy: orderedTarget.route.orderedItems } : {}),
+      ...(embeddedItemPolicy ? { embeddedItemPolicy } : {}),
       privateDocument, privateValues, panelInput, googleRevisions }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
@@ -2255,7 +2260,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       && observation.nextControlsOffset === null && !readerArgs.controlOffset
       && !readerArgs.checks?.some(check => !observation.fieldChecks?.some(result => result.id === check.id && result.state === 'matches'))
       ? { ...privatePanel, path: panelPath, parent: parentAddress, controlQuery: readerArgs.controlQuery ?? '', checks: readerArgs.checks,
-        ...(readerArgs.driveFolderChoice ? { driveFolderChoice: readerArgs.driveFolderChoice } : {}) }
+        ...(readerArgs.driveFolderChoice ? { driveFolderChoice: readerArgs.driveFolderChoice } : {}),
+        ...(embeddedItemPolicy ? { embeddedItemAction: readerArgs.embeddedItemAction, embeddedItemPolicy } : {}) }
       : null;
     const revisionMenu = googleRevisions && privateRevisionMenu && !credentialContentOmitted && !observation.scanLimited
       ? { ...privateRevisionMenu, address: parentAddress, offset: readerArgs.controlOffset ?? 0 } : null;

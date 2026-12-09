@@ -82,6 +82,32 @@ function normalizeOrderedItemsPolicy(value) {
     ...(optional.includes('selectedClass') ? { selectedClass: value.selectedClass } : {}) };
 }
 
+function normalizeEmbeddedItemActions(value, allowedPaths) {
+  const marker = entry => {
+    const keys = ['tag', 'id', 'className', 'role'].filter(key => Object.hasOwn(entry ?? {}, key));
+    if (!keys.length || !exact(entry, keys) || !keys.every(key => typeof entry[key] === 'string'
+      && (key === 'tag' ? /^[a-z][a-z0-9-]{0,27}$/u : /^[A-Za-z0-9_-]{1,120}$/u).test(entry[key]))) {
+      throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+    }
+    return Object.fromEntries(keys.map(key => [key, entry[key]]));
+  };
+  const keyAttribute = value => typeof value === 'string' && /^data-[a-z][a-z0-9-]{0,47}$/u.test(value);
+  if (!Array.isArray(value) || !value.length || value.length > 4) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+  const paths = new Set();
+  return value.map(entry => {
+    if (!exact(entry, ['path', 'root', 'item', 'itemKey', 'activation', 'activationKey', 'confirmLabels'])
+      || !allowedPaths?.includes(entry.path) || paths.has(entry.path) || !keyAttribute(entry.itemKey)
+      || entry.activationKey !== 'name' && !keyAttribute(entry.activationKey)
+      || !Array.isArray(entry.activation) || !entry.activation.length || entry.activation.length > 4
+      || !Array.isArray(entry.confirmLabels) || !entry.confirmLabels.length || entry.confirmLabels.length > 12
+      || entry.confirmLabels.some(label => typeof label !== 'string' || !label.trim() || label.length > 120
+        || !label.isWellFormed() || /[\x00-\x1f\x7f]/u.test(label))) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
+    paths.add(entry.path);
+    return { path: entry.path, root: marker(entry.root), item: marker(entry.item), itemKey: entry.itemKey,
+      activation: Array.from(entry.activation, marker), activationKey: entry.activationKey, confirmLabels: [...entry.confirmLabels] };
+  });
+}
+
 /** A signed route projects an opaque file ID from a verified top frame.
  * The caller cannot request arbitrary URL components or credential keys. */
 export function normalizeVisualReferenceRoutes(value, origins, observationMode) {
@@ -91,11 +117,12 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
     && panels.every(validEmbeddedTextPath) && new Set(panels).size === panels.length;
   return value.map(route => {
     const panels = route?.readPanelPaths, controls = route?.controlPanelPaths, inputs = route?.inputPanelPaths;
-    const revisions = route?.readGoogleRevisions;
+    const revisions = route?.readGoogleRevisions, itemActions = route?.embeddedItemActions;
     const hasOrderedItems = Object.hasOwn(route ?? {}, 'orderedItems');
     const routeKeys = ['origin', 'prefix', 'selector', 'suffix', ...(panels === undefined ? [] : ['readPanelPaths']),
       ...(controls === undefined ? [] : ['controlPanelPaths']), ...(inputs === undefined ? [] : ['inputPanelPaths']),
-      ...(revisions === undefined ? [] : ['readGoogleRevisions']), ...(hasOrderedItems ? ['orderedItems'] : [])];
+      ...(revisions === undefined ? [] : ['readGoogleRevisions']), ...(hasOrderedItems ? ['orderedItems'] : []),
+      ...(itemActions === undefined ? [] : ['embeddedItemActions'])];
     if (!route || typeof route !== 'object' || Array.isArray(route)
       || Object.keys(route).sort().join() !== routeKeys.sort().join()
       || !origins.includes(route.origin) || typeof route.prefix !== 'string' || route.prefix.length > 64
@@ -117,7 +144,8 @@ export function normalizeVisualReferenceRoutes(value, origins, observationMode) 
       ...(panels ? { readPanelPaths: [...panels].sort() } : {}),
       ...(controls ? { controlPanelPaths: [...controls].sort() } : {}),
       ...(inputs ? { inputPanelPaths: [...inputs].sort() } : {}), ...(revisions ? { readGoogleRevisions: true } : {}),
-      ...(hasOrderedItems ? { orderedItems: normalizeOrderedItemsPolicy(route.orderedItems) } : {}) };
+      ...(hasOrderedItems ? { orderedItems: normalizeOrderedItemsPolicy(route.orderedItems) } : {}),
+      ...(itemActions === undefined ? {} : { embeddedItemActions: normalizeEmbeddedItemActions(itemActions, inputs) }) };
   });
 }
 
@@ -597,38 +625,61 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         return respond({ error: 'invalid_input' });
       }
     }
-    if (message.driveFolderChoice !== undefined) {
-      // Only a signed same-origin input panel on an exact Drive viewer may
-      // compare the folder ID attached to a rendered Google Picker row.
-      // This separate view never exposes the row's DOM metadata or siblings.
-      if (!sourceFrame || !embeddedControls || message.panelInput !== true || protectedContent
-        || location.origin !== 'https://drive.google.com'
-        || !/^\/file(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{12,180}\/view$/u.test(location.pathname)
-        || embedded !== '/picker/minpick/main') return respond({ error: 'invalid_input' });
-      const { folderId, action } = message.driveFolderChoice;
-      const observation = { title: clean(document.title, 240), text: '', controls: [],
+    if (message.driveFolderChoice !== undefined || message.embeddedItemAction !== undefined) {
+      // The panel authorization, origin, credential and iframe checks above
+      // are shared with ordinary embedded actions. The provider-signed recipe
+      // describes identity and layout, never a document or a credential query.
+      if (!sourceFrame || !embeddedControls || message.panelInput !== true || protectedContent) {
+        return respond({ error: 'invalid_input' });
+      }
+      const legacy = message.driveFolderChoice !== undefined;
+      let choice = message.embeddedItemAction, policy = message.embeddedItemPolicy;
+      if (legacy) {
+        // Compatibility with already published callers. The current route
+        // itself declares these markers through the generic signed policy.
+        if (location.origin !== 'https://drive.google.com'
+          || !/^\/file(?:\/u\/\d+)?\/d\/[A-Za-z0-9_-]{12,180}\/view$/u.test(location.pathname)
+          || embedded !== '/picker/minpick/main') return respond({ error: 'invalid_input' });
+        const { folderId, action } = message.driveFolderChoice;
+        choice = { itemId: folderId, action: action === 'select' ? 'activate' : 'confirm' };
+        policy = { path: embedded, root: { tag: 'table', role: 'grid' }, item: { tag: 'tr' }, itemKey: 'data-target-folder-id',
+          activationKey: 'name', confirmLabels: ['Переместить', 'Move'] };
+      }
+      if (!policy || policy.path !== embedded) return respond({ error: 'invalid_input' });
+      const selector = ({ tag = '', id, className, role }) => tag + (id ? `[id="${id}"]` : '')
+        + (className ? `[class~="${className}"]` : '') + (role ? `[role="${role}"]` : '');
+      const rootSelector = selector(policy.root), itemSelector = `${selector(policy.item)}[${policy.itemKey}]`;
+      const observation = { title: legacy ? clean(document.title, 240) : '', text: '', controls: [],
         nextOffset: null, scanLimited: false, nextControlsOffset: null, embeddedControlPath: embedded };
-      const rows = [...source.querySelectorAll('table[role="grid"] tr[data-target-folder-id]')]
-        .filter(row => !hidden(row) && !privateText(row));
-      const matches = rows.filter(row => row.getAttribute('data-target-folder-id') === folderId);
+      const visibleItem = element => !hidden(element) && !privateText(element);
+      const found = source.querySelectorAll(`${rootSelector} ${itemSelector}`);
+      if (!legacy && found.length > 1200) return respond({ ...observation, scanLimited: true });
+      const rows = [...found].filter(visibleItem);
+      const matches = !legacy && containsPrivateValue(choice.itemId) ? [] : rows.filter(row => row.getAttribute(policy.itemKey) === choice.itemId);
       if (matches.length !== 1) return respond(observation);
       const [row] = matches;
+      const labelOf = button => normalize(button.getAttribute('aria-label') || button.innerText);
       let candidates;
-      if (action === 'select') {
-        candidates = [...row.cells].filter(cell => cell.getAttribute('name') === folderId);
+      if (choice.action === 'activate') {
+        const targets = legacy ? row.cells : row.querySelectorAll(policy.activation.map(marker => ':scope > ' + selector(marker)).join(','));
+        candidates = [...targets].filter(element => element.getAttribute(policy.activationKey) === choice.itemId);
       } else {
-        // The global Move button may be enabled for an unrelated selection.
-        // Resolve it only while this very row is the sole selected folder.
+        // An enabled global button cannot prove which item will receive it.
+        // Use it only with the one exact visible item selected and no other.
         const selected = rows.filter(item => item.getAttribute('aria-selected') === 'true');
         if (selected.length !== 1 || selected[0] !== row) return respond(observation);
-        candidates = [...source.querySelectorAll('button,[role="button"]')].filter(button =>
-          ['Переместить', 'Move'].includes(normalize(button.getAttribute('aria-label') || button.innerText))
-          && !button.closest('tr[data-target-folder-id]'));
+        const buttons = source.querySelectorAll('button,[role="button"]');
+        if (!legacy && buttons.length > 1200) return respond({ ...observation, scanLimited: true });
+        const labels = policy.confirmLabels.map(normalize);
+        candidates = [...buttons].filter(button => {
+          const label = labelOf(button);
+          return labels.includes(label) && !button.closest(itemSelector) && (legacy || !containsPrivateValue(label));
+        });
       }
       const frameRect = sourceFrame.getBoundingClientRect();
       const shiftX = frameRect.left + sourceFrame.clientLeft, shiftY = frameRect.top + sourceFrame.clientTop;
       const hit = candidates.flatMap(element => {
-        if (hidden(element) || privateText(element) || element.matches(':disabled,[aria-disabled="true"]')) return [];
+        if (!visibleItem(element) || element.matches(':disabled,[aria-disabled="true"]')) return [];
         const rect = element.getBoundingClientRect();
         const x = Math.round(shiftX + (rect.left + rect.right) / 2);
         const y = Math.round(shiftY + (rect.top + rect.bottom) / 2);
@@ -638,10 +689,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       });
       if (hit.length !== 1 || sourceFrame.contentDocument !== source || source.URL !== sourceUrl) return respond(observation);
       const [{ element, x, y }] = hit;
-      const label = action === 'select' ? 'Select Drive folder' : normalize(element.getAttribute('aria-label') || element.innerText);
+      const label = choice.action === 'activate' ? legacy ? 'Select Drive folder' : '' : labelOf(element);
       const control = { role: 'button', label, x, y };
-      // The usual embedded-panel dispatcher rechecks this same row and button
-      // after pacing and after hover, before dispatching the native press.
+      // The ordinary embedded dispatcher resolves this same recipe again
+      // after pacing and after hover. Keys and DOM never cross its receipt.
       return respond({ ...observation, controls: [control],
         privatePanel: { document: panelHandle(source), controls: [{ ...control, id: panelHandle(element) }] } });
     }

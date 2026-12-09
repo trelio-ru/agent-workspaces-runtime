@@ -422,6 +422,7 @@ export const VISUAL_GOOGLE_REVISIONS_API = 'trelio.visual-google-revisions/v1';
 export const VISUAL_GOOGLE_REVISION_MENU_API = 'trelio.visual-google-revision-menu/v1';
 export const VISUAL_DRIVE_REVISION_FOLDER_API = 'trelio.visual-drive-revision-folder/v1';
 export const VISUAL_DRIVE_MOVE_FOLDER_API = 'trelio.visual-drive-move-folder/v1';
+export const VISUAL_EMBEDDED_ITEM_ACTION_API = 'trelio.visual-embedded-item-action/v1';
 export const VISUAL_LABELLED_BUTTON_API = 'trelio.visual-labelled-button/v1';
 export const VISUAL_CONTROL_MATCH_API = 'trelio.visual-control-match/v1';
 export const VISUAL_RENDERED_CONTROL_MATCH_API = 'trelio.visual-rendered-control-match/v1';
