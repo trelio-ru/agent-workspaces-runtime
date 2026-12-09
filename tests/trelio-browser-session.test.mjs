@@ -267,7 +267,10 @@ test("native browser login survives window close and Quit, and existing chats re
   const server = createServer((request, response) => {
     if (request.url === "/login") {
       loginVisits++;
-      response.setHeader("Set-Cookie", "fixture_session=ok; HttpOnly; Path=/");
+      response.setHeader("Set-Cookie", [
+        "fixture_session=ok; HttpOnly; Path=/",
+        "fixture_persistent_control=ok; Max-Age=3600; HttpOnly; Path=/",
+      ]);
     }
     if (request.url === "/logout") response.setHeader("Set-Cookie", "fixture_session=; Max-Age=0; Path=/");
     response.end(request.headers.cookie?.split("; ").includes("fixture_session=ok") ? "authenticated" : "signed out");
@@ -293,14 +296,51 @@ test("native browser login survives window close and Quit, and existing chats re
       const body = await (await page.goto(origin + pathname)).text();
       return body === "authenticated";
     };
+    // Inspect only this test's disposable profile. Report preference values
+    // and presence of the two fixture cookies, never their payload or database rows.
+    const { DatabaseSync } = await import('node:sqlite');
+    const preference = (directory, name) => {
+      const file = path.join(directory, 'Default', name);
+      return fs.existsSync(file)
+        ? JSON.parse(fs.readFileSync(file, 'utf8')).session?.restore_on_startup ?? null : null;
+    };
+    const storage = directory => {
+      const files = ['Network/Cookies', 'Cookies'];
+      return Object.fromEntries(files.flatMap(name => {
+        const file = path.join(directory, 'Default', name);
+        if (!fs.existsSync(file)) return [];
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+          const count = db.prepare('SELECT COUNT(*) AS count FROM cookies WHERE name = ?');
+          return [[name, [count.get('fixture_session').count, count.get('fixture_persistent_control').count]]];
+        } catch { return [[name, 'busy or unavailable']]; }
+        finally { db.close(); }
+      }));
+    };
+    const observe = async (label, directory, page) => {
+      const cookies = page ? await page.context().cookies(origin) : [];
+      console.log('SYNTHETIC_AUTH_STAGE', label, JSON.stringify({
+        preferences: preference(directory, 'Preferences'),
+        securePreferences: preference(directory, 'Secure Preferences'),
+        db: storage(directory),
+        seenInBrowser: cookies.some(cookie => cookie.name === 'fixture_session'),
+        persistentInBrowser: cookies.some(cookie => cookie.name === 'fixture_persistent_control'),
+      }));
+    };
     // Simulate the legacy owner/manual login, then create the shared archive
     // from its stopped native profile and return to the same existing chat.
     await run(null, true, async page => {
       await read(page, "/login");
       assert.equal(await read(page), true);
+      await observe('BEFORE_FIRST_CLOSE', fixture.profileDirectory, page);
       await page.close();
     });
-    assert.equal(await run(owners[0], false, read), true);
+    await observe('AFTER_FIRST_CLOSE', fixture.profileDirectory);
+    assert.equal(await run(owners[0], false, async page => {
+      await observe('AFTER_SECOND_LAUNCH',
+        browserExecutionDirectory(fixture.profileDirectory, { TRELIO_SKILL_RUNTIME_SESSION_ID: owners[0] }), page);
+      return read(page);
+    }), true);
     await run(owners[0], false, page => read(page, "/logout"));
     assert.equal(await run(owners[0], false, read), false);
 
