@@ -719,6 +719,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   // Native tests use an isolated directory and synthetic localhost. An Avito
   // invocation cannot enable fixture controls or select an arbitrary root.
   const configDirectory = fixture?.directory || resolveSkillVisualStorageDirectory(binding.storageProfile);
+  // Only an admitted personal account opened from another client can need the
+  // longer Keychain read. A guest, assistant or ordinary browser cannot opt in
+  // through its command; the original encrypted directory and key stay intact.
+  const sharedMacVaultRead = process.platform === 'darwin' && !fixture && binding.accountId
+    && binding.storageProfile && binding.storageProfile !== (workspaceBridgeClientProfile() ?? 'base');
   const accountDirectory = path.join(configDirectory, 'visual-browser', binding.scope);
   const directory = binding.executionOwner
     ? path.join(accountDirectory, 'sessions', binding.executionOwner) : accountDirectory;
@@ -862,6 +867,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         ...(binding.executionOwner ? { executionOwner: binding.executionOwner } : {}),
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
         origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, authentication, authenticationFingerprint, manualCompletion,
+        ...(sharedMacVaultRead ? { sharedMacVaultRead: true } : {}),
         ...(standaloneScope ? { standaloneBrowser: true } : {
           mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },
         }),
@@ -902,6 +908,32 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     const diagnostic = visualStartupDiagnostic(startupStage, undefined, error);
     return visualStatus('error', visualStartupReason(diagnostic), { diagnostic });
   }
+}
+
+/** The detached worker launched this read before its caller could observe a
+ * result. Preserve the receipt through status/wait. The engine's generic
+ * status describes browser storage, which may be absent even when the
+ * separately encrypted password was successfully read. */
+export function createVisualStartupRead(operation) {
+  let pending = operation === 'credentials-status' || operation === 'navigate';
+  let retired = false, receipt;
+  return {
+    finish(result) {
+      if (!pending) return;
+      pending = false;
+      if (!retired && (operation === 'credentials-status' || result.state === 'error')) receipt = result;
+    },
+    observe(command, pendingResult) {
+      if (command === 'status' && operation !== 'credentials-status') return undefined;
+      if (command === 'status' || command === 'wait') return pending && !retired ? pendingResult : receipt;
+      // Do not queue an open or another vault read while the first credential
+      // probe is pending. A new explicit command after the receipt may observe
+      // newer state, for example after the user updates this existing account.
+      if (pending && operation === 'credentials-status') return pendingResult;
+      retired = true;
+      receipt = undefined;
+    },
+  };
 }
 
 /** Authenticated loopback transport; web pages cannot call it or read tokens. */

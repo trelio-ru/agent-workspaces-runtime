@@ -8,7 +8,7 @@ import { createVisualOriginPolicy } from './trelio-visual-browser.mjs';
 import { ExtensionVisualBrowser, visualNavigationFixturePhase, visualStartupFixturePhase } from './trelio-visual-extension-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, visualStartupPhase, visualStatus } from './trelio-visual-result.mjs';
 import { createVisualControlServer, withVisualOwnerFileLock, readVisualOwner,
-  publishVisualWorkerOwner, createVisualIdleSupervisor } from './trelio-visual-session.mjs';
+  publishVisualWorkerOwner, createVisualIdleSupervisor, createVisualStartupRead } from './trelio-visual-session.mjs';
 import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnostic,
   processDiagnosticCauseCode } from './trelio-process-diagnostics.mjs';
 
@@ -19,7 +19,7 @@ const file = process.argv[2];
 let engine, server, timer, idle, owner, current = visualStatus('preparing'), stopping = false;
 const startupAbort = new AbortController();
 let startup, startupFailed = false;
-let initialNavigationPending = false, awaitingOriginalNavigation = false, initialNavigationFailure;
+let store, initialRead;
 let startupPhase = 'owner_read';
 let fixtureOnly = false, fixtureWrites = Promise.resolve();
 const fixtureEvidence = [];
@@ -127,7 +127,7 @@ async function stop() {
 try {
   owner = await readVisualOwner(file);
   if (owner.schemaVersion !== 1 || !/^[0-9a-f]{64}$/u.test(owner.token) || !Number.isSafeInteger(owner.deadlineAt) || owner.deadlineAt <= Date.now()) throw new Error('invalid_input');
-  awaitingOriginalNavigation = initialNavigationPending = owner.operation === 'navigate';
+  initialRead = createVisualStartupRead(owner.operation);
   startupPhase = 'policy';
   const policy = createVisualOriginPolicy(owner);
   fixtureOnly = policy.fixtureOnly === true;
@@ -137,6 +137,8 @@ try {
   // explicit close. It preserves the encrypted login and never touches another
   // chat's browser or the user's Chrome. The absolute lease remains unchanged.
   idle = createVisualIdleSupervisor({ onIdle: () => { void stop(); } });
+  const pendingKeyRead = () => store?.waitingForMacKeychain && visualStatus('preparing', 'keychain_read_pending', { sessionId: engine.sessionId });
+  let keyReadReported = false;
   async function dispatch(operation, args, signal) {
     if (stopping) return visualStatus('closed');
     if (operation === 'close') { setTimeout(() => { void stop(); }, 50); return visualStatus('closed'); }
@@ -145,25 +147,28 @@ try {
       // readiness from a closed window, and never extend the browser lease.
       if (!args || Object.keys(args).length) return visualStatus('error', 'invalid_input');
       const until = Math.min(Date.now() + 30_000, owner.deadlineAt);
+      let observation;
       do {
         if (stopping) return visualStatus('closed');
-        if (!startupFailed && !initialNavigationPending) {
-          // The first navigation can fail after Chromium restores the saved
-          // profile. Its generic status then says saved_unverified. Return
-          // the original refusal instead, without repeating input or minting
-          // a new observation. Preserve it across repeated wait/status calls.
-          if (awaitingOriginalNavigation && initialNavigationFailure) return initialNavigationFailure;
-          current = engine ? await engine.call('status') : current;
+        observation = pendingKeyRead() || initialRead.observe('wait', current)
+          || (engine && !startupFailed ? await engine.call('status') : current);
+        // Surface a possible system dialog promptly. Subsequent waits block
+        // for the original read to progress instead of encouraging fast polls.
+        if (observation.reason === 'keychain_read_pending' && !keyReadReported) {
+          keyReadReported = true;
+          break;
         }
-        if (current.reason === 'captcha_visible' || !['preparing', 'manual_input_required'].includes(current.state)) break;
+        if (observation.reason === 'captcha_visible' || !['preparing', 'manual_input_required'].includes(observation.state)) break;
         await sleep(250);
       } while (Date.now() < until);
-      return current;
+      return observation;
     }
     if (!engine || startupFailed) return current;
-    // Explicit work supersedes the opening observation. A read-only status
-    // poll, including one from another short invocation, cannot retire it.
-    if (operation !== 'status') awaitingOriginalNavigation = false;
+    // Let the exact existing macOS read finish in this worker. No sign-in or
+    // other browser command is dispatched while the original key is pending.
+    const observation = pendingKeyRead() || initialRead.observe(operation, current);
+    if (observation?.reason === 'keychain_read_pending') keyReadReported = true;
+    if (observation) return observation;
     return idle.run(operation, args, () => engine.call(operation, args, signal));
   }
   startupPhase = 'control_server';
@@ -187,8 +192,9 @@ try {
   const dependencies = await startup;
   if (stopping || Date.now() >= owner.deadlineAt) throw new Error('VISUAL_START_CANCELLED');
   startupPhase = 'storage_prepare';
-  const store = new ProtectedVisualStore({ directory: owner.directory, scope: owner.scope,
-    executionOwner: owner.executionOwner, AsyncEntry: dependencies.AsyncEntry });
+  store = new ProtectedVisualStore({ directory: owner.directory, scope: owner.scope,
+    executionOwner: owner.executionOwner, AsyncEntry: dependencies.AsyncEntry,
+    ...(owner.sharedMacVaultRead === true ? { sharedMacVaultRead: { signal: startupAbort.signal, deadlineAt: owner.deadlineAt } } : {}) });
   fixtureDiagnostic({ stage: 'startup_browser' });
   // Keep the detached fixture's Chromium flags identical to production. Its
   // closed process/extension events do not require native log-file switches.
@@ -199,8 +205,7 @@ try {
   engine = new ExtensionVisualBrowser({ dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, linkedItemPolicy: owner.linkedItemPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, tablePaste: owner.tablePaste === true, captureCopyLink: owner.captureCopyLink === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
   if (owner.assistantBrowserSecrets === true) engine.enableAssistantBrowserSecrets();
   current = await idle.run(owner.operation, owner.args, () => engine.call(owner.operation, owner.args));
-  if (awaitingOriginalNavigation && current.state === 'error') initialNavigationFailure = current;
-  initialNavigationPending = false;
+  initialRead.finish(current);
 } catch (error) {
   fixtureDiagnostic({ stage: 'startup_failed', startupPhase, error, failureCode:error.diagnosticCode,
     causeCode:processDiagnosticCauseCode(error) });

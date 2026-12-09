@@ -40,7 +40,7 @@ const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'panel_
 // origin, selector or any claim that a failed navigation executed a click.
 for (const reason of ['navigation_download_link', 'navigation_frame_unavailable', 'navigation_link_missing', 'navigation_origin_mismatch']) reasons.add(reason);
 reasons.add('select_option_unavailable');
-for (const reason of ['captcha_visible', 'manual_window_not_open']) reasons.add(reason);
+for (const reason of ['captcha_visible', 'manual_window_not_open', 'keychain_read_pending']) reasons.add(reason);
 for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_control_required', 'upload_timed_out']) reasons.add(reason);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 for (const reason of ['authentication_required', 'authentication_setup_required', 'authentication_unknown', 'authentication_cancelled', 'authentication_timeout', 'authentication_setup_failed', 'authentication_mail_busy']) reasons.add(reason);
@@ -262,6 +262,8 @@ function validateResult(value, discardBrowserColorProfile) {
     || value.state !== (['clipboard_copied', 'clipboard_inserted'].includes(value.reason) ? 'ready' : 'error'))) fail();
   if (siteDialogInstructions.has(value.reason) && (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '')
     || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession']))) fail();
+  if (value.reason === 'keychain_read_pending' && (value.state !== 'preparing' || !uuid.test(value.sessionId ?? '')
+    || !exact(value, ['kind', 'state', 'reason', 'sessionId']))) fail();
   if (value.reason === 'captcha_visible' && (value.state !== 'manual_input_required' || !uuid.test(value.sessionId ?? '')
     || !exact(value, ['kind', 'state', 'reason', 'sessionId', 'hasStoredSession']))) fail();
   if (value.reason === 'protected_submit_dispatched' && (value.state !== 'manual_input_required'
@@ -465,7 +467,10 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   const standaloneFallback = standaloneOperation && ['error', 'manual_input_required'].includes(value.state)
     ? 'Use any available authorized recovery for this step. Continue independent work and leave unresolved results pending. Verify any previous submission before repeating it.'
     : undefined;
-  const instruction = retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction;
+  const keychainInstruction = value.reason === 'keychain_read_pending'
+    ? 'The original macOS Keychain read is still pending. If macOS is asking for access for this read, let the user respond in that system dialog. Use wait in the same session. Do not start another browser or ask for the website password.'
+    : undefined;
+  const instruction = retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction ?? keychainInstruction;
   if (instruction) metadata.instruction = instruction;
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },

@@ -53,6 +53,51 @@ test('late native failure after abort is consumed and cannot resume the caller',
   await new Promise(resolve => setImmediate(resolve));
 });
 
+test('one shared Keychain read can finish after the ordinary deadline on the original worker', { timeout: 35_000 }, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-keychain-read-')));
+  const lifecycle = new AbortController();
+  t.after(() => { lifecycle.abort(); return fs.rm(directory, { recursive: true, force: true }); });
+  const scope = visualStorageScope({ origin: 'https://example.test', skillId: 'fixture-browser', accountId: randomUUID() });
+  let key;
+  class LegacyEntry {
+    async getSecret() { return key?.slice() ?? null; }
+    async setSecret(bytes) { key = Buffer.from(bytes); }
+  }
+  const credentials = { login: 'SYNTHETIC_USER', password: 'SYNTHETIC_PASSWORD' };
+  const writer = new ProtectedVisualStore({ directory, scope, AsyncEntry: LegacyEntry });
+  await writer.writeCredentials(credentials);
+  writer.close();
+
+  let calls = 0, release, notify;
+  const started = new Promise(resolve => { notify = resolve; });
+  class WaitingEntry {
+    getSecret(signal) {
+      calls++;
+      // Simulate the OS keeping the same request outstanding until the
+      // operator responds. Resolving it after 15s catches the old JS timeout.
+      return new Promise(resolve => {
+        release = () => { assert.equal(signal.aborted, false); resolve(key.slice()); };
+        notify();
+      });
+    }
+    setSecret() { assert.fail('an existing key must never be replaced'); }
+  }
+  const reader = new ProtectedVisualStore({ directory, scope, AsyncEntry: WaitingEntry,
+    sharedMacVaultRead: { signal: lifecycle.signal, deadlineAt: Date.now() + 30_000 } });
+  t.after(() => reader.close());
+  const reading = reader.readCredentials();
+  // Keep the rejection observed while advancing past the old deadline.
+  void reading.catch(() => {});
+  await started;
+  assert.equal(reader.waitingForMacKeychain, true);
+  await new Promise(resolve => setTimeout(resolve, 15_100));
+  release();
+  assert.deepEqual(await reading, credentials);
+  assert.equal(reader.waitingForMacKeychain, false);
+  assert.deepEqual(await reader.readCredentials(), credentials);
+  assert.equal(calls, 1, 'warmup, completion and reuse share one native read');
+});
+
 test('AEAD snapshot survives a new instance; missing key/corruption never replaces saved data', async () => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-store-')));
   const keys = new Map();

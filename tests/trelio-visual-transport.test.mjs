@@ -22,6 +22,19 @@ import { ProcessDiagnosticError } from '../host-runtime/scripts/trelio-process-d
 import { BrowserSessionError, resolveNpmInvocation } from '../host-runtime/scripts/trelio-browser-session.mjs';
 import { nodeChildEnvironment } from '../host-runtime/scripts/trelio-local-path.mjs';
 
+test('the pending Keychain read gives only same-session OS permission guidance', () => {
+  const sessionId = randomUUID();
+  const result = visualStatus('preparing', 'keychain_read_pending', { sessionId });
+  const mcp = visualMcpResult(parseVisualSkillOutput(JSON.stringify(result)));
+  const fields = JSON.parse(mcp.content[0].text);
+  assert.equal(fields.sessionId, sessionId);
+  assert.equal(fields.reason, 'keychain_read_pending');
+  assert.match(fields.instruction, /if macOS is asking for access/i);
+  assert.match(fields.instruction, /use wait in the same session/i);
+  assert.throws(() => visualStatus('error', 'keychain_read_pending', { sessionId }), { code: 'VISUAL_RESULT_INVALID' });
+  assert.throws(() => visualStatus('preparing', 'keychain_read_pending', { sessionId, hasStoredSession: true }), { code: 'VISUAL_RESULT_INVALID' });
+});
+
 test('document refusal exposes only closed browser evidence', () => {
   const evidence = { stage: 'response_rejected', frame: 'unresolved', httpStatus: 304 };
   const original = visualStatus('error', 'document_blocked', { documentDiagnostic: evidence });

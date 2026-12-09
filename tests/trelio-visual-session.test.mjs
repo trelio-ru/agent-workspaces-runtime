@@ -7,8 +7,9 @@ import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
 import { runVisualSession, withVisualOwnerFileLock, readVisualOwner,
-  publishVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor,
+  publishVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
   VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
+  normalizeVisualAuthentication, visualAuthenticationFingerprint,
   createVisualControlServer, observeAssistantManagedVisualTarget, prepareAssistantManagedVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
 import { visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
@@ -230,6 +231,34 @@ test('presentation validation precedes identity/storage and an old worker cannot
   assert.equal((await navigateAssistant({})).state, 'closed', 'a pre-update browser still receives the existing command');
   assert.equal((await readVisualOwner(assistantOwner)).profileAuthentication, false);
   assert.equal((await navigateAssistant({ profileAuthentication: true })).reason, 'observation_mode_mismatch', 'explicit changes remain fenced');
+});
+
+test('status and wait preserve the original detached credential read without dispatching a second command', () => {
+  const startup = createVisualStartupRead('credentials-status');
+  const preparing = visualStatus('preparing');
+  assert.equal(startup.observe('status', preparing), preparing);
+  assert.equal(startup.observe('wait', preparing), preparing);
+  assert.equal(startup.observe('credentials-status', preparing), preparing);
+  assert.equal(startup.observe('navigate', preparing), preparing);
+  const saved = visualStatus('saved_unverified');
+  startup.finish(saved);
+  // A protected credential can be available even without a saved browser
+  // profile. Polls must return the credential receipt rather than engine.status.
+  const browserStatus = visualStatus('not_configured');
+  assert.equal(startup.observe('wait', browserStatus), saved);
+  assert.equal(startup.observe('status', browserStatus), saved);
+  assert.equal(startup.observe('navigate', browserStatus), undefined);
+  assert.equal(startup.observe('wait', browserStatus), undefined);
+
+  const firstNavigation = createVisualStartupRead('navigate');
+  const refused = visualStatus('error', 'credential_form_visible', { sessionId: randomUUID() });
+  firstNavigation.finish(refused);
+  assert.equal(firstNavigation.observe('status', browserStatus), undefined);
+  assert.equal(firstNavigation.observe('wait', browserStatus), refused);
+  const superseded = createVisualStartupRead('navigate');
+  assert.equal(superseded.observe('navigate', preparing), undefined);
+  superseded.finish(refused);
+  assert.equal(superseded.observe('wait', browserStatus), undefined);
 });
 
 test('idle closes once despite status polling, preserves in-flight work and rejects late input', async () => {
@@ -1114,8 +1143,12 @@ test('detached worker keeps its original lease and encrypted storage across shor
   const origin = `http://127.0.0.1:${server.address().port}`;
   const start = Date.now();
   const env = { TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'synthetic-visual-fixture', TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }), TRELIO_SKILL_COMPANY_ID: randomUUID(), TRELIO_SKILL_MEMBER_ID: randomUUID(), TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({ apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 150_000 }), TRELIO_BROWSER_SESSION_STARTED_AT: String(start), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(start + 150_000) };
-  const supportedFiles = { attachmentDownloads: true, fileUploads: true };
-  const call = (operation, args = {}) => runVisualSession({ origins: [origin], ...supportedFiles,
+  const authentication = {
+    steps: [{ id: 'login', origin, challenge: '#login-form', fields: { login: '#login', password: '#password' }, submit: '#submit' }],
+    success: [{ origin, selector: '#signed-in' }],
+  };
+  const options = { attachmentDownloads: true, fileUploads: true, authentication };
+  const call = (operation, args = {}) => runVisualSession({ origins: [origin], ...options,
     operation, args, env, fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } });
   const scope = visualStorageScope({ origin: 'https://example.test', skillId: env.TRELIO_SKILL_ID, accountId: JSON.parse(env.TRELIO_SKILL_ACCOUNT_JSON).id });
   const { AsyncEntry } = await loadVisualDependencies();
@@ -1129,6 +1162,22 @@ test('detached worker keeps its original lease and encrypted storage across shor
   };
   let failure;
   try {
+    // The password already exists, but browser setup has never run. The real
+    // detached worker must return that first probe through its control server.
+    const fingerprint = visualAuthenticationFingerprint(normalizeVisualAuthentication(authentication, { origins: [origin], fixtureOnly: true }));
+    await store.writeCredentials({ schemaVersion: 1, fingerprint, login: 'SYNTHETIC_USER', password: 'SYNTHETIC_PASSWORD', totp: '', attempt: null });
+    assert.equal((await call('credentials-status')).state, 'preparing');
+    let credentialRead;
+    for (let i = 0; i < 80; i++) {
+      credentialRead = await call('wait');
+      if (credentialRead.state !== 'preparing') break;
+      await new Promise(resolve => setTimeout(resolve, 125));
+    }
+    assert.equal(credentialRead.state, 'saved_unverified', credentialRead.reason);
+    assert.deepEqual(await call('status'), credentialRead);
+    assert.equal(await store.read(), null);
+    await call('close'); await waitForClose();
+
     assert.equal((await call('setup', { url: origin })).state, 'preparing');
     let status;
     for (let i = 0; i < 120; i++) {
@@ -1151,7 +1200,7 @@ test('detached worker keeps its original lease and encrypted storage across shor
     if (process.platform === 'win32') assert.deepEqual(await fs.readdir(path.join(directory, 'v')), []);
     const frame = await call('navigate', { url: origin });
     assert.equal(frame.state, 'ready', JSON.stringify({ reason: frame.reason, diagnostic: await fs.readFile(path.join(directory, 'fixture-diagnostic.json'), 'utf8').catch(() => '') })); assert.ok(frame.image);
-    assert.equal((await runVisualSession({ origins: [origin], ...supportedFiles, externalNavigation: false,
+    assert.equal((await runVisualSession({ origins: [origin], ...options, externalNavigation: false,
       operation: 'navigate', args: { url: origin }, env,
       fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } })).reason,
       'observation_mode_mismatch', 'a live worker cannot change its pinned navigation mode');

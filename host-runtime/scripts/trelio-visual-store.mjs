@@ -7,6 +7,8 @@ import { withBrowserAccountState, browserSnapshotRevision, browserExecutionDirec
 const FORMAT = 'trelio.protected-browser-state/v1';
 const CREDENTIAL_FORMAT = 'trelio.protected-browser-credentials/v1';
 const MAX_STATE = 16 * 1024 * 1024;
+const VAULT_OPERATION_MS = 15_000;
+const MACOS_SHARED_KEYCHAIN_READ_MS = 60_000;
 const invalid = code => Object.assign(new Error(code), { code });
 const envelopeRevision = envelope => Object.keys(envelope).length ? browserSnapshotRevision(JSON.stringify(envelope)) : null;
 
@@ -147,8 +149,10 @@ export async function standaloneProfileCatalogue({ directory, origin, name, sign
 export class ProtectedVisualStore {
   #key;
   #entry;
+  #sharedMacVaultRead;
+  #waitingForMacKeychain = false;
   #revisions = new Map();
-  constructor({ directory, scope, executionOwner, AsyncEntry }) {
+  constructor({ directory, scope, executionOwner, AsyncEntry, sharedMacVaultRead }) {
     if (!/^[0-9a-f]{64}$/u.test(scope) || !path.isAbsolute(directory)) throw invalid('VISUAL_IDENTITY_INVALID');
     this.scope = scope;
     this.directory = path.join(directory, 'visual-browser', scope);
@@ -156,6 +160,7 @@ export class ProtectedVisualStore {
     this.credentialsFile = path.join(this.directory, 'credentials.enc');
     if (executionOwner !== undefined && !/^[a-f0-9]{64}$/u.test(executionOwner)) throw invalid('VISUAL_IDENTITY_INVALID');
     this.executionOwner = executionOwner;
+    this.#sharedMacVaultRead = sharedMacVaultRead;
     this.#entry = new AsyncEntry('trelio.visual-browser.v1', scope, { linux: { store: 'secret-service' } });
   }
 
@@ -187,10 +192,24 @@ export class ProtectedVisualStore {
     await assertPrivatePathKind(this.directory, 'directory');
   }
 
-  async #keyBytes(create) {
+  // This reports an in-flight native read. Only macOS can decide whether
+  // it needs to present an approval dialog to finish that read.
+  get waitingForMacKeychain() { return this.#waitingForMacKeychain; }
+
+  async #keyBytes(create, existingRecord = false) {
     if (this.#key) return this.#key;
+    const shared = !create && existingRecord ? this.#sharedMacVaultRead : undefined;
+    if (shared) this.#sharedMacVaultRead = undefined;
     try {
-      const signal = AbortSignal.timeout(15_000);
+      // A different macOS client can cause Keychain to ask for consent to
+      // read this exact existing key. Let that same read finish in the owned
+      // worker, inside its original expiry. Never retry the native read,
+      // extend key creation or allow late bytes after close/expiry.
+      const timeout = shared ? Math.max(0, Math.min(MACOS_SHARED_KEYCHAIN_READ_MS, shared.deadlineAt - Date.now())) : VAULT_OPERATION_MS;
+      if (timeout <= 0) throw invalid('VISUAL_STORAGE_UNAVAILABLE');
+      const timer = AbortSignal.timeout(timeout);
+      const signal = shared ? AbortSignal.any([shared.signal, timer]) : timer;
+      this.#waitingForMacKeychain = Boolean(shared);
       let bytes = await awaitVisualVault(() => this.#entry.getSecret(signal), signal);
       if (bytes === null && create) {
         const candidate = crypto.randomBytes(32);
@@ -204,6 +223,7 @@ export class ProtectedVisualStore {
       this.#key = Buffer.from(bytes);
       return this.#key;
     } catch { throw invalid('VISUAL_STORAGE_UNAVAILABLE'); }
+    finally { this.#waitingForMacKeychain = false; }
   }
 
   async #readRecord(file, format) {
@@ -216,7 +236,7 @@ export class ProtectedVisualStore {
       if (envelope.format !== format || envelope.scope !== this.scope || Object.keys(envelope).sort().join() !== 'data,format,iv,scope,tag') throw invalid('VISUAL_STORAGE_CORRUPT');
       const iv = Buffer.from(envelope.iv, 'base64'), tag = Buffer.from(envelope.tag, 'base64');
       if (iv.length !== 12 || tag.length !== 16) throw invalid('VISUAL_STORAGE_CORRUPT');
-      const decipher = crypto.createDecipheriv('aes-256-gcm', await this.#keyBytes(false), iv);
+      const decipher = crypto.createDecipheriv('aes-256-gcm', await this.#keyBytes(false, true), iv);
       decipher.setAAD(Buffer.from(`${format}/${this.scope}`));
       decipher.setAuthTag(tag);
       plain = Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]);
@@ -249,7 +269,7 @@ export class ProtectedVisualStore {
     await withBrowserAccountState(this.directory, async () => {
       await this.#init();
       const exists = await this.#hasEncryptedRecord();
-      await this.#keyBytes(!exists);
+      await this.#keyBytes(!exists, exists);
       // Pin the encrypted pair the human is replacing before opening the
       // form. A fresh worker has never read it. Reading only the envelope
       // avoids decrypting the old pair and preserves CAS if another worker
