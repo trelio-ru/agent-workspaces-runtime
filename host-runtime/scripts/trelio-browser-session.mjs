@@ -390,6 +390,17 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     // stopped conflicting candidate is evidence only and never a launch base.
     await writePrivateJsonFile(base, { revision: current ? browserSnapshotRevision(JSON.stringify(current)) : null });
     await fsp.rename(staging, profile);
+    const observe = async name => {
+      const file = path.join(profile, name);
+      try { return { length: file.length, exists: true, bytes: (await fsp.stat(file)).size }; }
+      catch { return { length: file.length, exists: false }; }
+    };
+    console.log('SYNTHETIC_AUTH_STAGE FORK_BEFORE_LAUNCH', JSON.stringify({
+      cookies: await observe('Default/Network/Cookies'),
+      preferences: await observe('Default/Secure Preferences'),
+      state: await observe('Local State'),
+      networkMarker: await observe('Default/Network/NetworkDataMigrated'),
+    }));
   });
   // The actual browser lock covers both restore and publish. Taking the head
   // before acquiring that lock could stage stale state while another operation

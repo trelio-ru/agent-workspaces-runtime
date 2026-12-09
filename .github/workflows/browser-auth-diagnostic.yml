@@ -7,10 +7,15 @@ permissions:
   actions: read
 jobs:
   recheck:
+    strategy:
+      fail-fast: false
+      matrix:
+        short: ['0', '1']
     runs-on: windows-latest
     timeout-minutes: 12
     env:
       TRELIO_VISUAL_NATIVE_TEST: '1'
+      SHORT_FIXTURE: ${{ matrix.short }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

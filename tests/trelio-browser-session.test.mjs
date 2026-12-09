@@ -255,7 +255,8 @@ test("native browser login survives window close and Quit, and existing chats re
   skip: process.env.TRELIO_BROWSER_AUTH_SMOKE !== "1" && process.env.TRELIO_VISUAL_NATIVE_TEST !== "1",
   timeout: 90_000,
 }, async () => {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-persistent-auth-")));
+  const temporary = process.env.SHORT_FIXTURE === '1' ? process.env.RUNNER_TEMP : os.tmpdir();
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(temporary, "trelio-persistent-auth-")));
   const fixture = {
     profileDirectory: path.join(root, "profile"), downloadsDirectory: path.join(root, "downloads"),
     lockPath: path.join(root, "locks", "browser.lock"),
@@ -321,6 +322,7 @@ test("native browser login survives window close and Quit, and existing chats re
     const observe = async (label, directory, page) => {
       const cookies = page ? await page.context().cookies(origin) : [];
       console.log('SYNTHETIC_AUTH_STAGE', label, JSON.stringify({
+        pathLengths: ['Default/Network/Cookies','Default/Secure Preferences'].map(name => path.join(directory, name).length),
         preferences: preference(directory, 'Preferences'),
         securePreferences: preference(directory, 'Secure Preferences'),
         db: page ? null : storage(directory),
@@ -338,8 +340,11 @@ test("native browser login survives window close and Quit, and existing chats re
     });
     await observe('AFTER_FIRST_CLOSE', fixture.profileDirectory);
     assert.equal(await run(owners[0], false, async page => {
-      await observe('AFTER_SECOND_LAUNCH',
-        browserExecutionDirectory(fixture.profileDirectory, { TRELIO_SKILL_RUNTIME_SESSION_ID: owners[0] }), page);
+      const { createHash } = await import('node:crypto');
+      const hash = createHash('sha256').update(fixture.profileDirectory).digest('hex');
+      const owner = browserExecutionOwner({ TRELIO_SKILL_RUNTIME_SESSION_ID: owners[0] });
+      const fork = path.join(root, 'parallel-profiles', hash, 'sessions', owner, 'profile');
+      await observe('AFTER_SECOND_LAUNCH', fork, page);
       return read(page);
     }), true);
     await run(owners[0], false, page => read(page, "/logout"));
