@@ -280,10 +280,11 @@ test('ordered items accept a closed signed route and return only bounded IDs', (
       .map(change => ({ orderedItems: { ...policy, ...change } }))]) {
     assert.throws(() => normalizeVisualReferenceRoutes([{ ...route, ...change }], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   }
-  const numbered = { ...policy, number: { tag: 'text', className: 'position' }, indexSeparator: '-', orderByNumber: true };
-  assert.deepEqual(normalizeVisualReferenceRoutes([{ ...route, orderedItems: numbered }], [origin], 'text')[0].orderedItems, numbered);
-  for (const invalid of [{ ...numbered, orderByNumber: false }, { ...policy, orderByNumber: true },
-    { ...policy, number: numbered.number, orderByNumber: true }]) {
+  const numbered = { ...policy, number: { className: 'position' }, orderByNumber: true };
+  for (const orderedItems of [numbered, { ...numbered, indexSeparator: '-' }]) {
+    assert.deepEqual(normalizeVisualReferenceRoutes([{ ...route, orderedItems }], [origin], 'text')[0].orderedItems, orderedItems);
+  }
+  for (const invalid of [{ ...numbered, orderByNumber: false }, { ...policy, orderByNumber: true }]) {
     assert.throws(() => normalizeVisualReferenceRoutes([{ ...route, orderedItems: invalid }], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   }
   const args = { readOrderedItems: true, offset: 120 };
@@ -766,8 +767,8 @@ test('native public list follows committed redirects and preserves result order 
   assert.deepEqual(outsideList.linkedItems, { state: 'unavailable', items: [] });
 });
 
-// The eleven navigations can need ten intervals of shared browser pacing.
-const orderedItemsPacingBudgetMs = 10 * 15_000;
+// The thirteen navigations can need twelve intervals of shared browser pacing.
+const orderedItemsPacingBudgetMs = 12 * 15_000;
 test('native ordered items read HTML and SVG lists through the same signed shape', {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 60_000 + orderedItemsPacingBudgetMs,
 }, async t => {
@@ -778,6 +779,7 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   const htmlPath = '/document/d/document_1234/edit';
   const htmlIdPrefix = 'chapter-container-t.';
   const svgPath = '/gallery/d/collection_1234/view';
+  const plainSvgPath = '/portfolio/d/collection_1234/view';
   const htmlIds = Array.from({ length: 121 }, (_, index) => `chapter-${index + 1}`);
   const svgIds = ['tamarind', 'rambutan'];
   let browser, server;
@@ -823,14 +825,16 @@ test('native ordered items read HTML and SVG lists through the same signed shape
         ${withCredential ? '<label>Access code <input autocomplete="one-time-code" value="PRIVATE_CODE"></label>' : ''}`);
     }
     const fixture = url.searchParams.get('fixture');
-    // Draw the second tile first in the DOM. Its visible number and encoded
-    // index still identify position two, even when it is the first mounted.
+    const indexedIds = url.pathname === svgPath;
+    // Mount the second tile first. Only the gallery also encodes a position
+    // in the ID. Both layouts display the same independent visible numbers.
     return response.end(`<!doctype html><title>PRIVATE_SVG_TITLE</title><main id="previews">
       <svg class="rail" width="260" height="155">
-        ${[1, 0].map(index => `<g class="preview" transform="translate(0 ${index * 70})">
+        ${[1, 0].map(index => `<g class="preview" transform="translate(0 ${index * 70})"
+          ${fixture === 'missing-first' && index === 0 ? 'style="display:none"' : ''}>
           <text y="15" class="position ${index === 1 ? 'current' : ''}">${fixture === 'duplicate-ordinal' ? 1 : index + 1}</text>
           <g><svg x="24" y="1" width="180" height="65">
-            <g><g id="view-${fixture === 'wrong-index' ? 1 - index : index}-${svgIds[index]}"><rect width="100" height="50"/>
+            <g><g id="view-${indexedIds ? (fixture === 'wrong-index' ? 1 - index : index) + '-' : ''}${svgIds[index]}"><rect width="100" height="50"/>
               <g id="view-${index}-object-unrelated"><text y="22">PRIVATE_SVG_OBJECT</text></g>
             </g></g>
           </svg></g></g>`).join('')}
@@ -838,6 +842,11 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const origin = `https://127.0.0.1:${server.address().port}`;
+  const numberedItems = {
+    root: [{ id: 'previews' }, { tag: 'svg', className: 'rail' }], item: { tag: 'g', className: 'preview' },
+    idPrefix: 'view-', idPath: [{ tag: 'g' }, { tag: 'svg' }, { tag: 'g' }, { tag: 'g' }],
+    number: { tag: 'text', className: 'position' }, selectedClass: 'current', orderByNumber: true,
+  };
   const resources = [
     { origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab',
       orderedItems: { root: [{ tag: 'div', className: 'topLevelChapterContainerChaptered', role: 'tree' }],
@@ -845,9 +854,8 @@ test('native ordered items read HTML and SVG lists through the same signed shape
         selectionPath: [{ tag: 'div', className: 'chapter-item' }, { role: 'treeitem', className: 'chapter-item-label-and-buttons-container' }],
         requireExpanded: { className: 'chapterItemArrowContainer' } } },
     { origin, prefix: '/gallery/d/', suffix: '/view', selector: 'slide',
-      orderedItems: { root: [{ id: 'previews' }, { tag: 'svg', className: 'rail' }], item: { tag: 'g', className: 'preview' },
-        idPrefix: 'view-', indexSeparator: '-', idPath: [{ tag: 'g' }, { tag: 'svg' }, { tag: 'g' }, { tag: 'g' }],
-        number: { tag: 'text', className: 'position' }, selectedClass: 'current', orderByNumber: true } },
+      orderedItems: { ...numberedItems, indexSeparator: '-' } },
+    { origin, prefix: '/portfolio/d/', suffix: '/view', selector: 'slide', orderedItems: numberedItems },
   ];
   browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
@@ -908,6 +916,18 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   }
   await navigate(svgPath + '#slide=id.tamarind');
   assert.equal((await read(0)).reason, 'stale_frame');
+
+  const plainSvgAddress = plainSvgPath + '#slide=id.rambutan';
+  await navigate(plainSvgAddress);
+  const plainSvg = await read(0);
+  assert.equal(plainSvg.state, 'ready', plainSvg.reason);
+  assert.equal(plainSvg.documentReference, origin + plainSvgAddress);
+  assert.deepEqual(plainSvg.orderedItems, svg.orderedItems);
+  await navigate(plainSvgPath + '?fixture=missing-first#slide=id.rambutan');
+  const incompleteSvg = await read(0);
+  assert.equal(incompleteSvg.orderedItems, null);
+  assert.equal(incompleteSvg.scanLimited, true);
+
   await navigate(htmlAddress + '&fixture=credential');
   const credential = await read(0);
   assert.equal(credential.reason, 'manual_control_active');

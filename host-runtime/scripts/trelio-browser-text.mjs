@@ -76,7 +76,7 @@ function normalizeOrderedItemsPolicy(value) {
     || typeof value.idPrefix !== 'string' || !/^[A-Za-z0-9_.-]{1,48}$/u.test(value.idPrefix)
     || optional.includes('selectedClass') && (!token(value.selectedClass) || optional.includes('selectionPath'))
     || optional.includes('indexSeparator') && (!optional.includes('number') || !['-', '_'].includes(value.indexSeparator))
-    || optional.includes('orderByNumber') && (value.orderByNumber !== true || !optional.includes('indexSeparator'))) {
+    || optional.includes('orderByNumber') && (value.orderByNumber !== true || !optional.includes('number'))) {
     throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   }
   return { root: markers(value.root, 3), item: marker(value.item), idPrefix: value.idPrefix,
@@ -516,15 +516,16 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const number = numberPath && soleVisible(item, numberPath);
       const ordinal = number ? visibleControlText(number) : '';
       if (policy.orderByNumber) {
-        // A virtualized list can append rendered windows in a different DOM
-        // order. Admit each visible ordinal only once and verify it against
-        // the independently encoded index of this item's own target ID.
+        // A virtualized list can mount windows out of order. Use the signed
+        // visible number as the position and reject duplicates before
+        // resolving the item's ID, which can be independent of position.
         if (!/^[1-9]\d{0,3}$/u.test(ordinal)) return null;
         index = Number(ordinal) - 1;
         if (index >= items.length || ids[index] !== undefined) return null;
-      }
-      if (numberPath && ordinal !== String(index + 1)) return null;
+      } else if (numberPath && ordinal !== String(index + 1)) return null;
       const node = idPath ? soleVisible(item, idPath) : item;
+      // Some signed layouts encode the position in their ID prefix. Apply
+      // that projection only when the provider declares this ID format.
       const prefix = policy.idPrefix + (policy.indexSeparator === undefined ? '' : index + policy.indexSeparator);
       const id = node?.id?.startsWith(prefix) ? node.id.slice(prefix.length) : '';
       if (!/^[A-Za-z0-9_-]{1,120}$/u.test(id) || containsPrivateValue(id) || checked.has(id)) return null;
