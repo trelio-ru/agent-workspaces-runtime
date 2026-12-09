@@ -68,15 +68,20 @@ function normalizeOrderedItemsPolicy(value) {
     if (!Array.isArray(items) || items.length < 1 || items.length > max) throw Error('VISUAL_REFERENCE_POLICY_INVALID');
     return Array.from(items, marker);
   };
-  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass'].filter(key => Object.hasOwn(value ?? {}, key));
+  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass', 'selectionPath', 'requireExpanded']
+    .filter(key => Object.hasOwn(value ?? {}, key));
+  // The prefix is removed with a literal comparison, outside any CSS
+  // selector. A dot belongs to the prefix only, never the projected ID.
   if (!exact(value, ['root', 'item', 'idPrefix', ...optional])
-    || typeof value.idPrefix !== 'string' || !/^[A-Za-z0-9_-]{1,48}$/u.test(value.idPrefix)
-    || optional.includes('selectedClass') && !token(value.selectedClass)
+    || typeof value.idPrefix !== 'string' || !/^[A-Za-z0-9_.-]{1,48}$/u.test(value.idPrefix)
+    || optional.includes('selectedClass') && (!token(value.selectedClass) || optional.includes('selectionPath'))
     || optional.includes('indexSeparator') && (!optional.includes('number') || !['-', '_'].includes(value.indexSeparator))) {
     throw Error('VISUAL_REFERENCE_POLICY_INVALID');
   }
   return { root: markers(value.root, 3), item: marker(value.item), idPrefix: value.idPrefix,
     ...(optional.includes('idPath') ? { idPath: markers(value.idPath, 4) } : {}),
+    ...(optional.includes('selectionPath') ? { selectionPath: markers(value.selectionPath, 4) } : {}),
+    ...(optional.includes('requireExpanded') ? { requireExpanded: marker(value.requireExpanded) } : {}),
     ...(optional.includes('number') ? { number: marker(value.number) } : {}),
     ...(optional.includes('indexSeparator') ? { indexSeparator: value.indexSeparator } : {}),
     ...(optional.includes('selectedClass') ? { selectedClass: value.selectedClass } : {}) };
@@ -215,11 +220,12 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
   const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
   const compact = value => value.replace(/\s+/gu, '');
-  const hidden = (element, transparentNativeControl = false) => {
+  const hidden = (element, transparentNativeControl = false, allowVisibilityOverride = false) => {
     for (let node = element; node; node = node.parentElement) {
       if (node.hidden || node.inert || node.getAttribute('aria-hidden') === 'true') return true;
       const style = getComputedStyle(node);
-      if (style.display === 'none' || style.visibility !== 'visible'
+      const invisible = style.visibility !== 'visible' && (!allowVisibilityOverride || node === element);
+      if (style.display === 'none' || invisible
         || Number(style.opacity) === 0 && !(transparentNativeControl && node === element)) return true;
     }
     return !element.getClientRects().length;
@@ -462,16 +468,30 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // owns the current top frame. Compose CSS only from those exact literals.
     const selector = ({ tag = '', id, className, role }) => tag + (id ? `[id="${id}"]` : '')
       + (className ? `[class~="${className}"]` : '') + (role ? `[role="${role}"]` : '');
-    const visible = element => !hidden(element) && !privateText(element);
+    // A visible tree can override inherited CSS visibility. Its signed
+    // selection path still requires every marker to be rendered, and a
+    // hidden, inert, non-rendered or transparent ancestor still hides it.
+    const itemHidden = element => hidden(element, false, policy.selectionPath !== undefined);
+    const visible = element => !itemHidden(element) && !privateText(element);
     const candidates = document.querySelectorAll(policy.root.map(selector).join(' '));
     if (candidates.length > 1200) return null;
     const roots = [...candidates].filter(visible);
     if (roots.length !== 1) return null;
 
-    const items = roots[0].querySelectorAll(selector(policy.item));
+    const root = roots[0];
+    if (policy.requireExpanded) {
+      const toggles = root.querySelectorAll(selector(policy.requireExpanded));
+      // A collapsed branch can hide descendants or remove them from the DOM.
+      // A visible toggle must explicitly confirm expansion before giving an order.
+      if (toggles.length > 1200 || [...toggles].some(node => !itemHidden(node)
+        && (privateText(node) || node.getAttribute('aria-expanded') !== 'true'))) return null;
+    }
+    const items = root.querySelectorAll(selector(policy.item));
     if (items.length > 1200) return null;
-    const idPath = policy.idPath && ':scope > ' + policy.idPath.map(selector).join(' > ') + '[id]';
-    const numberPath = policy.number && ':scope > ' + selector(policy.number);
+    const childPath = markers => ':scope > ' + markers.map(selector).join(' > ');
+    const idPath = policy.idPath && childPath(policy.idPath) + '[id]';
+    const selectionPath = policy.selectionPath && childPath(policy.selectionPath);
+    const numberPath = policy.number && childPath([policy.number]);
     const ids = [], checked = new Set();
     let selectedId;
     const soleVisible = (node, path) => {
@@ -481,7 +501,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       return children.length === 1 ? children[0] : null;
     };
     for (const item of items) {
-      if (hidden(item)) continue;
+      if (itemHidden(item)) continue;
       if (privateText(item)) return null;
       const index = ids.length;
       const number = numberPath && soleVisible(item, numberPath);
@@ -492,7 +512,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (!/^[A-Za-z0-9_-]{1,120}$/u.test(id) || containsPrivateValue(id) || checked.has(id)) return null;
       checked.add(id);
       ids.push(id);
-      if (policy.selectedClass ? (number || item).classList.contains(policy.selectedClass) : item.getAttribute('aria-selected') === 'true') {
+      // The list wrapper can carry the ID while a direct descendant owns
+      // selection. Never inherit selection from a nested item's own control.
+      const selection = selectionPath ? soleVisible(item, selectionPath) : item;
+      if (!selection) return null;
+      if (policy.selectedClass ? (number || item).classList.contains(policy.selectedClass) : selection.getAttribute('aria-selected') === 'true') {
         if (selectedId !== undefined) return null;
         selectedId = id;
       }

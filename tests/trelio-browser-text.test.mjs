@@ -139,10 +139,20 @@ test('ordered items accept a closed signed route and return only bounded IDs', (
   const policy = { root: [{ id: 'sections' }], item: { tag: 'section', role: 'tab' }, idPrefix: 'section-' };
   const route = { origin, prefix: '/library/d/', suffix: '/view', selector: 'tab', orderedItems: policy };
   assert.deepEqual(normalizeVisualReferenceRoutes([route], [origin], 'text'), [route]);
+  const dotted = { ...route, orderedItems: { ...policy, idPrefix: 'chapter-container-t.' } };
+  assert.deepEqual(normalizeVisualReferenceRoutes([dotted], [origin], 'text'), [dotted]);
+  const tree = { ...dotted, orderedItems: { ...dotted.orderedItems,
+    selectionPath: [{ className: 'label' }, { role: 'treeitem' }], requireExpanded: { className: 'expand' } } };
+  assert.deepEqual(normalizeVisualReferenceRoutes([tree], [origin], 'text'), [tree]);
+  assert.throws(() => normalizeVisualReferenceRoutes([{ ...tree, orderedItems: { ...tree.orderedItems, selectedClass: 'selected' } }],
+    [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   for (const change of [{ selector: 'none' }, { origin: 'https://foreign.example' }, { orderedItems: undefined },
     ...[{ root: [{ id: 'sections] *' }] }, { item: { selector: 'section' } }, { item: { role: 'tab, input' } },
       { idPath: [{ attribute: 'value' }] }, { idPath: Array(5).fill({ tag: 'g' }) },
-      { indexSeparator: '-' }, { selectedClass: 'selected current' }].map(change => ({ orderedItems: { ...policy, ...change } }))]) {
+      { indexSeparator: '-' }, { selectedClass: 'selected current' }, { root: [{ id: 'sections.tab' }] },
+      { idPrefix: 'chapter-".]' }, { idPrefix: 'x'.repeat(48) + '.' }, { selectionPath: [{ selector: '.target' }] },
+      { selectionPath: Array(5).fill({ tag: 'div' }) }, { requireExpanded: { attribute: 'aria-expanded' } }]
+      .map(change => ({ orderedItems: { ...policy, ...change } }))]) {
     assert.throws(() => normalizeVisualReferenceRoutes([{ ...route, ...change }], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   }
   const args = { readOrderedItems: true, offset: 120 };
@@ -625,27 +635,60 @@ test('native public list follows committed redirects and preserves result order 
   assert.deepEqual(outsideList.linkedItems, { state: 'unavailable', items: [] });
 });
 
+// The nine navigations can need eight full intervals of the shared browser pacing.
+const orderedItemsPacingBudgetMs = 8 * 15_000;
 test('native ordered items read HTML and SVG lists through the same signed shape', {
-  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 100_000,
+  skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 60_000 + orderedItemsPacingBudgetMs,
 }, async t => {
   const { ExtensionVisualBrowser } = await import('../host-runtime/scripts/trelio-visual-extension-browser.mjs');
   const { loadVisualDependencies } = await import('../host-runtime/scripts/trelio-visual-bootstrap.mjs');
   const { createVisualOriginPolicy } = await import('../host-runtime/scripts/trelio-visual-browser.mjs');
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'ordered-items-')));
-  const htmlPath = '/library/d/document_1234/view';
+  const htmlPath = '/document/d/document_1234/edit';
+  const htmlIdPrefix = 'chapter-container-t.';
   const svgPath = '/gallery/d/collection_1234/view';
   const htmlIds = Array.from({ length: 121 }, (_, index) => `chapter-${index + 1}`);
   const svgIds = ['tamarind', 'rambutan'];
-  const server = http.createServer((request, response) => {
-    const url = new URL(request.url, 'http://127.0.0.1');
+  let browser, server;
+  t.after(async () => {
+    await browser?.close().catch(() => browser.abort());
+    if (server?.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+    }
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const keyFile = path.join(directory, 'leaf.key'), certFile = path.join(directory, 'leaf.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', windowsHide: true, timeout: 30_000 });
+  const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+  const testTlsSpki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+  server = https.createServer({ key, cert }, (request, response) => {
+    const url = new URL(request.url, 'https://127.0.0.1');
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     if (url.pathname === htmlPath) {
       const withCredential = url.searchParams.get('fixture') === 'credential';
-      const duplicate = url.searchParams.get('fixture') === 'duplicate';
-      return response.end(`<!doctype html><title>PRIVATE_HTML_TITLE</title><ul id="shelf" role="tablist">
-        <li class="chapter" hidden role="tab" id="entry-hidden" aria-selected="true">PRIVATE_HIDDEN_MARKER</li>
-        ${htmlIds.map((id, index) => `<li class="chapter" role="tab" id="entry-${duplicate && index === 1 ? htmlIds[0] : id}"
-          aria-selected="${index === 120}">PRIVATE_SECTION_TEXT</li>`).join('')}</ul>
+      const scenario = url.searchParams.get('fixture');
+      const collapsed = scenario === 'collapsed';
+      const chapter = (id, index, children = '') => {
+        const suffix = index !== 1 ? id : scenario === 'duplicate' ? htmlIds[0] : scenario === 'dotted-suffix' ? id + '.invalid' : id;
+        const toggle = !children ? '' : `<button class="chapterItemArrowContainer"
+          ${scenario === 'unknown-expansion' && index === 0 ? '' : `aria-expanded="${!(collapsed && index === 0)}"`}>PRIVATE_TOGGLE</button>`;
+        return `<div class="chapter-container" id="${htmlIdPrefix}${suffix}"><div class="chapter-item">${toggle}
+          <div class="chapter-item-label-and-buttons-container" role="treeitem" aria-selected="${index === 120}">PRIVATE_SECTION_TEXT</div>
+          </div>${children}</div>`;
+      };
+      const nested = `<div ${collapsed ? 'hidden' : ''}>${chapter(htmlIds[1], 1)}</div>`;
+      // Each excluded candidate also claims selection. Accepting any one of
+      // these genuinely hidden descendants would invalidate the whole order.
+      const hidden = ['hidden', 'inert', 'aria-hidden="true"', 'style="display:none"',
+        'style="opacity:0"', 'style="visibility:hidden"'].map((attribute, index) =>
+        `<div ${attribute}>${chapter('hidden-' + index, 120)}</div>`).join('');
+      return response.end(`<!doctype html><title>PRIVATE_HTML_TITLE</title>
+        <div style="visibility:hidden"><div class="topLevelChapterContainerChaptered" role="tree" style="visibility:visible">
+        ${chapter(htmlIds[0], 0, nested)}${hidden}
+        ${htmlIds.slice(2, -2).map((id, index) => chapter(id, index + 2)).join('')}
+        ${chapter(htmlIds[119], 119, chapter(htmlIds[120], 120))}</div></div>
         ${withCredential ? '<label>Access code <input autocomplete="one-time-code" value="PRIVATE_CODE"></label>' : ''}`);
     }
     return response.end(`<!doctype html><title>PRIVATE_SVG_TITLE</title><main id="previews">
@@ -659,20 +702,14 @@ test('native ordered items read HTML and SVG lists through the same signed shape
           </svg></g></g>`).join('')}
       </svg></main>`);
   });
-  let browser;
-  t.after(async () => {
-    await browser?.close().catch(() => browser.abort());
-    if (server.listening) {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-    }
-    await fs.rm(directory, { recursive: true, force: true });
-  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const origin = `http://127.0.0.1:${server.address().port}`;
+  const origin = `https://127.0.0.1:${server.address().port}`;
   const resources = [
-    { origin, prefix: '/library/d/', suffix: '/view', selector: 'tab',
-      orderedItems: { root: [{ id: 'shelf' }], item: { tag: 'li', className: 'chapter', role: 'tab' }, idPrefix: 'entry-' } },
+    { origin, prefix: '/document/d/', suffix: '/edit', selector: 'tab',
+      orderedItems: { root: [{ tag: 'div', className: 'topLevelChapterContainerChaptered', role: 'tree' }],
+        item: { tag: 'div', className: 'chapter-container' }, idPrefix: htmlIdPrefix,
+        selectionPath: [{ tag: 'div', className: 'chapter-item' }, { role: 'treeitem', className: 'chapter-item-label-and-buttons-container' }],
+        requireExpanded: { className: 'chapterItemArrowContainer' } } },
     { origin, prefix: '/gallery/d/', suffix: '/view', selector: 'slide',
       orderedItems: { root: [{ id: 'previews' }, { tag: 'svg', className: 'rail' }], item: { tag: 'g', className: 'preview' },
         idPrefix: 'view-', indexSeparator: '-', idPath: [{ tag: 'g' }, { tag: 'svg' }, { tag: 'g' }, { tag: 'g' }],
@@ -681,8 +718,8 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
     origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), externalNavigation: true,
-    observationMode: 'text', semanticControls: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 85_000 },
-    referenceRoutes: resources });
+    observationMode: 'text', semanticControls: true, testTlsSpki, presentation: 'hidden',
+    lease: { deadlineAt: Date.now() + 45_000 + orderedItemsPacingBudgetMs }, referenceRoutes: resources });
   const navigate = async relative => {
     const result = await browser.call('navigate', { url: origin + relative });
     assert.equal(result.state, 'ready', result.reason);
@@ -692,6 +729,7 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   const digest = ids => createHash('sha256').update(JSON.stringify(ids)).digest('hex');
   const htmlAddress = htmlPath + '?tab=t.chapter-121';
   const ordinary = await navigate(htmlAddress + '&tracking=PRIVATE_TRAIL');
+  assert.doesNotMatch(ordinary.text, /PRIVATE_SECTION_TEXT|PRIVATE_TOGGLE/u);
   const first = await read(0);
   assert.equal(first.state, 'ready', first.reason);
   assert.deepEqual(first.orderedItems, { offset: 0, total: 121, ids: htmlIds.slice(0, 120),
@@ -702,7 +740,7 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   assert.equal(last.nextOffset, null);
   assert.equal(last.documentReference, origin + htmlAddress);
   assert.deepEqual(last.controls, []);
-  assert.doesNotMatch(JSON.stringify(last), /PRIVATE_|shelf|entry-/u);
+  assert.doesNotMatch(JSON.stringify(last), /PRIVATE_|topLevelChapterContainer|chapter-container/u);
   for (const { frameId } of [ordinary, first, last]) {
     assert.equal((await browser.call('click', { frameId, x: 25, y: 25 })).reason, 'stale_frame');
   }
@@ -710,6 +748,16 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   const duplicate = await read(0);
   assert.equal(duplicate.orderedItems, null);
   assert.equal(duplicate.scanLimited, true);
+  for (const fixture of ['dotted-suffix', 'collapsed', 'unknown-expansion']) {
+    await navigate(htmlAddress + '&fixture=' + fixture);
+    const incomplete = await read(0);
+    assert.equal(incomplete.orderedItems, null, fixture);
+    assert.equal(incomplete.scanLimited, true);
+  }
+  await navigate(htmlPath + '?tab=t.chapter-1');
+  const wrongTab = await read(0);
+  assert.equal(wrongTab.reason, 'stale_frame');
+  assert.equal(wrongTab.orderedItems, undefined);
 
   const svgAddress = svgPath + '#slide=id.rambutan';
   await navigate(svgAddress);
