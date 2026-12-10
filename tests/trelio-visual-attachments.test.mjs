@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { crc32 } from 'node:zlib';
-import { normalizeVisualAttachmentFilePolicy, visualAttachmentFormat, visualAudioFormat, MAX_ATTACHMENT_BYTES } from '../host-runtime/scripts/trelio-visual-browser.mjs';
+import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, visualAttachmentFormat, visualAudioFormat, MAX_ATTACHMENT_BYTES } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { saveVisualAttachment, freezeVisualUploads } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { validateVisualCommandResult, validateVisualResult, parseVisualSkillOutput, visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { validVisualArguments, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
@@ -85,10 +85,11 @@ test('file-only destinations and diagnostic stages have a closed signed contract
   assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins }, true), { origins: [...origins].sort() });
   const preparation = { sourceOrigin: 'https://app.example', origin: 'https://files.example', path: '/prepare' };
   const browserOrigins = [preparation.sourceOrigin, preparation.origin];
-  assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins, preparation }, true, browserOrigins),
+  const browserPolicy = createVisualOriginPolicy({ origins: browserOrigins });
+  assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins, preparation }, true, browserOrigins, browserPolicy),
     { origins: [...origins].sort(), preparation });
   for (const change of [{ sourceOrigin: 'https://foreign.example' }, { origin: 'https://foreign.example' }, { path: '/prepare?extra=1' }]) {
-    assert.throws(() => normalizeVisualAttachmentFilePolicy({ origins, preparation: { ...preparation, ...change } }, true, browserOrigins),
+    assert.throws(() => normalizeVisualAttachmentFilePolicy({ origins, preparation: { ...preparation, ...change } }, true, browserOrigins, browserPolicy),
       { code: 'invalid_input' });
   }
   assert.throws(() => normalizeVisualAttachmentFilePolicy({ origins }, false), { code: 'invalid_input' });
@@ -116,6 +117,20 @@ test('file-only destinations and diagnostic stages have a closed signed contract
     assert.throws(() => visualStatus('error', 'navigation_blocked', {
       attachmentDiagnostic: { ...attachmentDiagnostic, ...patch },
     }), { code: 'VISUAL_RESULT_INVALID' });
+  }
+});
+
+test('a preparation child uses navigation permission without becoming a cookie origin', () => {
+  const preparation = { sourceOrigin: 'https://app.example', origin: 'https://files.example', path: '/prepare' };
+  const origins = [preparation.sourceOrigin];
+  const policy = createVisualOriginPolicy({ origins, externalNavigation: true });
+  assert.deepEqual(normalizeVisualAttachmentFilePolicy({ origins: [], preparation }, true, origins, policy),
+    { origins: [], preparation });
+  assert.equal(policy.allowsCookie('files.example'), false);
+
+  for (const origin of ['http://files.example', 'https://user@files.example', 'https://files.example/another-path']) {
+    assert.throws(() => normalizeVisualAttachmentFilePolicy({ origins: [], preparation: { ...preparation, origin } },
+      true, origins, policy), { code: 'invalid_input' });
   }
 });
 

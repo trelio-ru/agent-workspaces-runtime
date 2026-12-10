@@ -290,7 +290,7 @@ export function visualAttachmentFormat(bytes, mimeType) {
 }
 
 // File-only origins never join navigation, content script or credential scope.
-export function normalizeVisualAttachmentFilePolicy(value, attachmentDownloads, browserOrigins = []) {
+export function normalizeVisualAttachmentFilePolicy(value, attachmentDownloads, browserOrigins = [], browserPolicy) {
   if (value === null) return null;
   if (!attachmentDownloads || !value || typeof value !== 'object' || Array.isArray(value)
     || !Object.hasOwn(value, 'origins') || Object.keys(value).some(key => !['origins', 'preparation'].includes(key))
@@ -299,12 +299,22 @@ export function normalizeVisualAttachmentFilePolicy(value, attachmentDownloads, 
     || value.origins.some(origin => typeof origin !== 'string' || origin.length > 261
       || !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/u.test(origin))) throw fault('invalid_input');
   const { preparation } = value;
-  if (Object.hasOwn(value, 'preparation') && (!preparation || Object.keys(preparation).sort().join() !== 'origin,path,sourceOrigin'
-    || !browserOrigins.includes(preparation.sourceOrigin) || !browserOrigins.includes(preparation.origin)
-    || !validEmbeddedTextPath(preparation.path))) throw fault('invalid_input');
-  // The preparation can run while a file dialog sits over a collection.
-  // Bind it to the browser's signed source origin and exact child endpoint,
-  // independently of the pathname used for an individual file reference.
+  if (Object.hasOwn(value, 'preparation')) {
+    let target;
+    try { target = new URL(preparation?.origin); }
+    catch { throw fault('invalid_input'); }
+    if (!preparation || Object.keys(preparation).sort().join() !== 'origin,path,sourceOrigin'
+      || !browserOrigins.includes(preparation.sourceOrigin) || target.origin !== preparation.origin
+      || (target.protocol !== 'https:' && !browserOrigins.includes(target.origin))
+      || !browserPolicy?.allowsOrigin(target.origin) || !validEmbeddedTextPath(preparation.path)) {
+      throw fault('invalid_input');
+    }
+  }
+  // The file dialog may sit over a collection. Bind its preparation to the
+  // signed source origin and exact child endpoint under ordinary navigation
+  // permission. Listing that endpoint as a browser origin would also let its
+  // cookies enter the saved profile. The native worker checks the actual
+  // child GET against this declaration for the pending click.
   return { origins: [...value.origins].sort(), ...(preparation && {
     preparation: { sourceOrigin: preparation.sourceOrigin, origin: preparation.origin, path: preparation.path },
   }) };

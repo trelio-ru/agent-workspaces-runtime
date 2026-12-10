@@ -69,6 +69,9 @@ publication tooling также остаются вне этого публичн
   `temporaryMimeType` option. The skill names the expected format. The host
   checks the same document, native download and actual file type, and retains
   the private receipt only within the current Chromium launch.
+  Attachment preparation pins the signed source and the actual direct child
+  GET. Reuse normal navigation permission for that child without expanding
+  the saved cookie scope.
   Signed `pngThumbnail` fits a downloaded PNG inside a requested pixel edge.
   Use the isolated Chromium decoder only after the original click and MIME
   checks. A separate local receipt binds the source and retained image by

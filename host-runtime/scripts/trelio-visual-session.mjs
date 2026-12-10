@@ -667,9 +667,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   if (!['windowed', 'hidden'].includes(presentation)) return visualStatus('error', 'invalid_input');
   if (typeof externalNavigation !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean' || (operation === 'download-attachment' && !attachmentDownloads) || (operation === 'download-audio' && !audioDownloads) || (operation === 'upload-files' && !fileUploads)) return visualStatus('error', 'invalid_input');
   if (operation === 'upload-files-with-receipt' && (!fileUploads || standaloneScope)) return visualStatus('error', 'invalid_input');
+  let policy;
   try {
+    policy = createVisualOriginPolicy({ origins, domains, externalNavigation, allowLoopback: Boolean(fixture) });
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
-    attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins);
+    attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins, policy);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
   }
   catch { return visualStatus('error', 'invalid_input'); }
@@ -726,7 +728,6 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     || assistantBrowserSecrets && (binding.skillId !== 'assistant-browser' || !binding.executionOwner
     || presentation !== 'hidden' || requestedExternalNavigation !== true || authentication))
     return visualStatus('error', 'invalid_input');
-  const policy = createVisualOriginPolicy({ origins, domains, externalNavigation, allowLoopback: Boolean(fixture) });
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
   const authenticationFingerprint = visualAuthenticationPolicyFingerprint(authentication);
   if (typeof captureCopyLink !== 'boolean' || captureCopyLink && (standaloneScope || presentation !== 'hidden'
