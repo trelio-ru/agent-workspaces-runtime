@@ -3115,8 +3115,11 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
       const scheduled=input.retiredScheduled===undefined?null:validateAssistantScheduledLink(input.retiredScheduled,reconcile);
       if(reconcile&&(intake||retiredPass||reconcile.passId===input.passId))fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
       if(retiredPass&&(intake||input.previousRuntimeSessionId!==undefined))fail('ASSISTANT_TRANSPORT_INVALID_INPUT');
+      // The exact pass and signed session stay the same across Codex
+      // installations. The native observation can arrive over MCP or the
+      // legacy hook while existing devices are being moved.
       if(!object(input.observation) || input.observation.schemaVersion!==1 || input.observation.clientFamily!=='codex'
-        || input.observation.source!=='codex_hook' || input.observation.evidenceLevel!=='local_observed'
+        || !['codex_hook','codex_mcp'].includes(input.observation.source) || input.observation.evidenceLevel!=='local_observed'
         || !/^[a-z0-9._:+/-]{1,255}$/iu.test(input.observation.modelId??'')
         || ![null,'low','medium','high','xhigh','max','ultra'].includes(input.observation.effortLevel)
         || !Number.isFinite(Date.parse(input.observation.observedAt)) || !/^[A-Za-z0-9_-]{40,256}$/u.test(input.publicKeySpki??'')) fail('ASSISTANT_TRANSPORT_INVALID_INPUT');

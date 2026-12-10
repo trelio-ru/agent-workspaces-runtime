@@ -1385,8 +1385,8 @@ test('task-pass and observed-runtime transport retain exact bindings and project
       leaseExpiresAt:operation==='passRenew'?(expiredRenewal?expiredAt:renewedExpiry):firstExpiry,
       execution:{modelId:'gpt-6.1-sol',effortLevel:'high',revision:1},secret:'PRIVATE'};
     if(operation==='endRuntime')return {ended:true,secret:'PRIVATE'};
-    assert.equal(operation,'registerRuntime');
-    return {schemaVersion:1,passId:input.passId,runtimeSessionId:sessionId,conversation:{provider:'codex',conversationId:mismatch?randomUUID():threadId,
+    assert.ok(['registerRuntime','intakeRegister'].includes(operation));
+    return {schemaVersion:1,passId:input.passId??input.intakeId,runtimeSessionId:sessionId,conversation:{provider:'codex',conversationId:mismatch?randomUUID():threadId,
       openProtocol:'codex-thread-v1'},expiresAt:new Date(Date.now()+300000).toISOString(),observation:input.observation,runtimeRefreshSupported:true,secret:'PRIVATE'};
   }});
   const begin=await client.beginTaskPass({companyId,taskId,bindingId,bindingRevision:3,deliveryId,threadId});
@@ -1402,11 +1402,17 @@ test('task-pass and observed-runtime transport retain exact bindings and project
     ...renewed,state:'review_required',leaseExpiresAt:expiredAt});
   const request={...locator,clientSessionId:threadId,observation,publicKeySpki:'a'.repeat(59)};
   const registered=await client.registerRuntime(request);assert.equal(registered.runtimeSessionId,sessionId);
-  assert.ok(!JSON.stringify(registered).includes('PRIVATE'));mismatch=true;
+  assert.ok(!JSON.stringify(registered).includes('PRIVATE'));
+  const direct={...observation,source:'codex_mcp'},intakeId=randomUUID();
+  assert.equal((await client.registerRuntime({...request,observation:direct})).observation.source,'codex_mcp');
+  assert.equal((await client.registerIntakeRuntime({companyId,sourceId:randomUUID(),intakeId,clientSessionId:threadId,
+    observation:direct,publicKeySpki:request.publicKeySpki})).passId,intakeId);
+  mismatch=true;
   await assert.rejects(client.registerRuntime(request),/INVALID_RESPONSE/);
   await assert.rejects(client.registerRuntime({...request,observation:{...observation,source:'agent_request'}}),/INVALID_INPUT/);
   assert.deepEqual(await client.endRuntime({...locator,runtimeSessionId:sessionId}),{ended:true});
-  assert.deepEqual(operations,['passBegin','passRead','passRenew','passRenew','passRenew','registerRuntime','registerRuntime','endRuntime']);
+  assert.deepEqual(operations,['passBegin','passRead','passRenew','passRenew','passRenew','registerRuntime','registerRuntime','intakeRegister',
+    'registerRuntime','endRuntime']);
 });
 
 test('first-start hint belongs only to the exact new lease in a begin response',async()=>{

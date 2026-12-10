@@ -2775,6 +2775,8 @@ desktop MCP. Проверяй её доставку для обычного бр
   content modes; malformed text must not consume an irreversible send intent.
   Never replay unknown sends or borrow task ACK. Native
   incoming/original linked sender ID is separate from model command assessment.
+  Task and source-intake registrations both preserve the native observation
+  source (Codex MCP or the legacy hook during migration) through device transport.
   Original media and ready local ASR follow assistant-inbox: empty text never
   proves absent media; unknown starts never restart the decoder.
   Read-only delivery rechecks native admission after local I/O and again at
