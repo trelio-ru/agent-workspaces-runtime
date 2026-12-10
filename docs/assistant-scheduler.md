@@ -1799,9 +1799,14 @@ host code with that same static help. Only genuine common account error classes
 qualify; provider/HTTP lookalikes and arbitrary details remain private. No error
 retries a write/provider call or changes the native one-attempt receipt.
 
-This local interactive profile is unavailable while ANY task or source-intake
-pass is active. It does not change unattended task prefixes, source ACK/intake
-or owner-action admission. Device native endpoints read/prepare/begin/compatibility
+An unrelated task or source-intake pass does not block catalogue reads or
+owner-chat setup. The owner chat uses the existing account CAS and provider
+session locks without holding the scheduler's setup mutex. The native intent
+checks the observed conversation against task/intake bindings before prepare
+and dispatch, including retained and provisioned chats. Changing background
+polling still requires an idle device. Unattended task prefixes, source
+ACK/intake and owner-action admission stay separate.
+Device native endpoints read/prepare/begin/compatibility
 repeat BOTH memberships/project ACL, company MCP policy, enabled exact release,
 stored config/declaration and current managed recipient. No human OAuth fallback.
 Provider/Remote arguments stay in local memory, never native request/ledger/logs.

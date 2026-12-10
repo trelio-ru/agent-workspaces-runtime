@@ -155,8 +155,15 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
       {buildRuntimeSessionProof,withRuntimeStateLock},{assertRuntimeHookBudget,runtimeHookSignal}]=await Promise.all([
         import('./trelio-assistant-hook.mjs'),import('./trelio-runtime-attestation.mjs'),
         import('./trelio-runtime-session.mjs'),import('./trelio-hook-private-session.mjs')]);
-    if(await host.readActivePass())fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
     const threadId=event.session_id.toLowerCase(),slot={origin:identity.origin,kind:'local_runtime',id:threadId,deviceId:identity.deviceId};
+    const changesPolling=input?.operation==='set_background';
+    if(input){
+      // Only this observed automated chat is ineligible for ordinary setup.
+      // The server also checks provisioned and historical chat provenance at
+      // the intent boundary. A different live chat is free to use its skills.
+      const active=await host.readActivePass();
+      if(active&&(changesPolling||active.threadId===threadId))fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
+    }
     const config=host.configurationDirectory??(common??await import('./trelio-workspace.mjs')).resolveWorkspaceBridgeConfigDirectory();
     return (lock??withRuntimeStateLock)(path.join(config,'digital-assistants','runtime-locks',`local-${threadId}.json`),async()=>{
       assertRuntimeHookBudget();
@@ -185,10 +192,9 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
         ||observation.evidenceLevel!=='local_observed'||!observation.modelId)fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
       const state=await ensureObservedAssistantSession({record,slot,store,observation,now,
         binding:{schemaVersion:1,assistantId:identity.assistantId,deviceId:identity.deviceId,threadId,companyId,projectId:input.projectId},
-        register:fields=>withAssistantLocalSkillProfile({identity,host,store,client,common,companyId,signal:runtimeHookSignal(),configure:true},
+        register:fields=>withAssistantLocalSkillProfile({identity,host,store,client,common,companyId,signal:runtimeHookSignal(),configure:true,changesPolling},
           context=>context.requestJson('/runtime/register',{companyId,projectId:input.projectId,clientSessionId:threadId,...fields})),
         validateRegistered:value=>value.companyId===companyId&&value.projectId===input.projectId&&value.conversation?.conversationId===threadId});
-      if(await host.readActivePass())fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
       return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',updatedInput:{...supplied,
         runtimeSessionProof:buildRuntimeSessionProof({state,toolName:'use_assistant_skill',now:new Date(now())})}}};
     });
@@ -198,7 +204,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
    * opaque token is unusable by the human path, and the closed async profile is
    * tombstoned when the invocation ends. No profile/cache/secret import occurs.
    * Every native resolve/package/consent repeats the device/intent/ACL checks. */
-  const withAssistantLocalSkillProfile=async({identity,host,store,client,companyId,signal,configure=false,common},action)=>{
+  const withAssistantLocalSkillProfile=async({identity,host,store,client,companyId,signal,configure=false,changesPolling=false,common},action)=>{
     common??=await import('./trelio-workspace.mjs');
     const origin=new URL(identity.origin).origin;
     if(origin!==identity.origin||!identity.origin.startsWith('https:')||!UUID.test(identity.assistantId??'')||!UUID.test(identity.deviceId??''))fail();
@@ -211,7 +217,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
       signal.throwIfAborted();
       const current=await host.readIdentity();
       if(!current||['schemaVersion','origin','assistantId','deviceId'].some(key=>current[key]!==expected[key])
-        ||await host.readActivePass())fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
+        ||changesPolling&&await host.readActivePass())fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
       signal.throwIfAborted();
     };
     await assertCurrent();
@@ -361,7 +367,8 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
       if(companies.length!==1)return {state:companies.length?'company_selection_required':'company_unavailable',companies};
       companyId=companies[0].companyId;
     }
-    return withAssistantLocalSkillProfile({identity,host,store,client,companyId,signal,common,configure:name==='use_assistant_skill'},async context=>{
+    return withAssistantLocalSkillProfile({identity,host,store,client,companyId,signal,common,
+      configure:name==='use_assistant_skill',changesPolling:args.operation==='set_background'},async context=>{
       const {requestJson,hydrateSnapshot,common,token,origin,signal}=context;
       const detail=await hydrateSnapshot(await requestJson('/read',{companyId,projectId:args.projectId,
         ...(args.skillId?{skillId:args.skillId}:{}),offset:args.offset??0,limit:args.limit??25}));
@@ -3412,6 +3419,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   const localConnection=request.operation==='call'&&request.name===ASSISTANT_LOCAL_CONNECTION_TOOL.name;
   const localSkill=request.operation==='call'&&ASSISTANT_SKILL_TOOLS.some(tool=>tool.name===request.name);
   const localSkillArguments=localSkill?assistantLocalSkillArguments(request.name,request.arguments):null;
+  const changesPolling=localSkillArguments?.operation==='set_background';
   if(localConnection&&(!request.arguments||Object.getPrototypeOf(request.arguments)!==Object.prototype
     ||Object.keys(request.arguments).sort().join(',')!=='clientRequestId,companyId,skillId'
     ||request.arguments.companyId!==null&&!new RegExp(UUID,'u').test(request.arguments.companyId??'')
@@ -3432,7 +3440,11 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   if(request.operation==='call' && !sourceSetup && !localConnection && !localSkill && !encryptionSetup && !ASSISTANT_MCP_TOOLS.includes(request.name))fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
   const acceptedMaterial=request.operation==='call'&&assistantCompletesAcceptedMaterial(request.name,request.arguments);
   return context(async (client,host,store)=>{
-    if(request.operation==='call'){
+    // The local catalogue does not perform task actions. The ordinary skill
+    // endpoint verifies its signed conversation at prepare and before native
+    // effects. An unrelated retained task draft must not select its recovery
+    // tool set for those independent calls.
+    if(request.operation==='call'&&(!localSkill||changesPolling)){
       const draft=await readDraftRecovery(client.identity,host);
       if(draft?.retiredReconcile){
         const {assertAssistantReconcileTool}=await import('./trelio-assistant-hook.mjs');
@@ -3462,10 +3474,13 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       let result;
       if(localSkill){
         try{
-          if(await host.readActivePass())fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
+          if(changesPolling&&await host.readActivePass())fail('ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');
           const {runtimeHookSignal}=await import('./trelio-hook-private-session.mjs');
           const perform=()=>localSkillTool(request.name,localSkillArguments,{identity:client.identity,client,host,store,signal:runtimeHookSignal()});
-          const value=request.name==='use_assistant_skill'?await host.withSetupLock(perform):await perform();
+          // Keep the scheduler's setup mutex for changing the poller itself.
+          // Account setup uses the provider/session locks and account CAS, so
+          // a parked login form cannot hold the device-wide scheduling lock.
+          const value=changesPolling?await host.withSetupLock(perform):await perform();
           result=request.name==='use_assistant_skill'&&Array.isArray(value?.content)?value:
             {content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value};
         }catch(error){

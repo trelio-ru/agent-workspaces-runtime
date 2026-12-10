@@ -225,9 +225,10 @@ publication tooling также остаются вне этого публичн
 - Managed skill consent/setup and company Secret recipes reuse SAME owner/consent/grant engine, signed inspector, account catalogue and bounded protected input; no model argv/import/unattended login. Local setup/status resolve native company UUID/slug references; a sole company is selected in code, without browser/UUID questions. See the local-first scheduler contract.
   Ordinary owner chat uses the complete scoped catalogue and SAME published
   commands/account/forms via the taskless local profile; no assistant-specific
-  provider setup declaration. Active task/intake refuses that profile before
-  private I/O. Native device/owner/assignment/config/recipient and one-attempt
-  fences remain independent. Keep this adapter in the existing signed entry
+  provider setup declaration. Ordinary skill reads and setup coexist with
+  another chat's pass. The native intent rejects the observed task/intake
+  conversation itself. Only changing background polling needs device idle.
+  Keep the existing scope, recipient and one-attempt fences and signed entry
   within the frozen 100-file package bound; test the packaged chain.
   Ordinary account syntax/setup/selection refusals retain the common parser's
   static help through the request worker and facade. Only genuine host account

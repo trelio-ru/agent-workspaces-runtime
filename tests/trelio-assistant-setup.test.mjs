@@ -2577,7 +2577,7 @@ test('local connection is taskless, validates before private I/O and reuses the 
   assert.equal(contexts,before);
 });
 
-test('ordinary skill calls use current worker, preserve MCP visual blocks and refuse during task/intake',async()=>{
+test('the ordinary skill worker does not use another chat’s task recovery state or setup mutex',async()=>{
   const companyId=randomUUID(),request={operation:'call',name:'use_assistant_skill',arguments:{companyId,projectId:null,
     skillId:'avito',releaseId:randomUUID(),clientRequestId:randomUUID(),operation:'run',parameters:{arguments:['account','list']}}};
   let contexts=0,locks=0,calls=0,active=null;
@@ -2585,13 +2585,21 @@ test('ordinary skill calls use current worker, preserve MCP visual blocks and re
   const client={identity:{origin:'https://local-skills.test',assistantId:randomUUID(),deviceId:randomUUID()},
     readHealth:async()=>({code:'ready',revision:0,compatibility:{minimumPluginVersion:'3.2.3',minimumRuntimeVersion:null}}),reportHealth:async()=>{}};
   const dependencies={versions:()=>({pluginVersion:'3.2.3',hostRuntimeVersion:'3.29.0'}),
-    context:async(action,options)=>{contexts++;assert.equal(options.interactiveSourceSetup,true);return action(client,
+    context:async(action)=>{contexts++;return action(client,
       {readActivePass:async()=>active,withSetupLock:async action=>{locks++;return action();}},{});},
+    readDraftRecovery:async()=>assert.fail('an unrelated retained task draft does not own the ordinary skill tool set'),
     proxyFor:async()=>({callTool:()=>assert.fail('not a task/human proxy alias')}),
     localSkillTool:async(name,args)=>{calls++;assert.equal(name,request.name);assert.deepEqual(args,request.arguments);return result;}};
-  assert.deepEqual(await executeAssistantRuntimeRequest(request,dependencies),result);assert.equal(locks,1);
-  for(const kind of ['task','source_intake']){active={kind};assert.equal((await executeAssistantRuntimeRequest(request,dependencies)).structuredContent.code,'ASSISTANT_LOCAL_SETUP_TASK_ACTIVE');}
-  assert.equal(calls,1);const before=contexts;
+  assert.deepEqual(await executeAssistantRuntimeRequest(request,dependencies),result);
+  for(const kind of ['task','source_intake']){
+    active={kind};
+    assert.deepEqual(await executeAssistantRuntimeRequest(request,dependencies),result);
+    const inventory={operation:'call',name:'list_assistant_skills',arguments:{companyId,projectId:null,skillId:null,offset:0,limit:25}};
+    const listed=await executeAssistantRuntimeRequest(inventory,{...dependencies,
+      localSkillTool:async name=>{assert.equal(name,'list_assistant_skills');return {skills:[]};}});
+    assert.deepEqual(listed.structuredContent,{skills:[]});
+  }
+  assert.equal(locks,0);assert.equal(calls,3);const before=contexts;
   await assert.rejects(executeAssistantRuntimeRequest({...request,arguments:{...request.arguments,taskId:randomUUID()}},dependencies),/INVALID_INPUT/);
   assert.equal(contexts,before);
 });

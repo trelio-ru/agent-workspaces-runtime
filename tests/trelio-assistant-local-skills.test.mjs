@@ -184,7 +184,18 @@ test('ordinary published package works without an assistant setup declaration or
   assert.equal(catalogue.accounts.length,0);
   const created=await use(['account','create','--name','Synthetic account','--expected-revision',String(catalogue.revision)]);
   const accountId=created.structuredContent.accounts[0].id;
-  const requestId=randomUUID(),started=await use(['--local-account',accountId,'setup'],requestId);
+  const requestId=randomUUID();
+  // The actual signed package reaches its protected setup command while a
+  // different chat still holds an assistant pass on the same device.
+  active={kind:'task',threadId:randomUUID()};
+  let started;
+  try{
+    const detail=await executeAssistantLocalSkillTool('list_assistant_skills',
+      {companyId,projectId:null,skillId:selectedSkill,offset:0,limit:10},{identity,host,store,client,common});
+    assert.equal(detail.skill.currentReleaseId,releaseId);
+    started=await use(['--local-account',accountId,'setup'],requestId);
+    assert.equal(active.kind,'task');
+  }finally{active=null;}
   assert.equal(JSON.parse(started.content[0].text).state,'manual_input_required');
   const before=begins,repeated=await use(['--local-account',accountId,'setup'],requestId);
   assert.equal(repeated.replayAllowed,false);assert.equal(begins,before);
@@ -199,12 +210,18 @@ test('ordinary published package works without an assistant setup declaration or
   assert.equal(selected.structuredContent.accounts[0].default,true);
 });
 
-test('invalid arguments and active background/intake reject before private storage/provider I/O',async()=>{
+test('invalid arguments and the active automated chat reject before private storage/provider I/O',async()=>{
   const base={companyId,projectId:null,skillId:'avito',releaseId,clientRequestId:randomUUID(),operation:'run',parameters:{arguments:['status']}};
   for(const bad of [{...base,passId:randomUUID()},{...base,parameters:{arguments:[],token:'private'}},{...base,operation:'run',parameters:{arguments:['x\0y']}}])
     assert.throws(()=>assistantLocalSkillArguments('use_assistant_skill',bad),/INVALID_INPUT/);
-  const before=privateReads;active={kind:'source_intake'};
-  await assert.rejects(use(['status']),/TASK_ACTIVE/);assert.equal(privateReads,before);active=null;
+  const before=privateReads;
+  try{
+    for(const kind of ['task','source_intake']){
+      active={kind,threadId};
+      await assert.rejects(use(['status']),/TASK_ACTIVE/);
+      assert.equal(privateReads,before);
+    }
+  }finally{active=null;}
 });
 
 test('all supported existing accounts change polling through the same signed catalogue without a provider call or a second login',async()=>{
