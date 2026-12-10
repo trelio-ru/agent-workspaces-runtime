@@ -41,7 +41,7 @@ const secretBrowserPreflightFailure = 'SECRET_BROWSER_PREFLIGHT_FAILED';
  * would exceed the frozen 100-file package ceiling. The closure isolates its
  * pure argument/schema helpers from task/source parsers; execution still reuses
  * canonical catalogue, signature, account, process and protected-form engines. */
-export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLocalSkillArguments, executeAssistantLocalSkillTool, createAssistantLocalSkillHook, withAssistantLocalSkillProfile } = (() => {
+export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLocalSkillAdmission, assistantLocalSkillArguments, executeAssistantLocalSkillTool, createAssistantLocalSkillHook, withAssistantLocalSkillProfile } = (() => {
   const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
   const SKILL=/^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
   const PREFIX='/api/digital-assistants/runtime/source-skills/skills';
@@ -72,11 +72,13 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
   const ASSISTANT_SKILL_FAILURE_CODES=Object.freeze(['BROWSER_CONTROLLER_ARGUMENTS_INVALID','BROWSER_CONTROLLER_POLICY_INVALID',
     'BROWSER_CONTROLLER_BINDING_REQUIRED','BROWSER_CONTROLLER_SESSION_UNAVAILABLE','BROWSER_CONTROLLER_STORAGE_UNSAFE',
     'BROWSER_CONTROLLER_TRANSPORT_UNKNOWN','BROWSER_CONTROLLER_COMMAND_DENIED']);
-  const ASSISTANT_SKILL_TOOLS=Object.freeze([
-    {name:'list_assistant_skills',description:'Read the complete enabled Trelio company/project skill catalogue in this ordinary chat, without a task or Run. This is the skill inventory, unlike the three Telegram/email/MAX background-source setup tools. Use companyId:null for native company selection; paginate while hasMore. Set skillId for the exact published instructions/connection guidance before setup. Do this before searching for a separate plugin. No credentials or provider execution.',
+  // Declare admission next to the exact command. Discovery projects only the
+  // public schema. Being listed in the catalogue never grants admission.
+  const skillTools=[
+    {name:'list_assistant_skills',admission:'device',description:'Read the complete enabled Trelio company/project skill catalogue in this ordinary chat, without a task or Run. This is the skill inventory, unlike the three Telegram/email/MAX background-source setup tools. Use companyId:null for native company selection; paginate while hasMore. Set skillId for the exact published instructions/connection guidance before setup. Do this before searching for a separate plugin. No credentials or provider execution.',
       inputSchema:schema({companyId:nullableId,projectId:nullableId,skillId:{anyOf:[skill,{type:'null'}]},
         offset:{type:'integer',minimum:0,maximum:10000},limit:{type:'integer',minimum:1,maximum:50}}),annotations:{readOnlyHint:true,idempotentHint:true}},
-    {name:'use_assistant_skill',description:'Use or configure an enabled skill in this ordinary owner chat without a task or Run. Read its exact list_assistant_skills instructions first and pass skill.currentReleaseId as releaseId. Uses the SAME signed package, commands, account selector and protected forms as human users; no assistant-specific setup declaration is required. For run, parameters.arguments is the literal argv, including ordinary account list/create/--local-account. Human credentials stay in the protected form. set_background enables/disables automatic checking of one EXISTING bound Telegram/email/MAX account in this exact company/project only on the user’s direct command: pass its exact localAccountId, enabled, maxChatUrl:null for the whole account and userExplicitlyRequestedChange:true. It preserves login/session/checkpoints and grants no new owner-task intake. It saves desired configuration; executionVerified:false is not proof of successful polling. Remote operations retain SAME connect/doctor/call and exact write approval; doctor_remote accepts parameters.schemaToolName. Reuse clientRequestId after uncertainty; never replay an attempted command. Background task/intake tools retain independent restrictions.',
+    {name:'use_assistant_skill',admission:'owner_chat',description:'Use or configure an enabled skill in this ordinary owner chat without a task or Run. Read its exact list_assistant_skills instructions first and pass skill.currentReleaseId as releaseId. Uses the SAME signed package, commands, account selector and protected forms as human users; no assistant-specific setup declaration is required. For run, parameters.arguments is the literal argv, including ordinary account list/create/--local-account. Human credentials stay in the protected form. set_background enables/disables automatic checking of one EXISTING bound Telegram/email/MAX account in this exact company/project only on the user’s direct command: pass its exact localAccountId, enabled, maxChatUrl:null for the whole account and userExplicitlyRequestedChange:true. It preserves login/session/checkpoints and grants no new owner-task intake. It saves desired configuration; executionVerified:false is not proof of successful polling. Remote operations retain SAME connect/doctor/call and exact write approval; doctor_remote accepts parameters.schemaToolName. Reuse clientRequestId after uncertainty; never replay an attempted command. Background task/intake tools retain independent restrictions.',
       inputSchema:schema({companyId:nullableId,projectId:nullableId,skillId:skill,releaseId:nullableId,clientRequestId:{type:'string',pattern:UUID.source},
         operation:{type:'string',enum:['run','connect_remote','doctor_remote','call_remote','set_background']},
         parameters:{anyOf:[schema({arguments:{type:'array',minItems:1,maxItems:128,items:{type:'string',maxLength:16384}}}),
@@ -85,14 +87,16 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
           schema({localAccountId:{type:'string',pattern:UUID.source},enabled:{type:'boolean'},
             maxChatUrl:{anyOf:[{type:'string',pattern:'^https://web\\.max\\.ru/-?(0|[1-9][0-9]{0,18})$'},{type:'null'}]},
             userExplicitlyRequestedChange:{const:true}})]}}),annotations:{idempotentHint:false}},
-  ]);
+  ];
+  const assistantLocalSkillAdmission=name=>skillTools.find(tool=>tool.name===name)?.admission;
+  const ASSISTANT_SKILL_TOOLS=Object.freeze(skillTools.map(({admission,...schema})=>schema));
   const assistantLocalSkillArguments=(name,input)=>{
-    // The trusted PreToolUse hook adds the SAME v1 proof AFTER the model authors
-    // a call. It is intentionally absent from public tool schemas. Strict local
+    // Both trusted Codex routes add the SAME proof after the model authors
+    // a call. It is intentionally absent from public tool schemas. Local
     // framing precedes private I/O; native shared signature/nonce validation is
     // authoritative and never trusts model-supplied observation or scope flags.
     let runtimeSessionProof;
-    if(name==='use_assistant_skill'&&object(input)&&Object.hasOwn(input,'runtimeSessionProof')){
+    if(assistantLocalSkillAdmission(name)==='owner_chat'&&object(input)&&Object.hasOwn(input,'runtimeSessionProof')){
       ({runtimeSessionProof,...input}=input);
       if(!object(runtimeSessionProof)||Object.keys(runtimeSessionProof).sort().join(',')!=='issuedAt,nonce,runtimeSessionId,schemaVersion,signature'
         ||runtimeSessionProof.schemaVersion!==1||!UUID.test(runtimeSessionProof.runtimeSessionId??'')||!UUID.test(runtimeSessionProof.nonce??'')
@@ -140,13 +144,13 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
   /** Ordinary-chat observation reuses the SAME session/key/refresh/proof engine
    * as tasks, with its own device-bound slot in the EXISTING OS private store.
    * No fake task/pass, human journal, model-selected identity or new hook trust. */
-  const createAssistantLocalSkillHook=({identity,host,store,client,common,observe=null,observationSource='codex_hook',lock=null,now=Date.now})=>async event=>{
+  const createAssistantLocalSkillHook=({identity,host,store,client,common,observe=null,observationSource='codex_hook',lock=null,now=Date.now})=>async (event,toolName='use_assistant_skill')=>{
     if(!UUID.test(event?.session_id??''))fail('ASSISTANT_HOOK_SESSION_REQUIRED');
     let supplied,input;
     if(event.hook_event_name==='PreToolUse'){
       if(!object(event.tool_input))fail('ASSISTANT_SETUP_INVALID_INPUT');
       supplied={...event.tool_input};delete supplied.runtimeSessionProof;
-      input=assistantLocalSkillArguments('use_assistant_skill',supplied);
+      input=assistantLocalSkillArguments(toolName,supplied);
     }
     // Catalogue/ordinary request workers must not load the hook observer/key
     // lifecycle just to list two schemas or forward a closed failure frame.
@@ -196,7 +200,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
           context=>context.requestJson('/runtime/register',{companyId,projectId:input.projectId,clientSessionId:threadId,...fields})),
         validateRegistered:value=>value.companyId===companyId&&value.projectId===input.projectId&&value.conversation?.conversationId===threadId});
       return {hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'allow',updatedInput:{...supplied,
-        runtimeSessionProof:buildRuntimeSessionProof({state,toolName:'use_assistant_skill',now:new Date(now())})}}};
+        runtimeSessionProof:buildRuntimeSessionProof({state,toolName,now:new Date(now())})}}};
     });
   };
 
@@ -361,6 +365,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
 
   const executeAssistantLocalSkillTool=async(name,raw,{identity,host,store,client,signal,common}={})=>{
     const args=assistantLocalSkillArguments(name,raw);
+    const admission=assistantLocalSkillAdmission(name);
     let companyId=args.companyId;
     if(companyId===null){
       const companies=projectAssistantSetupCompanies(await client.companies(signal));
@@ -368,11 +373,11 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
       companyId=companies[0].companyId;
     }
     return withAssistantLocalSkillProfile({identity,host,store,client,companyId,signal,common,
-      configure:name==='use_assistant_skill',changesPolling:args.operation==='set_background'},async context=>{
+      configure:admission==='owner_chat',changesPolling:args.operation==='set_background'},async context=>{
       const {requestJson,hydrateSnapshot,common,token,origin,signal}=context;
       const detail=await hydrateSnapshot(await requestJson('/read',{companyId,projectId:args.projectId,
         ...(args.skillId?{skillId:args.skillId}:{}),offset:args.offset??0,limit:args.limit??25}));
-      if(name==='list_assistant_skills')return detail;
+      if(admission==='device')return detail;
       if(!detail.skill?.runtimeRelease&&!detail.skill?.remoteMcp)return {content:[{type:'text',text:JSON.stringify({state:'instruction_only',taskRequired:false,instructions:detail})}]};
       if(!args.runtimeSessionProof)fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
       if(!args.releaseId)fail('AGENT_SKILL_RELEASE_CHANGED');
@@ -459,7 +464,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
     });
   };
 
-  return { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLocalSkillArguments, executeAssistantLocalSkillTool, createAssistantLocalSkillHook, withAssistantLocalSkillProfile };
+  return { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLocalSkillAdmission, assistantLocalSkillArguments, executeAssistantLocalSkillTool, createAssistantLocalSkillHook, withAssistantLocalSkillProfile };
 })();
 
 const UUID = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$';
@@ -492,10 +497,14 @@ export const ASSISTANT_MAX_VERIFY_TOOL=Object.freeze({name:'verify_assistant_max
 export const ASSISTANT_ENCRYPTION_SETUP_TOOL=Object.freeze({name:'prepare_assistant_company_encryption',
   description:'Prepare this managed device for one exact encrypted company through the SAME native registration and local key-opening workflow. The company owner separately grants access. Only an opened recipient key and successful TRELIOE1 round-trip return key_verified; no task/source execution or business-readiness claim. Private material stays in the existing OS store or process memory. After an uncertain result read back the same identity; never reset or replace it.',
   inputSchema:schema({companyId:enrollment,companySlug:{type:'string',minLength:1,maxLength:120}}),annotations:{idempotentHint:true}});
-const sourceToolNames=()=>[ASSISTANT_SOURCE_SETUP_TOOL.name,ASSISTANT_EMAIL_SETUP_TOOL.name,ASSISTANT_EMAIL_VERIFY_TOOL.name,ASSISTANT_TELEGRAM_SETUP_TOOL.name,ASSISTANT_MAX_SETUP_TOOL.name,ASSISTANT_MAX_VERIFY_TOOL.name];
-const hostSetupToolNames=()=>[ASSISTANT_LOCAL_CONNECTION_TOOL.name,...sourceToolNames(),ASSISTANT_ENCRYPTION_SETUP_TOOL.name,...ASSISTANT_SKILL_TOOLS.map(tool=>tool.name)];
+const sourceTools=[ASSISTANT_SOURCE_SETUP_TOOL,ASSISTANT_EMAIL_SETUP_TOOL,ASSISTANT_EMAIL_VERIFY_TOOL,
+  ASSISTANT_TELEGRAM_SETUP_TOOL,ASSISTANT_MAX_SETUP_TOOL,ASSISTANT_MAX_VERIFY_TOOL];
+const sourceToolNames=()=>sourceTools.map(tool=>tool.name);
+const deviceSetupTools=[ASSISTANT_LOCAL_CONNECTION_TOOL,...sourceTools,ASSISTANT_ENCRYPTION_SETUP_TOOL];
+const hostSetupTools=[...deviceSetupTools,...ASSISTANT_SKILL_TOOLS];
+const hostSetupToolNames=()=>hostSetupTools.map(tool=>tool.name);
 const interactiveSourceTool=name=>[ASSISTANT_EMAIL_SETUP_TOOL.name,ASSISTANT_TELEGRAM_SETUP_TOOL.name,ASSISTANT_MAX_SETUP_TOOL.name].includes(name);
-const interactiveAssistantTool=name=>interactiveSourceTool(name)||name==='connect_remote_agent_skill'||name==='use_assistant_skill';
+const interactiveAssistantTool=name=>interactiveSourceTool(name)||name==='connect_remote_agent_skill'||assistantLocalSkillAdmission(name)==='owner_chat';
 const sourceSetupArguments=args=>{
   if(!args || Object.getPrototypeOf(args)!==Object.prototype || Object.keys(args).sort().join(',')!=='companyId,sourceId'
     || !new RegExp(UUID,'u').test(args.companyId??'') || args.sourceId!==null&&!new RegExp(UUID,'u').test(args.sourceId??''))
@@ -519,7 +528,7 @@ const assistantSourceSettings = (identity,companyId,sourceId,skillId) => {
 export const assistantWorkerToolCatalogue=tools=>{
   if(!Array.isArray(tools)||tools.some(tool=>hostSetupToolNames().includes(tool?.name)))
     throw Object.assign(new Error(),{code:'ASSISTANT_MCP_INVALID_RESPONSE'});
-  return [...tools,ASSISTANT_LOCAL_CONNECTION_TOOL,ASSISTANT_SOURCE_SETUP_TOOL,ASSISTANT_EMAIL_SETUP_TOOL,ASSISTANT_EMAIL_VERIFY_TOOL,ASSISTANT_TELEGRAM_SETUP_TOOL,ASSISTANT_MAX_SETUP_TOOL,ASSISTANT_MAX_VERIFY_TOOL,ASSISTANT_ENCRYPTION_SETUP_TOOL,...ASSISTANT_SKILL_TOOLS];
+  return [...tools,...hostSetupTools];
 };
 export const ASSISTANT_SETUP_TOOLS = Object.freeze([
   { name: 'begin_assistant_setup', description: 'Begin protected computer enrollment using the owner-provided locator. Returns a pairing code for review on the owner device, never credentials.',
@@ -537,6 +546,10 @@ export const ASSISTANT_SETUP_TOOLS = Object.freeze([
 ]);
 const backgroundTools = { install_assistant_background: 'install', get_assistant_background_status: 'status', start_assistant_background: 'start' };
 const codes = new Set(ASSISTANT_SETUP_TOOLS.map(tool => tool.name));
+// Both Codex ingress routes use the same dispatch policy. The direct host
+// catalogue also contains protected commands, so it cannot be an exemption.
+const assistantMcpAdmission=name=>assistantLocalSkillAdmission(name)
+  ?? (codes.has(name)||deviceSetupTools.some(tool=>tool.name===name)||name==='get_assistant_status'?'device':'task');
 // One closed vocabulary for BOTH producer and consumer of the private request
 // frame. A producer-approved TRELIO/Workspace/lease/provider refusal is still a
 // refusal after the native pipe, not malformed JSON or a new recovery grant.
@@ -1662,18 +1675,15 @@ export const createForwardingAssistantMcp = async ({presentationProfile='task',r
 export const prepareAssistantCodexMcpCall = async (name,input,metadata,clientInfo,{
   createTaskAdmission=createProductionAssistantHook,createLocalSkillAdmission=createProductionAssistantLocalSkillHook,
 }={}) => {
-  const usesLocalSkill=name==='use_assistant_skill';
-  // The host catalogue groups skill execution with setup tools. Unlike the
-  // catalogue read, replacing accounts or running a signed skill requires
-  // the same per-call Codex observation as other protected commands.
-  if(!usesLocalSkill&&(codes.has(name)||hostSetupToolNames().includes(name)||name==='get_assistant_status'))return input;
+  const admission=assistantMcpAdmission(name);
+  if(admission==='device')return input;
   const {observeCodexMcpTurn}=await import('./trelio-runtime-session.mjs');
   const evidence=observeCodexMcpTurn(metadata,clientInfo);
   if(!evidence)fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
-  const makeAdmission=usesLocalSkill?createLocalSkillAdmission:createTaskAdmission;
+  const makeAdmission=admission==='owner_chat'?createLocalSkillAdmission:createTaskAdmission;
   const sign=await makeAdmission({observe:async()=>evidence.observation,observationSource:evidence.observation.source});
   const result=await sign({session_id:evidence.sessionId,hook_event_name:'PreToolUse',tool_input:input},name);
-  if(usesLocalSkill&&!result.hookSpecificOutput){
+  if(admission==='owner_chat'&&!result.hookSpecificOutput){
     // Without a unique company the owner-chat handler returns the native
     // selection result before any signed action. Discard a model-supplied
     // proof here just as the same handler does before registering a session.
@@ -1936,20 +1946,20 @@ export const runAssistantEntry = async (args, options = {}) => {
   const name = tool.split(/__|[:./-]/u).at(-1);
   const assistantTool = /^(?:mcp__)?trelio[-_]assistant__|^mcp__plugin_trelio-digital-assistant_trelio-assistant__|^(?:mcp[:./-])?trelio-assistant[:./-]/u.test(tool);
   let decision = {};
-  if (event.hook_event_name === 'PreToolUse' && assistantTool && name==='use_assistant_skill') {
+  const admission=assistantMcpAdmission(name);
+  if (event.hook_event_name === 'PreToolUse' && assistantTool && admission==='owner_chat') {
     const { withRuntimeHookPrivateSession } = await import('./trelio-hook-private-session.mjs');
     const { resolveRuntimeHookStartedAt, runtimeHookRemainingMilliseconds } = await import('./trelio-runtime-session-limits.mjs');
     try {
       decision=await withRuntimeHookPrivateSession(runtimeHookRemainingMilliseconds('PreToolUse',
         {startedAt:resolveRuntimeHookStartedAt()}),async()=>{
-        const hook=await(options.createLocalSkillHook??createProductionAssistantLocalSkillHook)();return hook(event);
+        const hook=await(options.createLocalSkillHook??createProductionAssistantLocalSkillHook)();return hook(event,name);
       });
     }catch(error){
       const code=/^(?:ASSISTANT_|TRELIO_|AGENT_RUNTIME_)[A-Z_]{1,100}$/u.test(error?.code??'')?error.code:'ASSISTANT_HOOK_UNAVAILABLE';
       decision={hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:code}};
     }
-  } else if (event.hook_event_name === 'PreToolUse' && assistantTool && !codes.has(name)
-    && !hostSetupToolNames().includes(name) && name !== 'get_assistant_status') {
+  } else if (event.hook_event_name === 'PreToolUse' && assistantTool && admission==='task') {
     const { withRuntimeHookPrivateSession } = await import('./trelio-hook-private-session.mjs');
     const { resolveRuntimeHookStartedAt, runtimeHookRemainingMilliseconds } = await import('./trelio-runtime-session-limits.mjs');
     try {
@@ -3428,7 +3438,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   // Validate the exact tool before any credential read, as in ordinary MCP.
   const {ASSISTANT_MCP_TOOLS}=await import('./trelio-assistant-transport.mjs');
   const localConnection=request.operation==='call'&&request.name===ASSISTANT_LOCAL_CONNECTION_TOOL.name;
-  const localSkill=request.operation==='call'&&ASSISTANT_SKILL_TOOLS.some(tool=>tool.name===request.name);
+  const localSkill=request.operation==='call'&&assistantLocalSkillAdmission(request.name)!==undefined;
   const localSkillArguments=localSkill?assistantLocalSkillArguments(request.name,request.arguments):null;
   const changesPolling=localSkillArguments?.operation==='set_background';
   if(localConnection&&(!request.arguments||Object.getPrototypeOf(request.arguments)!==Object.prototype

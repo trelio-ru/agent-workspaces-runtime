@@ -378,6 +378,7 @@ test('ordinary-chat discovery stays bounded and does not advertise attestation o
     assert.ok(Buffer.byteLength(serialized)<=9000);assert.ok(encoding.encode(serialized).length<=2000);
     assert.equal(ASSISTANT_SKILL_TOOLS.length,2);
     for(const tool of ASSISTANT_SKILL_TOOLS){assert.equal(tool.inputSchema.additionalProperties,false);
+      assert.equal(Object.hasOwn(tool,'admission'),false);
       for(const key of ['runtimeSessionProof','observation','credential','password'])assert.equal(tool.inputSchema.properties[key],undefined);}
   }finally{encoding.free();}
 });

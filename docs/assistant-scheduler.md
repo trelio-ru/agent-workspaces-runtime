@@ -3307,10 +3307,12 @@ same observer as an ordinary Codex chat. The existing assistant session engine
 binds each proof to the paired device and exact task pass, source intake or
 scoped setup. No proof comes from model arguments. The ordinary task lease,
 one-use signing, provider authorization and receipts still govern actions.
-The host catalogue lists `use_assistant_skill` with setup tools, but its
-execution uses per-call signing in the ordinary chat. Catalogue reads and
-company selection can complete without a signed action. If company selection
-is needed, the facade discards any proof supplied in model arguments.
+The host catalogue exposes the public schemas. Both direct MCP and the legacy
+hook use one admission policy declared with the local skill commands.
+`use_assistant_skill` uses per-call signing in the ordinary chat, including
+account commands and Remote MCP operations. Catalogue reads use the paired
+device scope. If company selection is needed, the facade discards any proof
+supplied in model arguments before returning the existing chooser.
 The connection inventory on the owned native writer confirms the exact
 standalone server before the turn. Setup and status leave legacy plugin
 maintenance inactive on migrated devices. The supervisor continues signed
