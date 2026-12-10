@@ -3284,6 +3284,8 @@ An already paired device can run `bridge assistant standalone-install` through
 its official signed loader. At the existing idle boundary it uses the ordinary
 Codex installer to stage the verified loader in the private configuration
 directory. The migration retains the two fixed task instruction documents.
+The standalone writer loads those documents from the registered shell.
+Marketplace manifest validation applies to the legacy plugin writer.
 It adds the original `trelio-assistant` server in one config write and disables
 the two legacy assistant plugins. Unrelated MCP servers, native trust settings,
 pairing, task chats, schedules and the inbox stay in the same profile.

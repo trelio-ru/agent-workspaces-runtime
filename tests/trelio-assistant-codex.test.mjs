@@ -15,7 +15,7 @@ import { assistantInterruptedTaskCheckpoint, matchesAssistantPortableFinishTurn,
   runAssistantTurn,readAssistantCodexWriterReleased,withAssistantCodexWriter,inspectRetiredAcceptedOutcome,
   inspectRetiredTaskProviderEffects } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
 import { bindAssistantTaskSkillArtifact, bindAssistantTaskSkillRead, reviewedAssistantHistoricalSkillRead } from '../host-runtime/scripts/trelio-skill-secret-setup.mjs';
-import { assistantSkillGuidePage, projectAssistantSkillGuideResult } from '../host-runtime/scripts/trelio-workspace.mjs';
+import { assistantSkillGuidePage, codexAssistantStandaloneShellsDirectory, projectAssistantSkillGuideResult } from '../host-runtime/scripts/trelio-workspace.mjs';
 const runAssistantCodexPass=(input,options)=>runNativePass(input,{readWorkflow:async()=>'Synthetic admitted workflow',...options});
 
 const execution = {modelId:'gpt-6.1-sol',effortLevel:'high',revision:1};
@@ -300,7 +300,7 @@ test('native discussion prompt uses only task/comment locators and never a mater
   assert.doesNotMatch(input,/use_assistant_browser|Before carrying a technical blocker forward/u);
 });
 
-for(const mode of ['task','discussion'])test(`fresh ${mode} owns one native turn and confirms its persisted ID`,async t=>{
+for(const mode of ['task','discussion','standalone'])test(`fresh ${mode} owns one native turn and confirms its persisted ID`,async t=>{
   const threadId=randomUUID(),deliveryId=randomUUID(),cwd=await fs.realpath(process.cwd());
   const scope={...taskContext,...(mode==='discussion'?{workMode:'discussion'}:{scheduled:true})};
   const steps=[];
@@ -308,12 +308,21 @@ for(const mode of ['task','discussion'])test(`fresh ${mode} owns one native turn
   // prompt containing only a name, leading fragment, or stale role fails.
   const home=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'assistant-native-role-')));
   t.after(()=>fs.rm(home,{recursive:true,force:true}));
-  const plugin=path.join(home,'plugins','cache','trelio-digital-assistants','trelio-digital-assistant','1.0.0');
+  const standalone=mode==='standalone';
+  const environment={CODEX_HOME:home,LOCALAPPDATA:home};
+  if(standalone)t.mock.method(os,'homedir',()=>home);
+  const plugin=standalone?path.join(codexAssistantStandaloneShellsDirectory(environment),'a'.repeat(64))
+    :path.join(home,'plugins','cache','trelio-digital-assistants','trelio-digital-assistant','1.0.0');
+  const direct=standalone?{command:process.execPath,args:[path.join(plugin,'scripts','trelio-host-runtime-loader.mjs'),
+    'bridge','assistant','mcp-direct']}:null;
   const worker=path.join(plugin,'skills','assistant-task-worker');
   const role='Task role, including its closing instruction.',reference='Work-state contract, including its closing instruction.';
-  await fs.mkdir(path.join(plugin,'.codex-plugin'),{recursive:true});
   await fs.mkdir(path.join(worker,'references'),{recursive:true});
-  await fs.writeFile(path.join(plugin,'.codex-plugin','plugin.json'),JSON.stringify({name:'trelio-digital-assistant',version:'1.0.0'}));
+  // The standalone installer carries the two workflow documents, with no plugin manifest.
+  if(!standalone){
+    await fs.mkdir(path.join(plugin,'.codex-plugin'),{recursive:true});
+    await fs.writeFile(path.join(plugin,'.codex-plugin','plugin.json'),JSON.stringify({name:'trelio-digital-assistant',version:'1.0.0'}));
+  }
   await fs.writeFile(path.join(worker,'SKILL.md'),role);
   await fs.writeFile(path.join(worker,'references','work-state.md'),reference);
   const storedHistory=Array.from({length:135},()=>({id:randomUUID(),status:'completed',items:[]}));
@@ -321,20 +330,28 @@ for(const mode of ['task','discussion'])test(`fresh ${mode} owns one native turn
   const createTimeout=AbortSignal.timeout;
   t.mock.method(AbortSignal,'timeout',ms=>{nativeTimeouts.push(ms);return createTimeout(ms);});
   const result=await runAssistantTurn({threadId,deliveryId,cwd,execution,taskContext:scope},{
-    startState:'created',executable:process.execPath,environment:{CODEX_HOME:home,TRELIO_PLUGIN_ROOT:plugin},
-    ...(mode==='task'?{followTaskLease:true,signal:new AbortController().signal}:{}),
+    startState:'created',executable:process.execPath,environment:{...environment,TRELIO_PLUGIN_ROOT:plugin},
+    ...(mode!=='discussion'?{followTaskLease:true,signal:new AbortController().signal}:{}),
     readExecutionAvailability:async(_execution,options)=>{assert.equal(options.followTaskLease,undefined);steps.push('model');return true;},
     readHookReadiness:async(_cwd,options)=>{assert.equal(options.followTaskLease,undefined);steps.push('hooks');},
     beforeInvocation:async signal=>{signal.throwIfAborted();steps.push('recheck');},
     startInvocation:identity=>{assert.deepEqual(identity,{threadId,deliveryId});steps.push('reserve');},
     onAuthenticationConfirmed:()=>{steps.push('confirmed');},
     spawnProcess:ownedRpc({threadId,cwd,storedHistory,executionPolicy:(request,reply)=>{
-      if(request.method==='mcpServerStatus/list')steps.push('mcp');
+      if(direct&&request.method==='config/read'){
+        reply.result.config.plugins['trelio-digital-assistant@trelio-digital-assistants'].enabled=false;
+        reply.result.config.mcp_servers['trelio-assistant']=direct;
+      }
+      if(request.method==='mcpServerStatus/list'){
+        steps.push('mcp');
+        if(direct)reply.result.data[0].pluginId=null;
+      }
       return reply;
     },onRequest:request=>{
       if(request.method==='thread/read')assert.equal(request.params.includeTurns,false);
       if(request.method==='thread/resume'){
         assert.equal(request.params.excludeTurns,true);steps.push('writer');
+        if(direct)assert.deepEqual(request.params.config.mcp_servers['trelio-assistant'].args,direct.args);
       }
       if(request.method==='thread/turns/list'){
         assert.deepEqual(request.params,{threadId,limit:1,sortDirection:'desc',itemsView:'summary'});steps.push('readback');

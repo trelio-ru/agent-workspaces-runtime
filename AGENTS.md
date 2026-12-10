@@ -1890,6 +1890,8 @@ publication tooling также остаются вне этого публичн
   Idle maintenance shares the dispatch predicate for an unreleased delivery.
   Standalone assistant registration keeps the native Codex update choice.
   Setup, status and the supervisor leave legacy plugin maintenance inactive.
+  The standalone writer loads its two staged role documents directly. Only
+  the legacy plugin writer reads and validates the Marketplace manifest.
   A committed writer release frees the device slot while the historical task
   and its external effects keep their original receipts. Active passes,
   unfinished native intakes and pending prepared replies still defer servicing.

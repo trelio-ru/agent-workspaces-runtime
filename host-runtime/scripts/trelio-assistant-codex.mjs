@@ -207,8 +207,9 @@ const readAssistantWorkflow = async environment => {
   // The stable loader supplies its exact root. Reuse that immutable release,
   // never scan siblings or use global skills/list (a different presentation).
   const plugin=environment.TRELIO_PLUGIN_ROOT;
+  const standalone=isCodexAssistantStandaloneShell(environment);
   const home=environment.CODEX_HOME??path.join(environment.USERPROFILE??environment.HOME??'','.codex');
-  if(!isCodexAssistantStandaloneShell(environment) && (typeof plugin!=='string'||!path.isAbsolute(plugin)||!path.isAbsolute(home)
+  if(!standalone && (typeof plugin!=='string'||!path.isAbsolute(plugin)||!path.isAbsolute(home)
     ||!sameLocalPath(path.dirname(plugin),path.join(home,'plugins','cache','trelio-digital-assistants','trelio-digital-assistant'))
     ||!/^\d{1,9}\.\d{1,9}\.\d{1,9}$/u.test(path.basename(plugin))))refused();
   const root=path.join(plugin,'skills','assistant-task-worker');
@@ -233,8 +234,13 @@ const readAssistantWorkflow = async environment => {
     } finally {await handle.close();}
   };
   try{
-    const manifest=JSON.parse(await read(path.join(plugin,'.codex-plugin','plugin.json')));
-    if(manifest.name!=='trelio-digital-assistant'||manifest.version!==path.basename(plugin))refused();
+    // The standalone installer stages the signed loader and the two role
+    // documents. Only a Marketplace installation has a plugin manifest.
+    // Both routes read the complete role from their own installed root.
+    if(!standalone){
+      const manifest=JSON.parse(await read(path.join(plugin,'.codex-plugin','plugin.json')));
+      if(manifest.name!=='trelio-digital-assistant'||manifest.version!==path.basename(plugin))refused();
+    }
     const role=await read(path.join(root,'SKILL.md'));
     const state=await read(path.join(root,'references','work-state.md'));
     // Delivery is mechanical: name each complete immutable document and put
