@@ -2338,6 +2338,23 @@ export const listRemoteTools = async (
   );
 };
 
+const assertReadOnlyToolRoles = (tools) => {
+  for (const tool of tools) {
+    if (
+      WRITE_TOOL_NAME_PATTERN.test(tool.name)
+      || tool.annotations?.destructiveHint === true
+      || tool.annotations?.readOnlyHint === false
+    ) {
+      throw new RemoteMcpHostError(
+        "REMOTE_MCP_WRITE_TOOL_BLOCKED",
+        `Remote MCP tool ${tool.name} не прошёл read-only проверку.`,
+      );
+    }
+  }
+
+  return tools;
+};
+
 export const assertExactReadOnlyToolList = (config, tools) => {
   const names = tools.map((tool) => String(tool?.name || ""));
   const expected = [...config.allowedTools].sort();
@@ -2355,20 +2372,7 @@ export const assertExactReadOnlyToolList = (config, tools) => {
     );
   }
 
-  for (const tool of tools) {
-    if (
-      WRITE_TOOL_NAME_PATTERN.test(tool.name)
-      || tool.annotations?.destructiveHint === true
-      || tool.annotations?.readOnlyHint === false
-    ) {
-      throw new RemoteMcpHostError(
-        "REMOTE_MCP_WRITE_TOOL_BLOCKED",
-        `Remote MCP tool ${tool.name} не прошёл read-only проверку.`,
-      );
-    }
-  }
-
-  return tools;
+  return assertReadOnlyToolRoles(tools);
 };
 
 const getDynamicToolRejectionReason = (tool) => {
@@ -2453,10 +2457,10 @@ const selectServerCatalogTools = tools => {
  * Schema v1 preserves the historical exact allowlist. Schema v2 deliberately
  * discovers new tools at runtime, but only a strict read-only subset becomes
  * callable. Unknown or write-capable tools are ignored per tool so adding one
- * cannot disable the provider's existing safe reads. Schema v4 requires the
- * published read-only subset. Schema v5 selects individual published methods
- * that remain unambiguous and match their approved roles. Schema v6 uses
- * the complete authenticated catalog without a published allowlist.
+ * cannot disable the provider's existing safe reads. Schema v4 selects
+ * available tools from the published read-only list. Schema v5 selects
+ * published methods that remain unambiguous and match their approved roles.
+ * Schema v6 uses the authenticated catalogue without a published allowlist.
  */
 export const selectRemoteToolsForPolicy = (config, tools) => {
   if (config.schemaVersion === REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION) {
@@ -2516,13 +2520,13 @@ export const selectRemoteToolsForPolicy = (config, tools) => {
   }
 
   if (config.schemaVersion === REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION) {
-    // An editor's account can advertise write methods. The release-reviewed
-    // allowlist is the entire callable set and never promotes provider hints
-    // or unfamiliar names into an OAuth permission. All reviewed reads must
-    // still exist and must pass the same role checks as schema v1.
+    // The publication controls which names the host may call. The live
+    // catalogue controls which of those names are currently available to this
+    // account. Missing names stay unavailable without blocking other reads.
+    // Extra tools, including editor actions, never reach dispatch.
     const approved = new Set(config.allowedTools);
     return {
-      tools: assertExactReadOnlyToolList(config, tools.filter((tool) => approved.has(tool.name))),
+      tools: assertReadOnlyToolRoles(tools.filter((tool) => approved.has(tool.name))),
       ignoredTools: [],
       writeTools: [],
     };

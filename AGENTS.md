@@ -2578,8 +2578,9 @@ desktop MCP. Проверяй её доставку для обычного бр
   human grants provider consent. Persist an explicit no-access decision
   locally for that connection and block automatic prompts until explicit retry.
   Remote MCP v4 binds a registered public OAuth client ID to the same issuer,
-  resource and protected PKCE flow. A reviewed read-only allowlist remains the
-  entire callable set even when the provider account exposes writes.
+  resource and protected PKCE flow. Only names present in both the reviewed
+  read-only allowlist and live catalogue can be called. A missing tool does
+  not block other declared reads, and provider additions never widen access.
   Third-party Remote MCP can discover a separate issuer from the exact MCP
   resource's public metadata when legacy issuer discovery is unavailable.
   Keep the original MCP resource and discovered issuer bound through login

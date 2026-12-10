@@ -1582,7 +1582,8 @@ test("Remote MCP static clients expose only reviewed reads, even with editor cap
   const write = { name: "update_order", annotations: { readOnlyHint: false } };
   assert.deepEqual(selectRemoteToolsForPolicy(config, [read, write, { name: "get_unknown" }]),
     { tools: [read], ignoredTools: [], writeTools: [] });
-  assert.throws(() => selectRemoteToolsForPolicy(config, [write]), { code: "REMOTE_MCP_ALLOWLIST_MISMATCH" });
+  assert.deepEqual(selectRemoteToolsForPolicy(config, [write]),
+    { tools: [], ignoredTools: [], writeTools: [] });
   assert.throws(() => selectRemoteToolsForPolicy(config, [read, read]), { code: "REMOTE_MCP_INVALID_TOOL_LIST" });
   assert.throws(() => selectRemoteToolsForPolicy(config, [{ ...read, annotations: { destructiveHint: true } }]),
     { code: "REMOTE_MCP_WRITE_TOOL_BLOCKED" });
@@ -1593,6 +1594,58 @@ test("Remote MCP static clients expose only reviewed reads, even with editor cap
   assert.throws(() => validateRemoteMcpPublicationConfig({
     ...config, authentication: { ...auth, clientSecret: "synthetic-do-not-accept" },
   }), { code: "REMOTE_MCP_INVALID_TOOL_POLICY" });
+});
+
+test("Remote MCP v4 lists and calls the remaining published reads after a tool disappears", async () => {
+  const config = validateRemoteMcpPublicationConfig({
+    schemaVersion: 4, transport: oauthWriteConfig.transport, endpoint: oauthWriteConfig.endpoint,
+    protocolVersion: oauthWriteConfig.protocolVersion,
+    authentication: { ...oauthWriteConfig.authentication, clientRegistration: "static", clientId: "kb_public_client" },
+    allowedTools: ["get_order", "preview_order"],
+    headers: {}, credentialHelp: null,
+  });
+  const resolved = {
+    ...resolvedRemoteKnowledge,
+    remoteMcp: { config, configFingerprint: fingerprintRemoteMcpConfig(config) },
+  };
+  const advertised = [{ name: "get_order" }, { name: "update_order", annotations: { readOnlyHint: false } }];
+  const dispatched = [];
+  const httpRequest = async ({ payload }) => {
+    let result;
+    switch (payload.method) {
+      case "initialize":
+        result = { protocolVersion: config.protocolVersion };
+        break;
+      case "notifications/initialized":
+        return { sessionId: null, message: null };
+      case "tools/list":
+        result = { tools: advertised };
+        break;
+      case "tools/call":
+        dispatched.push(payload.params.name);
+        result = { content: [{ type: "text", text: "read complete" }] };
+        break;
+      default:
+        assert.fail("unexpected provider operation");
+    }
+    return { sessionId: null, message: { jsonrpc: "2.0", id: payload.id, result } };
+  };
+  const doctor = () => doctorWithCredential(resolved, "synthetic-token", { httpRequest });
+  const call = (name) => callRemoteTool("https://trelio.example", resolved, name, {}, {
+    httpRequest,
+    loadCredential: async () => "synthetic-token",
+  });
+
+  // Even an editor's OAuth catalogue stays inside the same release allowlist.
+  // A missing preview is reported when requested, before tools/call is sent.
+  assert.deepEqual((await doctor()).tools.map(({ name }) => name), ["get_order"]);
+  assert.equal((await call("get_order")).content[0].text, "read complete");
+  await assert.rejects(call("preview_order"), { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
+  await assert.rejects(call("update_order"), { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
+  assert.deepEqual(dispatched, ["get_order"]);
+
+  advertised.push({ name: "preview_order" });
+  assert.deepEqual((await doctor()).tools.map(({ name }) => name), ["get_order", "preview_order"]);
 });
 
 test("Remote MCP OAuth uses DCR, PKCE and a state-bound local callback", async () => {
