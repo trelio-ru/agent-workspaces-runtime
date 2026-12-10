@@ -1,6 +1,7 @@
 import { parseBridgeHttpDiagnostic } from "../host-runtime/scripts/trelio-bridge-http-diagnostics.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {randomUUID} from 'node:crypto';
 import { buildAgentDiagnosticEvent, createAgentDiagnosticReporter, sendAgentDiagnosticBatch } from "../host-runtime/scripts/trelio-agent-diagnostics.mjs";
 import { handleLocalMcpMessage } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
@@ -593,6 +594,91 @@ test('the actual HTTP retry retains negotiated details, one credential read and 
     assert.deepEqual(JSON.parse(bodies[0]).samples[0].outcomes[0].details,[generationDetail]);
     assert.equal(reporter.health().losses.delivery_rejected,undefined,'a successful original retry is not a new loss');
   }finally{reporter.close();clearInterval(keep);}
+});
+
+test("a session 429 delays the same observation batch without blocking new observations", async t => {
+  const bodies = [];
+  let tokenReads = 0;
+  const transport = createObservationTransport({
+    readToken: async () => { tokenReads++; return "synthetic"; },
+    fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("/capabilities")) return new Response(JSON.stringify({
+        schemaVersion: 2, errorCodes: contract.errorCodes,
+      }));
+      bodies.push(options.body);
+      return bodies.length === 1
+        ? new Response(null, { status: 429, headers: { "Retry-After": "1" } })
+        : new Response(null, { status: 204 });
+    },
+  });
+  const reporter = createAgentDiagnosticReporter({
+    origin: "https://fixture.invalid", journal: null, delayMs: 60_000, send: transport,
+  });
+  const keepAlive = setInterval(() => {}, 1_000);
+  t.after(() => { reporter.close(); clearInterval(keepAlive); });
+  reporter.record("get_task", {});
+  const sending = reporter.flush();
+  await nextTurn();
+  reporter.record("get_task", {});
+  assert.equal(reporter.flush(), sending);
+  assert.equal(bodies.length, 1, "an explicit flush cannot skip the quota wait");
+  await sending;
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1], bodies[0], "the delayed POST keeps the original UUID and counts");
+  assert.equal(tokenReads, 1);
+  assert.equal(reporter.health().losses.delivery_rejected, undefined);
+  await reporter.flush();
+  assert.notEqual(bodies[2], bodies[0], "observations during the wait form a later batch");
+});
+
+test("shutdown during a capabilities quota wait saves one loss and sends no late HTTP", async () => {
+  const saved = [];
+  let requests = 0;
+  const transport = createObservationTransport({
+    readToken: async () => "synthetic",
+    fetchImpl: async (url) => {
+      assert.match(url.pathname, /\/capabilities$/u);
+      requests++;
+      return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+    },
+  });
+  const reporter = createAgentDiagnosticReporter({
+    origin: "https://fixture.invalid", delayMs: 60_000, send: transport,
+    journal: {
+      read: async () => ({ samples: [], losses: {} }),
+      write: async sample => { saved.push(sample); },
+    },
+  });
+  reporter.record("get_task", {});
+  const sending = reporter.flush();
+  await nextTurn();
+  reporter.close();
+  await sending;
+  assert.equal(requests, 1);
+  assert.deepEqual(saved.flatMap(sample => sample.losses), [{
+    reason: "delivery_rejected", count: 1,
+    details: [{ kind: "delivery", stage: "capabilities_headers", reason: "http_rejected", httpStatus: 429, count: 1 }],
+  }]);
+});
+
+test("repeated 429 ends the batch after one quota wait", async t => {
+  let requests = 0;
+  const transport = createObservationTransport({
+    readToken: async () => "synthetic",
+    fetchImpl: async () => {
+      requests++;
+      return new Response(null, { status: 429, headers: { "Retry-After": "1" } });
+    },
+  });
+  const reporter = createAgentDiagnosticReporter({
+    origin: "https://fixture.invalid", journal: null, delayMs: 60_000, send: transport,
+  });
+  const keepAlive = setInterval(() => {}, 1_000);
+  t.after(() => { reporter.close(); clearInterval(keepAlive); });
+  reporter.record("get_task", {});
+  await reporter.flush();
+  assert.equal(requests, 2);
+  assert.equal(reporter.health().losses.delivery_rejected, 1);
 });
 
 test('timeout evidence freezes its original phase before synchronous abort listeners run',async()=>{

@@ -1,16 +1,27 @@
 import contract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
+import { setTimeout as sleep } from "node:timers/promises";
 import { readExistingBridgeSessionToken } from "./trelio-workspace.mjs";
 import { buildDiagnosticObservation, observationCode, observationCount, addDiagnosticDetail, projectDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 import { readDiagnosticJournal, acknowledgeDiagnosticJournal, writeDiagnosticJournal } from "./trelio-diagnostic-journal.mjs";
 
 class DeliveryError extends Error {
-  constructor(reason, retryable = false, evidence = null) {
+  constructor(reason, retryable = false, evidence = null, retryAfterMs = 0) {
     super(reason); this.reason = reason; this.retryable = retryable;
     this.evidence = projectDiagnosticDetail(evidence);
+    this.retryAfterMs = retryAfterMs;
   }
 }
 const deliveryDetail = (context, reason, status = 0) => ({ kind: "delivery", stage: context.stage ?? "unknown", reason, httpStatus: status });
 const discardBody = async response => { await response.body?.cancel(); };
+const rejectHttp = (response, context) => {
+  // Both server quota windows are one minute. Only a bounded delta supplied
+  // by a 429 can defer a batch. Legacy or malformed responses stay terminal.
+  const retryAfter = response.status === 429 ? response.headers?.get("retry-after") : null;
+  const seconds = /^[1-9]\d?$/u.test(retryAfter ?? "") ? Number(retryAfter) : 0;
+  const retryAfterMs = seconds <= 60 ? seconds * 1000 : 0;
+  return new DeliveryError("delivery_rejected", response.status >= 500 || retryAfterMs > 0,
+    deliveryDetail(context, "http_rejected", response.status), retryAfterMs);
+};
 // Compatibility lifecycle: diagnostics-v2-loss-catalog in Trelio's legacy registry.
 // Original v2 servers did not advertise loss reasons. This fixed baseline
 // keeps additive observation signals from rejecting an otherwise valid batch.
@@ -82,7 +93,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           expires: Date.now() + 300000 };
       } else {
         await discardBody(response);
-        throw new DeliveryError("delivery_rejected", response.status >= 500, deliveryDetail(context, "http_rejected", response.status));
+        throw rejectHttp(response, context);
       }
     }
     const selected = capabilities;
@@ -142,8 +153,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
     context.stage = selected.version === 1 ? "legacy_body" : "observations_body";
     context.httpStatus = response.status >= 400 ? response.status : 0;
     await discardBody(response);
-    if (response.status !== 204) throw new DeliveryError("delivery_rejected", response.status >= 500,
-      deliveryDetail(context, "http_rejected", context.httpStatus));
+    if (response.status !== 204) throw rejectHttp(response, context);
     return { legacy: selected.version === 1 };
   };
 };
@@ -155,6 +165,7 @@ export const createAgentDiagnosticReporter = ({
 } = {}) => {
   const pending = new Map(), losses = new Map();
   let timer, active, occupied, controller, closed = false;
+  let abandonQuotaWait;
   const loss = (reason, count = 1, evidence = null) => {
     if (!contract.lossReasons.includes(reason) || count <= 0) return;
     const row = losses.get(reason) ?? { reason, count: 0 };
@@ -191,6 +202,7 @@ export const createAgentDiagnosticReporter = ({
     if (!samples.length) return;
     const count = local.reduce((sum, sample) => sum + observationCount(sample), 0);
     const context = {};
+    let quotaWaitUsed = false;
     for (let attempt = 0; attempt <= retryDelays.length && !closed; attempt++) {
       controller = new AbortController(); let timeout, settled = false, failed;
       const sending = Promise.resolve().then(() => send(origin, samples, { signal: controller.signal, context }));
@@ -217,13 +229,34 @@ export const createAgentDiagnosticReporter = ({
       } catch (error) { failed = error; }
       finally { clearTimeout(timeout); }
       const reason = failed instanceof DeliveryError ? failed.reason : "delivery_transport";
-      if (!settled || (failed instanceof DeliveryError && !failed.retryable) || attempt === retryDelays.length || closed) {
+      const retryAfterMs = failed instanceof DeliveryError ? failed.retryAfterMs : 0;
+      const recordFailure = () => {
         for (const row of carriedLosses) restoreLoss(row);
         if (count) loss(reason, count, failed instanceof DeliveryError && failed.evidence
           ? failed.evidence : deliveryDetail(context, context.stage === "acknowledgement" ? "acknowledgement_failed" : "transport", context.httpStatus ?? 0));
+      };
+      if (!settled || (failed instanceof DeliveryError && !failed.retryable) || attempt === retryDelays.length
+        || closed || (retryAfterMs && quotaWaitUsed)) {
+        recordFailure();
         return;
       }
-      await new Promise(resolve => { const id = setTimeout(resolve, retryDelays[attempt]); id.unref?.(); });
+      if (retryAfterMs) {
+        // Keep one frozen batch and consume a normal retry slot. New outcomes
+        // still enter the pending queue. If the host closes, count the known
+        // refusal before the shutdown journal snapshot and cancel the timer.
+        quotaWaitUsed = true;
+        abandonQuotaWait = recordFailure;
+        try {
+          await sleep(retryAfterMs, undefined, { ref: false, signal: controller.signal });
+        } catch (error) {
+          if (!closed) throw error;
+          return;
+        } finally {
+          abandonQuotaWait = undefined;
+        }
+      } else {
+        await sleep(retryDelays[attempt], undefined, { ref: false });
+      }
     }
   };
   const flush = () => {
@@ -260,6 +293,8 @@ export const createAgentDiagnosticReporter = ({
     health() { return { pendingGroups: pending.size, inFlight: Boolean(occupied), losses: Object.fromEntries([...losses].map(([reason, row]) => [reason, row.count])) }; },
     close() {
       closed = true; clearTimeout(timer); clearInterval(poll); controller?.abort();
+      abandonQuotaWait?.();
+      abandonQuotaWait = undefined;
       loss("shutdown", [...pending.values()].reduce((sum, sample) => sum + observationCount(sample), 0)); pending.clear();
       // Persist only the bounded content-free loss snapshot; shutdown never
       // waits for a token or network. If the OS kills us before this local write,

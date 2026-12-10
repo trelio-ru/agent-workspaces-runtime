@@ -565,6 +565,11 @@ unknown. Raw fields/values/prose не попадают в telemetry; mutation re
 Report v6 хранит полную разбивку/coverage/omissions, loss reasons отдельно по
 единицам; Telegram – bounded subset. [Контракт](docs/agent-workspace-runtime.md#closed-runtime-diagnostic-details).
 
+При HTTP 429 с `Retry-After` от 1 до 60 секунд фоновый сборщик может одну
+попытку отложить до сброса квоты. Он повторяет тот же пакет с прежними UUID
+в пределах обычного числа повторов. Закрытие рантайма отменяет ожидание и
+сохраняет известный отказ в журнале потерь.
+
 Native Codex MCP считает tools/call, включая ошибки подготовки до HTTP и
 вход через trelio_connect. У каждого завершения один исход; переданный
 обновлённому runtime вызов считает делегат. tools/list/initialize не считаются.

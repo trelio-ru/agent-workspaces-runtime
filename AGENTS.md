@@ -1612,6 +1612,8 @@ publication tooling также остаются вне этого публичн
   container types/known keys and collector/journal phases under the SAME paired
   counters. Old servers strip details only; preserve UUIDs, bounds and retries.
   The canonical vocabulary is backend-owned; see the same diagnostics contract.
+  At most one collector retry waits for a bounded 429 Retry-After per frozen
+  batch, within the original retry count. Shutdown journals the known refusal.
   Native Codex tools/call records one settlement, including preparation/login;
   upgrade delegates own their observation. Negotiate additive tool/field labels
   before strict-server delivery. Standalone browser outcomes carry only the
