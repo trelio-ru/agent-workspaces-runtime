@@ -1574,13 +1574,11 @@ export const createAssistantWorkspaceProfile = async ({identity,client,store,hos
       finally{await opened.close();}
       const {threadId,deliveryId,...retiredProviderEffects}=source;
       const previous=await (readRetiredProviderEffects??readAssistantCodexDelivery)(threadId,deliveryId,{signal,retiredProviderEffects});
-      // Google account and chat actions do not dispatch the Telegram sender.
-      // An unknown skill, unclassified browser scope or incomplete history
-      // cannot establish this independence. Neither browser input nor the
-      // original signer gain permission from the new report.
-      const googleChatOrigins=['https://accounts.google.com','https://mail.google.com','https://chat.google.com'];
+      // An origin records where the browser was used, not what it did. Only
+      // already witnessed signed reads are excluded by the history projector.
+      // Unclassified browser work leaves the old fence in place.
       if(previous.state!=='provider_effects_observed'||previous.effects.skills.length
-        ||previous.effects.browserOrigins.some(origin=>!googleChatOrigins.includes(origin)))
+        ||previous.effects.browserOrigins.length)
         fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
       const requestHash=createHash('sha256').update(JSON.stringify([account.id,account.providerRef,report])).digest('hex');
       await verifyCurrent();

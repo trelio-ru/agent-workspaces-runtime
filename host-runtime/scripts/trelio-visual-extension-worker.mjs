@@ -287,7 +287,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const current = new URL(raw), target = new URL(expected);
       // The service may reserialize the exact query (e.g. '+' to '%20').
       // Compare all decoded parameters and the same route, never a subset.
-      return !current.username && !current.password && !current.hash
+      return !current.username && !current.password && current.hash === target.hash
         && current.origin === target.origin && current.pathname === target.pathname
         && current.searchParams.toString() === target.searchParams.toString();
     } catch { return false; }

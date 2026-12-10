@@ -1038,19 +1038,12 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     &&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
     throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
   let site;
-  let standaloneChat;
   try {site=new URL(args.siteOrigin);
     if(site.origin!==args.siteOrigin||site.protocol!=='https:'||site.username||site.password)failBrowser();
-    // Google moved Chat from mail.google.com/chat to its own host. Reuse
-    // the already authorized Gmail profile when that is the selected site.
-    // The read-only review may open only the public Chat entry point across
-    // that boundary. Links inside either document still follow its own
-    // origin and the read-only profile cannot start sign-in or send input.
-    if(reconcileRead&&site.origin==='https://mail.google.com')standaloneChat='https://chat.google.com/';
     if(operation==='navigate'){
       const target=new URL(input.url);
       if(target.protocol!=='https:'||target.username||target.password
-        ||reconcileRead&&target.origin!==site.origin&&target.href!==standaloneChat)failBrowser();
+        ||reconcileRead&&target.origin!==site.origin)failBrowser();
     }
   }catch{failBrowser();}
   signal?.throwIfAborted();
@@ -1073,8 +1066,7 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   // policy, never a model flag or a fallback from another live presentation.
   // A verified owner's browser input and task-only protected Secret fill
   // are independently admitted. Only a task pass binds Secret observations.
-  const origins=standaloneChat?[site.origin,new URL(standaloneChat).origin]:[site.origin];
-  const browser={origins,externalNavigation:!reconcileRead,presentation:'hidden',
+  const browser={origins:[site.origin],externalNavigation:!reconcileRead,presentation:'hidden',
     // Reuse the public point schema. Only the trusted host chooses the
     // internal command, so no task argument can opt into ordinary input.
     ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),env:environment};
@@ -1087,19 +1079,6 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     ? await runBrowser({...browser,operation:'wait',args:{},signal})
     : observed;
   const viewed=visualMcpResult(visual);
-  if(standaloneChat&&visual.reason==='navigation_frame_unavailable'){
-    const metadata=JSON.parse(viewed.content[0].text);
-    viewed.content[0].text=JSON.stringify({...metadata,
-      instruction:`For Google Chat, navigate to ${standaloneChat} with the same siteOrigin (${site.origin}) to reuse this profile. Verify the signed-in account before reading. Stop if the site asks to sign in.`});
-  }
-  if(standaloneChat&&operation==='navigate'&&input.url===standaloneChat&&visual.reason==='navigation_origin_mismatch'){
-    const metadata=JSON.parse(viewed.content[0].text);
-    // The standalone page redirected outside the read-only policy. Gmail's
-    // existing Chat entry is a distinct, permitted read in the same profile.
-    // Do not reopen the browser, follow the refused origin or switch accounts.
-    viewed.content[0].text=JSON.stringify({...metadata,
-      instruction:`Open ${site.origin}/mail/u/0/#chat/home once with the same siteOrigin (${site.origin}). Verify the signed-in account before reading. If this also redirects outside the allowed origins, record the browser access blocker without attempting sign-in in this pass.`});
-  }
   if(!grant.readOnly&&(visual.state==='ready'||visual.reason==='protected_password_ready')&&visual.sessionId&&visual.frameId){
     // Only the exact managed observation can supply the form origin. Keep
     // URL path/query and hashes off the model-facing visual result. Missing

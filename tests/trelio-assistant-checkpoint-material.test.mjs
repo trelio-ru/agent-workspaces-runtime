@@ -5,6 +5,7 @@ import {
   assistantCarriedAnswerReadOnly, assistantDeliveryMarker, assistantNativePrompt, assistantRetiredCheckpointMaterial,
   assistantWorkStateContext, readAssistantCodexDelivery,
 } from '../host-runtime/scripts/trelio-assistant-codex.mjs';
+import { bindAssistantTaskSkillRead } from '../host-runtime/scripts/trelio-skill-secret-setup.mjs';
 import { nativeRpc } from './fixtures/assistant-native-rpc.mjs';
 
 const digest = text => createHash('sha256').update(text, 'utf8').digest('hex');
@@ -170,17 +171,22 @@ test('ordinary answer reads back a committed checkpoint after the native respons
 
 test('a carried answer releases the fence only after the whole original and inspection are read-only', () => {
   const { turn: original, scope, deliveryId, expected } = example();
-  const siteOrigin = 'https://mail.google.com';
+  const siteOrigin = 'https://portal.example.test';
   const browser = (operation, args, state) => ({
     type: 'mcpToolCall', server: 'trelio-assistant', tool: 'use_assistant_browser', status: 'completed',
     arguments: { taskPass: scope.taskPass, siteOrigin, command: { operation, args } },
     result: { content: [{ type: 'text', text: JSON.stringify({ state, reason: 'none' }) }] },
   });
-  const failed = browser('screenshot', {}, 'ready');
-  failed.status = 'failed';
-  failed.result = { isError: true, structuredContent: { code: 'ASSISTANT_RUNTIME_REQUEST_INVALID_VALUE_FRAME' } };
-  original.items.push(browser('navigate', { url: siteOrigin + '/mail/u/0/#chat/home' }, 'preparing'), failed,
-    browser('status', {}, 'ready'), browser('close', {}, 'closed'));
+  const closedVisit = [browser('navigate', { url: siteOrigin + '/app/#home' }, 'ready'),
+    browser('status', {}, 'ready'), browser('close', {}, 'closed')];
+  const parameters = { companyId: scope.taskPass.companyId, skillId: 'synthetic-browser-skill',
+    releaseId: randomUUID(), arguments: ['read-current-page'] };
+  const stdout = '{"state":"ready","text":"Synthetic view"}';
+  const taskSkillRead = bindAssistantTaskSkillRead({ schemaVersion: 1, releaseId: parameters.releaseId,
+    packageSha256: 'e'.repeat(64), outputSha256: digest(stdout) }, { scope: scope.taskPass, parameters, stdout });
+  original.items.push({ type: 'mcpToolCall', server: 'trelio-assistant', tool: 'continue_assistant_workspace_action',
+    status: 'completed', arguments: { taskPass: scope.taskPass, schemaVersion: 1, operation: 'skill_run', parameters },
+    result: { structuredContent: { operation: 'skill_run', stdout, taskSkillRead } } });
   const read = { type: 'mcpToolCall', server: 'trelio-assistant', tool: 'get_task', status: 'completed',
     arguments: { taskPass: scope.taskPass }, result: { structuredContent: { tasks: [] } } };
   const inspection = { status: 'completed', items: [{ type: 'userMessage' }, read] };
@@ -190,10 +196,9 @@ test('a carried answer releases the fence only after the whole original and insp
   inspection.items.splice(1, 0, ...Array.from({ length: 135 }, () => ({ type: 'reasoning' })));
   assert.deepEqual(assistantCarriedAnswerReadOnly({ original, inspection }, deliveryId, scope), expected);
   for (const alter of [
-    ({original}) => { original.items.pop(); },
-    ({original}) => { original.items.at(-2).arguments.command = { operation: 'click', args: {} }; },
-    ({original}) => { original.items.at(-4).arguments.command.args.url = siteOrigin + '/mail/u/0/#chat/room'; },
-    ({original}) => { original.items.at(-3).result.structuredContent.code = 'UNKNOWN_BROWSER_EFFECT'; },
+    ({original}) => { original.items.push(...closedVisit); },
+    ({original}) => { delete original.items.at(-1).result.structuredContent.taskSkillRead; },
+    ({original}) => { original.items.at(-1).result.structuredContent.stdout = '{}'; },
     ({original}) => { original.items.push({ type: 'commandExecution' }); },
     ({original}) => { original.items.push({ ...read, tool: 'complete_assistant_pass' }); },
     ({inspection}) => { inspection.items.push({ ...read, tool: 'prepare_assistant_workspace_run' }); },
@@ -396,14 +401,14 @@ test('first scheduled file command carries the checkpoint through the signed wor
   const client = { readTaskPass: async () => ({ ...pass, state: 'leased', leaseExpiresAt: expiresAt }) };
   const store = { get: async ({ kind, id }) => kind === 'runtime' && id === pass.passId ? runtime
     : kind === 'device' && id === identity.assistantId ? device : null };
-  let priorSkills=['telegram-mtproto'];
+  let priorSkills=['telegram-mtproto'], priorBrowserOrigins=['https://portal.example.test'];
   const profile = await createAssistantWorkspaceProfile({ identity, host, store, client, workspaceRun: runIdentity,
     lockDirectory: path.join(config, 'locks'),readRetiredProviderEffects:async(observedThread,delivery,options)=>{
       assert.equal(observedThread,threadId);assert.equal(delivery,closed.deliveryId);
       assert.deepEqual(options.retiredProviderEffects,{assistantId:identity.assistantId,
         taskPass:{companyId,taskId,passId:closed.passId},sourceTurnId:review.sourceTurnId});
       return {state:'provider_effects_observed',effects:{skills:priorSkills,
-        browserOrigins:['https://accounts.google.com','https://mail.google.com']}};
+        browserOrigins:priorBrowserOrigins}};
     } });
   let reads = 0;
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -439,6 +444,9 @@ test('first scheduled file command carries the checkpoint through the signed wor
   await assert.rejects(profile.claimScheduledTelegramReport(report,account,()=>assert.fail('Denied before account read')),
     {code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
   priorSkills=[];
+  await assert.rejects(profile.claimScheduledTelegramReport(report,account,()=>assert.fail('An origin is not read evidence')),
+    {code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
+  priorBrowserOrigins=[];
   await profile.claimScheduledTelegramReport(report,account,async()=>{});
   // A separately opened action worker sees the same durable intent. Changing
   // either the caller's UUID or the exact provider request cannot send again.

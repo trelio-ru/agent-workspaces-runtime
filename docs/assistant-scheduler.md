@@ -159,10 +159,11 @@ unrecognized executor leaves the projection unavailable. This observation
 changes no pass profile and supplies no settlement or send authority.
 
 An admitted calendar carry can send one explicitly authorized report about its
-verified new interval through the existing signed Telegram sender. The original
-turn must have no possible skill effect and any browser use must be bound to the
-independent Google Chat or Google account origins. An unclassified operation
-leaves the original hold intact. This path does not admit browser input.
+verified new interval through the existing signed Telegram sender. Each
+provider call in the original turn must have a signed read witness. A native
+browser origin records where an action took place. Its meaning remains
+unclassified, so the original hold stays in place. This path does not admit
+browser input.
 The host reserves the existing binding's due slot in the same private inbox
 immediately before the child starts. Schema v41 retains the report operation UUID
 and a digest of its selected account, recipient, content and options. A new
@@ -200,17 +201,11 @@ handing the URL to the model. Distinct refusals identify an unavailable
 embedded frame, a missing anchor, a download link or a foreign destination.
 These reasons carry no frame or destination details. Ordinary browser input
 and Secret fill require ordinary task authority.
-When Google Chat is embedded in an inaccessible Gmail frame, navigate to
-`https://chat.google.com/` with the original `siteOrigin=https://mail.google.com`
-to restore the existing Google session in the official standalone client.
-Check the account displayed by Chat before reading. The direct cross-origin
-command accepts only the Chat entry point. The browser guards subsequent
-documents on the two exact origins and still resolves links in the current
-top-level origin, with no keyboard, form submission or Secret delivery.
-If the standalone entry redirects outside those two origins, the native
-browser reports `navigation_origin_mismatch` while keeping the session open.
-Use the existing Gmail Chat entry in that same profile once. If it also
-requires access outside the allowed origins, record the access blocker.
+A signed browser skill owns its provider origins, same-account entry points,
+UI checks and fallback. Its signed read commands can use the existing account
+for that skill and return a read witness. The general browser stays on its
+original origin in this pass. It reports a blocked redirect as
+`navigation_origin_mismatch` and keeps the session open.
 The old external action stays fenced. If the restricted calendar writer
 stops, its own verified retirement releases the device. Native admission may
 select that exact receipt for the same outstanding slot. The new restricted

@@ -5172,8 +5172,8 @@ export const assistantRetiredCheckpointMaterial = (turn, deliveryId, {
 
 /** The checkpoint verifier establishes the exact carried WORK change. This
  * additional classification closes every other executable item before the
- * coordinator may release the task fence. Browser actions are limited to
- * an observed closed visit and the actual screenshot framing refusal. */
+ * coordinator may release the task fence. Only signed skill evidence can
+ * classify a provider navigation as read-only; a URL and closed tab cannot. */
 export const assistantCarriedAnswerReadOnly=({original,inspection},deliveryId,options)=>{
   // The ordinary draft observation covers file provenance only. It cannot
   // clear the original task fence through the carried-answer certificate.
@@ -5188,7 +5188,6 @@ export const assistantCarriedAnswerReadOnly=({original,inspection},deliveryId,op
   for(const item of inspection.items.slice(1)){
     if(!passive(item)&&(!trusted(item)||!completed(item)||!ASSISTANT_RETIRED_TASK_READ_TOOLS.includes(item.tool)))return null;
   }
-  const visit={origin:null,closed:true,pending:false};
   for(const item of original.items.slice(1)){
     if(passive(item))continue;
     const args=item.arguments,result=item.result?.structuredContent,success=completed(item);
@@ -5205,23 +5204,7 @@ export const assistantCarriedAnswerReadOnly=({original,inspection},deliveryId,op
         if(witnessed===true||witnessed?.releaseId==='10537164-64a7-4224-99e6-b1dd6b743091')continue;
       }
     }
-    if(item.tool!=='use_assistant_browser')return null;
-    if(!success){
-      if(args.command?.operation==='screenshot'&&plainRecord(args.command.args)&&!Object.keys(args.command.args).length
-        &&!visit.closed&&args.siteOrigin===visit.origin
-        &&localDraftRefusal(item,'ASSISTANT_RUNTIME_REQUEST_INVALID_VALUE_FRAME'))continue;
-      return null;
-    }
-    const content=item.result?.content;
-    if(!Array.isArray(content)||content[0]?.type!=='text'||typeof content[0].text!=='string'
-      ||Buffer.byteLength(content[0].text)>32_768||content.length>2||content.length===2&&content[1]?.type!=='image')return null;
-    let visual;try{visual=JSON.parse(content[0].text);}catch{return null;}
-    // Historical recovery accepts the Google Chat landing page only.
-    // A generic same-origin GET could open a discussion or change session state.
-    if(args.command?.operation==='navigate'
-      &&args.command.args?.url!=='https://mail.google.com/mail/u/0/#chat/home')return null;
-    if(args.command?.operation==='screenshot'&&visual?.state==='ready'&&visual.reason==='none')visit.pending=false;
-    if(!observeClosedBrowserVisit(visit,args,visual))return null;
+    return null;
   }
-  return visit.closed&&!visit.pending?material:null;
+  return material;
 };

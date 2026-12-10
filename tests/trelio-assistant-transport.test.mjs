@@ -303,54 +303,54 @@ test('managed browser binds owner input to negotiated native admission and keeps
  await assert.rejects(invoke({operation:'navigate',args:{url:'https://elsewhere.test/'} }),/ADMISSION_CHANGED/);
  assert.equal(ran,11,'only same-origin read commands reached the worker');
 
- const gmail='https://mail.google.com',chat='https://chat.google.com';
- const google=(command,patch={},worker)=>invoke(command,{},{
-  arguments:{siteOrigin:gmail,command,runtimeSessionProof:{runtimeSessionId},...patch},
+ const portal='https://portal.example.test',foreign='https://foreign.example.test';
+ const browse=(command,patch={},worker)=>invoke(command,{},{
+  arguments:{siteOrigin:portal,command,runtimeSessionProof:{runtimeSessionId},...patch},
   ...(worker?{run:worker}:{}),
  });
- await google({operation:'status',args:{}});
- const gmailAccount=selected.env.TRELIO_SKILL_ACCOUNT_JSON;
- await google({operation:'navigate',args:{url:chat+'/'}});
- assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,gmailAccount,'standalone Chat restores the original Gmail profile');
- assert.deepEqual(selected.origins,[gmail,chat]);
+ await browse({operation:'status',args:{}});
+ const portalAccount=selected.env.TRELIO_SKILL_ACCOUNT_JSON;
+ await browse({operation:'navigate',args:{url:portal+'/'}});
+ assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,portalAccount);
+ assert.deepEqual(selected.origins,[portal]);
  assert.equal(selected.externalNavigation,false);
  assert.equal(selected.assistantBrowserSecrets,undefined);
- for(const url of [chat+'/room/synthetic',chat+'/?authuser=1','https://accounts.google.com/','https://chat.google.com.example.test/'])
-  await assert.rejects(google({operation:'navigate',args:{url}}),/ADMISSION_CHANGED/);
- await assert.rejects(google({operation:'navigate',args:{url:gmail+'/'}},{siteOrigin:chat}),/ADMISSION_CHANGED/);
- await assert.rejects(google(ownerCommands[1]),/READ_ONLY/);
- const iframeRefusal=await google(ownerCommands[0],{},async value=>{
+ for(const url of [foreign+'/',foreign+'/app',portal+'.foreign.example.test/'])
+  await assert.rejects(browse({operation:'navigate',args:{url}}),/ADMISSION_CHANGED/);
+ await assert.rejects(browse({operation:'navigate',args:{url:portal+'/'}},{siteOrigin:foreign}),/ADMISSION_CHANGED/);
+ await assert.rejects(browse(ownerCommands[1]),/READ_ONLY/);
+ const iframeRefusal=await browse(ownerCommands[0],{},async value=>{
   assert.equal(value.operation,'follow-link');
   return visualStatus('error','navigation_frame_unavailable');
  });
  const guidance=JSON.parse(iframeRefusal.content[0].text);
  assert.equal(guidance.reason,'navigation_frame_unavailable');
- assert.match(guidance.instruction,/https:\/\/chat\.google\.com\/.*https:\/\/mail\.google\.com/);
+ assert.equal(guidance.instruction,undefined);
 
  // The detached worker may still be opening the same restricted profile.
  // The original command must report its actual refusal, without asking the
  // model to race startup with a screenshot or reissue the navigation.
  const opening=[];
- const opened=await google({operation:'navigate',args:{url:chat+'/'}},{},async value=>{
+ const opened=await browse({operation:'navigate',args:{url:portal+'/'}},{},async value=>{
   opening.push(value);
   return value.operation==='navigate'?visualStatus('preparing'):visualStatus('error','document_blocked');
  });
  assert.equal(JSON.parse(opened.content[0].text).reason,'document_blocked');
  assert.deepEqual(opening.map(value=>[value.operation,value.args]),[
-  ['navigate',{url:chat+'/'}],['wait',{}],
+  ['navigate',{url:portal+'/'}],['wait',{}],
  ]);
  assert.deepEqual(opening[1].env,opening[0].env);
  assert.deepEqual(opening[1].origins,opening[0].origins);
 
- const blockedChat=await google({operation:'navigate',args:{url:chat+'/'}},{},async value=>{
+ const redirect=await browse({operation:'navigate',args:{url:portal+'/'}},{},async value=>{
   assert.equal(value.operation,'navigate');
   return visualStatus('error','navigation_origin_mismatch');
  });
- const recovery=JSON.parse(blockedChat.content[0].text);
+ const recovery=JSON.parse(redirect.content[0].text);
  assert.equal(recovery.reason,'navigation_origin_mismatch');
- assert.match(recovery.instruction,/https:\/\/mail\.google\.com\/mail\/u\/0\/#chat\/home once/);
- await google({operation:'navigate',args:{url:gmail+'/mail/u/0/#chat/home'}});
- assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,gmailAccount);
+ assert.equal(recovery.instruction,undefined);
+ await browse({operation:'navigate',args:{url:portal+'/app/#home'}});
+ assert.equal(selected.env.TRELIO_SKILL_ACCOUNT_JSON,portalAccount);
  assert.equal(selected.externalNavigation,false);
 });
 

@@ -471,6 +471,7 @@ export const VISUAL_FORM_CHECKS_API = 'trelio.visual-form-checks/v1';
 export const VISUAL_MANUAL_COMPLETION_API = 'trelio.visual-manual-completion/v1';
 export const VISUAL_PUBLIC_SEARCH_RECOVERY_API = 'trelio.visual-public-search-recovery/v1';
 export const VISUAL_LINKED_ITEMS_API = 'trelio.visual-linked-items/v1';
+export const VISUAL_EXACT_PAGE_ROUTE_API = 'trelio.visual-exact-page-route/v1';
 
 /** Read-only, signed completion evidence for a human login. Every selector in
  * one alternative must be uniquely visible on its exact origin/path. Separate
@@ -740,8 +741,8 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     try { policy.navigate(args.url); } catch { return visualStatus('error', 'navigation_blocked'); }
   }
   if (fixture && !policy.fixtureOnly) throw new Error('VISUAL_IDENTITY_INVALID');
-  // Native tests use an isolated directory and synthetic localhost. An Avito
-  // invocation cannot enable fixture controls or select an arbitrary root.
+  // Native tests use an isolated directory and synthetic localhost. A signed
+  // provider invocation cannot enable fixture controls or select an arbitrary root.
   const configDirectory = fixture?.directory || resolveSkillVisualStorageDirectory(binding.storageProfile);
   // Only an admitted personal account opened from another client can need the
   // longer Keychain read. A guest, assistant or ordinary browser cannot opt in

@@ -1216,11 +1216,14 @@ export function readableLinkUrl(value) {
   return url.href;
 }
 
+const privatePageQueryKey = key => /^(?:auth|apikey|accesskey|key|credential|credentials|signature|sig|session|sessionstate|jwt|x(?:amz|goog).+|formfbhint)$/iu
+  .test(key.replace(/[-_]/gu, ''));
+
 /** A committed top-frame URL is browser evidence. Unlike an explicitly
  * rendered link, it may contain a private callback or a signed redirect the
  * site never rendered. Return the original address only when it is safe to
  * expose. In particular, do not remove a filter and report a different page. */
-export function readablePageUrl(value, linkUrl = readableLinkUrl) {
+export function readablePageUrl(value, linkUrl = readableLinkUrl, isPrivateQueryKey = privatePageQueryKey) {
   const href = linkUrl(value);
   if (!href) return null;
   const url = new URL(href);
@@ -1228,15 +1231,20 @@ export function readablePageUrl(value, linkUrl = readableLinkUrl) {
   let pathname, fragment;
   try { pathname = decodeURIComponent(url.pathname); fragment = decodeURI(url.hash); } catch { return null; }
   if (privateRoute.test(pathname)) return null;
-  const privateKey = /^(?:auth|apikey|accesskey|key|credential|credentials|signature|sig|session|sessionstate|jwt|x(?:amz|goog).+|formfbhint)$/iu;
   for (const key of url.searchParams.keys()) {
-    if (privateKey.test(key.replace(/[-_]/gu, ''))) return null;
+    if (isPrivateQueryKey(key)) return null;
   }
   // A fragment can contain non-query credentials as well as an anchor. The
   // normal document URL surface admits simple anchors, not opaque payloads.
   if (fragment && !/^#[\p{L}\p{N}_.:-]{1,120}$/u.test(fragment)) return null;
   return href;
 }
+
+// The extension worker has no access to this module's lexical scope. Deliver
+// the same redaction functions explicitly so ordinary observation and exact
+// route validation share the policy without relying on an ambient binding.
+export const buildReadablePageUrlScript = () =>
+  `url => (${readablePageUrl.toString()})(url, ${readableLinkUrl.toString()}, ${privatePageQueryKey.toString()})`;
 
 /** Closed rendered-text boundary for signed providers that explicitly opt in.
  * Revalidate the extension response outside the renderer, enforcing a closed
@@ -1245,16 +1253,19 @@ export function readablePageUrl(value, linkUrl = readableLinkUrl) {
 export const TEXT_KIND = 'trelio.browser-text/v1';
 export const validExpectedDocumentUrl = value => typeof value === 'string' && value.length <= 512
   && value.startsWith('https://') && !/[?#]/u.test(value) && readableLinkUrl(value) === value;
-// Search pages can carry one caller-supplied query. The receipt only returns
-// a match flag, so no search term or redirected query is exported by the host.
+// The signed adapter constructs its exact page. Parameters and simple
+// fragment routes are compared privately; the receipt exposes only a flag.
 export function validExpectedPageUrl(value) {
   if (typeof value !== 'string' || value.length > 1536 || !value.startsWith('https://')
-    || value.includes('#') || readableLinkUrl(value) !== value) return false;
-  const { search, searchParams } = new URL(value);
-  if (!search) return !value.endsWith('?');
+    || value.endsWith('#') || readableLinkUrl(value) !== value) return false;
+  const { hash, search, searchParams } = new URL(value);
+  if (hash && !/^#[A-Za-z0-9._:/-]{1,120}$/u.test(hash)) return false;
+  if (!search) return !value.split('#', 1)[0].endsWith('?');
   const entries = [...searchParams];
-  return entries.length === 1 && entries[0][0] === 'q' && entries[0][1].trim().length > 0
-    && !/[\u0000-\u001f\u007f]/u.test(entries[0][1]);
+  if (entries.length !== 1) return false;
+  const [[key, query]] = entries;
+  return /^[A-Za-z][A-Za-z0-9_-]{0,31}$/u.test(key) && !privatePageQueryKey(key)
+    && query.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(query);
 }
 const fail = () => { throw new Error('VISUAL_RESULT_INVALID'); };
 const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));

@@ -529,6 +529,16 @@ test('embedded item actions accept only one signed input-panel recipe and opaque
   }
 });
 
+test('exact page route accepts a provider parameter and static fragment under private URL policy', () => {
+  const read = expectedPageUrl => validVisualArguments('read-text', { expectedPageUrl });
+  const base = 'https://example.test/app';
+  for (const route of [base, base + '#section/item', base + '?filter_id=blue+sky#section/item'])
+    assert.equal(read(route), true, route);
+  for (const relative of ['?', '#', '?filter=&second=2', '?filter=one&filter=two', '?auth=raw', '?signature=raw',
+    '?filter=%0Aname', '?0filter=1', '#section?token=raw', '#section%2Fitem', '#section=raw'])
+    assert.equal(read(base + relative), false, relative);
+});
+
 test('a selected control requires an exact page and bounded public markers', () => {
   const expectedPageUrl = 'https://example.test/items';
   const requiredSelection = { role: 'row', attribute: 'data-record-key', value: 'sample-1' };
@@ -638,7 +648,8 @@ test('native exact page controls and field checks refuse stale routes and protec
     // Include the native pacing slots for credential forms, exact row
     // actions and all three signed copy attempts.
     testTlsSpki, presentation: 'hidden', lease: { deadlineAt: Date.now() + 140_000 } });
-  assert.equal((await browser.call('navigate', { url: firstUrl })).state, 'ready');
+  const opened = await browser.call('navigate', { url: firstUrl });
+  assert.equal(opened.state, 'ready', JSON.stringify({ reason: opened.reason, diagnostic: opened.diagnostic }));
   assert.equal((await browser.call('read-text', { expectedPageUrl: firstUrl.replace('q=', 'token=') })).reason, 'invalid_input');
   const rows = await browser.call('read-text', { expectedPageUrl: firstUrl, controlView: 'rows' });
   assert.equal(rows.state, 'ready', rows.reason);

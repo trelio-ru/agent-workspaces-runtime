@@ -7,27 +7,27 @@ import { visualAttachmentRouter, visualCopyLinkRouter } from '../host-runtime/sc
 import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
-import { projectVisualDocumentReference } from '../host-runtime/scripts/trelio-browser-text.mjs';
+import { buildReadablePageUrlScript, projectVisualDocumentReference } from '../host-runtime/scripts/trelio-browser-text.mjs';
 
 const tabSelector = { name: 'tab', source: 'query', target: 'query', prefix: 't.', format: 'opaque', maxLength: 80 };
 const gidSelector = { name: 'gid', source: 'query-or-exact-fragment', target: 'fragment', prefix: '', format: 'decimal', maxLength: 14 };
 const slideSelector = { name: 'slide', source: 'fragment', target: 'fragment', prefix: 'id.', format: 'opaque', maxLength: 120 };
 
 // Materialize the same worker dependencies as the installed extension.
-const startWorker = (config, context) => {
+const startWorker = (config, context, pageAddress = 'undefined') => {
   context.AbortController ??= AbortController;
   context.chrome.contentSettings ??= { notifications: { async set() {}, async get() { return { setting: 'block' }; } } };
   // Keep the worker's actual policy in the VM with a controlled pacing clock.
   // Each test preserves its own timers for native replies, leases and cleanup.
   let time = 0;
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, undefined, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()});`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, ${pageAddress}, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()});`, context);
 };
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -193,7 +193,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     attachmentDownloads: Boolean(pngCodec || svgWire),
     semanticControls: !image,
     assistantBrowserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
-    ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context);
+    ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context, pageAddress);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
   const dispatch = async (operation, args = {}) => {
@@ -628,6 +628,45 @@ test('exact page controls bind rows and input to the committed path', async () =
   replaceWhileReading = true;
   assert.equal((await read()).reason, 'stale_frame');
   assert.equal(worker.counts().clicks, 0);
+});
+
+test('exact page reads bind a provider parameter and fragment without disclosing the address', async () => {
+  const origin = 'https://example.test';
+  const expected = origin + '/app?label=two+words#section/home';
+  let changedDuringRead, observations = 0, worker;
+  worker = await dialogWorker({ splitFrameFragment: true, pageAddress: buildReadablePageUrlScript(), textObservation() {
+    observations++;
+    if (changedDuringRead) worker.replaceCommittedUrl(origin + '/app?label=two+words#section/other');
+    return { text: 'Approved view' };
+  } });
+  const ordinaryPage = expected.split('#')[0];
+  assert.equal((await worker.dispatch('navigate', { url: ordinaryPage })).state, 'ready');
+  assert.equal((await worker.dispatch('read-text', {})).pageUrl, ordinaryPage);
+  worker.replaceCommittedUrl(ordinaryPage.replace('label=', 'signature='));
+  assert.equal((await worker.dispatch('read-text', {})).pageUrl, undefined);
+  assert.equal((await worker.dispatch('navigate', { url: expected })).state, 'ready');
+  worker.replaceCommittedUrl(expected.replace('+', '%20'));
+  const read = () => worker.dispatch('read-text', { expectedPageUrl: expected, includeControls: false });
+  const page = await read();
+  assert.equal(page.pageVerified, true);
+  assert.equal(page.text, 'Approved view');
+  assert.equal(page.pageUrl, undefined);
+  const readsAfterVerifiedPage = observations;
+  for (const other of [expected.replace('label=', 'filter='), expected.replace('two', 'one'),
+    expected.replace('#', '&extra=other#'), expected.replace('/home', '/other'), expected.split('#')[0]]) {
+    worker.replaceCommittedUrl(other);
+    const refused = await read();
+    assert.equal(refused.reason, 'stale_frame');
+    assert.equal(refused.text, undefined);
+    assert.equal(refused.pageUrl, undefined);
+  }
+  assert.equal(observations, readsAfterVerifiedPage, 'reject a changed route before reading its text');
+  worker.replaceCommittedUrl(expected);
+  changedDuringRead = true;
+  const stale = await read();
+  assert.equal(stale.reason, 'stale_frame');
+  assert.equal(stale.text, undefined);
+  assert.equal(observations, readsAfterVerifiedPage + 1);
 });
 
 test('ordinary control matching binds a click to the previously observed selected list item', async () => {
@@ -1823,7 +1862,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
   assert.equal(JSON.stringify(sent).includes('PRIVATE_NATIVE_LOST_REPLY'), false);
 });
 
-test('one file-menu click routes a native GET or the exact signed Sheets print submission', async () => {
+test('one file-menu click routes a native GET or the exact signed PDF form submission', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;

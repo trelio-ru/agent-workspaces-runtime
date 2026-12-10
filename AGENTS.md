@@ -485,8 +485,8 @@ publication tooling также остаются вне этого публичн
   effect. Keep browser origins separate. Return only structural observations
   and preserve the original fence.
   A calendar carry can dispatch its one independently authorized Telegram
-  report with the signed text receipt if the stopped turn only affected
-  independent Google Chat/account origins. Claim that due slot immediately
+  report with the signed text receipt if the stopped turn's provider calls
+  are all classified by signed read receipts. Claim that due slot immediately
   before spawn in inbox v41. The same UUID, bound account and request survive
   a different delivery of the slot. The provider owns send and read-back.
   [Contract](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
@@ -1023,7 +1023,7 @@ publication tooling также остаются вне этого публичн
   with the same account. See [visual browser](docs/visual-browser.md).
   An observed main-document redirect outside the allowed origins returns
   `navigation_origin_mismatch` without closing the browser or exposing its URL.
-  Restricted Google Chat can then read its known Gmail entry in the same profile.
+  The signed provider owns any alternate entry point and verifies its result.
   Windows visual profiles and extensions use an exclusive short, owner-only
   staging directory separate from the encrypted account snapshot. Validate the
   Chromium path budget before reading that snapshot. An authenticated upgrade,
@@ -2853,9 +2853,9 @@ commands check new source intervals with existing accounts. The old action stays
   Assistant navigation observes a preparing worker through its existing wait
   within the original call and lease. The caller gets the first navigation's
   result without repeating navigation or racing it with a screenshot.
-  The existing Gmail profile can open the official Google Chat entry point
-  for a restricted reread. Keep its saved browser identity, check the
-  displayed account and retain same-origin links and the form/input fence.
+  Restricted native browsing uses the existing profile on its exact origin.
+  The signed provider owns cross-origin routes, exact page evidence and
+  fallback within its existing account and approved scope.
   See the [calendar browser contract](docs/assistant-scheduler.md).
 An authenticated owner mention may wake the same restricted profile after writer
 release. Prefer the admitted calendar continuation so the existing guarded

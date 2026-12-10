@@ -47,8 +47,7 @@ export function selectProtectedPasswordContinuation(form) {
   return native.length === 1 ? { button: native[0], label: null } : null;
 }
 
-/** The same completion-based pacing contract delivered by the Yandex Search
- * and Google AI Search skills. The owning browser worker keeps ONE controller
+/** Completion-based pacing for signed browser adapters. The owning worker keeps ONE controller
  * for the logical search session; short CLI calls must not reset its clock.
  *
  * Explicit searches also retain their result-review contract. Ordinary browser
