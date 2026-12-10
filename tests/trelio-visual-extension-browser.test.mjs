@@ -2233,6 +2233,90 @@ test('public search leaves the resolved CAPTCHA tab open and reads its exact res
   }
 });
 
+test('public search reports a failed main GET and resumes the exact page once before accepting a new search', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 100_000,
+}, async t => {
+  const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-search-network-')));
+  const first = '/search?q=original&lr=2';
+  const failed = first + '&p=1';
+  const wrongRegion = '/search?q=original&lr=213&p=1';
+  const next = '/search?q=next&lr=2';
+  let connectionBroken = true;
+  const requests = [];
+  const server = http.createServer((request, response) => {
+    if (request.url.startsWith('/search?')) requests.push(request.url);
+    if (request.url === failed && connectionBroken) {
+      // Force Chromium to report a native network failure with no HTTP code.
+      response.destroy();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    response.end('<!doctype html><main id="results">Results fixture</main>');
+  });
+  const owned = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await owned.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    browser = new ExtensionVisualBrowser({ dependencies, origins: [origin], observationMode: 'text', testHeadless: true,
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+      manualCompletion: { success: [{ origin, pathPrefix: '/search', selectors: ['#results'], blocked: ['#captcha'] }],
+        publicSearch: { parameter: 'q', field: 'input[name="q"]', captcha: [{ origin, pathPrefix: '/challenge', selector: '#captcha' }] } },
+      lease: { deadlineAt: Date.now() + 85_000 },
+      store: { directory, async prepare() {}, async read() { return null; }, async write() {}, close() {} } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+
+    const submit = route => browser.call('submit', { action: 'navigate', url: origin + route });
+    const resume = route => browser.call('navigate', { url: origin + route });
+    const review = ({ frameId }) => browser.call('request-ready', { frameId });
+    const read = () => browser.call('read-text');
+    assert.equal((await resume('/search')).state, 'ready');
+    assert.equal((await submit(first)).state, 'ready');
+    const firstView = await read();
+    assert.equal((await review(firstView)).state, 'ready');
+
+    const initialError = await submit(failed);
+    const expected = { stage: 'response_rejected', frame: 'main', networkError: true, recovery: 'resume_public_search' };
+    assert.equal(initialError.reason, 'document_blocked');
+    assert.deepEqual(initialError.documentDiagnostic, expected);
+    const sentBeforeResume = requests.slice();
+    assert.ok(sentBeforeResume.includes(failed));
+    const status = await browser.call('status');
+    assert.equal(status.reason, 'document_blocked');
+    assert.equal(status.sessionId, firstView.sessionId);
+    assert.deepEqual(status.documentDiagnostic, expected);
+    const result = JSON.parse(visualMcpResult(status).content[0].text);
+    assert.match(result.instruction, /resume-search/u);
+    assert.equal(result.pageUrl, undefined);
+    assert.deepEqual((await read()).documentDiagnostic, expected);
+    assert.equal((await review(firstView)).reason, 'stale_frame');
+    const blockedNext = await submit(next);
+    assert.equal(blockedNext.reason, 'request_not_reviewed');
+    assert.deepEqual(blockedNext.documentDiagnostic, expected);
+    assert.equal((await resume(wrongRegion)).reason, 'request_not_reviewed');
+    assert.deepEqual(requests, sentBeforeResume, 'read, status and rejected commands never revisit the site');
+
+    connectionBroken = false;
+    const recovered = await resume(failed);
+    assert.equal(recovered.state, 'ready', recovered.reason);
+    assert.equal(recovered.sessionId, firstView.sessionId);
+    assert.equal((await resume(failed)).reason, 'request_not_reviewed', 'the same recovery cannot dispatch again');
+    assert.equal((await submit(next)).reason, 'request_not_reviewed', 'the recovered result needs its own acknowledgement');
+    const recoveredView = await read();
+    assert.match(recoveredView.text, /Results fixture/u);
+    assert.equal(recoveredView.pageUrl, origin + failed);
+    assert.equal((await review(recoveredView)).state, 'ready');
+    assert.equal((await browser.call('status')).state, 'ready');
+    assert.equal((await submit(next)).state, 'ready');
+    assert.deepEqual(requests.slice(sentBeforeResume.length), [failed, next]);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await owned.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
 test('signed manual completion closes only a stable authenticated document, saves once and resumes hidden without chat acknowledgement', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-manual-complete-')));

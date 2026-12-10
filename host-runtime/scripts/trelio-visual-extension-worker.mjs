@@ -296,6 +296,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   // The host may miss the private acknowledgement after work guards are
   // restored. Reissue that local receipt without replaying the transition.
   let publicSearchResumed = false;
+  // The failed GET and its one explicit recovery stay inside this worker.
+  // Only the native failure for the exact submitted URL can arm recovery.
+  let publicSearchAttempt;
+  function failedPublicSearch() {
+    const attempt = publicSearchAttempt;
+    if (requestPacing.state !== 'unknown' || guardFailed || !attempt?.failure
+      || documentFailures.get(attempt.tabId) !== attempt.failure || httpFailures.has(attempt.tabId)
+      || blockedRedirects.has(attempt.tabId)) return undefined;
+    return attempt;
+  }
+  function publicSearchDiagnostic() {
+    const attempt = failedPublicSearch();
+    return attempt && { ...attempt.failure, ...(!attempt.resumed ? { recovery: 'resume_public_search' } : {}) };
+  }
   // One explicitly copied selection lives only in this worker. In particular,
   // a hidden assistant must never paste from or write to the desktop clipboard.
   let copiedText, copyTimer;
@@ -1037,6 +1051,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               ...(Number.isInteger(httpStatus) && httpStatus >= 200 && httpStatus <= 599 ? { httpStatus } : {}),
               ...(params.responseErrorReason !== undefined ? { networkError: true } : {}),
             });
+            const search = publicSearchAttempt;
+            if (documentFrame === 'main' && params.responseErrorReason !== undefined && httpStatus === undefined
+              && search?.tabId === source.tabId && params.request?.method === 'GET' && search.url === params.request.url) {
+              search.failure = documentFailures.get(source.tabId);
+            }
           }
         }
         try {
@@ -1724,6 +1743,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   async function executeWithDialogs(op, args, navigationStage, signal) {
     signal?.throwIfAborted();
+    if (op === 'public-search-status') {
+      // This receipt remains available when the document guard blocks reading.
+      // Status neither selects a tab nor touches the renderer.
+      const documentDiagnostic = !manual && !authenticating && publicSearchDiagnostic();
+      return documentDiagnostic ? { state: 'error', reason: 'document_blocked', documentDiagnostic } : { state: 'ready' };
+    }
     // This private wire command works on an already acquired byte stream.
     // It does not open a document, resume a dialog or consume a frame token.
     if (op === 'fit-png-image') return fitPngImage(args, signal);
@@ -2623,6 +2648,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (guardFailed) throw documentBlocked(guardDiagnostic);
     if (op === 'navigate') {
       const url = allowedNavigation(args.url);
+      const recovery = args.publicSearchNavigation && requestPacing.state === 'unknown' && publicSearchAttempt?.failure
+        ? publicSearchAttempt : undefined;
+      if (recovery && (recovery.resumed || recovery.url !== url))
+        throw Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
       await waitForAgentDispatch(signal);
       submittedLogin = undefined;
       submittedPassword = undefined;
@@ -2633,6 +2662,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const tabs = (await chrome.tabs.query({ windowType: 'normal' })).filter(t => tabBudget.contains(t.id) && allowed(t.url));
       let target;
       if (tabs.length) target = preferredTab(tabs);
+      else if (recovery) throw Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
       else if (!tabBudget.canCreate) throw Error('tab_limit_reached');
       else if ((await chrome.windows.getAll({ windowTypes: ['normal'] })).length) target = await chrome.tabs.create({ url: 'about:blank', active: false });
       else target = (await chrome.windows.create({ url: 'about:blank', focused: false, width: 1440, height: 1000 })).tabs?.[0];
@@ -2640,6 +2670,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await attach(target.id);
       navigationStage?.('navigate_update');
       assertInputCurrent();
+      if (recovery) {
+        if (failedPublicSearch() !== recovery || recovery.tabId !== target.id)
+          throw Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
+        // Consume before dispatch. A lost acknowledgement must not let the
+        // caller send this recovery twice. The original pacing still applies.
+        recovery.resumed = true;
+      } else if (args.publicSearchNavigation && requestPacing.state === 'submitting') {
+        publicSearchAttempt = { tabId: target.id, url };
+      }
       requestPacing.recordDispatch();
       await chrome.tabs.update(target.id, { url });
       navigationStage?.('navigate_settle');
@@ -2727,6 +2766,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // observation, not an old result. Review itself dispatches no site input;
       // the 60s input TTL is still enforced before the eventual next action.
       if (!frame || frame.panel || args.frameId !== frame.frameId || args.frameId !== observedFrameId) throw Error('stale_frame');
+      if (requestPacing.state === 'unknown' && publicSearchAttempt?.failure
+        && (frame.tabId !== publicSearchAttempt.tabId || !matchesExpectedPage(frame.documentUrl, publicSearchAttempt.url))) throw Error('stale_frame');
       requestPacing.resultsReady();
       return captureText();
     }
@@ -2735,7 +2776,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!['navigate', 'click', 'key'].includes(action) || (action === 'key' && input.key !== 'Enter')) throw Error('invalid_input');
       // Re-enter the normal input path AFTER the remaining wait. Its frame,
       // manual gate, origin and original lease must still be valid then.
-      return requestPacing.submit(() => execute(action, input, navigationStage, signal));
+      return requestPacing.submit(() => {
+        publicSearchAttempt = undefined;
+        return execute(action, input, navigationStage, signal);
+      });
     }
     navigationStage?.('input_frame');
     let f = frame, point = args;
@@ -3281,11 +3325,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
           const reason = pacingReason || (['invalid_input', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'select_option_unavailable', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
+          const searchDiagnostic = publicSearchDiagnostic();
+          const documentDiagnostic = reason === 'document_blocked'
+            ? (error.documentDiagnostic === publicSearchAttempt?.failure ? searchDiagnostic : undefined) ?? error.documentDiagnostic
+            : reason === 'request_not_reviewed' ? searchDiagnostic : undefined;
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
             ...(reason === 'manual_control_active' && error.authenticationDiagnostic === 'credential_form_visible'
               ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),
-            ...(reason === 'document_blocked' && error.documentDiagnostic
-              ? { documentDiagnostic: error.documentDiagnostic } : {}),
+            ...(documentDiagnostic ? { documentDiagnostic } : {}),
             ...((message.operation === 'download-attachment' || internalDownloads.includes(message.operation)) && reason === 'navigation_blocked' && error.attachmentDiagnostic
               ? { attachmentDiagnostic: error.attachmentDiagnostic } : {}),
             ...(message.operation === 'download-audio' && reason === 'attachment_unsupported' && error.audioDiagnostic

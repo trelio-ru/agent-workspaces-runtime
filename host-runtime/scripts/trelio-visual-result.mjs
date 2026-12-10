@@ -112,11 +112,13 @@ export function validateVisualAttachmentDiagnostic(value) {
 // A document refusal separates failed native operations from a rejected
 // response or renderer. No registered stage can change the original refusal.
 export function validateVisualDocumentDiagnostic(value) {
-  if (!exact(value, ['stage', 'frame', 'httpStatus', 'networkError', 'resolution', 'failure'])) fail();
+  if (!exact(value, ['stage', 'frame', 'httpStatus', 'networkError', 'resolution', 'failure', 'recovery'])) fail();
   if (value.stage === 'response_rejected') {
     if (!['main', 'unresolved'].includes(value.frame)
       || value.httpStatus !== undefined && (!Number.isInteger(value.httpStatus) || value.httpStatus < 200 || value.httpStatus > 599)
       || value.networkError !== undefined && value.networkError !== true
+      || value.recovery !== undefined && (value.recovery !== 'resume_public_search'
+        || value.frame !== 'main' || value.networkError !== true || value.httpStatus !== undefined)
       || value.resolution !== undefined || value.failure !== undefined) fail();
   } else if (value.stage === 'response_interception') {
     // Older worker results and unidentified interception failures only carry
@@ -288,8 +290,10 @@ function validateResult(value, discardBrowserColorProfile) {
     validateVisualAttachmentDiagnostic(value.attachmentDiagnostic);
   }
   if (value.documentDiagnostic !== undefined) {
-    if (value.state !== 'error' || value.reason !== 'document_blocked') fail();
-    validateVisualDocumentDiagnostic(value.documentDiagnostic);
+    if (value.state !== 'error' || !['document_blocked', 'request_not_reviewed'].includes(value.reason)) fail();
+    const document = validateVisualDocumentDiagnostic(value.documentDiagnostic);
+    if (value.reason === 'request_not_reviewed'
+      && (document.stage !== 'response_rejected' || document.frame !== 'main' || !document.networkError || document.httpStatus !== undefined)) fail();
   }
   if (value.audioDiagnostic !== undefined) {
     if (value.state !== 'error' || value.reason !== 'attachment_unsupported' || value.diagnostic !== undefined) fail();
@@ -456,6 +460,9 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   const dialogInstruction = visualSiteDialogInstruction(value.reason) ?? (value.reason === 'manual_control_active'
     && !value.authenticationDiagnostic ? 'Browser input or observation is blocked. Report manual control only if it was explicitly requested or observed. Verify the original site state before repeating an action.' : undefined);
   const document = metadata.documentDiagnostic;
+  const searchRecoveryInstruction = document?.recovery === 'resume_public_search'
+    ? 'Chromium reported a network error for the previous public search. If the skill supports resume-search, call it once in the same session with the original input, including its page and region. Read and acknowledge the resumed results before submitting a new search.'
+    : undefined;
   let retirementInstruction;
   if (document?.stage === 'response_interception' && document.frame === 'unresolved'
     && document.resolution === 'block' && document.failure === 'request_retired') {
@@ -470,7 +477,7 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   const keychainInstruction = value.reason === 'keychain_read_pending'
     ? 'The original macOS Keychain read is still pending. If macOS is asking for access for this read, let the user respond in that system dialog. Use wait in the same session. Do not start another browser or ask for the website password.'
     : undefined;
-  const instruction = retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction ?? keychainInstruction;
+  const instruction = searchRecoveryInstruction ?? retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction ?? keychainInstruction;
   if (instruction) metadata.instruction = instruction;
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },

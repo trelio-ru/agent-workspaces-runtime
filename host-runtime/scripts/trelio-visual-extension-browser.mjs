@@ -517,6 +517,7 @@ export class ExtensionVisualBrowser {
   #authenticationTask; #mailAttempt;
   #assistantBrowserSecrets = false; #secretReservation; #protectedInputDispatched = false; #fixtureTlsSpki;
   #manualCompletionTimer; #manualCompletionPending = false; #manualCompletionEvidence; #manualSearchParameter;
+  #publicSearchFailureSeen = false;
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
@@ -720,7 +721,7 @@ export class ExtensionVisualBrowser {
     else throw fault('authentication_mail_invalid');
     return { ok: true, ...value };
   }
-  #searchParameterForSetup(url) {
+  #publicSearchParameter(url) {
     const policy = this.manualCompletion?.publicSearch;
     if (!policy) return undefined;
     const target = new URL(url);
@@ -731,7 +732,8 @@ export class ExtensionVisualBrowser {
   async #start(url, manual) {
     if (this.#child) return;
     this.#manualWindowPresentation = undefined;
-    this.#manualSearchParameter = manual ? this.#searchParameterForSetup(url) : undefined;
+    this.#publicSearchFailureSeen = false;
+    this.#manualSearchParameter = manual ? this.#publicSearchParameter(url) : undefined;
     this.#headless = visualBrowserHeadless(this.presentation, manual) || this.testHeadless;
     this.#state = 'preparing'; this.#manual = manual; this.#extensionReady = false; this.#authHandshake = false; this.#authSnapshotReady = false; this.#windowsClosed = false;
     // Reject a profile path we cannot support before reading the saved login,
@@ -1298,8 +1300,21 @@ export class ExtensionVisualBrowser {
     if (operation === 'capture-copy-link' && !this.captureCopyLink) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'paste-table' && !this.tablePaste || !validVisualArguments(operation, args)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'status') {
-      if (!this.#manual || !this.#manualSearchParameter) return Promise.resolve(this.#status());
-      const observation = this.#tail.then(() => this.#inspectManualSearch());
+      const manualSearch = this.#manual && this.#manualSearchParameter;
+      if (!manualSearch && !this.#publicSearchFailureSeen) return Promise.resolve(this.#status());
+      const observation = this.#tail.then(async () => {
+        if (manualSearch) return this.#inspectManualSearch();
+        if (!this.#manual && this.#child && !this.#closed && !this.#terminal && Date.now() < this.lease.deadlineAt) {
+          // Ask only after observed evidence of a failed search. The worker
+          // owns invalidation when a fresh document or review replaces it.
+          const value = await this.#send('public-search-status');
+          if (value.documentDiagnostic) return visualStatus('error', value.reason, {
+            sessionId: this.sessionId, documentDiagnostic: value.documentDiagnostic,
+          });
+          this.#publicSearchFailureSeen = false;
+        }
+        return this.#status();
+      });
       this.#tail = observation.catch(() => {});
       return observation;
     }
@@ -1468,7 +1483,7 @@ export class ExtensionVisualBrowser {
       }
       if (operation === 'setup' || operation === 'navigate') this.policy.navigate(args.url);
       if (operation === 'setup' && this.#child && (this.#headless && !this.testHeadless
-        || !this.#manual && this.#searchParameterForSetup(args.url))) {
+        || !this.#manual && this.#publicSearchParameter(args.url))) {
         // Explicit human setup is a navigation to the reviewed setup URL, not
         // recovery of a business submission. Persist the stopped auth profile
         // before one visible launch; keep this owner/session and original lease.
@@ -1521,6 +1536,11 @@ export class ExtensionVisualBrowser {
       if (Object.hasOwn(args, 'temporaryMimeType')) wireOperation = 'read-temporary-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const { pngThumbnail, svgThumbnail, ...wireArgs } = args;
+      // The signed route identifies both the original GET and an explicit
+      // resume through navigate. No public argument can grant this marker.
+      if ((operation === 'navigate' || operation === 'submit' && args.action === 'navigate')
+        && this.#publicSearchParameter(args.url))
+        wireArgs.publicSearchNavigation = true;
       const value = await this.#send(wireOperation, wireArgs, signal);
       signal?.throwIfAborted();
       // The form guard can refuse any ordinary observation or framed input.
@@ -1529,13 +1549,14 @@ export class ExtensionVisualBrowser {
         && (value.authenticationDiagnostic !== 'credential_form_visible' && (operation !== 'screenshot' || !this.#assistantBrowserSecrets)
           || value.state !== 'error'
           || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,reason,state')) throw fault('invalid_input');
+      if (value.documentDiagnostic?.recovery === 'resume_public_search') this.#publicSearchFailureSeen = true;
       if (value.state === 'error') return visualStatus('error', value.reason, { sessionId: this.sessionId,
         ...(value.authenticationDiagnostic !== undefined ? { authenticationDiagnostic: value.authenticationDiagnostic } : {}),
         ...(operation === 'download-attachment' && value.reason === 'navigation_blocked' && value.attachmentDiagnostic
           ? { attachmentDiagnostic: validateVisualAttachmentDiagnostic(value.attachmentDiagnostic) } : {}),
         ...(operation === 'download-audio' && value.reason === 'attachment_unsupported' && value.audioDiagnostic
           ? { audioDiagnostic: validateVisualAudioDiagnostic(value.audioDiagnostic) } : {}),
-        ...(value.reason === 'document_blocked' && value.documentDiagnostic
+        ...(['document_blocked', 'request_not_reviewed'].includes(value.reason) && value.documentDiagnostic
           ? { documentDiagnostic: validateVisualDocumentDiagnostic(value.documentDiagnostic) } : {}),
         ...(value.reason === 'http_document_failure' ? { httpStatus: value.httpStatus, origin: value.origin } : {}) });
       if (value.reason === 'protected_submit_dispatched') {
