@@ -68,13 +68,14 @@ function normalizeReferencePath(items, max) {
 // elements; there is no expression language or caller-selected attribute.
 function normalizeOrderedItemsPolicy(value) {
   const token = input => typeof input === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(input);
-  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass', 'selectionPath', 'requireExpanded', 'orderByNumber']
+  const optional = ['idPath', 'number', 'indexSeparator', 'selectedClass', 'selectionPath', 'selectionMarkerPath', 'requireExpanded', 'orderByNumber']
     .filter(key => Object.hasOwn(value ?? {}, key));
   // The prefix is removed with a literal comparison, outside any CSS
   // selector. A dot belongs to the prefix only, never the projected ID.
   if (!exact(value, ['root', 'item', 'idPrefix', ...optional])
     || typeof value.idPrefix !== 'string' || !/^[A-Za-z0-9_.-]{1,48}$/u.test(value.idPrefix)
     || optional.includes('selectedClass') && (!token(value.selectedClass) || optional.includes('selectionPath'))
+    || optional.includes('selectionMarkerPath') && optional.includes('selectionPath')
     || optional.includes('indexSeparator') && (!optional.includes('number') || !['-', '_'].includes(value.indexSeparator))
     || optional.includes('orderByNumber') && (value.orderByNumber !== true || !optional.includes('number'))) {
     throw Error('VISUAL_REFERENCE_POLICY_INVALID');
@@ -82,6 +83,7 @@ function normalizeOrderedItemsPolicy(value) {
   return { root: normalizeReferencePath(value.root, 3), item: normalizeReferenceMarker(value.item), idPrefix: value.idPrefix,
     ...(optional.includes('idPath') ? { idPath: normalizeReferencePath(value.idPath, 4) } : {}),
     ...(optional.includes('selectionPath') ? { selectionPath: normalizeReferencePath(value.selectionPath, 4) } : {}),
+    ...(optional.includes('selectionMarkerPath') ? { selectionMarkerPath: normalizeReferencePath(value.selectionMarkerPath, 4) } : {}),
     ...(optional.includes('requireExpanded') ? { requireExpanded: normalizeReferenceMarker(value.requireExpanded) } : {}),
     ...(optional.includes('number') ? { number: normalizeReferenceMarker(value.number) } : {}),
     ...(optional.includes('indexSeparator') ? { indexSeparator: value.indexSeparator } : {}),
@@ -567,6 +569,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     const childPath = markers => ':scope > ' + markers.map(selector).join(' > ');
     const idPath = policy.idPath && childPath(policy.idPath) + '[id]';
     const selectionPath = policy.selectionPath && childPath(policy.selectionPath);
+    const selectionMarkerPath = policy.selectionMarkerPath && childPath(policy.selectionMarkerPath);
     const numberPath = policy.number && childPath([policy.number]);
     const ids = [], checked = new Set();
     let selectedId;
@@ -602,7 +605,25 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // selection. Never inherit selection from a nested item's own control.
       const selection = selectionPath ? soleVisible(item, selectionPath) : item;
       if (!selection) return null;
-      if (policy.selectedClass ? (number || item).classList.contains(policy.selectedClass) : selection.getAttribute('aria-selected') === 'true') {
+      let hasSelectionMarker = false;
+      if (selectionMarkerPath) {
+        const markers = item.querySelectorAll(selectionMarkerPath);
+        if (markers.length > 1200) return null;
+        // Some lists render a dedicated child for selection, including
+        // while focus changes the decoration on the item or its number.
+        // A hidden child is no witness. Two visible children are ambiguous.
+        for (const marker of markers) {
+          if (!visible(marker)) continue;
+          if (hasSelectionMarker) return null;
+          hasSelectionMarker = true;
+        }
+      }
+      const selected = policy.selectedClass
+        ? (number || item).classList.contains(policy.selectedClass)
+        : !selectionMarkerPath && selection.getAttribute('aria-selected') === 'true';
+      if (selected || hasSelectionMarker) {
+        // Both forms may identify the same item. Different items make the
+        // entire observation ambiguous, regardless of the address.
         if (selectedId !== undefined) return null;
         selectedId = id;
       }

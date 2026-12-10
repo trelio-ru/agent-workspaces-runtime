@@ -431,6 +431,7 @@ export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect
 export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v2';
 export const VISUAL_ORDERED_ITEMS_API = 'trelio.visual-ordered-items/v1';
 export const VISUAL_ORDERED_NUMBER_API = 'trelio.visual-ordered-number/v1';
+export const VISUAL_ORDERED_SELECTION_MARKER_API = 'trelio.visual-ordered-selection-marker/v1';
 export const VISUAL_ORDERED_DOTTED_IDS_API = 'trelio.visual-ordered-dotted-ids/v1';
 export const VISUAL_ORDERED_DOCUMENT_TREE_API = 'trelio.visual-ordered-document-tree/v1';
 export const VISUAL_TEMPORARY_DOWNLOAD_API = 'trelio.visual-temporary-download/v2';

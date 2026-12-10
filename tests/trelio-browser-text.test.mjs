@@ -274,10 +274,14 @@ test('ordered items accept a closed signed route and return only bounded IDs', (
     assert.throws(() => normalizeVisualReferenceRoutes([{ ...route, ...change }], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   }
   const numbered = { ...policy, number: { className: 'position' }, orderByNumber: true };
-  for (const orderedItems of [numbered, { ...numbered, indexSeparator: '-' }]) {
+  const selectionMarkerPath = [{ tag: 'rect', className: 'chosen' }];
+  const marked = { ...numbered, selectionMarkerPath };
+  for (const orderedItems of [numbered, { ...numbered, indexSeparator: '-' }, marked,
+    { ...marked, selectedClass: 'selected' }]) {
     assert.deepEqual(normalizeVisualReferenceRoutes([{ ...route, orderedItems }], [origin], 'text')[0].orderedItems, orderedItems);
   }
-  for (const invalid of [{ ...numbered, orderByNumber: false }, { ...policy, orderByNumber: true }]) {
+  for (const invalid of [{ ...numbered, orderByNumber: false }, { ...policy, orderByNumber: true },
+    { ...tree.orderedItems, selectionMarkerPath }, { ...policy, selectionMarkerPath: [{ selector: '.chosen' }] }]) {
     assert.throws(() => normalizeVisualReferenceRoutes([{ ...route, orderedItems: invalid }], [origin], 'text'), /VISUAL_REFERENCE_POLICY_INVALID/u);
   }
   const args = { readOrderedItems: true, offset: 120 };
@@ -898,8 +902,8 @@ test('native public list follows committed redirects and preserves result order 
   assert.deepEqual(outsideList.linkedItems, { state: 'unavailable', items: [] });
 });
 
-// The thirteen navigations can need twelve intervals of shared browser pacing.
-const orderedItemsPacingBudgetMs = 12 * 15_000;
+// The seventeen navigations can need sixteen intervals of shared browser pacing.
+const orderedItemsPacingBudgetMs = 16 * 15_000;
 test('native ordered items read HTML and SVG lists through the same signed shape', {
   skip: process.env.TRELIO_TEXT_NATIVE_TEST !== '1', timeout: 60_000 + orderedItemsPacingBudgetMs,
 }, async t => {
@@ -911,6 +915,7 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   const htmlIdPrefix = 'chapter-container-t.';
   const svgPath = '/gallery/d/collection_1234/view';
   const plainSvgPath = '/portfolio/d/collection_1234/view';
+  const markedSvgPath = '/marked/d/collection_1234/view';
   const htmlIds = Array.from({ length: 121 }, (_, index) => `chapter-${index + 1}`);
   const svgIds = ['tamarind', 'rambutan'];
   let browser, server;
@@ -957,13 +962,17 @@ test('native ordered items read HTML and SVG lists through the same signed shape
     }
     const fixture = url.searchParams.get('fixture');
     const indexedIds = url.pathname === svgPath;
+    const usesSelectionMarker = url.pathname === markedSvgPath;
+    const marker = '<rect class="chosen" x="30" y="2" width="90" height="50"/>';
     // Mount the second tile first. Only the gallery also encodes a position
     // in the ID. Both layouts display the same independent visible numbers.
     return response.end(`<!doctype html><title>PRIVATE_SVG_TITLE</title><main id="previews">
       <svg class="rail" width="260" height="155">
         ${[1, 0].map(index => `<g class="preview" transform="translate(0 ${index * 70})"
           ${fixture === 'missing-first' && index === 0 ? 'style="display:none"' : ''}>
-          <text y="15" class="position ${index === 1 ? 'current' : ''}">${fixture === 'duplicate-ordinal' ? 1 : index + 1}</text>
+          <text y="15" class="position ${(!usesSelectionMarker && index === 1 || fixture === 'conflicting-selection' && index === 0) ? 'current' : ''}">${fixture === 'duplicate-ordinal' ? 1 : index + 1}</text>
+          ${usesSelectionMarker && index === 1 ? fixture === 'hidden-marker' ? marker.replace('<rect', '<rect style="display:none"')
+            : fixture === 'ambiguous-marker' ? marker + marker : marker : ''}
           <g><svg x="24" y="1" width="180" height="65">
             <g><g id="view-${indexedIds ? (fixture === 'wrong-index' ? 1 - index : index) + '-' : ''}${svgIds[index]}"><rect width="100" height="50"/>
               <g id="view-${index}-object-unrelated"><text y="22">PRIVATE_SVG_OBJECT</text></g>
@@ -987,6 +996,8 @@ test('native ordered items read HTML and SVG lists through the same signed shape
     { origin, prefix: '/gallery/d/', suffix: '/view', selector: slideSelector,
       orderedItems: { ...numberedItems, indexSeparator: '-' } },
     { origin, prefix: '/portfolio/d/', suffix: '/view', selector: slideSelector, orderedItems: numberedItems },
+    { origin, prefix: '/marked/d/', suffix: '/view', selector: slideSelector,
+      orderedItems: { ...numberedItems, selectionMarkerPath: [{ tag: 'rect', className: 'chosen' }] } },
   ];
   browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
     store: { directory, async prepare() {}, async read() {}, async write() {}, close() {} },
@@ -1058,6 +1069,18 @@ test('native ordered items read HTML and SVG lists through the same signed shape
   const incompleteSvg = await read(0);
   assert.equal(incompleteSvg.orderedItems, null);
   assert.equal(incompleteSvg.scanLimited, true);
+
+  const markedSvgAddress = markedSvgPath + '#slide=id.rambutan';
+  await navigate(markedSvgAddress);
+  const markedSvg = await read(0);
+  assert.equal(markedSvg.documentReference, origin + markedSvgAddress);
+  assert.deepEqual(markedSvg.orderedItems, svg.orderedItems);
+  for (const fixture of ['hidden-marker', 'ambiguous-marker', 'conflicting-selection']) {
+    await navigate(markedSvgPath + '?fixture=' + fixture + '#slide=id.rambutan');
+    const invalid = await read(0);
+    assert.equal(invalid.orderedItems, null, fixture);
+    assert.equal(invalid.scanLimited, true);
+  }
 
   await navigate(htmlAddress + '&fixture=credential');
   const credential = await read(0);

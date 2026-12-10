@@ -4,7 +4,9 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
 
 import {
   BROWSER_SESSION_API_VERSION,
@@ -433,11 +435,30 @@ test("background page binds its exact target, ignores another popup and avoids n
 
 test("explicit foreground and headless sessions create a fresh Playwright page after provider guards", async () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-browser-launch-modes-")));
-  // Playwright is a fixture here. On POSIX, the version probe should likewise
-  // use a fixture so a slow installed Chrome cannot change the launch options.
-  const chromeExecutable = process.platform === "win32" ? undefined : path.join(root, "chromium");
-  if (chromeExecutable) {
-    fs.writeFileSync(chromeExecutable, "#!/bin/sh\nprintf '%s\\n' 'Chromium 156.0.8078.4'\n", { mode: 0o700 });
+  // Playwright is a fixture here. Model the selected binary's version reply
+  // at the process boundary too, so background CI does not depend on a shell
+  // starting within the production Chromium probe's 2.5-second allowance.
+  const chromeExecutable = path.join(root, process.platform === "win32" ? "chrome.exe" : "chromium");
+  fs.writeFileSync(chromeExecutable, "fixture", { mode: 0o700 });
+  const actualExecFile = childProcess.execFile;
+  const probes = [];
+  let versionUnavailable = false;
+  const versionExecFile = (...args) => actualExecFile(...args);
+  versionExecFile[promisify.custom] = async (executable, args, options) => {
+    probes.push({ executable, args, timeout: options.timeout, versionFile: options.env.TRELIO_BROWSER_VERSION_FILE });
+    if (versionUnavailable) throw Error("fixture probe timeout");
+    return { stdout: process.platform === "win32" ? "156.0.8078.4" : "Chromium 156.0.8078.4\n", stderr: "" };
+  };
+  let launchFixture;
+  try {
+    // The isolated import captures the version fixture. Restore the native
+    // binding before launching so unrelated code still uses real processes.
+    childProcess.execFile = versionExecFile;
+    syncBuiltinESMExports();
+    ({ withPersistentBrowserSession: launchFixture } = await import("../host-runtime/scripts/trelio-browser-session.mjs?launch-mode-fixture"));
+  } finally {
+    childProcess.execFile = actualExecFile;
+    syncBuiltinESMExports();
   }
   const environment = { ...bindingEnvironment(), TRELIO_CACHE_HOME: path.join(root, "cache") };
   const prior = new Map(Object.keys(environment).map((name) => [name, process.env[name]]));
@@ -453,9 +474,11 @@ test("explicit foreground and headless sessions create a fresh Playwright page a
   } };`);
   try {
     Object.assign(process.env, environment);
-    for (const options of [{ headed: true, startInBackground: false }, { headed: false },
-      { headed: false, launchArguments: ["--user-agent=provider-test"] }]) {
-      await withPersistentBrowserSession({ ...options, chromeExecutable, profileDirectory: path.join(root, "profile"),
+    for (const { versionError = false, ...options } of [{ headed: true, startInBackground: false }, { headed: false },
+      { headed: false, launchArguments: ["--user-agent=provider-test"] }, { headed: false, versionError: true }]) {
+      versionUnavailable = versionError;
+      const previousProbes = probes.length;
+      await launchFixture({ ...options, chromeExecutable, profileDirectory: path.join(root, "profile"),
         downloadsDirectory: path.join(root, "downloads"), lockPath: path.join(root, "lock"),
         prepareContext: (context) => {
           const preferences = JSON.parse(fs.readFileSync(path.join(root, 'profile', 'Default', 'Preferences')));
@@ -467,18 +490,32 @@ test("explicit foreground and headless sessions create a fresh Playwright page a
           assert.ok(context.launchOptions.args.includes("--restore-last-session"));
           assert.deepEqual(context.launchOptions.viewport, { width: 1280, height: 900 });
           const userAgentArguments = context.launchOptions.args.filter(argument => argument.startsWith("--user-agent="));
-          if (options.headed || options.launchArguments) assert.deepEqual(userAgentArguments, options.launchArguments ?? []);
-          else {
+          if (options.headed || options.launchArguments || versionError) {
+            assert.deepEqual(userAgentArguments, options.launchArguments ?? []);
+          } else {
             assert.equal(userAgentArguments.length, 1);
-            assert.match(userAgentArguments[0], /^--user-agent=Mozilla\/5\.0 .* Chrome\/\d+\.0\.0\.0 /u);
-            if (chromeExecutable) assert.match(userAgentArguments[0], / Chrome\/156\.0\.0\.0 /u);
+            assert.match(userAgentArguments[0], /^--user-agent=Mozilla\/5\.0 .* Chrome\/156\.0\.0\.0 /u);
           }
         } }, async (page) => {
         assert.equal(await page.bringToFront(), "foreground-requested");
       });
+      assert.equal(probes.length - previousProbes, Number(!options.headed && !options.launchArguments));
       assert.equal(fs.existsSync(path.join(root, "lock")), false);
     }
-    await assert.rejects(() => withPersistentBrowserSession({ startInBackground: "false" }, () => {}),
+    // Assert after launch because the production probe handles execution
+    // errors and would otherwise also catch a failed fixture assertion.
+    for (const { executable, args, timeout, versionFile } of probes) {
+      assert.ok(timeout > 0 && timeout <= 2500);
+      if (process.platform === "win32") {
+        assert.equal(executable, path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
+        assert.deepEqual(args.slice(0, -1), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+        assert.equal(versionFile, chromeExecutable);
+      } else {
+        assert.equal(executable, chromeExecutable);
+        assert.deepEqual(args, ["--version"]);
+      }
+    }
+    await assert.rejects(() => launchFixture({ startInBackground: "false" }, () => {}),
       (error) => error.code === "BROWSER_SESSION_BACKGROUND_ARGUMENT_INVALID");
   } finally {
     for (const [name, value] of prior) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
