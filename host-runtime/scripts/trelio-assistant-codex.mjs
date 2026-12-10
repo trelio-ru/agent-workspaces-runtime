@@ -9,6 +9,7 @@ import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { sameLocalPath } from './trelio-local-path.mjs';
+import { CODEX_ASSISTANT_PLUGIN_IDS as ASSISTANT_PLUGIN_IDS, standaloneAssistantCodexServer } from './trelio-codex-routing.mjs';
 import { resolveCodexExecutable, buildCodexEnvironment } from './trelio-codex-conversation.mjs';
 import { ASSISTANT_WORKSPACE_DRAFT_TOOLS, ASSISTANT_WORKSPACE_ACCEPTED_TOOLS, ASSISTANT_NAMED_ARCHIVE_RECOVERY_TOOLS, ASSISTANT_TASK_MCP_READ_TOOLS, ASSISTANT_RECOVERED_OUTCOME_TOOLS,
   assistantConversationKeyMatches, validateAssistantPortableFinish, validateAssistantRetainedHandoff, validateAssistantTechnicalPrelude,
@@ -18,7 +19,7 @@ import { ASSISTANT_WORKSPACE_DRAFT_TOOLS, ASSISTANT_WORKSPACE_ACCEPTED_TOOLS, AS
   validateAssistantRetiredOutcomeEvidence, assistantRetiredOutcomeCompletion } from './trelio-assistant-inbox.mjs';
 import { ASSISTANT_RECONCILE_TASK_TOOLS, validateAssistantRetiredReconcile, ASSISTANT_RETIRED_TASK_READ_TOOLS, ASSISTANT_RETIRED_TASK_TOOLS, ASSISTANT_RETIRED_OUTCOME_TOOLS, validateAssistantRetiredPass } from './trelio-assistant-hook.mjs';
 import { ASSISTANT_PINNED_AUTHORITY_FILES, parseAssistantRunFileCommand, validateWorkspaceFileLocator } from './trelio-workspace-files.mjs';
-import { readAssistantHookComponentRequirement, verifyAssistantHookComponentIntegrity, assistantSkillGuideSelection, isAssistantSkillGuidePage, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
+import { readAssistantHookComponentRequirement, verifyAssistantHookComponentIntegrity, assistantSkillGuideSelection, isAssistantSkillGuidePage, projectAssistantSkillGuideResult, isCodexAssistantStandaloneShell, codexAssistantStandaloneShellsDirectory } from './trelio-workspace.mjs';
 import { parseAccountCommand, splitAccountArguments } from './trelio-skill-accounts.mjs';
 import { normalizeAssistantManagedVisualObservation } from './trelio-visual-session.mjs';
 import { inspectHistoricalTaskDelivery, matchesAssistantTaskSkillArtifact, matchesAssistantTaskSkillRead,
@@ -43,21 +44,24 @@ const ASSISTANT_EXECUTION_FEATURES = Object.freeze(['shell_tool','apps','multi_a
 // keep the admitted namespace directly callable in either mode.
 const ASSISTANT_DIRECT_TOOL_NAMESPACE = 'mcp__trelio_assistant';
 const ASSISTANT_REQUIRED_DISABLED_FEATURES = Object.freeze([...ASSISTANT_EXECUTION_FEATURES,'code_mode']);
-const ASSISTANT_PLUGIN_IDS = Object.freeze([
-  'trelio-digital-assistant@trelio-digital-assistants',
-  'trelio-digital-assistant-hooks@trelio-digital-assistants',
-]);
+// The stable loader supplies the shell root. An arbitrary MCP declaration
+// in Codex config cannot change which assistant runtime the writer launches.
+const assistantDirectCodexServer = (environment=process.env,configuration) => {
+  const configuredLoader=configuration?.mcp_servers?.['trelio-assistant']?.args?.[0];
+  const root=typeof configuredLoader==='string'&&path.isAbsolute(configuredLoader)
+    ?path.dirname(path.dirname(configuredLoader)):environment.TRELIO_PLUGIN_ROOT;
+  // The old scheduled parent can read the newly configured direct server
+  // during the handoff. Its owned thread still checks the exact command and
+  // the live connection, and never enables a foreign configuration.
+  if(!isCodexAssistantStandaloneShell({...environment,TRELIO_PLUGIN_ROOT:root}))return null;
+  const loaderPath=path.join(root,'scripts','trelio-host-runtime-loader.mjs');
+  return standaloneAssistantCodexServer({nodePath:process.execPath,loaderPath});
+};
 export const assistantCodexExecutionArguments = () => ['app-server','--listen','stdio://',
   ...ASSISTANT_EXECUTION_FEATURES.flatMap(name=>['--disable',name]),
   '-c',`features.code_mode={enabled=false,direct_only_tool_namespaces=["${ASSISTANT_DIRECT_TOOL_NAMESPACE}"]}`,
   '-c','web_search="disabled"'];
 
-/** Native configuration stays in this invocation's RAM. Copy ONLY enablement
- * decisions into the private JSON-RPC pipe, never commands, headers, credentials
- * or arbitrary configuration values. Every existing standalone server is
- * disabled; the sole permitted server must come from the verified assistant
- * plugin. A user server with the same name must never impersonate that plugin.
- * No config file, enabled setting or native hook trust is changed on disk. */
 const workspaceRecoveryTools=mode=>mode==='retired_calendar'||mode==='retired_reconcile'?ASSISTANT_RECONCILE_TASK_TOOLS
   :mode==='retired_draft'?ASSISTANT_RETIRED_TASK_TOOLS:mode==='retired_read'?ASSISTANT_RETIRED_TASK_READ_TOOLS
   :mode==='retired_outcome'?ASSISTANT_RETIRED_OUTCOME_TOOLS
@@ -71,7 +75,12 @@ const workspaceRecoveryModeFor=options=>options.retiredReconcile?(options.schedu
   :options.workspaceDraftRecovery?.workspaceDraft?.acceptedHead!==undefined
   ?'accepted':options.workspaceDraftRecovery?.workspaceDraft?.finishPending===true
     ?'finish_pending':Boolean(options.workspaceDraftRecovery);
-export const assistantCodexExecutionOverrides = (configuration,workspaceDraftRecovery=false) => {
+/** Scope this invocation through the existing native thread configuration.
+ * The legacy profile keeps its verified assistant plugin. The standalone
+ * profile uses its registered signed launcher and carries across the tool
+ * selection. Foreign server commands, headers and credentials stay outside
+ * the invocation. This only changes the owned writer's in-memory settings. */
+export const assistantCodexExecutionOverrides = (configuration,workspaceDraftRecovery=false,directServer=null) => {
   const object=value=>value!==null&&typeof value==='object'&&Object.getPrototypeOf(value)===Object.prototype;
   if(!object(configuration))fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
   const entries=key=>{
@@ -79,12 +88,24 @@ export const assistantCodexExecutionOverrides = (configuration,workspaceDraftRec
     if(!object(value)||Object.keys(value).length>1024)fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
     return Object.entries(value).map(([name,row])=>{
       if(!name.length||name.length>256||/[\0\r\n]/u.test(name)||!object(row))fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
-      return [name,{enabled:key==='plugins'&&ASSISTANT_PLUGIN_IDS.includes(name)&&row.enabled===true}];
+      return [name,{enabled:!directServer&&key==='plugins'&&ASSISTANT_PLUGIN_IDS.includes(name)&&row.enabled===true}];
     });
   };
   const plugins=Object.fromEntries(entries('plugins'));
-  if(plugins[ASSISTANT_PLUGIN_IDS[0]]?.enabled!==true)fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
-  if(workspaceDraftRecovery){
+  const mcp_servers=Object.fromEntries(entries('mcp_servers'));
+  if(directServer){
+    const configured=configuration.mcp_servers?.['trelio-assistant'];
+    if(!configured||configured.enabled===false||!sameLocalPath(configured.command,directServer.command)
+      ||!isDeepStrictEqual(configured.args,directServer.args))fail('ASSISTANT_MCP_RECONNECT_REQUIRED');
+    // Keep an explicit tool policy on the same saved direct registration.
+    // The writer selects the signed executable and only its exact server.
+    const enabled_tools=workspaceDraftRecovery?workspaceRecoveryTools(workspaceDraftRecovery)
+      .filter(name=>(!configured.enabled_tools||configured.enabled_tools.includes(name))&&!configured.disabled_tools?.includes(name))
+      :configured.enabled_tools;
+    mcp_servers['trelio-assistant']={...directServer,enabled:true,
+      ...(enabled_tools==null?{}:{enabled_tools}),...(configured.disabled_tools==null?{}:{disabled_tools:configured.disabled_tools})};
+  }else if(plugins[ASSISTANT_PLUGIN_IDS[0]]?.enabled!==true)fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
+  if(workspaceDraftRecovery&&!directServer){
     // A recovery turn can only see this Workspace surface. Intersect the
     // existing native allow/deny policy and preserve an explicit disable.
     // Never copy plugin command, env, auth or user consent configuration.
@@ -99,7 +120,7 @@ export const assistantCodexExecutionOverrides = (configuration,workspaceDraftRec
   return {
     features:{...Object.fromEntries(ASSISTANT_EXECUTION_FEATURES.map(name=>[name,false])),
       code_mode:{enabled:false,direct_only_tool_namespaces:[ASSISTANT_DIRECT_TOOL_NAMESPACE]}},
-    web_search:'disabled',plugins,mcp_servers:Object.fromEntries(entries('mcp_servers')),
+    web_search:'disabled',plugins,mcp_servers,
   };
 };
 
@@ -127,11 +148,9 @@ const verifyAssistantExecutionFeatures = async request => {
   fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
 };
 
-/** Discover the actual thread connections after its scoped overrides. The
- * native plugin identity, live connection and complete catalogue must all
- * agree. This is an executor boundary, not a tool-name blacklist: no foreign
- * MCP/browser bridge is allowed to join the assistant's tool registry. */
-const readAssistantExecutionServer = async (request,threadId,workspaceDraftRecovery) => {
+/** Read the catalogue from the writer itself so it can confirm the selected
+ * assistant MCP server actually connected and exposes the work tools. */
+const readAssistantExecutionServer = async (request,threadId,workspaceDraftRecovery,directServer) => {
   const result=await request('mcpServerStatus/list',{threadId,detail:'toolsAndAuthOnly',limit:100});
   if(!Array.isArray(result?.data)||result.data.length>100||result.nextCursor!==null)
     fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
@@ -143,7 +162,7 @@ const readAssistantExecutionServer = async (request,threadId,workspaceDraftRecov
     if(!row.tools||Object.getPrototypeOf(row.tools)!==Object.prototype||Object.keys(row.tools).length||row.toolsError!==null)
       fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
   const server=admitted[0];
-  if(admitted.length!==1||server?.name!=='trelio-assistant'||server.pluginId!==ASSISTANT_PLUGIN_IDS[0]
+  if(admitted.length!==1||server?.name!=='trelio-assistant'||(directServer?server.pluginId!=null:server.pluginId!==ASSISTANT_PLUGIN_IDS[0])
     ||server.toolsError!==null||!server.tools||Object.getPrototypeOf(server.tools)!==Object.prototype
     ||Object.keys(server.tools).length>256)fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
   // Native McpServerConnectionStatus uses camel-case notStarted and starting.
@@ -171,28 +190,27 @@ const readAssistantExecutionServer = async (request,threadId,workspaceDraftRecov
  * Re-read only this same complete catalogue in the same owned writer, within
  * the original signal/deadline. No other plugin, wrong tools, malformed page
  * or explicit connection error becomes acceptable or retryable. */
-const verifyAssistantExecutionServer = async(request,threadId,{workspaceDraftRecovery,signal})=>{
+const verifyAssistantExecutionServer = async(request,threadId,{workspaceDraftRecovery,signal,directServer})=>{
   const delays=[250,500,1000,2000,4000,8000,8000,8000];
   for(let attempt=0;;attempt++){
-    if(await readAssistantExecutionServer(request,threadId,workspaceDraftRecovery))return;
+    if(await readAssistantExecutionServer(request,threadId,workspaceDraftRecovery,directServer))return;
     if(attempt===delays.length)fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
     await wait(delays[attempt],undefined,{signal});
   }
 };
 
-/** Load only the fixed platform skill of the running verified plugin. The
- * exact two files are delivered in the turn's private developer instruction
- * field, so the role remains usable even without a command interpreter. A
- * same-name user skill or a linked replacement cannot supply the role. */
+/** Load the two workflow files from the exact profile root selected by the
+ * signed launcher. The writer sends them through the native developer
+ * instruction field in both installations. */
 const readAssistantWorkflow = async environment => {
   const refused=()=>fail('ASSISTANT_CODEX_EXECUTION_POLICY_UNAVAILABLE');
   // The stable loader supplies its exact root. Reuse that immutable release,
   // never scan siblings or use global skills/list (a different presentation).
   const plugin=environment.TRELIO_PLUGIN_ROOT;
   const home=environment.CODEX_HOME??path.join(environment.USERPROFILE??environment.HOME??'','.codex');
-  if(typeof plugin!=='string'||!path.isAbsolute(plugin)||!path.isAbsolute(home)
+  if(!isCodexAssistantStandaloneShell(environment) && (typeof plugin!=='string'||!path.isAbsolute(plugin)||!path.isAbsolute(home)
     ||!sameLocalPath(path.dirname(plugin),path.join(home,'plugins','cache','trelio-digital-assistants','trelio-digital-assistant'))
-    ||!/^\d{1,9}\.\d{1,9}\.\d{1,9}$/u.test(path.basename(plugin)))refused();
+    ||!/^\d{1,9}\.\d{1,9}\.\d{1,9}$/u.test(path.basename(plugin))))refused();
   const root=path.join(plugin,'skills','assistant-task-worker');
   const read=async file=>{
     const state=await fs.lstat(file,{bigint:true});
@@ -597,6 +615,10 @@ export const readAssistantCodexHookReadiness = async (cwd, options = {}) => {
   const runtimeVersion=(options.environment??process.env).TRELIO_HOST_RUNTIME_VERSION??null;
   if(runtimeVersion!==null&&(typeof runtimeVersion!=='string'||!/^\d+\.\d+\.\d+$/u.test(runtimeVersion)))fail('ASSISTANT_CODEX_READ_UNAVAILABLE');
   const environment=options.environment??process.env;
+  const currentDirect=assistantDirectCodexServer(environment);
+  const directFingerprint=directServer=>Object.freeze({fingerprint:createHash('sha256')
+    .update(JSON.stringify({runtimeVersion,directServer})).digest('hex')});
+  if(currentDirect)return directFingerprint(currentDirect);
   let component=null;
   try{if(environment.TRELIO_PLUGIN_ROOT)component=await readAssistantHookComponentRequirement(environment.TRELIO_PLUGIN_ROOT);}
   catch{fail('ASSISTANT_HOOK_REVIEW_REQUIRED');}
@@ -618,7 +640,17 @@ export const readAssistantCodexHookReadiness = async (cwd, options = {}) => {
       // native value without inventing a digest grammar or exposing it.
       ||h.handlerType!=='command'||typeof h.currentHash!=='string'||!h.currentHash.length
       ||h.currentHash.length>1024||h.currentHash.includes('\0'))
-      ||hooks.map(h=>h.eventName).sort().join(',')!==events.join(','))fail('ASSISTANT_HOOK_REVIEW_REQUIRED');
+      ||hooks.map(h=>h.eventName).sort().join(',')!==events.join(',')){
+      // During a configuration handoff the old parent can remain alive. Ask
+      // for its direct server only when the legacy hooks are not usable.
+      const staged=await fs.stat(codexAssistantStandaloneShellsDirectory(environment)).catch(()=>null);
+      if(staged?.isDirectory()){
+        const direct=await request('config/read',{includeLayers:false,cwd})
+          .then(value=>assistantDirectCodexServer(environment,value?.config),()=>null);
+        if(direct)return directFingerprint(direct);
+      }
+      fail('ASSISTANT_HOOK_REVIEW_REQUIRED');
+    }
     if(component){
       // Native trust remains authoritative. Additionally bind discovery to the
       // exact immutable dependency selected by the VERIFIED main package, not
@@ -660,9 +692,13 @@ export const readAssistantCodexPluginReadiness = async (cwd, options={}) => {
     const result=await request('mcpServerStatus/list',{serverName:'trelio-assistant',detail:'toolsAndAuthOnly'});
     const servers=result?.data;
     if(!Array.isArray(servers)||servers.length!==1)fail('ASSISTANT_MCP_RECONNECT_REQUIRED');
-    const server=servers[0],required=['begin_assistant_setup','finish_assistant_setup','get_assistant_setup_status',
+    const server=servers[0];
+    const directServer=assistantDirectCodexServer(options.environment)??(server?.pluginId==null
+      ? assistantDirectCodexServer(options.environment,(await request('config/read',{includeLayers:false,cwd})).config)
+      :null);
+    const required=['begin_assistant_setup','finish_assistant_setup','get_assistant_setup_status',
       'install_assistant_background','start_assistant_background','get_assistant_background_status'];
-    if(server.name!=='trelio-assistant'||server.pluginId!=='trelio-digital-assistant@trelio-digital-assistants'
+    if(server.name!=='trelio-assistant'||(directServer?server.pluginId!=null:server.pluginId!==ASSISTANT_PLUGIN_IDS[0])
       ||!['connected',null].includes(server.runtimeStatus)||server.toolsError!==null||!server.tools
       ||required.some(name=>server.tools[name]?.name!==name))fail('ASSISTANT_MCP_RECONNECT_REQUIRED');
     // A global native inventory can contain a cached catalogue and status
@@ -4319,10 +4355,11 @@ export const withAssistantCodexWriter = async (threadId,cwd,action,options={}) =
   const result=await readNative(null,async(_unused,request,_watchTerminal,writerSignal)=>{
     await verifyAssistantExecutionFeatures(request);
     const configuration=await request('config/read',{includeLayers:false,cwd:actual});
-    const config=assistantCodexExecutionOverrides(configuration?.config);
+    const config=assistantCodexExecutionOverrides(configuration?.config,false,assistantDirectCodexServer(options.environment,configuration?.config));
     // No plugin or standalone MCP is needed to hold the native writer.
     // These overrides are invocation-local and never enable user settings.
     for(const plugin of Object.values(config.plugins))plugin.enabled=false;
+    for(const server of Object.values(config.mcp_servers))server.enabled=false;
     await acquireAssistantThreadWriter(request,{threadId,cwd:actual,config});
     await requireEmptyThreadQueue(request,threadId);
     const observed=options.interruptedDelivery?{...options.interruptedDelivery,status:'interrupted'}:options.stoppedContinuation;
@@ -4484,7 +4521,8 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
     completed=await readNative(null,async(_thread,request,watchTerminal,ownedSignal)=>{
       await verifyAssistantExecutionFeatures(request);
       const {config}=await request('config/read',{includeLayers:false,cwd});
-      await acquireAssistantThreadWriter(request,{threadId,cwd,config:assistantCodexExecutionOverrides(config,confinement),execution});
+      const directServer=assistantDirectCodexServer(preflight.environment,config);
+      await acquireAssistantThreadWriter(request,{threadId,cwd,config:assistantCodexExecutionOverrides(config,confinement,directServer),execution});
       // Only the transaction that INSERTED the native pass can certify the
       // first attempt. An idempotent begin and an absent legacy field both
       // require the same independent read after acquiring this thread.
@@ -4497,7 +4535,7 @@ export const runAssistantTurn = async ({threadId,deliveryId,cwd,execution,taskCo
         // on expiry before it can authorize a missing marker.
         if(options.startState==='observe')fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
       }
-      await verifyAssistantExecutionServer(request,threadId,{workspaceDraftRecovery:confinement,signal:ownedSignal});
+      await verifyAssistantExecutionServer(request,threadId,{workspaceDraftRecovery:confinement,signal:ownedSignal,directServer});
       await verifyRetiredAnswerSource(request,threadId,deliveryId,scope,options.retiredAnswerCheck);
       // Hold this exact native writer through device/lease recheck and the
       // SQLite start CAS. A denied or disconnected preflight cannot send input.
@@ -4559,7 +4597,8 @@ const executeNativePass = async ({ threadId, deliveryId, cwd, workStateContext, 
   await ownedSession(async(_unused,request,watchTerminal,ownedSignal)=>{
     await verifyAssistantExecutionFeatures(request);
     const configuration=await request('config/read',{includeLayers:false,cwd});
-    const config=assistantCodexExecutionOverrides(configuration?.config,workspaceRecoveryMode);
+    const directServer=assistantDirectCodexServer(options.environment,configuration?.config);
+    const config=assistantCodexExecutionOverrides(configuration?.config,workspaceRecoveryMode,directServer);
     if(!newProvision){
       await acquireAssistantThreadWriter(request,{threadId,cwd,config,execution});
     }else{
@@ -4575,6 +4614,7 @@ const executeNativePass = async ({ threadId, deliveryId, cwd, workStateContext, 
       if(saved&&typeof saved.then==='function')fail('ASSISTANT_CODEX_DELIVERY_UNCERTAIN');
     }
     await verifyAssistantExecutionServer(request,threadId,{
+      directServer,
       workspaceDraftRecovery:workspaceRecoveryMode,signal,
     });
     await verifyRetiredAnswerSource(request,threadId,deliveryId,workStateContext,options.retiredAnswerCheck);

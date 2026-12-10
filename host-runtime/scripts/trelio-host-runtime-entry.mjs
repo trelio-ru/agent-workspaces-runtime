@@ -66,7 +66,7 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
     const pluginPolicy = argumentsAfterMode[1] === "background-install" && flags.length>0 && flags.length<=2
       && flags.every(flag=>/^--auto-update-(plugin|codex)=(on|off)$/u.test(flag))
       && new Set(flags.map(flag=>flag.split('=')[0])).size===flags.length;
-    if ((!pluginPolicy && argumentsAfterMode.length !== 2) || !["mcp", "hook", "request", "background", "workspace",
+    if ((!pluginPolicy && argumentsAfterMode.length !== 2) || !["mcp", "mcp-direct", "standalone-install", "hook", "request", "background", "workspace",
       "background-install", "background-status", "background-start", "background-remove"].includes(argumentsAfterMode[1])) {
       throw new Error("ASSISTANT_COMMAND_UNSUPPORTED");
     }
@@ -111,7 +111,7 @@ export const runHostRuntime = async ({
   const invocation = resolveHostRuntimeInvocation(rawArguments);
   assertHostRuntimeNamespace(invocation, environment);
   const isHook = invocation.mode === "hook" || invocation.profile === "assistant" && invocation.arguments[0] === "hook";
-  const isMcp = invocation.mode === "mcp" || invocation.profile === "assistant" && invocation.arguments[0] === "mcp";
+  const isMcp = invocation.mode === "mcp" || invocation.profile === "assistant" && ["mcp","mcp-direct"].includes(invocation.arguments[0]);
   // A downloaded runtime is meaningful only together with the exact shell and
   // runtime releases selected by the signed loader. Rejecting an incomplete
   // launch here keeps every child mode from inventing a stale fallback version.

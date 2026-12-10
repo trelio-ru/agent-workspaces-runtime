@@ -2593,6 +2593,23 @@ test('scoped overrides preserve disabled hooks and never copy user configuration
   }
 });
 
+test('standalone writer uses the registered direct server and preserves its enabled tools',()=>{
+  const plugin='trelio-digital-assistant@trelio-digital-assistants';
+  const direct={command:process.execPath,args:['signed-loader.mjs','bridge','assistant','mcp-direct']};
+  const configuration={plugins:{[plugin]:{enabled:true}},mcp_servers:{
+    'trelio-assistant':{...direct,enabled:true,enabled_tools:['get_task','get_task_sections'],disabled_tools:['get_task_sections']},
+    unrelated:{enabled:true,command:'PRIVATE'},
+  }};
+  const result=assistantCodexExecutionOverrides(configuration,'retired_read',direct);
+  assert.deepEqual(result.plugins,{[plugin]:{enabled:false}});
+  assert.deepEqual(result.mcp_servers,{
+    'trelio-assistant':{...direct,enabled:true,enabled_tools:['get_task'],disabled_tools:['get_task_sections']},
+    unrelated:{enabled:false},
+  });
+  configuration.mcp_servers['trelio-assistant'].args=['foreign.mjs'];
+  assert.throws(()=>assistantCodexExecutionOverrides(configuration,false,direct),{code:'ASSISTANT_MCP_RECONNECT_REQUIRED'});
+});
+
 test('a retired task can only read the original task or checkpoint its pinned draft',()=>{
   const plugin='trelio-digital-assistant@trelio-digital-assistants';
   const configuration={plugins:{[plugin]:{enabled:true}}};

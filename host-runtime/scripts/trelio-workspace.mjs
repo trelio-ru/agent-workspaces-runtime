@@ -1095,7 +1095,15 @@ export const usesCodexMcpRuntime = (manifest) => {
     || (matches(CODEX_RUNTIME_REMOTE_SERVER, "remote") && matches(CODEX_RUNTIME_LOCAL_SERVER, "local"));
 };
 
-const codexStandaloneShells = configDirectory => path.join(configDirectory, "native-clients", "codex", "shells");
+const codexStandaloneShells = (configDirectory,assistant=false) =>
+  path.join(configDirectory,"native-clients","codex",assistant?"assistant-shells":"shells");
+export const codexAssistantStandaloneShellsDirectory = environment =>
+  codexStandaloneShells(resolveWorkspaceBridgeConfigDirectory({environment}),true);
+export const isCodexAssistantStandaloneShell = (environment=process.env) => {
+  const root=environment.TRELIO_PLUGIN_ROOT;
+  return typeof root==="string"&&path.isAbsolute(root)&&/^[a-f0-9]{64}$/u.test(path.basename(root))
+    &&sameLocalPath(path.dirname(root),codexAssistantStandaloneShellsDirectory(environment));
+};
 
 /**
  * Inspect only the exact bundle that loaded this bridge. Cache scanning could
@@ -22719,6 +22727,10 @@ const CODEX_STANDALONE_SHELL_FILES = [
   "trelio-host-runtime-download.mjs",
   "trelio-mcp-startup-budget.mjs",
 ];
+const ASSISTANT_STANDALONE_WORKFLOW_FILES = [
+  "skills/assistant-task-worker/SKILL.md",
+  "skills/assistant-task-worker/references/work-state.md",
+];
 
 const codexStandaloneDiagnosticCommand = ({ configPath, nodePath, loaderPath }) => {
   const args = [loaderPath, "bridge", "doctor", "--client", "codex", "--codex-home", path.dirname(configPath), "--json"];
@@ -22745,41 +22757,41 @@ export const verifyCodexStandaloneMigration = async ({ environment, execFileComm
  * verifies the current package and uses its original version policy. No
  * Marketplace manifest, hook, skill, OAuth file or transcript crosses over.
  */
-export const installCodexStandaloneMcp = async ({
+export const stageCodexStandaloneShell = async ({
   shellRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = resolveWorkspaceBridgeConfigDirectory(),
-  configPath = resolveCodexConfigPath(),
-  nodePath = process.execPath,
-  migratePlugin = false,
-  verifyMigration = verifyCodexStandaloneMigration,
+  assistant = false,
 } = {}) => {
   if (!shellRoot || !path.isAbsolute(shellRoot)) throw new Error("TRELIO_CODEX_SHELL_REQUIRED");
-  const scripts = path.join(await fs.realpath(shellRoot), "scripts");
-  const files = await Promise.all(CODEX_STANDALONE_SHELL_FILES.map(async name => {
-    const source = path.join(scripts, name);
+  const sourceRoot=await fs.realpath(shellRoot);
+  const names=[...CODEX_STANDALONE_SHELL_FILES.map(name=>`scripts/${name}`),
+    // Keep the installed task role with the stable loader through migration.
+    // These are the two fixed instruction documents, not plugin code or state.
+    ...(assistant?ASSISTANT_STANDALONE_WORKFLOW_FILES:[])];
+  const files = await Promise.all(names.map(async name => {
+    const source = path.join(sourceRoot,name);
     const info = await fs.lstat(source);
     if (!info.isFile() || info.size > 256 * 1024) throw new Error("TRELIO_CODEX_SHELL_INVALID");
     return [name, await fs.readFile(source)];
   }));
   const digest = crypto.createHash("sha256")
-    .update(JSON.stringify(files.map(([name, bytes]) => [name, bytes.toString("base64")])))
+    .update(JSON.stringify(files.map(([name,bytes])=>[assistant?name:path.basename(name),bytes.toString("base64")])))
     .digest("hex");
-  const root = codexStandaloneShells(configDirectory);
+  const root = codexStandaloneShells(configDirectory,assistant);
   await ensurePrivateDirectory(root);
-  const directory = path.join(root, digest);
-  const targetScripts = path.join(directory, "scripts");
+  const directory = path.join(root,digest);
 
   // Every file is published without replacement. An interrupted first install
   // can retry its own exact bytes, and config never points to a partial bundle.
   await ensurePrivateDirectory(directory);
-  await ensurePrivateDirectory(targetScripts);
   const stage = await fs.mkdtemp(path.join(root, ".stage-"));
   try {
     await assertPrivatePathKind(stage, "directory");
     for (const [name, bytes] of files) {
-      const temporary = path.join(stage, name);
-      const target = path.join(targetScripts, name);
-      await fs.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+      const temporary=path.join(stage,path.basename(name));
+      const target=path.join(directory,name);
+      await ensurePrivateDirectory(path.dirname(target));
+      await fs.writeFile(temporary,bytes,{flag:"wx",mode:0o600});
       await assertPrivatePathKind(temporary, "file");
       try {
         await fs.link(temporary, target);
@@ -22792,9 +22804,17 @@ export const installCodexStandaloneMcp = async ({
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  const launcher = { configPath, nodePath, loaderPath: path.join(targetScripts, CODEX_STANDALONE_SHELL_FILES[0]) };
-  const installed = await configureCodexStandaloneMcp({ ...launcher, migratePlugin, verifyMigration });
-  return { ...installed, diagnosticCommand: codexStandaloneDiagnosticCommand(launcher) };
+  return path.join(directory,"scripts",CODEX_STANDALONE_SHELL_FILES[0]);
+};
+
+export const installCodexStandaloneMcp = async ({
+  shellRoot,configDirectory,configPath=resolveCodexConfigPath(),nodePath=process.execPath,
+  migratePlugin=false,verifyMigration=verifyCodexStandaloneMigration,
+} = {}) => {
+  const loaderPath=await stageCodexStandaloneShell({shellRoot,configDirectory});
+  const launcher={configPath,nodePath,loaderPath};
+  const installed=await configureCodexStandaloneMcp({...launcher,migratePlugin,verifyMigration});
+  return {...installed,diagnosticCommand:codexStandaloneDiagnosticCommand(launcher)};
 };
 
 /** MultiTool uses a local stdio command in its MCP configuration.

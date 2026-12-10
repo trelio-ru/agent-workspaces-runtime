@@ -997,6 +997,18 @@ const writeCodexConfigAtomically = async ({
 };
 
 const CODEX_WORKSPACES_PLUGIN_ID = "trelio-agent-workspaces@trelio-plugins";
+export const CODEX_ASSISTANT_MCP_SERVER = "trelio-assistant";
+export const CODEX_ASSISTANT_PLUGIN_IDS = Object.freeze([
+  "trelio-digital-assistant@trelio-digital-assistants",
+  "trelio-digital-assistant-hooks@trelio-digital-assistants",
+]);
+export const standaloneAssistantCodexServer = ({nodePath,loaderPath}) => ({
+  command:nodePath,
+  args:[loaderPath,"bridge","assistant","mcp-direct"],
+  env_vars:CODEX_STANDALONE_ENV_VARS,
+  tool_timeout_sec:660,
+  startup_timeout_sec:60,
+});
 const CODEX_STANDALONE_ENV_VARS = Object.freeze([
   "CODEX_MCP_NODE_PATH", "CODEX_BROWSER_USE_NODE_PATH", "CODEX_ELECTRON_RESOURCES_PATH", "CODEX_CLI_PATH",
   "CODEX_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "PATH",
@@ -1035,13 +1047,15 @@ const matchesStandaloneSetting = (statement, equalsIndex, expected) => {
   return typeof expected === "string" ? decodeComparableTomlString(value) === expected : value === String(expected);
 };
 
-const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath }) => {
-  const servers = standaloneCodexServers({ nodePath, loaderPath });
+const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant = false }) => {
+  const servers = assistant
+    ? new Map([[CODEX_ASSISTANT_MCP_SERVER,standaloneAssistantCodexServer({nodePath,loaderPath})]])
+    : standaloneCodexServers({ nodePath, loaderPath });
   const seen = new Map();
   const statements = scanTomlStatements(source);
-  const pluginTarget = ["plugins", CODEX_WORKSPACES_PLUGIN_ID, "enabled"];
+  const pluginIds = assistant ? CODEX_ASSISTANT_PLUGIN_IDS : [CODEX_WORKSPACES_PLUGIN_ID];
+  const pluginAssignments = new Map();
   let tablePath = [];
-  let pluginAssignment = null;
   for (const statement of statements) {
     const code = stripTrailingTomlComment(statement.text).trim();
     const isTable = code.startsWith("[") && code.endsWith("]");
@@ -1069,17 +1083,19 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath }) => {
     } else if ((!isTable || arrayTable) && keyPathEquals(key ?? [], ["mcp_servers"])) {
       failUnsupported("Секция mcp_servers задана inline. Для безопасного подключения нужны отдельные таблицы.");
     }
-    if (!key || !keyPathStartsWith(pluginTarget, key)) continue;
+    const pluginId = key && pluginIds.find(id => keyPathStartsWith(["plugins",id,"enabled"],key));
+    if (!pluginId) continue;
     if (isTable) {
       if (arrayTable) failUnsupported("Неподдерживаемая форма настроек Trelio plugin.");
       continue;
     }
     const value = stripTrailingTomlComment(statement.text).slice(assignment.equalsIndex + 1).trim();
-    if (!keyPathEquals(key, pluginTarget) || pluginAssignment || !["true", "false"].includes(value)) {
+    if (!keyPathEquals(key, ["plugins",pluginId,"enabled"]) || pluginAssignments.has(pluginId)
+      || !["true", "false"].includes(value)) {
       failUnsupported("Настройка Trelio plugin enabled должна быть единственным boolean.");
     }
     const offset = statement.text.indexOf(value, assignment.equalsIndex + 1);
-    pluginAssignment = { offset: statement.start + offset, value };
+    pluginAssignments.set(pluginId,{ offset: statement.start + offset, value });
   }
 
   for (const [name, fields] of seen) {
@@ -1087,7 +1103,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath }) => {
       failUnsupported(`Неполная регистрация MCP ${name}. Сохраните её и разрешите конфликт.`);
     }
   }
-  return { servers, seen, pluginAssignment };
+  return { servers, seen, pluginAssignments };
 };
 
 const CODEX_PLUGIN_MIGRATION_MESSAGE =
@@ -1098,9 +1114,9 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
   // This examines the saved profile even if Codex cannot launch either server.
   try {
     const state = await readCodexConfig(configPath);
-    const { servers, seen, pluginAssignment } = inspectCodexStandaloneConfig(state.source, { nodePath, loaderPath });
+    const { servers, seen, pluginAssignments } = inspectCodexStandaloneConfig(state.source, { nodePath, loaderPath });
     const missingServers = [...servers.keys()].filter(name => !seen.has(name));
-    const issue = pluginAssignment?.value === "true"
+    const issue = [...pluginAssignments.values()].some(entry=>entry.value==="true")
       ? { code: "TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", message: CODEX_PLUGIN_MIGRATION_MESSAGE }
       : missingServers.length > 0
         ? { code: "TRELIO_CODEX_MCP_REGISTRATION_MISSING",
@@ -1114,21 +1130,44 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
   }
 };
 
-export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false }) => {
-  const { servers, seen, pluginAssignment } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath });
+/** Read the loader selected by our exact direct config. A saved path alone
+ * cannot admit a foreign command or a partial registration. */
+export const readCodexAssistantStandaloneLoader = async ({
+  environment=process.env,nodePath,acceptLoader,configPath=resolveCodexConfigPath({environment}),
+}) => {
+  const {source}=await readCodexConfig(configPath,fs);
+  let table=[];
+  for(const statement of scanTomlStatements(source)){
+    const code=stripTrailingTomlComment(statement.text).trim();
+    if(code.startsWith("[")){table=parseTablePath(statement.text);continue;}
+    const assignment=readAssignment(statement.text);
+    if(!keyPathEquals(table??[],["mcp_servers",CODEX_ASSISTANT_MCP_SERVER])
+      ||!keyPathEquals(assignment?.keyPath??[],["args"]))continue;
+    const {values}=parseStringArray(statement.text,assignment.equalsIndex);
+    const loaderPath=values[0]?.comparable;
+    if(!acceptLoader(loaderPath))return null;
+    const {seen,pluginAssignments}=inspectCodexStandaloneConfig(source,{nodePath,loaderPath,assistant:true});
+    if(seen.has(CODEX_ASSISTANT_MCP_SERVER)&&![...pluginAssignments.values()].some(entry=>entry.value==="true"))return loaderPath;
+    return null;
+  }
+  return null;
+};
+
+export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, assistant = false }) => {
+  const { servers, seen, pluginAssignments } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, assistant });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  if (pluginAssignment?.value === "true" && !migratePlugin) {
+  const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
+  if (enabledPlugins.length && !migratePlugin) {
     throw new CodexRoutingConfigError("TRELIO_CODEX_PLUGIN_MIGRATION_REQUIRED", CODEX_PLUGIN_MIGRATION_MESSAGE);
   }
 
-  // Migrate both registrations and disable only the exact public plugin in one
-  // config replacement. OAuth, hooks, other plugins and all history stay in the
-  // same user profile. A fresh installation never creates a plugin setting.
-  const migratedPlugin = pluginAssignment?.value === "true";
+  // One config replacement adds the direct server and disables its own
+  // legacy plugin IDs. Rewrite from the end so changing one boolean keeps
+  // the other TOML offsets valid. Existing trust and other settings stay put.
+  const migratedPlugin = enabledPlugins.length>0;
   let nextSource = source;
-  if (migratedPlugin) {
-    const { offset } = pluginAssignment;
-    nextSource = source.slice(0, offset) + "false" + source.slice(offset + 4);
+  for (const {offset} of enabledPlugins.sort((a,b)=>b.offset-a.offset)) {
+    nextSource = nextSource.slice(0,offset)+"false"+nextSource.slice(offset+4);
   }
   for (const [name, settings] of servers) {
     if (seen.has(name)) continue;
@@ -1144,7 +1183,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
 };
 
 export const configureCodexStandaloneMcp = async ({
-  nodePath, loaderPath, migratePlugin = false, verifyMigration,
+  nodePath, loaderPath, migratePlugin = false, verifyMigration, assistant = false,
   configPath = resolveCodexConfigPath(), filesystem = fs,
 }) => {
   if (![nodePath, loaderPath].every(value => typeof value === "string" && path.isAbsolute(value)
@@ -1153,7 +1192,7 @@ export const configureCodexStandaloneMcp = async ({
       "Для MCP Codex нужны абсолютные пути к Node.js и загрузчику.");
   }
   const state = await readCodexConfig(configPath, filesystem);
-  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin });
+  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, assistant });
   // Opt-in alone does not establish that older App calls used these names.
   // Qualify the loaded plugin before replacing the exact config snapshot.
   if (patch.migratedPlugin && await verifyMigration?.() !== true) {
@@ -1167,8 +1206,10 @@ export const configureCodexStandaloneMcp = async ({
     currentSha256: sha256(state.bytes),
     nextBytes: Buffer.from((state.bom ? "\ufeff" : "") + patch.nextSource, "utf8"),
   } });
-  return { configurationPath: configPath, serverName: CODEX_RUNTIME_REMOTE_SERVER,
-    compatibilityServerName: CODEX_RUNTIME_LOCAL_SERVER,
+  return { configurationPath: configPath,
+    ...(assistant ? {serverName:CODEX_ASSISTANT_MCP_SERVER} : {
+      serverName:CODEX_RUNTIME_REMOTE_SERVER,compatibilityServerName:CODEX_RUNTIME_LOCAL_SERVER,
+    }),
     changed, migratedPlugin: patch.migratedPlugin, restartRequired: changed };
 };
 

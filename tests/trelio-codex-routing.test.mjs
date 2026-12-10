@@ -49,6 +49,23 @@ test("standalone config retains the original MCP App names and excludes the hist
   assert.doesNotMatch(fresh.nextSource, /plugins|token|runtimeSessionProof/u);
 });
 
+test("assistant standalone setup switches its two legacy plugins atomically and preserves human settings", () => {
+  const legacy=[
+    '[plugins."trelio-agent-workspaces@trelio-plugins"]', 'enabled = true', '',
+    '[plugins."trelio-digital-assistant@trelio-digital-assistants"]', 'enabled = true', '',
+    '[plugins."trelio-digital-assistant-hooks@trelio-digital-assistants"]', 'enabled = true', '',
+  ].join("\n");
+  const config={...standalonePaths,assistant:true};
+  const applied=buildCodexStandaloneMcpPatch(legacy,{...config,migratePlugin:true});
+  assert.equal(applied.migratedPlugin,true);
+  assert.match(applied.nextSource,/trelio-agent-workspaces@trelio-plugins"\]\nenabled = true/);
+  assert.match(applied.nextSource,/trelio-digital-assistant@trelio-digital-assistants"\]\nenabled = false/);
+  assert.match(applied.nextSource,/trelio-digital-assistant-hooks@trelio-digital-assistants"\]\nenabled = false/);
+  assert.match(applied.nextSource,/\[mcp_servers.trelio-assistant\]/);
+  assert.match(applied.nextSource,/"bridge","assistant","mcp-direct"/);
+  assert.deepEqual(buildCodexStandaloneMcpPatch(applied.nextSource,config),
+    {nextSource:applied.nextSource,migratedPlugin:false});
+});
 test("standalone installer leaves unknown MCP or plugin configuration intact", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "trelio-codex-mcp-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));

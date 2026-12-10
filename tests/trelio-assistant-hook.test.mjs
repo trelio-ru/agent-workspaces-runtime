@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import { createAssistantTaskHook, createAssistantHostState } from '../host-runtime/scripts/trelio-assistant-hook.mjs';
 import { detectAgentRuntimeAttestation } from '../host-runtime/scripts/trelio-runtime-attestation.mjs';
 import { withRuntimeHookPrivateSession } from '../host-runtime/scripts/trelio-hook-private-session.mjs';
-import { runAssistantEntry } from '../host-runtime/scripts/trelio-assistant-entry.mjs';
+import { prepareAssistantCodexMcpCall, runAssistantEntry } from '../host-runtime/scripts/trelio-assistant-entry.mjs';
 import { Readable,PassThrough } from 'node:stream';
 
 const memoryStore=()=>{
@@ -60,6 +60,42 @@ test('hook uses actual task conversation and fresh common signatures, never mode
   await assert.rejects(f.hook({...f.event(),session_id:crypto.randomUUID()},tool),/TASK_MISMATCH/);
   await assert.rejects(f.hook({...f.event(),session_id:undefined},tool),/SESSION_REQUIRED/);
   assert.equal(f.calls(),1);f.revoke();await assert.rejects(f.hook(f.event(),tool),error=>error.code==='ASSISTANT_ACCESS_DENIED');
+});
+test('standalone assistant MCP signs the native turn for the exact pass using the common session',async()=>{
+  const f=fixture(),tool='get_task';
+  const hookProof=verifyProof(f,await f.hook(f.event(),tool),tool);
+  const register=f.client.registerRuntime;
+  f.client.registerRuntime=async input=>{
+    assert.equal(input.previousRuntimeSessionId,undefined);
+    return register(input);
+  };
+  const clientInfo={name:'codex-mcp-client'};
+  const turn={turn_id:crypto.randomUUID(),thread_id:f.pass.threadId,model:'gpt-6.1-sol',reasoning_effort:'high'};
+  const metadata={threadId:f.pass.threadId,'x-codex-turn-metadata':turn};
+  const frames=[
+    {jsonrpc:'2.0',id:1,method:'initialize',params:{clientInfo}},
+    {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:tool,arguments:f.event().tool_input,_meta:metadata}},
+    {jsonrpc:'2.0',id:3,method:'tools/call',params:{name:tool,arguments:{...f.event().tool_input,_meta:metadata}}},
+    {jsonrpc:'2.0',id:4,method:'tools/call',params:{name:tool,arguments:{},_meta:{...metadata,threadId:crypto.randomUUID()}}},
+  ];
+  const responses=[],calls=[];
+  await runAssistantEntry(['mcp-direct'],{
+    input:Readable.from(frames.map(frame=>JSON.stringify(frame)+'\n')),
+    output:{write:line=>responses.push(JSON.parse(line))},
+    createMcp:async()=>({callTool:async(name,args)=>{calls.push(args);return {content:[]};}}),
+    preservePlugin:()=>assert.fail('standalone MCP does not retain an installed plugin'),
+    prepareDirectCall:(name,args,meta,client)=>prepareAssistantCodexMcpCall(name,args,meta,client,{
+      createTaskAdmission:async options=>createAssistantTaskHook({...f.options,...options}),
+    }),
+  });
+  assert.equal(calls.length,1);
+  const directProof=verifyProof(f,{hookSpecificOutput:{updatedInput:calls[0]}},tool);
+  assert.notEqual(directProof.runtimeSessionId,hookProof.runtimeSessionId);
+  const directSession=[...f.records.values()].find(record=>record.runtimeSessionId===directProof.runtimeSessionId);
+  assert.equal(directSession.observation.source,'codex_mcp');
+  assert.equal(directSession.observation.modelId,turn.model);
+  assert.deepEqual(responses.slice(2).map(r=>r.result.structuredContent.code),
+    ['ASSISTANT_HOOK_OBSERVATION_REQUIRED','ASSISTANT_HOOK_OBSERVATION_REQUIRED']);
 });
 test('lost registration survives hook restart with the same pending key; refresh keeps old snapshot',async()=>{
   const f=fixture(),tool='get_assistant_task';f.lose();

@@ -2172,8 +2172,11 @@ Exact legacy template bytes для распознавания при мигра�
   отказ для действующего подключения.
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
-  direct transcript recovery не распознаёт exec. Legacy hooks и assistant
-  execution сохраняют свой прямой маршрут. Диагностика проверяет доступные
+  direct transcript recovery не распознаёт exec. Direct assistant MCP shares
+  the native Codex observation and existing assistant proof lifecycle. Legacy
+  hooks use the unchanged route. The Windows direct migration uses atomic
+  common Codex registration, a private stable loader and the scheduled task's
+  existing idle handoff. Resume the same native task and keep its receipts. Диагностика проверяет доступные
   маршруты текущего чата. [Контракт](docs/agent-workspace-runtime.md#readiness-diagnostics).
 - OAuth Claude, Cursor и Antigravity использует закрытый signed launcher profile
   по [контракту](docs/agent-workspace-runtime.md#oauth-в-claude-cursor-и-antigravity).

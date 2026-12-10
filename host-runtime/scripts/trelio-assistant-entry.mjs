@@ -140,7 +140,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
   /** Ordinary-chat observation reuses the SAME session/key/refresh/proof engine
    * as tasks, with its own device-bound slot in the EXISTING OS private store.
    * No fake task/pass, human journal, model-selected identity or new hook trust. */
-  const createAssistantLocalSkillHook=({identity,host,store,client,common,observe=null,lock=null,now=Date.now})=>async event=>{
+  const createAssistantLocalSkillHook=({identity,host,store,client,common,observe=null,observationSource='codex_hook',lock=null,now=Date.now})=>async event=>{
     if(!UUID.test(event?.session_id??''))fail('ASSISTANT_HOOK_SESSION_REQUIRED');
     let supplied,input;
     if(event.hook_event_name==='PreToolUse'){
@@ -181,7 +181,7 @@ export const { ASSISTANT_SKILL_TOOLS, ASSISTANT_SKILL_FAILURE_CODES, assistantLo
         companyId=companies[0].companyId;
       }
       const observation=await(observe??detectAgentRuntimeAttestation)({hookInput:event});assertRuntimeHookBudget();
-      if(observation?.schemaVersion!==1||observation.clientFamily!=='codex'||observation.source!=='codex_hook'
+      if(observation?.schemaVersion!==1||observation.clientFamily!=='codex'||observation.source!==observationSource
         ||observation.evidenceLevel!=='local_observed'||!observation.modelId)fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
       const state=await ensureObservedAssistantSession({record,slot,store,observation,now,
         binding:{schemaVersion:1,assistantId:identity.assistantId,deviceId:identity.deviceId,threadId,companyId,projectId:input.projectId},
@@ -636,6 +636,47 @@ export const createProductionAssistantBackground = async () => {
   });
 };
 
+/** Migrate the paired device using the common Codex config transaction and
+ * the existing Windows scheduler handoff. The old parent can also use the
+ * newly configured direct server, so a failed handoff does not strand tasks.
+ */
+export const migrateProductionAssistantToStandaloneMcp = async ({
+  environment=process.env,context=productionContext,createHost=createAssistantRuntimeHost,
+}={}) => {
+  if(process.platform!=='win32')fail('ASSISTANT_BACKGROUND_PLATFORM_UNSUPPORTED');
+  const signal=AbortSignal.timeout(90_000);
+  const runtime=await createHost();
+  try {
+    return await runtime.coordinator.maintainPluginAtIdleBoundary(guard=>context(async(client,host)=>host.withSetupLock(async()=>{
+      const common=await import('./trelio-workspace.mjs');
+      const {configureCodexStandaloneMcp,resolveCodexConfigPath}=await import('./trelio-codex-routing.mjs');
+      const standalone=common.isCodexAssistantStandaloneShell(environment);
+      const oldLoader=await resolveHostRuntimeLoader({environment});
+      const loaderPath=standalone?oldLoader:await common.stageCodexStandaloneShell({
+        shellRoot:environment.TRELIO_PLUGIN_ROOT,configDirectory:host.configurationDirectory,assistant:true,
+      });
+      const assertIdle=async()=>{
+        await guard();
+        signal.throwIfAborted();
+        const current=await host.readIdentity();
+        if(current?.deviceId!==runtime.identity.deviceId||current?.assistantId!==runtime.identity.assistantId
+          ||current?.origin!==runtime.identity.origin||await host.readActivePass())fail('ASSISTANT_BACKGROUND_BUSY');
+      };
+      await assertIdle();
+      const config=await configureCodexStandaloneMcp({loaderPath,nodePath:process.execPath,
+        configPath:resolveCodexConfigPath({environment}),migratePlugin:true,assistant:true,
+        verifyMigration:async()=>{
+          await client.readHealth(signal);
+          await assertIdle();
+          return true;
+        }});
+      // The old runtime can already use the configured direct server. Its next
+      // own idle tick transfers the scheduled registration and exits cleanly.
+      return {state:standalone?'configured':'handoff_pending',changed:config.changed};
+    }),{signal}),signal);
+  } finally {await runtime.close();}
+};
+
 /** Explicit initial background installation also needs its executable hook
  * dependency, even when ongoing automatic updates are opted out. Reuse the
  * SAME private update intent and official native installer; no Desktop/trust
@@ -762,10 +803,11 @@ const productionSourceReads=async({common,identity,client,host,signal})=>{
 /** The host identity is selected by completed protected pairing, never tool
  * arguments or an inherited human thread. Every invocation gets its own native
  * ACL/DPAPI lifetime and the common non-sliding hook clock. */
-export const createProductionAssistantLocalSkillHook = async ({context=productionContext}={}) => context(async(client,host,store)=>
-  createAssistantLocalSkillHook({identity:client.identity,client,host,store,common:await import('./trelio-workspace.mjs')}));
+export const createProductionAssistantLocalSkillHook = async ({context=productionContext,observe,observationSource}={}) =>
+  context(async(client,host,store)=>createAssistantLocalSkillHook({identity:client.identity,client,host,store,
+    common:await import('./trelio-workspace.mjs'),observe,observationSource}));
 
-export const createProductionAssistantHook = async ({context=productionContext,allowLocal=false}={}) => context(async(client,hostState,store)=>{
+export const createProductionAssistantHook = async ({context=productionContext,allowLocal=false,observe,observationSource}={}) => context(async(client,hostState,store)=>{
   const common=await import('./trelio-workspace.mjs');
   if(allowLocal&&!await hostState.readActivePass())return createAssistantLocalSkillHook({identity:client.identity,client,host:hostState,store,common});
   const {createAssistantTaskHook}=await import('./trelio-assistant-hook.mjs');
@@ -774,7 +816,7 @@ export const createProductionAssistantHook = async ({context=productionContext,a
   const {runtimeHookSignal}=await import('./trelio-hook-private-session.mjs');
   const reads=await productionSourceReads({common,identity,client,host:hostState,signal:runtimeHookSignal()});
   return createAssistantTaskHook({identity,client,store,readActivePass:hostState.readActivePass,
-    confirmSourceProcessing:reads.confirmProcessing,lockDirectory:path.join(directory,'runtime-locks')});
+    confirmSourceProcessing:reads.confirmProcessing,lockDirectory:path.join(directory,'runtime-locks'),observe,observationSource});
 });
 
 /** Invoke the shared Workspace engine under this device/pass only. The
@@ -1593,12 +1635,29 @@ export const createForwardingAssistantMcp = async ({presentationProfile='task',r
 /** Bounded JSON-lines MCP facade for setup and declared read capabilities. No raw incoming body, transport
  * exception or store envelope is returned/logged. Calls are serialized, so two
  * exchanges from this client cannot race its one-use private journal. */
+/** The direct MCP lane reads the same outer Codex frame as a human chat.
+ * Only the trusted stdio adapter supplies an observation. Reuse the existing
+ * assistant binding, one-use proof and scoped key store for the exact call. */
+export const prepareAssistantCodexMcpCall = async (name,input,metadata,clientInfo,{
+  createTaskAdmission=createProductionAssistantHook,createLocalSkillAdmission=createProductionAssistantLocalSkillHook,
+}={}) => {
+  if(codes.has(name)||hostSetupToolNames().includes(name)||name==='get_assistant_status')return input;
+  const {observeCodexMcpTurn}=await import('./trelio-runtime-session.mjs');
+  const evidence=observeCodexMcpTurn(metadata,clientInfo);
+  if(!evidence)fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
+  const makeAdmission=name==='use_assistant_skill'?createLocalSkillAdmission:createTaskAdmission;
+  const sign=await makeAdmission({observe:async()=>evidence.observation,observationSource:evidence.observation.source});
+  const result=await sign({session_id:evidence.sessionId,hook_event_name:'PreToolUse',tool_input:input},name);
+  return result.hookSpecificOutput.updatedInput;
+};
+
 export const runAssistantSetupMcp = async ({ input = process.stdin, output = process.stdout,
   createSetup = createProductionAssistantSetup, createMcp = createForwardingAssistantMcp,
   createWorkspace = createAssistantWorkspaceExecutor,
   maintenanceRequest = requestCurrentAssistantRuntime, scheduleMaintenance = setInterval,
-  environment=process.env, preservePlugin=startLoadedCodexPluginPreservation } = {}) => {
-  let pluginPreservation=null;
+  environment=process.env, preservePlugin=startLoadedCodexPluginPreservation,
+  directCodex=false, prepareDirectCall=prepareAssistantCodexMcpCall } = {}) => {
+  let pluginPreservation=null,clientInfo;
   // Only the progress/heartbeat coordinator belongs to the stdio host. Creating
   // it inside each short private invocation lost the finish operation between
   // its running response and the next status call. Keep ONE lazy coordinator,
@@ -1650,13 +1709,18 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
     const respond = result => reply({ jsonrpc: '2.0', id: requestId, result });
     if (message.method === 'initialize' && !initialized) {
       initialized = true;
+      clientInfo=message.params?.clientInfo;
+      // A standalone session gets the same context recovery instruction over
+      // native MCP. There is no SessionStart hook to deliver it later.
+      const recovery=directCodex?await import('./trelio-context-recovery.mjs'):null;
       const response=respond({ protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: true } },
         serverInfo: { name: 'trelio-assistant', version: '1.0.0' },
-        instructions: 'This computer uses assistant device pairing, not human OAuth. Read enabled company skills with list_assistant_skills, then use_assistant_skill in this ordinary chat; no task or Run is required. Use the SAME skill instructions and commands as human users. Telegram/email/MAX source tools are background-source setup, not the skill catalogue. External actions still need their user authority.' });
+        instructions: 'This computer uses assistant device pairing, not human OAuth. Read enabled company skills with list_assistant_skills, then use_assistant_skill in this ordinary chat; no task or Run is required. Use the SAME skill instructions and commands as human users. Telegram/email/MAX source tools are background-source setup, not the skill catalogue. External actions still need their user authority.'
+          +(recovery?'\n\n'+recovery.TRELIO_COMPACTION_RECOVERY_CONTEXT:'') });
       // SAME immutable-shell preservation as the human MCP, after writing
       // initialize and outside the request queue. A marketplace update must not
       // delete the exact already trusted hook/loader paths of this live client.
-      pluginPreservation=preservePlugin({environment});
+      if(!directCodex)pluginPreservation=preservePlugin({environment});
       return response;
     }
     if (message.method === 'ping') return respond({});
@@ -1697,9 +1761,11 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
             throw Object.assign(new Error(), { code: 'ASSISTANT_TASK_INPUT_INVALID' });
           }
           const callProfile=assistantMcpCallProfile(presentationProfile,message.params.name,message.params.arguments);
-          const admitted=await withProxy((proxy, signal) => {
+          const admitted=await withProxy(async (proxy, signal) => {
             if (!proxy) throw Object.assign(new Error(), { code: 'ASSISTANT_HOST_NOT_CONFIGURED' });
-            return proxy.callTool(message.params.name, message.params.arguments, signal,{separateWorkspaceExecution:true});
+            const {name,arguments:input,_meta}=message.params;
+            const args=directCodex?await prepareDirectCall(name,input,_meta,clientInfo):input;
+            return proxy.callTool(name,args,signal,{separateWorkspaceExecution:true});
           },{interactiveSourceSetup:interactiveAssistantTool(message.params.name),
             acceptedMaterial:assistantCompletesAcceptedMaterial(message.params.name,message.params.arguments),callProfile});
           // The native request and its private process session are closed.
@@ -1797,15 +1863,19 @@ export const runAssistantEntry = async (args, options = {}) => {
     &&flags.every(flag=>/^--auto-update-(plugin|codex)=(on|off)$/u.test(flag))
     &&new Set(flags.map(flag=>flag.split('=')[0])).size===flags.length
     ?Object.fromEntries(flags.map(flag=>[names[flag.split('=')[0].slice('--auto-update-'.length)],flag.endsWith('=on')])):null;
-  if ((!pluginPolicy&&args.length !== 1) || !['mcp', 'hook', 'request', 'background', 'workspace',
+  if ((!pluginPolicy&&args.length !== 1) || !['mcp', 'mcp-direct', 'standalone-install', 'hook', 'request', 'background', 'workspace',
     'background-install', 'background-status', 'background-start', 'background-remove'].includes(args[0])) throw new Error('ASSISTANT_COMMAND_UNSUPPORTED');
   if (args[0].startsWith('background-')) {
     const manage = await (options.createBackground ?? createProductionAssistantBackground)();
     (options.output ?? process.stdout).write(JSON.stringify(await manage(args[0].slice('background-'.length),pluginPolicy??{})) + '\n');
     return;
   }
+  if (args[0] === 'standalone-install') {
+    (options.output??process.stdout).write(JSON.stringify(await migrateProductionAssistantToStandaloneMcp(options))+'\n');
+    return;
+  }
   if (args[0] === 'workspace') return runAssistantWorkspaceWorker(options);
-  if (args[0] === 'mcp') return runAssistantSetupMcp(options);
+  if (args[0] === 'mcp' || args[0] === 'mcp-direct') return runAssistantSetupMcp({...options,directCodex:args[0] === 'mcp-direct'});
   if (args[0] === 'background') return options.runBackground?options.runBackground(options):runAssistantBackground({...options,
     recordSupervisor:recordProductionAssistantSupervisor,maintainUnavailableWorker:maintainAssistantUnavailableWorker});
   if (args[0] === 'request') {
@@ -2483,7 +2553,9 @@ export const createAssistantRuntimeHost = async ({ context=productionContext, de
     return {identity:stableIdentity,coordinator,
       async hostHealth(signal){
         return invoke(async(live,host)=>{
-          const plugin=await host.readPluginUpdate(),codex=await host.readCodexUpdate();
+          const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
+          const plugin=isCodexAssistantStandaloneShell()?null:await host.readPluginUpdate();
+          const codex=await host.readCodexUpdate();
           const maintenance=!!(plugin&&!['ready','failed'].includes(plugin.stage)||codex&&!['ready','failed','registration_failed','service_failed'].includes(codex.phase));
           return maintainAssistantHostHealth({client:live,signal,maintenance,supervisorGeneration:(await host.readPluginSupervisor())?.generation??null,
             readJournal:()=>host.readHostHealthJournal(),writeJournal:value=>host.writeHostHealthJournal(value)});
@@ -2688,6 +2760,18 @@ export const runProductionAssistantBackgroundRecovery=async({context=productionC
   }),{signal,pluginMaintenance:true}),signal);}finally{await runtime.close();}
 };
 
+/** Look for a handoff only after the stable assistant installer staged its
+ * private loader. The existing maintenance lease owns native retargeting and
+ * the caller receives the same clean host_handoff used by plugin upgrades. */
+const readAssistantStandaloneHandoff=async(common,environment)=>{
+  if(!await fs.stat(common.codexAssistantStandaloneShellsDirectory(environment)).then(info=>info.isDirectory(),()=>false))
+    return null;
+  const {readCodexAssistantStandaloneLoader}=await import('./trelio-codex-routing.mjs');
+  return readCodexAssistantStandaloneLoader({environment,nodePath:process.execPath,acceptLoader:loader=>
+    typeof loader==='string'&&path.isAbsolute(loader)&&path.basename(loader)==='trelio-host-runtime-loader.mjs'
+    &&common.isCodexAssistantStandaloneShell({...environment,TRELIO_PLUGIN_ROOT:path.dirname(path.dirname(loader))})}).catch(()=>null);
+};
+
 /** Only the supervisor's signed tick enters plugin maintenance. An idle
  * model-facing MCP health call never closes the user's Desktop/setup chat.
  * Keep the existing SQLite coordinator lease and protected setup identity;
@@ -2696,10 +2780,13 @@ export const runProductionAssistantBackgroundRecovery=async({context=productionC
 export const runProductionAssistantPluginMaintenance = async (runtime,{context=productionContext,
   environment=process.env,platform=process.platform,signal}={}) => {
   if(platform!=='win32')return {state:'unsupported'};
+  const sharedRuntime=await import('./trelio-workspace.mjs');
+  if(sharedRuntime.isCodexAssistantStandaloneShell(environment))return {state:'disabled'};
+  const directLoader=await readAssistantStandaloneHandoff(sharedRuntime,environment);
   // Existing setup explicitly excluded Desktop restart. Preserve that contract
   // until the human opts this paired device into maintenance once at setup.
   const policy=await context(async(_client,host)=>({enabled:await host.readPluginUpdatesEnabled(),codex:await host.readCodexUpdate?.()}),{signal});
-  if(policy.enabled!==true)return {state:'disabled'};
+  if(policy.enabled!==true&&!directLoader)return {state:'disabled'};
   // A prior Desktop deployment owns its GUI lifecycle until read-back. Do not
   // start a plugin installation/restart over that unresolved private journal.
   // The ordinary tick proceeds directly to the Desktop recovery below.
@@ -2710,7 +2797,20 @@ export const runProductionAssistantPluginMaintenance = async (runtime,{context=p
     // This control plane deliberately remains reachable under a business
     // version floor, but revoked/expired/paused devices cannot maintain code.
     await lockedClient.readHealth(signal);
-    const common=await import('./trelio-workspace.mjs');
+    const common=sharedRuntime;
+    if(directLoader){
+      const guard=async()=>{
+        await coordinatorGuard();
+        if(await readAssistantStandaloneHandoff(common,environment)!==directLoader)fail('ASSISTANT_MCP_RECONNECT_REQUIRED');
+      };
+      await guard();
+      const legacyLoader=await resolveHostRuntimeLoader({environment});
+      const retarget=createAssistantWindowsBackground({environment,signal,previousLoaders:[legacyLoader],restartRequested:true,
+        readIdentity:lockedHost.readIdentity,verifyContact:async()=>{await guard();await lockedClient.heartbeat(signal);},
+        resolveLoader:async()=>directLoader});
+      await retarget('retarget');
+      return {state:'host_handoff',blockBusiness:true};
+    }
     const {resolveCodexExecutable,buildCodexEnvironment}=await import('./trelio-codex-conversation.mjs');
     const {maintainAssistantPlugin,runAssistantWindowsDesktop}=await import('./trelio-assistant-setup.mjs');
     const {readAssistantCodexPluginReadiness}=await import('./trelio-assistant-codex.mjs');
@@ -3095,8 +3195,11 @@ export const runAssistantBackground = async ({signal,request=requestCurrentAssis
     if(effective.aborted||initial===null)return {schemaVersion:1,state:'stopped'};
     // Keep the original one-attempt immutable-code/structural-write boundary.
     // No model/health tick starts until it has completed and read back normally.
-    pluginPreservation=preservePlugin({environment});
-    await pluginPreservation.ready;
+    const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
+    if(!isCodexAssistantStandaloneShell(environment)){
+      pluginPreservation=preservePlugin({environment});
+      await pluginPreservation.ready;
+    }
     if(effective.aborted)return {schemaVersion:1,state:'stopped'};
     const generation=randomUUID();
     await recordSupervisor(initial.identity,generation);
@@ -3269,7 +3372,8 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       let catalog=null;
       const state=await maintainAssistantHost({client,versions:versions(),update:async()=>{},
         probe:async signal=>{
-          const update=await host.readPluginUpdate?.();
+          const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
+          const update=isCodexAssistantStandaloneShell()?null:await host.readPluginUpdate?.();
           if(update?.failedVersion||update?.stage==='failed')fail('ASSISTANT_PLUGIN_UPDATE_FAILED');
           const codex=await host.readCodexUpdate?.();
           if(codex?.failedVersion||codex&&!['ready'].includes(codex.phase))fail('ASSISTANT_CODEX_UPDATE_FAILED');

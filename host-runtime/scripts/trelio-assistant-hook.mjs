@@ -1,4 +1,4 @@
-/** Assistant hook composes the ordinary observer, Ed25519 proof serializer,
+/** Assistant runtime admission composes the ordinary observer, proof serializer,
  * private-process deadline and state lock. It never reads human OAuth/state or
  * accepts model/effort/pass identity from the model's tool arguments. */
 import crypto from 'node:crypto';
@@ -14,7 +14,8 @@ const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 const exactObject=(value,keys)=>value && Object.getPrototypeOf(value)===Object.prototype
   && Object.keys(value).length===keys.length && keys.every(key=>Object.hasOwn(value,key));
-const sameObservation=(left,right)=>left && right && ['schemaVersion','clientFamily','modelId','effortLevel','evidenceLevel','source'].every(key=>left[key]===right[key]);
+const sameObservedSettings=(left,right)=>left && right && ['schemaVersion','clientFamily','modelId','effortLevel','evidenceLevel'].every(key=>left[key]===right[key]);
+const sameObservation=(left,right)=>sameObservedSettings(left,right)&&left.source===right.source;
 
 /** Shared observed-session lifecycle for task, intake and ordinary owner
  * chats. Callers validate their own binding and hold its SAME private mutex;
@@ -24,6 +25,10 @@ export const ensureObservedAssistantSession=async({record,slot,binding,store,obs
   let state=record?.ended?null:record?.state;
   if(state && (!uuid.test(state.runtimeSessionId??'') || !Number.isFinite(Date.parse(state.expiresAt))
     ||typeof state.privateKeyPkcs8!=='string'||state.privateKeyPkcs8.length>256||!state.observation))fail('ASSISTANT_HOOK_STATE_INVALID');
+  // The server refreshes a session only within its original observation
+  // source. Moving the same Codex chat from hooks to MCP registers a fresh
+  // key for its unchanged owner/pass binding instead of refreshing the hook.
+  if(state&&state.observation.source!==observation.source)state=null;
   if(!state||!sameObservation(state.observation,observation)||Date.parse(state.expiresAt)<=now()){
     const pending=record?.pending;
     const privateKey=pending&&sameObservation(pending.observation,observation)
@@ -175,12 +180,13 @@ export const validateAssistantActivePass=(value,identity)=>{
 };
 
 export const createAssistantTaskHook=({identity,client,store,readActivePass,lockDirectory,
-  confirmSourceProcessing=null,observe=detectAgentRuntimeAttestation,lock=withRuntimeStateLock,now=Date.now})=>{
+  confirmSourceProcessing=null,observe=detectAgentRuntimeAttestation,observationSource='codex_hook',
+  lock=withRuntimeStateLock,now=Date.now})=>{
   if(!uuid.test(identity?.assistantId??'') || !uuid.test(identity?.deviceId??'') || !path.isAbsolute(lockDirectory??'')
     || !store || !client || typeof readActivePass!=='function') fail('ASSISTANT_HOOK_SETUP_REQUIRED');
   return async (event,toolName)=>{
     // An inherited environment thread ID is not evidence for an assistant
-    // pass. The actual hook event must name the permanent task conversation.
+    // pass. The native observation must name the permanent task conversation.
     if(!uuid.test(event?.session_id??'')) fail('ASSISTANT_HOOK_SESSION_REQUIRED');
     assertRuntimeHookBudget();
     const pass=validateAssistantActivePass(await readActivePass(),identity);
@@ -240,9 +246,9 @@ export const createAssistantTaskHook=({identity,client,store,readActivePass,lock
       delete supplied.encryptedMaterialWitness;
       delete supplied.encryptedContent;
       const observation=await observe({hookInput:event});assertRuntimeHookBudget();
-      if(observation?.schemaVersion!==1 || observation.clientFamily!=='codex' || observation.source!=='codex_hook'
+      if(observation?.schemaVersion!==1 || observation.clientFamily!=='codex' || observation.source!==observationSource
         || observation.evidenceLevel!=='local_observed' || !observation.modelId) fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
-      if(pass.retiredPass&&record?.state&&!sameObservation(record.state.observation,observation))
+      if(pass.retiredPass&&record?.state&&!sameObservedSettings(record.state.observation,observation))
         fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
       const state=await ensureObservedAssistantSession({record,slot,store,observation,now,
         binding:{schemaVersion:1,passId:pass.passId,threadId:pass.threadId},

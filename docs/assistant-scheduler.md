@@ -3278,6 +3278,33 @@ continues to exclude plugin updates/Desktop restart unless this device explicitl
 opts into the following maintenance policy. Hook review and login remain human.
 
 
+### Direct assistant MCP in Codex (Windows)
+
+An already paired device can run `bridge assistant standalone-install` through
+its official signed loader. At the existing idle boundary it uses the ordinary
+Codex installer to stage the verified loader in the private configuration
+directory. The migration retains the two fixed task instruction documents.
+It adds the original `trelio-assistant` server in one config write and disables
+the two legacy assistant plugins. Unrelated MCP servers, native trust settings,
+pairing, task chats, schedules and the inbox stay in the same profile.
+
+The background supervisor sees the exact direct registration on its next idle
+tick. It transfers the existing Windows scheduled task to the stable loader
+through the normal retarget and clean handoff. The old parent can also use
+the configured direct server during the transition. A deferred attempt has
+not replaced the task registration. Verify the actual Windows task and a
+native turn before treating the migration as complete.
+
+The direct stdio server reads the current outer Codex MCP metadata through the
+same observer as an ordinary Codex chat. The existing assistant session engine
+binds each proof to the paired device and exact task pass, source intake or
+scoped setup. No proof comes from model arguments. The ordinary task lease,
+one-use signing, provider authorization and receipts still govern actions.
+The connection inventory on the owned native writer confirms the exact
+standalone server before the turn. The standalone supervisor skips plugin
+maintenance and continues signed runtime updates and the existing Codex
+Desktop update policy.
+
 ### Automatic assistant plugin maintenance (Windows)
 
 The human may opt this paired machine into plugin maintenance once through
