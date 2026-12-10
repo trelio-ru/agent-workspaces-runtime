@@ -2432,6 +2432,10 @@ skill or its validated declaration under the visual browser contract.
 desktop MCP. Проверяй её доставку для обычного браузера и навыков через
 [контракт](docs/visual-browser.md#standalone-browser).
 
+Native Chromium fixtures use bounded filesystem retries when removing their
+own stopped temporary profiles, because Windows can release file handles
+after the browser closes. Keep browser operations and assertions single-run.
+
 ## Git workflow
 
 - Канонический checkout регистрируется через `npm run git:configure-main` и

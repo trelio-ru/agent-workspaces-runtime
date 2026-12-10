@@ -911,7 +911,9 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     unblockBoot();
     try { await browser?.close(); } finally {
       await server.stop();
-      await fs.rm(directory, { recursive: true, force: true });
+      // Chromium can release its last Windows file handles after the fixture has closed.
+      // Retry disposal of the temporary profile only. The browser test is never rerun here.
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   }
 });

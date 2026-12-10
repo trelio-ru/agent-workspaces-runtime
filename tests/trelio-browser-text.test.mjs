@@ -925,7 +925,9 @@ test('native ordered items read HTML and SVG lists through the same signed shape
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
     }
-    await fs.rm(directory, { recursive: true, force: true });
+    // Chromium can release its last Windows file handles after the fixture has closed.
+    // Retry disposal of the temporary profile only. The browser test is never rerun here.
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   const keyFile = path.join(directory, 'leaf.key'), certFile = path.join(directory, 'leaf.pem');
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
@@ -1105,7 +1107,7 @@ test('native embedded details keep signed read and input on the exact panel and 
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
     }
-    await fs.rm(directory, { recursive: true, force: true });
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
   // Trust only the synthetic HTTPS leaf in this fixture Chromium.
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
@@ -1777,7 +1779,7 @@ for (const standaloneBrowser of [true, false]) test(`${standaloneBrowser ? 'ordi
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
       assert.equal(window?.running() ?? false, false, 'close leaves no owned Chromium process');
-      await fs.rm(directory, { recursive: true, force: true });
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   }
 });
