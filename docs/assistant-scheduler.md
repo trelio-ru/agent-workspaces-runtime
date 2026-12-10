@@ -3329,8 +3329,14 @@ is used for native and public metadata. This is only a discovery hint, never an
 installer, package verifier or authority to retry. Both exact `plugin-vX.Y.Z`
 and marketplace `vX.Y.Z` public Git refs must be published before install intent.
 An eligible release exceeds both the installed and latched failed version.
-The existing beforeInstall journal precedes source removal/addition as well as
-plugin add; unknown outcomes reconcile inventory, never repeat target install.
+After a confirmed Desktop upgrade, an already rolled-back legacy candidate can
+use the new installer once. Record this ordering in the same install receipt.
+When the immutable release keeps the installed hook companion, Windows closes
+the observed idle Desktop after writing the install intent and before source
+removal/addition or plugin add. The running app can hold the cache directory
+open while the native installer tries to rename it. A changed companion keeps
+its existing publication and trust flow. Unknown outcomes reconcile native
+inventory through the existing rollback.
 Native marketplace/list omits its configured ref. Observe only the exact official
 assistant table through the SAME bounded no-symlink UTF-8/TOML config reader;
 malformed, duplicate, inline, foreign or typed source settings refuse. The host

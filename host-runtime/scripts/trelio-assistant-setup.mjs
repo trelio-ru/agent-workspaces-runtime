@@ -1039,7 +1039,7 @@ export const runAssistantWindowsCodexService = async (operation,generation=null,
  * process is observed rather than closed again. Business receipts and chats
  * are never touched. A native hook-review result waits for the human unchanged. */
 export const maintainAssistantPlugin = async ({identity,readState,writeState,inventory,upgrade,desktop,probe,rollback,rollbackHost=null,hooks=null,activateHost=null,bootstrapHost=false,
-  guard=async()=>{}}) => {
+  desktopUpdateRecovered=false,guard=async()=>{}}) => {
   let state=await readState();
   let startedThisTick=false,optionalDiscovery=false,hostCurrent=false;
   const save=async patch=>{
@@ -1047,6 +1047,7 @@ export const maintainAssistantPlugin = async ({identity,readState,writeState,inv
     // Dropping only an old technical dependency intent when a NEW main
     // installation begins is not trust migration or mutation replay.
     if(patch.hookComponent===null)delete next.hookComponent;
+    if(patch.preInstallDesktopClose===null)delete next.preInstallDesktopClose;
     await writeState(state,next);state=next;
   };
   const recover=async()=>{
@@ -1163,11 +1164,42 @@ export const maintainAssistantPlugin = async ({identity,readState,writeState,inv
       const awaitingActivation=state.stage!=='ready';
       if(current.treeSha256!==state.targetTreeSha256)fail('ASSISTANT_PLUGIN_UPDATE_FAILED');
       optionalDiscovery=state.stage==='ready';
-      const result=await upgrade(state.failedVersion??current.version,async targetVersion=>{
+      // The old Windows installer tried to rename the cache while Desktop
+      // still owned its handles. After a confirmed Desktop upgrade, a fully
+      // rolled-back legacy candidate can use the corrected ordering once.
+      // Unknown installations and candidates already tried this way keep
+      // their existing no-replay fence.
+      const retryLegacyRollback=desktopUpdateRecovered&&!awaitingActivation&&!state.preInstallDesktopClose
+        &&state.failedVersion!==null&&state.targetVersion===state.previousVersion
+        &&state.targetTreeSha256===state.previousTreeSha256&&current.hookComponent;
+      const result=await upgrade(retryLegacyRollback?current.version:(state.failedVersion??current.version),async (targetVersion,{sameHookComponent=false}={})=>{
+        // A legacy retry is solely for this corrected path. A changed
+        // companion follows ordinary version admission and native review.
+        if(retryLegacyRollback&&targetVersion===state.failedVersion&&!sameHookComponent)
+          fail('ASSISTANT_PLUGIN_UPDATE_STATE_INVALID');
         optionalDiscovery=false;
+        const app=sameHookComponent?await desktop('inspect'):null;
         await guard();await save({previousVersion:awaitingActivation?state.previousVersion:current.version,
           previousTreeSha256:awaitingActivation?state.previousTreeSha256:current.treeSha256,
-          targetVersion,targetTreeSha256:null,stage:'installing',desktopGeneration:null,restarts:0,failures:0,failedVersion:null,hookComponent:null});
+          targetVersion,targetTreeSha256:null,stage:'installing',desktopGeneration:app?.generation??null,restarts:0,failures:0,failedVersion:null,hookComponent:null,
+          preInstallDesktopClose:app?true:null});
+        // Native Codex backs up the old Windows cache by renaming it. That
+        // operation fails while a Desktop process still holds a directory
+        // handle. Shut down the observed generation after publication and
+        // journaling, but before the updater's first marketplace mutation.
+        if(!app)return;
+        await guard();
+        let closed=app;
+        if(app.state==='running'){
+          try{closed=await desktop('close',app.generation);}
+          catch(error){
+            // A lost shutdown reply does not authorize another close. A
+            // positive stopped read still lets this same install continue.
+            closed=await desktop('inspect');
+            if(closed.state!=='stopped')throw error;
+          }
+        }
+        if(closed.state!=='stopped')fail('ASSISTANT_PLUGIN_DESKTOP_UNAVAILABLE');
       });
       optionalDiscovery=false;
       if(result.unchanged&&!awaitingActivation)return {state:'current',version:current.version,

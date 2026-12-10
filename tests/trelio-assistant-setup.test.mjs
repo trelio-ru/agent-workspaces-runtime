@@ -2600,19 +2600,24 @@ test('status returns native company locators without exposing policy/content or 
 });
 
 
-const pluginUpdateFixture=()=>{
+const pluginUpdateFixture=({sameHookComponent=false}={})=>{
   let state=null,current={state:'installed',version:'0.1.3',desiredVersion:'0.1.4',treeSha256:'a'.repeat(64)},
     generation='100:1000',starts=1,trusted=true,upgrades=0,installs=0;
+  if(sameHookComponent)current.hookComponent={pluginId:'trelio-digital-assistant-hooks@trelio-digital-assistants',version:'0.1.1',integritySha256:'c'.repeat(64)};
   const effects=[];const identity={assistantId:randomUUID(),deviceId:randomUUID()};
+  if(sameHookComponent)state={schemaVersion:1,...identity,previousVersion:current.version,previousTreeSha256:current.treeSha256,
+    targetVersion:current.version,targetTreeSha256:current.treeSha256,stage:'ready',desktopGeneration:generation,restarts:0,failures:0,failedVersion:null};
   const options={identity,readState:async()=>structuredClone(state),writeState:async(expected,next)=>{
     assert.deepEqual(expected,state);state=structuredClone(next);
   },inventory:async()=>({...current}),upgrade:async(version,before)=>{
     upgrades++;if(current.desiredVersion===version)return {unchanged:true};
-    await before(current.desiredVersion);assert.equal(state.stage,'installing');installs++;
+    await before(current.desiredVersion,{sameHookComponent});assert.equal(state.stage,'installing');
+    if(sameHookComponent)assert.equal(generation,null,'the native cache rename must run after Desktop releases its handles');
+    installs++;
     current={...current,version:current.desiredVersion,treeSha256:'b'.repeat(64)};return {version:current.version};
-  },desktop:async(operation,expected)=>{
+  },hooks:async()=>({matches:true}),desktop:async(operation,expected)=>{
     effects.push(operation);
-    if(operation==='close'){assert.equal(state.stage,'closing');assert.equal(generation,expected);generation=null;}
+    if(operation==='close'){assert.ok(['installing','closing'].includes(state.stage));assert.equal(generation,expected);generation=null;}
     if(operation==='start'){assert.equal(state.stage,'verifying');generation=`${++starts*100}:${starts*1000}`;}
     return {state:generation?'running':'stopped',generation};
   },probe:async()=>{effects.push('probe');if(!trusted)throw Object.assign(new Error(),{code:'ASSISTANT_HOOK_REVIEW_REQUIRED'});},guard:async()=>{}};
@@ -2620,11 +2625,50 @@ const pluginUpdateFixture=()=>{
 };
 
 test('plugin update is one native installation and graceful GUI restart, then current cycles do no GUI work',async()=>{
-  const f=pluginUpdateFixture();assert.deepEqual(await maintainAssistantPlugin(f.options),{state:'updated',version:'0.1.4'});
+  const f=pluginUpdateFixture({sameHookComponent:true});assert.deepEqual(await maintainAssistantPlugin(f.options),{state:'updated',version:'0.1.4'});
   assert.equal(f.state().stage,'ready');assert.equal(f.counts().installs,1);
   assert.deepEqual(f.effects,['inspect','close','inspect','inspect','start','inspect','probe']);
   f.effects.length=0;assert.deepEqual(await maintainAssistantPlugin(f.options),{state:'current',version:'0.1.4'});
   assert.deepEqual(f.effects,[]);assert.equal(f.counts().installs,1);
+});
+
+test('a confirmed Desktop upgrade retries a rolled-back legacy plugin with the cache closed',async()=>{
+  const f=pluginUpdateFixture({sameHookComponent:true});
+  f.current().desiredVersion='0.1.3';
+  await maintainAssistantPlugin(f.options);
+  Object.assign(f.state(),{failedVersion:'0.1.4'});
+  f.current().desiredVersion='0.1.4';
+  assert.equal((await maintainAssistantPlugin(f.options)).failedVersion,'0.1.4');
+  assert.deepEqual(f.effects,[]);
+  f.options.desktopUpdateRecovered=true;
+  assert.deepEqual(await maintainAssistantPlugin(f.options),{state:'updated',version:'0.1.4'});
+  assert.equal(f.state().failedVersion,null);
+  assert.equal(f.state().preInstallDesktopClose,true);
+  assert.equal(f.counts().installs,1);
+});
+
+test('a failed attempt with Desktop closed keeps the same candidate parked after verified rollback',async()=>{
+  const f=pluginUpdateFixture({sameHookComponent:true});
+  f.current().desiredVersion='0.1.3';
+  await maintainAssistantPlugin(f.options);
+  Object.assign(f.state(),{failedVersion:'0.1.4'});
+  f.current().desiredVersion='0.1.4';
+  f.options.desktopUpdateRecovered=true;
+  f.options.rollback=async()=>({...f.current()});
+  const original=f.options.upgrade;
+  let attempts=0;
+  f.options.upgrade=async(_version,before)=>{
+    await before('0.1.4',{sameHookComponent:true});
+    attempts++;
+    throw new Error('native installation did not advance');
+  };
+  assert.equal((await maintainAssistantPlugin(f.options)).state,'retrying');
+  f.options.upgrade=original;
+  assert.equal((await maintainAssistantPlugin(f.options)).state,'rolled_back');
+  assert.equal((await maintainAssistantPlugin(f.options)).failedVersion,'0.1.4');
+  assert.equal(f.state().preInstallDesktopClose,true);
+  assert.equal(attempts,1);
+  assert.equal(f.counts().installs,0);
 });
 
 test('changed hooks wait durably for native human trust; approval resumes without reinstall/restart or config writes',async()=>{
@@ -2822,10 +2866,14 @@ test('lost install reply reconciles the exact installed version after restart, w
 
 test('lost close/start replies preserve their journal and inspect the process generation instead of replaying an effect',async()=>{
   for(const operation of ['close','start']){
-    const f=pluginUpdateFixture(),desktop=f.options.desktop;let lost=true;
+    const f=pluginUpdateFixture({sameHookComponent:true}),desktop=f.options.desktop;let lost=true;
     f.options.desktop=async(...args)=>{const result=await desktop(...args);if(args[0]===operation&&lost){lost=false;throw Error('lost native reply');}return result;};
-    assert.equal((await maintainAssistantPlugin(f.options)).state,'retrying');
-    assert.equal((await maintainAssistantPlugin(f.options)).state,'updated');
+    const first=await maintainAssistantPlugin(f.options);
+    if(operation==='close')assert.equal(first.state,'updated','the stopped read lets the original installation continue');
+    else {
+      assert.equal(first.state,'retrying');
+      assert.equal((await maintainAssistantPlugin(f.options)).state,'updated');
+    }
     assert.equal(f.effects.filter(value=>value===operation).length,1);assert.equal(f.counts().installs,1);
   }
 });

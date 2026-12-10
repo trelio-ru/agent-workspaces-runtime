@@ -333,10 +333,10 @@ const activationRecord=value=>{
  * here. A pending/failed update is never evidence that an action can be replayed. */
 const pluginUpdateRecord = value => {
   const keys='assistantId,desktopGeneration,deviceId,failedVersion,failures,previousTreeSha256,previousVersion,restarts,schemaVersion,stage,targetTreeSha256,targetVersion';
-  const actual=value&&Object.keys(value).filter(key=>key!=='hookComponent').sort().join(',');
+  const actual=value&&Object.keys(value).filter(key=>key!=='hookComponent'&&key!=='preInstallDesktopClose').sort().join(',');
   const component=value?.hookComponent;
   if (!value || Object.getPrototypeOf(value)!==Object.prototype
-    || actual!==keys
+    || actual!==keys || Object.hasOwn(value,'preInstallDesktopClose')&&value.preInstallDesktopClose!==true
     || value.schemaVersion!==1 || !uuid.test(value.assistantId??'') || !uuid.test(value.deviceId??'')
     || !['ready','installing','installed','hook_installing','closing','starting','verifying','hook_review','retargeting','rolling_back','rollback_closing','rollback_retargeting','failed'].includes(value.stage)
     || ![value.previousVersion,value.targetVersion].every(v=>typeof v==='string'&&/^\d{1,9}\.\d{1,9}\.\d{1,9}$/u.test(v))

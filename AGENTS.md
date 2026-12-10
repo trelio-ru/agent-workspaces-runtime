@@ -1893,6 +1893,10 @@ publication tooling также остаются вне этого публичн
   remain intact. Ordinary MCP success refreshes contact without closing a reported
   update incident. The maintenance health check reads both update journals before
   reporting recovery. See the same maintenance contract.
+  Windows closes the observed idle Desktop before native cache replacement
+  when the pinned release keeps the installed hook companion. A confirmed
+  Desktop upgrade admits one new install of an already rolled-back candidate
+  under that ordering. A candidate with new hooks keeps its ordinary review.
   A terminal failed Desktop install permits ONE separately journaled idle
   registration-recovery restart after retained-signature and fresh readiness
   checks. It never repeats the MSIX Add-AppxPackage -Path, an uncertain original close or a

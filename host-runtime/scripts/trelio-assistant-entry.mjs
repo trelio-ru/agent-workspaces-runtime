@@ -2772,7 +2772,10 @@ export const runProductionAssistantPluginMaintenance = async (runtime,{context=p
     const parent=await lockedHost.readPluginSupervisor();
     const bootstrapHost=parent?.generation!==environment.TRELIO_ASSISTANT_SUPERVISOR_GENERATION
       ||parent?.runtimeVersion!==requireTrelioComponentVersions().hostRuntimeVersion;
-    return maintainAssistantPlugin({identity:runtime.identity,guard,inventory,bootstrapHost,
+    const codex=await lockedHost.readCodexUpdate?.();
+    const desktopUpdateRecovered=codex?.phase==='ready'&&codex.desktopGeneration!==null
+      &&codex.previousVersion!==codex.targetVersion;
+    return maintainAssistantPlugin({identity:runtime.identity,guard,inventory,bootstrapHost,desktopUpdateRecovered,
       readState:()=>lockedHost.readPluginUpdate(),
       writeState:(expected,next)=>lockedHost.writePluginUpdate(expected,next),
       upgrade:(current,beforeInstall)=>common.updateCodexPluginMarketplace({profile:'assistant',onlyIfNewerThan:current,beforeInstall,

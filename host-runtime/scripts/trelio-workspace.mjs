@@ -4487,16 +4487,24 @@ const codexMarketplaceSourceVersion=(manifest,profile)=>{
  * own startup from installing a rejected candidate. This bounded token-free
  * read still discovers future releases without temporarily unpinning native
  * configuration. Never execute response content or treat it as install proof. */
-export const readAssistantPluginLatestVersion=async({signal,fetchResponse=fetch}={})=>{
+const readAssistantMarketplace=async(ref,{signal,fetchResponse=fetch}={})=>{
   const deadline=AbortSignal.timeout(10_000);signal=signal?AbortSignal.any([signal,deadline]):deadline;
   signal.throwIfAborted();
-  const response=await fetchResponse('https://raw.githubusercontent.com/trelio-ru/digital-assistants/main/.agents/plugins/marketplace.json',
+  const response=await fetchResponse(`https://raw.githubusercontent.com/trelio-ru/digital-assistants/${ref}/.agents/plugins/marketplace.json`,
     {redirect:'error',credentials:'omit',cache:'no-store',signal});
   if(response.status!==200)throw new Error('Official assistant marketplace discovery failed.');
   const bytes=await readBoundedResponseBuffer(response,256*1024,'Assistant marketplace');signal.throwIfAborted();
   if(!isUtf8(bytes))throw new Error('Invalid official assistant marketplace encoding.');
-  let manifest;try{manifest=JSON.parse(bytes.toString('utf8'));}catch{throw new Error('Invalid official assistant marketplace JSON.');}
-  return codexMarketplaceSourceVersion(manifest,'assistant');
+  try{return JSON.parse(bytes.toString('utf8'));}catch{throw new Error('Invalid official assistant marketplace JSON.');}
+};
+
+export const readAssistantPluginLatestVersion=async options=>
+  codexMarketplaceSourceVersion(await readAssistantMarketplace('main',options),'assistant');
+const readAssistantPluginCandidateHookVersion=async (version,options)=>{
+  const manifest=await readAssistantMarketplace(`v${version}`,options);
+  if(codexMarketplaceSourceVersion(manifest,'assistant')!==version)
+    throw new Error('Assistant marketplace tag does not select the expected candidate.');
+  return codexMarketplaceSourceVersion(manifest,'assistantHooks');
 };
 
 /** Content-free native inventory for the same fixed updater/retention profile.
@@ -5015,6 +5023,7 @@ export const updateCodexPluginMarketplace = async ({
   loadedPluginVersion = PLUGIN_VERSION,
   retentionDirectory, profile = "human",signal,readPublishedRef=readAssistantPluginPublishedRef,
   readLatestVersion=readAssistantPluginLatestVersion,readSource=readCodexAssistantMarketplaceSource,
+  readCandidateHookVersion=readAssistantPluginCandidateHookVersion,
 } = {}) => {
   const selected = codexRetentionProfile(profile);
   let lastError = null;
@@ -5043,7 +5052,12 @@ export const updateCodexPluginMarketplace = async ({
       throw new Error('Assistant source changed during public discovery.');
     if(preserveLoadedPlugin)await retainLoadedCodexPluginInstallation({profile,retentionDirectory,
       loadedPluginDirectory:inventory.installedPath,loadedPluginVersion:inventory.version});
-    await beforeInstall(latest);
+    // Only a release keeping the installed companion has no dependency
+    // publication or native trust wait. Its immutable source can prove that
+    // before asking the caller to take Desktop offline for cache replacement.
+    const sameHookComponent=Boolean(inventory.hookComponent
+      &&await readCandidateHookVersion(latest,{signal})===inventory.hookComponent.version);
+    await beforeInstall(latest,{sameHookComponent});
     await assertOfficialCodexMarketplace({execFileCommand,environment,profile});
     const mutate=args=>runCodexPluginMutationWithRetention(()=>runCodexJsonCommand(args,{execFileCommand,environment}),
       {profile,preserveLoadedPlugin,loadedPluginDirectory,loadedPluginVersion,retentionDirectory});
