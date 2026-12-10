@@ -577,10 +577,10 @@ Both the owned process and the thread disable the local routing flags and
 designate `mcp__trelio_assistant` as direct-only. Codex can still advertise a
 wrapper when model metadata selects Code Mode. The wrapper's execution host
 stays disabled, and the assistant's tools remain directly callable.
-Thread-local overrides disable other plugins and all standalone MCP servers.
-They copy only enabled flags. The owned process must verify its actual
-feature inventory and the one connected `trelio-assistant` server from the exact
-installed assistant plugin. An incomplete inventory or tools on a disabled server
+Thread-local overrides retain only the installed assistant plugin on a legacy
+device or the registered signed assistant launcher on a standalone device.
+The owned process verifies its feature inventory and the one connected
+`trelio-assistant` server. An incomplete inventory or tools on a disabled server
 blocks execution. This does not update persisted Codex configuration, trust or
 human chat settings. The owned turn has a read-only sandbox with network disabled
 for commands, no execution environments and no native interactive approval.
@@ -3301,9 +3301,9 @@ binds each proof to the paired device and exact task pass, source intake or
 scoped setup. No proof comes from model arguments. The ordinary task lease,
 one-use signing, provider authorization and receipts still govern actions.
 The connection inventory on the owned native writer confirms the exact
-standalone server before the turn. The standalone supervisor skips plugin
-maintenance and continues signed runtime updates and the existing Codex
-Desktop update policy.
+standalone server before the turn. Setup and status leave legacy plugin
+maintenance inactive on migrated devices. The supervisor continues signed
+runtime updates and the existing Codex Desktop update policy.
 
 ### Automatic assistant plugin maintenance (Windows)
 

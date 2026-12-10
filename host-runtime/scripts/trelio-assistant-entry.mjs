@@ -616,24 +616,38 @@ export const createProductionAssistantSetup = async ({expectedOrigin='https://tr
 /** OS registration is composed only after an explicit setup call, never from
  * schema discovery or a task pass. The machine identity is the protected local
  * pairing; the model cannot choose a principal, executable or assistant UUID. */
-export const createProductionAssistantBackground = async () => {
+export const createProductionAssistantBackground = async ({environment=process.env,context=productionContext,
+  createBackground=createAssistantWindowsBackground}={}) => {
+  const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
+  const standalone=isCodexAssistantStandaloneShell(environment);
   const signal = AbortSignal.timeout(45_000);
-  return createAssistantWindowsBackground({
-    signal,
-    prepareDependencies:({identity})=>prepareAssistantHookComponentBootstrap({signal,expectedIdentity:identity}),
-    readIdentity: () => productionContext(client => client.identity, { signal }),
-    setPluginUpdates:(enabled,identity,registration)=>productionContext((_client,host)=>host.withSetupLock(()=>host.setPluginUpdatesEnabled(enabled,identity,registration)),{signal}),
-    setCodexUpdates:(enabled,identity)=>productionContext((_client,host)=>host.withSetupLock(()=>host.setCodexUpdatesEnabled(enabled,identity)),{signal}),
-    verifyContact: () => productionContext(client => client.heartbeat(), { signal }),
+  const manage=createBackground({
+    signal,environment,
+    prepareDependencies:standalone?null:({identity})=>prepareAssistantHookComponentBootstrap({signal,expectedIdentity:identity}),
+    readIdentity: () => context(client => client.identity, { signal }),
+    setPluginUpdates:standalone?null:(enabled,identity,registration)=>context((_client,host)=>host.withSetupLock(()=>host.setPluginUpdatesEnabled(enabled,identity,registration)),{signal}),
+    setCodexUpdates:(enabled,identity)=>context((_client,host)=>host.withSetupLock(()=>host.setCodexUpdatesEnabled(enabled,identity)),{signal}),
+    verifyContact: () => context(client => client.heartbeat(), { signal }),
     readDispatchStatus: ({signal:diagnosticSignal}) => readProductionAssistantDispatchStatus({signal:diagnosticSignal}),
-    readMaintenanceStatus:({signal:diagnosticSignal})=>productionContext(async(_client,host)=>{
-      const enabled=await host.readPluginUpdatesEnabled(),record=await host.readPluginUpdate();
+    readMaintenanceStatus:({signal:diagnosticSignal})=>context(async(_client,host)=>{
+      const enabled=!standalone&&await host.readPluginUpdatesEnabled();
+      const record=standalone?null:await host.readPluginUpdate();
       const codex=await host.readCodexUpdate();
       return {enabled,stage:record?.stage??'not_checked',lastCheckedVersion:record?.targetVersion??null,
         hookReviewRequired:record?.stage==='hook_review',codexUpdates:{enabled:await host.readCodexUpdatesEnabled(),
           stage:codex?.phase??'not_checked',lastCheckedVersion:codex?.targetVersion??null}};
     },{signal:diagnosticSignal}),
   });
+  if(!standalone)return manage;
+  return (operation,options)=>{
+    // Older setup cards can still supply the retired plugin option. The same
+    // scheduler registration honors its Codex update choice without invoking
+    // the plugin installer or carrying an old journal into readiness.
+    if(operation!=='install'||!options||!Object.hasOwn(options,'autoUpdatePlugin'))return manage(operation,options);
+    const policy={...options};
+    delete policy.autoUpdatePlugin;
+    return manage(operation,policy);
+  };
 };
 
 /** Migrate the paired device using the common Codex config transaction and
@@ -3117,8 +3131,11 @@ export const recordProductionAssistantSupervisor = async (identity,generation) =
  * parent when a new plugin/runtime floor prevents a fresh worker from loading.
  * Only global device metadata, verified native plugin code and the SAME idle
  * lease are used. No old business code, model turn or company content runs. */
-export const maintainAssistantUnavailableWorker = async ({environment,signal}={}) => {
-  if(process.platform!=='win32'||await productionContext((_client,host)=>host.readPluginUpdatesEnabled())!==true)
+export const maintainAssistantUnavailableWorker = async ({environment=process.env,signal}={}) => {
+  if(process.platform!=='win32')return {state:'disabled'};
+  const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
+  if(!isCodexAssistantStandaloneShell(environment)
+    &&await productionContext((_client,host)=>host.readPluginUpdatesEnabled())!==true)
     return {state:'disabled'};
   const runtime=await createAssistantRuntimeHost();
   try{

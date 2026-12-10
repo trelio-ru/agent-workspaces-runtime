@@ -11,9 +11,27 @@ import { createAssistantSetup, maintainAssistantPlugin, runAssistantWindowsDeskt
 import { createAssistantDeviceClient,createAssistantHttp,createAssistantMcpClient,AssistantTransportError } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { createAssistantHostState } from '../host-runtime/scripts/trelio-assistant-hook.mjs';
 import {createForwardingAssistantMcp,createAssistantWorkspaceExecutor,executeAssistantCompanyContextRequest,
-  assistantProductionContextSignal} from '../host-runtime/scripts/trelio-assistant-entry.mjs';
+  assistantProductionContextSignal,createProductionAssistantBackground} from '../host-runtime/scripts/trelio-assistant-entry.mjs';
+import {codexAssistantStandaloneShellsDirectory} from '../host-runtime/scripts/trelio-workspace.mjs';
 import { runAssistantSetupMcp, runAssistantEntry,requestCurrentAssistantRuntime,withAssistantNewWorkAdmission,assistantCatalogRevision, createAssistantRuntimeHost, assistantCoordinatorReadiness, runAssistantBackgroundTick, runAssistantBackground,
   executeAssistantRuntimeRequest,withAssistantEncryptedWorkspaceArguments,readProductionAssistantDispatchStatus,resolveAssistantPluginHandoffLoaders,ASSISTANT_LOCAL_CONNECTION_TOOL,ASSISTANT_SOURCE_SETUP_TOOL,ASSISTANT_EMAIL_SETUP_TOOL,ASSISTANT_EMAIL_VERIFY_TOOL,ASSISTANT_TELEGRAM_SETUP_TOOL,ASSISTANT_MAX_SETUP_TOOL,ASSISTANT_MAX_VERIFY_TOOL,ASSISTANT_ENCRYPTION_SETUP_TOOL } from '../host-runtime/scripts/trelio-assistant-entry.mjs';
+
+test('standalone background setup and status keep only native Codex maintenance',async()=>{
+  const environment={...process.env,TRELIO_PLUGIN_ROOT:path.join(codexAssistantStandaloneShellsDirectory(process.env),'f'.repeat(64))};
+  const host={readPluginUpdatesEnabled:()=>assert.fail('stale plugin policy'),
+    readPluginUpdate:()=>assert.fail('stale plugin journal'),readCodexUpdate:async()=>({phase:'ready',targetVersion:'2.0.0.0'}),
+    readCodexUpdatesEnabled:async()=>true};
+  let background;
+  const manage=await createProductionAssistantBackground({environment,context:action=>action({},host),
+    createBackground:options=>{background=options;return async(operation,policy)=>({operation,policy});}});
+  assert.equal(background.prepareDependencies,null);
+  assert.equal(background.setPluginUpdates,null);
+  assert.deepEqual(await manage('install',{autoUpdatePlugin:true,autoUpdateCodex:false}),
+    {operation:'install',policy:{autoUpdateCodex:false}});
+  const maintenance=await background.readMaintenanceStatus({});
+  assert.equal(maintenance.enabled,false);
+  assert.deepEqual(maintenance.codexUpdates,{enabled:true,stage:'ready',lastCheckedVersion:'2.0.0.0'});
+});
 
 test('plugin handoff validates only the new loader while retaining literal pruned-old native comparators',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-pruned-handoff-'));
