@@ -36,6 +36,12 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- Прямой MCP ассистента подписывает `use_assistant_skill` из метаданных
+  конкретного вызова Codex. Группа инструментов настройки определяет каталог,
+  а допуск выполнения использует существующую сессию обычного чата. Выбор
+  компании не начинает операцию и отбрасывает proof из аргументов модели.
+  [Контракт](docs/assistant-scheduler.md#direct-assistant-mcp-in-codex-windows).
+
 - Encrypted local skill discovery preserves per-name results from the shared
   matcher under the [skill-awareness contract](docs/agent-workspace-runtime.md#skill-awareness).
 - The generated MCP projection compacts a nested Run overview on every

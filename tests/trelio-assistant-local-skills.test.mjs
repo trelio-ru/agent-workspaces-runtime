@@ -18,7 +18,7 @@ const {executeAssistantLocalSkillTool,withAssistantLocalSkillProfile,assistantLo
   executeAssistantRuntimeRequest,createForwardingAssistantMcp}=
   await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
 const {withRuntimeHookPrivateSession}=await import('../host-runtime/scripts/trelio-hook-private-session.mjs');
-const {runAssistantEntry}=await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
+const {prepareAssistantCodexMcpCall,runAssistantEntry}=await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
 const origin='https://interactive-skill.example.test',companyId=randomUUID(),memberId=randomUUID();
 const identity={schemaVersion:1,origin,assistantId:randomUUID(),deviceId:randomUUID()};
 const credential='tda_'+'s'.repeat(43),prefix='/api/digital-assistants/runtime/source-skills/skills';
@@ -380,4 +380,49 @@ test('ordinary-chat discovery stays bounded and does not advertise attestation o
     for(const tool of ASSISTANT_SKILL_TOOLS){assert.equal(tool.inputSchema.additionalProperties,false);
       for(const key of ['runtimeSessionProof','observation','credential','password'])assert.equal(tool.inputSchema.properties[key],undefined);}
   }finally{encoding.free();}
+});
+
+test('direct Codex MCP signs ordinary skill calls before forwarding them to the shared worker',async()=>{
+  const setupThread=randomUUID();
+  const metadata={threadId:setupThread,'x-codex-turn-metadata':{
+    thread_id:setupThread,turn_id:randomUUID(),model:'gpt-6.1-sol',reasoning_effort:'high'}};
+  const catalogue={companyId,projectId:null,skillId:'avito',offset:0,limit:10};
+  const setup={companyId,projectId:null,skillId:'avito',releaseId,clientRequestId:randomUUID(),
+    operation:'run',parameters:{arguments:['account','list']}};
+  const call=(id,name,args,_meta)=>({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args,_meta}});
+  const frames=[
+    {jsonrpc:'2.0',id:1,method:'initialize',params:{clientInfo:{name:'codex-mcp-client'}}},
+    call(2,'list_assistant_skills',catalogue),
+    call(3,'use_assistant_skill',setup,metadata),
+    call(4,'use_assistant_skill',{...setup,runtimeSessionProof:{signature:'model-input'}}),
+    call(5,'use_assistant_skill',{...setup,companyId:null,clientRequestId:randomUUID(),
+      runtimeSessionProof:{signature:'model-input'}},metadata),
+  ];
+  const results=[],forwarded=[],beforeBegins=begins;
+  const setupClient={companies:async()=>[{companyId,companySlug:'synthetic'},
+    {companyId:randomUUID(),companySlug:'other'}]};
+  await runAssistantEntry(['mcp-direct'],{
+    input:Readable.from(frames.map(frame=>JSON.stringify(frame)+'\n')),
+    output:{write:line=>results.push(JSON.parse(line))},
+    createMcp:async()=>({callTool:async(name,args)=>{
+      forwarded.push({name,args});
+      return executeAssistantLocalSkillTool(name,args,{identity,host,store,client:setupClient,common});
+    }}),
+    prepareDirectCall:(name,args,meta,clientInfo)=>prepareAssistantCodexMcpCall(name,args,meta,clientInfo,{
+      createLocalSkillAdmission:async options=>createAssistantLocalSkillHook({
+        identity,host,store,client:setupClient,common,lock:async(_file,action)=>action(),...options}),
+      createTaskAdmission:()=>assert.fail('ordinary setup must use the existing owner-chat admission'),
+    }),
+  });
+  assert.equal(results[1].result.skill.currentReleaseId,releaseId);
+  assert.equal(results[2].result.structuredContent.code,undefined);
+  assert.ok(Array.isArray(results[2].result.structuredContent.accounts));
+  const session=sessions.get(forwarded[1].args.runtimeSessionProof.runtimeSessionId);
+  assert.equal(session.clientSessionId,setupThread);
+  assert.equal(session.observation.source,'codex_mcp');
+  assert.equal(results[3].result.structuredContent.code,'ASSISTANT_HOOK_OBSERVATION_REQUIRED');
+  assert.equal(results[4].result.state,'company_selection_required');
+  assert.equal(forwarded.length,3);
+  assert.equal(Object.hasOwn(forwarded[2].args,'runtimeSessionProof'),false);
+  assert.equal(begins,beforeBegins,'catalogue and account list do not start provider or login actions');
 });

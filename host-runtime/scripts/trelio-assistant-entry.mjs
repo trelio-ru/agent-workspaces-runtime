@@ -1662,13 +1662,24 @@ export const createForwardingAssistantMcp = async ({presentationProfile='task',r
 export const prepareAssistantCodexMcpCall = async (name,input,metadata,clientInfo,{
   createTaskAdmission=createProductionAssistantHook,createLocalSkillAdmission=createProductionAssistantLocalSkillHook,
 }={}) => {
-  if(codes.has(name)||hostSetupToolNames().includes(name)||name==='get_assistant_status')return input;
+  const usesLocalSkill=name==='use_assistant_skill';
+  // The host catalogue groups skill execution with setup tools. Unlike the
+  // catalogue read, replacing accounts or running a signed skill requires
+  // the same per-call Codex observation as other protected commands.
+  if(!usesLocalSkill&&(codes.has(name)||hostSetupToolNames().includes(name)||name==='get_assistant_status'))return input;
   const {observeCodexMcpTurn}=await import('./trelio-runtime-session.mjs');
   const evidence=observeCodexMcpTurn(metadata,clientInfo);
   if(!evidence)fail('ASSISTANT_HOOK_OBSERVATION_REQUIRED');
-  const makeAdmission=name==='use_assistant_skill'?createLocalSkillAdmission:createTaskAdmission;
+  const makeAdmission=usesLocalSkill?createLocalSkillAdmission:createTaskAdmission;
   const sign=await makeAdmission({observe:async()=>evidence.observation,observationSource:evidence.observation.source});
   const result=await sign({session_id:evidence.sessionId,hook_event_name:'PreToolUse',tool_input:input},name);
+  if(usesLocalSkill&&!result.hookSpecificOutput){
+    // Without a unique company the owner-chat handler returns the native
+    // selection result before any signed action. Discard a model-supplied
+    // proof here just as the same handler does before registering a session.
+    const {runtimeSessionProof:_untrusted,...selectionInput}=input;
+    return selectionInput;
+  }
   return result.hookSpecificOutput.updatedInput;
 };
 
