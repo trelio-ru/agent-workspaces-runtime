@@ -11139,9 +11139,17 @@ const skillCommand = async (
   if (modelInput && setupCommand) throw new Error('SKILL_INPUT_UNSUPPORTED');
   // Use the SAME host account selector; a selected account must stay bound on
   // every continuation, including when --local-account precedes the command.
-  const controllerCommand = parseBrowserControllerArguments(
-    artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
-      ? splitAccountArguments(providerArguments).providerArguments : providerArguments, skillInput);
+  const manifest = artifactForCache.parsedPackage;
+  const hostArguments = manifest.capabilities.includes(ACCOUNT_CAPABILITY)
+    ? splitAccountArguments(providerArguments).providerArguments : providerArguments;
+  const controllerCommand = parseBrowserControllerArguments(hostArguments, skillInput);
+  const resumeBrowser = hostArguments[0] === 'resume-browser';
+  if (resumeBrowser && (hostArguments.length !== 2 || !UUID_PATTERN.test(hostArguments[1])
+    || !manifest.capabilities.includes('browser') || manifest.browserSession?.sessionClass !== 'protected-snapshot'
+    || manifest.browserSession.manualAssist !== true
+    || profile || modelInput || secretAccountSelector || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
+    throw Object.assign(new Error('BROWSER_RESUME_COMMAND_DENIED'), { code: 'BROWSER_RESUME_COMMAND_DENIED' });
+  }
   if (controllerCommand && (assistant || !browserControllerEnabled(artifactForCache.parsedPackage)
     || Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw Object.assign(new Error('BROWSER_CONTROLLER_COMMAND_DENIED'), { code: 'BROWSER_CONTROLLER_COMMAND_DENIED' });
@@ -11304,7 +11312,7 @@ const skillCommand = async (
     // snapshot. Capture the host's bytes through the usual result pipe.
     if (inventory) await verifyCurrentAssistantSkill();
     const accountResult = await prepareSkillAccount({ origin, artifact: artifactForCache,
-      runtimeDirectory, executionContext, runtimeArguments,
+      runtimeDirectory, executionContext, runtimeArguments, existingCatalogueOnly: resumeBrowser,
       ...(inventory ? { existingInventoryOnly: true, output: result => {
         inventoryOutput = `${JSON.stringify(result)}\n`;
         if (!profile.retiredReconcile) process.stdout.write(inventoryOutput);
@@ -11330,6 +11338,15 @@ const skillCommand = async (
     const { runBrowserControllerCommand } = await import('./trelio-browser-session.mjs');
     const result = await runBrowserControllerCommand({ command: controllerCommand,
       environment: buildAgentSkillRuntimeEnvironment({ artifact: artifactForCache, runtimeDirectory, executionContext }) });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+  if (resumeBrowser) {
+    // The usual signed release, chat owner and selected account were resolved
+    // above. Recover only their existing worker, without starting the provider.
+    const { resumeVisualBrowserSession } = await import('./trelio-visual-session.mjs');
+    const result = await resumeVisualBrowserSession({ sessionId: hostArguments[1],
+      env: buildAgentSkillRuntimeEnvironment({ artifact: artifactForCache, runtimeDirectory, executionContext }) });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
@@ -11537,7 +11554,7 @@ const supportsSkillVisualGuestProfile = artifact => {
 };
 
 export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, executionContext,
-  runtimeArguments, catalogueDirectory, existingInventoryOnly = false,
+  runtimeArguments, catalogueDirectory, existingInventoryOnly = false, existingCatalogueOnly = false,
   discover = discoverSkillAccounts, eraseVisualAccount = removeHostVisualAccount,
   output = value => process.stdout.write(`${JSON.stringify(value)}\n`) }) => {
   // Admission/signature checks belong to skillCommand above. This local syntax
@@ -11616,7 +11633,7 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   // Host removal acts on an existing UUID at the caller's catalogue revision.
   // Discovering more accounts here could both start provider code and change
   // that revision before we even try to erase the selected account.
-  if (!visualRemoval && !taskInventory && !profile?.retiredReconcile)
+  if (!visualRemoval && !taskInventory && !profile?.retiredReconcile && !existingCatalogueOnly)
     await catalogue.importOnce(assistant ? async () => [] : () => discover({ artifact, runtimeDirectory, executionContext }));
   if (command?.operation === 'list') {
     // Managed identities retain their bound-only view and native setup route.
@@ -11666,7 +11683,8 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
     const listed=await catalogue.list();
     output({ ok: true, ...result, ...listed, ...(assistant?{accounts:listed.accounts.filter(account=>account.bound)}:{}) }); return { handled: true };
   }
-  const account = await catalogue.select(parsed.accountId, { allowUnboundGuest, existingOnly:Boolean(profile?.retiredReconcile) });
+  const account = await catalogue.select(parsed.accountId,
+    { allowUnboundGuest, existingOnly: existingCatalogueOnly || Boolean(profile?.retiredReconcile) });
   return { handled: false, account, runtimeArguments: parsed.providerArguments,
     ...(profile?.retiredReconcile ? { verifyLocalAccount: async () => {
       const current = await catalogue.select(parsed.accountId, {existingOnly:true});

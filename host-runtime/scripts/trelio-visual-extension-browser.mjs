@@ -1326,6 +1326,12 @@ export class ExtensionVisualBrowser {
       if (this.#secretReservation) return this.#status('manual_control_active');
       if (this.#authenticationTask) return this.#status();
       if (this.#terminal) return this.#status();
+      if (operation === 'resume-browser') {
+        // A live owner can be replaced while its account stays bound. Match
+        // the failed browser's session before sending anything to Chromium.
+        if (!validVisualArguments(operation, args)) return visualStatus('error', 'invalid_input');
+        if (!this.#child || args.sessionId !== this.sessionId) return visualStatus('error', 'session_closed');
+      }
       if (['credentials-setup', 'credentials-status', 'credentials-forget', 'authenticate'].includes(operation) && !this.authentication) return visualStatus('error', 'invalid_input');
       if (this.#credentialSetup) return this.#status();
       if (operation === 'credentials-setup') {
@@ -1536,8 +1542,8 @@ export class ExtensionVisualBrowser {
       if (Object.hasOwn(args, 'temporaryMimeType')) wireOperation = 'read-temporary-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const { pngThumbnail, svgThumbnail, ...wireArgs } = args;
-      // The signed route identifies both the original GET and an explicit
-      // resume through navigate. No public argument can grant this marker.
+      // The signed route identifies a GET that can be recovered by the host.
+      // Ordinary navigation cannot spend its recovery.
       if ((operation === 'navigate' || operation === 'submit' && args.action === 'navigate')
         && this.#publicSearchParameter(args.url))
         wireArgs.publicSearchNavigation = true;
@@ -1549,7 +1555,7 @@ export class ExtensionVisualBrowser {
         && (value.authenticationDiagnostic !== 'credential_form_visible' && (operation !== 'screenshot' || !this.#assistantBrowserSecrets)
           || value.state !== 'error'
           || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,reason,state')) throw fault('invalid_input');
-      if (value.documentDiagnostic?.recovery === 'resume_public_search') this.#publicSearchFailureSeen = true;
+      if (value.documentDiagnostic?.recovery === 'resume_browser') this.#publicSearchFailureSeen = true;
       if (value.state === 'error') return visualStatus('error', value.reason, { sessionId: this.sessionId,
         ...(value.authenticationDiagnostic !== undefined ? { authenticationDiagnostic: value.authenticationDiagnostic } : {}),
         ...(operation === 'download-attachment' && value.reason === 'navigation_blocked' && value.attachmentDiagnostic
@@ -1581,6 +1587,9 @@ export class ExtensionVisualBrowser {
         return visualStatus(value.state, this.#setupReason, { sessionId: this.sessionId });
       }
       if (value.state !== 'ready') throw fault('operation_failed');
+      // The skill still owns provider-specific read-back and readiness.
+      // Keep navigation and the raw page contents out of the host receipt.
+      if (operation === 'resume-browser') return visualStatus('ready', 'none', { sessionId: this.sessionId });
       // A dialog opened during extraction, or an older worker, cannot fulfill
       // the per-command exact read with an ordinary successful observation.
       if (args.expectedDocumentUrl && value.verifiedDocumentUrl !== args.expectedDocumentUrl) return visualStatus('error', 'stale_frame', { sessionId: this.sessionId });

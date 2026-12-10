@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
-import { runVisualSession, withVisualOwnerFileLock, readVisualOwner,
+import { runVisualSession, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
   VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
@@ -231,6 +231,41 @@ test('presentation validation precedes identity/storage and an old worker cannot
   assert.equal((await navigateAssistant({})).state, 'closed', 'a pre-update browser still receives the existing command');
   assert.equal((await readVisualOwner(assistantOwner)).profileAuthentication, false);
   assert.equal((await navigateAssistant({ profileAuthentication: true })).reason, 'observation_mode_mismatch', 'explicit changes remain fenced');
+});
+
+test('resume-browser addresses only the existing worker for the bound account and execution', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-resume-')));
+  const now = Date.now(), sessionId = randomUUID();
+  const env = { TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'synthetic-browser',
+    TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }), TRELIO_SKILL_COMPANY_ID: randomUUID(),
+    TRELIO_SKILL_MEMBER_ID: randomUUID(), TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID(),
+    TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({
+      apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 120000 }),
+    TRELIO_BROWSER_SESSION_STARTED_AT: String(now), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(now + 120000) };
+  const binding = visualSessionBinding(env);
+  const active = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), env), 'active');
+  const token = 'a'.repeat(64), calls = [];
+  const server = createVisualControlServer({ token, dispatch(operation, args) {
+    calls.push({ operation, args });
+    return visualStatus('ready', 'none', { sessionId });
+  } });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  t.after(async () => { await listener.stop(); await fs.rm(directory, { recursive: true, force: true }); });
+  await listener.listen();
+  const resume = current => resumeVisualBrowserSession({ env: current, sessionId, fixture: { directory } });
+  assert.equal((await resume(env)).reason, 'session_closed', 'no browser is started on a missing owner');
+  await fs.mkdir(active, { recursive: true, mode: 0o700 });
+  const ownerFile = path.join(active, 'owner.json');
+  const owner = { schemaVersion: 1, scope: binding.scope, bindingHash: binding.bindingHash,
+    token, pid: process.pid, port: server.address().port, deadlineAt: binding.deadlineAt };
+  await writePrivateJsonFile(ownerFile, owner);
+  assert.equal((await resume({ ...env, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() })).reason, 'session_closed');
+  assert.equal((await resume({ ...env, TRELIO_SKILL_COMPANY_ID: randomUUID() })).reason, 'session_busy');
+  assert.equal((await resume({ ...env, TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }) })).reason, 'session_closed');
+  assert.equal(calls.length, 0);
+  assert.equal((await resume(env)).sessionId, sessionId);
+  assert.deepEqual(calls, [{ operation: 'resume-browser', args: { sessionId } }]);
+  assert.deepEqual(await readVisualOwner(ownerFile), owner, 'the recovery retains the original owner and deadline');
 });
 
 test('status and wait preserve the original detached credential read without dispatching a second command', () => {

@@ -75,13 +75,14 @@ test('document retirement explains the failure and offers a read-only navigation
 
 test('public search recovery survives the skill transport only with a failed main document and no HTTP status', () => {
   const failure = { stage: 'response_rejected', frame: 'main', networkError: true };
-  const recoverable = { ...failure, recovery: 'resume_public_search' };
+  const recoverable = { ...failure, recovery: 'resume_browser' };
   for (const reason of ['document_blocked', 'request_not_reviewed']) {
     const status = visualStatus('error', reason, { documentDiagnostic: recoverable });
     const result = visualMcpResult(parseVisualSkillOutput(JSON.stringify(status)));
     const receipt = JSON.parse(result.content[0].text);
     assert.deepEqual(receipt.documentDiagnostic, recoverable);
-    assert.match(receipt.instruction, /once in the same session with the original input/u);
+    assert.match(receipt.instruction, /arguments \["resume-browser", sessionId\]/u);
+    assert.doesNotMatch(receipt.instruction, /resume-search|page and region/u);
   }
   for (const documentDiagnostic of [{ ...recoverable, httpStatus: 429 }, { ...recoverable, frame: 'unresolved' },
     { ...recoverable, networkError: undefined }, { ...recoverable, recovery: 'retry' }]) {

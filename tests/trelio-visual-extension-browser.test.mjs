@@ -2268,16 +2268,17 @@ test('public search reports a failed main GET and resumes the exact page once be
     t.signal.addEventListener('abort', () => browser.abort(), { once: true });
 
     const submit = route => browser.call('submit', { action: 'navigate', url: origin + route });
-    const resume = route => browser.call('navigate', { url: origin + route });
+    const navigate = route => browser.call('navigate', { url: origin + route });
+    const resume = sessionId => browser.call('resume-browser', { sessionId });
     const review = ({ frameId }) => browser.call('request-ready', { frameId });
     const read = () => browser.call('read-text');
-    assert.equal((await resume('/search')).state, 'ready');
+    assert.equal((await navigate('/search')).state, 'ready');
     assert.equal((await submit(first)).state, 'ready');
     const firstView = await read();
     assert.equal((await review(firstView)).state, 'ready');
 
     const initialError = await submit(failed);
-    const expected = { stage: 'response_rejected', frame: 'main', networkError: true, recovery: 'resume_public_search' };
+    const expected = { stage: 'response_rejected', frame: 'main', networkError: true, recovery: 'resume_browser' };
     assert.equal(initialError.reason, 'document_blocked');
     assert.deepEqual(initialError.documentDiagnostic, expected);
     const sentBeforeResume = requests.slice();
@@ -2287,21 +2288,25 @@ test('public search reports a failed main GET and resumes the exact page once be
     assert.equal(status.sessionId, firstView.sessionId);
     assert.deepEqual(status.documentDiagnostic, expected);
     const result = JSON.parse(visualMcpResult(status).content[0].text);
-    assert.match(result.instruction, /resume-search/u);
+    assert.match(result.instruction, /resume-browser/u);
     assert.equal(result.pageUrl, undefined);
     assert.deepEqual((await read()).documentDiagnostic, expected);
     assert.equal((await review(firstView)).reason, 'stale_frame');
     const blockedNext = await submit(next);
     assert.equal(blockedNext.reason, 'request_not_reviewed');
     assert.deepEqual(blockedNext.documentDiagnostic, expected);
-    assert.equal((await resume(wrongRegion)).reason, 'request_not_reviewed');
+    assert.equal((await navigate(wrongRegion)).reason, 'request_not_reviewed');
+    assert.equal((await navigate(failed)).reason, 'request_not_reviewed');
+    assert.equal((await resume(randomUUID())).reason, 'session_closed');
+    assert.equal((await browser.call('resume-browser', { sessionId: status.sessionId, url: origin + wrongRegion })).reason, 'invalid_input');
     assert.deepEqual(requests, sentBeforeResume, 'read, status and rejected commands never revisit the site');
 
     connectionBroken = false;
-    const recovered = await resume(failed);
+    const recovered = await resume(status.sessionId);
     assert.equal(recovered.state, 'ready', recovered.reason);
     assert.equal(recovered.sessionId, firstView.sessionId);
-    assert.equal((await resume(failed)).reason, 'request_not_reviewed', 'the same recovery cannot dispatch again');
+    assert.equal(recovered.text, undefined, 'the common receipt leaves content to the skill read');
+    assert.equal((await resume(status.sessionId)).reason, 'request_not_reviewed', 'the same recovery cannot dispatch again');
     assert.equal((await submit(next)).reason, 'request_not_reviewed', 'the recovered result needs its own acknowledgement');
     const recoveredView = await read();
     assert.match(recoveredView.text, /Results fixture/u);

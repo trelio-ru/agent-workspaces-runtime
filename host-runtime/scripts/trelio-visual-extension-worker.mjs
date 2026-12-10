@@ -308,7 +308,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   function publicSearchDiagnostic() {
     const attempt = failedPublicSearch();
-    return attempt && { ...attempt.failure, ...(!attempt.resumed ? { recovery: 'resume_public_search' } : {}) };
+    return attempt && { ...attempt.failure, ...(!attempt.resumed ? { recovery: 'resume_browser' } : {}) };
   }
   // One explicitly copied selection lives only in this worker. In particular,
   // a hidden assistant must never paste from or write to the desktop clipboard.
@@ -2318,7 +2318,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       return live.markedControl.point;
     } finally { frame = undefined; }
   }
-  async function execute(op, args, navigationStage, signal) {
+  async function execute(op, args, navigationStage, signal, recovery) {
     // Retain the original operation on pendingExecution; use precisely the
     // normal native download, origin checks and one reviewed click below.
     const temporaryDownload = op === 'read-temporary-attachment';
@@ -2646,11 +2646,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('policy_queue');
     await guardUpdate;
     if (guardFailed) throw documentBlocked(guardDiagnostic);
+    if (op === 'resume-browser') {
+      const attempt = failedPublicSearch();
+      if (!attempt || attempt.resumed) throw Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
+      // Only the original worker knows the URL. This command accepts no
+      // address, fields or clicks from the caller.
+      return execute('navigate', { url: attempt.url }, navigationStage, signal, attempt);
+    }
     if (op === 'navigate') {
       const url = allowedNavigation(args.url);
-      const recovery = args.publicSearchNavigation && requestPacing.state === 'unknown' && publicSearchAttempt?.failure
-        ? publicSearchAttempt : undefined;
-      if (recovery && (recovery.resumed || recovery.url !== url))
+      if (!recovery && args.publicSearchNavigation && requestPacing.state === 'unknown' && publicSearchAttempt?.failure)
         throw Error('BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED');
       await waitForAgentDispatch(signal);
       submittedLogin = undefined;

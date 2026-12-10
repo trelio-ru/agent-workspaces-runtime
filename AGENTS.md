@@ -2405,9 +2405,12 @@ Return control in the same tab only for the exact query after the work guards
 are restored. Report CAPTCHA from fresh visible evidence, never from HTTP or
 manual state alone. Preserve the protected sign-in flow and request pacing.
 For a failed signed public-search GET, preserve the native document cause in
-status and the next submission refusal. Only an explicit navigation with the
-same URL and tab can spend the one recovery. A fresh exact observation still
-needs the normal acknowledgement before the next search.
+status and the next submission refusal. Only the common `resume-browser`
+operation on the original session can spend the one recovery. The worker
+owns the URL and tab. A fresh exact observation still needs acknowledgement.
+Never put provider command names, arguments, selectors or success semantics
+in generic runtime code, MCP schemas or guidance. Those belong to the signed
+skill or its validated declaration under the visual browser contract.
 Общая подсказка о многошаговой CAPTCHA приходит в инструкциях локального и
 desktop MCP. Проверяй её доставку для обычного браузера и навыков через
 [контракт](docs/visual-browser.md#standalone-browser).

@@ -48,7 +48,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   if (typeof onIdle !== 'function') throw new Error('VISUAL_IDENTITY_INVALID');
   let timer, stopped = false, pending = 0, lastActivity = now();
   const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text',
-    'click', 'select-option', 'follow-link', 'type-text', 'paste-table', 'key', 'scroll', 'submit', 'request-ready', 'show-login',
+    'click', 'select-option', 'follow-link', 'type-text', 'paste-table', 'key', 'scroll', 'submit', 'request-ready', 'resume-browser', 'show-login',
     'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
   const arm = () => {
@@ -212,6 +212,29 @@ async function request(owner, operation, args, signal) {
     if (Buffer.byteLength(text) > maximumVisualReplyBytes) throw new Error('VISUAL_RESULT_INVALID');
   }
   return validateVisualCommandResult(JSON.parse(text), operation, args);
+}
+
+/** Re-enter an already admitted worker using the same account/execution
+ * binding as normal visual commands. The session ID is a stale-call guard,
+ * not a lookup key or a capability to reach another owner's browser. */
+export async function resumeVisualBrowserSession({ env, sessionId, fixture }) {
+  const binding = visualSessionBinding(env);
+  const configDirectory = fixture?.directory || resolveSkillVisualStorageDirectory(binding.storageProfile);
+  const accountDirectory = path.join(configDirectory, 'visual-browser', binding.scope);
+  const directory = binding.executionOwner
+    ? path.join(accountDirectory, 'sessions', binding.executionOwner) : accountDirectory;
+  const active = path.join(directory, 'active');
+  try {
+    await assertPrivatePathKind(active, 'directory');
+    const owner = await readVisualOwner(path.join(active, 'owner.json'));
+    if (!validOwner(owner, binding) || owner.bindingHash !== binding.bindingHash) return busy();
+    if (owner.deadlineAt <= Date.now()) return visualStatus('error', 'lease_expired');
+    if (!Number.isInteger(owner.port) || owner.port <= 0 || owner.port >= 65536) return visualStatus('preparing');
+    return await request(owner, 'resume-browser', { sessionId });
+  } catch (error) {
+    if (error.code === 'ENOENT') return visualStatus('error', 'session_closed');
+    return visualStatus('error', 'operation_failed', { diagnostic: visualStartupDiagnostic('worker_request', undefined, error) });
+  }
 }
 
 async function requestVisualSecret(owner, body, signal) {

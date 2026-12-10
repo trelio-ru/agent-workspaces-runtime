@@ -10530,6 +10530,54 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   });
 });
 
+test("the admitted skill bridge handles resume-browser without invoking a provider or importing accounts", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-resume-browser-"));
+  const home = path.join(root, "home"), source = path.join(root, "source");
+  const providerMarker = path.join(root, "provider-started");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(source);
+  await writeFile(path.join(source, "main.mjs"), `import { writeFileSync } from "node:fs";
+    writeFileSync(${JSON.stringify(providerMarker)}, "unexpected provider invocation");`);
+  await writeFile(path.join(source, "trelio-visual-guest-profile.json"), '{"schemaVersion":1}');
+  const resolution = buildConnectionFreeRuntimeResolutionPayload();
+  const { companyId, skillId } = resolution.localIdentity;
+  const browserSession = { apiVersion: 1, sessionClass: "protected-snapshot", leaseMs: 120000, manualAssist: true };
+  const capabilities = ["browser", "local-session", "local-accounts-v1"];
+  const packageBytes = await buildAgentSkillPackage({ skillId, runtimeVersion: resolution.artifact.runtimeVersion,
+    sourceDirectory: source, entrypointPath: "main.mjs", interpreter: "node", capabilities, browserSession });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  Object.assign(resolution.artifact, { manifest: { capabilities, browserSession },
+    packageSha256: createHash("sha256").update(packageBytes).digest("hex"), packageSizeBytes: packageBytes.byteLength,
+    packageSignature: sign(null, packageBytes, privateKey).toString("base64"),
+    signingPublicKeySpki: publicKey.export({ format: "der", type: "spki" }).toString("base64") });
+  const server = createServer((request, response) => {
+    if (respondToPlainTestBridgeRouting(request, response)) return;
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/agent-workspaces/bridge-compatibility")
+      return response.end(JSON.stringify(buildTestBridgeCompatibility(request)));
+    if (request.url === "/api/agent-workspaces/runtime-policy/admissions")
+      return response.end(JSON.stringify({ schemaVersion: 1, company: { id: companyId, slug: "fixture-company" },
+        runtimePolicySnapshot: { schemaVersion: 1, revision: null, policy: { schemaVersion: 1, mode: "disabled" } },
+        evaluation: { enforced: false, satisfied: true } }));
+    if (request.url === "/api/agent-skills/runtime/resolve") return response.end(JSON.stringify(resolution));
+    if (request.url === resolution.packageUrl) return response.end(packageBytes);
+    response.writeHead(404).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const env = { ...workspaceFixtureEnvironment(home), TRELIO_CACHE_HOME: path.join(root, "cache") };
+  await writeTestCredential(home, origin, env);
+  const resume = (...args) => execFileAsync(process.execPath, [bridgePath, "skill", "run", "--origin", origin,
+    "--company", companyId, "--skill", skillId, "--release", resolution.releaseId, "--", "resume-browser", ...args],
+  { cwd: root, env, encoding: "utf8", timeout: 10_000 });
+  const sessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  await assert.rejects(resume(sessionId, "https://example.test/"), /BROWSER_RESUME_COMMAND_DENIED/u);
+  const result = JSON.parse((await resume(sessionId)).stdout);
+  assert.equal(result.reason, "session_closed");
+  assert.equal(await stat(providerMarker).catch(() => null), null);
+});
+
 test("skill host reuses twelve-hour admission, verifies packages and repairs tampering", {
   timeout: 25_000,
 }, async () => {

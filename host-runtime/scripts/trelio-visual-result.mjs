@@ -117,7 +117,7 @@ export function validateVisualDocumentDiagnostic(value) {
     if (!['main', 'unresolved'].includes(value.frame)
       || value.httpStatus !== undefined && (!Number.isInteger(value.httpStatus) || value.httpStatus < 200 || value.httpStatus > 599)
       || value.networkError !== undefined && value.networkError !== true
-      || value.recovery !== undefined && (value.recovery !== 'resume_public_search'
+      || value.recovery !== undefined && (value.recovery !== 'resume_browser'
         || value.frame !== 'main' || value.networkError !== true || value.httpStatus !== undefined)
       || value.resolution !== undefined || value.failure !== undefined) fail();
   } else if (value.stage === 'response_interception') {
@@ -460,8 +460,8 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   const dialogInstruction = visualSiteDialogInstruction(value.reason) ?? (value.reason === 'manual_control_active'
     && !value.authenticationDiagnostic ? 'Browser input or observation is blocked. Report manual control only if it was explicitly requested or observed. Verify the original site state before repeating an action.' : undefined);
   const document = metadata.documentDiagnostic;
-  const searchRecoveryInstruction = document?.recovery === 'resume_public_search'
-    ? 'Chromium reported a network error for the previous public search. If the skill supports resume-search, call it once in the same session with the original input, including its page and region. Read and acknowledge the resumed results before submitting a new search.'
+  const searchRecoveryInstruction = document?.recovery === 'resume_browser'
+    ? 'Chromium reported a main-document network error. Use the same skill_run binding and account selector with arguments ["resume-browser", sessionId] from this result. This explicitly resumes the original navigation once. Follow the signed skill instructions to verify the result.'
     : undefined;
   let retirementInstruction;
   if (document?.stage === 'response_interception' && document.frame === 'unresolved'
@@ -528,12 +528,14 @@ fields['download-attachment'].push('pdfFormDownload');
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
 
 fields['select-option'] = [...fields['follow-link'], 'optionIndex', 'optionLabel'];
+fields['resume-browser'] = ['sessionId'];
 fields['read-text'].push('readOrderedItems');
 fields['read-text'].push('controlMatch');
 fields['read-text'].push('includeUnlabelledTextboxes');
 fields['download-attachment'].push('temporaryMimeType');
 fields['download-attachment'].push('pngThumbnail', 'svgThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
+  && (operation !== 'resume-browser' || uuid.test(args.sessionId ?? ''))
   && (operation !== 'click-embedded-button' || uuid.test(args.frameId ?? '')
     && typeof args.buttonId === 'string' && /^[a-z][a-z0-9_-]{0,39}$/u.test(args.buttonId))
   && (operation !== 'capture-copy-link' || uuid.test(args.frameId ?? '')
