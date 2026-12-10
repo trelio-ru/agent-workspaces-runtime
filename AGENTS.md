@@ -1890,7 +1890,9 @@ publication tooling также остаются вне этого публичн
   unfinished native intakes and pending prepared replies still defer servicing.
   Optional plugin candidate failures use the existing automatic servicing health
   code, never a hard-minimum/manual-restart claim; failed-version and trust fences
-  remain intact. See the same maintenance contract.
+  remain intact. Ordinary MCP success refreshes contact without closing a reported
+  update incident. The maintenance health check reads both update journals before
+  reporting recovery. See the same maintenance contract.
   A terminal failed Desktop install permits ONE separately journaled idle
   registration-recovery restart after retained-signature and fresh readiness
   checks. It never repeats the MSIX Add-AppxPackage -Path, an uncertain original close or a

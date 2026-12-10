@@ -3232,6 +3232,9 @@ version. It is not `plugin_update_required`: the independent native version and
 installation checks establish that requirement. Missing loaded shell retains its separate restart
 reason. This classification never clears the failed candidate, repeats installation,
 approves hooks, or reports business recovery; a compatible old worker may continue.
+Successful tool discovery and calls refresh contact while retaining a reported
+update failure. The signed maintenance health check reads both update journals
+and checks live compatibility before reporting recovery.
 
 The health API remains independent of business minimum/model policy but retains
 live device/owner/lifecycle/expiry. It returns shared plugin/runtime minimums;

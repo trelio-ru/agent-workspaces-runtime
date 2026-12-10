@@ -1955,13 +1955,15 @@ export const assistantHealthCompatibility = (state, versions) => {
   return null;
 };
 
-/** A successful metadata poll cannot claim that ChatGPT login or hook trust
- * was repaired. Those latches clear only at their own successful boundary. */
-export const assistantHealthyBoundary = (current,request) => ({code:'ready',
+/** The installed version can answer calls while a candidate update is broken.
+ * Keep reporting contact, but leave update recovery to the maintenance probe
+ * that reads both journals. Login and hook trust have their own boundaries. */
+export const assistantHealthyBoundary = (current,request) => current.code==='runtime_update_failed'
+  ? {code:'runtime_update_failed'} : {code:'ready',
   ...((current.code==='hook_review_required' || current.latchedCodes?.includes('hook_review_required'))
     && request.operation==='call' && request.name!=='get_assistant_status'
     && !hostSetupToolNames().includes(request.name) ? {clearedReason:'hook_review_required'} : {}),
-});
+};
 
 export const maintainAssistantHost = async ({client,probe,update,versions,signal}) => {
   let updateFailed=false;

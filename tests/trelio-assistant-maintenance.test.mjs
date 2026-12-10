@@ -1053,12 +1053,25 @@ test('Desktop servicing never bypasses the independent quota pause or stops mode
   assert.equal(result.reason,'codex_usage_limited');assert.deepEqual(effects,['update','quota','poll','close']);
 });
 
-test('a failed Desktop journal survives metadata health checks until its actual version/GUI/probe recovers',async()=>{
+for(const component of ['Desktop','plugin'])test(`a failed ${component} update survives ordinary MCP success until maintenance verifies recovery`,async()=>{
   const f=fixture();f.state={...snapshot(),code:'runtime_update_failed'};
-  const output=await executeAssistantRuntimeRequest({operation:'health_check'},
-    {context:async action=>action(f.client,{readPluginUpdate:async()=>null,readCodexUpdate:async()=>({phase:'failed',failedVersion:'26.101.0.0'})}),
-      versions:()=>versions,proxyFor:async()=>({listTools:async()=>[]})});
-  assert.equal(output.code,'runtime_update_failed');assert.ok(!f.reports.some(value=>value.code==='ready'));
+  let repaired=false;
+  const response={structuredContent:{taskNumber:9}};
+  const options={
+    context:async action=>action(f.client,{
+      readPluginUpdate:async()=>component==='plugin'&&!repaired?{stage:'ready',failedVersion:'0.1.14'}:null,
+      readCodexUpdate:async()=>component==='Desktop'&&!repaired?{phase:'failed',failedVersion:'26.101.0.0'}:null,
+    }),
+    versions:()=>versions,
+    proxyFor:async()=>({listTools:async()=>[],callTool:async()=>response}),
+    readDraftRecovery:async()=>null,
+  };
+  await executeAssistantRuntimeRequest({operation:'list'},options);
+  assert.deepEqual(await executeAssistantRuntimeRequest({operation:'call',name:'get_task',arguments:{}},options),response);
+  assert.equal((await executeAssistantRuntimeRequest({operation:'health_check'},options)).code,'runtime_update_failed');
+  assert.deepEqual(f.reports.map(value=>value.code),Array(3).fill('runtime_update_failed'));
+  repaired=true;
+  assert.equal((await executeAssistantRuntimeRequest({operation:'health_check'},options)).code,'ready');
 });
 
 test('Desktop download freezes official code bytes and rejects redirects, truncation and quota excess',async t=>{
