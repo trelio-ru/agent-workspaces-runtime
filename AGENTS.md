@@ -768,6 +768,11 @@ publication tooling также остаются вне этого публичн
   pending key записывается до HTTP. При сбое чтения effort сохраняй известный
   снимок той же модели с исходным TTL и записывай content-free диагностику.
   Legacy hydration не использует destructive registration; [контракт](docs/agent-workspace-runtime.md#runtime-configuration-refresh).
+- Переиспользуй сессию допуска только с той привязкой устройства, на которой
+  она зарегистрирована. Смена credential создаёт новую сессию в том же чате до
+  отправки вызова. Старую запись без отпечатка подтверждает same-key refresh.
+  Сохраняй свежие настройки модели, приватность отпечатка и запрет повтора
+  уже отправленной операции. [Контракт](docs/agent-workspace-runtime.md#runtime-configuration-refresh).
 - При отсутствии paired bridge hook возвращает точный pairing code и публичный
   approval nextCall; обычное подтверждение клиента сохраняется. После approval
   один retry исходного MCP завершает pairing и admission в той же задаче.

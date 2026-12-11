@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { appendFileSync } from "node:fs";
 import {
@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import {
   detectAgentRuntimeAttestation,
@@ -243,10 +244,13 @@ test("same-chat refresh tracks model and effort, serializes hooks and recovers a
   const configDirectory = path.join(temporaryHome, ".config", "trelio", "workspace-bridge");
   const threadId = crypto.randomUUID();
   const sessions = new Map();
+  const sessionBindings = new Map();
   const requests = [];
   const expiry = new Date(Date.now() + 60_000).toISOString();
   let loseRefreshResponse = false;
   let legacyServer = false;
+  let replacementFailure = null;
+  let lostRegistration = false;
   const server = createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
     if (request.url === "/api/agent-workspaces/bridge-compatibility") {
@@ -263,18 +267,28 @@ test("same-chat refresh tracks model and effort, serializes hooks and recovers a
       return;
     }
     const body = await readRequestBody(request);
-    requests.push({ url: request.url, body });
+    const bearer = request.headers.authorization;
+    requests.push({ url: request.url, body, bearer });
     assert.equal(body.clientSessionId, threadId);
-    if (refresh) assert.ok([...sessions.values()].some(value => request.url.includes(value.runtimeSessionId)));
+    if (refresh) {
+      const [oldKey, old] = [...sessions].find(([, value]) => request.url.includes(value.runtimeSessionId));
+      if (sessionBindings.get(old.runtimeSessionId) !== bearer) {
+        const code = replacementFailure ?? (oldKey === body.publicKeySpki
+          ? "RUNTIME_SESSION_BRIDGE_CHANGED" : "TRELIO_RUNTIME_HOOK_REQUIRED");
+        response.writeHead(409).end(JSON.stringify({ code, message: "Synthetic refusal" }));
+        return;
+      }
+    }
     let session = sessions.get(body.publicKeySpki);
     if (!session) {
       session = { schemaVersion: 1, runtimeSessionId: crypto.randomUUID(), expiresAt: expiry,
         observation: body.observation, runtimeRefreshSupported: !legacyServer };
       sessions.set(body.publicKeySpki, session);
+      sessionBindings.set(session.runtimeSessionId, bearer);
     }
     // Commit before the synthetic transport failure. Every retry must use the
     // same durable key, including the next hook process after all retries fail.
-    if (refresh && loseRefreshResponse) {
+    if (refresh ? loseRefreshResponse : lostRegistration) {
       response.writeHead(503).end(JSON.stringify({ message: "synthetic lost response" }));
       return;
     }
@@ -358,6 +372,7 @@ test("same-chat refresh tracks model and effort, serializes hooks and recovers a
     const pinnedId = saved.runtimeSessionId;
     delete saved.observation;
     delete saved.runtimeRefreshSupported;
+    delete saved.bridgeBinding;
     await writeFile(statePath, JSON.stringify(saved), { mode: 0o600 });
     const beforeHydration = sessions.size;
     assert.equal(proofFrom(await call()).runtimeSessionId, pinnedId);
@@ -383,18 +398,127 @@ test("same-chat refresh tracks model and effort, serializes hooks and recovers a
     assert.match(assertDeniedHook(noObservation), /определить модель/u);
     assert.equal(JSON.parse(await readFile(statePath, "utf8")).runtimeSessionId, recovered.runtimeSessionId);
 
+    const selectBridge = (fixtureToken) => writePrivateJsonFile(path.join(configDirectory, "credentials.json"),
+      { [origin]: { bridgeSessionToken: fixtureToken } });
+    // These calls are separate Node processes reading the same private state.
+    // Retry an uncertain replacement on the same binding with the original
+    // pending key, including when two hooks arrive after the restart.
+    await selectBridge("twb_fixture_second");
+    const oldBindingState = JSON.parse(await readFile(statePath, "utf8"));
+    lostRegistration = true;
+    const beforeReplacement = requests.length;
+    assert.match(assertDeniedHook(await call()), /503|lost response/u);
+    const failedState = JSON.parse(await readFile(statePath, "utf8"));
+    assert.equal(failedState.runtimeSessionId, oldBindingState.runtimeSessionId);
+    assert.ok(failedState.pendingRegistration?.privateKeyPkcs8);
+    lostRegistration = false;
+    const replacement = (await Promise.all([call(), call()])).map(proofFrom);
+    assert.equal(replacement[0].runtimeSessionId, replacement[1].runtimeSessionId);
+    assert.notEqual(replacement[0].runtimeSessionId, recovered.runtimeSessionId);
+    assert.equal(sessionBindings.get(replacement[0].runtimeSessionId), "Bearer twb_fixture_second");
+    const requestsForReplacement = requests.slice(beforeReplacement);
+    assert.equal(new Set(requestsForReplacement.map(request => request.body.publicKeySpki)).size, 1);
+    assert.ok(requestsForReplacement.every(request => request.url.endsWith("/sessions")));
+    assert.equal(JSON.parse(await readFile(statePath, "utf8")).pendingRegistration, undefined);
+
+    // A pre-upgrade chat may have already lost its bridge. Only the exact
+    // same-key binding mismatch may trigger a fresh registration.
+    saved = JSON.parse(await readFile(statePath, "utf8"));
+    delete saved.bridgeBinding;
+    await writePrivateJsonFile(statePath, saved);
+    await selectBridge("twb_fixture_third");
+    replacementFailure = "TRELIO_RUNTIME_HOOK_REQUIRED";
+    const beforeInvalid = requests.length;
+    assert.match(assertDeniedHook(await call()), /Synthetic refusal/u);
+    assert.equal(requests.length, beforeInvalid + 1);
+    assert.ok(requests.at(-1).url.endsWith("/refresh"));
+    assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), saved);
+    replacementFailure = null;
+    const migratedReplacement = proofFrom(await call());
+    assert.equal(sessionBindings.get(migratedReplacement.runtimeSessionId), "Bearer twb_fixture_third");
+    assert.ok(requests.at(-2).url.endsWith("/refresh"));
+    assert.ok(requests.at(-1).url.endsWith("/sessions"));
+
     legacyServer = true;
     saved = JSON.parse(await readFile(statePath, "utf8"));
     delete saved.observation;
     delete saved.runtimeRefreshSupported;
     await writeFile(statePath, JSON.stringify(saved), { mode: 0o600 });
     await observe("gpt-6.1-sol", "high");
-    assert.equal(proofFrom(await call()).runtimeSessionId, recovered.runtimeSessionId);
-    assert.equal(sessions.size, afterLostResponse, "legacy fallback never invokes destructive registration");
+    const beforeLegacyFallback = sessions.size;
+    assert.equal(proofFrom(await call()).runtimeSessionId, migratedReplacement.runtimeSessionId);
+    assert.equal(sessions.size, beforeLegacyFallback, "legacy fallback never invokes destructive registration");
   } finally {
     await new Promise(resolve => server.close(resolve));
     await rm(temporaryHome, { recursive: true, force: true });
   }
+});
+
+test("native Codex reuses the chat after the paired credential changes across processes", async t => {
+  const temporaryHome = await mkdtemp(path.join(os.tmpdir(), "trelio-codex-bridge-"));
+  t.after(() => rm(temporaryHome, { recursive: true, force: true }));
+  const origin = "https://trelio.ru", threadId = crypto.randomUUID();
+  const environment = { ...process.env, HOME: temporaryHome, USERPROFILE: temporaryHome,
+    LOCALAPPDATA: path.join(temporaryHome, "AppData", "Local"),
+    CODEX_HOME: path.join(temporaryHome, ".codex"),
+    TRELIO_PLUGIN_VERSION: TEST_PLUGIN_VERSION, TRELIO_HOST_RUNTIME_VERSION: TEST_HOST_RUNTIME_VERSION,
+    TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1" };
+  const configDirectory = resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: temporaryHome });
+  const registerFrom = [];
+  const server = createServer(async (request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/agent-workspaces/bridge-compatibility") {
+      response.end(JSON.stringify(buildTestBridgeCompatibility(request, "3.0.0")));
+    } else if (request.url === "/api/agent-workspaces/runtime-policy/sessions") {
+      const body = await readRequestBody(request);
+      const refreshed = { schemaVersion: 1, runtimeSessionId: crypto.randomUUID(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(), observation: body.observation,
+        runtimeRefreshSupported: true };
+      registerFrom.push({ bearer: request.headers.authorization, session: refreshed.runtimeSessionId,
+        thread: body.clientSessionId, source: body.observation.source });
+      response.end(JSON.stringify(refreshed));
+    } else {
+      response.writeHead(500).end(JSON.stringify({ message: "Unexpected fixture request" }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const testHost = "http://127.0.0.1:" + server.address().port;
+  const source = `
+    import assert from "node:assert/strict";
+    const originalFetch = globalThis.fetch;
+    // Keep the native driver's origin and credential lookup intact. Only
+    // intercept HTTP at the test boundary and allow this fixture listener.
+    globalThis.fetch = (input, options) => {
+      const url = new URL(input);
+      assert.equal(url.origin, ${JSON.stringify(origin)});
+      return originalFetch(new URL(url.pathname + url.search, ${JSON.stringify(testHost)}), options);
+    };
+    const { prepareCodexMcpToolArguments } = await import(${JSON.stringify(new URL("../host-runtime/scripts/trelio-runtime-session.mjs", import.meta.url).href)});
+    const args = await prepareCodexMcpToolArguments({
+      clientInfo: { name: "codex-mcp-client" }, toolName: "mcp__trelio__get_agent_instructions",
+      input: { companySlug: "fixture" },
+      metadata: { threadId: ${JSON.stringify(threadId)},
+        "x-codex-turn-metadata": { turn_id: "fixture-turn", model: "gpt-6.1-sol", reasoning_effort: "high" } },
+    });
+    console.log(args.runtimeSessionProof.runtimeSessionId);
+  `;
+  const selectBridge = (fixtureToken) => writePrivateJsonFile(path.join(configDirectory, "credentials.json"),
+    { [origin]: { bridgeSessionToken: fixtureToken } });
+  const call = async () => (await promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], {
+    env: environment, timeout: 25_000,
+  })).stdout.trim();
+  await selectBridge("twb_fixture_before_restart");
+  const original = await call();
+  assert.equal(await call(), original);
+  await selectBridge("twb_fixture_after_restart");
+  const replacement = await call();
+  assert.notEqual(replacement, original);
+  assert.equal(await call(), replacement);
+  assert.deepEqual(registerFrom, [
+    { bearer: "Bearer twb_fixture_before_restart", session: original, thread: threadId, source: "codex_mcp" },
+    { bearer: "Bearer twb_fixture_after_restart", session: replacement, thread: threadId, source: "codex_mcp" },
+  ]);
 });
 
 test("Codex never borrows effort from a different model or turn", async () => {
@@ -917,6 +1041,9 @@ test("a confirmed local proposal route denies the native App before execution", 
   const threadId = "019f9fcd-899a-72b3-91f6-fdf3134381bb";
   const runtimeSessionId = "11111111-1111-4111-8111-111111111111";
   const target = { projectSlug: "energy", taskNumber: 33 };
+  const fixtureToken = "twb_local_proposal_fixture";
+  const bridgeBinding = crypto.createHash("sha256")
+    .update("trelio-runtime-bridge-v1\0").update(origin).update("\0").update(fixtureToken).digest("hex");
   const { privateKey } = crypto.generateKeyPairSync("ed25519");
 
   try {
@@ -932,6 +1059,9 @@ test("a confirmed local proposal route denies the native App before execution", 
       buildLocalProposalRouteMarker({ markerPath: markerPaths[0] }),
     );
 
+    await writePrivateJsonFile(path.join(configDirectory, "credentials.json"), {
+      [origin]: { bridgeSessionToken: fixtureToken },
+    });
     const runtimeStateDigest = crypto.createHash("sha256")
       .update(`${origin}\n${threadId}`)
       .digest("hex");
@@ -941,6 +1071,7 @@ test("a confirmed local proposal route denies the native App before execution", 
         schemaVersion: 1,
         runtimeSessionId,
         runtimeRefreshSupported: false,
+        bridgeBinding,
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         privateKeyPkcs8: privateKey.export({
           type: "pkcs8",

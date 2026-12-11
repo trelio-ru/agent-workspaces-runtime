@@ -514,93 +514,18 @@ const observeRuntimeForHook = async (hookInput) => {
   return observation;
 };
 
-const createRuntimeState = async ({
-  hookInput,
-  clientSessionId,
-  origin,
-  filePath,
-  initialObservation = null,
-  instructionContext = null,
-  previousState = null,
-  currentObservation: suppliedObservation = null,
-  claudeDesktopSessionId = null,
-}) => {
-  const currentObservation = suppliedObservation ?? await observeRuntimeForHook(hookInput);
-  assertRuntimeHookBudget();
-  // Nothing is admitted at SessionStart. Prefer the whole current observation
-  // at the first protected call; never combine an old model with a new model's
-  // effort. Pending evidence remains a fallback for clients that omit model
-  // from PreToolUse (including a retry after pairing).
-  const observation = currentObservation.modelId && currentObservation.evidenceLevel === "local_observed"
-    ? currentObservation
-    : initialObservation ? { ...initialObservation, observedAt: currentObservation.observedAt } : currentObservation;
-  if (
-    (["codex", "claude-code", "deepseek-harness"].includes(observation.clientFamily))
-    && (!observation.modelId || observation.evidenceLevel !== "local_observed")
-  ) {
-    throw new Error(
-      "активный клиентский hook не смог определить модель. Повторите запрос; если ошибка сохранится, начните новую задачу",
-    );
-  }
-  // Persist a successor's key before HTTP. If the response is lost, the next
-  // hook retries the same idempotent registration instead of creating another
-  // snapshot. The accepted predecessor and its key remain available meanwhile.
-  const pending = previousState?.pendingRefresh;
-  const privateKey = pending && sameRuntimeConfiguration(pending.observation, observation)
-    ? crypto.createPrivateKey({ key: Buffer.from(pending.privateKeyPkcs8, "base64url"), type: "pkcs8", format: "der" })
-    : crypto.generateKeyPairSync("ed25519").privateKey;
-  const publicKey = crypto.createPublicKey(privateKey);
-  const publicKeySpki = publicKey.export({ type: "spki", format: "der" }).toString("base64url");
-  const privateKeyPkcs8 = privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url");
-  const { writePrivateJsonFile } = await loadWorkspaceBridgeModule();
-  if (previousState) await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, {
-    ...previousState, pendingRefresh: { privateKeyPkcs8, observation },
-  }));
-  const registration = await registerRuntimeObservation({
-    origin, clientSessionId, observation, publicKeySpki,
-    claudeDesktopSessionId, previousRuntimeSessionId: previousState?.runtimeSessionId,
-  });
-  // A new-route registration must confirm the exact observation even on its
-  // first call. A rollback server may keep legacy pinning only for legacy hooks.
-  if ((previousState || observation.source === "codex_mcp") && (!registration.runtimeRefreshSupported
-    || (previousState && Date.parse(registration.expiresAt) > Date.parse(previousState.expiresAt))
-    || !sameRuntimeConfiguration(registration.observation, observation))) {
-    throw Object.assign(new Error("сервер не подтвердил неизменяемый снимок новой конфигурации runtime"), { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
-  }
-  const state = {
-    schemaVersion: 1,
-    runtimeSessionId: registration.runtimeSessionId,
-    expiresAt: registration.expiresAt,
-    privateKeyPkcs8,
-    observation: registration.observation,
-    ...(claudeDesktopSessionId && { claudeDesktopLocatorObserved: claudeDesktopSessionId }),
-    ...(claudeDesktopSessionId && registration.claudeDesktopSessionId === claudeDesktopSessionId && { claudeDesktopSessionId }),
-    runtimeRefreshSupported: registration.runtimeRefreshSupported,
-    instructionContext,
-  };
-  await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, state));
-  return state;
-};
-
 const sameRuntimeConfiguration = (left, right) => Boolean(left && right
   && ["clientFamily", "modelId", "effortLevel", "source", "evidenceLevel"].every(key => left[key] === right[key]));
 
-const registerRuntimeObservation = async ({ origin, clientSessionId, observation, publicKeySpki, previousRuntimeSessionId, claudeDesktopSessionId }) => {
+const createRuntimeRegistration = async (origin) => {
   const {
-    requireToken,
-    registerAgentRuntimeHookSession,
-    recoverRejectedBridgeSession,
+    requireToken, registerAgentRuntimeHookSession, recoverRejectedBridgeSession, TrelioApiError,
   } = await loadWorkspaceBridgeModule();
 
-  // Start the shared network deadline lazily. Windows DPAPI and macOS Keychain
-  // work is local but can be slow on a cold user profile; charging that time to
-  // the HTTP budget caused a valid first registration to abort before the
-  // server replied. The signal getter is first read only by a real conflict
-  // probe, pairing request or registration, so divergent credentials still
-  // share one bounded deadline with the subsequent session registration.
-  let registrationSignal = null;
-  // Hook stdout is a single JSON protocol response. A completed pairing must
-  // not prepend the CLI login status line before updatedInput.
+  // Keychain/DPAPI reads use the invocation's private budget. Start the
+  // separate HTTP budget only when pairing, reconciliation or registration
+  // needs the network. All registration attempts share that one deadline.
+  let registrationSignal;
   const networkOptions = { onStatus: () => undefined };
   Object.defineProperty(networkOptions, "signal", {
     enumerable: true,
@@ -613,109 +538,222 @@ const registerRuntimeObservation = async ({ origin, clientSessionId, observation
       return registrationSignal;
     },
   });
-  let token = await withRuntimeHookStage("bridge_credentials", () => requireToken(origin, networkOptions));
-  registrationSignal ??= networkOptions.signal;
-  const register = () => withRuntimeHookStage("runtime_registration", () => retryIdempotentRequest(() => (
-    registerAgentRuntimeHookSession({
-      origin,
-      token,
-      clientSessionId,
-      observation,
-      publicKeySpki,
-      previousRuntimeSessionId,
-      claudeDesktopSessionId,
-      signal: registrationSignal,
-    })
-  )));
-  let registration;
-  try {
-    registration = await register();
-  } catch (error) {
-    // Registration has not admitted the protected call. Only a separately
-    // confirmed device-session 401 enters normal pairing; approval still runs
-    // through the user's MCP client. Keep the SessionStart observation and the
-    // same deadline, and retry registration at most once with a replacement.
-    // A consumed hook budget cannot enter recovery and relabel the original
-    // failing stage as a credential failure.
-    if (runtimeHookSignal()?.aborted) throw error;
-    token = await withRuntimeHookStage("bridge_credentials", () => (
-      recoverRejectedBridgeSession(origin, token, error, networkOptions)
-    ));
-    registration = await register();
-  }
-  return registration;
+  let token, bridgeBinding;
+  const setToken = (nextToken) => {
+    token = nextToken;
+    // The fingerprint is scoped to this server and stays in owner-private
+    // state. Always derive it from the exact credential used for registration.
+    bridgeBinding = crypto.createHash("sha256")
+      .update("trelio-runtime-bridge-v1\0").update(origin).update("\0").update(token).digest("hex");
+    return bridgeBinding;
+  };
+  const readBinding = async (fresh = false) => {
+    if (!token || fresh) setToken(await withRuntimeHookStage("bridge_credentials", () => requireToken(origin, networkOptions)));
+    return bridgeBinding;
+  };
+  const register = async (input, { recoveringLegacyBinding = false, boundKey = false } = {}) => {
+    const originalBinding = await readBinding();
+    const signal = networkOptions.signal;
+    const submit = () => withRuntimeHookStage("runtime_registration", () => retryIdempotentRequest(() => (
+      registerAgentRuntimeHookSession({ ...input, origin, token, signal })
+    )));
+    let result;
+    try {
+      result = await submit();
+    } catch (error) {
+      if (runtimeHookSignal()?.aborted) throw error;
+      // Only a receipt for the exact old key, chat and owner can resolve an
+      // unknown binding. A generic 409, expired session or policy denial
+      // cannot authorize a fresh registration.
+      if (recoveringLegacyBinding && error instanceof TrelioApiError
+        && error.statusCode === 409 && error.code === "RUNTIME_SESSION_BRIDGE_CHANGED") return null;
+      const replacement = await withRuntimeHookStage("bridge_credentials", () => (
+        recoverRejectedBridgeSession(origin, token, error, networkOptions)
+      ));
+      // A pending key belongs to the credential in its durable record.
+      // Let the caller save a new key against the replacement before sending it.
+      if (setToken(replacement) !== originalBinding && (input.previousRuntimeSessionId || boundKey)) return null;
+      result = await submit();
+    }
+    return { ...result, bridgeBinding };
+  };
+  return { readBinding, register };
 };
 
-const refreshRuntimeState = async ({ hookInput, state, filePath, origin, clientSessionId, claudeDesktopSessionId }) => {
-  // Compatibility lifecycle: runtime-session-refresh-v1 in Trelio's legacy registry.
-  // Old servers keep their original ABI. This is capability negotiation, never
-  // a plaintext/proof fallback after an error from a supported refresh route.
-  const codexMcp = nativeRuntimeObservation.getStore()?.source === "codex_mcp";
+const createRuntimeState = async ({
+  register, bridgeBinding, clientSessionId, filePath, observation,
+  previousState = null, replacedState = null, instructionContext = null, claudeDesktopSessionId = null,
+}) => {
+  const pendingField = previousState ? "pendingRefresh" : "pendingRegistration";
+  const retained = previousState ?? replacedState;
+  const pending = retained?.[pendingField];
+  // A pending legacy refresh had no fingerprint. It is reusable only after
+  // hydration confirmed the preceding snapshot with its original key.
+  const pendingBinding = pending?.bridgeBinding ?? (previousState && bridgeBinding);
+  const privateKey = pending && pendingBinding === bridgeBinding && sameRuntimeConfiguration(pending.observation, observation)
+    ? crypto.createPrivateKey({ key: Buffer.from(pending.privateKeyPkcs8, "base64url"), format: "der", type: "pkcs8" })
+    : crypto.generateKeyPairSync("ed25519").privateKey;
+  const publicKeySpki = crypto.createPublicKey(privateKey).export({ type: "spki", format: "der" }).toString("base64url");
+  const privateKeyPkcs8 = privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url");
+  const { writePrivateJsonFile } = await loadWorkspaceBridgeModule();
+  // Preserve the accepted snapshot while a successor is being registered. An
+  // uncertain reply can be recovered with the same key on the same binding.
+  if (retained) await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, {
+    ...retained, [pendingField]: { privateKeyPkcs8, observation, bridgeBinding },
+  }));
+
+  const registration = await register({ clientSessionId, observation, publicKeySpki,
+    claudeDesktopSessionId, previousRuntimeSessionId: previousState?.runtimeSessionId }, { boundKey: Boolean(retained) });
+  if (!registration) return null;
+  if ((previousState || observation.source === "codex_mcp") && (!registration.runtimeRefreshSupported
+    || (previousState && Date.parse(registration.expiresAt) > Date.parse(previousState.expiresAt))
+    || !sameRuntimeConfiguration(registration.observation, observation))) {
+    throw Object.assign(new Error("сервер не подтвердил неизменяемый снимок новой конфигурации runtime"), { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
+  }
+  const state = {
+    schemaVersion: 1,
+    runtimeSessionId: registration.runtimeSessionId,
+    expiresAt: registration.expiresAt,
+    privateKeyPkcs8,
+    bridgeBinding: registration.bridgeBinding,
+    observation: registration.observation,
+    ...(claudeDesktopSessionId && { claudeDesktopLocatorObserved: claudeDesktopSessionId }),
+    ...(claudeDesktopSessionId && registration.claudeDesktopSessionId === claudeDesktopSessionId && { claudeDesktopSessionId }),
+    runtimeRefreshSupported: registration.runtimeRefreshSupported,
+    instructionContext,
+  };
+  await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, state));
+  return state;
+};
+
+const selectRuntimeState = async ({ hookInput, state, filePath, origin, clientSessionId, claudeDesktopSessionId }) => {
+  const registration = await createRuntimeRegistration(origin);
+  const observed = await observeRuntimeForHook(hookInput);
+  const codexMcp = observed.source === "codex_mcp";
   const requireRefreshSupport = () => {
     if (codexMcp) throw Object.assign(new Error("Сервер не подтвердил обновление наблюдения Codex MCP."),
       { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
   };
-  if (state.runtimeRefreshSupported === false) {
-    requireRefreshSupport();
-    return state;
-  }
-  const observation = await observeRuntimeForHook(hookInput);
-  if (!observation.modelId || observation.evidenceLevel !== "local_observed") {
-    throw Object.assign(new Error("текущий hook не смог определить модель; повторите запрос после появления данных текущего хода"),
+  const observedNow = Boolean(observed.modelId && observed.evidenceLevel === "local_observed");
+  const requireObservation = () => {
+    if (!observedNow) throw Object.assign(new Error("текущий hook не смог определить модель; повторите запрос после появления данных текущего хода"),
       { code: "TRELIO_RUNTIME_OBSERVATION_REQUIRED" });
+  };
+  const needsLocator = (current) => Boolean(claudeDesktopSessionId && !current.claudeDesktopLocatorObserved);
+  const canReuseLegacy = (current, binding) => current.runtimeRefreshSupported === false
+    && (current.bridgeBinding ?? current.legacyUnverifiedBinding) === binding;
+
+  if (state && (state.bridgeBinding || state.legacyUnverifiedBinding)) {
+    if (state.runtimeRefreshSupported !== false) requireObservation();
+    const bridgeBinding = await registration.readBinding();
+    if (canReuseLegacy(state, bridgeBinding)) {
+      requireRefreshSupport();
+      return state;
+    }
+    if (state.bridgeBinding === bridgeBinding && sameRuntimeConfiguration(state.observation, observed)
+      && !state.pendingRefresh && !needsLocator(state)) return state;
   }
-  const needsLocator = (stored) => Boolean(claudeDesktopSessionId && !stored.claudeDesktopLocatorObserved);
-  if (sameRuntimeConfiguration(state.observation, observation) && !state.pendingRefresh && !needsLocator(state)) return state;
+
   return withRuntimeStateLock(filePath, async () => {
-    let current = await readRuntimeState(filePath);
-    if (!current) throw Object.assign(new Error("runtime-сессия завершилась во время обновления"), { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
+    const saved = await readStoredState(filePath);
+    let current = parseRuntimeState(saved);
+    if (state && !current) {
+      // Preserve the lifecycle fence when a clear or SessionEnd removes the
+      // snapshot between the optimistic read and acquiring its lock.
+      throw Object.assign(new Error("runtime-сессия завершилась во время обновления"), { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
+    }
+    const pending = !current && parsePendingObservation(saved);
+    const initialObservation = pending?.modelId && pending.evidenceLevel === "local_observed" ? pending : null;
+    if (!current && !initialObservation && !observedNow) {
+      // Preserve the established first-call error and avoid starting pairing
+      // while the first observation is still unavailable.
+      throw new Error("активный клиентский hook не смог определить модель. Повторите запрос; если ошибка сохранится, начните новую задачу");
+    }
+    if (current && current.runtimeRefreshSupported !== false) requireObservation();
+    // If another process published a new snapshot while we waited, the
+    // credential read for the optimistic path may predate that registration.
+    // Re-read before deciding whether the currently stored state is obsolete.
+    let bridgeBinding = await registration.readBinding(current?.runtimeSessionId !== state?.runtimeSessionId);
+    const registerState = (options) => createRuntimeState({
+      register: registration.register, clientSessionId, filePath, claudeDesktopSessionId,
+      observation: observed, bridgeBinding, ...options,
+    });
+    const replaceBinding = async () => {
+      requireObservation();
+      // A replacement requires current evidence. Old observations, pending
+      // refresh keys and instruction delivery state belong to the old binding.
+      // If recovery rotates the credential again, persist its own pending key.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        bridgeBinding = await registration.readBinding();
+        // Reconciliation can return to the original credential. A base
+        // registration on that bridge would end the still-pinned snapshots.
+        if (bridgeBinding === current.bridgeBinding) break;
+        const replacement = await registerState({ replacedState: current });
+        if (replacement) return replacement;
+      }
+      throw Object.assign(new Error("Привязка устройства изменилась во время регистрации runtime-сессии."),
+        { code: "RUNTIME_SESSION_BRIDGE_CHANGED" });
+    };
+    if (!current) {
+      return registerState({
+        observation: observedNow || !initialObservation ? observed : { ...initialObservation, observedAt: observed.observedAt },
+        instructionContext: saved.instructionContext ?? null,
+      });
+    }
+    if ((current.bridgeBinding && current.bridgeBinding !== bridgeBinding)
+      || (!current.bridgeBinding && current.pendingRegistration?.bridgeBinding === bridgeBinding)) return replaceBinding();
+    if (canReuseLegacy(current, bridgeBinding)) {
+      requireRefreshSupport();
+      return current;
+    }
     const { writePrivateJsonFile } = await loadWorkspaceBridgeModule();
-    if (current.runtimeRefreshSupported === undefined) {
-      // Older local state has no observation. Use the refresh route with its
-      // SAME key to read the pinned snapshot. Never use legacy registration:
-      // if the old snapshot was revoked, that route would create a replacement.
-      const privateKey = crypto.createPrivateKey({ key: Buffer.from(current.privateKeyPkcs8, "base64url"), type: "pkcs8", format: "der" });
-      let registration;
+    if (!current.bridgeBinding || current.runtimeRefreshSupported === undefined) {
+      // Migrate old state with the same key and predecessor ID. The backend
+      // either confirms the existing immutable snapshot or verifies a device
+      // change. The old credential is never reconstructed from local state.
+      requireObservation();
+      const key = crypto.createPrivateKey({ key: Buffer.from(current.privateKeyPkcs8, "base64url"), format: "der", type: "pkcs8" });
+      let confirmed;
       try {
-        registration = await registerRuntimeObservation({ origin, clientSessionId, observation,
-          previousRuntimeSessionId: current.runtimeSessionId,
-          publicKeySpki: crypto.createPublicKey(privateKey).export({ type: "spki", format: "der" }).toString("base64url") });
+        confirmed = await registration.register({
+          clientSessionId, observation: observed, previousRuntimeSessionId: current.runtimeSessionId,
+          publicKeySpki: crypto.createPublicKey(key).export({ type: "spki", format: "der" }).toString("base64url"),
+        }, { recoveringLegacyBinding: true });
       } catch (error) {
-        // Only the absent additive endpoint identifies a legacy backend.
-        // Authentication, revocation, transport and policy errors stay closed.
-        if (error.statusCode !== 404) throw error;
+        if (error.statusCode !== 404 || current.runtimeRefreshSupported === true
+          || (current.legacyUnverifiedBinding && current.legacyUnverifiedBinding !== bridgeBinding)) throw error;
         requireRefreshSupport();
-        current = { ...current, runtimeRefreshSupported: false };
+        current = { ...current, runtimeRefreshSupported: false,
+          ...(current.bridgeBinding ? {} : { legacyUnverifiedBinding: bridgeBinding }) };
         await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, current));
         return current;
       }
-      if (registration.runtimeSessionId !== current.runtimeSessionId || registration.expiresAt !== current.expiresAt) {
+      if (!confirmed) return replaceBinding();
+      if (confirmed.runtimeSessionId !== current.runtimeSessionId || confirmed.expiresAt !== current.expiresAt) {
         throw Object.assign(new Error("сервер не подтвердил исходную runtime-сессию"), { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
       }
-      current = { ...current, observation: registration.observation, runtimeRefreshSupported: registration.runtimeRefreshSupported };
+      current = { ...current, bridgeBinding: confirmed.bridgeBinding, observation: confirmed.observation,
+        runtimeRefreshSupported: confirmed.runtimeRefreshSupported };
       await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, current));
     }
     if (!current.runtimeRefreshSupported) {
       requireRefreshSupport();
       return current;
     }
-    // A failed observation is not evidence of a configuration change. Keep
-    // the previous known effort for the SAME model and original TTL. The
-    // backend still evaluates this pinned snapshot against company policy:
-    // a previously insufficient effort does not become an admission here.
-    // Never lend another model's effort, or invent one for a first unknown.
-    if (observation.source !== "deepseek_native" && observation.source !== "codex_mcp" && observation.modelId === current.observation?.modelId
-      && observation.effortLevel === null && current.observation.effortLevel !== null) return current;
-    if (sameRuntimeConfiguration(current.observation, observation) && !needsLocator(current)) {
-      if (current.pendingRefresh) {
+    requireObservation();
+    // Legacy hooks can temporarily miss the effort of the same model.
+    // Preserve the observed value only within the SAME admitted binding.
+    if (observed.source !== "deepseek_native" && !codexMcp && observed.modelId === current.observation?.modelId
+      && observed.effortLevel === null && current.observation.effortLevel !== null) return current;
+    if (sameRuntimeConfiguration(current.observation, observed) && !needsLocator(current)) {
+      if (current.pendingRefresh || current.pendingRegistration) {
         delete current.pendingRefresh;
+        delete current.pendingRegistration;
         await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, current));
       }
       return current;
     }
-    return createRuntimeState({ hookInput, clientSessionId, origin, filePath,
-      previousState: current, currentObservation: observation, instructionContext: current.instructionContext,
-      claudeDesktopSessionId });
+    return await registerState({ previousState: current, instructionContext: current.instructionContext }) ?? replaceBinding();
   });
 };
 
@@ -850,40 +888,14 @@ const runPreToolUse = async (hookInput, emit = emitHookOutput, { shareBridgeSess
   // Its lifecycle owns a different local file, even for the same Codex chat.
   const namespace = nativeRuntimeObservation.getStore()?.source === "codex_mcp" ? "codex-mcp:" : "";
   const filePath = await statePathFor(clientSessionId, origin, namespace);
-  let state = await readRuntimeState(filePath);
+  const storedState = await readRuntimeState(filePath);
   const hostLocator = claudeHostLocator(process.env, process.platform);
-  // Reuse evidence only within the same native host tab. A different host
-  // must never inherit the original tab merely by reusing the engine ID.
-  const claudeDesktopSessionId = hostLocator && (state?.claudeDesktopLocatorObserved === hostLocator
+  // Reuse evidence only within the same native host tab.
+  const claudeDesktopSessionId = hostLocator && (storedState?.claudeDesktopLocatorObserved === hostLocator
     ? hostLocator : await observeClaudeDesktopLocalSession(clientSessionId));
-  if (!state) {
-    state = await withRuntimeStateLock(filePath, async () => {
-      // The winner may have completed while this process waited. Always
-      // re-read after acquiring the lock before creating a second session.
-      const storedState = await readStoredState(filePath);
-      const registeredState = parseRuntimeState(storedState);
-      if (registeredState) return registeredState;
-      // The locked read already verified this exact file. Classify that same
-      // snapshot instead of repeating Windows ACL/IO solely to parse pending
-      // evidence. Every new read and every later hook still checks live ACLs.
-      const initialObservation = parsePendingObservation(storedState);
-      // Keep SessionStart evidence across a pairing/registration failure. The
-      // next PreToolUse may not include a model, and asking for a new chat would
-      // discard exactly the observation needed to resume this same request.
-      // Successful registration atomically replaces the pending record.
-      if (!initialObservation) await fs.rm(filePath, { force: true }).catch(() => undefined);
-      return createRuntimeState({
-        hookInput,
-        clientSessionId,
-        origin,
-        filePath,
-        initialObservation,
-        claudeDesktopSessionId,
-        instructionContext: storedState.instructionContext ?? null,
-      });
-    });
-  }
-  state = await refreshRuntimeState({ hookInput, state, filePath, origin, clientSessionId, claudeDesktopSessionId });
+  const state = await selectRuntimeState({
+    hookInput, state: storedState, filePath, origin, clientSessionId, claudeDesktopSessionId,
+  });
   assertRuntimeHookBudget();
   const bridge = await loadWorkspaceBridgeModule();
   await saveRuntimeChatBinding({ configDirectory: bridge.resolveWorkspaceBridgeConfigDirectory(),
