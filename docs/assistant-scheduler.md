@@ -3621,6 +3621,12 @@ before each native operation. Pending tasks, permanent chats, Workspace files,
 SQLite inbox/schedules, credentials and hook approval have no mutation path here.
 A retained unresolved pass is never dismissed to make an update possible.
 
+The desktop MCP and background supervisor can check signed host-runtime
+updates concurrently. When a retained pass denies the update boundary, or the
+supervisor already holds the coordinator lease, the competing health check
+returns a deferral. It reports neither an update failure nor recovery. The
+next eligible update check verifies the worker selected by the signed loader.
+
 Every six hours at an eligible boundary, read the installed current-user exact
 `OpenAI.Codex_2p2nqsd0c76g0` package and the architecture-specific MSIX URL from
 [OpenAI's deployment documentation](https://learn.chatgpt.com/docs/enterprise/windows-deployment).

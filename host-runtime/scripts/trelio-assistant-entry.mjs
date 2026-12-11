@@ -3394,13 +3394,21 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
         // task with a released native writer also permits maintenance. Its
         // unresolved delivery, draft and operation receipts stay untouched.
         const runtime=await createRuntimeHost();
-        try{await runtime.coordinator.updateRuntimeAtBoundary(()=>upgradeRuntime({timeoutMs:30_000}));}
-        finally{await runtime.close();}
+        try {
+          // A live pass can defer servicing. The same installed worker could
+          // still read the catalogue, but that cannot verify a deferred update
+          // or clear an existing update incident.
+          const checked=await runtime.coordinator.updateRuntimeAtBoundary(()=>upgradeRuntime({timeoutMs:30_000}));
+          if(!checked)return {schemaVersion:1,state:'deferred'};
+        } finally{await runtime.close();}
       }
       // Downloading is not activation. A new worker selected by the verified
       // pointer proves the actual loaded version before reporting recovery.
       health=await requestRuntime({operation:'health_check'});
     } catch(error) {
+      // The desktop MCP may check health while the supervisor owns the
+      // coordinator. That lease conflict precedes the update attempt.
+      if(!canUpdate&&error?.code==='ASSISTANT_COORDINATOR_BUSY')return {schemaVersion:1,state:'deferred'};
       const direct=assistantHealthFailure(error);
       return context(client=>maintainAssistantHost({client,versions:versions(),
         update:async()=>{throw new Error();},probe:async()=>{if(direct)fail(error.code);},

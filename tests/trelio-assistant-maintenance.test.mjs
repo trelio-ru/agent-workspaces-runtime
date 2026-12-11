@@ -1342,8 +1342,27 @@ for(const permitted of [false,true])test(`health offers a retained pass only the
     upgradeRuntime:async options=>{assert.equal(options.timeoutMs,30000);updates++;},
     requestRuntime:async request=>{assert.deepEqual(request,{operation:'health_check'});checks++;return {state:'checked'};},
   });
-  assert.deepEqual(result,{state:'checked'});assert.equal(boundaries,1);assert.equal(closed,1);assert.equal(checks,1);
+  assert.deepEqual(result,permitted?{state:'checked'}:{schemaVersion:1,state:'deferred'});
+  assert.equal(boundaries,1);assert.equal(closed,1);assert.equal(checks,permitted?1:0);
   assert.equal(updates,permitted?1:0);
+});
+
+test('a concurrent task leaves assistant update health and the recovery notice untouched',async()=>{
+  const f=fixture(),effects=[];
+  f.state={...f.state,code:'runtime_update_failed'};
+  const options={
+    context:async action=>action(f.client,{readActivation:async()=>null,readActivePass:async()=>({retained:true})}),
+    createRuntimeHost:async()=>({coordinator:{updateRuntimeAtBoundary:async()=>{
+      effects.push('busy');throw Object.assign(new Error(),{code:'ASSISTANT_COORDINATOR_BUSY'});
+    }},close:async()=>{effects.push('close');}}),
+    versions:()=>versions,
+    upgradeRuntime:async()=>{effects.push('update');},
+    requestRuntime:async()=>{effects.push('health_check');},
+  };
+  assert.deepEqual(await executeAssistantRuntimeRequest({operation:'health'},options),{schemaVersion:1,state:'deferred'});
+  assert.deepEqual(effects,['busy','close']);
+  assert.equal(f.state.code,'runtime_update_failed');
+  assert.deepEqual(f.reports,[]);
 });
 
 test('the signed tick returns a paced capacity wait without an old-parent generic dispatch failure',async()=>{

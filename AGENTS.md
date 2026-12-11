@@ -1922,6 +1922,9 @@ publication tooling также остаются вне этого публичн
   remain intact. Ordinary MCP success refreshes contact without closing a reported
   update incident. The maintenance health check reads both update journals before
   reporting recovery. See the same maintenance contract.
+  A competing health check defers when the retained pass or its coordinator
+  lease prevents a signed host-runtime update. Deferral changes neither the
+  reported incident nor the owner notice.
   Windows closes the observed idle Desktop before native cache replacement
   when the pinned release keeps the installed hook companion. A confirmed
   Desktop upgrade admits one new install of an already rolled-back candidate
