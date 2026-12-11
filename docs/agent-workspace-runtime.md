@@ -2101,6 +2101,12 @@ Codex не перечитывает список после `tools/list_changed`
 
 <a id="catalog-permissions"></a>
 
+Local MCP tool display titles in `tools/list` use English. The Workspace
+continuation title covers both Workspace operations and signed skill calls.
+The local continuation has a separate title for its other routes. Client
+catalog caching can retain the previous labels until the client refreshes
+the tool definitions.
+
 Local MCP фильтрует пять company-private skill management definitions в
 `tools/list` по свежему `companySkillManagement` из paired
 `GET /api/agent-workspaces/mcp-tool-catalog`. Независимый boolean

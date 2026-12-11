@@ -4935,7 +4935,7 @@ const LOCAL_TOOLS = [
   ...LOCAL_PROPOSAL_APP_TOOLS,
   {
     name: TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME,
-    title: "Проверить установку или подготовить настройку папки Trelio",
+    title: "Diagnose Fippo installation or plan folder setup",
     description: "Read-only: компоненты, folderOnboarding.folderPath, live read/refresh. folder_onboarding – CAS-план AGENTS.md; native клиенты без foreign Hooks. Windows: worker/HTTPS. Не применяет, не устанавливает, не авторизует.",
     inputSchema: {
       type: "object",
@@ -4979,7 +4979,7 @@ const LOCAL_TOOLS = [
   },
   {
     name: CODEX_ROUTING_PLAN_TOOL_NAME,
-    title: "Проверить direct routing Trelio в Codex",
+    title: "Plan direct Fippo tool routing in Codex",
     description: "Read-only: проверьте пользовательский config.toml Codex и подготовьте exact planHash для добавления только отсутствующих Trelio MCP namespaces в features.code_mode.direct_only_tool_namespaces. Legacy boolean Code Mode переносится в table без изменения enabled. Содержимое и путь config не возвращаются. Если нужна правка, покажите план пользователю и запросите отдельное явное подтверждение до apply.",
     inputSchema: {
       type: "object",
@@ -4994,7 +4994,7 @@ const LOCAL_TOOLS = [
   },
   {
     name: CODEX_ROUTING_APPLY_TOOL_NAME,
-    title: "Применить подтверждённый direct routing Trelio в Codex",
+    title: "Apply approved Fippo tool routing in Codex",
     description: "Добавьте только отсутствующие Trelio MCP namespaces в пользовательский config.toml Codex по exact CAS-bound planHash. confirmed=true требует отдельного явного подтверждения этого плана пользователем. После успеха полностью перезапустите Codex/ChatGPT и повторите protected read в этом же чате; новый чат с той же выбранной папкой нужен лишь при сбое.",
     inputSchema: {
       type: "object",

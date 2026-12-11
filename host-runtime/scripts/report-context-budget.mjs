@@ -123,12 +123,14 @@ export const PLUGIN_CONTEXT_TOKEN_LIMITS = Object.freeze({
   taskRunWithProposalBundlePluginLayer: 14_500,
   plainCompanyTaskRunPluginLayer: 14_800,
   encryptedCompanyTaskRunPluginLayer: 17_600,
-  localProviderToolSchemas: 600,
+  // The two local continuation titles add 22 tokens to these definitions.
+  localProviderToolSchemas: 600 + 22,
   localMcpInstructions: 650,
   modelVisibleLocalToolSchemas: 3_500 + 160 + 768 + 92 + 312 + 14,
   clientPrefixedLocalToolSchemas: 13_000 + 160 + 650 + 768 + 650 + 92 + 650 + 942 + 14,
   // The explicit browserText string type adds three tokens to this one tool.
-  clientPrefixedTaskRunLocalToolSchemas: 750 + 82 + 3,
+  // Its display title adds 12 more without changing the dispatch schema.
+  clientPrefixedTaskRunLocalToolSchemas: 750 + 82 + 3 + 12,
   representativeLocalProposalResult: 1_650,
   representativeLocalAttachmentResult: 200,
   representativeReusedInstructionResult: 520,

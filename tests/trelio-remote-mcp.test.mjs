@@ -495,6 +495,27 @@ test("each standalone browser command refuses malformed input before any profile
   assert.equal(workerCalls, 0);
 });
 
+test("the Codex local catalogue publishes English titles under the existing tool names", async () => {
+  const expectedTitles = {
+    continue_trelio_workspace_action: "Run a Fippo workspace or skill action",
+    continue_trelio_local_action: "Run a local Fippo action",
+    diagnose_trelio_installation: "Diagnose Fippo installation or plan folder setup",
+    plan_codex_trelio_hook_routing: "Plan direct Fippo tool routing in Codex",
+    apply_codex_trelio_hook_routing: "Apply approved Fippo tool routing in Codex",
+  };
+  const reply = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, {
+    origin: "https://trelio.test",
+    clientInfo: { name: "codex-mcp-client" },
+    codexMcpRuntime: true,
+    codexMcpUnified: true,
+    loadCatalogPermissions: async () => ({ companySkillManagement: false }),
+  });
+  const definitions = new Map(reply.result.tools.map(tool => [tool.name, tool]));
+  for (const [name, title] of Object.entries(expectedTitles)) {
+    assert.equal(definitions.get(name)?.title, title, name);
+  }
+});
+
 test("the local catalogue and dispatcher expose a standalone browser without OAuth or a selected skill", async () => {
   const name = "use_trelio_browser";
   const origin = "https://trelio.test";
@@ -4235,7 +4256,8 @@ test("local MCP exposes bounded provider routes plus skill-management and execut
     name === "continue_trelio_workspace_action"
   ));
   assert.equal(Buffer.byteLength(JSON.stringify(actionTool), "utf8") <= 1_000, true);
-  assert.equal(Buffer.byteLength(JSON.stringify(workspaceActionTool), "utf8") <= 900, true);
+  // The explicit activity title adds 48 UTF-8 bytes to the existing definition.
+  assert.equal(Buffer.byteLength(JSON.stringify(workspaceActionTool), "utf8") <= 900 + 48, true);
   assert.equal(actionTool._meta?.["trelio/sensitiveInput"], true);
   assert.deepEqual(actionTool.inputSchema.properties.runtimeSessionProof, { type: "object" });
   assert.doesNotMatch(JSON.stringify(providerTools), /encrypt|e2ee|cipher|private key/iu);

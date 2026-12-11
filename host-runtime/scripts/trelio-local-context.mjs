@@ -13771,6 +13771,9 @@ export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
 
 export const TRELIO_WORKSPACE_ACTION_TOOL = {
   name: "continue_trelio_workspace_action",
+  // The client labels the shared tool once. Both Workspace operations and
+  // signed skill execution use this definition with their exact continuation.
+  title: "Run a Fippo workspace or skill action",
   description: "Copy action.arguments. Handoff: checkpoint/pause/finish only. Recover open once; save in place unless semantic conflict.",
   inputSchema: {
     type: "object",
@@ -13812,6 +13815,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
 
 export const TRELIO_LOCAL_ACTION_TOOL = {
   name: "continue_trelio_local_action",
+  title: "Run a local Fippo action",
   description: "Copy route unchanged. Proposal templates add kind.",
   _meta: { "trelio/sensitiveInput": true },
   inputSchema: {
