@@ -115,12 +115,23 @@ test("native adapter reaches the same private state and creates fresh method-bou
     import assert from 'node:assert/strict'; import crypto from 'node:crypto'; import path from 'node:path';
     import { writePrivateJsonFile, resolveWorkspaceBridgeConfigDirectory } from './host-runtime/scripts/trelio-workspace.mjs';
     import { prepareNativeRuntimeToolArguments } from './host-runtime/scripts/trelio-runtime-session.mjs';
+    globalThis.fetch = () => assert.fail('A saved binding must sign locally without a pairing or registration request.');
     const observation = {schemaVersion:1,clientFamily:'deepseek-harness',modelId:'deepseek/v4',effortLevel:null,
       source:'deepseek_native',evidenceLevel:'local_observed',observedAt:new Date().toISOString()};
     const pair = crypto.generateKeyPairSync('ed25519'), runtimeSessionId=crypto.randomUUID();
-    const key=crypto.createHash('sha256').update('https://trelio.ru\\ndsh:test-native').digest('hex');
-    await writePrivateJsonFile(path.join(resolveWorkspaceBridgeConfigDirectory(),'runtime-sessions',key+'.json'),{
-      schemaVersion:1,runtimeSessionId,expiresAt:new Date(Date.now()+60000).toISOString(),observation,runtimeRefreshSupported:true,
+    const origin = 'https://trelio.ru'; // The native adapter pins its origin.
+    const configDirectory = resolveWorkspaceBridgeConfigDirectory();
+    const fixtureToken = 'twb_deepseek_native_signature_fixture';
+    // The real admission engine verifies the saved session against its
+    // current device grant before it can sign another native call.
+    await writePrivateJsonFile(path.join(configDirectory, 'credentials.json'), {
+      [origin]: { bridgeSessionToken: fixtureToken },
+    });
+    const bridgeBinding = crypto.createHash('sha256')
+      .update('trelio-runtime-bridge-v1\\0').update(origin).update('\\0').update(fixtureToken).digest('hex');
+    const key = crypto.createHash('sha256').update(origin).update('\\ndsh:test-native').digest('hex');
+    await writePrivateJsonFile(path.join(configDirectory,'runtime-sessions',key+'.json'),{
+      schemaVersion:1,runtimeSessionId,expiresAt:new Date(Date.now()+60000).toISOString(),observation,runtimeRefreshSupported:true,bridgeBinding,
       privateKeyPkcs8:pair.privateKey.export({type:'pkcs8',format:'der'}).toString('base64url')});
     const nonces=new Set();
     for (let i=0;i<2;i++) {

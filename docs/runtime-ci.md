@@ -373,8 +373,10 @@ fixture core 0.2.1-rc.3 (Tools/Session) на Linux/macOS и Windows, без acco
 или network provider. Тот же exact fixture содержит native attachment-local:
 MCP image проходит реальный registry и durable store, затем читается заново;
 malformed/bounded input, text-only/unknown model и late route/cancellation
-refusals не повторяют исходный вызов. `trelio-deepseek-install.test.mjs` проверяет immutable
-bundle и реальный shared proof engine. Fixture lockfile не входит в artifact.
+refusals не повторяют исходный вызов. `trelio-deepseek-install.test.mjs` проверяет
+immutable bundle и реальную подпись вызовов с сохранённой привязкой к
+синтетическому device grant. Любая попытка сетевого запроса проваливает этот
+тест. Fixture lockfile не входит в artifact.
 SemVer boundary tests используют те же includePrerelease options, что upstream:
 разрешены все новые версии от 0.2.1-rc.2, включая prerelease и следующие minor/major;
 старые версии закрыты.
