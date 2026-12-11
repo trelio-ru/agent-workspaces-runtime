@@ -17,7 +17,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
 import { isDirectModuleInvocation, sameLocalPath } from './trelio-local-path.mjs';
 import { createAssistantSetup, createAssistantWindowsBackground, createAssistantWindowsBackgroundRecovery, maintainAssistantBackgroundRecovery, validateAssistantBackgroundRecoveryObservation } from './trelio-assistant-setup.mjs';
-import { maintainAssistantCodexDesktop, downloadCodexDesktop, runAssistantWindowsCodexUpdate } from './trelio-assistant-setup.mjs';
+import { CODEX_UPDATE_INTERVAL, maintainAssistantCodexDesktop, downloadCodexDesktop, runAssistantWindowsCodexUpdate } from './trelio-assistant-setup.mjs';
 import { startLoadedCodexPluginPreservation, TrelioApiError, formatBridgeCommandError, assistantSkillGuideSelection, assistantSkillActionWithoutGuidePart, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
 import { bridgeHttpDiagnosticCode } from './trelio-bridge-http-diagnostics.mjs';
 import { bindAssistantTaskSkillArtifact, bindAssistantTaskSkillRead, matchesAssistantTaskSkillArtifact, matchesAssistantTaskSkillRead } from './trelio-skill-secret-setup.mjs';
@@ -2966,6 +2966,15 @@ export const runProductionAssistantCodexMaintenance = async (runtime,{context=pr
     // Leave its journal intact and surface the same closed health incident.
     if(policy.state&&!['ready','failed','registration_failed','service_failed'].includes(policy.state.phase))fail('ASSISTANT_CODEX_UPDATE_FAILED');
     return {state:'disabled'};
+  }
+  // The protected journal already settles this maintenance slot. A healthy
+  // Desktop package has no updater work until its next due check. Acquiring
+  // the idle lease or opening native setup now can turn an unrelated transient
+  // refusal into an update incident. Unfinished and failed attempts still
+  // enter the ordinary guarded servicing path for their own read-back.
+  if(policy.state?.phase==='ready'&&policy.state.failedVersion===null
+    &&Date.now()-policy.state.checkedAt<CODEX_UPDATE_INTERVAL){
+    return {state:'current',failedVersion:null};
   }
   const deadline=AbortSignal.timeout(15*60_000);signal=signal?AbortSignal.any([signal,deadline]):deadline;
   return runtime.coordinator.maintainPluginAtIdleBoundary(coordinatorGuard=>context(async(client,host)=>host.withSetupLock(async()=>{

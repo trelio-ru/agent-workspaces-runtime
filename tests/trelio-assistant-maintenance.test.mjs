@@ -531,6 +531,25 @@ test('a retained AppX failure quiesces its exact service, registers once and res
   const effects=[...f.effects];await maintainAssistantCodexDesktop(f.options);assert.deepEqual(f.effects,effects);
 });
 
+test('a current Windows Desktop update journal leaves the idle lease and setup path alone until the next check',async()=>{
+  const fixture=desktopUpdateFixture();
+  await maintainAssistantCodexDesktop(fixture.options);
+  let state={...fixture.state,checkedAt:Date.now()-60_000};
+  let leases=0;
+  const refusal=Object.assign(new Error('Windows servicing path is temporarily unavailable'),{code:'EACCES'});
+  const runtime={coordinator:{maintainPluginAtIdleBoundary:async()=>{leases++;throw refusal;}}};
+  const options={platform:'win32',context:async action=>action(null,{
+    readCodexUpdatesEnabled:async()=>true,readCodexUpdate:async()=>state,
+  })};
+  // A transient refusal before a due check cannot describe an update failure.
+  // The same native boundary must still be used when the six-hour slot is due.
+  assert.deepEqual(await runProductionAssistantCodexMaintenance(runtime,options),{state:'current',failedVersion:null});
+  assert.equal(leases,0);
+  state={...state,checkedAt:Date.now()-CODEX_UPDATE_INTERVAL};
+  await assert.rejects(runProductionAssistantCodexMaintenance(runtime,options),{code:'ASSISTANT_CODEX_UPDATE_FAILED'});
+  assert.equal(leases,1);
+});
+
 test('production service recovery crosses fresh native guard and the same coordinator/setup journal without replaying install',async()=>{
   const fixture=await serviceUpdateFixture();const {f}=fixture;let lease=false,setup=false,health=0;
   const runtime={identity:f.options.identity,coordinator:{maintainPluginAtIdleBoundary:async action=>{

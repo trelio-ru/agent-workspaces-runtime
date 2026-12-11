@@ -3627,6 +3627,13 @@ before each native operation. Pending tasks, permanent chats, Workspace files,
 SQLite inbox/schedules, credentials and hook approval have no mutation path here.
 A retained unresolved pass is never dismissed to make an update possible.
 
+A ready Desktop servicing journal with no failed version skips this optional
+operation before acquiring the coordinator lease when its six-hour check is not
+due. This keeps a transient setup or native read refusal between checks from
+becoming an update incident. Due, unfinished and failed attempts still use the
+same idle lease and setup journal. The separate signed worker readiness check
+continues on its existing schedule.
+
 The desktop MCP and background supervisor can check signed host-runtime
 updates concurrently. When a retained pass denies the update boundary, or the
 supervisor already holds the coordinator lease, the competing health check

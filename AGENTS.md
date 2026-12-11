@@ -46,6 +46,10 @@ publication tooling также остаются вне этого публичн
   the original caller cancellation still apply.
   [Контракт](docs/assistant-scheduler.md#direct-assistant-mcp-in-codex-windows).
 
+- Desktop servicing with a ready private journal and no failed version takes
+  the coordinator lease only when its existing six-hour check is due. Pending
+  attempts and failed-version recovery still use the ordinary guard.
+  [Contract](docs/assistant-scheduler.md#automatic-codex-desktop-updates-windows).
 - Encrypted local skill discovery preserves per-name results from the shared
   matcher under the [skill-awareness contract](docs/agent-workspace-runtime.md#skill-awareness).
 - The generated MCP projection compacts a nested Run overview on every
