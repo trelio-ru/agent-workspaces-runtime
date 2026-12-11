@@ -339,16 +339,17 @@ Host запускает Chromium без стартовых вкладок и о�
 снимка, чтобы база cookies успела сохраниться.
 Опубликованный snapshot меняется только при совпадении base revision. Поздний
 fork сохраняет конфликтующую копию отдельно. Новый запуск чата читает общую
-версию аккаунта и видит новый вход или выход. Messenger journal применяет единый
-лимит фактических байтов JSON при чтении и записи. Бюджет в 24 МиБ для компактной
-записи учитывает прежнее форматирование файла, поэтому уже сохранённые снимки
-сохраняют совместимость. Превышение лимита при записи сохраняет прежнюю версию
-аккаунта и остановленную рабочую копию. Общий кодек проверяет размер
-распакованного архива при упаковке и восстановлении. Лимит сохранённого снимка
-задаёт хранилище соответствующего класса.
+версию аккаунта и видит новый вход или выход. Общий рантайм допускает до
+**64 МиБ** исходных файлов авторизации в одном сохраняемом профиле. Упаковка,
+Base64, JSON и шифрование имеют вычисляемые границы представления. Они
+учитывают служебный размер, сохраняя один лимит на сами данные. Прежние снимки
+сохраняют свой формат и открываются тем же кодеком.
 
-Messenger journal хранит снимки в приватном локальном каталоге. У
-`protected-snapshot` свой лимит и собственное зашифрованное хранилище.
+При превышении лимита рантайм сообщает `profile_too_large` в визуальном
+браузере и `VISUAL_PROFILE_TOO_LARGE` в локальном рантайме навыков. Команда
+закрытия визуального браузера дожидается результата сохранения исходного
+сеанса. Ошибка сохранения оставляет предыдущий снимок и остановленный профиль
+на месте. Messenger journal хранит снимки в приватном локальном каталоге.
 Visual workers используют отдельные live directories, общий OS key и AEAD
 ciphertext. Конфликтующий снимок остаётся зашифрованным для разбора, а новый
 worker открывает опубликованную версию аккаунта.
@@ -542,8 +543,8 @@ assertions remain unchanged.
 | `worker_node` | `node_unavailable`: не найден совместимый Node под прежней signing policy |
 | `worker_request` | `worker_unavailable`: не получен корректный ответ; не доказывает, что worker или браузер не запускался |
 | `dependencies`, `dependency_install`, `dependency_load` | `startup_failed`, `npm_unavailable`, `dependency_install_failed`, `dependency_load_failed`: общая подготовка, отсутствие доступного npm entrypoint, установка либо загрузка native modules |
-| `storage_read`, `storage_prepare` | `storage_unavailable`, `storage_corrupt`: недоступное либо повреждённое protected state |
-| `profile_restore`, `profile_prepare`, `extension_prepare` | `startup_failed`, `storage_unavailable`, `storage_corrupt`: восстановление/подготовка; прежний snapshot сохраняется. `profile_prepare/profile_path_too_long`: Windows-путь временного профиля не оставляет нужного запаса до Win32 MAX_PATH |
+| `storage_read`, `storage_prepare` | `storage_unavailable`, `storage_corrupt` для недоступного или повреждённого protected state. `profile_too_large` для превышения бюджета профиля. |
+| `profile_restore`, `profile_prepare`, `extension_prepare` | `startup_failed`, `storage_unavailable`, `storage_corrupt` или `profile_too_large` при восстановлении и подготовке. Прежний снимок сохраняется. При `profile_prepare/profile_path_too_long` путь временного профиля Windows оставляет недостаточный запас до Win32 MAX_PATH. |
 | `browser_install` | `browser_install_failed`: отказ подготовки managed Chromium |
 | `browser_spawn` | `browser_spawn_failed`, `browser_exited`: spawn отказ либо наблюдённый ранний exit |
 | `extension_connect` | `extension_not_connected`, `extension_not_ready`: socket отсутствует либо hello не завершён в прежний deadline |

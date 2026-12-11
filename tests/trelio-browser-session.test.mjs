@@ -15,6 +15,7 @@ import {
   DEFAULT_LEASE_MS,
   MAX_LEASE_MS,
   PLAYWRIGHT_VERSION,
+  MAX_BROWSER_PROFILE_BYTES,
   assertManualAssistAllowed,
   bootstrapPlaywright,
   browserExecutableCandidates,
@@ -144,14 +145,13 @@ test('a large published messenger profile opens in a fresh browser session', asy
   const first = await prepare('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
   const firstState = path.join(first.profileDirectory, statePath);
   fs.mkdirSync(path.dirname(firstState), { recursive: true, mode: 0o700 });
-  // Incompressible synthetic bytes put the published archive between the
-  // former 16 MiB decoder cap and the messenger journal's 24 MiB budget.
-  const state = createHash('shake256', { outputLength: 13 * 1024 * 1024 }).update('messenger profile fixture').digest();
+  // This legitimate profile encodes larger than both former wire quotas.
+  const state = createHash('shake256', { outputLength: 19 * 1024 * 1024 }).update('messenger profile fixture').digest();
   fs.writeFileSync(firstState, state);
   await first.publish();
   const head = path.resolve(path.dirname(first.lockPath), '..', '..', 'current.json');
   const archiveBytes = fs.statSync(head).size;
-  assert.ok(archiveBytes > 16 * 1024 * 1024 && archiveBytes < 24 * 1024 * 1024);
+  assert.ok(archiveBytes > 24 * 1024 * 1024);
   assert.equal(fs.existsSync(first.profileDirectory), false, 'the stopped working copy was disposed after publication');
 
   const next = await prepare('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
@@ -161,11 +161,10 @@ test('a large published messenger profile opens in a fresh browser session', asy
   // A genuinely oversized record must leave both the last usable head and
   // the stopped working copy available. A later launch can still use the head.
   const headDigest = createHash('sha256').update(fs.readFileSync(head)).digest('hex');
-  const oversized = createHash('shake256', { outputLength: 19 * 1024 * 1024 }).update('oversized messenger fixture').digest();
-  fs.writeFileSync(nextState, oversized);
-  await assert.rejects(next.publish(), { code: 'BROWSER_SESSION_STATE_INVALID' });
+  fs.truncateSync(nextState, MAX_BROWSER_PROFILE_BYTES + 1);
+  await assert.rejects(next.publish(), { code: 'VISUAL_PROFILE_TOO_LARGE', message: /64 МиБ/u });
   assert.equal(createHash('sha256').update(fs.readFileSync(head)).digest('hex'), headDigest);
-  assert.ok(fs.readFileSync(nextState).equals(oversized));
+  assert.equal(fs.statSync(nextState).size, MAX_BROWSER_PROFILE_BYTES + 1);
 
   const recovery = await prepare('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
   assert.ok(fs.readFileSync(path.join(recovery.profileDirectory, statePath)).equals(state));

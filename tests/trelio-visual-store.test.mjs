@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { ProtectedVisualStore, visualStorageScope, awaitVisualVault, writeVisualVaultSecret } from '../host-runtime/scripts/trelio-visual-store.mjs';
+import { restoreVisualProfile, snapshotVisualProfile } from '../host-runtime/scripts/trelio-visual-profile.mjs';
 
 test('unknown late set keeps its own bytes until native completion without retry or readiness', async () => {
   const controller = new AbortController();
@@ -180,4 +181,29 @@ test('parallel visual sessions share one key, retain conflicting encrypted state
   await assert.rejects(make('d').prepare(), { code: 'VISUAL_ACCOUNT_REMOVED' });
   assert.equal(creations, 1, 'a stale selection must not recreate the deleted key');
   await fresh.remove({ retire: true });
+});
+
+test('the encrypted profile store reopens a snapshot above its former 16 MiB envelope cap', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-large-store-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  let key;
+  class Entry {
+    async getSecret() { return key?.slice() ?? null; }
+    async setSecret(bytes) { key = Buffer.from(bytes); }
+  }
+  const scope = visualStorageScope({ origin: 'https://example.test', skillId: 'fixture-browser', accountId: randomUUID() });
+  const make = () => new ProtectedVisualStore({ directory, scope, AsyncEntry: Entry });
+  const first = make(), second = make();
+  t.after(() => { first.close(); second.close(); });
+  const source = path.join(directory, 'source'), restored = path.join(directory, 'restored');
+  const profileFile = path.join('Default', 'IndexedDB', 'synthetic.bin');
+  await fs.mkdir(path.join(source, 'Default', 'IndexedDB'), { mode: 0o700, recursive: true });
+  const bytes = createHash('shake256', { outputLength: 13 * 1024 * 1024 }).update('encrypted profile fixture').digest();
+  await fs.writeFile(path.join(source, profileFile), bytes);
+  const snapshot = await snapshotVisualProfile(source);
+  assert.ok(snapshot.profile.length > 16 * 1024 * 1024);
+  await first.write({ ...snapshot, sessionCookies: [] });
+  first.close();
+  await restoreVisualProfile(await second.read(), restored);
+  assert.ok((await fs.readFile(path.join(restored, profileFile))).equals(bytes));
 });

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
 import { visualAttachmentRouter, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
-import { visualCookieState } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
+import { visualCookieStateSource } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { buildReadablePageUrlScript, projectVisualDocumentReference } from '../host-runtime/scripts/trelio-browser-text.mjs';
@@ -21,7 +21,7 @@ const startWorker = (config, context, pageAddress = 'undefined') => {
   // Each test preserves its own timers for native replies, leases and cleanup.
   let time = 0;
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify(config)}), () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, ${pageAddress}, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()});`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, ${visualCookieStateSource(config)}, () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, ${pageAddress}, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()});`, context);
 };
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the

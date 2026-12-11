@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind } from './trelio-workspace.mjs';
-import { withBrowserAccountState, browserSnapshotRevision, browserExecutionDirectories } from './trelio-browser-session.mjs';
+import { ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, privateJsonFileByteLength, assertPrivatePathKind } from './trelio-workspace.mjs';
+import { withBrowserAccountState, browserSnapshotRevision, browserExecutionDirectories, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge } from './trelio-browser-session.mjs';
+import { base64Bytes, MAX_ENCODED_BROWSER_PROFILE_BYTES } from './trelio-visual-profile.mjs';
+import { MAX_VISUAL_COOKIE_STATE_BYTES } from './trelio-visual-cookie-state.mjs';
 
 const FORMAT = 'trelio.protected-browser-state/v1';
 const CREDENTIAL_FORMAT = 'trelio.protected-browser-credentials/v1';
-const MAX_STATE = 16 * 1024 * 1024;
+const MAX_CREDENTIAL_BYTES = 16 * 1024 * 1024;
+const MAX_CREDENTIAL_RECORD_BYTES = Math.ceil(MAX_CREDENTIAL_BYTES * 1.5);
+const MAX_PROFILE_STATE_BYTES = MAX_ENCODED_BROWSER_PROFILE_BYTES + MAX_VISUAL_COOKIE_STATE_BYTES
+  + Buffer.byteLength(JSON.stringify({ schemaVersion: 2, profile: '', sessionCookies: [] })) - 2;
 const VAULT_OPERATION_MS = 15_000;
 const MACOS_SHARED_KEYCHAIN_READ_MS = 60_000;
 const invalid = code => Object.assign(new Error(code), { code });
@@ -238,7 +243,8 @@ export class ProtectedVisualStore {
 
   async #readRecord(file, format) {
     await this.#init();
-    const envelope = await readPrivateJsonFile(file, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
+    const storedProfile = format === FORMAT;
+    const envelope = await readPrivateJsonFile(file, { maximumBytes: this.#recordLimit(format) });
     this.#revisions.set(file, envelopeRevision(envelope));
     if (Object.keys(envelope).length === 0) return null;
     let plain;
@@ -250,10 +256,11 @@ export class ProtectedVisualStore {
       decipher.setAAD(Buffer.from(`${format}/${this.scope}`));
       decipher.setAuthTag(tag);
       plain = Buffer.concat([decipher.update(Buffer.from(envelope.data, 'base64')), decipher.final()]);
-      if (plain.length > MAX_STATE) throw invalid('VISUAL_STORAGE_CORRUPT');
+      if (storedProfile && plain.length > MAX_PROFILE_STATE_BYTES) throw browserProfileTooLarge();
+      if (!storedProfile && plain.length > MAX_CREDENTIAL_BYTES) throw invalid('VISUAL_STORAGE_CORRUPT');
       return JSON.parse(plain.toString('utf8'));
     } catch (error) {
-      if (error.code === 'VISUAL_STORAGE_UNAVAILABLE') throw error;
+      if (['VISUAL_STORAGE_UNAVAILABLE', BROWSER_PROFILE_LIMIT_ERROR].includes(error.code)) throw error;
       throw invalid('VISUAL_STORAGE_CORRUPT');
     } finally { plain?.fill(0); }
   }
@@ -284,9 +291,17 @@ export class ProtectedVisualStore {
       // form. A fresh worker has never read it. Reading only the envelope
       // avoids decrypting the old pair and preserves CAS if another worker
       // changes or deletes it while the form is open.
-      const current = await readPrivateJsonFile(this.credentialsFile, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
+      const current = await readPrivateJsonFile(this.credentialsFile, { maximumBytes: MAX_CREDENTIAL_RECORD_BYTES });
       this.#revisions.set(this.credentialsFile, envelopeRevision(current));
     });
+  }
+
+  #recordLimit(format) {
+    if (format !== FORMAT) return MAX_CREDENTIAL_RECORD_BYTES;
+    // AES-GCM preserves payload length. Account-bound metadata, IV and tag
+    // add only fixed bytes to the Base64 ciphertext and its JSON envelope.
+    return base64Bytes(MAX_PROFILE_STATE_BYTES) + base64Bytes(12) + base64Bytes(16)
+      + privateJsonFileByteLength({ format, scope: this.scope, iv: '', tag: '', data: '' });
   }
 
   async #writeRecord(file, format, value) {
@@ -297,12 +312,13 @@ export class ProtectedVisualStore {
       const exists = await this.#hasEncryptedRecord();
       const plain = Buffer.from(JSON.stringify(value));
       try {
-        if (plain.length > MAX_STATE) throw invalid('VISUAL_STORAGE_TOO_LARGE');
+        if (format === FORMAT && plain.length > MAX_PROFILE_STATE_BYTES) throw browserProfileTooLarge();
+        if (format !== FORMAT && plain.length > MAX_CREDENTIAL_BYTES) throw invalid('VISUAL_STORAGE_TOO_LARGE');
         const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', await this.#keyBytes(!exists), iv);
         cipher.setAAD(Buffer.from(`${format}/${this.scope}`));
         const data = Buffer.concat([cipher.update(plain), cipher.final()]);
         const envelope = { format, scope: this.scope, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
-        const current = await readPrivateJsonFile(file, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
+        const current = await readPrivateJsonFile(file, { maximumBytes: this.#recordLimit(format) });
         const revision = envelopeRevision(current);
         if ((this.#revisions.get(file) ?? null) !== revision) {
           // Browser state is an opaque archive: merging it could resurrect an
@@ -330,7 +346,7 @@ export class ProtectedVisualStore {
       await this.#init();
       // Deletion shares the same CAS boundary as pending credential delivery.
       // A stale setup/fence writer cannot resurrect a forgotten credential.
-      const current = await readPrivateJsonFile(this.credentialsFile, { maximumBytes: Math.ceil(MAX_STATE * 1.5) });
+      const current = await readPrivateJsonFile(this.credentialsFile, { maximumBytes: MAX_CREDENTIAL_RECORD_BYTES });
       const revision = envelopeRevision(current);
       if (this.#revisions.has(this.credentialsFile) && this.#revisions.get(this.credentialsFile) !== revision) throw invalid('VISUAL_STORAGE_CONFLICT');
       try { await assertPrivatePathKind(this.credentialsFile, 'file'); await fs.unlink(this.credentialsFile); }

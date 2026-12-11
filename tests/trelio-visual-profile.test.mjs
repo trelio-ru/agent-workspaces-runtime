@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { MAX_BROWSER_PROFILE_BYTES } from '../host-runtime/scripts/trelio-browser-session.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from '../host-runtime/scripts/trelio-visual-profile.mjs';
 import { prepareVisualPrivateDirectory } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 
@@ -130,6 +131,23 @@ test('profile archive restores a valid multi-megabyte IndexedDB entry with paddi
   const input = Buffer.alloc(8 * 1024 * 1024, 0xa5);
   await restoreVisualProfile(archive([file(name, input)]), root);
   assert.equal((await fs.readFile(path.join(root, name))).equals(input), true);
+});
+
+test('browser profile quota accepts exactly 64 MiB of original files and rejects the next byte', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-profile-quota-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = path.join(root, 'source'), restored = path.join(root, 'restored');
+  const database = path.join(source, 'Default', 'IndexedDB', 'synthetic.bin');
+  await prepareVisualPrivateDirectory(path.dirname(database));
+  await fs.writeFile(database, '');
+  await fs.truncate(database, 64 * 1024 ** 2 - 1);
+  await fs.writeFile(path.join(source, 'Local State'), 'x');
+  await restoreVisualProfile(await snapshotVisualProfile(source), restored);
+  assert.equal((await fs.stat(path.join(restored, 'Default', 'IndexedDB', 'synthetic.bin'))).size, MAX_BROWSER_PROFILE_BYTES - 1);
+  assert.equal(await fs.readFile(path.join(restored, 'Local State'), 'utf8'), 'x');
+
+  await fs.appendFile(path.join(source, 'Local State'), 'y');
+  await assert.rejects(snapshotVisualProfile(source), { code: 'VISUAL_PROFILE_TOO_LARGE', message: /64 МиБ/u });
 });
 
 test('network Cookie migration checkpoint survives alongside its exact database without admitting sibling network data', async () => {

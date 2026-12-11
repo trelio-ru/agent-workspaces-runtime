@@ -162,6 +162,7 @@ function validOwner(owner, binding) {
 
 const startupDiagnosticsHeader = 'x-trelio-visual-startup-diagnostics';
 const startupDiagnosticsVersion = '2';
+const profileLimitHeader = 'x-trelio-visual-profile-limit';
 
 const maximumVisualReplyBytes = 3 * 1024 * 1024;
 
@@ -195,7 +196,7 @@ const requestVisualDownload = (owner, headers, body, signal) => new Promise((res
 
 async function request(owner, operation, args, signal) {
   const headers = { authorization: 'Bearer ' + owner.token, 'content-type': 'application/json',
-    [startupDiagnosticsHeader]: startupDiagnosticsVersion };
+    [startupDiagnosticsHeader]: startupDiagnosticsVersion, [profileLimitHeader]: '1' };
   const body = JSON.stringify({ operation, args });
   const download = ['download-attachment', 'download-audio'].includes(operation);
   const localLimit = AbortSignal.timeout(download ? Math.max(1, owner.deadlineAt - Date.now()) : 50_000);
@@ -1010,6 +1011,12 @@ export function createVisualControlServer({ token, dispatch, mailDispatch, secre
         if (transfer) res.off('close', abort);
       }
       if (res.destroyed) return;
+      if (result.reason === 'profile_too_large' && req.headers[profileLimitHeader] !== '1') {
+        // A caller from the previous runtime still receives a failure it can
+        // decode while this exact worker finishes under the newer host.
+        result = { ...result, reason: 'storage_unavailable',
+          ...(result.diagnostic && { diagnostic: { ...result.diagnostic, code: 'storage_unavailable' } }) };
+      }
       if (result.diagnostic && req.headers[startupDiagnosticsHeader] !== startupDiagnosticsVersion) {
         // A launcher already running during an upgrade can poll the new
         // worker with the old strict validator. Keep its original result

@@ -1,8 +1,9 @@
 /** Fixed private authentication-state helper, shared by host and its extension.
  * It is materialized with the worker, never supplied by a provider/model. The
  * public visual protocol has no cookie operation or cookie-valued field. */
-export function visualCookieState(config) {
-  const maximumBytes = 1024 * 1024;
+export const MAX_VISUAL_COOKIE_STATE_BYTES = 1024 * 1024;
+
+export function visualCookieState(config, maximumBytes = MAX_VISUAL_COOKIE_STATE_BYTES) {
   const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every(key => keys.includes(key));
   const invalid = () => Object.assign(new Error('VISUAL_STORAGE_CORRUPT'), { code: 'VISUAL_STORAGE_CORRUPT' });
   const allowedDomain = domain => {
@@ -67,3 +68,8 @@ export function visualCookieState(config) {
   }
   return { validate, fromChrome, forChrome, key };
 }
+
+// The injected helper has no module scope. Supply the same bound used by
+// the host's encrypted envelope when materializing this trusted worker.
+export const visualCookieStateSource = config =>
+  `(${visualCookieState.toString()})(${JSON.stringify(config)}, ${MAX_VISUAL_COOKIE_STATE_BYTES})`;

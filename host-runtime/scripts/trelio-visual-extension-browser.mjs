@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from './trelio-visual-extension-worker.mjs';
 import { visualLinkRouter, visualAttachmentRouter, visualCopyLinkRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
-import { visualCookieState } from './trelio-visual-cookie-state.mjs';
+import { visualCookieState, visualCookieStateSource } from './trelio-visual-cookie-state.mjs';
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
@@ -18,7 +18,7 @@ import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartup
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
-import { acquireBrowserMailLock, chromiumHeadlessUserAgentSwitch, ProtectedBrowserMailAttempt } from './trelio-browser-session.mjs';
+import { acquireBrowserMailLock, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge, chromiumHeadlessUserAgentSwitch, ProtectedBrowserMailAttempt } from './trelio-browser-session.mjs';
 import { windowsPrivateWorkerOptions } from './trelio-hook-private-session.mjs';
 
 // The native grant can carry one digest for the original visual document.
@@ -41,7 +41,7 @@ export const visualLifecycleFailureEvidence = error => {
     causeCode: diagnostic.causeCode ?? 'UNKNOWN',
     ...(diagnostic.failureCode ? { failureCode: diagnostic.failureCode } : {}),
     ...(['operation_failed', 'storage_unavailable', 'browser_process_lost', 'lease_expired'].includes(error?.code) ? { reason: error.code } : {}),
-    ...(['VISUAL_STORAGE_UNAVAILABLE', 'VISUAL_STORAGE_UNSAFE', 'VISUAL_STORAGE_CORRUPT', 'VISUAL_STORAGE_CONFLICT', 'VISUAL_STORAGE_BUSY', 'VISUAL_STORAGE_TOO_LARGE'].includes(error?.code) ? { storageCode: error.code } : {}),
+    ...(['VISUAL_STORAGE_UNAVAILABLE', 'VISUAL_STORAGE_UNSAFE', 'VISUAL_STORAGE_CORRUPT', 'VISUAL_STORAGE_CONFLICT', 'VISUAL_STORAGE_BUSY', 'VISUAL_STORAGE_TOO_LARGE', BROWSER_PROFILE_LIMIT_ERROR].includes(error?.code) ? { storageCode: error.code } : {}),
     ...(['open', 'rename', 'lstat', 'stat', 'mkdir', 'unlink', 'rmdir', 'scandir', 'read'].includes(error?.syscall) ? { ioOperation: error.syscall } : {}),
   };
 };
@@ -52,6 +52,8 @@ export const visualLifecycleFailureEvidence = error => {
 const PUBLIC_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwKPrbp7ylW5XVUNtVR2PDaIA2kv25iXiGrP/MmoU5T0j1+cg9wUHghUL9XFTe/XlADHXIQHovydsKcNrUvI2NzWfoQhdmfADfhRrBebR7vOsF551zdKLY5Kc8G9tjmJ5SqXNsiqZthvuoTD9WrjI9sypTG9bCiYPwZJ44PfJpKk7L7/ei4pQgkrO19+5/09ofA90Yn/fA1YAG8peUWcwFHqH5hE0q/U/ktWQJCAuahMXvGv2IloMoJ0zS9lqkfI01fn3lWkA48Hl/qcx6UKzUud5r6SHAUcR9XrCTXs5n/rY9b8SLCGOHz/ltKVhah9M4U1ALm17bvZRzRO8Cl+ESwIDAQAB';
 const EXTENSION_ID = [...crypto.createHash('sha256').update(Buffer.from(PUBLIC_KEY, 'base64')).digest('hex').slice(0, 32)].map(c => String.fromCharCode(97 + parseInt(c, 16))).join('');
 const fault = code => Object.assign(new Error(code), { code });
+const failedProfileSave = error => error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large'
+  : error.code === 'browser_process_lost' ? error.code : 'storage_unavailable';
 const navigationFixturePhases = new Set(['received', 'dequeued', 'policy_queue', 'navigate_tab', 'navigate_attach',
   'navigate_update', 'navigate_settle', 'observe_tab', 'document_load', 'observe_attach', 'frame_tree',
   'credential_guard', 'layout', 'compositor_capture', 'credential_recheck', 'text_read', 'frame_recheck', 'result_ready',
@@ -506,7 +508,7 @@ export async function freezeVisualUploads({ directory, files, deadlineAt, signal
  * arbitrary page projection, user-profile import or per-action app activation. */
 export class ExtensionVisualBrowser {
   #child; #childClosed = false; #server; #wss; #socket; #directory; #profile; #pending = new Map();
-  #state = 'not_configured'; #manual = false; #saved = false; #closed = false;
+  #state = 'not_configured'; #manual = false; #saved = false; #closed = false; #closePromise;
   #manualWindowPresentation;
   #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting; #finishing;
   #launchAbort = new AbortController(); #extensionReady = false;
@@ -925,7 +927,8 @@ export class ExtensionVisualBrowser {
     // stay in host/extension RAM and the AEAD snapshot, never in worker source.
     const pageAddress = buildReadablePageUrlScript();
     const embeddedControl = `{ inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }`;
-    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, (${visualCookieState.toString()})(${JSON.stringify({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication })}), ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()}, ${captureCopyLink ? visualCopyLinkRouter.toString() : 'null'}, ${pageAddress}, ${embeddedControl}, ${projectVisualDocumentReference.toString()});`, { mode: 0o600 });
+    const cookieState = visualCookieStateSource({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication });
+    await fs.writeFile(path.join(extension, 'worker.js'), `(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, ${cookieState}, ${createBrowserRequestPacing.toString()}, ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${this.attachmentDownloads ? visualAttachmentRouter.toString() : 'null'}, ${visualDownloadSuffix.toString()}, ${captureCopyLink ? visualCopyLinkRouter.toString() : 'null'}, ${pageAddress}, ${embeddedControl}, ${projectVisualDocumentReference.toString()});`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
@@ -1258,7 +1261,7 @@ export class ExtensionVisualBrowser {
         if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
         return this.#status();
       }
-      catch (error) { this.testDiagnostics?.({ stage: 'manual_finish_failed', ...visualLifecycleFailureEvidence(error) }); this.#state = 'error'; this.#terminal = error.code === 'browser_process_lost' ? error.code : 'storage_unavailable'; throw error; }
+      catch (error) { this.testDiagnostics?.({ stage: 'manual_finish_failed', ...visualLifecycleFailureEvidence(error) }); this.#state = 'error'; this.#terminal = failedProfileSave(error); throw error; }
       finally { this.#starting = false; this.#finishing = undefined; }
     })();
     return this.#finishing;
@@ -1502,7 +1505,7 @@ export class ExtensionVisualBrowser {
         try { await this.#stopBrowser(); await this.#saveStopped(); }
         catch (error) {
           this.#state = 'error';
-          this.#terminal = error.code === 'browser_process_lost' ? error.code : 'storage_unavailable';
+          this.#terminal = failedProfileSave(error);
           throw error;
         }
         finally { this.#starting = false; }
@@ -1652,7 +1655,8 @@ export class ExtensionVisualBrowser {
     });
     this.#tail = result.catch(() => {});
     return result.catch(error => {
-      const reason = ['invalid_input', 'navigation_blocked', 'bootstrap_failed', 'lease_expired', 'attachment_unsupported', 'attachment_too_large', 'attachment_limit_reached', 'upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_timed_out', 'storage_unavailable', 'authentication_setup_required', 'authentication_mail_busy'].includes(error.code) ? error.code : String(error.code || '').startsWith('VISUAL_STORAGE') ? 'storage_unavailable' : 'operation_failed';
+      const reason = error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large'
+        : ['invalid_input', 'navigation_blocked', 'bootstrap_failed', 'lease_expired', 'attachment_unsupported', 'attachment_too_large', 'attachment_limit_reached', 'upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_timed_out', 'storage_unavailable', 'authentication_setup_required', 'authentication_mail_busy'].includes(error.code) ? error.code : String(error.code || '').startsWith('VISUAL_STORAGE') ? 'storage_unavailable' : 'operation_failed';
       // Credential validation runs after a successful vault read. An exact
       // recipe mismatch is a recoverable result of this probe, even before
       // Chromium starts. Retaining storage_read here would relabel it as a
@@ -1674,7 +1678,12 @@ export class ExtensionVisualBrowser {
         ...(this.#startupDiagnostic && reason !== 'lease_expired' ? { diagnostic: this.#startupDiagnostic } : {}) });
     });
   }
-  async close() {
+  close() {
+    // The engine deadline and control worker can both request closure. Both
+    // must observe the original save result rather than creating a second flush.
+    return this.#closePromise ??= this.#closeProfile();
+  }
+  async #closeProfile() {
     if (this.#closed) return; this.#closed = true; clearTimeout(this.#deadline); clearInterval(this.#manualCompletionTimer);
     this.#launchAbort.abort();
     this.#mailAttempt?.cancel();
@@ -1691,6 +1700,9 @@ export class ExtensionVisualBrowser {
       this.testDiagnostics?.({ stage: 'close_browser' });
       await this.#stopBrowser();
       this.testDiagnostics?.({ stage: 'close_snapshot' });
+      // Manual completion already tried to save this stopped profile. Retain
+      // its original size refusal rather than attempting to publish it again.
+      if (this.#terminal === 'profile_too_large') throw browserProfileTooLarge();
       if (this.#terminal !== 'browser_process_lost') await this.#saveStopped();
     }
     finally {

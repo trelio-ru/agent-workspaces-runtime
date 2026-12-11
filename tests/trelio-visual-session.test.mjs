@@ -11,8 +11,8 @@ import { runVisualSession, resumeVisualBrowserSession, withVisualOwnerFileLock, 
   VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
   createVisualControlServer, observeAssistantManagedVisualTarget, prepareAssistantManagedVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
-import { browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
-import { visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
+import { BROWSER_PROFILE_LIMIT_ERROR, browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
+import { visualMcpResult, visualStartupDiagnostic, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { ProtectedVisualStore, visualNamedProfileStorageScope, visualStandaloneStorageScope, visualStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { resolveVisualWorkerNode } from '../host-runtime/scripts/trelio-visual-node.mjs';
@@ -35,6 +35,32 @@ test('exact text capture validates a canonical signed-origin HTTPS address befor
     ['read-text', { expectedDocumentUrl: url, offset: -1 }, 'text'],
     ['click', { frameId: 'f', x: 0, y: 0, expectedDocumentUrl: url }, 'text'],
   ]) assert.equal((await runVisualSession({ origins: ['https://example.test'], operation, args, observationMode, env })).reason, 'invalid_input');
+});
+
+test('profile size failure crosses the local control boundary with a readable limit', async t => {
+  const token = 'a'.repeat(64);
+  const diagnostic = visualStartupDiagnostic('profile_restore', undefined, { code: 'VISUAL_PROFILE_TOO_LARGE' });
+  const control = createVisualControlServer({ token, async dispatch(operation) {
+    return operation === 'close' ? visualStatus('error', 'profile_too_large')
+      : visualStatus('error', 'profile_too_large', { diagnostic });
+  } });
+  const listener = ownFixtureHttpServer(control, t.signal);
+  t.after(() => listener.stop());
+  await listener.listen();
+  const url = `http://127.0.0.1:${control.address().port}/command`;
+  const call = (operation, headers) => fetch(url, {
+    method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ operation, args: {} }),
+  }).then(response => response.json());
+  const headers = { 'x-trelio-visual-startup-diagnostics': '2', 'x-trelio-visual-profile-limit': '1' };
+  const restored = await call('status', headers);
+  assert.equal(restored.diagnostic.code, 'profile_too_large');
+  const closed = visualMcpResult(await call('close', headers), { standaloneOperation: 'close' });
+  assert.equal(closed.isError, true);
+  assert.match(JSON.parse(closed.content[0].text).message, /64 МиБ/u);
+  const legacy = await call('status', { 'x-trelio-visual-startup-diagnostics': '2' });
+  assert.equal(legacy.reason, 'storage_unavailable');
+  assert.equal(legacy.diagnostic.code, 'storage_unavailable');
 });
 
 test('a disconnected authenticated file request cancels only its own worker command', async t => {
@@ -534,7 +560,7 @@ test('synthetic worker evidence retains closed failure categories and drops arbi
   assert.ok(start>=0&&end>start);
   const snapshots=[];
   const scope={fixtureOnly:true,fixtureEvidence:[],fixtureWrites:Promise.resolve(),
-    PROCESS_DIAGNOSTIC_CODES,ProcessDiagnosticError,parseProcessDiagnostic,processDiagnosticCauseCode,visualNavigationFixturePhase,visualStartupFixturePhase,path,owner:{directory:os.tmpdir()},
+    PROCESS_DIAGNOSTIC_CODES,ProcessDiagnosticError,parseProcessDiagnostic,processDiagnosticCauseCode,visualNavigationFixturePhase,visualStartupFixturePhase,BROWSER_PROFILE_LIMIT_ERROR,path,owner:{directory:os.tmpdir()},
     writePrivateJsonFile:async(_file,value)=>snapshots.push(JSON.parse(JSON.stringify(value)))};
   vm.createContext(scope);vm.runInContext(source.slice(start,end),scope);
   scope.input={stage:'startup_failed',startupPhase:'owner_publish',failureCode:'TRELIO_WINDOWS_PRIVATE_ACL_FAILED',

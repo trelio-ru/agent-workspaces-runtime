@@ -7,6 +7,7 @@ import { ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy } from './trelio-visual-browser.mjs';
 import { ExtensionVisualBrowser, visualNavigationFixturePhase, visualStartupFixturePhase } from './trelio-visual-extension-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, visualStartupPhase, visualStatus } from './trelio-visual-result.mjs';
+import { BROWSER_PROFILE_LIMIT_ERROR } from './trelio-browser-session.mjs';
 import { createVisualControlServer, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, createVisualIdleSupervisor, createVisualStartupRead } from './trelio-visual-session.mjs';
 import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnostic,
@@ -16,7 +17,7 @@ import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnosti
 // the private descriptor path enters argv; token/session values stay in the
 // owner-checked file. No browser or native output is forwarded to the model.
 const file = process.argv[2];
-let engine, server, timer, idle, owner, current = visualStatus('preparing'), stopping = false;
+let engine, server, timer, idle, owner, current = visualStatus('preparing'), stopping = false, closeResult;
 const startupAbort = new AbortController();
 let startup, startupFailed = false;
 let store, initialRead;
@@ -59,7 +60,7 @@ function fixtureDiagnostic(value) {
   if (finishing) {
     if (['native_log', 'cookie_store', 'crashpad', 'profile_other', 'extension', 'other'].includes(value.target)) record.target = value.target;
     if (['operation_failed', 'storage_unavailable', 'browser_process_lost', 'lease_expired'].includes(value.reason)) record.reason = value.reason;
-    if (['VISUAL_STORAGE_UNAVAILABLE', 'VISUAL_STORAGE_UNSAFE', 'VISUAL_STORAGE_CORRUPT', 'VISUAL_STORAGE_CONFLICT', 'VISUAL_STORAGE_BUSY', 'VISUAL_STORAGE_TOO_LARGE'].includes(value.storageCode)) record.storageCode = value.storageCode;
+    if (['VISUAL_STORAGE_UNAVAILABLE', 'VISUAL_STORAGE_UNSAFE', 'VISUAL_STORAGE_CORRUPT', 'VISUAL_STORAGE_CONFLICT', 'VISUAL_STORAGE_BUSY', 'VISUAL_STORAGE_TOO_LARGE', BROWSER_PROFILE_LIMIT_ERROR].includes(value.storageCode)) record.storageCode = value.storageCode;
   }
   for (const key of ['sandboxUnavailable', 'displayUnavailable', 'extensionUnavailable']) if (typeof value[key] === 'boolean') record[key] = value[key];
   for (const key of ['exitCode', 'osCryptErrors', 'cookieErrors', 'sqliteErrors', 'networkSandboxErrors']) if (Number.isSafeInteger(value[key])) record[key] = value[key];
@@ -101,7 +102,8 @@ function fixtureDiagnostic(value) {
   fixtureWrites = fixtureWrites.then(() => writePrivateJsonFile(path.join(owner.directory, name), { evidence: snapshot })).catch(() => {});
 }
 async function stop() {
-  if (stopping) return; stopping = true; clearTimeout(timer);
+  if (closeResult) return closeResult;
+  stopping = true; clearTimeout(timer);
   idle?.stop();
   fixtureDiagnostic({ stage: 'shutdown_start' });
   startupAbort.abort();
@@ -109,9 +111,18 @@ async function stop() {
   // cleanup and profile flush before the exact-child crash watchdog fires.
   const watchdog = setTimeout(() => { engine?.abort(); process.exit(1); }, 75_000);
   watchdog.unref();
-  try { await startup?.catch(() => {}); await engine?.close(); }
-  finally {
-    server?.close();
+  // Explicit close joins the original flush. Returning "closed" before this
+  // promise settles would hide a size refusal and imply the login was saved.
+  closeResult = (async () => {
+    try { await startup?.catch(() => {}); await engine?.close(); return visualStatus('closed'); }
+    catch (error) {
+      return visualStatus('error', error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large' : 'operation_failed');
+    }
+  })();
+  void closeResult.then(async () => {
+    // Let the authenticated control response drain before releasing the exact
+    // owner claim and exiting. The existing watchdog bounds shutdown.
+    if (server) await new Promise(resolve => server.close(resolve));
     fixtureDiagnostic({ stage: 'shutdown_claim' });
     await withVisualOwnerFileLock(file, async () => {
       const latest = await readPrivateJsonFile(file, { maximumBytes: 65_536 });
@@ -122,7 +133,8 @@ async function stop() {
     // no diagnostic writer and retains the same shutdown/watchdog budget.
     await fixtureWrites;
     process.exit(0);
-  }
+  }).catch(() => process.exit(1));
+  return closeResult;
 }
 try {
   owner = await readVisualOwner(file);
@@ -140,8 +152,8 @@ try {
   const pendingKeyRead = () => store?.waitingForMacKeychain && visualStatus('preparing', 'keychain_read_pending', { sessionId: engine.sessionId });
   let keyReadReported = false;
   async function dispatch(operation, args, signal) {
+    if (operation === 'close') return stop();
     if (stopping) return visualStatus('closed');
-    if (operation === 'close') { setTimeout(() => { void stop(); }, 50); return visualStatus('closed'); }
     if (operation === 'wait') {
       // Wait only for the current manual/preparation phase; never invent login
       // readiness from a closed window, and never extend the browser lease.

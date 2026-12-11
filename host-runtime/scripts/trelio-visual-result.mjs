@@ -2,7 +2,7 @@ import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, 
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
-import { BROWSER_MAIL_REQUEST_KIND, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
+import { BROWSER_MAIL_REQUEST_KIND, BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_MESSAGE, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
 import { ProcessDiagnosticError, PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
 import { PROTECTED_PASSWORD_FIELD } from './trelio-browser-policy.mjs';
 const validVisualFileMimeType = value => typeof value === 'string' && value.length <= 128
@@ -35,7 +35,7 @@ export const MAX_VISUAL_PNG_BYTES = 2 * 1024 * 1024;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const thumbnailEdge = value => Number.isInteger(value) && value >= 1 && value <= MAX_VISUAL_THUMBNAIL_EDGE;
 const states = new Set(['not_configured', 'preparing', 'manual_input_required', 'saved_unverified', 'ready', 'closed', 'error']);
-const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'document_blocked', 'lease_expired', 'operation_failed', 'bootstrap_failed', 'storage_unavailable', 'storage_corrupt', 'session_busy', 'session_closed', 'browser_process_lost', 'invalid_input', 'http_document_failure', 'request_not_reviewed', 'request_not_ready', 'observation_mode_mismatch', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'attachment_limit_reached']);
+const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'document_blocked', 'lease_expired', 'operation_failed', 'bootstrap_failed', 'storage_unavailable', 'storage_corrupt', 'profile_too_large', 'session_busy', 'session_closed', 'browser_process_lost', 'invalid_input', 'http_document_failure', 'request_not_reviewed', 'request_not_ready', 'observation_mode_mismatch', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'attachment_limit_reached']);
 // Link preflight uses closed codes: it cannot return a private href, frame
 // origin, selector or any claim that a failed navigation executed a click.
 for (const reason of ['navigation_download_link', 'navigation_frame_unavailable', 'navigation_link_missing', 'navigation_origin_mismatch']) reasons.add(reason);
@@ -141,7 +141,7 @@ const startupStages = new Set(['owner_read', 'owner_prepare', 'owner_publish', '
   'profile_restore', 'profile_prepare', 'extension_prepare', 'browser_install', 'browser_spawn',
   'extension_connect', 'extension_policy', 'extension_auth', 'extension_window']);
 const startupCodes = new Set(['startup_failed', 'node_unavailable', 'npm_unavailable', 'dependency_install_failed', 'dependency_load_failed',
-  'storage_unavailable', 'storage_corrupt', 'browser_install_failed', 'browser_spawn_failed', 'browser_exited',
+  'storage_unavailable', 'storage_corrupt', 'profile_too_large', 'browser_install_failed', 'browser_spawn_failed', 'browser_exited',
   'extension_not_connected', 'extension_not_ready', 'extension_bootstrap_failed', 'worker_unavailable', 'profile_path_too_long']);
 const startupExtensionTransports = new Set(['upgrade_unobserved', 'upgrade_authenticated', 'connected', 'closed']);
 const startupCauses = new Set(['EACCES', 'EPERM', 'ENOENT', 'EIO', 'EBUSY', 'ENOSPC', 'ENOTDIR', 'EEXIST',
@@ -176,6 +176,7 @@ export function visualStartupDiagnostic(stage, code = startupStageCodes[stage] |
   // a closed cause; never infer it from stderr, exception prose or a lookalike.
   if (stage === 'dependency_install' && error instanceof BrowserSessionError && error.code === 'BROWSER_SESSION_NPM_REQUIRED') code = 'npm_unavailable';
   else if (error?.code === 'VISUAL_STORAGE_CORRUPT') code = 'storage_corrupt';
+  else if (error?.code === BROWSER_PROFILE_LIMIT_ERROR) code = 'profile_too_large';
   else if (['VISUAL_STORAGE_UNAVAILABLE', 'VISUAL_STORAGE_UNSAFE'].includes(error?.code)) code = 'storage_unavailable';
   return validateVisualStartupDiagnostic({ stage, code,
     ...(startupCauses.has(error?.code) ? { causeCode: error.code } : {}),
@@ -191,7 +192,8 @@ class VisualStartupError extends Error {
 }
 
 export const visualStartupFault = diagnostic => new VisualStartupError(diagnostic);
-export const visualStartupReason = diagnostic => ['storage_corrupt', 'storage_unavailable'].includes(diagnostic.code) ? 'storage_unavailable'
+export const visualStartupReason = diagnostic => diagnostic.code === 'profile_too_large' ? diagnostic.code
+  : ['storage_corrupt', 'storage_unavailable'].includes(diagnostic.code) ? 'storage_unavailable'
     : ['node_unavailable', 'npm_unavailable', 'dependency_install_failed', 'dependency_load_failed', 'browser_install_failed',
       'browser_spawn_failed', 'browser_exited', 'extension_not_connected', 'extension_not_ready', 'extension_bootstrap_failed', 'profile_path_too_long'].includes(diagnostic.code)
       ? 'bootstrap_failed' : 'operation_failed';
@@ -300,7 +302,7 @@ function validateResult(value, discardBrowserColorProfile) {
     validateVisualAudioDiagnostic(value.audioDiagnostic);
   }
   if (value.diagnostic !== undefined) {
-    if (value.state !== 'error' || !['operation_failed', 'bootstrap_failed', 'storage_unavailable', 'storage_corrupt', 'browser_process_lost'].includes(value.reason)) fail();
+    if (value.state !== 'error' || !['operation_failed', 'bootstrap_failed', 'storage_unavailable', 'storage_corrupt', 'profile_too_large', 'browser_process_lost'].includes(value.reason)) fail();
     validateVisualStartupDiagnostic(value.diagnostic);
   }
   if (value.reason === 'http_document_failure') {
@@ -413,6 +415,7 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
 export function visualMcpResult(value, { standaloneOperation } = {}) {
   validateVisualResult(value);
   const { image, kind, ...metadata } = value;
+  if (value.reason === 'profile_too_large') metadata.message = BROWSER_PROFILE_LIMIT_MESSAGE;
   if (metadata.credentialContentOmitted === true) {
     metadata.instruction = 'This observation includes the form and its controls. Protected field values are omitted. Use the visible controls and the authorized sign-in flow.';
   }

@@ -3,13 +3,21 @@ import path from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { prepareVisualPrivateDirectory } from './trelio-visual-bootstrap.mjs';
 import { readPrivateJsonFile, writePrivateJsonFile } from './trelio-workspace.mjs';
+import { BROWSER_PROFILE_LIMIT_ERROR, MAX_BROWSER_PROFILE_BYTES, browserProfileTooLarge } from './trelio-browser-session.mjs';
 
-const MAX_BYTES = 48 * 1024 * 1024;
+export const base64Bytes = bytes => Math.ceil(bytes / 3) * 4;
 const MAX_FILES = 4096;
-// Both sides bound the same inflated JSON, including Base64 and path overhead.
-// The store that owns the encoded archive imposes its own on-disk byte limit.
-const MAX_ARCHIVE_JSON_BYTES = MAX_BYTES * 1.5;
-const invalid = (code = 'VISUAL_STORAGE_CORRUPT') => Object.assign(new Error(code), { code });
+const MAX_PATH_UNITS = 1024;
+// The quota counts original files. The archive can have up to one Base64
+// padding group per file and six JSON bytes per UTF-16 unit of a path.
+const MAX_ARCHIVE_JSON_BYTES = 2 + base64Bytes(MAX_BROWSER_PROFILE_BYTES)
+  + MAX_FILES * (4 + 6 * MAX_PATH_UNITS + Buffer.byteLength(JSON.stringify({ path: '', data: '' })) + 1);
+// zlib's bound for the default deflate parameters, including the gzip
+// wrapper. Even incompressible profiles must fit each derived storage bound.
+const MAX_GZIP_BYTES = MAX_ARCHIVE_JSON_BYTES + Math.ceil(MAX_ARCHIVE_JSON_BYTES / 4096)
+  + Math.ceil(MAX_ARCHIVE_JSON_BYTES / 16384) + Math.ceil(MAX_ARCHIVE_JSON_BYTES / 33554432) + 25;
+export const MAX_ENCODED_BROWSER_PROFILE_BYTES = base64Bytes(MAX_GZIP_BYTES);
+const invalid = () => Object.assign(new Error('VISUAL_STORAGE_CORRUPT'), { code: 'VISUAL_STORAGE_CORRUPT' });
 // Chromium 156 uses LocalStorage/SessionStorage; older profiles used spaces.
 // Keep the bounded auth-store allowlist compatible with both layouts.
 // NetworkDataMigrated selects the authoritative Cookie database on Windows.
@@ -73,7 +81,7 @@ export async function prepareVisualProfileStartup(directory, { sessionRestore = 
 }
 
 function permitted(name) {
-  return typeof name === 'string' && name.length <= 1024 && !name.includes('\\') && !name.includes(':') && name.split('/').every(part => part && part !== '.' && part !== '..')
+  return typeof name === 'string' && name.length <= MAX_PATH_UNITS && !name.includes('\\') && !name.includes(':') && name.split('/').every(part => part && part !== '.' && part !== '..')
     && roots.some(root => name === root || (directories.has(root) && name.startsWith(root + '/')));
 }
 
@@ -111,27 +119,23 @@ export async function snapshotVisualProfile(directory) {
     try { stat = await fs.lstat(file); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
     if (stat.isSymbolicLink()) throw invalid();
     if (stat.isDirectory()) { for (const child of (await fs.readdir(file)).sort()) await visit(`${name}/${child}`); return; }
-    if (!stat.isFile() || files.length >= MAX_FILES || bytes + stat.size > MAX_BYTES) throw invalid();
+    if (!stat.isFile() || files.length >= MAX_FILES) throw invalid();
+    if (bytes + stat.size > MAX_BROWSER_PROFILE_BYTES) throw browserProfileTooLarge();
     const data = await fs.readFile(file); bytes += data.length;
-    if (bytes > MAX_BYTES) throw invalid();
+    if (bytes > MAX_BROWSER_PROFILE_BYTES) throw browserProfileTooLarge();
     files.push({ path: name, data: data.toString('base64') });
   };
   for (const root of roots) await visit(root);
   const plain = Buffer.from(JSON.stringify(files));
-  try {
-    if (plain.length > MAX_ARCHIVE_JSON_BYTES) throw invalid('VISUAL_STORAGE_TOO_LARGE');
-    return { schemaVersion: 2, profile: gzipSync(plain).toString('base64') };
-  }
+  try { return { schemaVersion: 2, profile: gzipSync(plain).toString('base64') }; }
   finally { plain.fill(0); }
 }
 
 export async function restoreVisualProfile(value, directory) {
   await prepareVisualPrivateDirectory(directory);
   if (!value) return;
-  // The protected store and messenger journal have already bounded the
-  // encoded record before handing it to this shared decoder. A second,
-  // smaller encoded limit here would reject a legitimately persisted profile.
   if (value.schemaVersion !== 2 || typeof value.profile !== 'string') throw invalid();
+  if (value.profile.length > MAX_ENCODED_BROWSER_PROFILE_BYTES) throw browserProfileTooLarge();
   let plain;
   try {
     plain = gunzipSync(Buffer.from(value.profile, 'base64'), { maxOutputLength: MAX_ARCHIVE_JSON_BYTES });
@@ -143,7 +147,7 @@ export async function restoreVisualProfile(value, directory) {
       if (!file || Object.keys(file).sort().join() !== 'data,path' || !permitted(file.path)
         || seen.has(file.path) || typeof file.data !== 'string' || !hasBase64Shape(file.data)) throw invalid();
       seen.add(file.path); total += Buffer.byteLength(file.data, 'base64');
-      if (total > MAX_BYTES) throw invalid();
+      if (total > MAX_BROWSER_PROFILE_BYTES) throw browserProfileTooLarge();
     }
     const prepared = new Set([directory]);
     for (const file of files) {
@@ -152,6 +156,10 @@ export async function restoreVisualProfile(value, directory) {
       if (!prepared.has(parent)) { await prepareVisualPrivateDirectory(parent); prepared.add(parent); }
       await fs.writeFile(target, Buffer.from(file.data, 'base64'), { flag: 'wx', mode: 0o600 });
     }
-  } catch (error) { if (error.code?.startsWith('TRELIO_')) throw error; throw invalid(); }
+  } catch (error) {
+    if (error.code === 'ERR_BUFFER_TOO_LARGE') throw browserProfileTooLarge();
+    if (error.code === BROWSER_PROFILE_LIMIT_ERROR || error.code?.startsWith('TRELIO_')) throw error;
+    throw invalid();
+  }
   finally { plain?.fill(0); }
 }
