@@ -2231,7 +2231,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   assert.equal(clicks, beforeForeign);
   const foreignPrint = await dispatch('read-text');
   assert.equal((await dispatch('download-attachment', { frameId: foreignPrint.frameId, x: 10, y: 20, pdfFormDownload: true })).reason, 'invalid_input');
-  for (const [next, optIn, reason, submissions, streams] of [
+  const printCases = [
     ['print-ok', true, undefined, 1, 1],
     ['print-ok', false, 'attachment_link_required', 0, 0],
     ['print-other', true, 'attachment_link_required', 0, 0],
@@ -2242,13 +2242,17 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
     ['print-cdn-other', true, 'attachment_unsupported', 1, 0],
     ['print-cdn-reset', true, 'operation_failed', 1, 0],
     ['print-cdn', true, undefined, 1, 1],
-  ]) {
+  ];
+  for (const temporary of [false, true]) for (const [next, optIn, reason, submissions, streams] of printCases) {
+    if (temporary && !optIn) continue;
     mode = next;
     currentUrl = workbook + '/edit#gid=21';
     const observed = await dispatch('read-text');
     const before = [clicks, printSubmissions, reads];
-    const result = await dispatch('download-attachment', { frameId: observed.frameId, x: 10, y: 20,
-      ...(optIn ? { pdfFormDownload: true } : {}) });
+    const result = await dispatch(temporary ? 'read-temporary-attachment' : 'download-attachment', {
+      frameId: observed.frameId, x: 10, y: 20, ...(optIn ? { pdfFormDownload: true } : {}),
+      ...(temporary ? { temporaryMimeType: 'application/pdf' } : {}),
+    });
     assert.deepEqual([clicks - before[0], printSubmissions - before[1], reads - before[2]], [1, submissions, streams]);
     assert.equal(result.reason, reason);
     assert.equal(result.file?.mimeType, streams ? 'application/pdf' : undefined);

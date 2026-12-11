@@ -83,6 +83,8 @@ publication tooling также остаются вне этого публичн
   `temporaryMimeType` option. The skill names the expected format. The host
   checks the same document, native download and actual file type, and retains
   the private receipt only within the current Chromium launch.
+  The signed PDF form accepts an explicitly typed temporary PDF receipt under
+  the dedicated capability in the same [attachment contract](docs/visual-browser.md#входящие-вложения).
   Attachment preparation pins the signed source and the actual direct child
   GET. Reuse normal navigation permission for that child without expanding
   the saved cookie scope.

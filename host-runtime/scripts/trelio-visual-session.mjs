@@ -427,6 +427,7 @@ export const VISUAL_TSV_ATTACHMENT_API = 'trelio.visual-tsv-attachment/v1';
 export const VISUAL_EPUB_ATTACHMENT_API = 'trelio.visual-epub-attachment/v1';
 export const VISUAL_PREPARED_ATTACHMENT_API = 'trelio.visual-prepared-attachment/v1';
 export const VISUAL_PDF_FORM_DOWNLOAD_API = 'trelio.visual-pdf-form-download/v1';
+export const VISUAL_TEMPORARY_PDF_FORM_DOWNLOAD_API = 'trelio.visual-temporary-pdf-form-download/v1';
 export { INLINE_TEXT_KIND as VISUAL_INLINE_TEXT_API } from './trelio-visual-result.mjs';
 export const VISUAL_ATTACHMENT_REDIRECT_API = 'trelio.visual-attachment-redirect/v1';
 export const VISUAL_DOCUMENT_REFERENCE_API = 'trelio.visual-document-reference/v2';

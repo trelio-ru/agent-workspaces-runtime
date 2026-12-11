@@ -585,7 +585,11 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && typeof args.frameId === 'string' && Number.isInteger(args.x) && Number.isInteger(args.y))
   && (!Object.hasOwn(args, 'temporaryMimeType') || (args.temporaryMimeType === null || validVisualFileMimeType(args.temporaryMimeType))
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
-    && Object.keys(args).length === 4)
+    // The form already requires a PDF response. Its compatible temporary
+    // mode is an explicitly typed private PDF receipt from the same click.
+    && (Object.hasOwn(args, 'pdfFormDownload')
+      ? args.temporaryMimeType === 'application/pdf' && Object.keys(args).length === 5
+      : Object.keys(args).length === 4))
   && ['pngThumbnail', 'svgThumbnail'].every(key => !Object.hasOwn(args, key) || thumbnailEdge(args[key])
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && Object.keys(args).length === 4)

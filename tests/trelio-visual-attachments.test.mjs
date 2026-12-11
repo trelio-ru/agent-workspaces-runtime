@@ -70,13 +70,20 @@ test('a temporary original accepts only the native file click shape', () => {
   }
 });
 
-test('Sheets PDF opt-in is exclusive and attached to one fresh file click', () => {
+test('a PDF form opt-in can request a private PDF from the same fresh click', () => {
   const args = { frameId: randomUUID(), x: 1, y: 1, pdfFormDownload: true };
   assert.equal(validVisualArguments('download-attachment', args), true);
   assert.equal(validVisualArguments('click', args), false);
+  const temporary = { ...args, temporaryMimeType: 'application/pdf' };
+  assert.equal(validVisualArguments('download-attachment', temporary), true);
+  assert.equal(validVisualArguments('click', temporary), false);
   for (const change of [{ frameId: 'unknown' }, { y: -1 }, { pdfFormDownload: false }, { pdfFormDownload: '/pdf' },
-    { inlineMimeType: 'text/csv' }, { preparedAttachment: true }, { temporaryMimeType: null }]) {
+    { inlineMimeType: 'text/csv' }, { preparedAttachment: true }, { temporaryMimeType: null }, { temporaryMimeType: 'image/png' },
+    { pngThumbnail: 128 }, { svgThumbnail: 128 }]) {
     assert.equal(validVisualArguments('download-attachment', { ...args, ...change }), false);
+    if (change.temporaryMimeType === undefined) {
+      assert.equal(validVisualArguments('download-attachment', { ...temporary, ...change }), false);
+    }
   }
 });
 
