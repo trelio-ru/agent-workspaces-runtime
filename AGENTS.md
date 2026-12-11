@@ -2444,9 +2444,9 @@ owns the URL and tab. A fresh exact observation still needs acknowledgement.
 Never put provider command names, arguments, selectors or success semantics
 in generic runtime code, MCP schemas or guidance. Those belong to the signed
 skill or its validated declaration under the visual browser contract.
-Общая подсказка о многошаговой CAPTCHA приходит в инструкциях локального и
-desktop MCP. Проверяй её доставку для обычного браузера и навыков через
-[контракт](docs/visual-browser.md#standalone-browser).
+Общее правило попыток после одобрения CAPTCHA приходит в инструкциях локального
+и desktop MCP. Проверяй его доставку для обычного браузера и всех навыков по
+[контракту](docs/visual-browser.md#standalone-browser).
 
 Native Chromium fixtures use bounded filesystem retries when removing their
 own stopped temporary profiles, because Windows can release file handles

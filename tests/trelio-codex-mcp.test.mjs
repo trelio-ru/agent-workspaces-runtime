@@ -298,7 +298,7 @@ test("Codex recovers one exact ordinary write with native admission and never re
   assert.equal(observations[0].metadata, metadata);
 });
 
-test("local and desktop MCP routes explain how to finish a multi-stage CAPTCHA", async () => {
+test("local and desktop MCP routes share the approved CAPTCHA budget and same-tab continuation", async () => {
   const connection = { instructions: () => "Server approval rules" };
   const options = { connect: () => connection };
   const routes = [
@@ -306,6 +306,7 @@ test("local and desktop MCP routes explain how to finish a multi-stage CAPTCHA",
     ["Codex remote", createCodexMcpHandler(options)],
     ["Codex unified", createCodexUnifiedMcpHandler(options)],
     ["desktop OAuth", createDesktopOAuthMcpHandler("generic", options)],
+    ["Claude Code", createDesktopOAuthMcpHandler("claude-code", options)],
     ["Kimi Work", createKimiMcpHandler({ connection })],
     ["MultiTool", createKimiMcpHandler({ connection, multiTool: true })],
   ];
@@ -313,8 +314,8 @@ test("local and desktop MCP routes explain how to finish a multi-stage CAPTCHA",
     const { result } = await handle(frame("initialize"), { clientInfo });
     const instructions = result.instructions;
     assert.equal(instructions.match(/Approved CAPTCHA:/gu)?.length, 1, name);
-    assert.match(instructions, /reread each step, screenshot puzzles/u, name);
-    assert.match(instructions, /complete in-tab, verify original result/u, name);
+    assert.match(instructions, /≤5 submissions in-tab/u, name);
+    assert.match(instructions, /Reread, screenshot, verify original result/u, name);
   }
 });
 

@@ -396,11 +396,10 @@ const AGENT_SKILL_PACKAGE_FORMAT = "trelio-agent-skill-package/v1";
 const AGENT_SKILL_ENCRYPTED_PACKAGE_FORMAT = "trelio-company-encrypted-skill-package/v1";
 const AGENT_SKILL_PACKAGE_MIME_TYPE = "application/vnd.trelio.agent-skill-package+json";
 
-// Browser mode and provider markup vary. The agent follows the site's visible
-// steps through the existing controls and checks the original operation.
-// Keep this guidance in the host-owned layer so generated server instructions
-// and signed provider packages do not need separate copies.
-const CAPTCHA_CONTINUATION_INSTRUCTIONS = "Approved CAPTCHA: reread each step, screenshot puzzles, complete in-tab, verify original result.";
+// The agent can distinguish a submitted answer from a step within the puzzle
+// by observing the site. The host supplies the same budget to all its MCP
+// routes without putting provider-specific controls into the browser worker.
+const CAPTCHA_CONTINUATION_INSTRUCTIONS = "Approved CAPTCHA: ≤5 submissions in-tab. Reread, screenshot, verify original result.";
 
 /**
  * MCP `initialize.instructions` is the always-on routing layer for this plugin.
