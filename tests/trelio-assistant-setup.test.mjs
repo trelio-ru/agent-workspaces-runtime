@@ -288,7 +288,7 @@ test('only native known-no-delete busy releases the exact background attempt fen
   }
 });
 
-test('the setup facade and signed worker let completion use its existing material budget', async t=>{
+test('the setup facade and signed worker preserve the existing material and browser transport budgets', async t=>{
   const {withPrivateProcessSession,runtimeHookSignal}=await import('../host-runtime/scripts/trelio-hook-private-session.mjs');
   const clocks=[];
   t.mock.method(AbortSignal,'timeout',ms=>{
@@ -303,9 +303,11 @@ test('the setup facade and signed worker let completion use its existing materia
     clientRequestId:randomUUID(),noChange:false,goalState:'waiting_owner',cadence:'daily',dailyLocalTime:'20:00',timeZone:'Europe/Moscow'};
   const discussion={replyCommentId:randomUUID(),clientRequestId:randomUUID(),goalState:'completed',noChange:false};
   const dispatched=[],selected=[];
-  const frames=[{jsonrpc:'2.0',id:1,method:'initialize'},...([accepted,discussion].map((arguments_,i)=>({
-    jsonrpc:'2.0',id:i+2,method:'tools/call',params:{name:'complete_assistant_pass',arguments:arguments_},
-  })))];
+  const browser={command:{operation:'navigate',url:'https://example.test/attachment'}};
+  const calls=[['complete_assistant_pass',accepted],['complete_assistant_pass',discussion],['use_assistant_browser',browser]];
+  const frames=[{jsonrpc:'2.0',id:1,method:'initialize'},...calls.map(([name,args],i)=>({
+    jsonrpc:'2.0',id:i+2,method:'tools/call',params:{name,arguments:args},
+  }))];
   const responses=[];
   await runAssistantSetupMcp({input:Readable.from(frames.map(frame=>JSON.stringify(frame)+'\n')),
     output:{write:line=>responses.push(JSON.parse(line))},preservePlugin:()=>null,
@@ -315,22 +317,23 @@ test('the setup facade and signed worker let completion use its existing materia
       // session. Exercise both real selectors with independent fake clocks.
       context:(action,options)=>withPrivateProcessSession(()=>action(client,{},{}),
         assistantProductionContextSignal(options),{fresh:true}),
-      proxyFor:async()=>({callTool:async(_name,input)=>{
+      proxyFor:async()=>({callTool:async(name,input)=>{
         selected.push(clocks.splice(0));
-        if(input.workspaceId){
-          // A cold accepted read at second 50 is still within the transport's
-          // existing sixty-second window. Neither enclosing timer may kill it.
+        if(input.workspaceId||name==='use_assistant_browser'){
+          // An admitted browser action or cold accepted read can finish after
+          // second 45 within the transport's existing sixty-second window.
           for(const {ms,timer} of selected.at(-1))if(ms<50_000)timer.abort();
         }
         caller.throwIfAborted();
         runtimeHookSignal().throwIfAborted();
-        dispatched.push(input.clientRequestId);
+        dispatched.push(input.clientRequestId??name);
         return {content:[],structuredContent:{state:'confirmed'}};
       }}),
     })})});
-  assert.deepEqual(responses.slice(1).map(response=>response.result.structuredContent?.state),['confirmed','confirmed']);
-  assert.deepEqual(dispatched,[accepted.clientRequestId,discussion.clientRequestId]);
+  assert.deepEqual(responses.slice(1).map(response=>response.result.structuredContent?.state),['confirmed','confirmed','confirmed']);
+  assert.deepEqual(dispatched,[accepted.clientRequestId,discussion.clientRequestId,'use_assistant_browser']);
   assert.deepEqual(selected[1].map(({ms})=>ms),[45_000,45_000],'discussion keeps its ordinary enclosing timeouts');
+  assert.deepEqual(selected[2].map(({ms})=>ms),selected[0].map(({ms})=>ms),'browser uses the existing signed-request envelope at both boundaries');
 });
 
 test('actual stdio frames discover setup without auth I/O and reject unknown fields/tools', async () => {

@@ -3318,6 +3318,12 @@ standalone server before the turn. Setup and status leave legacy plugin
 maintenance inactive on migrated devices. The supervisor continues signed
 runtime updates and the existing Codex Desktop update policy.
 
+The MCP facade and signed worker use the same request deadline policy. Browser
+operations and accepted-material reads use the existing two-minute signed
+request budget for initialization, the call and cleanup. The browser transport
+still owns its sixty-second operation deadline and honors caller cancellation.
+The ordinary setup timer does not cut short those admitted calls.
+
 ### Automatic assistant plugin maintenance (Windows)
 
 The human may opt this paired machine into plugin maintenance once through

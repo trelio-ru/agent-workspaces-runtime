@@ -888,7 +888,7 @@ export const withProductionAssistantWorkspace = async (action, {signal,encrypted
       encryptedTaskRead:profile.encryptedTaskRead,assertEncryptedTaskReadCurrent:profile.assertEncryptedTaskReadCurrent,
       withSecretGenerationKey:profile.withSecretGenerationKey}));
   },{signal,workspaceRun,...(taskSkillExecution?{taskSkillExecution}:{}),...(companyReadPreparation?{companyReadPreparation:true}:{}),
-    ...(materialWorkspaceId===null?{}:{acceptedMaterial:true})});
+    ...(materialWorkspaceId===null?{}:{signedRequest:true})});
 };
 
 /** The native receipt contains only structural coordinates. Use the SAME
@@ -1555,6 +1555,11 @@ const admittedWorkspaceExecution = Symbol('admittedWorkspaceExecution');
 // result projection and cleanup), under this single non-sliding outer bound.
 const taskSkillExecutionTimeoutMs = 240_000;
 const signedRequestTimeoutMs = 120_000;
+// Native browser calls and accepted-material reads already have a bounded
+// transport budget. Classify them once for both the stdio facade and the
+// signed worker, so a shorter setup timer cannot cancel an admitted action.
+const assistantUsesSignedRequestBudget = (name,args) =>
+  name==='use_assistant_browser'||assistantCompletesAcceptedMaterial(name,args);
 
 export const createForwardingAssistantMcp = async ({presentationProfile='task',request=requestCurrentAssistantRuntime,createWorkspace=createAssistantWorkspaceExecutor,configurationDirectory}={}) => {
   // Preserve secret-free pre-enrollment discovery. A source-only or not-yet
@@ -1732,14 +1737,13 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
     ?scheduleMaintenance(()=>{if(initialized)return tick();},300_000):null;
   timer?.unref();
   const reply = value => output.write(JSON.stringify(value) + '\n');
-  const withProxy = async (action,{interactiveSourceSetup=false,acceptedMaterial=false,callProfile=presentationProfile}={}) => {
+  const withProxy = async (action,{interactiveSourceSetup=false,signedRequest=false,callProfile=presentationProfile}={}) => {
     const { withPrivateProcessSession, runtimeHookSignal } = await import('./trelio-hook-private-session.mjs');
-    // One deadline covers journal/DPAPI, initialization, request, body and
-    // cleanup. Accepted material already has a bounded native transport
-    // budget. The signed-request envelope leaves that budget available after
-    // starting the child; the shorter setup clock would cancel it at 45s.
+    // Reuse the worker's deadline policy. This private session covers setup,
+    // native execution and cleanup, and the child still obeys its own transport
+    // deadline and any cancellation from this caller.
     return withPrivateProcessSession(async () => action(await createMcp({presentationProfile:callProfile,createWorkspace:sharedWorkspace}), runtimeHookSignal()),
-      AbortSignal.timeout(interactiveSourceSetup?11*60_000:acceptedMaterial?signedRequestTimeoutMs:45_000));
+      assistantProductionContextSignal({interactiveSourceSetup,signedRequest}));
   };
   const dispatch = async message => {
     const requestId = message?.id;
@@ -1809,7 +1813,7 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
             const args=directCodex?await prepareDirectCall(name,input,_meta,clientInfo):input;
             return proxy.callTool(name,args,signal,{separateWorkspaceExecution:true});
           },{interactiveSourceSetup:interactiveAssistantTool(message.params.name),
-            acceptedMaterial:assistantCompletesAcceptedMaterial(message.params.name,message.params.arguments),callProfile});
+            signedRequest:assistantUsesSignedRequestBudget(message.params.name,message.params.arguments),callProfile});
           // The native request and its private process session are closed.
           // Start the admitted execution once. A Workspace open can return its
           // existing short-wait handle; serial stdio keeps each individual
@@ -2199,18 +2203,18 @@ export const requestCurrentAssistantRuntime = async (request, {environment=proce
  * cell can omit the setup timer. Technical plugin maintenance has its own fixed
  * bounded budget; neither profile can extend a caller/outer hook signal.
  */
-export const assistantProductionContextSignal = ({signal,interactiveSourceSetup=false,workspaceRun=null,pluginMaintenance=false,codexMaintenance=false,companyReadPreparation=false,taskSkillExecution=false,acceptedMaterial=false}={},
+export const assistantProductionContextSignal = ({signal,interactiveSourceSetup=false,workspaceRun=null,pluginMaintenance=false,codexMaintenance=false,companyReadPreparation=false,taskSkillExecution=false,signedRequest=false}={},
   timeout=milliseconds=>AbortSignal.timeout(milliseconds)) => {
-  if(typeof pluginMaintenance!=='boolean'||typeof codexMaintenance!=='boolean'||typeof companyReadPreparation!=='boolean'||typeof taskSkillExecution!=='boolean'||typeof acceptedMaterial!=='boolean'
-    ||Number(pluginMaintenance)+Number(codexMaintenance)+Number(interactiveSourceSetup)+Number(companyReadPreparation)+Number(taskSkillExecution)+Number(acceptedMaterial)>1)fail('ASSISTANT_REQUEST_INVALID');
+  if(typeof pluginMaintenance!=='boolean'||typeof codexMaintenance!=='boolean'||typeof companyReadPreparation!=='boolean'||typeof taskSkillExecution!=='boolean'||typeof signedRequest!=='boolean'
+    ||Number(pluginMaintenance)+Number(codexMaintenance)+Number(interactiveSourceSetup)+Number(companyReadPreparation)+Number(taskSkillExecution)+Number(signedRequest)>1)fail('ASSISTANT_REQUEST_INVALID');
   if(workspaceRun!==null){
-    if(pluginMaintenance || codexMaintenance || interactiveSourceSetup || companyReadPreparation || taskSkillExecution || acceptedMaterial || !workspaceRun || Object.getPrototypeOf(workspaceRun)!==Object.prototype
+    if(pluginMaintenance || codexMaintenance || interactiveSourceSetup || companyReadPreparation || taskSkillExecution || signedRequest || !workspaceRun || Object.getPrototypeOf(workspaceRun)!==Object.prototype
       || Object.keys(workspaceRun).sort().join(',')!=='runId,workspaceId'
       || Object.values(workspaceRun).some(value=>typeof value!=='string'||!new RegExp(UUID,'u').test(value)))
       fail('ASSISTANT_WORKSPACE_PROFILE_DENIED');
     return signal;
   }
-  const deadline=timeout(codexMaintenance?15*60_000:companyReadPreparation?10*60_000:pluginMaintenance?150_000:interactiveSourceSetup?11*60_000:taskSkillExecution?taskSkillExecutionTimeoutMs:acceptedMaterial?signedRequestTimeoutMs:45_000);
+  const deadline=timeout(codexMaintenance?15*60_000:companyReadPreparation?10*60_000:pluginMaintenance?150_000:interactiveSourceSetup?11*60_000:taskSkillExecution?taskSkillExecutionTimeoutMs:signedRequest?signedRequestTimeoutMs:45_000);
   return signal?AbortSignal.any([signal,deadline]):deadline;
 };
 
@@ -3467,7 +3471,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   const sourceArguments=sourceSetup?sourceSetupArguments(request.arguments):null;
   if(sourceSetup&&(interactiveSourceSetup||sourceVerification)&&sourceArguments.sourceId===null)fail('ASSISTANT_SETUP_INVALID_INPUT');
   if(request.operation==='call' && !sourceSetup && !localConnection && !localSkill && !encryptionSetup && !ASSISTANT_MCP_TOOLS.includes(request.name))fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
-  const acceptedMaterial=request.operation==='call'&&assistantCompletesAcceptedMaterial(request.name,request.arguments);
+  const signedRequest=request.operation==='call'&&assistantUsesSignedRequestBudget(request.name,request.arguments);
   return context(async (client,host,store)=>{
     // The local catalogue does not perform task actions. The ordinary skill
     // endpoint verifies its signed conversation at prepare and before native
@@ -3580,7 +3584,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       throw error; // Never repeat the original business invocation.
     }
   },{interactiveSourceSetup:interactiveSourceSetup||request.operation==='call'&&request.name==='connect_remote_agent_skill',
-    ...(acceptedMaterial?{acceptedMaterial}:{})})
+    ...(signedRequest?{signedRequest}:{})})
     .then(result=>result ?? (request.operation==='list'?[]:fail('ASSISTANT_HOST_NOT_CONFIGURED')));
 };
 

@@ -41,6 +41,9 @@ publication tooling также остаются вне этого публичн
   `use_assistant_skill` подписывается в обычном чате по данным текущего
   вызова Codex. Выбор компании не начинает операцию и отбрасывает proof
   из аргументов модели.
+  Browser calls and accepted-material reads share the signed request deadline
+  policy in both the MCP facade and its worker. Native operation timeouts and
+  the original caller cancellation still apply.
   [Контракт](docs/assistant-scheduler.md#direct-assistant-mcp-in-codex-windows).
 
 - Encrypted local skill discovery preserves per-name results from the shared
