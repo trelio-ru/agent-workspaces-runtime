@@ -15,7 +15,7 @@ import { deriveAgentSecretTotp } from '../host-runtime/scripts/trelio-workspace.
 import { ExtensionVisualBrowser } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
-import { runVisualSession } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { createVisualStartupRead, runVisualSession } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
@@ -182,6 +182,49 @@ test('signed document-bound password recipes pin the publication independently o
     { protectedPasswordPost: undefined, postActionPath: '/production/session' },
     { fields: { ...step.fields, totp: '#code' } }])
     assert.throws(() => make(change), { code: 'invalid_input' });
+});
+
+test('cold credential status distinguishes a publication mismatch from unreadable storage', async () => {
+  const origin = 'https://auth.example.test', origins = [origin];
+  const form = documentPath => normalizeVisualAuthentication({
+    steps: [{ ...recipe(origin).steps[0], documentPath, protectedPasswordPost: true }],
+    success: [{ origin, selector: '#account', documentPath }],
+  }, { origins });
+  const store = memoryStore(form('/warehouse/ru_RU/')), original = store.saved;
+  const short = form('/warehouse/');
+  const create = () => new ExtensionVisualBrowser({ dependencies: {}, store, origins,
+    policy: createVisualOriginPolicy({ origins }), authentication: short,
+    lease: { deadlineAt: Date.now() + 60_000 } });
+  const browser = create();
+  try {
+    const result = await browser.call('credentials-status');
+    assert.equal(result.state, 'error');
+    assert.equal(result.reason, 'authentication_setup_required');
+    assert.equal(result.diagnostic, undefined);
+    const receipt = createVisualStartupRead('credentials-status');
+    receipt.finish(result);
+    for (const command of ['status', 'wait']) assert.deepEqual(receipt.observe(command), result);
+    assert.deepEqual(store.saved, original);
+    assert.doesNotMatch(JSON.stringify(result), /warehouse|SYNTHETIC/);
+    // A separate setup may change the pair. The same worker must be able to
+    // observe it on an explicit read without resetting storage or starting UI.
+    await store.writeCredentials(credential(short));
+    assert.equal((await browser.call('credentials-status')).state, 'saved_unverified');
+  } finally { await browser.close(); }
+
+  let reads = 0;
+  store.readCredentials = async () => {
+    reads++;
+    throw Object.assign(new Error('private detail'), { code: 'VISUAL_STORAGE_CORRUPT' });
+  };
+  const failed = create();
+  try {
+    const refusal = await failed.call('credentials-status');
+    assert.equal(refusal.reason, 'storage_unavailable');
+    assert.deepEqual(refusal.diagnostic, { stage: 'storage_read', code: 'storage_corrupt' });
+    assert.deepEqual(await failed.call('credentials-status'), refusal);
+    assert.equal(reads, 1);
+  } finally { await failed.close(); }
 });
 
 test('TOTP reuses the existing private generator and RFC vectors, not a seed delivered to the browser', () => {

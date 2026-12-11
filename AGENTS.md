@@ -1461,7 +1461,10 @@ publication tooling также остаются вне этого публичн
   Protected-store init/DACL hardening shares that account transaction; Windows private-path validation is a write and must not race another owner's publication.
   First macOS Keychain access to another client's selected personal account
   awaits the same existing-key read in its original worker and lease.
-  Status/wait retain the detached credential result. A pending read tells the
+  Status/wait retain the detached credential result. A readable pair rejected
+  by the signed recipe keeps its authentication refusal on cold startup.
+  Only a failed storage read carries the terminal storage diagnostic.
+  A pending read tells the
   operator to answer the OS dialog if shown, without another login or relaxed
   Keychain permissions. [Contract](docs/visual-browser.md#защищённый-автоматический-вход).
 - HTTP-ошибки browser document сохраняют только numeric status и approved

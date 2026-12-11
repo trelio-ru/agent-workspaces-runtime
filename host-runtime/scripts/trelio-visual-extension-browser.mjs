@@ -1653,6 +1653,12 @@ export class ExtensionVisualBrowser {
     this.#tail = result.catch(() => {});
     return result.catch(error => {
       const reason = ['invalid_input', 'navigation_blocked', 'bootstrap_failed', 'lease_expired', 'attachment_unsupported', 'attachment_too_large', 'attachment_limit_reached', 'upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_timed_out', 'storage_unavailable', 'authentication_setup_required', 'authentication_mail_busy'].includes(error.code) ? error.code : String(error.code || '').startsWith('VISUAL_STORAGE') ? 'storage_unavailable' : 'operation_failed';
+      // Credential validation runs after a successful vault read. An exact
+      // recipe mismatch is a recoverable result of this probe, even before
+      // Chromium starts. Retaining storage_read here would relabel it as a
+      // terminal vault failure and block every later command in this worker.
+      if (operation === 'credentials-status' && reason === 'authentication_setup_required')
+        this.#startupStage = undefined;
       if (this.#startupStage && reason !== 'lease_expired') {
         // Persist the FIRST startup failure in this same worker. status/wait
         // cannot overwrite it with a generic terminal reason or trigger a new
