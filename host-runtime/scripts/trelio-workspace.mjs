@@ -74,7 +74,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
+import { finished, pipeline } from "node:stream/promises";
 import { assistantArtifactPathDigest, isDirectModuleInvocation, isLocalPathInside, sameLocalPath, nodeChildEnvironment } from "./trelio-local-path.mjs";
 import {
   buildEncryptedWorkspaceProjectionRecord, materializeEncryptedWorkspaceChain,
@@ -20554,30 +20554,38 @@ const spawnSecretCommand = async ({
       }
     }
 
-    const exitCode = await new Promise((resolve, reject) => {
-      const child = spawn(executable, args, {
-        cwd: process.cwd(),
-        env: childEnvironment,
-        shell: false,
-        stdio: [childStdin, "inherit", "inherit"],
-      });
-
+    const child = spawn(executable, args, {
+      cwd: process.cwd(),
+      env: childEnvironment,
+      shell: false,
+      stdio: [childStdin, "inherit", "inherit"],
+    });
+    const completed = new Promise((resolve, reject) => {
       child.once("error", reject);
-      child.once("exit", (code, signal) => {
+      child.once("close", (code, signal) => {
         if (signal) {
           reject(new Error(`Локальная команда остановлена сигналом ${signal}.`));
           return;
         }
         resolve(code ?? 1);
       });
-
-      if (deliveryMode === "stdin") {
-        child.stdin.end(secretValue);
-      }
     });
 
+    // Успешный exit может опередить EPIPE при раннем закрытии stdin.
+    // Подписываемся до записи и ждём оба исхода, чтобы не потерять ошибку
+    // самой команды и не завершить bridge с необработанным событием сокета.
+    // Grant уже израсходован. Сохраняем только факт сбоя записи, без данных
+    // потока, исключения Node и повторного запуска программы.
+    const delivered = child.stdin
+      ? finished(child.stdin, { readable: false }).then(() => true, () => false)
+      : true;
+    child.stdin?.end(secretValue);
+    const [exitCode, inputDelivered] = await Promise.all([completed, delivered]);
     if (exitCode !== 0) {
       throw new Error(`Локальная команда завершилась с кодом ${exitCode}.`);
+    }
+    if (!inputDelivered) {
+      throw new Error("Не удалось передать данные локальной команде через stdin.");
     }
   } finally {
     // Значение не логируем и не сохраняем в workspace. В file mode удаляем

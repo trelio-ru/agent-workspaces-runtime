@@ -8546,6 +8546,66 @@ for (const dedicatedDataPlane of [false, true]) {
   }, () => verifyEncryptedSecretApiRouting(dedicatedDataPlane));
 }
 
+test("secret exec waits for stdin delivery and reports an early reader exit without replay", {
+  timeout: 30_000,
+}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-secret-stdin-"));
+  const home = path.join(root, "home");
+  const cwd = path.join(root, "workspace");
+  const env = workspaceFixtureEnvironment(home);
+  const grants = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "33333333-3333-4333-8333-333333333333",
+  ];
+  const consumed = [];
+  // Several legal fields exceed the pipe buffer even when the child starts
+  // slowly. A short write could fit entirely before the reader closes stdin.
+  const values = Object.fromEntries(Array.from({ length: 8 }, (_, index) =>
+    ["field" + index, "PRIVATE_PIPE_CANARY".padEnd(65_536, "x")]));
+  const server = createServer(async (request, response) => {
+    await readRequestBody(request);
+    consumed.push(request.url);
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ runId, executable: process.execPath, deliveryMode: "stdin",
+      fieldKeys: Object.keys(values), values }));
+  });
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await Promise.all([mkdir(home), mkdir(cwd)]);
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const origin = "http://127.0.0.1:" + server.address().port;
+  await writeTestCredential(home, origin, env);
+  await writeFile(path.join(root, ".trelio-run.json"), JSON.stringify({ schemaVersion: 3, origin, runId }));
+  const run = (grant, script) => execFileAsync(process.execPath, [
+    bridgePath, "secret", "exec", "--grant", grant, "--", process.execPath, "-e", script,
+  ], { cwd, env, timeout: 12_000 });
+
+  const ok = await run(grants[0], "let n=0; process.stdin.on('data', b => n+=b.length).on('end', () => console.log(n));");
+  assert.equal(Number(ok.stdout), Buffer.byteLength(JSON.stringify(values)));
+  assert.equal(ok.stderr, "");
+  await assert.rejects(run(grants[1], "process.exit(0)"), error => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, "");
+    assert.doesNotMatch(error.stderr, /PRIVATE_PIPE_CANARY|Unhandled|node:internal/);
+    assert.match(error.stderr, /Не удалось передать данные локальной команде через stdin/);
+    return true;
+  });
+  await assert.rejects(run(grants[2], "process.exit(7)"), error => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, "");
+    assert.match(error.stderr, /Локальная команда завершилась с кодом 7/);
+    assert.doesNotMatch(error.stderr, /PRIVATE_PIPE_CANARY|Unhandled|node:internal/);
+    return true;
+  });
+  assert.deepEqual(consumed, grants.map(id => "/api/agent-secrets/checkout-grants/" + id + "/consume"));
+});
+
 test("secret checkout self-dispatches trelio-workspace without resolving PATH", {
   timeout: 10_000,
 }, async () => {
