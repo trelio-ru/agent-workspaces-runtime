@@ -3284,8 +3284,17 @@ const readFallbackCredentials = async () => {
   }
 };
 
-export const writePrivateJsonFile = async (filePath, value) => {
+const privateJsonFileText = value => `${JSON.stringify(value, null, 2)}\n`;
+export const privateJsonFileByteLength = value => Buffer.byteLength(privateJsonFileText(value));
+
+export const writePrivateJsonFile = async (filePath, value, { maximumBytes = Number.POSITIVE_INFINITY } = {}) => {
   assertRuntimeHookBudget();
+  const contents = privateJsonFileText(value);
+  // Compare the exact UTF-8 bytes that the reader will see, including the
+  // writer's indentation and trailing newline, before replacing the old file.
+  if (Number.isFinite(maximumBytes) && Buffer.byteLength(contents) > maximumBytes) {
+    throw Object.assign(new RangeError("Локальный JSON превышает допустимый размер."), { code: "TRELIO_PRIVATE_JSON_TOO_LARGE" });
+  }
   await ensurePrivateDirectory(path.dirname(filePath));
   await assertPrivateFileIfPresent(filePath);
   const temporaryPath = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
@@ -3293,7 +3302,7 @@ export const writePrivateJsonFile = async (filePath, value) => {
   try {
     const handle = await fs.open(temporaryPath, "wx", 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+      await handle.writeFile(contents, "utf8");
       await handle.sync();
     } finally {
       await handle.close();

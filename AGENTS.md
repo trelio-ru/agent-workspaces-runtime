@@ -1440,6 +1440,9 @@ publication tooling также остаются вне этого публичн
   account-global implicit live worker. Observed runtime identity partitions
   control/profile/cleanup; reusable auth stays account-scoped with ciphertext
   CAS and private conflict retention. Fresh launches read the account head.
+  The messenger journal uses one serialized-byte budget for reading and
+  writing. The shared archive codec bounds inflated data on both paths.
+  See the [profile round-trip contract](docs/visual-browser.md#parallel-skill-sessions).
   Messenger profiles restore native session cookies after joined shutdown.
   Seed the startup preference in new profiles and repair stopped owned messenger
   profiles before launch. The first page still starts blank after provider guards.

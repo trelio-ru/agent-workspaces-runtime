@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import childProcess, { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import { promisify } from "node:util";
 
@@ -125,6 +126,49 @@ test('persistent browser forks resume the shared login while retaining a conflic
   await a.initialize();
   assert.equal(fs.readFileSync(state(a), 'utf8'), 'synthetic-logout', 'a returning chat can advance the shared head, including logout');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json'))), retained);
+});
+
+test('a large published messenger profile opens in a fresh browser session', async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-profile-roundtrip-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const profileDirectory = path.join(root, 'state', 'chrome-profile');
+  const lockPath = path.join(root, 'locks', 'browser.lock');
+  const prepare = async id => {
+    const environment = { ...bindingEnvironment(), TRELIO_SKILL_RUNTIME_SESSION_ID: id };
+    const fork = await prepareParallelBrowserProfile({ profileDirectory, lockPath, environment });
+    t.after(() => fs.rmSync(fork.profileDirectory, { recursive: true, force: true }));
+    await fork.initialize();
+    return fork;
+  };
+  const statePath = 'Default/IndexedDB/synthetic.bin';
+  const first = await prepare('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  const firstState = path.join(first.profileDirectory, statePath);
+  fs.mkdirSync(path.dirname(firstState), { recursive: true, mode: 0o700 });
+  // Incompressible synthetic bytes put the published archive between the
+  // former 16 MiB decoder cap and the messenger journal's 24 MiB budget.
+  const state = createHash('shake256', { outputLength: 13 * 1024 * 1024 }).update('messenger profile fixture').digest();
+  fs.writeFileSync(firstState, state);
+  await first.publish();
+  const head = path.resolve(path.dirname(first.lockPath), '..', '..', 'current.json');
+  const archiveBytes = fs.statSync(head).size;
+  assert.ok(archiveBytes > 16 * 1024 * 1024 && archiveBytes < 24 * 1024 * 1024);
+  assert.equal(fs.existsSync(first.profileDirectory), false, 'the stopped working copy was disposed after publication');
+
+  const next = await prepare('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+  const nextState = path.join(next.profileDirectory, statePath);
+  assert.ok(fs.readFileSync(nextState).equals(state), 'the next session restored the published bytes');
+
+  // A genuinely oversized record must leave both the last usable head and
+  // the stopped working copy available. A later launch can still use the head.
+  const headDigest = createHash('sha256').update(fs.readFileSync(head)).digest('hex');
+  const oversized = createHash('shake256', { outputLength: 19 * 1024 * 1024 }).update('oversized messenger fixture').digest();
+  fs.writeFileSync(nextState, oversized);
+  await assert.rejects(next.publish(), { code: 'BROWSER_SESSION_STATE_INVALID' });
+  assert.equal(createHash('sha256').update(fs.readFileSync(head)).digest('hex'), headDigest);
+  assert.ok(fs.readFileSync(nextState).equals(oversized));
+
+  const recovery = await prepare('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+  assert.ok(fs.readFileSync(path.join(recovery.profileDirectory, statePath)).equals(state));
 });
 
 test('shared protocol service gives chats separate leases, queues requests and never replays a lost final stop', async t => {

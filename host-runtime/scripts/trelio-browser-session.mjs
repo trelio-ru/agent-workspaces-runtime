@@ -347,8 +347,14 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     fail('BROWSER_SESSION_STATE_INVALID', 'The persistent profile is invalid.');
   }
   const { prepareVisualPrivateDirectory, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } = await import('./trelio-visual-bootstrap.mjs');
-  const { readPrivateJsonFile, writePrivateJsonFile } = await import('./trelio-workspace.mjs');
+  const { privateJsonFileByteLength, readPrivateJsonFile, writePrivateJsonFile } = await import('./trelio-workspace.mjs');
   const { snapshotVisualProfile, restoreVisualProfile } = await import('./trelio-visual-profile.mjs');
+  const emptyRecord = { schemaVersion: 1, snapshot: { schemaVersion: 2, profile: '' } };
+  // The previous writer budgeted compact JSON, then saved pretty-printed JSON.
+  // Preserve all records it could publish, including the fixed framing bytes.
+  // The Base64 payload never needs JSON escaping, so this overhead is constant.
+  const recordBounds = { maximumBytes: 24 * 1024 * 1024
+    + privateJsonFileByteLength(emptyRecord) - Buffer.byteLength(JSON.stringify(emptyRecord)) };
   const root = path.join(path.dirname(profileDirectory), 'parallel-profiles', createHash('sha256').update(profileDirectory).digest('hex'));
   await prepareVisualPrivateDirectory(root);
   const own = path.join(root, 'sessions', owner);
@@ -369,7 +375,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   await withBrowserAccountState(root, () => prepareVisualPrivateDirectory(own));
   const head = path.join(root, 'current.json'), base = path.join(own, 'base.json');
   const readHead = async () => {
-    const value = await readPrivateJsonFile(head, { maximumBytes: 24 * 1024 * 1024 });
+    const value = await readPrivateJsonFile(head, recordBounds);
     if (!Object.keys(value).length) return null;
     if (Object.keys(value).sort().join() !== 'schemaVersion,snapshot' || value.schemaVersion !== 1
         || value.snapshot?.schemaVersion !== 2 || typeof value.snapshot.profile !== 'string') {
@@ -418,17 +424,16 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
       // Capture stays outside the account metadata mutex; only this chat can
       // hold its own profile lock, and other chats continue their browser work.
       const candidate = { schemaVersion: 1, snapshot: await snapshotVisualProfile(profile) };
-      if (Buffer.byteLength(JSON.stringify(candidate)) > 24 * 1024 * 1024) {
-        fail('BROWSER_SESSION_STATE_INVALID', 'The saved profile snapshot exceeds its bound.');
-      }
       await withBrowserAccountState(root, async () => {
         const expected = await readPrivateJsonFile(base, { maximumBytes: 1024 });
         const current = await readHead();
         const revision = current ? browserSnapshotRevision(JSON.stringify(current)) : null;
-        if (expected.revision === revision) {
-          await writePrivateJsonFile(head, candidate);
-        } else {
-          await writePrivateJsonFile(path.join(own, 'snapshot.json'), candidate);
+        const destination = expected.revision === revision ? head : path.join(own, 'snapshot.json');
+        try {
+          await writePrivateJsonFile(destination, candidate, recordBounds);
+        } catch (error) {
+          if (error.code !== 'TRELIO_PRIVATE_JSON_TOO_LARGE') throw error;
+          fail('BROWSER_SESSION_STATE_INVALID', 'The saved profile snapshot exceeds its bound.');
         }
       });
       // Only the stopped, durably saved private working copy is disposable.

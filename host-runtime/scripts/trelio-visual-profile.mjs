@@ -6,7 +6,10 @@ import { readPrivateJsonFile, writePrivateJsonFile } from './trelio-workspace.mj
 
 const MAX_BYTES = 48 * 1024 * 1024;
 const MAX_FILES = 4096;
-const invalid = () => Object.assign(new Error('VISUAL_STORAGE_CORRUPT'), { code: 'VISUAL_STORAGE_CORRUPT' });
+// Both sides bound the same inflated JSON, including Base64 and path overhead.
+// The store that owns the encoded archive imposes its own on-disk byte limit.
+const MAX_ARCHIVE_JSON_BYTES = MAX_BYTES * 1.5;
+const invalid = (code = 'VISUAL_STORAGE_CORRUPT') => Object.assign(new Error(code), { code });
 // Chromium 156 uses LocalStorage/SessionStorage; older profiles used spaces.
 // Keep the bounded auth-store allowlist compatible with both layouts.
 // NetworkDataMigrated selects the authoritative Cookie database on Windows.
@@ -115,17 +118,23 @@ export async function snapshotVisualProfile(directory) {
   };
   for (const root of roots) await visit(root);
   const plain = Buffer.from(JSON.stringify(files));
-  try { return { schemaVersion: 2, profile: gzipSync(plain).toString('base64') }; }
+  try {
+    if (plain.length > MAX_ARCHIVE_JSON_BYTES) throw invalid('VISUAL_STORAGE_TOO_LARGE');
+    return { schemaVersion: 2, profile: gzipSync(plain).toString('base64') };
+  }
   finally { plain.fill(0); }
 }
 
 export async function restoreVisualProfile(value, directory) {
   await prepareVisualPrivateDirectory(directory);
   if (!value) return;
-  if (value.schemaVersion !== 2 || typeof value.profile !== 'string' || value.profile.length > 16 * 1024 * 1024) throw invalid();
+  // The protected store and messenger journal have already bounded the
+  // encoded record before handing it to this shared decoder. A second,
+  // smaller encoded limit here would reject a legitimately persisted profile.
+  if (value.schemaVersion !== 2 || typeof value.profile !== 'string') throw invalid();
   let plain;
   try {
-    plain = gunzipSync(Buffer.from(value.profile, 'base64'), { maxOutputLength: MAX_BYTES * 1.5 });
+    plain = gunzipSync(Buffer.from(value.profile, 'base64'), { maxOutputLength: MAX_ARCHIVE_JSON_BYTES });
     const files = JSON.parse(plain.toString('utf8'));
     if (!Array.isArray(files) || files.length > MAX_FILES) throw invalid();
     const seen = new Set(); let total = 0;
