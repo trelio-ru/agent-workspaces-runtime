@@ -2581,6 +2581,9 @@ after the browser closes. Keep browser operations and assertions single-run.
   the behavior/consumer checks independent.
   Isolated subprocess fixtures use the same bundled company codec as the
   signed package. Developer npm dependencies stay in the checkout.
+  The signed hook fixture pairs its synthetic runtime session with the device
+  token in the same temporary profile and at the same origin. Leave the loopback
+  server limited to package requests so the test exercises cached proof delivery.
 - Search pacing parity executes the actual provider controllers from one immutable public revision; all CI lanes pin that same source, and controller names follow its declared API. Never skip parity or copy snippets after provider drift.
 - `git:integrate` сам находит соседний plugin checkout от канонического main.
   Для отдельной ветки или прямого запуска проверок из task worktree передавай

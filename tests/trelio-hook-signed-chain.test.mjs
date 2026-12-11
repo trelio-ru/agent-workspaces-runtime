@@ -187,15 +187,23 @@ test("signed package reaches the real hook and the standalone Codex doctor throu
           path.join(repositoryRoot, "host-runtime", nativeRelative)));
       }
 
-      // A synthetic pre-registered session isolates proof delivery from OAuth
-      // and the service. The real hook still performs its ordinary private-file
-      // ACL checks and signs a fresh nonce; no real key, proof or user state is
-      // read. Separate admission/pairing tests cover registration itself.
+      // Simulate an already paired device and its pre-registered session using
+      // private files under this shell's temporary home. The hook verifies the
+      // same origin and device binding before signing each fresh nonce. Pairing
+      // and registration have separate tests, so the loopback server still
+      // answers only package requests.
+      const fixtureToken = `twb_signed_chain_fixture_${crypto.randomUUID()}`;
+      await writePrivateJsonFile(path.join(config, "credentials.json"), {
+        [origin]: { bridgeSessionToken: fixtureToken },
+      });
+      const bridgeBinding = crypto.createHash("sha256")
+        .update("trelio-runtime-bridge-v1\0").update(origin).update("\0").update(fixtureToken).digest("hex");
       const signingSession = crypto.generateKeyPairSync("ed25519");
       const stateDigest = crypto.createHash("sha256").update(`${origin}\n${sessionId}`).digest("hex");
       await writePrivateJsonFile(path.join(config, "runtime-sessions", `${stateDigest}.json`), {
         schemaVersion: 1, runtimeSessionId,
         runtimeRefreshSupported: false,
+        bridgeBinding,
         expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
         privateKeyPkcs8: signingSession.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url"),
       });
