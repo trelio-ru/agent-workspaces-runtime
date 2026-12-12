@@ -2624,6 +2624,7 @@ after the browser closes. Keep browser operations and assertions single-run.
   fresh name before polling; never replace a file held by the reader. Keep the
   first proof open across real recovery and preserve Task Scheduler starts,
   failure receipts, exact counts and stale-snapshot assertions.
+- Для продолжения doctor используй идентификаторы из [контракта точного чтения схемы](docs/agent-mcp-responses.md).
 - Assistant Remote MCP reuses the SAME resolver/forms/vault/doctor/call with a managed namespace, native-selected encrypted config and one-use owner attempt fence. Presentation views never grant authority; see [contract](docs/assistant-scheduler.md#managed-remote-mcp-profile).
   Interactive [first-use OAuth](docs/agent-skills-and-secrets.md#первый-вход-remote-mcp-oauth)
   offers the exact connection continuation only for a missing binding. The

@@ -111,7 +111,14 @@ export const compactRemoteDoctorPayload = (payload, args = {}) => {
       requested: selected,
       found: selected === null ? null : payload.tools.some((tool) => tool.name === selected),
       tool: "doctor_remote_agent_skill",
-      arguments: { companySlug: args.companySlug, ...(args.projectSlug ? { projectSlug: args.projectSlug } : {}), skillId: args.skillId },
+      // Повторный doctor использует тот же выпуск и область доступа, что и каталог.
+      // У connect могут быть свои параметры входа — они не относятся к чтению схемы.
+      arguments: {
+        companyId: args.companyId,
+        ...(args.projectId !== undefined ? { projectId: args.projectId } : {}),
+        skillId: args.skillId,
+        releaseId: args.releaseId,
+      },
       instruction: "Перед вызовом метода провайдера повторите этот read-only doctor с его точным schemaToolName, чтобы получить полную input schema. Отсутствие схемы не означает пустые arguments.",
     },
   };

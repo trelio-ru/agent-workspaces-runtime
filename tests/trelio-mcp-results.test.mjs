@@ -597,20 +597,31 @@ test("local file read carries exactly one full copy with revision and coverage",
   assert.equal(compactLocalNativeMcpResult("external_provider_tool", original).content, original.content);
 });
 
-test("provider doctor omits only unselected schemas, and exact read restores required arguments", () => {
+test("provider doctor omits only unselected schemas, and exact read restores required arguments", async () => {
   const payload = { ok: true, toolPolicy: "all_read_only", configFingerprint: "fingerprint", ignoredTools: [{ name: "write", reason: "write_like_name" }], tools: [
     { name: "read_one", description: "Find records", annotations: { readOnlyHint: true, destructiveHint: false },
       inputSchema: { type: "object", required: ["sourceId"], properties: { sourceId: { type: "string" } }, additionalProperties: false } },
     { name: "read_two", description: "Read a second domain", inputSchema: { type: "object", required: ["revision"] } },
   ] };
-  const args = { companySlug: "demo", projectSlug: "project", skillId: "generic-skill" };
+  const args = {
+    companyId: "11111111-1111-4111-8111-111111111111",
+    projectId: "22222222-2222-4222-8222-222222222222",
+    skillId: "generic-skill",
+    releaseId: "33333333-3333-4333-8333-333333333333",
+  };
   const catalog = compactRemoteDoctorPayload(payload, args);
   assert.equal(catalog.tools.length, 2);
   assert.equal(catalog.tools[0].inputSchema, undefined);
   assert.deepEqual(catalog.ignoredTools, payload.ignoredTools);
   assert.equal(catalog.configFingerprint, payload.configFingerprint);
   assert.deepEqual(catalog.schemaSelection.arguments, args);
-  const exact = compactRemoteDoctorPayload(payload, { ...catalog.schemaSelection.arguments, schemaToolName: "read_one" });
+  const next = { ...catalog.schemaSelection.arguments, schemaToolName: "read_one" };
+  const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" },
+    { loadCatalogPermissions: async () => ({}) });
+  const { inputSchema } = catalogue.result.tools.find(tool => tool.name === catalog.schemaSelection.tool);
+  assert.ok(inputSchema.required.every(field => Object.hasOwn(next, field)));
+  assert.ok(Object.keys(next).every(field => Object.hasOwn(inputSchema.properties, field)));
+  const exact = compactRemoteDoctorPayload(payload, next);
   assert.deepEqual(exact.tools[0], payload.tools[0]);
   assert.equal(exact.tools[1].inputSchema, undefined);
   assert.equal(exact.schemaSelection.found, true);

@@ -73,7 +73,9 @@ MCP App не изменяются. Поля пользовательских д�
 `doctor_remote_agent_skill` по умолчанию возвращает каталог допустимых tools
 с назначениями, annotations и policy mismatches. Перед вызовом выбранного
 метода агент повторяет doctor с точным `schemaToolName` и получает всю его
-input schema, включая required arguments. `schemaSelection.found=false`
+input schema, включая required arguments. В `schemaSelection.arguments`
+сохраняются `companyId`, переданный `projectId`, `skillId` и `releaseId` исходного
+вызова, как требует входная схема doctor. `schemaSelection.found=false`
 не разрешает выдумывать аргументы. No-auth connect возвращает тот же компактный
 каталог. Generic provider result сокращает только точную JSON-копию.
 
