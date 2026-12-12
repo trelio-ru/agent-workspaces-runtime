@@ -41,7 +41,18 @@ for(const scenario of [
     // Keychain and operator entries never participate. The password is a public
     // fixture constant, contains no user secret and is deleted with this root.
     delete env.NODE_TEST_CONTEXT;
-    const execute=promisify(execFile);let stage='create_keychain';
+    const execute=promisify(execFile);let stage='create_keychain',childInterrupted=false;
+    t.after(async()=>{
+      // A killed node --test wrapper may leave its test and signed search
+      // process running. Their disposable Keychain/HOME must remain available
+      // until the actual fixture owner confirms that its native work closed.
+      if(childInterrupted && !await fs.stat(path.join(root,'native-closed')).then(()=>true,error=>{
+        if(error.code==='ENOENT')return false;
+        throw error;
+      }))return;
+      if(process.platform==='darwin')await execute('/usr/bin/security',['delete-keychain',keychain]).catch(()=>{});
+      await fs.rm(root,{recursive:true,force:true});
+    });
     try{
       if(process.platform==='darwin'){
         await execute('/usr/bin/security',['create-keychain','-p','synthetic-fixture-only',keychain]);
@@ -64,14 +75,21 @@ for(const scenario of [
       // this outer harness is not the original production preparation clock.
       stage='native_child';const result=await execute(process.execPath,['--test','--test-name-pattern',`\\[${scenario.name}\\]`,fileURLToPath(import.meta.url)],{env,timeout:720000,maxBuffer:1024*1024});
       assert.match(result.stdout,/NATIVE_OWNER_COMPANY_CHAIN_EXECUTED/);
-      for(const line of result.stdout.split('\n'))if(line.startsWith('{"fixture":'))console.log(line);
+      for(const line of result.stdout.split('\n')){
+        const record=line.replace(/^# /u,'');
+        if(record.startsWith('{"fixture":'))console.log(record);
+      }
     }catch(error){
       // Only synthetic fixture diagnostics. Do not emit a child environment,
       // Keychain values, private-state files or captured production output.
+      childInterrupted=stage==='native_child' && Boolean(error.killed||error.signal);
+      if(childInterrupted){
+        // The child's stdout can contain just the TAP header. Its last closed
+        // stage is independent of test output buffering and contains no args.
+        const observed=await fs.readFile(path.join(root,'native-stage'),'utf8').catch(()=>null);
+        throw Error(JSON.stringify({stage,observed,exit:error.code,signal:error.signal??null,killed:error.killed===true}));
+      }
       throw Error(String(error.stdout??'').slice(-10000)||JSON.stringify({stage,exit:error.code,signal:error.signal??null,stderrBytes:Buffer.byteLength(error.stderr??''),categories:[...new Set(String(error.stderr??'').match(/ERR_[A-Z_]+|MODULE_NOT_FOUND|SyntaxError|TypeError|Keychain|keychain|denied|interaction/g)??[])]}));
-    }finally{
-      if(process.platform==='darwin')await execute('/usr/bin/security',['delete-keychain',keychain]).catch(()=>{});
-      await fs.rm(root,{recursive:true,force:true});
     }
     return;
   }
@@ -81,6 +99,8 @@ for(const scenario of [
   const {buildRuntimeSessionProof}=await import('../host-runtime/scripts/trelio-runtime-session.mjs');
   const {runAssistantSetupMcp,createForwardingAssistantMcp,createAssistantWorkspaceExecutor,requestCurrentAssistantRuntime}=await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
   const root=await fs.realpath(process.env.HOME);
+  const markStage=stage=>fs.writeFile(path.join(root,'native-stage'),stage,{mode:0o600});
+  await markStage('fixture_setup');
   const identity={schemaVersion:1,origin:'https://trelio.ru',assistantId:randomUUID(),deviceId:randomUUID()};
   const pass={schemaVersion:1,kind:'source_intake',...identity,companyId:randomUUID(),sourceId:randomUUID(),sourceRevision:1,
     passId:randomUUID(),deliveryId:randomUUID(),eventId:randomUUID(),threadId:randomUUID()};delete pass.origin;
@@ -95,7 +115,11 @@ for(const scenario of [
     onStalledBuild:build=>expireStalledPreparation(build),
     stallAttempts:scenario.stallAttempts,refuse:scenario.refuse===true,unknownCode:scenario.unknownCode===true,slowExact:scenario.slowExact===true,
     runtimePublicKey:key.publicKey.export({type:'spki',format:'pem'})});
-  t.after(()=>backend.close());
+  let nativeClosed=false;
+  t.after(async()=>{
+    await backend.close();
+    if(nativeClosed)await fs.writeFile(path.join(root,'native-closed'),'',{mode:0o600});
+  });
   const configuration={schema:'trelio.test.company-context/v1',root,server:backend.url,identity,
     caseName:scenario.nativeCase??scenario.name,...(scenario.legacyWarm?{slowLegacyGenerationRead:true}:{}),
     ...(scenario.name==='owned-timeout-resume'?{slowRecoveredWarmSearch:true}:{})};
@@ -118,7 +142,9 @@ for(const scenario of [
     const managed=await native.context(()=>resolveAssistantCompanyEncryptionDevice({identity,companyId:pass.companyId,
       store:native.store,lockDirectory,assertCurrent:()=>native.client.readSourceIntake({companyId:pass.companyId,sourceId:pass.sourceId,intakeId:pass.passId}),
       lock:(file,action)=>{creationLock=file;return withRuntimeStateLock(file,action);}}));
+    await markStage('build_encrypted_fixture');
     await backend.setManagedDevice(managed);
+    await markStage('start_facade');
     const {resolveMirrorPaths}=await import('../host-runtime/scripts/trelio-local-context.mjs');
     const paths=await native.withProfile(async()=>resolveMirrorPaths({origin:identity.origin,companyId:pass.companyId}),
       {encryptedCompanyContext:backend.descriptor('search')});
@@ -130,10 +156,20 @@ for(const scenario of [
       if(scenario.legacyFetch&&raw.operation==='call'&&raw.name==='fetch'){
         const {prepareCompanySearch:_newHint,...legacy}=raw;raw=legacy;
       }
-      const result=await requestCurrentAssistantRuntime(raw,{...options,environment:process.env,resolveLoader:async()=>loader,
-        spawnProcess:(...args)=>{const child=spawn(...args);children.add(child);child.once('close',()=>children.delete(child));return child;}});
-      operations.push({operation:raw.operation,completionVersion:result?._meta?.['trelio/assistant-company-read']?.schemaVersion??null});
-      return result;
+      // The facade maps a worker refusal to a safe public code. Retain the
+      // stage and elapsed time of the test's own invocation, never its args.
+      const invocation={operation:raw.operation,started:Date.now()};
+      operations.push(invocation);
+      try{
+        const result=await requestCurrentAssistantRuntime(raw,{...options,environment:process.env,resolveLoader:async()=>loader,
+          spawnProcess:(...args)=>{const child=spawn(...args);children.add(child);child.once('close',()=>children.delete(child));return child;}});
+        invocation.completionVersion=result?._meta?.['trelio/assistant-company-read']?.schemaVersion??null;
+        return result;
+      }catch(error){
+        invocation.error=/^(ASSISTANT_|TRELIO_)[A-Z0-9_]{1,100}$/u.test(error.code??'')?error.code:'unclassified';
+        invocation.aborted=options?.signal?.aborted===true;
+        throw error;
+      }finally{invocation.elapsedMs=Date.now()-invocation.started;}
     };
     let injectedPreparationTimeouts=0;
     if(scenario.stallAttempts){
@@ -184,7 +220,9 @@ for(const scenario of [
         queueMicrotask(()=>fault.callback(...fault.args));
       };
     }
-    const directory=path.join(root,'native-context'),workspace=await createAssistantWorkspaceExecutor({configDirectory:directory,companyPreparationOptions:{waitMs:2}});
+    // Use the ordinary poll wait. A 2-ms wait here starts a fresh signed
+    // admission for almost every pending read of the same encrypted index.
+    const directory=path.join(root,'native-context'),workspace=await createAssistantWorkspaceExecutor({configDirectory:directory});
     output.on('data',chunk=>{buffer+=chunk;for(;;){const end=buffer.indexOf('\n');if(end<0)break;responses.push(JSON.parse(buffer.slice(0,end)));buffer=buffer.slice(end+1);}});
     running=runAssistantSetupMcp({input,output,preservePlugin:()=>null,scheduleMaintenance:()=>null,createWorkspace:()=>workspace,
       // Preserve the real facade's shared executor factory, including its
@@ -241,6 +279,7 @@ for(const scenario of [
     }
     let search,terminal;
     const coldStarted=Date.now();
+    await markStage('cold_search');
     for(let poll=0;poll<1200;poll++){
       const result=await call('search',{queries:['weekend']});backend.assertClean();
       if(result.result?.isError){terminal=result.result;break;}
@@ -288,7 +327,8 @@ for(const scenario of [
       console.log('NATIVE_OWNER_COMPANY_CHAIN_EXECUTED');return;
     }
     assert.ok(search,JSON.stringify({reason:'cold_preparation_did_not_complete',
-      terminal:terminal?.structuredContent?.code??null,
+      terminal:terminal?.structuredContent?.code??null,requests:operations.slice(-6),
+      fileReads:backend.counts.fileReads,nativeAdmissions:backend.counts.nativeAdmissions,
       diagnostics:await fs.readFile(path.join(root,'fixture-diagnostics.jsonl'),'utf8').catch(()=>null)}));
     assert.ok(operations.some(value=>value.operation==='company_context_search'),JSON.stringify(operations));
     assert.equal((await fs.lstat(paths.pointer)).isFile(),true,'READY requires a complete published generation');
@@ -302,11 +342,13 @@ for(const scenario of [
       await heldCreationLock;
     }
     for(let index=0;index<8;index++)assert.equal(backend.fileHits(index),1,'completed exact-head cache survives a bounded failed child');
-    console.log(JSON.stringify({fixture:scenario.name,files:scenario.files,elapsedMs:Date.now()-coldStarted,ciphertextBytes:backend.counts.ciphertextBytes}));
+    console.log(JSON.stringify({fixture:scenario.name,files:scenario.files,elapsedMs:Date.now()-coldStarted,
+      nativeAdmissions:backend.counts.nativeAdmissions,ciphertextBytes:backend.counts.ciphertextBytes}));
     assert.match(JSON.stringify(search),/Synthetic weekend journey/);
     // A selected exact read may refresh the SAME large company generation.
     // Its genuine child, not a native 30s MCP callback, owns that read. Each
     // poll independently consumes fresh native proof and never repeats it.
+    await markStage('exact_reads');
     let exact;
     for(let poll=0;poll<1200;poll++){
       exact=await call('fetch',{id:`task:synthetic/${backend.projectSlug}/1`});
@@ -343,6 +385,7 @@ for(const scenario of [
     backend.assertClean();
     assert.match(JSON.stringify(current),/CURRENT_SYNTHETIC_PLAN/);
     const filesRead=backend.counts.fileReads;
+    await markStage('warm_search');
     let second;
     for(let poll=0;poll<1200;poll++){
       second=await call('search',{queries:[`COLD_VOLUME_CANARY_${scenario.files-1}`]});
@@ -394,5 +437,6 @@ for(const scenario of [
     input.end();if(running)await running;
     for(const child of children){const closed=new Promise(resolve=>child.once('close',resolve));child.kill();await closed;}
     native.close();
+    nativeClosed=true;
   }
 });
