@@ -7,7 +7,7 @@ import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
 import { runVisualSession, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
-  publishVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
+  publishVisualWorkerOwner, retireVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
   VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
   createVisualControlServer, observeAssistantManagedVisualTarget, prepareAssistantManagedVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
@@ -55,9 +55,11 @@ test('profile size failure crosses the local control boundary with a readable li
   const headers = { 'x-trelio-visual-startup-diagnostics': '2', 'x-trelio-visual-profile-limit': '1' };
   const restored = await call('status', headers);
   assert.equal(restored.diagnostic.code, 'profile_too_large');
+  assert.match(JSON.parse(visualMcpResult(restored).content[0].text).instruction, /отдельном профиле/u);
   const closed = visualMcpResult(await call('close', headers), { standaloneOperation: 'close' });
   assert.equal(closed.isError, true);
   assert.match(JSON.parse(closed.content[0].text).message, /64 МиБ/u);
+  assert.match(JSON.parse(closed.content[0].text).instruction, /проверьте результат/iu);
   const legacy = await call('status', { 'x-trelio-visual-startup-diagnostics': '2' });
   assert.equal(legacy.reason, 'storage_unavailable');
   assert.equal(legacy.diagnostic.code, 'storage_unavailable');
@@ -383,6 +385,7 @@ test('two chats on one visual account address different workers and close only t
     await Promise.all(servers.map(server => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); })));
     await fs.rm(directory, { recursive: true, force: true });
   });
+  let closeResult = visualStatus('closed');
   const environments = [0, 1].map(() => ({ ...base, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() }));
   for (const [index, env] of environments.entries()) {
     const binding = visualSessionBinding(env);
@@ -392,7 +395,7 @@ test('two chats on one visual account address different workers and close only t
       hits[index].push(operation);
       response.end(JSON.stringify(operation === 'download-attachment'
         ? visualStatus('error', 'navigation_blocked', { attachmentDiagnostic })
-        : visualStatus('closed')));
+        : closeResult));
     });
     servers.push(server); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const active = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), env), 'active');
@@ -412,6 +415,13 @@ test('two chats on one visual account address different workers and close only t
   await fs.writeFile(snapshot,'SYNTHETIC_ENCRYPTED_AUTH',{mode:0o600});
   await closeVisualExecutionSessions({companyId:base.TRELIO_SKILL_COMPANY_ID,runtimeSessionId:environments[0].TRELIO_SKILL_RUNTIME_SESSION_ID,directory});
   assert.deepEqual(hits,[['close','close'],['status']],'native settlement closes only its observed execution owner');
+  const settle = () => closeVisualExecutionSessions({ companyId: base.TRELIO_SKILL_COMPANY_ID,
+    runtimeSessionId: environments[0].TRELIO_SKILL_RUNTIME_SESSION_ID, directory });
+  closeResult = visualStatus('error', 'profile_too_large');
+  await assert.rejects(settle(), { code: 'VISUAL_PROFILE_TOO_LARGE', message: /64 МиБ/u });
+  closeResult = visualStatus('error', 'operation_failed');
+  await assert.rejects(settle(), { code: 'VISUAL_PROFILE_SAVE_FAILED' });
+  closeResult = visualStatus('closed');
   assert.equal(await fs.readFile(snapshot,'utf8'),'SYNTHETIC_ENCRYPTED_AUTH','cleanup never disconnects the saved account');
   const download = diagnostics => runVisualSession({
     origins: [`http://127.0.0.1:${servers[1].address().port}`],
@@ -421,7 +431,35 @@ test('two chats on one visual account address different workers and close only t
   });
   assert.deepEqual((await download(false)).attachmentDiagnostic, { stage: 'redirect' });
   assert.deepEqual((await download(true)).attachmentDiagnostic, attachmentDiagnostic);
-  assert.deepEqual(hits, [['close', 'close'], ['status', 'download-attachment', 'download-attachment']]);
+  assert.deepEqual(hits, [['close', 'close', 'close', 'close'], ['status', 'download-attachment', 'download-attachment']]);
+
+  // A background lease or idle close loses its HTTP audience. The old
+  // snapshot must remain recoverable without masking the more recent failure.
+  const session = browserExecutionDirectory(path.dirname(snapshot), environments[0]);
+  const file = path.join(session, 'active', 'owner.json');
+  const owner = await readVisualOwner(file);
+  const failure = visualStatus('error', 'profile_too_large');
+  await retireVisualWorkerOwner(file, { ...owner, token: 'b'.repeat(64) }, failure);
+  assert.deepEqual(await readVisualOwner(file), owner, 'a stale closer cannot retire a successor');
+  await retireVisualWorkerOwner(file, owner, failure);
+  const receipt = await readPrivateJsonFile(path.join(session, 'close-failure.json'));
+  assert.deepEqual(Object.keys(receipt).sort(), ['bindingHash', 'reason', 'schemaVersion', 'settlement']);
+  assert.equal(JSON.stringify(receipt).includes(owner.token), false);
+  for (const operation of ['status', 'wait', 'close']) {
+    const result = await call(0, operation);
+    assert.equal(result.state, 'error');
+    assert.equal(result.reason, 'profile_too_large');
+    assert.equal(result.hasStoredSession, true);
+  }
+  assert.equal((await call(1, 'status')).state, 'closed');
+  await assert.rejects(settle(), { code: 'VISUAL_PROFILE_TOO_LARGE' });
+  await closeVisualExecutionSessions({ companyId: randomUUID(),
+    runtimeSessionId: environments[0].TRELIO_SKILL_RUNTIME_SESSION_ID, directory });
+  const replacement = { ...owner, token: 'c'.repeat(64) };
+  await writePrivateJsonFile(file, replacement);
+  await retireVisualWorkerOwner(file, replacement, visualStatus('closed'));
+  assert.equal((await call(0, 'status')).state, 'saved_unverified');
+  await settle();
 });
 
 test('the visual session transports a transient CSV only for the original inline download', async t => {

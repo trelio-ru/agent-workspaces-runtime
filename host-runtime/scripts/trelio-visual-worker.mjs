@@ -1,14 +1,13 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { readPrivateJsonFile, writePrivateJsonFile } from './trelio-workspace.mjs';
+import { writePrivateJsonFile } from './trelio-workspace.mjs';
 import { loadVisualDependencies, windowsVisualLaunchRoot } from './trelio-visual-bootstrap.mjs';
 import { ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy } from './trelio-visual-browser.mjs';
 import { ExtensionVisualBrowser, visualNavigationFixturePhase, visualStartupFixturePhase } from './trelio-visual-extension-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, visualStartupPhase, visualStatus } from './trelio-visual-result.mjs';
 import { BROWSER_PROFILE_LIMIT_ERROR } from './trelio-browser-session.mjs';
-import { createVisualControlServer, withVisualOwnerFileLock, readVisualOwner,
+import { createVisualControlServer, retireVisualWorkerOwner, readVisualOwner,
   publishVisualWorkerOwner, createVisualIdleSupervisor, createVisualStartupRead } from './trelio-visual-session.mjs';
 import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnostic,
   processDiagnosticCauseCode } from './trelio-process-diagnostics.mjs';
@@ -121,15 +120,12 @@ async function stop() {
       return visualStatus('error', error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large' : 'operation_failed');
     }
   })();
-  void closeResult.then(async () => {
+  void closeResult.then(async outcome => {
     // Let the authenticated control response drain before releasing the exact
     // owner claim and exiting. The existing watchdog bounds shutdown.
     if (server) await new Promise(resolve => server.close(resolve));
     fixtureDiagnostic({ stage: 'shutdown_claim' });
-    await withVisualOwnerFileLock(file, async () => {
-      const latest = await readPrivateJsonFile(file, { maximumBytes: 65_536 });
-      if (latest.token === owner.token) { await fs.unlink(file); await fs.rmdir(path.dirname(file)); }
-    });
+    await retireVisualWorkerOwner(file, owner, outcome);
     fixtureDiagnostic({ stage: 'shutdown_complete' });
     // Fixture-only evidence must settle before process.exit; production has
     // no diagnostic writer and retains the same shutdown/watchdog budget.

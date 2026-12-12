@@ -11,10 +11,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveWorkspaceBridgeConfigDirectory, resolveSkillVisualStorageDirectory, workspaceBridgeClientProfile, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
 import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
 import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
-  normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore, assertVisualAccountPresent } from './trelio-visual-store.mjs';
+  normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore, assertVisualAccountPresent, visualCloseFailureFile } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
-import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, withBrowserAccountState } from './trelio-browser-session.mjs';
+import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, withBrowserAccountState, browserProfileTooLarge } from './trelio-browser-session.mjs';
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { nodeChildEnvironment } from './trelio-local-path.mjs';
 import { withMirrorRetentionLock } from './trelio-mirror-retention.mjs';
@@ -107,6 +107,37 @@ export async function withVisualOwnerFileLock(file, action) {
 }
 export const readVisualOwner = file => withVisualOwnerFileLock(file,
   () => readPrivateJsonFile(file, { maximumBytes: 65_536 }));
+
+// An idle timeout or native Quit has no waiting caller. Keep the last refusal
+// outside the short-lived claim, in the same private execution directory.
+// Only the reason and binding digests survive. No profile, token or browser
+// output is copied. A later successful close supersedes this observation.
+const closeReasons = new Set(['profile_too_large', 'browser_process_lost', 'storage_unavailable', 'operation_failed']);
+const settlementKey = (scope, executionOwner, companyId) => hash(['visual-close/v1', scope, executionOwner, companyId]);
+export const retireVisualWorkerOwner = (file, owner, outcome) => withVisualOwnerFileLock(file, async () => {
+  const current = await readPrivateJsonFile(file, { maximumBytes: 65_536 });
+  if (current.token !== owner.token) return;
+  const receipt = visualCloseFailureFile(path.dirname(path.dirname(file)));
+  try {
+    if (outcome.state === 'error') {
+      const reason = closeReasons.has(outcome.reason) ? outcome.reason : 'operation_failed';
+      const companyId = current.mailIdentity?.companyId;
+      await writePrivateJsonFile(receipt, { schemaVersion: 1, bindingHash: current.bindingHash, reason,
+        ...(companyId && current.executionOwner ? { settlement: settlementKey(current.scope, current.executionOwner, companyId) } : {}) });
+    } else {
+      await fs.unlink(receipt).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    }
+  } finally {
+    // Even a full disk must not strand an already stopped browser's claim.
+    await fs.unlink(file);
+    await fs.rmdir(path.dirname(file));
+  }
+});
+
+async function lastCloseFailure(directory, selector) {
+  const receipt = await readPrivateJsonFile(visualCloseFailureFile(directory), { maximumBytes: 1024 });
+  if (receipt.schemaVersion === 1 && closeReasons.has(receipt.reason) && selector(receipt)) return receipt.reason;
+}
 
 export const publishVisualWorkerOwner = (file, original, update) => withVisualOwnerFileLock(file, async () => {
   const current = await readPrivateJsonFile(file, { maximumBytes: 65_536 });
@@ -399,24 +430,48 @@ export async function closeVisualExecutionSessions({ companyId, runtimeSessionId
   try{await assertPrivatePathKind(root,'directory');}catch(error){if(error.code==='ENOENT')return;throw error;}
   const entries=await fs.readdir(root,{withFileTypes:true});
   if(entries.length>1024)throw new Error('VISUAL_IDENTITY_INVALID');
-  let failed=false;
+  let failed=false, saveFailure;
+  // Keep the most actionable confirmed reason across all owned windows.
+  // An unrelated timeout must not erase a diagnosed size refusal.
+  const recordRefusal = reason => {
+    if (reason === 'profile_too_large') saveFailure = browserProfileTooLarge();
+    else saveFailure ??= Object.assign(new Error('VISUAL_PROFILE_SAVE_FAILED'), { code: 'VISUAL_PROFILE_SAVE_FAILED' });
+  };
   const signal=AbortSignal.timeout(10_000);
   for(const entry of entries){
     if(signal.aborted){failed=true;break;}
     if(!entry.isDirectory()||!/^[a-f0-9]{64}$/u.test(entry.name))continue;
     const account=path.join(root,entry.name),session=path.join(account,'sessions',executionOwner);
     try{
-      for(const value of [account,path.join(account,'sessions'),session,path.join(session,'active')])await assertPrivatePathKind(value,'directory');
-      const owner=await readVisualOwner(path.join(session,'active','owner.json'));
+      for(const value of [account,path.join(account,'sessions'),session])await assertPrivatePathKind(value,'directory');
+      const active=path.join(session,'active'), file=path.join(active,'owner.json');
+      const owner = await withVisualOwnerFileLock(file, async () => {
+        try {
+          await assertPrivatePathKind(active,'directory');
+          const current = await readPrivateJsonFile(file, { maximumBytes: 65_536 });
+          if (Object.keys(current).length) return current;
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        // A detached worker can settle before the business receipt arrives.
+        // Read its result under the same mutex used to retire that claim.
+        const key = settlementKey(entry.name, executionOwner, companyId);
+        const reason = await lastCloseFailure(session, receipt => receipt.settlement === key);
+        if (reason) recordRefusal(reason);
+      });
+      if (!owner) continue;
       if(owner.executionOwner!==executionOwner||owner.mailIdentity?.companyId!==companyId
         ||owner.scope!==entry.name||!/^[a-f0-9]{64}$/u.test(owner.token??'')
         ||!Number.isInteger(owner.port)||owner.port<1||owner.port>65535)continue;
-      await request(owner,'close',{},signal);
+      // The control channel can succeed while the stopped profile fails to
+      // persist. Preserve that refusal while visiting the other owned windows.
+      const outcome = await request(owner,'close',{},signal);
+      if (outcome.state === 'error') recordRefusal(outcome.reason);
+      else if (outcome.state !== 'closed') failed = true;
     }catch(error){if(error.code!=='ENOENT')failed=true;}
   }
   // One already stopped/unreachable owner must not strand this execution's
   // other windows. Report only a fixed cleanup category after visiting all
   // claims; the committed business result and saved auth remain untouched.
+  if(saveFailure)throw saveFailure;
   if(failed)throw new Error('VISUAL_CLEANUP_PENDING');
 }
 
@@ -861,9 +916,14 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         if (error.code !== 'ENOENT') return visualStatus('error', 'storage_unavailable', { diagnostic: visualStartupDiagnostic('storage_read', undefined, error) });
         hasStoredSession = false;
       }
-      if (reportStoredSession) return hasStoredSession
-        ? visualStatus('saved_unverified', 'none', { hasStoredSession: true })
-        : visualStatus('not_configured');
+      if (reportStoredSession) {
+        // A previous encrypted head is useful for recovery, but cannot prove
+        // the most recent session saved. Fresh navigation remains available.
+        const failure = await lastCloseFailure(directory, receipt => receipt.bindingHash === binding.bindingHash);
+        if (failure) return visualStatus('error', failure, { hasStoredSession });
+        return hasStoredSession ? visualStatus('saved_unverified', 'none', { hasStoredSession: true })
+          : visualStatus('not_configured');
+      }
 
       // Reuse a live or previously saved chat profile without asking again.
       // An omitted selector is ambiguous only before launching a fresh

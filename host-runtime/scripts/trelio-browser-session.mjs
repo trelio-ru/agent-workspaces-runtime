@@ -25,7 +25,8 @@ const PROFILE_LIMIT_MIB = 64;
 export const MAX_BROWSER_PROFILE_BYTES = PROFILE_LIMIT_MIB * 1024 ** 2;
 export const BROWSER_PROFILE_LIMIT_MESSAGE = `Браузерный профиль превышает лимит ${PROFILE_LIMIT_MIB} МиБ.`;
 export const BROWSER_PROFILE_LIMIT_ERROR = 'VISUAL_PROFILE_TOO_LARGE';
-export const browserProfileTooLarge = () => Object.assign(new Error(BROWSER_PROFILE_LIMIT_MESSAGE), { code: BROWSER_PROFILE_LIMIT_ERROR });
+export const BROWSER_PROFILE_RECOVERY = 'Не отключайте аккаунт. Проверьте сохранённый вход в новом сеансе. Если профиль не открывается или вход истёк, с согласия владельца войдите в тот же аккаунт в отдельном профиле. Перед повтором действия проверьте результат на сайте.';
+export const BROWSER_PROFILE_LIMIT_HELP = BROWSER_PROFILE_LIMIT_MESSAGE + ' ' + BROWSER_PROFILE_RECOVERY;
 
 // Keep the pure admission/parser beside the existing shared browser API. The
 // signed host inventory is fixed at 100 files; this feature must not raise that
@@ -356,7 +357,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   }
   const { prepareVisualPrivateDirectory, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } = await import('./trelio-visual-bootstrap.mjs');
   const { privateJsonFileByteLength, readPrivateJsonFile, writePrivateJsonFile } = await import('./trelio-workspace.mjs');
-  const { MAX_ENCODED_BROWSER_PROFILE_BYTES, snapshotVisualProfile, restoreVisualProfile } = await import('./trelio-visual-profile.mjs');
+  const { MAX_ENCODED_BROWSER_PROFILE_BYTES, snapshotVisualProfile, restoreVisualProfile, profileJsonError } = await import('./trelio-visual-profile.mjs');
   const emptyRecord = { schemaVersion: 1, snapshot: { schemaVersion: 2, profile: '' } };
   // The private journal adds only its fixed JSON framing to the shared archive.
   const recordBounds = { maximumBytes: MAX_ENCODED_BROWSER_PROFILE_BYTES + privateJsonFileByteLength(emptyRecord) };
@@ -380,7 +381,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   await withBrowserAccountState(root, () => prepareVisualPrivateDirectory(own));
   const head = path.join(root, 'current.json'), base = path.join(own, 'base.json');
   const readHead = async () => {
-    const value = await readPrivateJsonFile(head, recordBounds);
+    const value = await readPrivateJsonFile(head, recordBounds).catch(profileJsonError);
     if (!Object.keys(value).length) return null;
     if (Object.keys(value).sort().join() !== 'schemaVersion,snapshot' || value.schemaVersion !== 1
         || value.snapshot?.schemaVersion !== 2 || typeof value.snapshot.profile !== 'string') {
@@ -434,12 +435,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
         const current = await readHead();
         const revision = current ? browserSnapshotRevision(JSON.stringify(current)) : null;
         const destination = expected.revision === revision ? head : path.join(own, 'snapshot.json');
-        try {
-          await writePrivateJsonFile(destination, candidate, recordBounds);
-        } catch (error) {
-          if (error.code !== 'TRELIO_PRIVATE_JSON_TOO_LARGE') throw error;
-          throw browserProfileTooLarge();
-        }
+        await writePrivateJsonFile(destination, candidate, recordBounds).catch(profileJsonError);
       });
       // Only the stopped, durably saved private working copy is disposable.
       // Immutable auth data survives in the bounded candidate/common archive;
@@ -563,6 +559,21 @@ export class BrowserSessionError extends Error {
     this.name = "BrowserSessionError";
     this.code = code;
     this.details = details;
+  }
+}
+
+// An adapter can project this refusal without copying Playwright messages,
+// paths, or arbitrary properties from a thrown value. Only a host-produced
+// error carries the brand and all outbound text is rebuilt from constants.
+class BrowserProfileLimitError extends BrowserSessionError {
+  constructor() {
+    super(BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_HELP);
+  }
+}
+export const browserProfileTooLarge = () => new BrowserProfileLimitError();
+export function browserProfileFailure(error) {
+  if (error instanceof BrowserProfileLimitError) {
+    return { code: BROWSER_PROFILE_LIMIT_ERROR, message: BROWSER_PROFILE_LIMIT_HELP };
   }
 }
 

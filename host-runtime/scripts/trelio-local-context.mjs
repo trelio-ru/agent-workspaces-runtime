@@ -16,12 +16,12 @@ import { buildLocalTaskReadToolResult, buildMcpTaskBatchContinuation, buildMcpWo
 import { parseHostRuntimeRecoveryError } from "./trelio-host-runtime-recovery.mjs";
 import diagnosticContract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
 import { rememberDiagnosticDetail, readDiagnosticDetail, diagnosticValueType, parseBrowserFailureEvidence } from "./trelio-diagnostic-observation.mjs";
-import { isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError,
+import { isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError, skillOutputFailureCode,
   TELEGRAM_EXACT_READ_MESSAGE } from "./trelio-process-diagnostics.mjs";
 import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnosticCode } from "./trelio-bridge-http-diagnostics.mjs";
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
 import { parseVisualSkillOutput } from "./trelio-visual-result.mjs";
-import { encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
+import { BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_HELP, encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
 import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
   compactCategorizedSearchGuidance, getCategorizedGuidanceLimit, guidanceSearchInput,
@@ -11502,15 +11502,12 @@ export const workspaceActionFailureCode = (
   // its exit. Extract only these fixed categories, never message/details,
   // arbitrary code-shaped text or successful provider results. No replay is
   // authorized by this classification, including a pre-action snapshot guard.
-  const providerCodes = ["MAX_ASSIST_SNAPSHOT_STALE", "MAX_ASSIST_TARGET_INVALID",
+  const providerCodes = [BROWSER_PROFILE_LIMIT_ERROR, "MAX_ASSIST_SNAPSHOT_STALE", "MAX_ASSIST_TARGET_INVALID",
     "MAX_ASSIST_WORKER_FAILED", "MAX_ASSIST_WORKER_START_FAILED", "MAX_ASSIST_START_TIMEOUT"];
-  if (operation === "skill_run" && typeof error?.stdout === "string"
-    && error.stdout.length <= 64 * 1024
-    && Buffer.byteLength(error.stdout, "utf8") <= 64 * 1024) {
-    try {
-      const payload = JSON.parse(error.stdout);
-      if (payload?.ok === false && providerCodes.includes(payload.code)) return payload.code;
-    } catch { /* Unstructured/oversized provider output has no safe category. */ }
+  if (operation === "skill_run" && Number.isInteger(error?.code) && error.code > 0
+    && !error.killed && !error.signal && (!processDiagnostic || processDiagnostic.failureCode.startsWith("TRELIO_SKILL_RUNTIME_EXIT_"))) {
+    const code = skillOutputFailureCode(error.stdout);
+    if (providerCodes.includes(code)) return code;
   }
   if (processDiagnostic) return processDiagnostic.failureCode;
   const httpDiagnostic = parseBridgeHttpDiagnostic(error?.stderr);
@@ -12319,24 +12316,28 @@ const executeTrelioWorkspaceActionOperation = async (
         ? "Reload get_agent_skill with instructions/execution in the same company/project/skill and current chat; use its fresh execution declaration. "
         : "Use trelio-diagnostics to inspect this exact admission failure. ")
       + "This refusal does not require toggling the plugin or restarting the app; do not automatically replay the original action." : null;
+    const profileMessage = failureCode === BROWSER_PROFILE_LIMIT_ERROR ? BROWSER_PROFILE_LIMIT_HELP : null;
     const actionError = new TrelioLocalContextError(
       "TRELIO_WORKSPACE_ACTION_FAILED",
-      runtimeMessage || stderr || "The Trelio Workspace bridge action failed.",
+      runtimeMessage || profileMessage || stderr || "The Trelio Workspace bridge action failed.",
       {
         operation: invocation.operation,
         failureCode,
         ...(processDiagnostic ? { process: processDiagnostic } : {}),
         ...(httpDiagnostic ? { http: httpDiagnostic } : {}),
         ...(recovery ? { recovery } : {}),
-        // Runtime refusal diagnostics need no raw child prose or provider data.
+        // Admission and profile refusals need no raw child prose or provider data.
         // Other action failures retain the existing local recovery context.
-        ...(!runtime && stdout ? { stdout } : {}),
-        ...(!runtime && stderr ? { stderr } : {}),
+        ...(!runtime && !profileMessage && stdout ? { stdout } : {}),
+        ...(!runtime && !profileMessage && stderr ? { stderr } : {}),
       },
     );
     // Retain the public wrapper ABI and local stdout/stderr recovery context.
     // Telemetry sees only the closed category, never that private context.
-    actionError.diagnosticCode = failureCode;
+    // The local profile reason is more specific than the backend-owned
+    // telemetry vocabulary. Keep its real process exit bucket for reporting.
+    actionError.diagnosticCode = profileMessage
+      ? processDiagnostic?.failureCode ?? "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED" : failureCode;
     if (httpDiagnostic?.diagnosticEvidence) rememberDiagnosticDetail(actionError, httpDiagnostic.diagnosticEvidence);
     if (processDiagnostic) rememberDiagnosticDetail(actionError, processDiagnosticEvidence(processDiagnostic));
     if (invocation.operation === "secret_browser_fill") rememberDiagnosticDetail(actionError, parseBrowserFailureEvidence(error?.stderr));

@@ -19,6 +19,7 @@ import { assistantSourceProcessingReferences, assistantConversationKeyMatches, a
   validateAssistantScheduledReview, validateAssistantEmptyReconciliation,
   assistantRetiredOutcomeCompletion, ASSISTANT_TASK_MCP_READ_TOOLS } from './trelio-assistant-inbox.mjs';
 import { splitAccountArguments } from './trelio-skill-accounts.mjs';
+import { BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_MESSAGE } from './trelio-browser-session.mjs';
 import { canonicalJson } from './trelio-company-encryption.mjs';
 import { bridgeHttpDiagnosticCode, isBridgeHttpFailureBucket } from './trelio-bridge-http-diagnostics.mjs';
 
@@ -4678,29 +4679,42 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
           return localOperation('browser',()=>materializeBrowser({result:value,arguments:argumentsSnapshot,signal,admissionStartedAt:browserAdmissionStartedAt,ownerInputVersion}));
         if(workspaceFileAction&&value.isError!==true)
           return localOperation('workspace_files',()=>materializeWorkspaceFiles({result:value,arguments:argumentsSnapshot,signal}));
+        let browserWarning;
         if(typeof onBrowserScopeSettled==='function'&&value.isError!==true
           &&(name==='complete_assistant_pass'&&value.structuredContent?.state==='confirmed'
             ||name==='resolve_assistant_intake'&&value.structuredContent?.receiptId
               &&['reply_pending','replied','ignored','waiting_owner','routed','created','redirected'].includes(value.structuredContent?.state))){
-          // Native completion is already committed. A local cleanup failure
-          // must NEVER turn it into an apparent failed business action or a
-          // replay instruction; the independent idle supervisor still stops
-          // abandoned windows. No prose/turn completion can enter this path.
-          try{await onBrowserScopeSettled(argumentsSnapshot);}catch{
-            value.content.push({type:'text',text:'The native outcome is committed. Browser cleanup is pending its idle timeout; do not repeat the completed action.'});
+          // A stopped browser can positively refuse the save. An idle timeout
+          // can still close an unreachable worker, but cannot repair a refused
+          // save. Neither case invalidates the native receipt or permits replay.
+          try{await onBrowserScopeSettled(argumentsSnapshot);}catch(error){
+            if(error?.code===BROWSER_PROFILE_LIMIT_ERROR||error?.code==='VISUAL_PROFILE_SAVE_FAILED'){
+              const reason=error.code===BROWSER_PROFILE_LIMIT_ERROR ? BROWSER_PROFILE_LIMIT_MESSAGE+' ' : '';
+              browserWarning='Результат действия подтверждён. Не повторяйте действие. '+reason+
+                'Сохранить изменения профиля браузера не удалось. При следующем открытии проверьте вход.';
+            }else{
+              browserWarning='The native outcome is committed. Browser cleanup is pending its idle timeout. Do not repeat the completed action.';
+            }
           }
         }
+        // Reply and unsubscribe replace the native text with the final local
+        // receipt. Append the fixed warning only after that projection, without
+        // passing private error details into either provider or its receipt.
+        const withBrowserWarning=result=>browserWarning
+          ? {...result,content:[...result.content,{type:'text',text:browserWarning}]} : result;
         if(name==='get_assistant_intake_context'&&value.isError!==true){
           if(typeof materializeSourceIntake!=='function')fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
           return localOperation('source_read',()=>materializeSourceIntake({result:value,arguments:argumentsSnapshot,signal}));
         }
         if(name==='resolve_assistant_intake'&&argumentsSnapshot.unsubscribeEventIds?.length&&value.isError!==true){
           if(typeof materializeSourceUnsubscribe!=='function')fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
-          return localOperation('source_unsubscribe',()=>materializeSourceUnsubscribe({result:value,arguments:argumentsSnapshot,signal}));
+          const outcome=await localOperation('source_unsubscribe',()=>materializeSourceUnsubscribe({result:value,arguments:argumentsSnapshot,signal}));
+          return withBrowserWarning(outcome);
         }
         if(name==='resolve_assistant_intake'&&argumentsSnapshot.decision==='reply_owner'&&value.isError!==true){
           if(typeof materializeSourceReply!=='function')fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
-          return localOperation('source_reply',()=>materializeSourceReply({result:value,arguments:argumentsSnapshot,signal}));
+          const outcome=await localOperation('source_reply',()=>materializeSourceReply({result:value,arguments:argumentsSnapshot,signal}));
+          return withBrowserWarning(outcome);
         }
         // Binary plans never enter model context. The trusted production
         // callback composes the common device/pass HTTP profile and private
@@ -4750,7 +4764,7 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
           ?[{type:'text',text:JSON.stringify(exactContract)}]:value.content.map(({ type, text }) => ({ type, text })),
           ...(value.structuredContent === undefined ? {} : { structuredContent: exactContract??value.structuredContent }),
           ...(value.isError === undefined ? {} : { isError: value.isError }) };
-        return name==='get_agent_skill'?projectAssistantSkillReadPresentation(result,argumentsSnapshot.sections):result;
+        return name==='get_agent_skill'?projectAssistantSkillReadPresentation(result,argumentsSnapshot.sections):withBrowserWarning(result);
       }, signal, name==='connect_remote_agent_skill'?10*60*1000:name==='use_assistant_browser'||preparesAcceptedMaterial?60_000:timeoutMs,
         name==='request_assistant_profile_update'||name==='use_assistant_browser'||workspaceFileAction||name==='review_outgoing_message'
           ||name==='get_trelio_tool_contract'&&argumentsSnapshot.name==='use_assistant_browser'?'source_intake':companyReadSession?'company_context':null);

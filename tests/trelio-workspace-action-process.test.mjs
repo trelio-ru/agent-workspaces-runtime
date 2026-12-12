@@ -105,7 +105,13 @@ if (process.env.TRELIO_TEST_LAYOUT_FAILURE === "1") {
   process.stdout.write(JSON.stringify({ ok: false,
     code: process.env.TRELIO_TEST_PROVIDER_FAILURE,
     message: "PRIVATE_CANARY", details: { secret: "PRIVATE_CANARY" } }));
-  process.exitCode = 7;
+  if (process.env.TRELIO_TEST_PROVIDER_FAILURE === 'VISUAL_PROFILE_TOO_LARGE') {
+    process.stderr.write('Ошибка: ' + JSON.stringify({
+      code: 'TRELIO_SKILL_RUNTIME_EXIT_2', message: 'PRIVATE_CANARY',
+      details: { failureCode: 'TRELIO_SKILL_RUNTIME_EXIT_2', operation: 'skill_run', exitCode: 2 },
+    }) + '\\n');
+    process.exitCode = 1;
+  } else process.exitCode = 7;
 } else if (process.env.TRELIO_TEST_INNER_EXIT_STYLE === "telegram-exact-read") {
   process.stdout.write("PRIVATE_CANARY stdout");
   process.stderr.write("PRIVATE_CANARY stderr\\n");
@@ -482,7 +488,7 @@ test("Workspace bridge preserves cancellation before checking removed plugin fil
 });
 
 test("Workspace failure categories never export provider content or authorize a replay", () => {
-  for (const code of ["MAX_ASSIST_SNAPSHOT_STALE", "MAX_ASSIST_TARGET_INVALID", "MAX_ASSIST_WORKER_FAILED", "MAX_ASSIST_WORKER_START_FAILED", "MAX_ASSIST_START_TIMEOUT"]) {
+  for (const code of ["VISUAL_PROFILE_TOO_LARGE", "MAX_ASSIST_SNAPSHOT_STALE", "MAX_ASSIST_TARGET_INVALID", "MAX_ASSIST_WORKER_FAILED", "MAX_ASSIST_WORKER_START_FAILED", "MAX_ASSIST_START_TIMEOUT"]) {
     assert.equal(workspaceActionFailureCode({ code: 1, stdout: JSON.stringify({ ok: false, code, message: "PRIVATE_CANARY", details: { secret: "PRIVATE_CANARY" } }) }, "skill_run"), code);
   }
   for (const stdout of [JSON.stringify({ ok: false, code: "PRIVATE_CANARY" }), JSON.stringify({ ok: true, code: "MAX_ASSIST_SNAPSHOT_STALE" }), "prefix MAX_ASSIST_SNAPSHOT_STALE", "x".repeat(65537),
@@ -494,6 +500,12 @@ test("Workspace failure categories never export provider content or authorize a 
   assert.equal(workspaceActionFailureCode({ code: "ENOENT" }, "open"), "TRELIO_WORKSPACE_DIRECTORY_UNAVAILABLE");
   assert.equal(workspaceActionFailureCode({ code: "EPERM" }, "skill_run"), "TRELIO_WORKSPACE_PERMISSION_DENIED");
   assert.equal(workspaceActionFailureCode({ killed: true }, "skill_run"), "TRELIO_WORKSPACE_PROCESS_TERMINATED");
+  assert.equal(workspaceActionFailureCode({ code: 1, killed: true,
+    stdout: JSON.stringify({ ok: false, code: "VISUAL_PROFILE_TOO_LARGE" }) }, "skill_run"), "TRELIO_WORKSPACE_PROCESS_TERMINATED");
+  const refusal = JSON.stringify({ schemaVersion: 1, state: "error", code: "VISUAL_PROFILE_TOO_LARGE", outcome: "unknown" });
+  assert.equal(workspaceActionFailureCode({ code: 1, stdout: refusal }, "skill_run"), "VISUAL_PROFILE_TOO_LARGE");
+  assert.equal(workspaceActionFailureCode({ code: 1, stdout: refusal }, "skill_run",
+    { failureCode: "TRELIO_SKILL_RUNTIME_LEASE_EXPIRED" }), "TRELIO_SKILL_RUNTIME_LEASE_EXPIRED");
   assert.equal(workspaceActionFailureCode({ killed: true, code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }, "skill_run"), "TRELIO_WORKSPACE_OUTPUT_LIMIT");
   const oversizedPrelude = "я".repeat(33000) + "\n";
   const skillExit = (details, message = "") => "Ошибка: " + JSON.stringify({
@@ -511,13 +523,17 @@ test("Workspace failure categories never export provider content or authorize a 
 });
 
 test("real failed skill preserves the action ABI, reports only a fixed category and is never replayed", async (t) => {
-  for (const code of ["MAX_ASSIST_SNAPSHOT_STALE", "PRIVATE_CANARY"]) {
+  for (const code of ["MAX_ASSIST_SNAPSHOT_STALE", "VISUAL_PROFILE_TOO_LARGE", "PRIVATE_CANARY"]) {
     const fixture = await createFixture(t);
     const outcome = await fixture.run({ providerFailure: code });
     assert.equal(outcome.error.code, "TRELIO_WORKSPACE_ACTION_FAILED");
-    assert.equal(outcome.error.diagnosticCode, code === "MAX_ASSIST_SNAPSHOT_STALE"
-      ? code : "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED");
-    assert.equal(outcome.error.details.failureCode, outcome.error.diagnosticCode);
+    assert.equal(outcome.error.details.failureCode, code === "PRIVATE_CANARY"
+      ? "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED" : code);
+    if (code === "VISUAL_PROFILE_TOO_LARGE") {
+      assert.match(outcome.error.message, /64 МиБ.*в новом сеансе.*Перед повтором/u);
+      assert.doesNotMatch(JSON.stringify(outcome.error), /PRIVATE_CANARY/u);
+      assert.equal(outcome.error.diagnosticCode, "TRELIO_SKILL_RUNTIME_EXIT_2");
+    } else assert.equal(outcome.error.details.failureCode, outcome.error.diagnosticCode);
     assert.equal(outcome.executions, "started\n", "classification cannot repeat a child action");
     // Local recovery may retain provider output; the telemetry serializer has
     // its own content-free boundary and receives only diagnosticCode.

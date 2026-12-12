@@ -30,6 +30,7 @@ const reportFinishProgress = (stage, counts = {}) => {
 import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHumanInputSetupCommand, readSkillHumanInputSetupCommands, deliverSkillSetupEnvironment, assertAssistantTaskSkillCommand, assistantTaskArtifactFromOutput, matchesHistoricalReplyHeaders,
   readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments, decodeAgentSecretFileValue } from "./trelio-skill-secret-setup.mjs";
 import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserControllerEnabled, parseBrowserControllerArguments,
+  BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge,
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, LEGACY_SKILL_ACCOUNT_PROFILES, NATIVE_SKILL_ACCOUNT_PROFILES, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
@@ -57,7 +58,7 @@ import {
 } from "./trelio-workspace-directory.mjs";
 import { execFile, spawn } from "node:child_process";
 import { isTelegramExactRead, ProcessDiagnosticError, processDiagnosticCauseCode, SKILL_REFUSAL_MAX_BYTES,
-  skillExactReadExitError, skillRuntimeExitError, skillSetupExitError } from "./trelio-process-diagnostics.mjs";
+  skillExactReadExitError, skillRuntimeExitError, skillSetupExitError, skillOutputFailureCode } from "./trelio-process-diagnostics.mjs";
 import { buildBridgeHttpErrorFrame } from "./trelio-bridge-http-diagnostics.mjs";
 import { isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
@@ -3197,6 +3198,12 @@ const assertPrivateFileIfPresent = async (filePath) => {
   }
 };
 
+// The same bounded format can be opened or replaced. Let its owner classify
+// overflow in either direction without parsing or exposing a private path.
+const privateJsonTooLarge = () => Object.assign(
+  new RangeError("Локальный JSON превышает допустимый размер."), { code: "TRELIO_PRIVATE_JSON_TOO_LARGE" },
+);
+
 export const readPrivateJsonFile = async (
   filePath,
   { maximumBytes = Number.POSITIVE_INFINITY, fatalUtf8 = false } = {},
@@ -3225,9 +3232,7 @@ export const readPrivateJsonFile = async (
     if (!metadata.isFile()) {
       throw new Error(`Небезопасный тип локального пути: ${filePath}`);
     }
-    if (metadata.size > maximumBytes) {
-      throw new Error(`Локальный JSON превышает допустимый размер: ${filePath}`);
-    }
+    if (metadata.size > maximumBytes) throw privateJsonTooLarge();
     if (process.platform !== "win32") {
       const currentUserId = typeof process.getuid === "function" ? process.getuid() : null;
       if (currentUserId !== null && metadata.uid !== currentUserId) {
@@ -3287,13 +3292,14 @@ const readFallbackCredentials = async () => {
 const privateJsonFileText = value => `${JSON.stringify(value, null, 2)}\n`;
 export const privateJsonFileByteLength = value => Buffer.byteLength(privateJsonFileText(value));
 
-export const writePrivateJsonFile = async (filePath, value, { maximumBytes = Number.POSITIVE_INFINITY } = {}) => {
+export const writePrivateJsonFile = async (filePath, value, { maximumBytes = Number.POSITIVE_INFINITY, compact = false } = {}) => {
   assertRuntimeHookBudget();
-  const contents = privateJsonFileText(value);
-  // Compare the exact UTF-8 bytes that the reader will see, including the
-  // writer's indentation and trailing newline, before replacing the old file.
+  const contents = compact ? JSON.stringify(value) : privateJsonFileText(value);
+  // Compare the exact UTF-8 bytes before replacing the old file. The default
+  // includes indentation and newline. Chromium preferences stay compact so
+  // formatting alone cannot exceed the very limit used to open them.
   if (Number.isFinite(maximumBytes) && Buffer.byteLength(contents) > maximumBytes) {
-    throw Object.assign(new RangeError("Локальный JSON превышает допустимый размер."), { code: "TRELIO_PRIVATE_JSON_TOO_LARGE" });
+    throw privateJsonTooLarge();
   }
   await ensurePrivateDirectory(path.dirname(filePath));
   await assertPrivateFileIfPresent(filePath);
@@ -10458,14 +10464,20 @@ const runMaterializedAgentSkillUnqueued = async ({
     } catch (error) {
       // Never copy an execFile error/cause/command or provider stdout/stderr.
       // Raw output is private host memory, not model input or diagnostics.
-      // Only a complete auth-only human-input setup refusal may add a closed
-      // provider code. Partial/signal/timeout/overflow pipes retain their exact
-      // process failure and never manufacture a password rejection or retry.
-      const setupFailure = taskSetupCapture && Number.isInteger(error.code) && error.code > 0
-        && !error.signal && !error.killed && !signal?.aborted
+      // Partial/signal/timeout/overflow pipes cannot certify a refusal.
+      // Only a complete browser command can carry a profile failure. Keep
+      // setup/secret output private and throw before any success witness or
+      // outgoing receipt can be issued for the failed child.
+      const completedFailure = Number.isInteger(error.code) && error.code > 0
+        && !error.signal && !error.killed && !signal?.aborted;
+      const profileRefused = completedFailure && (taskCapture || interactiveCapture)
+        && artifact.parsedPackage.browserSession && !prepareSetupEnvironment && !privateSetup
+        && skillOutputFailureCode(error.stdout) === BROWSER_PROFILE_LIMIT_ERROR;
+      const setupFailure = taskSetupCapture && completedFailure
         ? skillSetupExitError(error.code, {skillId: artifact.skillId, stderr: error.stderr}) : null;
       if (Buffer.isBuffer(error.stdout)) error.stdout.fill(0);
       if (Buffer.isBuffer(error.stderr)) error.stderr.fill(0);
+      if (profileRefused) throw browserProfileTooLarge();
       if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
         throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_OUTPUT_LIMIT', 'Превышен объём результата фонового чтения.', { operation: 'skill_run' });
       }

@@ -29,7 +29,7 @@ import { isAssistantMaterialTargetRefusal, assistantSkillCatalogueDirectory, loa
 import { parseAccountCommand, SkillAccountError, SkillAccountCommandError } from './trelio-skill-accounts.mjs';
 import { parseVisualSkillOutput, visualMcpResult, visualStatus, VISUAL_RESULT_KIND, BROWSER_FILE_KIND } from './trelio-visual-result.mjs';
 import { readSkillSecretSetupCommand, deliverSkillSetupEnvironment } from './trelio-skill-secret-setup.mjs';
-import { browserControllerEnabled, parseBrowserControllerArguments, runBrowserControllerCommand } from './trelio-browser-session.mjs';
+import { browserControllerEnabled, browserProfileFailure, parseBrowserControllerArguments, runBrowserControllerCommand } from './trelio-browser-session.mjs';
 import { isSecretBrowserFillReason, SecretBrowserFillError } from './trelio-secret-browser.mjs';
 
 const isSecretBrowserPreflightRefusal = (error) => error instanceof SecretBrowserFillError
@@ -3567,7 +3567,10 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
             &&['missing','invalid','expired','replayed'].includes(error.payload?.reason)?error.payload.reason:null;
           // Preserve only genuine native admission provenance, not provider
           // prose/a lookalike auth flag. Expiry is never called disabled Hooks.
-          const value=localSkillAccountFailure(error)??{code,...(reason?{reason}:{})};
+          // Project only a typed host refusal. Its fixed help survives the
+          // owner-chat boundary without admitting arbitrary VISUAL_* codes or
+          // forwarding a provider's message, output or account information.
+          const value=browserProfileFailure(error)??localSkillAccountFailure(error)??{code,...(reason?{reason}:{})};
           result={isError:true,content:[{type:'text',text:JSON.stringify(value)}],structuredContent:value};
         }
       }else if(localConnection){
@@ -5196,6 +5199,13 @@ export const executeAssistantWorkspacePlan = async (raw,{withProfile=withProduct
           return {stdout,stderr:''};
         }
         catch(error) {
+          if(skill && browserProfileFailure(error)){
+            // The common executor has already failed the provider invocation.
+            // Send only the existing visual refusal through the validated
+            // Workspace result channel. It carries no successful read/artifact
+            // witness and the facade projects isError with shared recovery.
+            return {stdout:JSON.stringify(visualStatus('error','profile_too_large')),stderr:''};
+          }
           if(plan.localAction.operation==='secret_browser_fill' && isSecretBrowserPreflightRefusal(error)){
             // Carry the typed common refusal past the ordinary action wrapper.
             // Never recover this provenance from stderr or a provider result.

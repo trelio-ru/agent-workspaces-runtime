@@ -127,6 +127,14 @@ test('AEAD snapshot survives a new instance; missing key/corruption never replac
     const envelope = JSON.parse(text); envelope.data = Buffer.from('corrupted').toString('base64');
     await fs.writeFile(first.file, JSON.stringify(envelope));
     await assert.rejects(make().read(), { code: 'VISUAL_STORAGE_CORRUPT' });
+    // Both restore and CAS see the same over-bound envelope. Neither may
+    // silently replace the existing record with a smaller, empty profile.
+    await fs.truncate(first.file, 256 * 1024 ** 2);
+    const oversized = make();
+    await assert.rejects(oversized.read(), { code: 'VISUAL_PROFILE_TOO_LARGE' });
+    await assert.rejects(oversized.write(value), { code: 'VISUAL_PROFILE_TOO_LARGE' });
+    oversized.close();
+    assert.equal((await fs.stat(first.file)).size, 256 * 1024 ** 2);
     await fs.writeFile(first.file, text);
     const third = make(); assert.deepEqual(await third.read(), value); await third.remove();
     assert.equal(keys.size, 0);
@@ -167,14 +175,18 @@ test('parallel visual sessions share one key, retain conflicting encrypted state
   await assert.rejects(second.writeCredentials({ syntheticFence: 'complete' }), { code: 'VISUAL_STORAGE_CONFLICT' });
   assert.deepEqual(await fresh.readCredentials(), { syntheticFence: 'pending' });
   const active = path.join(second.directory, 'sessions', 'b'.repeat(64), 'active');
+  const refusals = [second.directory, path.dirname(active)].map(dir => path.join(dir, 'close-failure.json'));
+  for (const file of refusals) await fs.writeFile(file, '{}', { mode: 0o600 });
   await fs.mkdir(active, { mode: 0o700 });
   await assert.rejects(first.remove({ retire: true }), { code: 'VISUAL_STORAGE_CONFLICT' });
+  for (const file of refusals) await fs.access(file);
   assert.ok(key, 'a sibling claim protects its cached encryption key');
   await fs.rmdir(active);
   await fresh.forgetCredentials();
   await assert.rejects(first.writeCredentials({ syntheticFence: 'complete' }), { code: 'VISUAL_STORAGE_CONFLICT' });
   await fresh.remove({ retire: true });
   assert.equal(key, null);
+  for (const file of refusals) await assert.rejects(fs.stat(file), { code: 'ENOENT' });
   await assert.rejects(fs.stat(retained), { code: 'ENOENT' });
   await assert.rejects(fs.stat(first.file), { code: 'ENOENT' });
   await assert.rejects(first.write({ syntheticState: 'late worker' }), { code: 'VISUAL_ACCOUNT_REMOVED' });

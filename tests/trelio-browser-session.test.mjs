@@ -16,6 +16,8 @@ import {
   MAX_LEASE_MS,
   PLAYWRIGHT_VERSION,
   MAX_BROWSER_PROFILE_BYTES,
+  browserProfileFailure,
+  browserProfileTooLarge,
   assertManualAssistAllowed,
   bootstrapPlaywright,
   browserExecutableCandidates,
@@ -168,6 +170,23 @@ test('a large published messenger profile opens in a fresh browser session', asy
 
   const recovery = await prepare('cccccccc-cccc-4ccc-8ccc-cccccccccccc');
   assert.ok(fs.readFileSync(path.join(recovery.profileDirectory, statePath)).equals(state));
+
+  // An oversized private journal must fail at the bounded read, before
+  // parsing untrusted JSON or printing a filesystem path.
+  fs.truncateSync(head, 256 * 1024 ** 2);
+  await assert.rejects(prepare('dddddddd-dddd-4ddd-8ddd-dddddddddddd'), {
+    code: 'VISUAL_PROFILE_TOO_LARGE', message: /64 МиБ.*в новом сеансе/u,
+  });
+});
+
+test('only a host profile refusal projects a fixed recovery message to the skill', () => {
+  const failure = browserProfileTooLarge();
+  const expected = { code: failure.code, message: failure.message };
+  assert.match(expected.message, /64 МиБ.*в отдельном профиле.*Перед повтором/u);
+  failure.message = 'PRIVATE_CANARY';
+  assert.deepEqual(browserProfileFailure(failure), expected);
+  assert.equal(browserProfileFailure({ ...failure, code: expected.code }), undefined);
+  assert.equal(browserProfileFailure(new BrowserSessionError(expected.code, failure.message)), undefined);
 });
 
 test('shared protocol service gives chats separate leases, queues requests and never replays a lost final stop', async t => {

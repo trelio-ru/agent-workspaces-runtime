@@ -1457,8 +1457,10 @@ publication tooling также остаются вне этого публичн
   control/profile/cleanup; reusable auth stays account-scoped with ciphertext
   CAS and private conflict retention. Fresh launches read the account head.
   Persistent browser profiles share a 64 MiB limit on original auth files.
-  Derive the archive and store bounds from that limit. Keep the same size
-  refusal through restoration and the explicit close that joins the flush.
+  Derive archive, store and startup preference bounds from that limit.
+  Keep the same refusal across restore, manual/idle close and provider
+  boundaries. Join the original save before reuse. A failed save never
+  erases the prior login or authorizes a replay of a website action.
   See the [profile round-trip contract](docs/visual-browser.md#parallel-skill-sessions).
   Messenger profiles restore native session cookies after joined shutdown.
   Seed the startup preference in new profiles and repair stopped owned messenger

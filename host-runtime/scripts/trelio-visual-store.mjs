@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, privateJsonFileByteLength, assertPrivatePathKind } from './trelio-workspace.mjs';
 import { withBrowserAccountState, browserSnapshotRevision, browserExecutionDirectories, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge } from './trelio-browser-session.mjs';
-import { base64Bytes, MAX_ENCODED_BROWSER_PROFILE_BYTES } from './trelio-visual-profile.mjs';
+import { base64Bytes, MAX_ENCODED_BROWSER_PROFILE_BYTES, profileJsonError } from './trelio-visual-profile.mjs';
 import { MAX_VISUAL_COOKIE_STATE_BYTES } from './trelio-visual-cookie-state.mjs';
 
 const FORMAT = 'trelio.protected-browser-state/v1';
@@ -17,6 +17,7 @@ const MACOS_SHARED_KEYCHAIN_READ_MS = 60_000;
 const invalid = code => Object.assign(new Error(code), { code });
 const envelopeRevision = envelope => Object.keys(envelope).length ? browserSnapshotRevision(JSON.stringify(envelope)) : null;
 const removedAccountFile = directory => path.join(directory, 'account-removed.json');
+export const visualCloseFailureFile = directory => path.join(directory, 'close-failure.json');
 
 // Check under the same lock as the deletion and worker reservation. A process
 // that selected the account before its catalogue CAS may still reach this store.
@@ -244,7 +245,7 @@ export class ProtectedVisualStore {
   async #readRecord(file, format) {
     await this.#init();
     const storedProfile = format === FORMAT;
-    const envelope = await readPrivateJsonFile(file, { maximumBytes: this.#recordLimit(format) });
+    const envelope = await this.#readEnvelope(file, format);
     this.#revisions.set(file, envelopeRevision(envelope));
     if (Object.keys(envelope).length === 0) return null;
     let plain;
@@ -304,6 +305,13 @@ export class ProtectedVisualStore {
       + privateJsonFileByteLength({ format, scope: this.scope, iv: '', tag: '', data: '' });
   }
 
+  #readEnvelope(file, format) {
+    // Both initial restore and the write-side CAS read the very same record.
+    // A profile refusal must reach either caller before any replacement.
+    const read = readPrivateJsonFile(file, { maximumBytes: this.#recordLimit(format) });
+    return format === FORMAT ? read.catch(profileJsonError) : read;
+  }
+
   async #writeRecord(file, format, value) {
     return withBrowserAccountState(this.directory, async () => {
       await this.#init();
@@ -318,7 +326,7 @@ export class ProtectedVisualStore {
         cipher.setAAD(Buffer.from(`${format}/${this.scope}`));
         const data = Buffer.concat([cipher.update(plain), cipher.final()]);
         const envelope = { format, scope: this.scope, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
-        const current = await readPrivateJsonFile(file, { maximumBytes: this.#recordLimit(format) });
+        const current = await this.#readEnvelope(file, format);
         const revision = envelopeRevision(current);
         if ((this.#revisions.get(file) ?? null) !== revision) {
           // Browser state is an opaque archive: merging it could resurrect an
@@ -373,6 +381,9 @@ export class ProtectedVisualStore {
       await awaitVisualVault(() => this.#entry.deleteCredential(signal), signal);
       await fs.rm(this.file, { force: true });
       await fs.rm(this.credentialsFile, { force: true });
+      for (const directory of directories) {
+        await fs.unlink(visualCloseFailureFile(directory)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      }
       for (const directory of directories.slice(1)) {
         for (const file of ['state.enc', 'state-base.json']) {
           const candidate = path.join(directory, file);

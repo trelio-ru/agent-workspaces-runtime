@@ -133,16 +133,17 @@ const use=async(argv,clientRequestId=randomUUID())=>{
   return executeAssistantLocalSkillTool('use_assistant_skill',await observedInput(tool_input),{identity,host,store,client,common});
 };
 
+const localWorkerDependencies={versions:()=>({pluginVersion:'3.2.3',hostRuntimeVersion:'3.30.0'}),
+  context:action=>action({...client,identity,readHealth:async()=>({code:'ready',revision:1,
+    compatibility:{minimumPluginVersion:'0.0.0',minimumRuntimeVersion:null}}),reportHealth:async()=>{}},
+    {...host,withSetupLock:action=>action()},store),proxyFor:async()=>({})};
+
 test('ordinary worker and facade preserve real account syntax/setup recovery before any provider attempt',async()=>{
   // Exercise the production worker catch and facade together: testing the
   // account parser alone missed the live loss of its safe help projection.
-  const dependencies={versions:()=>({pluginVersion:'3.2.3',hostRuntimeVersion:'3.30.0'}),
-    context:action=>action({...client,identity,readHealth:async()=>({code:'ready',revision:1,
-      compatibility:{minimumPluginVersion:'0.0.0',minimumRuntimeVersion:null}}),reportHealth:async()=>{}},
-      {...host,withSetupLock:action=>action()},store),proxyFor:async()=>({})};
   await fs.mkdir(path.join(root,'digital-assistants'),{recursive:true});
   await fs.writeFile(path.join(root,'digital-assistants','identity.json'),JSON.stringify(identity));
-  const worker=request=>withRuntimeHookPrivateSession(45000,()=>executeAssistantRuntimeRequest(request,dependencies));
+  const worker=request=>withRuntimeHookPrivateSession(45000,()=>executeAssistantRuntimeRequest(request,localWorkerDependencies));
   const facade=await createForwardingAssistantMcp({configurationDirectory:root,request:worker,createWorkspace:async()=>({})});
   const call=async argv=>facade.callTool('use_assistant_skill',await observedInput({companyId,projectId:null,skillId:'avito',releaseId,
     clientRequestId:randomUUID(),operation:'run',parameters:{arguments:argv}}));
@@ -172,11 +173,83 @@ test('ordinary worker and facade preserve real account syntax/setup recovery bef
   // parser instance. It must retain the original opaque fallback, no details.
   const request={operation:'call',name:'use_assistant_skill',arguments:{companyId,projectId:null,skillId:'avito',releaseId,
     clientRequestId:randomUUID(),operation:'run',parameters:{arguments:['status']}}};
-  const foreign=await withRuntimeHookPrivateSession(45000,()=>executeAssistantRuntimeRequest(request,{...dependencies,
+  const foreign=await withRuntimeHookPrivateSession(45000,()=>executeAssistantRuntimeRequest(request,{...localWorkerDependencies,
     localSkillTool:async()=>{throw Object.assign(new Error('SYNTHETIC_PRIVATE_ERROR'),
       {code:'ACCOUNT_REVISION_REQUIRED',details:{credential:'SYNTHETIC_PRIVATE_FACTOR'}});}}));
   assert.deepEqual(foreign.structuredContent,{code:'ASSISTANT_SETUP_UNAVAILABLE'});
   assert.doesNotMatch(JSON.stringify(foreign),/SYNTHETIC_PRIVATE|credential/);
+});
+
+test('assistant browser profile failures reach owner and task MCP once without private pipes or success receipts',async t=>{
+  const {executeAssistantWorkspacePlan,runAssistantWorkspaceProcess,createAssistantWorkspaceExecutor}=
+    await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
+  const {BROWSER_PROFILE_LIMIT_ERROR,BROWSER_PROFILE_LIMIT_HELP,BROWSER_PROFILE_LIMIT_MESSAGE,BROWSER_PROFILE_RECOVERY}=
+    await import('../host-runtime/scripts/trelio-browser-session.mjs');
+  const runtimeDirectory=path.join(root,'profile-provider'),skillId='profile-fixture',runtimeSessionId=randomUUID();
+  await fs.mkdir(runtimeDirectory);
+  // Use real bounded child pipes. Only the complete, valid stdout refusal of
+  // a declared browser command may override its ordinary process-exit bucket.
+  await fs.writeFile(path.join(runtimeDirectory,'main.mjs'),`
+    import {appendFileSync} from 'node:fs';
+    appendFileSync('attempts','1');
+    process.stderr.write('PRIVATE_STDERR');
+    const bytes=Buffer.from(JSON.stringify({ok:false,code:'VISUAL_PROFILE_TOO_LARGE',error:'PRIVATE_CANARY'}));
+    if(process.argv[2]==='bad-utf8')bytes[bytes.indexOf('PRIVATE_CANARY')]=255;
+    process.stdout.write(bytes);
+    process.exitCode=2;`);
+  const parsedPackage={capabilities:['browser','local-session'],entrypoint:{path:'main.mjs',interpreter:'node'},
+    browserSession:{apiVersion:1,sessionClass:'messenger-profile',leaseMs:60000},files:[]};
+  const profile={kind:'digital_assistant',requireToken:async()=>({}),prepareRequest:async()=>assert.fail('unexpected HTTP'),
+    resolveSkillRuntimeChat:async()=>threadId};
+  const run=(captureMode,command='status',manifest=parsedPackage,prepareSetupEnvironment=null)=>{
+    const selected=captureMode==='assistant_task'?profile:{...profile,interactiveLocal:true,
+      authorizeInteractiveSkillCommand:async()=>60000,assertInteractiveSkillCurrent:async()=>{}};
+    return common.withWorkspaceExecutionProfile(selected,()=>common.runMaterializedAgentSkill({
+      artifact:{skillId,runtimeVersion:'1.0.0',parsedPackage:manifest},runtimeDirectory,runtimeArguments:[command],
+      executionContext:{companyId,projectId:null,releaseId,runtimeSessionId},captureOutput:true,captureMode,prepareSetupEnvironment}));
+  };
+  const owner=localSkillTool=>withRuntimeHookPrivateSession(45000,()=>executeAssistantRuntimeRequest({
+    operation:'call',name:'use_assistant_skill',arguments:{companyId,projectId:null,skillId,releaseId,
+      clientRequestId:randomUUID(),operation:'run',parameters:{arguments:['status']}}},{...localWorkerDependencies,localSkillTool}));
+  const refused=await owner(()=>run('assistant_interactive'));
+  assert.equal(refused.isError,true);
+  assert.deepEqual(refused.structuredContent,{code:BROWSER_PROFILE_LIMIT_ERROR,message:BROWSER_PROFILE_LIMIT_HELP});
+  assert.deepEqual(JSON.parse(refused.content[0].text),refused.structuredContent);
+  const foreign=await owner(async()=>{throw Object.assign(Error('PRIVATE_CANARY'),{code:BROWSER_PROFILE_LIMIT_ERROR});});
+  assert.deepEqual(foreign.structuredContent,{code:'ASSISTANT_SETUP_UNAVAILABLE'});
+
+  // A task uses the separate Workspace adapter. Keep its actual action,
+  // result validation and facade, substituting only native I/O and launch.
+  const scope={assistantUserId:identity.assistantId,deviceId:identity.deviceId,companyId,taskId:randomUUID(),passId:randomUUID()};
+  const plan={prepared:true,scope,localAction:{schemaVersion:1,operation:'skill_run',
+    parameters:{companyId,skillId,releaseId,runtimeSessionId,arguments:['status']}}};
+  const pass={schemaVersion:1,assistantId:identity.assistantId,deviceId:identity.deviceId,companyId,
+    taskId:scope.taskId,passId:scope.passId,bindingRevision:1,bindingId:randomUUID(),deliveryId:randomUUID(),threadId};
+  const execute=raw=>executeAssistantWorkspacePlan(raw,{expectedOrigin:origin,
+    withProfile:action=>action({identity,host:{...host,readActivePass:async()=>pass},store:{get:async()=>({state:{runtimeSessionId}})}}),
+    loadCommon:async()=>({...common,requireToken:profile.requireToken,runWorkspaceCommand:()=>run('assistant_task')})});
+  const executor=await createAssistantWorkspaceExecutor({configDirectory:root,runPlan:raw=>runAssistantWorkspaceProcess(raw,{
+    resolveLoader:async()=>'/verified/loader.mjs',runProcess:async(_file,_args,{input})=>({stdout:JSON.stringify(await execute(JSON.parse(input)))})})});
+  t.after(()=>executor.stop());
+  await fs.mkdir(path.join(root,'digital-assistants'),{recursive:true});
+  await fs.writeFile(path.join(root,'digital-assistants','identity.json'),JSON.stringify(identity));
+  const facade=await createForwardingAssistantMcp({configurationDirectory:root,createWorkspace:async()=>executor,
+    request:async()=>({content:[],structuredContent:plan})});
+  const result=await facade.callTool('continue_assistant_workspace_action',plan.localAction);
+  assert.equal(result.isError,true);
+  assert.deepEqual(JSON.parse(result.content[0].text),{state:'error',reason:'profile_too_large',
+    message:BROWSER_PROFILE_LIMIT_MESSAGE,instruction:BROWSER_PROFILE_RECOVERY});
+  assert.doesNotMatch(JSON.stringify([refused,foreign,result]),/PRIVATE_|taskSkillRead|taskSkillArtifact|replayAllowed/);
+  assert.equal(await fs.readFile(path.join(runtimeDirectory,'attempts'),'utf8'),'11');
+  await assert.rejects(run('assistant_interactive','bad-utf8'),{code:'TRELIO_SKILL_RUNTIME_EXIT_2'});
+  await assert.rejects(run('assistant_task','status',{...parsedPackage,browserSession:null}),{code:'TRELIO_SKILL_RUNTIME_EXIT_2'});
+  // Even a well-formed refusal from credential setup stays private.
+  const command={id:'authenticate',purpose:'authenticate',arguments:['authenticate'],bindingKey:'login',
+    fieldKey:'password',environmentVariable:'TRELIO_FIXTURE_PASSWORD'};
+  const setup={...parsedPackage,capabilities:[...parsedPackage.capabilities,'secret-checkout'],
+    files:[{path:'trelio-secret-setup.json',bytes:Buffer.from(JSON.stringify({schemaVersion:2,commands:[command]}))}]};
+  await assert.rejects(run('assistant_interactive','authenticate',setup,()=>({TRELIO_FIXTURE_PASSWORD:'SYNTHETIC_PRIVATE_FACTOR'})),
+    {code:'TRELIO_SKILL_RUNTIME_EXIT_2'});
 });
 
 test('ordinary published package works without an assistant setup declaration or task policy',async()=>{

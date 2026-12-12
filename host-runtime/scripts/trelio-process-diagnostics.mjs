@@ -145,13 +145,27 @@ export const skillRuntimeExitError = exitCode => new ProcessDiagnosticError(
 );
 
 export const SKILL_REFUSAL_MAX_BYTES = 64 * 1024;
-const parseSkillRefusal = (stderr) => {
+const parseSkillFrame = (pipe) => {
   try {
-    const bytes = typeof stderr === "string" ? Buffer.byteLength(stderr) : Buffer.isBuffer(stderr) ? stderr.length : Infinity;
+    const bytes = typeof pipe === "string" ? Buffer.byteLength(pipe) : Buffer.isBuffer(pipe) ? pipe.length : Infinity;
     if (bytes > SKILL_REFUSAL_MAX_BYTES) return null;
-    const raw = JSON.parse(typeof stderr === "string" ? stderr : new TextDecoder("utf-8", { fatal: true }).decode(stderr));
-    return raw?.ok === false && typeof raw.code === "string" ? raw : null;
+    return JSON.parse(typeof pipe === "string" ? pipe : new TextDecoder("utf-8", { fatal: true }).decode(pipe));
   } catch { return null; }
+};
+const parseSkillRefusal = stderr => {
+  const raw = parseSkillFrame(stderr);
+  return raw?.ok === false && typeof raw.code === "string" ? raw : null;
+};
+
+// Both command-style and versioned operation-style providers can report
+// the same browser refusal. Inspect one complete failed stdout only. The
+// caller compares the code with its allowlist and never trusts child prose.
+// Protected setup and exact reads keep their stricter stderr-only protocol.
+export const skillOutputFailureCode = stdout => {
+  const raw = parseSkillFrame(stdout);
+  if (raw?.ok === false || raw?.ok === undefined && raw?.schemaVersion === 1 && raw.state === "error") {
+    return typeof raw.code === "string" ? raw.code : undefined;
+  }
 };
 
 export const skillExactReadExitError = (exitCode, stderr) => {

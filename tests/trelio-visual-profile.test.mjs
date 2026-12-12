@@ -60,6 +60,26 @@ test('native startup setup leaves Chromium in charge of its tracked restore pref
   assert.deepEqual(JSON.parse(await fs.readFile(preferences, 'utf8')), existing);
 });
 
+test('a saved profile reopens with large ordinary and native preferences under the same quota', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-profile-preferences-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = path.join(root, 'source'), restored = path.join(root, 'restored');
+  await prepareVisualPrivateDirectory(path.join(source, 'Default'));
+  const payload = 'x'.repeat(5 * 1024 ** 2);
+  for (const name of ['Preferences', 'Secure Preferences']) {
+    await fs.writeFile(path.join(source, 'Default', name), JSON.stringify({ payload, session: { restore_on_startup: 1 } }));
+  }
+  await restoreVisualProfile(await snapshotVisualProfile(source), restored);
+  assert.equal(await prepareVisualProfileStartup(restored, { sessionRestore: 'native-settings' }), false);
+  const preferences = path.join(restored, 'Default', 'Preferences');
+  const updated = JSON.parse(await fs.readFile(preferences));
+  assert.equal(updated.payload.length, payload.length);
+  assert.equal(updated.signin.allowed, false);
+  await fs.truncate(preferences, MAX_BROWSER_PROFILE_BYTES + 1);
+  await assert.rejects(prepareVisualProfileStartup(restored), { code: 'VISUAL_PROFILE_TOO_LARGE', message: /64 МиБ/u });
+  assert.equal((await fs.stat(preferences)).size, MAX_BROWSER_PROFILE_BYTES + 1);
+});
+
 test('inactive Windows launch starts a restored maximized profile as a normal window', async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-inactive-profile-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -90,6 +110,28 @@ test('stopped profile preserves selected auth stores and excludes history, cache
     assert.deepEqual((await fs.readdir(path.join(output, 'Default'))), ['LocalStorage']);
     assert.equal(await fs.readFile(path.join(output, 'Local State'), 'utf8'), 'SYNTHETIC_KEY');
   } finally { await fs.rm(root, { recursive: true, force: true }); }
+});
+
+test('LevelDB diagnostics cannot crowd out the login or discard a numbered recovery log', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-profile-diagnostics-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const source = path.join(root, 'source'), restored = path.join(root, 'restored');
+  const paths = ['Default/Local Storage/leveldb', 'Default/LocalStorage/leveldb', 'Default/Session Storage',
+    'Default/SessionStorage', 'Default/IndexedDB/example.indexeddb.leveldb'];
+  for (const name of paths) {
+    const database = path.join(source, name);
+    await prepareVisualPrivateDirectory(database);
+    for (const file of ['LOG', 'LOG.old', '000003.log', 'CURRENT']) await fs.writeFile(path.join(database, file), 'synthetic');
+  }
+  const log = path.join(source, paths[0], 'LOG.old');
+  await fs.truncate(log, MAX_BROWSER_PROFILE_BYTES);
+  await fs.writeFile(path.join(source, 'Default/IndexedDB/LOG'), 'unrecognized');
+  await restoreVisualProfile(await snapshotVisualProfile(source), restored);
+  assert.equal((await fs.stat(log)).size, MAX_BROWSER_PROFILE_BYTES);
+  for (const name of paths) {
+    assert.deepEqual((await fs.readdir(path.join(restored, name))).sort(), ['000003.log', 'CURRENT']);
+  }
+  assert.equal(await fs.readFile(path.join(restored, 'Default/IndexedDB/LOG'), 'utf8'), 'unrecognized');
 });
 
 test('isolated presentation disables browser sign-in while preserving unrelated accepted preferences', async t => {

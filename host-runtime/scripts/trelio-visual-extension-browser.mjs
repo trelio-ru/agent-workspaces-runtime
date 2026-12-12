@@ -510,7 +510,7 @@ export class ExtensionVisualBrowser {
   #child; #childClosed = false; #server; #wss; #socket; #directory; #profile; #pending = new Map();
   #state = 'not_configured'; #manual = false; #saved = false; #closed = false; #closePromise;
   #manualWindowPresentation;
-  #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting; #finishing;
+  #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting;
   #launchAbort = new AbortController(); #extensionReady = false;
   #cookies; #sessionCookies = []; #authHandshake = false; #authSnapshotReady = false;
   #replaceSessionCookies = false;
@@ -1209,8 +1209,12 @@ export class ExtensionVisualBrowser {
     // A failed handoff keeps the manual input gate and cannot open another browser.
     this.#manualWindowPresentation = undefined;
     const reply = await this.#send('manual').catch(() => null);
-    if (this.#finishing) return this.#finishing;
     if (!this.#manual || this.#terminal || this.#closed) return this.#status();
+    // The human may close the window before the presentation reply. This
+    // command already owns the queue. Complete the save here rather than
+    // awaiting the close event queued behind us or reporting a spurious
+    // presentation failure. The queued event checks the original child.
+    if (this.#windowsClosed || this.#child?.exitCode === 0) return this.#finishBrowser();
     if (reply?.state !== 'manual_input_required') {
       this.#state = 'error';
       this.#setupReason = 'operation_failed';
@@ -1276,12 +1280,10 @@ export class ExtensionVisualBrowser {
     // Startup also owns temporary windows. Only a working browser that
     // completed the extension handshake can contribute a native profile.
     if (!this.#manual && (!this.#extensionReady || this.#startupStage)) return;
-    if (this.#manual) {
-      void this.#finishBrowser().catch(() => {});
-      return;
-    }
-    // A working command may still be unwinding its original response. Queue
-    // the flush behind it and ahead of subsequent work. The last-window and
+    // Both manual and working windows can close while a command is still
+    // unwinding. Queue the flush behind it and ahead of subsequent work.
+    // Once stop clears #child a new navigation could otherwise mount a stale
+    // login and replace #directory under the original save. The last-window and
     // exit events belong to the same launch and can arrive separately: neither
     // may finalize a replacement process or replay a command from this one.
     const child = this.#child;
@@ -1289,20 +1291,20 @@ export class ExtensionVisualBrowser {
       if (this.#child === child) return this.#finishBrowser();
     }).catch(() => {});
   }
-  #finishBrowser() {
-    if (this.#finishing) return this.#finishing;
-    if (!this.#child || this.#terminal) return Promise.resolve(this.#status());
-    this.#finishing = (async () => {
-      this.#starting = true;
-      try {
-        await this.#stopBrowser(); await this.#saveStopped(); this.#manual = false; this.#state = 'saved_unverified';
-        if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
-        return this.#status();
-      }
-      catch (error) { this.testDiagnostics?.({ stage: 'manual_finish_failed', ...visualLifecycleFailureEvidence(error) }); this.#state = 'error'; this.#terminal = failedProfileSave(error); throw error; }
-      finally { this.#starting = false; this.#finishing = undefined; }
-    })();
-    return this.#finishing;
+  async #finishBrowser() {
+    // All callers run on #tail. A second close event observes the completed
+    // result and cannot race another write or a new profile mount.
+    if (!this.#child || this.#terminal) return this.#status();
+    this.#starting = true;
+    try {
+      await this.#stopBrowser(); await this.#saveStopped(); this.#manual = false; this.#state = 'saved_unverified';
+      if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
+      return this.#status();
+    } catch (error) {
+      this.testDiagnostics?.({ stage: 'manual_finish_failed', ...visualLifecycleFailureEvidence(error) });
+      this.#state = 'error'; this.#terminal = failedProfileSave(error);
+      throw error;
+    } finally { this.#starting = false; }
   }
   call(operation, args = {}, signal) {
     // The browser API stays closed even when called by another signed provider
@@ -1558,6 +1560,9 @@ export class ExtensionVisualBrowser {
       if (!this.#child) {
         if (!['setup', 'navigate'].includes(operation)) return visualStatus('error', 'session_closed');
         await this.#start(args.url, operation === 'setup');
+        // A manual launch can already be saved if its last window closed
+        // during presentation. Never dispatch a setup command to a dead tab.
+        if (operation === 'setup') return this.#status();
         fresh = true;
       }
       if (this.#manual) return this.#status(operation === 'setup' ? 'none' : 'manual_control_active');
@@ -1729,10 +1734,9 @@ export class ExtensionVisualBrowser {
     await this.#tail;
     await this.#credentialSetup;
     await this.#authenticationTask;
-    // A window-close completion can have started outside the command queue.
-    // Join it before cleanup so expiry/close cannot race a second save/remove.
+    // Both native window closure and manual completion now use #tail.
+    // Reaching this stage means their original save has already settled.
     this.testDiagnostics?.({ stage: 'close_manual' });
-    await this.#finishing?.catch(() => {});
     this.#starting = true;
     try {
       this.testDiagnostics?.({ stage: 'close_browser' });

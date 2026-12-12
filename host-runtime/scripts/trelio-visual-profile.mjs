@@ -25,6 +25,21 @@ const invalid = () => Object.assign(new Error('VISUAL_STORAGE_CORRUPT'), { code:
 const roots = ['Local State', 'Default/Preferences', 'Default/Secure Preferences', 'Default/Cookies', 'Default/Cookies-journal', 'Default/Cookies-wal', 'Default/Cookies-shm', 'Default/Network/Cookies', 'Default/Network/Cookies-journal', 'Default/Network/Cookies-wal', 'Default/Network/Cookies-shm', 'Default/Network/NetworkDataMigrated', 'Default/Local Storage', 'Default/LocalStorage', 'Default/IndexedDB', 'Default/Session Storage', 'Default/SessionStorage', 'Default/WebStorage'];
 const directories = new Set(['Default/Local Storage', 'Default/LocalStorage', 'Default/IndexedDB', 'Default/Session Storage', 'Default/SessionStorage', 'Default/WebStorage']);
 
+// LevelDB rotates these two text diagnostics on open. Its numbered *.log
+// files contain actual updates, including keys which may not be in a table
+// yet. Match only known Chromium LevelDB directories, never a blob or an
+// arbitrary filename under WebStorage. Legacy archives can still be read.
+const levelDbInfoLog = /^Default\/(?:Local ?Storage\/leveldb|Session ?Storage|IndexedDB\/[^/]+\.indexeddb\.leveldb)\/LOG(?:\.old)?$/u;
+
+// Only profile callers translate a private JSON bound. Credential vaults,
+// command inputs and the catalogue have their own unrelated size policies.
+export function profileJsonError(error) {
+  if (error.code === 'TRELIO_PRIVATE_JSON_TOO_LARGE') throw browserProfileTooLarge();
+  throw error;
+}
+
+const preferenceBounds = { maximumBytes: MAX_BROWSER_PROFILE_BYTES, compact: true };
+
 /** Configure the lifecycle of a newly owned browser profile, not website data.
  * Chromium ignores --restore-last-session for a new Profile and Windows/Linux
  * delete its session cookies when the last window closes. Set the ordinary
@@ -55,7 +70,9 @@ export async function prepareVisualProfileStartup(directory, { sessionRestore = 
     // This is a stopped, freshly restored, owned profile. Keep every other
     // preference, including website settings; never change the user's Chrome
     // or copy its refresh tokens/password database into the auth snapshot.
-    const value = await readPrivateJsonFile(preferences, { maximumBytes: 4 * 1024 * 1024 });
+    // Both files already fit the aggregate archive quota on restore. A
+    // smaller parser limit would make a successful save impossible to open.
+    const value = await readPrivateJsonFile(preferences, preferenceBounds).catch(profileJsonError);
     if (!value || typeof value !== 'object' || Array.isArray(value)
       || value.signin !== undefined && (!value.signin || typeof value.signin !== 'object' || Array.isArray(value.signin))) throw invalid();
     // Chromium explicitly activates an initially maximized window on Windows,
@@ -69,14 +86,15 @@ export async function prepareVisualProfileStartup(directory, { sessionRestore = 
       await writePrivateJsonFile(preferences,
         { ...value, signin: { ...value.signin, allowed: false, allowed_on_next_startup: false },
           ...(restoreSession ? { session: { ...value.session, restore_on_startup: 1 } } : {}),
-          ...(download ? { download: { ...value.download, ...download } } : {}) });
+          ...(download ? { download: { ...value.download, ...download } } : {}) },
+        preferenceBounds).catch(profileJsonError);
     }
   }
   if (!nativeSettings) return false;
   // The protected file is already part of the native profile archive. Only
   // consult the one setting to avoid launching the auxiliary browser again
   // for a profile whose browser has saved the preference.
-  const tracked = await readPrivateJsonFile(path.join(target, 'Secure Preferences'), { maximumBytes: 4 * 1024 * 1024 });
+  const tracked = await readPrivateJsonFile(path.join(target, 'Secure Preferences'), preferenceBounds).catch(profileJsonError);
   return tracked.session?.restore_on_startup !== 1;
 }
 
@@ -119,7 +137,9 @@ export async function snapshotVisualProfile(directory) {
     try { stat = await fs.lstat(file); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
     if (stat.isSymbolicLink()) throw invalid();
     if (stat.isDirectory()) { for (const child of (await fs.readdir(file)).sort()) await visit(`${name}/${child}`); return; }
-    if (!stat.isFile() || files.length >= MAX_FILES) throw invalid();
+    if (!stat.isFile()) throw invalid();
+    if (levelDbInfoLog.test(name)) return;
+    if (files.length >= MAX_FILES) throw invalid();
     if (bytes + stat.size > MAX_BROWSER_PROFILE_BYTES) throw browserProfileTooLarge();
     const data = await fs.readFile(file); bytes += data.length;
     if (bytes > MAX_BROWSER_PROFILE_BYTES) throw browserProfileTooLarge();

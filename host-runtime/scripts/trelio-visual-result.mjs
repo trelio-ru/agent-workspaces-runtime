@@ -2,7 +2,7 @@ import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, 
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
-import { BROWSER_MAIL_REQUEST_KIND, BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_MESSAGE, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
+import { BROWSER_MAIL_REQUEST_KIND, BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_MESSAGE, BROWSER_PROFILE_RECOVERY, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
 import { ProcessDiagnosticError, PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
 import { PROTECTED_PASSWORD_FIELD } from './trelio-browser-policy.mjs';
 const validVisualFileMimeType = value => typeof value === 'string' && value.length <= 128
@@ -480,7 +480,8 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   const keychainInstruction = value.reason === 'keychain_read_pending'
     ? 'The original macOS Keychain read is still pending. If macOS is asking for access for this read, let the user respond in that system dialog. Use wait in the same session. Do not start another browser or ask for the website password.'
     : undefined;
-  const instruction = searchRecoveryInstruction ?? retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction ?? keychainInstruction;
+  const profileInstruction = value.reason === 'profile_too_large' ? BROWSER_PROFILE_RECOVERY : undefined;
+  const instruction = profileInstruction ?? searchRecoveryInstruction ?? retirementInstruction ?? standaloneInstruction ?? handoffInstruction ?? standaloneFallback ?? dialogInstruction ?? keychainInstruction;
   if (instruction) metadata.instruction = instruction;
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },

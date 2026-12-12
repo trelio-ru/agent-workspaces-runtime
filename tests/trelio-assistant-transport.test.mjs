@@ -214,7 +214,7 @@ test('the exact Workspace command contract crosses company discovery without gra
 test('only a confirmed native outcome requests browser cleanup; cleanup failure never replays or masks completion',async()=>{
  const origin='https://cleanup.test',assistantId=randomUUID(),deviceId=randomUUID(),store=memoryStore();
  await store.put({origin,kind:'device',id:assistantId},{assistantId,deviceId,credential:`tda_${'c'.repeat(43)}`,expiresAt:1});
- let state='pending',cleanups=0,calls=0;
+ let state='pending',cleanups=0,calls=0,cleanupCode;
  const httpRequest=async input=>{
   const response=result=>({sessionId:'fixture',message:{jsonrpc:'2.0',id:input.payload?.id,result}});
   if(input.method==='DELETE'||input.payload.method==='notifications/initialized')return response({});
@@ -223,13 +223,64 @@ test('only a confirmed native outcome requests browser cleanup; cleanup failure 
   calls++;return response({content:[{type:'text',text:'Native outcome'}],structuredContent:{state,receiptId:randomUUID()}});
  };
  const client=createAssistantMcpClient({origin,assistantId,deviceId,store,httpRequest,onBrowserScopeSettled:async()=>{
-  cleanups++;throw Error('PRIVATE_CLEANUP_DETAIL');
+  cleanups++;throw Object.assign(Error('PRIVATE_CLEANUP_DETAIL'),{code:cleanupCode});
  }});
  await client.callTool('complete_assistant_pass',{});assert.equal(cleanups,0);
  state='confirmed';const result=await client.callTool('complete_assistant_pass',{});
  assert.equal(cleanups,1);assert.equal(calls,2);assert.equal(result.isError,undefined);assert.equal(result.structuredContent.state,'confirmed');
  assert.match(JSON.stringify(result.content),/native outcome is committed/);
  assert.doesNotMatch(JSON.stringify(result),/PRIVATE_CLEANUP_DETAIL/);
+ for(cleanupCode of ['VISUAL_PROFILE_TOO_LARGE','VISUAL_PROFILE_SAVE_FAILED']){
+  const completed=await client.callTool('complete_assistant_pass',{});
+  assert.equal(completed.isError,undefined);
+  assert.equal(completed.structuredContent.state,'confirmed');
+  assert.equal(completed.content[0].text,'Native outcome');
+  const warning=completed.content[1].text;
+  assert.match(warning,/Не повторяйте действие/);
+  assert.match(warning,/Сохранить изменения профиля браузера не удалось/);
+  assert.equal(warning.includes('64 МиБ'),cleanupCode==='VISUAL_PROFILE_TOO_LARGE');
+  assert.doesNotMatch(JSON.stringify(completed),/PRIVATE_CLEANUP_DETAIL|idle timeout/);
+ }
+ assert.equal(cleanups,3);
+ assert.equal(calls,4);
+});
+
+test('a failed browser save remains visible after the final local intake receipt is prepared',async()=>{
+ const origin='https://cleanup.test',assistantId=randomUUID(),deviceId=randomUUID(),store=memoryStore();
+ await store.put({origin,kind:'device',id:assistantId},{assistantId,deviceId,credential:`tda_${'c'.repeat(43)}`,expiresAt:1});
+ for(const [callback,args,state] of [
+  ['materializeSourceReply',{decision:'reply_owner'},'reply_pending'],
+  ['materializeSourceUnsubscribe',{decision:'ignore',unsubscribeEventIds:[randomUUID()]},'ignored'],
+ ]){
+  const receiptId=randomUUID();
+  const finalReceipt={receiptId,state:state==='reply_pending'?'replied':state};
+  const events=[];
+  const client=createAssistantMcpClient({origin,assistantId,deviceId,store,readActivePass:async()=>({kind:'source_intake'}),
+   httpRequest:async input=>{
+    const response=result=>({sessionId:'fixture',message:{jsonrpc:'2.0',id:input.payload?.id,result}});
+    if(input.method==='DELETE'||input.payload.method==='notifications/initialized')return response({});
+    if(input.payload.method==='initialize')return response({protocolVersion:'2025-06-18'});
+    if(input.payload.method==='tools/list')return response({tools:[{name:'resolve_assistant_intake',description:'Native intake',inputSchema:{type:'object'}}]});
+    events.push('native');
+    return response({content:[],structuredContent:{receiptId,state}});
+   },
+   onBrowserScopeSettled:async()=>{
+    events.push('close');
+    throw Object.assign(Error('PRIVATE_SAVE_DETAIL'),{code:'VISUAL_PROFILE_TOO_LARGE'});
+   },
+   [callback]:async({result})=>{
+    events.push(callback);
+    assert.deepEqual(result.content,[]);
+    return {content:[{type:'text',text:'Local outcome'}],structuredContent:finalReceipt};
+   }});
+  const result=await client.callTool('resolve_assistant_intake',args);
+  assert.deepEqual(events,['native','close',callback]);
+  assert.deepEqual(result.structuredContent,finalReceipt);
+  assert.equal(result.isError,undefined);
+  assert.equal(result.content[0].text,'Local outcome');
+  assert.match(result.content[1].text,/64 МиБ/);
+  assert.doesNotMatch(JSON.stringify(result),/PRIVATE_SAVE_DETAIL|idle timeout/);
+ }
 });
 
 test('a task imports the original file and the exact displayed frame into its open Run',async t=>{

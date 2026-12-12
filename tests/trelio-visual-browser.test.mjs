@@ -323,6 +323,53 @@ test('lease expiry during native preparation prevents a late browser launch', { 
   assert.equal(closed, true);
 });
 
+test('a fresh navigation waits for manual window close and observes a refused save', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-manual-save-')));
+  const listenerServer = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end('<!doctype html><title>Synthetic manual session</title>');
+  });
+  const listener = ownFixtureHttpServer(listenerServer, t.signal);
+  const writing = Promise.withResolvers(), release = Promise.withResolvers();
+  let browser, window, reads = 0, writes = 0;
+  t.signal.addEventListener('abort', () => { release.resolve(); browser?.abort(); }, { once: true });
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + listenerServer.address().port;
+    browser = new ExtensionVisualBrowser({
+      dependencies: await loadVisualDependencies({ install: false }),
+      store: { directory, async read() { reads++; return null; }, async write() {
+        writes++;
+        writing.resolve();
+        await release.promise;
+        throw Object.assign(new Error('synthetic private data'), { code: 'VISUAL_PROFILE_TOO_LARGE' });
+      }, close() {} },
+      origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+      testWindowController: value => { window = value; }, testHeadless: true,
+      lease: { deadlineAt: Date.now() + 90_000 },
+    });
+    const setup = await browser.call('setup', { url: origin + '/login' });
+    assert.equal(setup.state, 'manual_input_required', JSON.stringify({ reason: setup.reason, diagnostic: setup.diagnostic }));
+    await window.close().catch(() => {}); // Chromium may exit before the window reply.
+    await writing.promise;
+    const next = browser.call('navigate', { url: origin });
+    await new Promise(resolve => setImmediate(resolve));
+    release.resolve();
+    const refused = await next;
+    assert.equal(reads, 1, 'a stale head cannot be mounted while the preceding save is pending');
+    assert.equal(refused.reason, 'profile_too_large');
+    await assert.rejects(browser.close(), { code: 'VISUAL_PROFILE_TOO_LARGE' });
+    assert.equal(writes, 1);
+  } finally {
+    release.resolve();
+    await browser?.close().catch(() => {});
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('a concurrent close waits for the original stopped profile write', {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120_000,
 }, async t => {
