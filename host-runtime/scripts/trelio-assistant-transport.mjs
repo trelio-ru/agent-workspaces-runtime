@@ -4005,6 +4005,18 @@ export const ASSISTANT_COMPANY_CONTEXT_READ_TOOLS = assistantCompanyContextReadT
 // The native scope decides which ordinary tool schemas apply. A task keeps its
 // own schema for overlapping exact reads. A verified private intake and its
 // independent company read must use the complete shared native read view.
+// The server keeps its ordinary exact contract usable by installed older
+// hosts. Only this implementation consumes the paired browser/file extension;
+// compact tools/list stays unchanged on both sides.
+function assistantBrowserFileContract(response,name) {
+  const ordinary=response?.structuredContent;
+  const extended=response?._meta?.['trelio/assistant-browser-files-v1'];
+  if (!extended || response.isError || !['use_assistant_browser','use_assistant_workspace_files'].includes(name)) return ordinary;
+  if (ordinary?.name!==name || ordinary.schemaVersion!==1 || extended.name!==name || extended.schemaVersion!==1 || !object(extended.inputSchema))
+    fail('ASSISTANT_MCP_INVALID_RESPONSE');
+  return extended;
+}
+
 export const assistantUsesCompanyRead = (name, presentationProfile, active) => name==='get_trelio_tool_contract'
   || ASSISTANT_COMPANY_CONTEXT_READ_TOOLS.includes(name)
     && (presentationProfile==='company_context'||active?.kind==='source_intake'||!ASSISTANT_TASK_MCP_TOOLS.includes(name));
@@ -4546,14 +4558,14 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
           // read the contract. Neither a cached model schema nor its prose is
           // input authority; this metadata read contains no URL/page/input.
           const response=await request({config,credential,sessionId:session.sessionId,payload:{jsonrpc:'2.0',id:session.nextRequestId(),
-            method:'tools/call',params:{name:'get_trelio_tool_contract',arguments:{name:'use_assistant_browser'}}}},{signal});
-          const contract=protocol.assertJsonRpcResult(response,'tools/call');
-          if(contract?.isError||contract?.structuredContent?.schemaVersion!==1
-            ||contract.structuredContent.name!==name||!object(contract.structuredContent.inputSchema))fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
-          validateAssistantNativeInputShape(contract.structuredContent.inputSchema,argumentsSnapshot);
+            method:'tools/call',params:{name:'get_trelio_tool_contract',arguments:{name}}}},{signal});
+          const result=protocol.assertJsonRpcResult(response,'tools/call');
+          const contract=assistantBrowserFileContract(result,name);
+          if(result?.isError||contract?.schemaVersion!==1||contract.name!==name||!object(contract.inputSchema))fail('ASSISTANT_CAPABILITY_UNAVAILABLE');
+          validateAssistantNativeInputShape(contract.inputSchema,argumentsSnapshot);
           // Only a current backend can grant input for an ordinary owner
           // intake. A host flag never upgrades an older read-only receipt.
-          if(argumentsSnapshot.intakePass&&contract.structuredContent.ownerInputVersion===1)ownerInputVersion=1;
+          if(argumentsSnapshot.intakePass&&contract.ownerInputVersion===1)ownerInputVersion=1;
         }
         if(name==='continue_assistant_workspace_action'&&argumentsSnapshot.operation==='external_account_admit'){
           if(!assistantExternalAccountAdmission(argumentsSnapshot.parameters))fail('ASSISTANT_MCP_INPUT_INVALID');
@@ -4733,8 +4745,10 @@ export const createAssistantMcpClient = ({ origin, assistantId, deviceId, store,
           const descriptor=validateAssistantEncryptedSkillRead(value.structuredContent.localRead);
           return projectAssistantSkillReadPresentation(await localOperation('skill_read',()=>materializeEncryptedSkill({descriptor,signal})),argumentsSnapshot.sections);
         }
-        const result={ content: value.content.map(({ type, text }) => ({ type, text })),
-          ...(value.structuredContent === undefined ? {} : { structuredContent: value.structuredContent }),
+        const exactContract=name==='get_trelio_tool_contract'?assistantBrowserFileContract(value,argumentsSnapshot.name):null;
+        const result={ content: exactContract&&exactContract!==value.structuredContent
+          ?[{type:'text',text:JSON.stringify(exactContract)}]:value.content.map(({ type, text }) => ({ type, text })),
+          ...(value.structuredContent === undefined ? {} : { structuredContent: exactContract??value.structuredContent }),
           ...(value.isError === undefined ? {} : { isError: value.isError }) };
         return name==='get_agent_skill'?projectAssistantSkillReadPresentation(result,argumentsSnapshot.sections):result;
       }, signal, name==='connect_remote_agent_skill'?10*60*1000:name==='use_assistant_browser'||preparesAcceptedMaterial?60_000:timeoutMs,

@@ -83,6 +83,10 @@ publication tooling также остаются вне этого публичн
   `temporaryMimeType` option. The skill names the expected format. The host
   checks the same document, native download and actual file type, and retains
   the private receipt only within the current Chromium launch.
+  In ordinary assistant tasks the same browser download can be imported into
+  an open writable Run. A deliberately retained screenshot uses its returned
+  frameId as the file handle. Keep the existing PNG envelope readable by live
+  older facades and distinguish screen copies from original files on import.
   The signed PDF form accepts an explicitly typed temporary PDF receipt under
   the dedicated capability in the same [attachment contract](docs/visual-browser.md#входящие-вложения).
   Attachment preparation pins the signed source and the actual direct child

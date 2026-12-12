@@ -27,7 +27,7 @@ import { workspaceParallelDirectory, workspaceRecoveryDirectory } from './trelio
 import { isAssistantMaterialTargetRefusal, assistantSkillCatalogueDirectory, loadAssistantDeviceCredential, hydrateAssistantEncryptedSkill,
   readAssistantEncryptedSnapshotBundle, projectAssistantSourceAccounts, assistantMaxChatUrl, isAssistantScopedHttpFailureCode } from './trelio-assistant-transport.mjs';
 import { parseAccountCommand, SkillAccountError, SkillAccountCommandError } from './trelio-skill-accounts.mjs';
-import { parseVisualSkillOutput, visualMcpResult, visualStatus, VISUAL_RESULT_KIND } from './trelio-visual-result.mjs';
+import { parseVisualSkillOutput, visualMcpResult, visualStatus, VISUAL_RESULT_KIND, BROWSER_FILE_KIND } from './trelio-visual-result.mjs';
 import { readSkillSecretSetupCommand, deliverSkillSetupEnvironment } from './trelio-skill-secret-setup.mjs';
 import { browserControllerEnabled, parseBrowserControllerArguments, runBrowserControllerCommand } from './trelio-browser-session.mjs';
 import { isSecretBrowserFillReason, SecretBrowserFillError } from './trelio-secret-browser.mjs';
@@ -992,7 +992,13 @@ export const materializeAssistantWorkspaceFiles = async ({ result, arguments: ar
             material:{...hashes,...review},baseHead,assertCurrent:assertScheduled,signal});
         }finally{await db.close();}
       }
-      return files.executeAssistantRunFileCommand({root,input:args.command,assertCurrent});
+      return files.executeAssistantRunFileCommand({root,input:args.command,assertCurrent,readDownload:async downloadId=>{
+        if(originalPass.kind==='source_intake'||originalPass.retiredPass||originalPass.retiredReconcile)fail('ASSISTANT_BROWSER_READ_ONLY');
+        const {resolveAssistantDownload}=await import('./trelio-local-attachments.mjs');
+        const saved=await resolveAssistantDownload({root:path.join(config,'assistant-browser-downloads'),downloadId,
+          assistantScope:assistantBrowserDownloadScope(identity,originalPass)});
+        return {bytes:await files.readAssistantDownloadBytes(saved),sourceKind:saved.sourceKind};
+      }});
     });
     return {content:[{type:'text',text:'Workspace file command completed locally.'}],structuredContent:value};
   },{signal,workspaceRun:selected,context});
@@ -1070,6 +1076,9 @@ export const materializeProductionAssistantCompanyFile = async ({identity,result
   },{signal,sourceWorkspaceFile:locator});
 };
 
+const assistantBrowserDownloadScope = (identity, pass) =>
+  JSON.stringify([identity.origin, identity.assistantId, identity.deviceId, pass.companyId, pass.taskId, pass.passId]);
+
 /** Compose a genuine native receipt with the SAME browser engine. The receipt
  * grants one local command, never a copied provider/account/Secret grant. Its
  * ephemeral structural fields are checked against the private active pass and
@@ -1109,8 +1118,11 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
     ||JSON.stringify(await host.readActivePass())!==JSON.stringify(pass)
     ||!admissionIsFresh())failBrowser();
   const {operation,args:input}=args.command;
+  const retainFrame=operation==='screenshot'&&input?.retainFile===true;
+  const download=operation==='download-attachment';
+  if((readOnly||pass.retiredPass)&&(download||retainFrame))throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
   const linkNavigation=reconcileRead&&operation==='click';
-  if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(operation)&&!linkNavigation
+  if(!ASSISTANT_BROWSER_READ_OPERATIONS.includes(operation)&&!linkNavigation&&!download
     &&(!['click','type-text','key'].includes(operation)||readOnly&&!ownerInputAllowed))
     throw new AssistantTransportError('ASSISTANT_BROWSER_READ_ONLY');
   let site;
@@ -1145,9 +1157,9 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
   const browser={origins:[site.origin],externalNavigation:!reconcileRead,presentation:'hidden',
     // Reuse the public point schema. Only the trusted host chooses the
     // internal command, so no task argument can opt into ordinary input.
-    ...(grant.readOnly?{}:{assistantBrowserSecrets:true}),env:environment};
+    ...(grant.readOnly?{}:{assistantBrowserSecrets:true,attachmentDownloads:true,attachmentFilePolicy:{origins:[]}}),env:environment};
   const runBrowser=run??runVisualSession;
-  const observed=await runBrowser({...browser,operation:linkNavigation?'follow-link':operation,args:input});
+  const observed=await runBrowser({...browser,operation:linkNavigation?'follow-link':operation,args:retainFrame?{}:input,signal});
   // Cold navigation starts in the detached worker. Use its existing wait
   // to observe that opening under the same lease and MCP call. Dispatching
   // a screenshot while it starts can obscure the original navigation result.
@@ -1179,6 +1191,31 @@ export const materializeAssistantBrowser = async ({identity,host,store,result,ar
         ? visualStatus('manual_input_required','protected_submit_dispatched',{sessionId:visual.sessionId})
         : visualStatus('error','manual_control_active',{sessionId:visual.sessionId}));
     }
+  }
+  if(download&&visual.kind===BROWSER_FILE_KIND || retainFrame&&visual.kind===VISUAL_RESULT_KIND&&visual.image){
+    // Retain exactly the image already admitted by the browser's pre/post
+    // credential and document checks. A protected/redacted observation has no
+    // pixel block. Source lookup and visible file selection remain the task's
+    // responsibility; a screen copy always stays distinguishable from a file.
+    if(!isDeepStrictEqual(await host.readActivePass(),pass))failBrowser();
+    const [{materializeLocalAttachment},files,common]=await Promise.all([
+      import('./trelio-local-attachments.mjs'),import('./trelio-workspace-files.mjs'),import('./trelio-workspace.mjs')]);
+    const bytes=download?await files.readAssistantDownloadBytes(visual):Buffer.from(visual.image.data,'base64');
+    try{
+      const config=host.configurationDirectory??common.resolveWorkspaceBridgeConfigDirectory();
+      const retained=await materializeLocalAttachment({root:path.join(config,'assistant-browser-downloads'),
+        assistantScope:assistantBrowserDownloadScope(identity,pass),bytes,signal,
+        originalName:download?path.basename(visual.filePath):'screen.png',sourceKind:download?'original':'screen_copy',
+        ...(retainFrame?{frameId:visual.frameId}:{})});
+      if(download){
+        const downloadReceipt={downloadId:retained.downloadId,sourceKind:'original',sizeBytes:retained.sizeBytes,
+          sha256:retained.sha256,mimeType:visual.mimeType,expiresAt:retained.expiresAt,sessionId:visual.sessionId,frameId:input.frameId};
+        return {content:[{type:'text',text:JSON.stringify(downloadReceipt)}],structuredContent:{downloadReceipt}};
+      }
+      // The confirmed frame already has an opaque UUID. Returning the regular
+      // image unchanged lets an older live Codex facade display exactly these
+      // saved pixels. Its frameId is the receipt for this screen copy.
+    }finally{bytes.fill(0);}
   }
   return viewed;
 };

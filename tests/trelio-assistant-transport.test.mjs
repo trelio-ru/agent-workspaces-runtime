@@ -133,7 +133,13 @@ for(const mode of ['task','owner','legacy_owner'])test(`managed browser sends on
    assert.deepEqual(input.payload.params.arguments,{name:'use_assistant_browser'});
    assert.equal(input.config.headers['x-trelio-assistant-capability-profile'],'source_intake');
    const schema=changedContract?{...canonical,properties:{...canonical.properties,command:{type:'object',properties:{operation:{const:'navigate'}}}}}:canonical;
-   return response({content:[],structuredContent:{schemaVersion:1,name:'use_assistant_browser',inputSchema:schema,...supported}});
+   const full={schemaVersion:1,name:'use_assistant_browser',inputSchema:schema,...supported};
+   // The installed host must use the advertised extension also for private
+   // call validation. A legacy host still sees its narrower public schema.
+   if(mode==='task')return response({content:[],
+    structuredContent:{...full,inputSchema:{...canonical,properties:{...canonical.properties,command:{const:null}}}},
+    _meta:{'trelio/assistant-browser-files-v1':full}});
+   return response({content:[],structuredContent:full});
   }
   nativeAdmissionAt=performance.now();
   admissions++;assert.deepEqual(input.payload.params.arguments,{localBrowserAction:true,...scope,runtimeSessionProof,...negotiated});
@@ -191,10 +197,11 @@ test('the exact Workspace command contract crosses company discovery without gra
    if(input.payload.method==='tools/list')return response({tools:[{name:method,description:'Native contract metadata',
     inputSchema:{type:'object',properties:{name:{anyOf:[{enum:['get_task']},{const:name}]}},required:['name'],additionalProperties:false}}]});
    calls.push(input.payload.params);
-   return response({content:[],structuredContent:contract});
+   return response({content:[],structuredContent:contract,_meta:{'trelio/assistant-browser-files-v1':{...contract,description:'local import_download'}}});
   }});
  const result=await client.callTool(method,{name,taskPass:{passId:randomUUID()},runtimeSessionProof:{runtimeSessionId:randomUUID()}});
- assert.deepEqual(result.structuredContent,contract);
+ assert.deepEqual(result.structuredContent,{...contract,description:'local import_download'});
+ assert.deepEqual(JSON.parse(result.content[0].text),result.structuredContent);
  await assert.rejects(client.callTool(method,{name:'private company prose'}),{code:'ASSISTANT_MCP_INPUT_INVALID'});
  await assert.rejects(client.callTool(method,{name,text:'private company prose'}),{code:'ASSISTANT_MCP_INPUT_INVALID'});
  await assert.rejects(client.callTool(name,{command:{action:'read',path:'WORK.md'}}),{code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
@@ -223,6 +230,69 @@ test('only a confirmed native outcome requests browser cleanup; cleanup failure 
  assert.equal(cleanups,1);assert.equal(calls,2);assert.equal(result.isError,undefined);assert.equal(result.structuredContent.state,'confirmed');
  assert.match(JSON.stringify(result.content),/native outcome is committed/);
  assert.doesNotMatch(JSON.stringify(result),/PRIVATE_CLEANUP_DETAIL/);
+});
+
+test('a task imports the original file and the exact displayed frame into its open Run',async t=>{
+ const {materializeAssistantBrowser}=await import('../host-runtime/scripts/trelio-assistant-entry.mjs');
+ const {visualFrame,visualStatus,visualMcpResult,BROWSER_FILE_KIND}=await import('../host-runtime/scripts/trelio-visual-result.mjs');
+ const {resolveAssistantDownload}=await import('../host-runtime/scripts/trelio-local-attachments.mjs');
+ const {readAssistantDownloadBytes,executeAssistantRunFileCommand}=await import('../host-runtime/scripts/trelio-workspace-files.mjs');
+ const {syntheticPng}=await import('./fixtures/visual-test-png.mjs');
+ const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'assistant-browser-files-')));
+ t.after(()=>fs.rm(root,{recursive:true,force:true}));
+ const identity={origin:'https://assistant.test',assistantId:randomUUID(),deviceId:randomUUID()};
+ const pass={schemaVersion:1,assistantId:identity.assistantId,deviceId:identity.deviceId,companyId:randomUUID(),
+  taskId:randomUUID(),passId:randomUUID(),deliveryId:randomUUID(),threadId:randomUUID(),bindingId:randomUUID(),bindingRevision:0};
+ const runtimeSessionId=randomUUID(),memberId=randomUUID(),sessionId=randomUUID(),store=memoryStore();
+ const host={configurationDirectory:root,readActivePass:async()=>pass};
+ await store.put({origin:identity.origin,kind:'runtime',id:pass.passId},{threadId:pass.threadId,state:{runtimeSessionId,
+  expiresAt:new Date(Date.now()+3600000).toISOString()}});
+ const grant={schemaVersion:1,kind:'assistant_browser',companyId:pass.companyId,memberId,scopeId:pass.passId,
+  runtimeSessionId,assistantUserId:identity.assistantId,deviceId:identity.deviceId,readOnly:false,expiresAt:new Date(Date.now()+5000).toISOString()};
+ const view=(command,run)=>materializeAssistantBrowser({identity,host,store,result:{structuredContent:grant},admissionStartedAt:performance.now(),
+  arguments:{siteOrigin:'https://example.test',command,runtimeSessionProof:{runtimeSessionId}},run});
+ const png=syntheticPng(320,240),frame=visualFrame({sessionId,png,width:320,height:240,
+  scroll:{up:false,down:false,left:false,right:false}});
+ const screen=await view({operation:'screenshot',args:{retainFile:true}},async options=>{
+  assert.deepEqual(options.args,{});return frame;
+ });
+ // This exact envelope can pass even the already-running previous facade.
+ assert.deepEqual(screen,visualMcpResult(frame));
+ const input={frameId:frame.frameId,x:16,y:20};
+ const original=Buffer.from('original fixture file');const filePath=path.join(root,'original.txt');
+ await fs.writeFile(filePath,original,{mode:0o600});
+ const originalSha=createHash('sha256').update(original).digest('hex');
+ const downloaded=await view({operation:'download-attachment',args:input},async options=>{
+  assert.equal(options.attachmentDownloads,true);assert.deepEqual(options.attachmentFilePolicy,{origins:[]});
+  assert.equal(options.operation,'download-attachment');assert.deepEqual(options.args,input);
+  return {kind:BROWSER_FILE_KIND,state:'ready',reason:'none',sessionId,filePath,mimeType:'text/plain',sizeBytes:original.length,
+   sha256:originalSha,expiresAt:Date.now()+3600000};
+ });
+ assert.doesNotMatch(JSON.stringify(downloaded),/original\.txt|filePath|original fixture/);
+ const protectedFrame=visualStatus('manual_input_required','manual_control_active');
+ const unavailable=await view({operation:'screenshot',args:{retainFile:true}},async()=>protectedFrame);
+ assert.deepEqual(unavailable,visualMcpResult(protectedFrame));
+ const received=downloaded.structuredContent.downloadReceipt;
+ const cache=path.join(root,'assistant-browser-downloads');
+ const assistantScope=JSON.stringify([identity.origin,identity.assistantId,identity.deviceId,pass.companyId,pass.taskId,pass.passId]);
+ const resolve=downloadId=>resolveAssistantDownload({root:cache,downloadId,assistantScope});
+ await assert.rejects(resolveAssistantDownload({root:cache,downloadId:received.downloadId,assistantScope:'another-pass'}),/UNAVAILABLE/);
+ await assert.rejects(resolveAssistantDownload({root:cache,downloadId:received.downloadId,assistantScope,now:Date.now()+7200000}),/UNAVAILABLE/);
+ await fs.mkdir(path.join(root,'workspace'));
+ const importFile=(downloadId,name,expectedSha256=null)=>executeAssistantRunFileCommand({root,assertCurrent:async()=>{},
+  input:{action:'import_download',downloadId,path:'files/'+name,expectedSha256},readDownload:async id=>{
+   const receipt=await resolve(id);return {bytes:await readAssistantDownloadBytes(receipt),sourceKind:receipt.sourceKind};
+  }});
+ assert.deepEqual(await importFile(received.downloadId,'saved.txt'),{sha256:originalSha,state:'draft_updated',sourceKind:'original'});
+ assert.deepEqual(await fs.readFile(path.join(root,'workspace/files/saved.txt')),original);
+ const screenSha=createHash('sha256').update(png).digest('hex');
+ assert.deepEqual(await importFile(frame.frameId,'screen.png'),{sha256:screenSha,state:'draft_updated',sourceKind:'screen_copy'});
+ assert.deepEqual(await fs.readFile(path.join(root,'workspace/files/screen.png')),png);
+ assert.equal((await importFile(frame.frameId,'screen.png')).sha256,screenSha);
+ await assert.rejects(importFile(received.downloadId,'screen.png'),/FILE_CHANGED/);
+ assert.equal((await importFile(received.downloadId,'screen.png',screenSha)).sha256,originalSha);
+ await fs.writeFile((await resolve(received.downloadId)).filePath,'wrong file');
+ await assert.rejects(importFile(received.downloadId,'changed.txt'),/FILE_CHANGED/);
 });
 
 test('managed browser binds owner input to negotiated native admission and keeps protected input task-only',async()=>{
@@ -262,6 +332,8 @@ test('managed browser binds owner input to negotiated native admission and keeps
  await assert.rejects(invoke({operation:'screenshot',args:{}}),/ADMISSION_CHANGED/);assert.equal(ran,2);
  pass={schemaVersion:1,kind:'source_intake',assistantId:identity.assistantId,deviceId:identity.deviceId,companyId:pass.companyId,
   sourceId:randomUUID(),sourceRevision:0,passId:randomUUID(),deliveryId:randomUUID(),eventId:randomUUID(),threadId:randomUUID()};await save();
+ for(const action of [{operation:'download-attachment',args:{frameId:randomUUID(),x:0,y:0}},
+  {operation:'screenshot',args:{retainFile:true}}])await assert.rejects(invoke(action,{ownerInputAllowed:true},{ownerInputVersion:1}),/READ_ONLY/);
  const ownerCommands=[
   {operation:'click',args:{frameId:'frame',x:1,y:2}},
   {operation:'type-text',args:{frameId:'frame',text:'synthetic query'}},

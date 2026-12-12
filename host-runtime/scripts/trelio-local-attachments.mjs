@@ -12,7 +12,8 @@ import {
 
 export const LOCAL_ATTACHMENT_MAX_BYTES = 24 * 1024 * 1024;
 export const LOCAL_ATTACHMENT_TTL_MS = 60 * 60 * 1000;
-const DOWNLOAD_DIRECTORY_PATTERN = /^download-[A-Za-z0-9]{6}$/u;
+const DOWNLOAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+const DOWNLOAD_DIRECTORY_PATTERN = /^download-(?:[A-Za-z0-9]{6}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u;
 
 /** Delete only expired snapshots owned by this primitive, never user files. */
 export const pruneLocalAttachmentDownloads = async (root, now = Date.now()) => {
@@ -22,7 +23,7 @@ export const pruneLocalAttachmentDownloads = async (root, now = Date.now()) => {
     const directory = path.join(root, entry.name);
     try {
       await ensurePrivateDirectory(directory);
-      const lease = await readPrivateJsonFile(path.join(directory, ".expires.json"), { maximumBytes: 512 });
+      const lease = await readPrivateJsonFile(path.join(directory, ".expires.json"), { maximumBytes: 2048 });
       if (lease.schemaVersion === 1 && Number.isSafeInteger(lease.expiresAtMs)
         && lease.expiresAtMs <= now) {
         await fs.rm(directory, { recursive: true, force: true });
@@ -41,7 +42,7 @@ export const pruneLocalAttachmentDownloads = async (root, now = Date.now()) => {
  * filesystem path; each request owns a new private directory and exclusive file.
  */
 export const materializeLocalAttachment = async ({
-  bytes, originalName, signal, root, now = Date.now(),
+  bytes, originalName, signal, root, now = Date.now(), assistantScope, sourceKind, frameId,
 }) => {
   if (!Buffer.isBuffer(bytes) || bytes.length > LOCAL_ATTACHMENT_MAX_BYTES) {
     throw new Error("LOCAL_ATTACHMENT_TOO_LARGE: Attachment exceeds the local file delivery limit.");
@@ -54,7 +55,13 @@ export const materializeLocalAttachment = async ({
   }
   await ensurePrivateDirectory(root);
   await pruneLocalAttachmentDownloads(root, now);
-  const directory = await fs.mkdtemp(path.join(root, "download-"));
+  // The assistant imports in a later signed process. Its opaque handle is
+  // resolved inside this same private cache and bound to the current pass in
+  // the existing expiry record. Human callers keep their existing local path.
+  const downloadId = assistantScope ? (frameId ?? crypto.randomUUID()) : null;
+  if (downloadId && !DOWNLOAD_ID.test(downloadId)) throw new Error("Invalid browser frame ID");
+  const directory = downloadId ? path.join(root, "download-" + downloadId) : await fs.mkdtemp(path.join(root, "download-"));
+  if (downloadId) await fs.mkdir(directory, { mode: 0o700 });
   let handle;
   try {
     await ensurePrivateDirectory(directory);
@@ -71,8 +78,10 @@ export const materializeLocalAttachment = async ({
     handle = null;
     signal?.throwIfAborted();
     const expiresAtMs = now + LOCAL_ATTACHMENT_TTL_MS;
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
     await writePrivateJsonFile(path.join(directory, ".expires.json"), {
       schemaVersion: 1, expiresAtMs,
+      ...(downloadId ? { assistantScope, sourceKind, extension, sizeBytes: bytes.length, sha256 } : {}),
     });
     signal?.throwIfAborted();
     // The timer does not keep an MCP host alive. After process exit, the next
@@ -83,7 +92,7 @@ export const materializeLocalAttachment = async ({
     timer.unref();
     return {
       localFilePath, expiresAt: new Date(expiresAtMs).toISOString(),
-      sizeBytes: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+      sizeBytes: bytes.length, sha256, ...(downloadId ? { downloadId } : {}),
     };
   } catch (error) {
     await handle?.close().catch(() => undefined);
@@ -108,3 +117,19 @@ export const buildLocalAttachmentFileResult = ({ result, opened, file }) => {
     content: [{ type: "text", text: "Attachment saved to an owner-private local file. Read its path, metadata and expiry from structuredContent." }],
   };
 };
+
+/** Resolve only a receipt minted from this task's admitted visual browser.
+ * A UUID from another assistant, task, pass or installation is not file
+ * authority. Neither the source filename nor an OS path comes from the model. */
+export async function resolveAssistantDownload({root, downloadId, assistantScope, now = Date.now()}) {
+  const absent = () => { throw Object.assign(new Error("ASSISTANT_BROWSER_DOWNLOAD_UNAVAILABLE"), {code:"ASSISTANT_BROWSER_DOWNLOAD_UNAVAILABLE"}); };
+  if (!DOWNLOAD_ID.test(downloadId)) absent();
+  const directory = path.join(root, "download-" + downloadId);
+  let receipt;
+  try {
+    receipt = await readPrivateJsonFile(path.join(directory, ".expires.json"), {maximumBytes:2048});
+  } catch (error) { if (error.code === "ENOENT") absent(); throw error; }
+  if (receipt.schemaVersion !== 1 || !(receipt.expiresAtMs > now) || receipt.assistantScope !== assistantScope
+    || !/^\.[a-z0-9]{1,12}$/iu.test(receipt.extension)) absent();
+  return {filePath:path.join(directory, "attachment" + receipt.extension), sha256:receipt.sha256, sizeBytes:receipt.sizeBytes,sourceKind:receipt.sourceKind};
+}

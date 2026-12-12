@@ -46,14 +46,19 @@ export const parseAssistantRunFileCommand = (input) => {
   // WORK file and expected hashes. No source coordinates come from the model.
   if (action === "carry_forward" && Object.keys(input).length === 1) return { action };
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > RUN_FILE_LIMIT) invalid();
-  const allowed = action === "list" ? ["action", "path", "offset"] : action === "read"
+  const importing = action === "import_download";
+  const allowed = importing ? ["action", "path", "expectedSha256", "downloadId"] : action === "list" ? ["action", "path", "offset"] : action === "read"
     ? ["action", "source", "path", "offset"] : action === "replace"
       ? ["action", "path", "expectedSha256", "text"] : [];
   if (!allowed.length || Object.keys(input).some(key => !allowed.includes(key))) invalid();
   if (source === "authority" ? action !== "read" || !RUN_AUTHORITY_FILES.has(relative)
     : source !== "workspace" || (action !== "list" || relative !== undefined) && !relativeRunPath(relative)) invalid();
-  if (action === "replace") {
+  if (action === "replace" || importing) {
     if (expectedSha256 !== null && (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(expectedSha256))) invalid();
+    if (importing) {
+      if (!UUID.test(input.downloadId ?? "")) invalid();
+      return { action, path: relative, expectedSha256, downloadId: input.downloadId };
+    }
     if (typeof text !== "string" || !text.isWellFormed() || text.includes("\0")
       || Buffer.byteLength(text) > RUN_FILE_WRITE_LIMIT) invalid();
     return { action, path: relative, expectedSha256, text };
@@ -84,11 +89,11 @@ const resolveRunFileParent = async (base, parts, create = false) => {
 };
 const sameEntry = (left, right) => left.dev === right.dev && left.ino === right.ino
   && left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
-const readRunText = async (target) => {
+const readRunBytes = async (target, maximum = RUN_FILE_LIMIT) => {
   const before = await fs.lstat(target, { bigint: true });
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n
     || !sameLocalPath(await fs.realpath(target), target)) fail("ASSISTANT_WORKSPACE_FILE_UNSAFE");
-  if (before.size > BigInt(RUN_FILE_LIMIT)) fail("ASSISTANT_WORKSPACE_FILE_LIMIT");
+  if (before.size > BigInt(maximum)) fail("ASSISTANT_WORKSPACE_FILE_LIMIT");
   const handle = await fs.open(target, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
     const opened = await handle.stat({ bigint: true });
@@ -103,16 +108,27 @@ const readRunText = async (target) => {
     if (read !== Number(opened.size) || !sameEntry(opened, await handle.stat({ bigint: true })))
       fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
     const source = bytes.subarray(0, read);
-    if (!isUtf8(source) || source.includes(0)) fail("ASSISTANT_WORKSPACE_FILE_NOT_TEXT");
-    return { text: source.toString("utf8"), sha256: createHash("sha256").update(source).digest("hex"), state: opened };
+    return { bytes: source, sha256: createHash("sha256").update(source).digest("hex"), state: opened };
   } finally { await handle.close(); }
+};
+/** Read only a path resolved by the host from a native file receipt. Check
+ * the actual bytes and file identity before archiving or handing them off. */
+export const readAssistantDownloadBytes = async ({filePath, sizeBytes, sha256}) => {
+  const file = await readRunBytes(filePath, LOCAL_ATTACHMENT_MAX_BYTES);
+  if (file.sha256 !== sha256 || file.bytes.length !== sizeBytes) fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
+  return file.bytes;
+};
+const readRunText = async target => {
+  const { bytes, sha256, state } = await readRunBytes(target);
+  if (!isUtf8(bytes) || bytes.includes(0)) fail("ASSISTANT_WORKSPACE_FILE_NOT_TEXT");
+  return { text: bytes.toString("utf8"), sha256, state };
 };
 const noSplitSurrogate = (text, at) => at <= 0 || at >= text.length || !(/[\uDC00-\uDFFF]/u.test(text[at]));
 
 /** Run under the existing finish lock and a fresh native lease check. The
  * bytes stay in the private workspace, and ordinary checkpoint/finish remains
  * the only way to persist them into the accepted history. */
-export const executeAssistantRunFileCommand = async ({ root, input, assertCurrent }) => {
+export const executeAssistantRunFileCommand = async ({ root, input, assertCurrent, readDownload }) => {
   const command = parseAssistantRunFileCommand(input);
   // The ordinary file tool has no retired-pass authority. Only its admitted
   // scheduled handler may translate this request into a regular CAS replace.
@@ -134,8 +150,9 @@ export const executeAssistantRunFileCommand = async ({ root, input, assertCurren
     const end = command.offset + 32;
     return { entries: items.slice(command.offset, end), nextOffset: end < items.length ? end : null };
   }
+  const importing = command.action === "import_download";
   const name = parts.pop();
-  const directory = await resolveRunFileParent(base, parts, command.action === "replace" && command.expectedSha256 === null);
+  const directory = await resolveRunFileParent(base, parts, (command.action === "replace" || importing) && command.expectedSha256 === null);
   const target = path.join(directory, name);
   if (command.action === "read") {
     const { text, sha256 } = await readRunText(target);
@@ -149,16 +166,25 @@ export const executeAssistantRunFileCommand = async ({ root, input, assertCurren
   // Stage beside the private metadata, outside Git's working tree. A killed
   // process cannot accidentally add an uncommitted temporary file to a Run.
   await assertRunFileDirectory(root);
+  // Imported bytes come only from the host-issued, same-pass receipt. Both
+  // text and binary changes use this Run's existing atomic publication step.
+  const download = importing ? await readDownload(command.downloadId) : null;
+  const body = importing ? download.bytes : command.text;
+  const sha256 = createHash("sha256").update(body).digest("hex");
+  const updated = { sha256, state: "draft_updated", ...(importing ? { sourceKind: download.sourceKind } : {}) };
   const temporary = path.join(root, `.trelio-edit-${randomUUID()}.tmp`);
   const handle = await fs.open(temporary, "wx", 0o600);
   try {
-    try { await handle.writeFile(command.text, "utf8"); await handle.sync(); }
+    try { await handle.writeFile(body); await handle.sync(); }
     finally { await handle.close(); }
     await assertCurrent();
     await resolveRunFileParent(base, parts);
     let previous = null;
-    try { previous = await readRunText(target); }
+    try { previous = importing ? await readRunBytes(target, LOCAL_ATTACHMENT_MAX_BYTES) : await readRunText(target); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
+    // A caller can recover a lost successful import by submitting the same
+    // immutable download and target; identical stored bytes need no rewrite.
+    if (importing && previous?.sha256 === sha256) return updated;
     if ((previous?.sha256 ?? null) !== command.expectedSha256) fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
     // Existing destinations use atomic replacement. Creation uses a hard
     // link to the closed temp file so it cannot clobber a newly created name.
@@ -169,7 +195,7 @@ export const executeAssistantRunFileCommand = async ({ root, input, assertCurren
       try { await fs.link(temporary, target); }
       catch (error) { if (error.code === "EEXIST") fail("ASSISTANT_WORKSPACE_FILE_CHANGED"); throw error; }
     }
-    return { sha256: createHash("sha256").update(command.text, "utf8").digest("hex"), state: "draft_updated" };
+    return updated;
   } finally { await fs.unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; }); }
 };
 
