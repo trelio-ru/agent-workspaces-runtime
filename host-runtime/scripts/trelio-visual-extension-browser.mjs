@@ -523,7 +523,7 @@ export class ExtensionVisualBrowser {
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     // The host may restore an assistant's private authentication snapshot
     // under a narrower navigation policy. The navigation guard remains active.
@@ -560,8 +560,13 @@ export class ExtensionVisualBrowser {
     // keeps production's flags, strict cleanup and original stop deadline.
     this.testNativeLogging = Boolean(testDiagnostics) && testNativeLogging;
     this.sessionId = crypto.randomUUID();
-    this.#deadline = setTimeout(() => { void this.close().catch(() => this.abort()); }, lease.deadlineAt - Date.now());
-    this.#deadline.unref();
+    // The detached worker arms its deadline before starting dependencies and
+    // releases its owner only after close() settles. It must own the entire
+    // expiry transition. Embedded engines without that supervisor own theirs.
+    if (!workerOwnsDeadline) {
+      this.#deadline = setTimeout(() => { void this.close().catch(() => this.abort()); }, lease.deadlineAt - Date.now());
+      this.#deadline.unref();
+    }
   }
   #status(reason = 'none') {
     if (this.#mailAttempt && !this.#terminal && !this.#closed) return validateVisualResult(this.#mailAttempt.publicStatus());
@@ -842,7 +847,12 @@ export class ExtensionVisualBrowser {
             this.testDiagnostics?.({ stage: 'window_event', event: value.event,
               count: value.count, stopping: value.stopping, inventoryReady: value.inventoryReady }); return;
           }
-          if (value.kind === 'windows_closed') { this.testDiagnostics?.({ stage: 'windows_closed' }); this.#windowsClosed = true; if (this.#manual && !this.#closed) void this.#finishManual().catch(() => {}); return; }
+          if (value.kind === 'windows_closed') {
+            this.testDiagnostics?.({ stage: 'windows_closed' });
+            this.#windowsClosed = true;
+            this.#finishClosedBrowser();
+            return;
+          }
           if (value.kind === 'audio_fixture_stage' && this.policy.fixtureOnly === true
             && ['arm_sent', 'main_received', 'main_play_changed', 'main_armed', 'source_wait_expired'].includes(value.stage)) {
             this.testDiagnostics?.({ stage: 'audio_player', phase: value.stage }); return;
@@ -1002,10 +1012,17 @@ export class ExtensionVisualBrowser {
           ...(['SIGKILL', 'SIGTERM', 'SIGTRAP', 'SIGABRT', 'SIGSEGV'].includes(signal) ? { signal } : {}) };
         this.#terminal = 'bootstrap_failed'; this.#state = 'error'; return;
       }
-      // A normal human window close may finish auth; a crash/kill must retain
-      // the previous durable snapshot and report loss instead of claiming save.
-      if (!this.#closed && this.#manual && code === 0 && !signal) void this.#finishManual().catch(() => {});
-      else if (!this.#closed && !this.#starting) { this.#terminal = 'browser_process_lost'; this.#state = 'error'; }
+      // An OS quit of an authenticated work browser flushes Chromium's native
+      // profile just like the end of a manual handoff. Discarding that flush
+      // restores an older login after sites rotate their session while in use.
+      // Host-initiated stop already owns its save. A failed handshake, lost
+      // protected transport, signal or nonzero exit cannot publish a profile.
+      if (this.#closed || this.#starting || this.#terminal) return;
+      if (code !== 0 || signal) {
+        this.#terminal = 'browser_process_lost'; this.#state = 'error';
+        return;
+      }
+      this.#finishClosedBrowser();
     });
     this.#startupStage = 'extension_connect';
     const until = Math.min(Date.now() + 25_000, this.lease.deadlineAt);
@@ -1243,7 +1260,7 @@ export class ExtensionVisualBrowser {
         // Navigation, ambiguous UI, errors and a visible challenge reset this
         // evidence. Saving/closing uses the existing one-shot manual finish.
         if (previous?.documentId === evidence.documentId && performance.now() - previous.at >= 1000) {
-          await this.#finishManual();
+          await this.#finishBrowser();
         }
       });
       this.#tail = task.catch(() => { this.#manualCompletionEvidence = undefined; });
@@ -1251,9 +1268,30 @@ export class ExtensionVisualBrowser {
     }, 1100);
     this.#manualCompletionTimer.unref();
   }
-  #finishManual() {
+  #finishClosedBrowser() {
+    // When the last owned window closes, macOS can keep the app alive.
+    // The existing stop path asks only that process to quit and waits for
+    // both exit and close before writing. A signal still rejects the save.
+    if (!this.#child || this.#closed || this.#starting || this.#terminal) return;
+    // Startup also owns temporary windows. Only a working browser that
+    // completed the extension handshake can contribute a native profile.
+    if (!this.#manual && (!this.#extensionReady || this.#startupStage)) return;
+    if (this.#manual) {
+      void this.#finishBrowser().catch(() => {});
+      return;
+    }
+    // A working command may still be unwinding its original response. Queue
+    // the flush behind it and ahead of subsequent work. The last-window and
+    // exit events belong to the same launch and can arrive separately: neither
+    // may finalize a replacement process or replay a command from this one.
+    const child = this.#child;
+    this.#tail = this.#tail.then(() => {
+      if (this.#child === child) return this.#finishBrowser();
+    }).catch(() => {});
+  }
+  #finishBrowser() {
     if (this.#finishing) return this.#finishing;
-    if (!this.#manual) return Promise.resolve(this.#status());
+    if (!this.#child || this.#terminal) return Promise.resolve(this.#status());
     this.#finishing = (async () => {
       this.#starting = true;
       try {
@@ -1481,7 +1519,7 @@ export class ExtensionVisualBrowser {
         }).finally(() => { this.#authenticationTask = undefined; });
         return this.#status();
       }
-      if (operation === 'ready') return this.#manual ? this.#finishManual() : this.#status();
+      if (operation === 'ready') return this.#manual ? this.#finishBrowser() : this.#status();
       if (operation === 'show-login') {
         // A protected auth failure can gate a headless browser without ever
         // opening a manual window. Re-show can only present a real handoff.
@@ -1679,8 +1717,8 @@ export class ExtensionVisualBrowser {
     });
   }
   close() {
-    // The engine deadline and control worker can both request closure. Both
-    // must observe the original save result rather than creating a second flush.
+    // Explicit close can overlap expiry or shutdown. Every caller must see
+    // the same completed save before it can release the profile owner.
     return this.#closePromise ??= this.#closeProfile();
   }
   async #closeProfile() {
@@ -1703,7 +1741,12 @@ export class ExtensionVisualBrowser {
       // Manual completion already tried to save this stopped profile. Retain
       // its original size refusal rather than attempting to publish it again.
       if (this.#terminal === 'profile_too_large') throw browserProfileTooLarge();
-      if (this.#terminal !== 'browser_process_lost') await this.#saveStopped();
+      // Only a confirmed native stop may advance the stored login. Preserve
+      // the previous durable profile on a crash and tell the closer why
+      // this launch's more recent state could not be committed.
+      if (this.#terminal === 'browser_process_lost') return visualStatus('error', this.#terminal);
+      await this.#saveStopped();
+      return visualStatus('closed');
     }
     finally {
       // Failure to flush/stop must not leave this session's browser running.

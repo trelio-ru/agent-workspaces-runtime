@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
-import { validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
+import { loadVisualDependencies, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { validateVisualStartupDiagnostic } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { ExtensionVisualBrowser, visualBrowserHeadless, visualExtensionManifest, visualNativeLogEvidence, visualNativeStartupEvidence, waitVisualBrowserStopped, spawnVisualBrowserProcess, visualNativePresentationSwitches } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { spawn } from 'node:child_process';
@@ -10,6 +10,8 @@ import fs from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
+import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
 
 test('owned headed Chromium uses a fresh screenshot surface and Windows separately keeps MV3 scheduled', () => {
   assert.deepEqual(visualNativePresentationSwitches('win32', false), [
@@ -319,4 +321,54 @@ test('lease expiry during native preparation prevents a late browser launch', { 
   assert.equal((await starting).reason, 'lease_expired');
   for (let i = 0; i < 10 && !closed; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(closed, true);
+});
+
+test('a concurrent close waits for the original stopped profile write', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-close-join-')));
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end('<!doctype html><title>Synthetic profile</title>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  const writing = Promise.withResolvers(), release = Promise.withResolvers();
+  let browser, first, writes = 0, closed = 0;
+  t.signal.addEventListener('abort', () => { release.resolve(); browser?.abort(); }, { once: true });
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    browser = new ExtensionVisualBrowser({
+      dependencies: await loadVisualDependencies({ install: false }),
+      store: { directory, async read() { return null; }, async write() {
+        writes++;
+        writing.resolve();
+        await release.promise;
+      }, close() { closed++; } },
+      origins: [origin], policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+      observationMode: 'text', presentation: 'hidden', lease: { deadlineAt: Date.now() + 90_000 },
+    });
+    const page = await browser.call('navigate', { url: origin });
+    assert.equal(page.state, 'ready', JSON.stringify({ reason: page.reason, diagnostic: page.diagnostic }));
+    first = browser.close();
+    // Both worker shutdown and the lease can request close. Stop exactly
+    // inside the original store write so a second caller returning early
+    // cannot mistake an in-memory close flag for a durable profile.
+    await Promise.race([writing.promise, first.then(() => assert.fail('closed before writing the profile'))]);
+    let secondFinished = false;
+    const second = browser.close().then(() => { secondFinished = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(secondFinished, false, 'the second close must wait before releasing the owner');
+    assert.equal(closed, 0);
+    release.resolve();
+    await Promise.all([first, second]);
+    assert.equal(writes, 1);
+    assert.equal(closed, 1);
+  } finally {
+    release.resolve();
+    try { await (first ?? browser?.close()); } finally {
+      await listener.stop();
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
 });

@@ -114,8 +114,10 @@ async function stop() {
   // Explicit close joins the original flush. Returning "closed" before this
   // promise settles would hide a size refusal and imply the login was saved.
   closeResult = (async () => {
-    try { await startup?.catch(() => {}); await engine?.close(); return visualStatus('closed'); }
-    catch (error) {
+    try {
+      await startup?.catch(() => {});
+      return (await engine?.close()) ?? visualStatus('closed');
+    } catch (error) {
       return visualStatus('error', error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large' : 'operation_failed');
     }
   })();
@@ -153,7 +155,10 @@ try {
   let keyReadReported = false;
   async function dispatch(operation, args, signal) {
     if (operation === 'close') return stop();
-    if (stopping) return visualStatus('closed');
+    // A concurrent poll sees the same commit (or refusal) as explicit close.
+    // Reporting "closed" here would let a caller start from the old revision
+    // while the only worker that holds the refreshed login is still saving.
+    if (stopping) return closeResult;
     if (operation === 'wait') {
       // Wait only for the current manual/preparation phase; never invent login
       // readiness from a closed window, and never extend the browser lease.
@@ -161,7 +166,7 @@ try {
       const until = Math.min(Date.now() + 30_000, owner.deadlineAt);
       let observation;
       do {
-        if (stopping) return visualStatus('closed');
+        if (stopping) return closeResult;
         observation = pendingKeyRead() || initialRead.observe('wait', current)
           || (engine && !startupFailed ? await engine.call('status') : current);
         // Surface a possible system dialog promptly. Subsequent waits block
@@ -214,7 +219,7 @@ try {
   const windowsLaunchRoot = process.platform === 'win32'
     ? windowsVisualLaunchRoot({ fixtureDirectory: fixtureOnly ? owner.directory : undefined })
     : undefined;
-  engine = new ExtensionVisualBrowser({ dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, linkedItemPolicy: owner.linkedItemPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, tablePaste: owner.tablePaste === true, captureCopyLink: owner.captureCopyLink === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
+  engine = new ExtensionVisualBrowser({ workerOwnsDeadline: true, dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, linkedItemPolicy: owner.linkedItemPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, tablePaste: owner.tablePaste === true, captureCopyLink: owner.captureCopyLink === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
   if (owner.assistantBrowserSecrets === true) engine.enableAssistantBrowserSecrets();
   current = await idle.run(owner.operation, owner.args, () => engine.call(owner.operation, owner.args));
   initialRead.finish(current);

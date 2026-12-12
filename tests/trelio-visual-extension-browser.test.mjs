@@ -1503,6 +1503,97 @@ test('closing a retired extension connection cannot fail the restored browser’
   }
 });
 
+test('a clean native quit of hidden Chromium preserves a rotated persistent login on the next launch', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-clean-quit-')));
+  const initial = randomUUID(), rotated = randomUUID();
+  let restoredInitial = false, restoredRotation = false, restoredLogout = false, crashPreservedLogout = false;
+  let snapshot, browser, controller;
+  const server = http.createServer((request, response) => {
+    // The local provider alone can observe its HttpOnly cookie. The fixture
+    // reports only whether the expected rotation reached the next process.
+    const cookie = request.headers.cookie;
+    if (['/login', '/rotate', '/crash'].includes(request.url)) {
+      if (request.url === '/rotate') restoredInitial = cookie === 'fixture=' + initial;
+      if (request.url === '/crash') restoredLogout = cookie === undefined;
+      const value = request.url === '/login' ? initial : rotated;
+      response.setHeader('Set-Cookie', 'fixture=' + value + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=1200');
+    }
+    if (request.url === '/logout') {
+      restoredRotation = cookie === 'fixture=' + rotated;
+      response.setHeader('Set-Cookie', 'fixture=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+    }
+    if (request.url === '/verify') crashPreservedLogout = cookie === undefined;
+    response.setHeader('Content-Type', 'text/html');
+    response.end('<!doctype html><title>Fixture</title><p>Local session</p>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const dependencies = await loadVisualDependencies({ install: false });
+    const store = { directory, async read() { return snapshot; }, async prepare() {},
+      async write(value) { snapshot = value; }, close() {} };
+    for (const route of ['/login', '/rotate', '/logout', '/crash', '/verify']) {
+      let nativeExit;
+      const lifecycle = [];
+      const exited = new Promise(resolve => { nativeExit = resolve; });
+      browser = new ExtensionVisualBrowser({ dependencies, store,
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin],
+        // The expiry must outlive this test. Otherwise its ordinary close could
+        // make an ignored final-window notification appear to have succeeded.
+        presentation: 'hidden', observationMode: 'text', lease: { deadlineAt: Date.now() + 210_000 },
+        testWindowController: value => { controller = value; },
+        testDiagnostics: event => {
+          if (event.stage === 'browser_exit') nativeExit(event);
+          if (['window_event', 'windows_closed', 'browser_exit', 'startup_handshake', 'close_browser', 'close_snapshot'].includes(event.stage)) {
+            lifecycle.push(event);
+          }
+        },
+      });
+      const frame = await browser.call('navigate', { url: origin + route });
+      assert.equal(frame.state, 'ready', JSON.stringify({ route, reason: frame.reason, diagnostic: frame.diagnostic, lifecycle }));
+      if (route === '/rotate' || route === '/logout') {
+        assert.ok(restoredInitial, 'the second Chromium process received the original login');
+        // Simulate the OS quit of the precise owned process on macOS and the
+        // user closing the final owned window on other platforms. The socket
+        // can disappear before the extension acknowledges window removal.
+        // Native exit and the restored provider session are the evidence.
+        if (process.platform === 'darwin') {
+          const script = 'ObjC.import("AppKit");function run(a){const app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0]));return app.isNil()?"absent":(app.terminate?"accepted":"refused")}';
+          const result = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(controller.processId())],
+            { encoding: 'utf8', timeout: 5000 });
+          assert.equal(result.trim(), 'accepted');
+        } else {
+          await controller.close().catch(error => { if (error.code !== 'operation_failed') throw error; });
+        }
+        const stopped = await exited;
+        assert.equal(stopped.exitCode, 0);
+        assert.equal(stopped.signal, null);
+      } else if (route === '/crash') {
+        // A killed browser has no confirmed stopped-profile flush. It must
+        // leave the preceding deliberate logout intact even after a new Set-Cookie.
+        controller.crash();
+        const stopped = await exited;
+        assert.ok(stopped.signal === 'SIGKILL' || stopped.exitCode !== 0, 'the interrupted native process did not exit cleanly');
+      }
+      const close = await browser.close();
+      assert.equal(close.state, route === '/crash' ? 'error' : 'closed');
+      assert.equal(close.reason, route === '/crash' ? 'browser_process_lost' : 'none');
+      browser = undefined;
+    }
+    assert.ok(restoredRotation, 'the third Chromium process received the rotated login');
+    assert.ok(restoredLogout, 'the fourth Chromium process received the deliberate logout');
+    assert.ok(crashPreservedLogout, 'the interrupted browser did not replace the preceding durable logout');
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('manual window close and ready save once before unlocking images; crash preserves the previous snapshot', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-extension-manual-')));
