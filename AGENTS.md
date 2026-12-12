@@ -52,6 +52,7 @@ publication tooling также остаются вне этого публичн
   [Contract](docs/assistant-scheduler.md#automatic-codex-desktop-updates-windows).
 - Encrypted local skill discovery preserves per-name results from the shared
   matcher under the [skill-awareness contract](docs/agent-workspace-runtime.md#skill-awareness).
+- Для ID файла из поиска сверяй границы пути и URI по [контракту чтения файла](docs/agent-workspace-runtime.md#поиск-и-отдельный-файл).
 - The generated MCP projection compacts a nested Run overview on every
   `get_workspace` file page. Audit continuation and accepted-file continuation
   remain independent.

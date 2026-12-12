@@ -6957,7 +6957,9 @@ const CONTEXT_LIST_TOOLS = new Map([
   ["list_registries", "registry"], ["list_regular_work", "regular_work"],
 ]);
 const parseContextFetchLocator = rawId => {
-  if (typeof rawId !== "string") return null;
+  // У файлов свой декодер с лимитом URI-кодированного пути. Этот маршрут
+  // подбирает только структурированные документы, поэтому путь ему не нужен.
+  if (typeof rawId !== "string" || rawId.trimStart().startsWith("workspace-file:")) return null;
   const id = normalizeBoundedString(rawId, "resultId", 4096);
   const parts = id.split(":").map(decodeMirrorDocumentIdPart);
   if (parts[0] === "context" && parts.length === 3 && [...CONTEXT_DOCUMENT_TOOLS.values()].includes(parts[1]))
@@ -7520,6 +7522,8 @@ const fetchMirrorUrl = (mirror, locator, knownInstructionLayerKeys = []) => {
 };
 
 export const fetchMirrorResult = (mirror, rawResultId, knownInstructionLayerKeys = []) => {
+  const fileLocator = workspaceFileLocatorFromResultId(typeof rawResultId === "string" ? rawResultId.trim() : rawResultId);
+  if (fileLocator) return getWorkspaceFileFromMirror(mirror, fileLocator);
   const resultId = normalizeBoundedString(rawResultId, "resultId", 4_096);
   if (resultId.startsWith("context:")) {
     const contextDocument = (mirror.contextDocuments ?? []).find((document) => (
@@ -7602,9 +7606,6 @@ export const fetchMirrorResult = (mirror, rawResultId, knownInstructionLayerKeys
       (document) => document.id === meetingId,
       knownInstructionLayerKeys,
     );
-  }
-  if (resultId.startsWith("workspace-file:")) {
-    return getWorkspaceFileFromMirror(mirror, workspaceFileLocatorFromResultId(resultId));
   }
   if (resultId.startsWith("workspace:")) {
     const workspaceId = normalizeUuid(
@@ -9192,7 +9193,8 @@ export const usesFreshExactTaskRead = (nativeTool, input) => {
  * Historical project aliases still require discovery, never a guessed UUID.
  */
 export const exactCompanyFetchLocator = (rawId) => {
-  if(typeof rawId!=="string")return null;
+  // Точный файл разрешается отдельным обработчиком по UUID, head и пути.
+  if (typeof rawId !== "string" || rawId.trimStart().startsWith("workspace-file:")) return null;
   rawId=normalizeBoundedString(rawId,"resultId",4096);
   let task=null;
   if(rawId.startsWith("task:")){

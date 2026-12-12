@@ -3802,7 +3802,9 @@ read остаётся доступен после исчерпания двух 
 порциями до 100 записей и 64 КиБ. `filesPage.nextArguments` передаётся в
 следующий вызов с тем же `workspaceId` как `filesPage`. Изменение accepted
 head отклоняет эту страницу, а metadata ACL проверяется на каждом вызове.
-Для `fetch` и exact file read сохраняется доставка прежнего содержимого.
+В идентификаторе `workspace-file:` путь передаётся через `encodeURIComponent`.
+Лимит 2048 применяется к декодированному пути. Выбор из результатов поиска и
+`fetch` принимают полный идентификатор с UUID, Git head и закодированным путём.
 Backend exact GET `/company-context/:companySlug/workspaces/:workspaceId`
 проверяет paired read bridge/source OAuth scopes, company MCP policy и canonical
 relation-union ACL, возвращая один read-only MVCC snapshot: видимые metadata/

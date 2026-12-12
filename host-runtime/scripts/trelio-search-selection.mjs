@@ -52,17 +52,26 @@ export const createLocalSearchSelections = ({ now = Date.now, maximumEntries = 2
 
 export const localSearchSelections = createLocalSearchSelections();
 
+// Один UTF-16 code unit в пути занимает до трёх UTF-8 bytes или девяти
+// символов в encodeURIComponent. Поиск передаёт ещё префикс, UUID и Git head.
+export const WORKSPACE_FILE_PATH_LIMIT = 2048;
+export const WORKSPACE_FILE_RESULT_ID_LIMIT = "workspace-file:::".length + 36 + 64 + 9 * WORKSPACE_FILE_PATH_LIMIT;
 export const selectedSearchLocator = (result, nativeTool) => {
   if (!record(result)) return null;
   if (nativeTool === "fetch") {
     // Secrets have a separate exact read/ACL contract. Do not manufacture fetch
     // continuations for their metadata merely because the result has an id.
     if (["agent-secret", "agent_secret", "secret"].includes(result.type)) return null;
-    return typeof result.id === "string" && result.id.length <= 8192 ? { id: result.id } : null;
+    if (typeof result.id !== "string") return null;
+    const maximum = result.id.startsWith("workspace-file:") ? WORKSPACE_FILE_RESULT_ID_LIMIT : 8192;
+    return result.id.length <= maximum ? { id: result.id } : null;
   }
-  const { workspaceId, workspaceHead, filePath } = result;
+  // Local search publishes path; callers that already supply the exact native
+  // file locator use filePath. The read still checks the same immutable head.
+  const { workspaceId, workspaceHead } = result;
+  const filePath = result.filePath ?? result.path;
   return typeof workspaceId === "string" && /^[0-9a-f-]{36}$/iu.test(workspaceId)
     && typeof workspaceHead === "string" && /^[0-9a-f]{40,64}$/u.test(workspaceHead)
-    && typeof filePath === "string" && filePath.length > 0 && filePath.length <= 2048
+    && typeof filePath === "string" && filePath.length > 0 && filePath.length <= WORKSPACE_FILE_PATH_LIMIT
     ? { workspaceId, workspaceHead, filePath } : null;
 };

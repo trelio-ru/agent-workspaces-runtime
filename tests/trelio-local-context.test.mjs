@@ -1,6 +1,6 @@
 import { MCP_TASK_READ_MAX_RESULT_BYTES, measureMcpTaskReadResultBytes, fitsMcpTaskReadResult, buildLocalTaskReadToolResult } from "../host-runtime/scripts/trelio-task-read-budget.mjs";
 import assert from "node:assert/strict";
-import { handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { attachLocalContextNextCall, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import crypto from "node:crypto";
 import { execFile, fork } from "node:child_process";
 import fs from "node:fs/promises";
@@ -3930,6 +3930,36 @@ test("native workspace reads preserve project links and unambiguous result ids",
     fetchMirrorResult(mirror, fileSearch.results[0].id).file.path,
     "notes/decision.md",
   );
+});
+
+test("a long encoded file id from local search keeps its selection and exact file read", async () => {
+  // Each test directory fits a normal filesystem segment. URI encoding grows
+  // the search id past the former limits for both fetch and selection refs.
+  const filePath = [...Array(12).fill("Отдел".repeat(24)), "план.md"].join("/");
+  const fixture = structuredClone(mirror);
+  fixture.workspaces[0].documents[0].path = filePath;
+  for (const nativeTool of ["search", "search_agent_workspace_files"]) {
+    const results = handleNativeLocalContextRead(fixture, nativeTool, { queries: ["fencing token"] });
+    const search = attachLocalContextNextCall(results, { operation: "native_read", nativeTool, companySlug: "acme" });
+    const selected = search.results.find(result => result.path === filePath);
+    assert.ok(selected.id.length > 8192);
+    assert.ok(selected.selectionRef);
+    if (nativeTool === "search") {
+      assert.equal(exactContextDocumentReadLocator("fetch", { id: selected.id }), null);
+      assert.equal(exactCompanyFetchLocator(selected.id), null);
+    }
+    const next = structuredClone(search.nextCall.arguments);
+    next.parameters.selectedResultRef = selected.selectionRef;
+    let file;
+    await handleToolCall("https://trelio.ru", search.nextCall.tool, next, {
+      localContextOperation: async (_origin, request) => {
+        file = handleNativeLocalContextRead(fixture, request.nativeTool, request.arguments);
+        return file;
+      },
+    });
+    assert.equal(file.file.path, filePath);
+    assert.equal(file.materialize.arguments.parameters.workspaceHead, fixture.workspaces[0].acceptedHead);
+  }
 });
 
 test("native fetch ids and pre-encryption URLs resolve through the canonical local mirror", () => {

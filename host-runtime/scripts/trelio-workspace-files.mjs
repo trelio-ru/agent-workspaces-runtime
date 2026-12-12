@@ -7,6 +7,7 @@ import { isUtf8 } from "node:buffer";
 import { constants as fsConstants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { sameLocalPath } from "./trelio-local-path.mjs";
+import { WORKSPACE_FILE_PATH_LIMIT, WORKSPACE_FILE_RESULT_ID_LIMIT } from "./trelio-search-selection.mjs";
 import {
   request, requireToken, ensureBridgeCompatibility, ensureCompanyEncryptionContext,
   readJsonResponse, currentWorkspaceExecutionProfile, resolveCompanyContextMirrorDirectory,
@@ -222,7 +223,7 @@ export const readAssistantWorkfileRevision = async ({ workspaceDirectory, revisi
 
 export const validateWorkspaceFileLocator = ({ workspaceId, workspaceHead, filePath }) => {
   if (!UUID.test(String(workspaceId)) || !HEAD.test(String(workspaceHead))
-    || typeof filePath !== "string" || !filePath || filePath.length > 2048
+    || typeof filePath !== "string" || !filePath || filePath.length > WORKSPACE_FILE_PATH_LIMIT
     || filePath.startsWith("/") || /[\\\x00-\x1f]/u.test(filePath)
     || filePath.split("/").some((part) => !part || part === "." || part === "..")) {
     fail("WORKSPACE_FILE_INVALID_LOCATOR");
@@ -237,7 +238,7 @@ export const validateWorkspaceFileLocator = ({ workspaceId, workspaceHead, fileP
  * neither choose a URL/local destination nor turn a stale head into a new one. */
 export const workspaceFileLocatorFromResultId = (resultId) => {
   if (typeof resultId !== "string" || !resultId.startsWith("workspace-file:")) return null;
-  if (resultId.length > 4096) fail("WORKSPACE_FILE_INVALID_LOCATOR");
+  if (resultId.length > WORKSPACE_FILE_RESULT_ID_LIMIT) fail("WORKSPACE_FILE_INVALID_LOCATOR");
   const parts = resultId.slice("workspace-file:".length).split(":");
   if (parts.length !== 3) fail("WORKSPACE_FILE_INVALID_LOCATOR");
   let decoded;
