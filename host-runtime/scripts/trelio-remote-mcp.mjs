@@ -455,7 +455,7 @@ export const AGENT_SKILL_ROUTING_INSTRUCTIONS = [
   "Unreadable/snippet-only web result: open same public URL via use_trelio_browser if available and skill routing permits.",
   CAPTCHA_CONTINUATION_INSTRUCTIONS,
   "Explicit development/debug/audit/release in the named canonical repo permits maintainer tools and bounded read-only probes. Checkout alone is insufficient. Preserve scope/ACL, protected secret delivery, no logging, output bounds and external mutation authority. Ordinary company work uses the catalog. See the selected skill and external-services.md.",
-  AGENT_REPLY_LANGUAGE_RULE + " Explain blockers/next steps. Preserve quotes/links, commands, fields, tools and error codes. Label translations.",
+  AGENT_REPLY_LANGUAGE_RULE + " State blockers and next steps. Preserve quotes/links, commands, fields, tools and error codes. Label translations.",
 ].join("\n\n");
 
 const CODEX_LEGACY_MCP_RESTART_INSTRUCTION = "Runtime автоматически удалил legacy MCP server trelio-mcp из пользовательского config.toml Codex. Полностью перезапусти Codex/ChatGPT до следующего защищённого чтения. До перезапуска не вызывай уже загруженные mcp__trelio_mcp__*; используй только штатные mcp__trelio__* и mcp__trelio_remote_skills__* после restart.";
