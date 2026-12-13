@@ -1127,21 +1127,31 @@ export class ExtensionVisualBrowser {
     clearInterval(this.#heartbeat); clearInterval(this.#manualCompletionTimer);
     this.#manualCompletionEvidence = undefined;
     const child = this.#child; if (!child) return;
-    if (this.#socket && this.#extensionReady && !this.#terminal && !this.#windowsClosed && child.exitCode === null) {
+    const authSocket = this.#socket;
+    let awaitingNativeExit = false;
+    if (authSocket && this.#extensionReady && !this.#terminal && !this.#windowsClosed && child.exitCode === null) {
       try {
         const auth = await this.#send('snapshot-session-auth');
         if (auth.state !== 'saved_unverified') throw fault('storage_unavailable');
         this.#sessionCookies = this.#cookies.validate(auth.cookies);
       } catch (error) {
-        // A human close may end the socket before this cleanup read. Its
-        // already-streamed, frozen jar is authoritative; a crash is not.
-        if (!this.#windowsClosed && child.exitCode !== 0) throw error;
+        // Native Quit can close the extension socket before either the last
+        // window event or Node's child exit. A null exitCode at that point
+        // is undecided. Let the original stop deadline settle that exact
+        // process instead of aborting it mid-flush. An explicit refusal,
+        // invalid cookie state or timeout on a live socket still fails.
+        if (error.code !== 'operation_failed' || authSocket.readyState === 1) throw error;
+        awaitingNativeExit = !this.#windowsClosed;
       }
     }
-    if (!this.#windowsClosed) await this.#send('close-windows').catch(() => {});
+    // A disconnected worker alone cannot authorize saving stale auth. In
+    // that case require independent clean exit, without making it happen
+    // ourselves through a reconnected socket or AppKit. A confirmed last
+    // window still follows the ordinary macOS quit path below.
+    if (!awaitingNativeExit && !this.#windowsClosed) await this.#send('close-windows').catch(() => {});
     // On macOS closing the last window may leave the ordinary app alive. Ask
     // this exact launched PID to quit through AppKit, without activation.
-    if (process.platform === 'darwin' && child.exitCode === null && child.signalCode === null) {
+    if (!awaitingNativeExit && process.platform === 'darwin' && child.exitCode === null && child.signalCode === null) {
       const script = 'ObjC.import("AppKit"); function run(a) { const app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0])); return app.isNil() ? "not_found" : (app.terminate ? "accepted" : "refused"); }';
       // Closed fixture-only evidence distinguishes an absent LaunchServices
       // entry from an accepted quit which did not exit. No PID/path, stdout,

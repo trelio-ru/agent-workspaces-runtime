@@ -1503,6 +1503,96 @@ test('closing a retired extension connection cannot fail the restored browser’
   }
 });
 
+// Ask only the native process launched by this fixture to quit. Acceptance
+// does not prove exit; both tests verify the resulting stopped profile.
+function requestMacFixtureQuit(controller) {
+  const script = 'ObjC.import("AppKit");function run(a){const app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0]));return app.isNil()?"absent":(app.terminate?"accepted":"refused")}';
+  const result = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(controller.processId())],
+    { encoding: 'utf8', timeout: 5000 });
+  assert.equal(result.trim(), 'accepted');
+}
+
+test('macOS quit while the final auth read loses its socket waits for native exit before committing the login', {
+  skip: process.platform !== 'darwin' || process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const dependencies = await loadVisualDependencies({ install: false });
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-auth-quit-')));
+  const login = randomUUID(), rotation = randomUUID();
+  let browser, controller, snapshot, interrupt, writes = 0, drops = 0;
+  const received = [];
+  const server = http.createServer((request, response) => {
+    // Exercise both the native persistent database and the streamed session
+    // jar. Only the synthetic site compares the HttpOnly values, irrespective
+    // of which cookie Chromium restores first.
+    const matchesLogin = value => {
+      const cookies = request.headers.cookie?.split('; ') ?? [];
+      return cookies.includes('fixture=' + value) && cookies.includes('session=' + value);
+    };
+    if (['/login', '/rotate', '/logout', '/crash'].includes(request.url)) {
+      const value = request.url === '/login' ? login : rotation;
+      const cookie = value + '; Path=/; HttpOnly; SameSite=Strict';
+      const logout = request.url === '/logout';
+      response.setHeader('Set-Cookie', [
+        'fixture=' + cookie + (logout ? '; Max-Age=0' : '; Max-Age=1200'),
+        'session=' + cookie + (logout ? '; Max-Age=0' : ''),
+      ]);
+    }
+    if (request.url === '/rotate') received.push(matchesLogin(login));
+    if (request.url === '/logout') received.push(matchesLogin(rotation));
+    if (request.url === '/crash' || request.url === '/verify') {
+      received.push(request.headers.cookie === undefined);
+    }
+    response.setHeader('Content-Type', 'text/html');
+    response.end('<!doctype html><title>Session fixture</title><p>Ready</p>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  class ClosingSocketServer extends dependencies.WebSocketServer {
+    handleUpgrade(request, socket, head, callback) {
+      super.handleUpgrade(request, socket, head, ws => {
+        const send = ws.send;
+        ws.send = function (data, ...args) {
+          if (!interrupt || JSON.parse(data).operation !== 'snapshot-session-auth') return send.call(this, data, ...args);
+          // Force the observed order on a real browser: the pending read
+          // rejects before Node observes exit. Do not rely on a sleep or on
+          // Chromium delivering a final window event during OS shutdown.
+          const stop = interrupt;
+          interrupt = undefined;
+          drops++;
+          ws.once('close', stop);
+          ws.terminate();
+        };
+        callback(ws);
+      });
+    }
+  }
+  const store = { directory, async read() { return snapshot; }, async prepare() {},
+    async write(value) { snapshot = value; writes++; }, close() {} };
+  t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    for (const route of ['/login', '/rotate', '/logout', '/crash', '/verify']) {
+      browser = new ExtensionVisualBrowser({ dependencies: { ...dependencies, WebSocketServer: ClosingSocketServer },
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], store,
+        presentation: 'hidden', observationMode: 'text', lease: { deadlineAt: Date.now() + 90_000 },
+        testWindowController: value => { controller = value; } });
+      assert.equal((await browser.call('navigate', { url: origin + route })).state, 'ready');
+      if (route === '/rotate' || route === '/logout') interrupt = () => requestMacFixtureQuit(controller);
+      if (route === '/crash') interrupt = () => controller.crash();
+      const close = await browser.close();
+      assert.equal(close.reason, route === '/crash' ? 'browser_process_lost' : 'none');
+      assert.equal(writes, { '/login': 1, '/rotate': 2, '/logout': 3, '/crash': 3, '/verify': 4 }[route]);
+      browser = undefined;
+    }
+    assert.equal(drops, 3);
+    assert.deepEqual(received, [true, true, true, true]);
+  } finally {
+    browser?.abort();
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('a clean native quit of hidden Chromium preserves a rotated persistent login on the next launch', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000,
 }, async t => {
@@ -1562,10 +1652,7 @@ test('a clean native quit of hidden Chromium preserves a rotated persistent logi
         // can disappear before the extension acknowledges window removal.
         // Native exit and the restored provider session are the evidence.
         if (process.platform === 'darwin') {
-          const script = 'ObjC.import("AppKit");function run(a){const app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0]));return app.isNil()?"absent":(app.terminate?"accepted":"refused")}';
-          const result = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(controller.processId())],
-            { encoding: 'utf8', timeout: 5000 });
-          assert.equal(result.trim(), 'accepted');
+          requestMacFixtureQuit(controller);
         } else {
           await controller.close().catch(error => { if (error.code !== 'operation_failed') throw error; });
         }

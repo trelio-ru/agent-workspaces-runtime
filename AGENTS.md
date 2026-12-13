@@ -1268,6 +1268,9 @@ publication tooling также остаются вне этого публичн
   deliberate stop and an already queued reconnect never revive that transport.
   A live connection can retain windowless Chromium. Keep actual native exit/close
   before snapshot, the original deadline, explicit logout and no-replay fences.
+  If Quit drops the socket during the final auth read, await that child's exit
+  and close in the existing stop budget. Keep [rotation, logout and crash
+  coverage](docs/visual-browser.md#visual-auth-shutdown) for this ordering.
   Legacy snapshots сохраняют native cookies, explicit empty overlay удаляет stale
   session rows. NetworkDataMigrated сохраняется вместе с native Cookie DB.
   Restore проверяет Base64 линейно до записи файлов: крупный IndexedDB entry
