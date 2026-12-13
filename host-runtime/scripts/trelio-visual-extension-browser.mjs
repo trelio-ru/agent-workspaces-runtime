@@ -512,7 +512,7 @@ export class ExtensionVisualBrowser {
   #manualWindowPresentation;
   #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting;
   #launchAbort = new AbortController(); #extensionReady = false;
-  #cookies; #sessionCookies = []; #authHandshake = false; #authSnapshotReady = false;
+  #cookies; #sessionCookies = []; #authHandshake = false; #authSnapshotSource;
   #replaceSessionCookies = false;
   #windowsClosed = false;
   #credentialSetup; #setupReason;
@@ -742,7 +742,7 @@ export class ExtensionVisualBrowser {
     this.#publicSearchFailureSeen = false;
     this.#manualSearchParameter = manual ? this.#publicSearchParameter(url) : undefined;
     this.#headless = visualBrowserHeadless(this.presentation, manual) || this.testHeadless;
-    this.#state = 'preparing'; this.#manual = manual; this.#extensionReady = false; this.#authHandshake = false; this.#authSnapshotReady = false; this.#windowsClosed = false;
+    this.#state = 'preparing'; this.#manual = manual; this.#extensionReady = false; this.#authHandshake = false; this.#authSnapshotSource = undefined; this.#windowsClosed = false;
     // Reject a profile path we cannot support before reading the saved login,
     // and before touching Chromium's dependency, process or extension state.
     this.#startupStage = 'profile_prepare';
@@ -811,7 +811,7 @@ export class ExtensionVisualBrowser {
           }
           if (value.kind === 'session_auth') {
             startupTrace?.mark('auth_received');
-            try { this.#sessionCookies = this.#cookies.validate(value.cookies); this.#authSnapshotReady = true; }
+            try { this.#sessionCookies = this.#cookies.validate(value.cookies); this.#authSnapshotSource = ws; }
             catch {
               this.#startupDiagnostic ||= visualStartupDiagnostic('extension_auth', 'storage_corrupt');
               this.#terminal = 'storage_unavailable'; this.#state = 'error';
@@ -824,7 +824,7 @@ export class ExtensionVisualBrowser {
           }
           if (value.kind === 'hello' && value.version === 1) {
             startupTrace?.mark('hello');
-            if (this.#authSnapshotReady) this.#extensionReady = true;
+            if (this.#authSnapshotSource === ws) this.#extensionReady = true;
             else {
               this.#startupDiagnostic ||= visualStartupDiagnostic('extension_auth', 'extension_bootstrap_failed');
               this.#terminal = 'bootstrap_failed';
@@ -1128,8 +1128,8 @@ export class ExtensionVisualBrowser {
     this.#manualCompletionEvidence = undefined;
     const child = this.#child; if (!child) return;
     const authSocket = this.#socket;
-    let awaitingNativeExit = false;
-    if (authSocket && this.#extensionReady && !this.#terminal && !this.#windowsClosed && child.exitCode === null) {
+    let stopDeadline;
+    if (this.#extensionReady && !this.#terminal && !this.#windowsClosed && child.exitCode === null) {
       try {
         const auth = await this.#send('snapshot-session-auth');
         if (auth.state !== 'saved_unverified') throw fault('storage_unavailable');
@@ -1140,18 +1140,27 @@ export class ExtensionVisualBrowser {
         // is undecided. Let the original stop deadline settle that exact
         // process instead of aborting it mid-flush. An explicit refusal,
         // invalid cookie state or timeout on a live socket still fails.
-        if (error.code !== 'operation_failed' || authSocket.readyState === 1) throw error;
-        awaitingNativeExit = !this.#windowsClosed;
+        if (error.code !== 'operation_failed' || authSocket?.readyState === 1) throw error;
+        // The connection can also disappear BEFORE this read, while the
+        // site is still rotating its login. Quitting via AppKit immediately
+        // would pair the new native database with a stale session overlay.
+        // The same worker republishes its live jar on reconnect. Wait for
+        // that validated frame or independent exit, sharing the native stop
+        // budget. The interrupted request itself is never sent again.
+        stopDeadline = Date.now() + 10_000;
+        while (!this.#windowsClosed && !this.#terminal && child.exitCode === null && child.signalCode === null
+          && !(this.#socket?.readyState === 1 && this.#authSnapshotSource === this.#socket)) {
+          const remaining = stopDeadline - Date.now();
+          if (remaining <= 0) throw fault('operation_failed');
+          await sleep(Math.min(100, remaining));
+        }
       }
     }
-    // A disconnected worker alone cannot authorize saving stale auth. In
-    // that case require independent clean exit, without making it happen
-    // ourselves through a reconnected socket or AppKit. A confirmed last
-    // window still follows the ordinary macOS quit path below.
-    if (!awaitingNativeExit && !this.#windowsClosed) await this.#send('close-windows').catch(() => {});
+    if (!this.#windowsClosed && child.exitCode === null && child.signalCode === null)
+      await this.#send('close-windows').catch(() => {});
     // On macOS closing the last window may leave the ordinary app alive. Ask
     // this exact launched PID to quit through AppKit, without activation.
-    if (!awaitingNativeExit && process.platform === 'darwin' && child.exitCode === null && child.signalCode === null) {
+    if (process.platform === 'darwin' && child.exitCode === null && child.signalCode === null) {
       const script = 'ObjC.import("AppKit"); function run(a) { const app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0])); return app.isNil() ? "not_found" : (app.terminate ? "accepted" : "refused"); }';
       // Closed fixture-only evidence distinguishes an absent LaunchServices
       // entry from an accepted quit which did not exit. No PID/path, stdout,
@@ -1165,7 +1174,7 @@ export class ExtensionVisualBrowser {
       } catch {}
       this.testDiagnostics?.({ stage: 'browser_quit', state: quitState });
     }
-    const until = Date.now() + 10_000;
+    const until = stopDeadline ?? Date.now() + 10_000;
     try { await waitVisualBrowserStopped(child, () => this.#childClosed, until); }
     catch (error) {
       this.testDiagnostics?.({ stage: 'browser_stop_timeout' });
@@ -1183,7 +1192,7 @@ export class ExtensionVisualBrowser {
     // A failed bootstrap, rejected auth state or crash cannot overwrite the
     // last durable session with an incomplete/guest replacement.
     if (this.#terminal) throw fault(this.#terminal);
-    if (!this.#authSnapshotReady) throw fault('storage_unavailable');
+    if (!this.#authSnapshotSource) throw fault('storage_unavailable');
     let phase = 'snapshot';
     try {
       const snapshot = await snapshotVisualProfile(this.#profile);

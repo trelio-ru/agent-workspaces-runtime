@@ -230,7 +230,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     allowDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html', tabId),
     detach: () => detached({ tabId: 1 }),
     addWindow:id=>windowCreated({id,type:'normal'}), removeWindow:id=>windowRemoved(id),
-    disconnect:()=>socket.close(), connections:()=>connections,
+    disconnect:()=>socket.close(), connections:()=>connections, openTransport:()=>socket.onopen(),
     counts: () => ({ clicks, keys, keyUps, reads }),
     set type(value) { nextType = value; }, set failAnswer(value) { answerFails = value; }, set chain(value) { nextDialog = value; },
     humanClose() { nativeEvent({ tabId: 1 }, 'Page.javascriptDialogClosed', {}); release?.({}); },
@@ -2538,6 +2538,13 @@ test('ordinary transport reconnect stays available, but its queued timer cannot 
   const ordinary=await dialogWorker();ordinary.disconnect();
   await new Promise(resolve=>setTimeout(resolve,20));
   assert.equal(ordinary.connections(),2,'normal network reconnection is unchanged');
+  // A reconnect must also publish an empty jar. Otherwise the host could
+  // carry a signed-out session's previous login into the next process.
+  const before = ordinary.sent.length;
+  ordinary.openTransport();
+  assert.deepEqual(ordinary.sent.slice(before), [
+    { kind: 'session_auth', cookies: [] }, { kind: 'hello', version: 1 },
+  ]);
   ordinary.removeWindow(1);
   const stopped=await dialogWorker();stopped.disconnect();stopped.removeWindow(1);
   await new Promise(resolve=>setTimeout(resolve,20));

@@ -3287,7 +3287,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const downloads = new Map();
     socket.onopen = () => {
       startupProgress(startupFixturePhase);
-      if (bootstrapState === 'ready') send({ kind: 'hello', version: 1 });
+      if (bootstrapState === 'ready') {
+        // The worker still owns the live jar. Cookie changes (including a
+        // logout) made while the socket was down could not reach the host.
+        // Publish the current state before announcing this connection. Never
+        // import the older host copy again or replay a provider operation.
+        try { publishAuth(); } catch { authFailure(); return; }
+        send({ kind: 'hello', version: 1 });
+      }
       else if (bootstrapState === 'failed') send({ kind: 'bootstrap_failed', stage: bootstrapStage });
       else if (bootstrapStage === 'auth' && authReady && !authStarted) send({ kind: 'auth_required' });
     };

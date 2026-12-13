@@ -1503,6 +1503,100 @@ test('closing a retired extension connection cannot fail the restored browser’
   }
 });
 
+test('closing across a live extension disconnect saves offline rotation and logout without replay', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 90_000,
+}, async t => {
+  const dependencies = await loadVisualDependencies({ install: false });
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-auth-reconnect-')));
+  const previous = randomUUID(), rotated = randomUUID();
+  let browser, socket, snapshot, change, dropOnRead = false, writes = 0, restores = 0;
+  const visits = [], updates = [], restored = [];
+  const server = http.createServer(async (request, response) => {
+    // Keep an ordinary site's response outstanding until the private socket
+    // has actually closed. A second request proves the browser applied the
+    // Set-Cookie before the host may proceed. No cookie data leaves the site.
+    const cookie = request.headers.cookie;
+    const set = value => response.setHeader('Set-Cookie',
+      'session=' + value + '; Path=/; HttpOnly; SameSite=Strict' + (value ? '' : '; Max-Age=0'));
+    response.setHeader('Content-Type', 'text/html');
+    if (request.url === '/rotate' || request.url === '/logout') {
+      visits.push(request.url);
+      if (request.url === '/rotate') set(previous);
+      else restored.push(cookie === 'session=' + rotated);
+      response.end('<!doctype html><title>Login</title><p>Ready</p><script>fetch("/update").then(()=>fetch("/seen"))</script>');
+      return;
+    }
+    if (request.url === '/update') {
+      const current = change;
+      await current.release.promise;
+      updates.push(current.route);
+      set(current.route === '/rotate' ? rotated : '');
+    }
+    if (request.url === '/seen') change.seen.resolve(change.route === '/rotate'
+      ? cookie === 'session=' + rotated : cookie === undefined);
+    if (request.url === '/verify') {
+      visits.push(request.url);
+      restored.push(cookie === undefined);
+    }
+    response.end('<!doctype html><title>Local site</title><p>Ready</p>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  class DisconnectServer extends dependencies.WebSocketServer {
+    handleUpgrade(request, transport, head, callback) {
+      super.handleUpgrade(request, transport, head, ws => {
+        socket = ws;
+        const send = ws.send;
+        ws.send = function (data, ...args) {
+          const { operation } = JSON.parse(data);
+          if (operation === 'restore-session-auth') restores++;
+          if (dropOnRead && operation === 'snapshot-session-auth') {
+            dropOnRead = false;
+            ws.terminate();
+            return;
+          }
+          return send.call(this, data, ...args);
+        };
+        callback(ws);
+      });
+    }
+  }
+  const store = { directory, async read() { return snapshot; }, async prepare() {},
+    async write(value) { snapshot = value; writes++; }, close() {} };
+  t.signal.addEventListener('abort', () => { change?.release.resolve(); browser?.abort(); }, { once: true });
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    for (const route of ['/rotate', '/logout', '/verify']) {
+      change = { route, release: Promise.withResolvers(), seen: Promise.withResolvers() };
+      browser = new ExtensionVisualBrowser({ dependencies: { ...dependencies, WebSocketServer: DisconnectServer },
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], store,
+        presentation: 'hidden', observationMode: 'text', lease: { deadlineAt: Date.now() + 60_000 } });
+      assert.equal((await browser.call('navigate', { url: origin + route })).state, 'ready');
+      if (route === '/logout') assert.equal(restored[0], true, 'restart lost the updated login');
+      if (route === '/verify') assert.equal(restored[1], true, 'restart undid the explicit logout');
+      if (route !== '/verify') {
+        socket.once('close', change.release.resolve);
+        if (route === '/rotate') socket.terminate();
+        else dropOnRead = true;
+      }
+      if (route === '/rotate') assert.equal(await change.seen.promise, true);
+      const result = await browser.close();
+      assert.equal(result.state, 'closed');
+      if (route === '/logout') assert.equal(await change.seen.promise, true);
+      browser = undefined;
+    }
+    assert.deepEqual(visits, ['/rotate', '/logout', '/verify']);
+    assert.deepEqual(updates, ['/rotate', '/logout']);
+    assert.equal(writes, 3);
+    assert.equal(restores, 3, 'only a fresh process may restore from disk');
+  } finally {
+    change?.release.resolve();
+    browser?.abort();
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 // Ask only the native process launched by this fixture to quit. Acceptance
 // does not prove exit; both tests verify the resulting stopped profile.
 function requestMacFixtureQuit(controller) {
