@@ -15,7 +15,7 @@ import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-s
  * bytes stay in a private local file and are sent only to the exact validated
  * HTTPS endpoint. Remote content is always returned as untrusted tool data.
  */
-import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmMultiToolBrowser, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
+import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmMultiToolBrowser, readCodexBrowserBindingFolder, readDesktopBrowserFailureStage, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
 import crypto from "node:crypto";
 import { boundMcpReadResult, MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -82,7 +82,9 @@ import {
   AGENT_SKILL_LEGACY_MAX_PACKAGE_BYTES,
   AGENT_SKILL_MAX_PACKAGE_BYTES,
   AGENT_SKILL_RUNTIME_HOST_MINIMUM_VERSION,
+  BrowserOpenError,
   BridgeTransportError,
+  browserOpenDiagnostics,
   MacosKeychainHelperError,
   TrelioApiError,
   consumeMultiToolSkillCallReceipt,
@@ -543,6 +545,71 @@ export class RemoteMcpHostError extends Error {
     this.details = details;
   }
 }
+
+// Current production returns a fixed AccessDeniedError message for this exact
+// pre-insert guard. A bare 403 (scope, account or policy) must never be treated
+// as authority to register a folder and submit another challenge.
+const CODEX_BROWSER_DEVICE_SETUP_REQUIRED_MESSAGE = "Сначала завершите настройку Codex на этом компьютере.";
+const isCodexBrowserDeviceSetupRequired = error => error instanceof TrelioApiError
+  && readDesktopBrowserFailureStage(error) === "create_challenge"
+  && error.statusCode === 403 && error.payload?.message === CODEX_BROWSER_DEVICE_SETUP_REQUIRED_MESSAGE;
+
+const browserConfirmationStages = {
+  device: "Не удалось прочитать локальное подключение Fippo.",
+  prepare_folder: "Не удалось подтвердить регистрацию рабочей папки Codex.",
+  listen: "Не удалось запустить локальный приём подтверждения браузера.",
+  create_challenge: "Не удалось создать запрос привязки в Fippo.",
+  open_browser: "Система не открыла страницу привязки в браузере.",
+  wait_for_browser: "Codex не получил подтверждение браузера в отведённое время.",
+  finish_challenge: "Fippo не завершил привязку после подтверждения в браузере.",
+  prepare_browser: "Не удалось подготовить привязку браузера.",
+};
+
+const browserConfirmationMessages = {
+  CODEX_CONNECTION_PAIRING_REQUIRED: "На этом компьютере отсутствует локальная привязка устройства к Fippo.",
+  CODEX_CONNECTION_SCOPE_CHANGED: "Аккаунт или подключение устройства сменились во время привязки браузера.",
+  DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED: "Страница открылась, но Codex не получил подтверждение браузера в отведённое время.",
+  DESKTOP_BROWSER_CONFIRMATION_INVALID_RESPONSE: "Fippo вернул некорректный ответ при привязке браузера.",
+  BRIDGE_SOURCE_SCOPE_REQUIRED: "У действующего подключения устройства недостаточно прав OAuth для привязки браузера.",
+};
+
+// Project only reviewed fixed responses of the desktop endpoints. Unknown
+// codes and response prose stay private even when the status is the same.
+const browserConfirmationAccessMessages = new Map([
+  ["A paired human desktop connection is required.", "Для привязки требуется личное подключение приложения Codex на этом устройстве."],
+  ["The desktop client is unavailable for this member.", "Политика компании или права участника не разрешают подключение этого приложения."],
+  ['The MCP authorization used to pair this bridge must include "mcp:read".', "У подключения устройства нет права OAuth mcp:read."],
+  ['The MCP authorization used to pair this bridge must include "mcp:workspaces:read".', "У подключения устройства нет права OAuth mcp:workspaces:read."],
+  ["Сеанс компьютера завершён.", "Сеанс привязанного устройства завершён."],
+  ["Сеанс браузера завершён.", "Сеанс браузера завершён. Войдите в Fippo в нужном профиле браузера."],
+  ["Подтверждение компьютера недействительно.", "Подтверждение браузера недействительно или истекло."],
+  ["Привязка браузера больше не действует.", "Fippo обнаружил, что сохранённая привязка браузера больше не действует."],
+]);
+
+const browserConfirmationFailure = (error, fallbackStage) => {
+  const stage = readDesktopBrowserFailureStage(error) ?? fallbackStage;
+  if (isCodexBrowserDeviceSetupRequired(error)) return new RemoteMcpHostError(
+    "CODEX_BROWSER_DEVICE_SETUP_REQUIRED",
+    "Fippo ещё не видит рабочую папку Codex на этом устройстве. Повторите привязку из чата настроенной папки этой компании.",
+    { stage, statusCode: 403 });
+  if (error instanceof TrelioApiError) {
+    // Keep an exact HTTP status and the shared safe code. An unknown response
+    // body can contain private material, so only project reviewed literals.
+    const statusCode = error.statusCode;
+    const code = error.code === "BRIDGE_SOURCE_SCOPE_REQUIRED" ? error.code : bridgeHttpDiagnosticCode(statusCode, error.code);
+    const reason = statusCode === 403 ? browserConfirmationAccessMessages.get(error.payload?.message) : undefined;
+    const message = reason ?? browserConfirmationMessages[code] ?? browserConfirmationStages[stage];
+    return new RemoteMcpHostError(code, `${message} HTTP ${statusCode}.`, { stage, statusCode });
+  }
+  if (error instanceof BrowserOpenError) return new RemoteMcpHostError(
+    error.code, browserConfirmationStages.open_browser, { stage, browser: browserOpenDiagnostics(error) });
+  if (error instanceof BridgeTransportError) return new RemoteMcpHostError(
+    error.code, browserConfirmationStages[stage], { stage, ...error.toJSON().details });
+  if (error instanceof TrelioCallTimeoutError) return new RemoteMcpHostError(
+    error.code, `${browserConfirmationStages[stage]} Истекло время ожидания ответа.`, { stage, ...error.toJSON().details });
+  const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "DESKTOP_BROWSER_CONFIRMATION_FAILED";
+  return new RemoteMcpHostError(code, browserConfirmationMessages[code] ?? browserConfirmationStages[stage], { stage });
+};
 
 // Preserve the existing public error envelope. Only this transport can attest
 // a transient HTTP gateway response, independently of its message or body.
@@ -6753,7 +6820,9 @@ const handleToolCallWithoutSkillHints = async (
     multiToolSkillOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
+    confirmDesktopBrowserOperation = confirmDesktopBrowser,
     confirmCodexFolderBrowser = confirmManualCodexBrowser,
+    readCodexBrowserFolder = readCodexBrowserBindingFolder,
     confirmHarnessBrowser = null,
     proposalOperation = handleTrelioLocalProposalOperation,
     proposalProviderSelectionRecorder = null,
@@ -7120,6 +7189,7 @@ const handleToolCallWithoutSkillHints = async (
         || Object.keys(folderOnboarding).some(key => !["companySlug", "confirmBrowser", "folderPath"].includes(key))) {
         throw new RemoteMcpHostError("DESKTOP_BROWSER_CONFIRMATION_INVALID", "Недопустимый запрос на подтверждение компьютера.");
       }
+      let preparesFolder = registerFolder;
       try {
         const { companySlug, folderPath } = folderOnboarding;
         if (registerMultiToolFolder) return buildTextResult(await confirmMultiToolBrowser(origin, { companySlug, folderPath }, { signal }));
@@ -7127,24 +7197,38 @@ const handleToolCallWithoutSkillHints = async (
         if (clientKind === "deepseek-harness" && confirmHarnessBrowser) {
           return buildTextResult(await confirmHarnessBrowser(companySlug, signal));
         }
-        const result = await confirmDesktopBrowser(origin, { companySlug, provider: providers[clientKind] }, { signal });
-        return buildTextResult(result);
+        try {
+          return buildTextResult(await confirmDesktopBrowserOperation(origin, { companySlug, provider: providers[clientKind] }, { signal }));
+        } catch (error) {
+          if (clientKind !== "codex" || !codexFolderSetupClient || !isCodexBrowserDeviceSetupRequired(error)) throw error;
+          // The server refused before creating a challenge. Reuse the native
+          // chat's exact local root and the existing folder flow on this
+          // device. An unbound or foreign folder must stay untouched.
+          const nativeFolder = codexThreadId && await readCodexBrowserFolder(codexThreadId, { signal });
+          throwIfAborted(signal);
+          if (!nativeFolder?.folderPath) throw error;
+          preparesFolder = true;
+          return buildTextResult(await confirmCodexFolderBrowser(origin,
+            { companySlug, folderPath: nativeFolder.folderPath }, { signal, codexThreadId, previousChallengeError: error }));
+        }
       } catch (error) {
+        throwIfAborted(signal);
         if (registerMultiToolFolder && error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
+        if (projectFolderGitHistoryBlocker(error)) throw error;
         const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "DESKTOP_BROWSER_CONFIRMATION_FAILED";
         if (registerMultiToolFolder && code === "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT") {
           throw new RemoteMcpHostError(code,
             "Папка Мультитула связана с проектом. Перед подтверждением браузера настройте привязку этой папки только к выбранной компании через intent=folder_onboarding.");
         }
-        if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_CONFLICT") {
+        if (preparesFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_CONFLICT") {
           throw new RemoteMcpHostError(code,
             "Выбранная папка уже связана с другой компанией или проектом. Выберите папку для этой компании.");
         }
-        if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_FOLDER_REVIEW_REQUIRED") {
+        if (preparesFolder && clientKind === "codex" && code === "CODEX_CONNECTION_FOLDER_REVIEW_REQUIRED") {
           throw new RemoteMcpHostError(code,
             "Настройка выбранной папки требует проверки. Откройте штатный план через diagnose_trelio_installation с intent=folder_onboarding.");
         }
-        if (registerFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_UNCONFIRMED") {
+        if (preparesFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_UNCONFIRMED") {
           // Manual setup checks the binding before registration and again after the
           // browser exchange. Route this refusal back to local folder diagnostics.
           throw new RemoteMcpHostError(code,
@@ -7153,7 +7237,7 @@ const handleToolCallWithoutSkillHints = async (
             + "Если диагностика вернёт TRELIO_FOLDER_ONBOARDING_BINDING_REQUIRED, "
             + "завершите настройку папки через intent=folder_onboarding и повторите исходный вызов.");
         }
-        throw new RemoteMcpHostError(code, "Привязка браузера не завершена. Попросите открыть страницу привязки заново в этом приложении.");
+        throw browserConfirmationFailure(error, preparesFolder ? "prepare_folder" : "prepare_browser");
       }
     }
     const folderOnboardingIntent = rawArguments?.intent === "folder_onboarding";

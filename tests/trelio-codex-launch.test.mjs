@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { inspectCodexLaunchFolder, synchronizeDesktopLaunchFolder, codexLaunchFolderId, createDeepseekDesktopNavigation, confirmDesktopBrowser, confirmManualCodexBrowser } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { BrowserOpenError, TrelioApiError, findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { prepareTrelioFolderDiagnostic } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
@@ -666,6 +666,127 @@ test("manual Codex setup verifies the exact managed folder before opening browse
   assert.deepEqual(JSON.parse((await call(folderPath)).content[0].text), { connected: true });
   assert.equal(confirmations, 1);
   assert.equal(await fs.readFile(instructions, "utf8"), canonical);
+});
+
+const requestCodexBrowserBinding = async (fixture, threadId, options) => {
+  const { result } = await handleLocalMcpMessage({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "diagnose_trelio_installation", _meta: { threadId },
+      arguments: { clientKind: "codex", intent: "onboarding",
+        folderOnboarding: { companySlug: "company-a", confirmBrowser: true } },
+    },
+  }, {
+    origin: fixture.origin,
+    clientInfo: { name: "codex-mcp-client", version: "fixture" },
+    callTool: (origin, tool, input, context) => handleToolCall(origin, tool, input, {
+      ...context, confirmDesktopBrowserOperation: (source, scope, execution) =>
+        confirmDesktopBrowser(source, scope, { ...execution, bridge: fixture.bridge }),
+      ...options,
+    }),
+  });
+  return JSON.parse(result.content[0].text);
+};
+
+test("Codex recovers the browser-only 403 in the same call by verifying its bound native project", async t => {
+  const fixture = await wizardFixture(t, true, { openWizard: false });
+  const folderPath = path.join(fixture.root, "Selected project");
+  await fs.mkdir(folderPath);
+  const instructions = path.join(folderPath, "AGENTS.md");
+  const threadId = randomUUID(), id = randomUUID(), receipt = "A".repeat(43);
+  let creates = 0, reads = 0, opened = 0, port, swapDevice = false;
+  const loadToken = fixture.bridge.loadToken;
+  const request = fixture.bridge.request;
+  fixture.bridge.request = async (origin, token, endpoint, options = {}) => {
+    if (endpoint.endsWith("/desktop-connections/challenges")) {
+      creates++;
+      if (!fixture.puts) {
+        const message = "Сначала завершите настройку Codex на этом компьютере.";
+        throw new TrelioApiError(403, message, null, null, { message });
+      }
+      ({ port } = JSON.parse(options.body));
+      return { json: async () => ({ id }) };
+    }
+    if (endpoint.endsWith("/finish")) return { json: async () => ({ connected: true }) };
+    return request(origin, token, endpoint, options);
+  };
+  fixture.bridge.openBrowser = async url => {
+    const page = new URL(url);
+    assert.equal(page.searchParams.get("confirmComputer"), id);
+    assert.equal(page.searchParams.has("reuseBrowser"), false, "Explicit browser binding still requires consent");
+    const callback = await fetch(`http://127.0.0.1:${port}/trelio-device?receipt=${receipt}`, { redirect: "manual" });
+    assert.equal(callback.status, 303);
+    opened++;
+  };
+  const bind = nativeId => requestCodexBrowserBinding(fixture, nativeId, {
+    readCodexBrowserFolder: async observedId => {
+      assert.equal(observedId, threadId);
+      reads++;
+      if (swapDevice) fixture.bridge.loadToken = async () => "twb_new-device";
+      return { projectId: "native-project", folderPath };
+    },
+    confirmCodexFolderBrowser: (origin, scope, context) => confirmManualCodexBrowser(origin, scope,
+      { ...context, bridge: fixture.bridge }),
+  });
+  assert.equal((await bind(undefined)).code, "CODEX_BROWSER_DEVICE_SETUP_REQUIRED");
+  assert.equal((await bind(threadId)).code, "CODEX_CONNECTION_BINDING_UNCONFIRMED");
+  assert.equal(fixture.puts, 0);
+  assert.equal(opened, 0);
+  assert.deepEqual(await fs.readdir(folderPath), [], "Browser-only recovery does not initialize an unbound folder");
+  await fs.writeFile(instructions, canonical);
+  swapDevice = true;
+  assert.equal((await bind(threadId)).code, "CODEX_CONNECTION_SCOPE_CHANGED");
+  assert.equal(fixture.puts, 0, "A new device cannot inherit the original attempt");
+  fixture.bridge.loadToken = loadToken;
+  swapDevice = false;
+  assert.deepEqual(await bind(threadId), { connected: true });
+  assert.equal(creates, 5, "Only the attempt with the bound folder on the original device retries the rejected POST");
+  assert.equal(fixture.puts, 1);
+  assert.equal(opened, 1);
+  assert.equal(reads, 3);
+  assert.equal(await fs.readFile(instructions, "utf8"), canonical);
+});
+
+test("Codex reports challenge, system opener and browser receipt failures without leaking their private inputs", async t => {
+  for (const phase of ["create_challenge", "open_browser", "finish_challenge"]) await t.test(phase, async t => {
+    const fixture = await wizardFixture(t, true, { openWizard: false });
+    const id = randomUUID(), receipt = "B".repeat(43), privateMessage = "https://private.example/?receipt=private-value";
+    let creates = 0, port, opened = 0, finishes = 0;
+    fixture.bridge.request = async (_origin, _token, endpoint, options = {}) => {
+      if (endpoint.endsWith("/desktop-connections/challenges")) {
+        creates++;
+        if (phase === "create_challenge") throw new TrelioApiError(403, privateMessage, null, null, { message: privateMessage });
+        ({ port } = JSON.parse(options.body));
+        return { json: async () => ({ id }) };
+      }
+      assert.match(endpoint, /\/finish$/u);
+      finishes++;
+      throw new TrelioApiError(403, privateMessage, null, null, { message: privateMessage });
+    };
+    fixture.bridge.openBrowser = async () => {
+      opened++;
+      if (phase === "open_browser") throw new BrowserOpenError(privateMessage, { stage: "spawn", causeCode: "EACCES" });
+      const callback = await fetch(`http://127.0.0.1:${port}/trelio-device?receipt=${receipt}`, { redirect: "manual" });
+      assert.equal(callback.status, 400);
+    };
+    const result = await requestCodexBrowserBinding(fixture, randomUUID(), {
+      readCodexBrowserFolder: () => assert.fail("An unrelated 403 must never trigger registration"),
+    });
+    assert.equal(result.details.stage, phase);
+    if (phase === "open_browser") {
+      assert.equal(result.code, "BROWSER_OPEN_FAILED");
+      assert.deepEqual(result.details.browser, { stage: "spawn", causeCode: "EACCES" });
+      assert.match(result.message, /Система не открыла страницу/u);
+    } else {
+      assert.equal(result.code, "TRELIO_BACKEND_HTTP_403");
+      assert.equal(result.details.statusCode, 403);
+      assert.match(result.message, phase === "create_challenge" ? /создать запрос/ : /после подтверждения/);
+    }
+    assert.doesNotMatch(JSON.stringify(result), /private\.example|confirmComputer/);
+    assert.ok(!JSON.stringify(result).includes(id) && !JSON.stringify(result).includes(receipt));
+    assert.equal(creates, 1);
+    assert.equal(opened, phase === "create_challenge" ? 0 : 1);
+    assert.equal(finishes, phase === "finish_challenge" ? 1 : 0);
+  });
 });
 
 test("manual Codex onboarding configures only the native chat's selected root and registers it once", async t => {

@@ -300,6 +300,13 @@ const readCodexConversationMetadata = async (conversationId, projection, {
               const title = typeof thread.name === "string" ? thread.name.trim() : "";
               return finish(title && title.length <= 500 ? title : null);
             }
+            if (projection === "browser-binding" && thread.projectId === null) {
+              // Codex can open a persistent chat in a local directory without
+              // a project ID. The browser-only repair will accept this exact
+              // directory only if its existing managed binding matches.
+              const cwd = codexLocalThreadDirectory(thread);
+              return finish(cwd ? { folderPath: path.resolve(cwd) } : null);
+            }
             projectSelection = codexThreadProjectSelection(thread);
             if (!projectSelection) return finish();
             send({ id: 3, method: "project/read", params: { projectId: projectSelection.projectId } });
@@ -320,6 +327,9 @@ export const readCodexConversationTitle = (conversationId, options) =>
 
 export const readCodexProjectFolder = (conversationId, options) =>
   readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "project", options);
+
+export const readCodexBrowserBindingFolder = (conversationId, options) =>
+  readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "browser-binding", options);
 
 export const listCodexProjectFolders = options => readCodexConversationMetadata(null, "project-list", options);
 
@@ -525,6 +535,22 @@ export const CODEX_CONNECTION_RESOURCE = "ui://trelio/codex-connection-v1.html";
 export const CODEX_CONNECTION_ACTION = "codex_connection_app_action";
 export const CODEX_CONNECTION_PRESENTATION = "check_codex_connection_presentation";
 
+const desktopBrowserFailures = new WeakMap();
+const desktopBrowserDeviceDigest = token => crypto.createHash("sha256").update(token).digest("hex");
+export const readDesktopBrowserFailureStage = error => desktopBrowserFailures.get(error)?.stage;
+
+const desktopBrowserStep = async (stage, operation, token) => {
+  try { return await operation(); }
+  catch (error) {
+    // Keep the original error type and response for the caller. Only the
+    // fixed stage travels to MCP, never a request URL or browser receipt.
+    if (error instanceof Error) desktopBrowserFailures.set(error, {
+      stage, ...(token && { deviceDigest: desktopBrowserDeviceDigest(token) }),
+    });
+    throw error;
+  }
+};
+
 // Short-lived loopback server. Only the browser that reaches this machine
 // after the authenticated approval can deliver the server's one-use receipt.
 // The verifier and bridge credential stay in the local process.
@@ -537,14 +563,14 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
   const bridge = dependencies.bridge ?? await import("./trelio-workspace.mjs");
   const deadline = AbortSignal.timeout(55_000);
   const signal = dependencies.signal ? AbortSignal.any([deadline, dependencies.signal]) : deadline;
-  const token = await bridge.loadToken(origin, { signal });
+  const token = await desktopBrowserStep("device", () => bridge.loadToken(origin, { signal }));
   if (!token?.startsWith("twb_")) throw wizardError("CODEX_CONNECTION_PAIRING_REQUIRED");
   await dependencies.prepareFolder?.({ bridge, token, signal });
   const verifier = crypto.randomBytes(32).toString("base64url");
   const codeChallenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const base = "/api/agent-workspaces/desktop-connections/challenges";
   const page = new URL(`/${encodeURIComponent(companySlug)}/agent-work/`, origin);
-  let challengeId, port, finishing = false;
+  let challengeId, port, finishing = false, finishError;
   let complete;
   const result = new Promise(resolve => { complete = resolve; });
   const onAbort = () => complete(false);
@@ -562,31 +588,36 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
     }
     finishing = true;
     try {
-      const response = await bridge.request(origin, token, `${base}/${challengeId}/finish`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ verifier, receipt }), signal,
+      await desktopBrowserStep("finish_challenge", async () => {
+        const response = await bridge.request(origin, token, `${base}/${challengeId}/finish`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ verifier, receipt }), signal,
+        });
+        if ((await response.json()).connected !== true) throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID_RESPONSE");
       });
-      if ((await response.json()).connected !== true) throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
       // Strip the receipt before returning to the Trelio page.
       outgoing.writeHead(303, { ...headers, location: page.href });
       outgoing.end(() => complete(true));
-    } catch {
-      outgoing.writeHead(400, headers);
-      outgoing.end("Не удалось привязать браузер. Откройте новую страницу привязки из приложения.", () => complete(false));
+    } catch (error) {
+      finishError = error;
+      outgoing.writeHead(400, headers).end("Fippo не принял подтверждение браузера. Ошибка доступна в приложении.", () => complete(false));
     }
   });
   try {
-    await new Promise((resolve, reject) => {
+    await desktopBrowserStep("listen", () => new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
-    });
+    }));
     port = server.address().port;
-    const response = await bridge.request(origin, token,
-      `/api/agent-workspaces/companies/${encodeURIComponent(companySlug)}/desktop-connections/challenges`, {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ provider, codeChallenge, port, ...(runtimeSessionId ? { runtimeSessionId } : {}) }), signal,
-      });
-    challengeId = (await response.json()).id;
-    if (!UUID.test(challengeId)) throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
+    challengeId = await desktopBrowserStep("create_challenge", async () => {
+      const response = await bridge.request(origin, token,
+        `/api/agent-workspaces/companies/${encodeURIComponent(companySlug)}/desktop-connections/challenges`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider, codeChallenge, port, ...(runtimeSessionId ? { runtimeSessionId } : {}) }), signal,
+        });
+      const { id } = await response.json();
+      if (!UUID.test(id)) throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID_RESPONSE");
+      return id;
+    }, token);
     page.searchParams.set("confirmComputer", challengeId);
     // Let Trelio check the current browser profile only during Codex setup.
     // This URL cannot establish or extend any browser permission on its own.
@@ -597,8 +628,14 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
     page.search = "";
     signal.addEventListener("abort", onAbort, { once: true });
     signal.throwIfAborted();
-    await (dependencies.openBrowser ?? bridge.openBrowser)(approvalUrl, { signal });
-    if (!(await result)) throw wizardError("DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED");
+    await desktopBrowserStep("open_browser", () => (dependencies.openBrowser ?? bridge.openBrowser)(approvalUrl, { signal }));
+    if (!(await result)) {
+      dependencies.signal?.throwIfAborted();
+      if (finishError) throw finishError;
+      const error = wizardError("DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED");
+      desktopBrowserFailures.set(error, { stage: "wait_for_browser" });
+      throw error;
+    }
     return { connected: true };
   } finally {
     signal.removeEventListener("abort", onAbort);
@@ -635,8 +672,8 @@ const projectFolderEntry = project => {
     name: safeConnectionName(project.name) ? project.name.trim() : path.basename(folderPaths[0]) };
 };
 
-const codexThreadProjectSelection = ({ projectId, cwd, ephemeral, environments }) => {
-  if (!safeCodexProjectId(projectId) || ephemeral !== false || !safeDesktopProjectPath(cwd)) return null;
+const codexLocalThreadDirectory = ({ cwd, ephemeral, environments }) => {
+  if (ephemeral !== false || !safeDesktopProjectPath(cwd)) return null;
   // A cold read may omit environments. When the server exposes a current
   // environment, refuse remote, multiple or internally inconsistent results.
   if (environments != null) {
@@ -645,7 +682,12 @@ const codexThreadProjectSelection = ({ projectId, cwd, ephemeral, environments }
     if (environment?.environmentId !== "local" || !safeDesktopProjectPath(environment.cwd)
       || path.relative(cwd, environment.cwd) !== "") return null;
   }
-  return { projectId, cwd };
+  return cwd;
+};
+
+const codexThreadProjectSelection = (thread) => {
+  const cwd = codexLocalThreadDirectory(thread);
+  return cwd && safeCodexProjectId(thread.projectId) ? { projectId: thread.projectId, cwd } : null;
 };
 
 const selectCodexProjectFolder = (project, { projectId, cwd }) => {
@@ -903,6 +945,13 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
   }
   const { context, token, bridge } = await liveWizardContext(origin, { companySlug }, dependencies, dependencies.signal);
+  const { previousChallengeError } = dependencies;
+  // Only the original paired device may repair the rejected challenge. The
+  // private digest prevents registering under a different grant after a
+  // concurrent account change while reading the native Codex directory.
+  if (previousChallengeError && desktopBrowserFailures.get(previousChallengeError)?.deviceDigest !== desktopBrowserDeviceDigest(token)) {
+    throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
+  }
   const busyKey = wizardBindingKey(origin, token, context);
   if (wizardBusy.has(busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
   wizardBusy.add(busyKey);
@@ -922,7 +971,9 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     if (!folder || folder.folderPath !== resolvedPath) {
       throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
     }
-    if (folder.state === "unbound") {
+    // Repairing an already-selected browser binding can register a managed
+    // folder, but only explicit folder setup can create a new local binding.
+    if (folder.state === "unbound" && !previousChallengeError) {
       const threadId = normalizeCodexNavigationThreadId(dependencies.codexThreadId);
       const project = threadId && await (dependencies.readProjectFolder ?? readCodexProjectFolder)(threadId, {
         signal: dependencies.signal,
@@ -957,7 +1008,8 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     await recheck();
     try {
       // Keep the browser challenge on the same verified device as registration.
-      const result = await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin, { companySlug, provider: "codex", reuseBrowser: true },
+      const result = await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin,
+        { companySlug, provider: "codex", reuseBrowser: !previousChallengeError },
         { ...dependencies, bridge: { ...bridge, loadToken: async () => token } });
       await recheck();
       return result;

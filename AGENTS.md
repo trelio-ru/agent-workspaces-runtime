@@ -127,6 +127,9 @@ publication tooling также остаются вне этого публичн
 - [Browser confirmation](docs/agent-workspace-runtime.md#codex-connection-wizard) opens after verified interactive setup. Recheck the exact local folder after registration and browser confirmation. Late service Git recovery uses the existing planner and CAS for `.gitignore` only. Native approval and folder registration remain independent.
   New folder setup binds only to a company. Diagnostic refresh preserves a legacy project binding at the exact existing scope.
   Manual Codex setup applies the existing folder plan only to the exact native chat root with a missing binding. Preserve a competing scope in the planner and CAS. Browser reuse is verified by Trelio for the current browser and device.
+  Browser-only repair registers an existing matching native chat folder on the
+  same paired device only after the server's pre-challenge setup refusal.
+  Other failures report the actual stage and reviewed diagnostics without replay.
   The wizard shows the browser action until confirmation succeeds. Link additional
   browser profiles from Trelio’s «Работа с агентом» section.
   The opener reports preparation. An exact native chat checks one App receipt;

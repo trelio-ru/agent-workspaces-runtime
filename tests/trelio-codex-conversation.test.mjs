@@ -10,7 +10,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readCodexConversationTitle, readCodexProjectFolder, listCodexProjectFolders, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
+import { readCodexConversationTitle, readCodexProjectFolder, readCodexBrowserBindingFolder, listCodexProjectFolders, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import { protectLocalActionArguments } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createAgentEncryptionDevice, decryptCompanyPayload } from "../host-runtime/scripts/trelio-company-encryption.mjs";
 import { synchronizeRunCodexTitle, retainLoadedCodexPluginInstallation, migrateHumanCodexHookComponent,
@@ -1479,6 +1479,26 @@ test("Codex project catalog projects only local roots and rejects a truncated in
   assert.equal(await listCodexProjectFolders({ executable: "/exact/codex", spawnProcess: partial.spawnProcess }), null);
   assert.equal(partial.requests.filter(request => request.method === "project/list").length, 3);
   assert.equal(partial.killed, true);
+});
+
+test("browser-only repair reads the stored directory of a persistent local chat without a project ID", async () => {
+  const cwd = path.resolve("already-bound");
+  const thread = { id, projectId: null, cwd, ephemeral: false };
+  for (const [overrides, expected] of [
+    [{}, { folderPath: cwd }],
+    [{ projectId: undefined }, null],
+    [{ ephemeral: true }, null],
+    [{ environments: [{ environmentId: "remote", cwd }] }, null],
+    [{ environments: [{ environmentId: "local", cwd: path.dirname(cwd) }] }, null],
+  ]) {
+    const server = fakeServer((request, output) => {
+      if (request.id === 1) reply(output, { id: 1, result: {} });
+      if (request.id === 2) reply(output, { id: 2, result: { thread: { ...thread, ...overrides } } });
+    });
+    assert.deepEqual(await readCodexBrowserBindingFolder(id, { executable: "/exact/codex", spawnProcess: server.spawnProcess }), expected);
+    assert.deepEqual(server.requests.map(request => request.method), ["initialize", "initialized", "thread/read"]);
+    assert.deepEqual(server.requests[2].params, { threadId: id, includeTurns: false });
+  }
 });
 
 test("Codex project lookup leaves projectless, remote, inconsistent and ambiguous roots unselected", async () => {
