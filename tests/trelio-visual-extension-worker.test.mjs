@@ -27,7 +27,7 @@ const startWorker = (config, context, pageAddress = 'undefined') => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -131,7 +131,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       webRequest: { onBeforeRequest: { addListener(fn) { beforeRequest = fn; } },
         onBeforeRedirect: { addListener(fn) { beforeRedirect = fn; } },
         onHeadersReceived: { addListener(fn) { headersReceived = fn; } } },
-      cookies: { onChanged: events, async getAll() { return []; } },
+      cookies: cookieApi ?? { onChanged: events, async getAll() { return []; } },
       declarativeNetRequest: { async getSessionRules() { await policyRead?.(); return []; }, async updateSessionRules(value) { networkRules.push(JSON.parse(JSON.stringify(value))); } },
       windows: { onCreated: {addListener(fn){windowCreated=fn;}}, onRemoved: {addListener(fn){windowRemoved=fn;}},
         onFocusChanged: { addListener(fn) { windowFocused = fn; }, removeListener(fn) {
@@ -2448,17 +2448,53 @@ test('bootstrap reports only a closed policy failure before accepting input', as
   assert.equal(JSON.stringify(sent).includes('PRIVATE'), false);
 });
 
-test('private auth observes logout but freezes before last-window cleanup and never enters a screenshot result', async () => {
+test('only an exact native persistent identity supersedes an older session cookie on restore', async () => {
+  const saved = { name: 'login', value: 'SYNTHETIC_OLD', domain: 'example.test', path: '/',
+    hostOnly: true, httpOnly: true, secure: true, sameSite: 'strict' };
+  const partitionKey = { topLevelSite: 'https://example.test', hasCrossSiteAncestor: true };
+  const restored = [];
+  const worker = await dialogWorker({ deferAuthentication: true, cookieApi: {
+    onChanged: { addListener() {} },
+    async getAll(filter) {
+      assert.equal(filter.storeId, '0');
+      if (filter.session) return [];
+      const persistent = { ...saved, session: false, storeId: '0', value: 'SYNTHETIC_NATIVE' };
+      return filter.partitionKey ? [{ ...persistent, partitionKey }] : [persistent];
+    },
+    async set(cookie) {
+      restored.push([cookie.path, cookie.partitionKey?.hasCrossSiteAncestor]);
+      return cookie;
+    },
+  } });
+  const result = await worker.dispatch('restore-session-auth', { replace: true, cookies: [
+    saved, { ...saved, path: '/other' }, { ...saved, partitionKey },
+    { ...saved, partitionKey: { ...partitionKey, hasCrossSiteAncestor: false } },
+  ] });
+  assert.equal(result.state, 'saved_unverified');
+  assert.deepEqual(restored, [['/other', undefined], ['/', false]]);
+  assert.equal(JSON.stringify(worker.sent).includes('SYNTHETIC_NATIVE'), false);
+});
+
+for (const order of ['window-first', 'tab-first', 'overlap']) test(`private auth keeps changes during pending inventory and freezes before cleanup: ${order}`, async () => {
   const events = { addListener() {} }, sent = [];
   const cookie = { name: 'fixture_session', value: 'SYNTHETIC_PRIVATE_AUTH', domain: 'example.test', path: '/', hostOnly: true, httpOnly: true, secure: true, sameSite: 'strict', session: true, storeId: '0' };
   let socket, cookieChanged, tabRemoved, windowRemoved, windowCreated, live = [cookie], windows = [{ id: 1 }];
+  let reading;
   const context = { URL, Date, TextEncoder, setTimeout, clearTimeout, chrome: {
-    runtime: { id: 'fixture', onMessage: events }, debugger: { onDetach: events, onEvent: events, async attach() {}, async sendCommand() { return {}; } },
+    runtime: { id: 'fixture', onMessage: events }, debugger: { onDetach: events, onEvent: events, async attach() {}, async detach() {}, async sendCommand() { return {}; } },
     webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events },
     declarativeNetRequest: { async getSessionRules() { return []; }, async updateSessionRules() {} },
-    windows: { onCreated: { addListener(fn) { windowCreated = fn; } }, onRemoved: { addListener(fn) { windowRemoved = fn; } }, async getAll() { assert.ok(windows.length, 'no async window API after final profile close'); return windows; } },
+    windows: { onCreated: { addListener(fn) { windowCreated = fn; } }, onRemoved: { addListener(fn) { windowRemoved = fn; } },
+      async remove(id) { windows = []; windowRemoved(id); },
+      async getAll() { assert.ok(windows.length, 'no async window API after final profile close'); return windows; } },
     tabs: { onCreated: events, onRemoved: { addListener(fn) { tabRemoved = fn; } }, async query() { return [{ id: 1, url: 'about:blank' }]; }, async update() { return { id: 1, status: 'complete' }; } },
-    cookies: { onChanged: { addListener(fn) { cookieChanged = fn; } }, async getAll() { return live; }, async set() { throw Error('unexpected_restore'); } },
+    cookies: { onChanged: { addListener(fn) { cookieChanged = fn; } }, async getAll() {
+      // Capture the inventory at request time, but let Chrome deliver changes
+      // and window events before the two Cookie API promises resolve.
+      const captured = live;
+      if (reading) { reading.started = true; await reading.promise; }
+      return captured;
+    }, async set() { throw Error('unexpected_restore'); } },
   }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } close() { this.readyState = 3; this.onclose?.(); } } };
   startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'], initialUrl: 'https://example.test/', manual: true, endpoint: 'ws://127.0.0.1/', token: 'synthetic', deadlineAt: Date.now() + 10_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -2475,18 +2511,41 @@ test('private auth observes logout but freezes before last-window cleanup and ne
   assert.deepEqual((await dispatch('snapshot-session-auth')).cookies, [], 'logout in an open window removes the private saved token');
   live = [cookie]; cookieChanged({ removed: false, cause: 'explicit', cookie });
   assert.equal((await dispatch('snapshot-session-auth')).cookies.length, 1);
-  windowCreated({ id: 2, type: 'popup' });
-  tabRemoved(1, { isWindowClosing: true, windowId: 1 });
-  windows = [{ id: 2 }]; windowRemoved(1);
-  live = []; cookieChanged({ removed: true, cause: 'explicit', cookie });
-  assert.deepEqual((await dispatch('snapshot-session-auth')).cookies, [], 'an auth popup keeps the user session live after its normal window closes');
-  live = [cookie]; cookieChanged({ removed: false, cause: 'explicit', cookie });
   const screenshot = await dispatch('screenshot');
   assert.equal(screenshot.reason, 'manual_control_active');
   assert.equal(JSON.stringify(screenshot).includes('SYNTHETIC_PRIVATE_AUTH'), false);
-  tabRemoved(2, { isWindowClosing: true, windowId: 2 });
+  windowCreated({ id: 2, type: 'popup' });
+  reading = Promise.withResolvers();
+  const pending = dispatch('snapshot-session-auth');
+  await tick(); assert.equal(reading.started, true);
   live = []; cookieChanged({ removed: true, cause: 'explicit', cookie });
-  windows = []; windowRemoved(2); await tick();
+  tabRemoved(1, { isWindowClosing: true, windowId: 1 });
+  windows = [{ id: 2 }]; windowRemoved(1);
+  reading.resolve();
+  assert.deepEqual((await pending).cookies, [], 'closing one window must not undo logout in a surviving popup');
+
+  reading = Promise.withResolvers();
+  socket.onmessage({ data: JSON.stringify({ id: 'last', operation: 'snapshot-session-auth', args: {} }) });
+  await tick(); assert.equal(reading.started, true);
+  if (order === 'overlap') {
+    // Shutdown bypasses the command queue. Completion of the old snapshot
+    // must not disable change tracking for the newer close-windows read.
+    const previous = reading;
+    reading = Promise.withResolvers();
+    socket.onmessage({ data: JSON.stringify({ id: 'close', operation: 'close-windows', args: {} }) });
+    await tick(); assert.equal(reading.started, true);
+    previous.resolve(); await tick();
+  }
+  live = [cookie]; cookieChanged({ removed: false, cause: 'explicit', cookie });
+  if (order !== 'overlap') {
+    const closeTab = () => tabRemoved(2, { isWindowClosing: true, windowId: 2 });
+    const closeWindow = () => { windows = []; windowRemoved(2); };
+    const [first, last] = order === 'window-first' ? [closeWindow, closeTab] : [closeTab, closeWindow];
+    first();
+    live = []; cookieChanged({ removed: true, cause: 'explicit', cookie });
+    last();
+  }
+  reading.resolve(); await tick();
   // The final private payload must be delivered before the transport closes;
   // a stopped browser cannot accept a new snapshot command as evidence.
   const finalAuth = sent.filter(message => message.kind === 'session_auth').at(-1);

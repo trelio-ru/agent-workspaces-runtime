@@ -1503,13 +1503,13 @@ test('closing a retired extension connection cannot fail the restored browser’
   }
 });
 
-test('closing across a live extension disconnect saves offline rotation and logout without replay', {
-  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 90_000,
+for (const nativeQuit of [false, true]) test(`closing across a live extension disconnect saves offline rotation and logout without replay: nativeQuit=${nativeQuit}`, {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1' || (nativeQuit && process.platform !== 'darwin'), timeout: 90_000,
 }, async t => {
   const dependencies = await loadVisualDependencies({ install: false });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-auth-reconnect-')));
   const previous = randomUUID(), rotated = randomUUID();
-  let browser, socket, snapshot, change, dropOnRead = false, writes = 0, restores = 0;
+  let browser, controller, socket, snapshot, change, dropOnRead = false, writes = 0, restores = 0;
   const visits = [], updates = [], restored = [];
   const server = http.createServer(async (request, response) => {
     // Keep an ordinary site's response outstanding until the private socket
@@ -1570,19 +1570,26 @@ test('closing across a live extension disconnect saves offline rotation and logo
       change = { route, release: Promise.withResolvers(), seen: Promise.withResolvers() };
       browser = new ExtensionVisualBrowser({ dependencies: { ...dependencies, WebSocketServer: DisconnectServer },
         policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin], store,
+        testWindowController: value => { controller = value; },
         presentation: 'hidden', observationMode: 'text', lease: { deadlineAt: Date.now() + 60_000 } });
       assert.equal((await browser.call('navigate', { url: origin + route })).state, 'ready');
       if (route === '/logout') assert.equal(restored[0], true, 'restart lost the updated login');
       if (route === '/verify') assert.equal(restored[1], true, 'restart undid the explicit logout');
       if (route !== '/verify') {
         socket.once('close', change.release.resolve);
-        if (route === '/rotate') socket.terminate();
+        if (route === '/rotate' || nativeQuit) socket.terminate();
         else dropOnRead = true;
+        if (nativeQuit) {
+          // Quit as soon as the site has observed the new state. The host
+          // cannot keep Chromium alive to wait for a reconnect in this case.
+          assert.equal(await change.seen.promise, true);
+          requestMacFixtureQuit(controller);
+        }
       }
-      if (route === '/rotate') assert.equal(await change.seen.promise, true);
+      if (!nativeQuit && route === '/rotate') assert.equal(await change.seen.promise, true);
       const result = await browser.close();
       assert.equal(result.state, 'closed');
-      if (route === '/logout') assert.equal(await change.seen.promise, true);
+      if (!nativeQuit && route === '/logout') assert.equal(await change.seen.promise, true);
       browser = undefined;
     }
     assert.deepEqual(visits, ['/rotate', '/logout', '/verify']);
@@ -1724,6 +1731,13 @@ test('a clean native quit of hidden Chromium preserves a rotated persistent logi
       let nativeExit;
       const lifecycle = [];
       const exited = new Promise(resolve => { nativeExit = resolve; });
+      if (route === '/rotate') {
+        // A previous runtime could save the last streamed session row beside
+        // a newer, persistent replacement flushed by native Quit. Reproduce
+        // that exact old archive without relying on a socket timing window.
+        snapshot.sessionCookies.push({ name: 'fixture', value: randomUUID(), domain: '127.0.0.1',
+          path: '/', hostOnly: true, httpOnly: true, secure: false, sameSite: 'strict' });
+      }
       browser = new ExtensionVisualBrowser({ dependencies, store,
         policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin],
         // The expiry must outlive this test. Otherwise its ordinary close could

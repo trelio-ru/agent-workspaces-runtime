@@ -330,8 +330,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return !!mask && (mask.closed || !loaderId || mask.loaders.has(loaderId));
   }
   let bootstrapState = 'pending', bootstrapStage = 'policy', stopping = false;
-  let authReady, authStarted = false, authRestored = false, authInitialising = false, authFrozen = false, authTimer;
-  const authJar = new Map(), authChanges = [];
+  let authReady, authStarted = false, authRestored = false, authChanges, authFrozen = false, authTimer;
+  const authJar = new Map();
   const ownedWindows = new Set(), windowChanges = [];
   let windowInventoryReady = false;
   const attached = new Set();
@@ -432,57 +432,74 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const activeStartup = () => { if (stopping || Date.now() >= config.deadlineAt) throw Error('lease_expired'); };
   const privateAuthSnapshot = () => cookieState.validate([...authJar.values()]);
-  const publishAuth = () => { clearTimeout(authTimer); send({ kind: 'session_auth', cookies: privateAuthSnapshot() }); };
+  const publishAuth = () => { clearTimeout(authTimer); authTimer = undefined; send({ kind: 'session_auth', cookies: privateAuthSnapshot() }); };
   const authFailure = () => { clearTimeout(authTimer); send({ kind: 'auth_state_failed' }); };
   const applyAuthChange = change => { const id = cookieState.key(change.cookie); if (change.removed) authJar.delete(id); else authJar.set(id, change.cookie); };
-  const flushAuthChanges = () => { for (const change of authChanges.splice(0)) applyAuthChange(change); };
-  async function allSessionCookies() {
+  async function allSessionCookies(restoreOverlay) {
     // An omitted partitionKey selects only ordinary cookies. An empty key in
     // getAll selects all CHIPS partitions; merge by the full private identity.
-    const batches = await Promise.all([chrome.cookies.getAll({ session: true, storeId: '0' }), chrome.cookies.getAll({ session: true, storeId: '0', partitionKey: {} })]);
+    // Only a nonempty overlay needs collision resolution. Use the same two
+    // inventory calls; never copy persistent values to the jar or transport.
+    const filter = restoreOverlay?.size ? { storeId: '0' } : { session: true, storeId: '0' };
+    const batches = await Promise.all([chrome.cookies.getAll(filter), chrome.cookies.getAll({ ...filter, partitionKey: {} })]);
     const values = new Map();
-    for (const batch of batches) for (const value of batch) { const cookie = cookieState.fromChrome(value); if (cookie) values.set(cookieState.key(cookie), cookie); }
+    for (const batch of batches) for (const value of batch) {
+      if (restoreOverlay && value.session === false && value.storeId === '0') {
+        // The site promoted this exact session cookie to persistent before
+        // Quit. The stopped native profile is newer than the last streamed
+        // session frame. Only a matching, already scope-validated key wins.
+        restoreOverlay.delete(cookieState.key(value));
+        continue;
+      }
+      const cookie = cookieState.fromChrome(value);
+      if (cookie) values.set(cookieState.key(cookie), cookie);
+    }
     return cookieState.validate([...values.values()]);
   }
   async function refreshAuth() {
     if (authFrozen) return privateAuthSnapshot();
-    authInitialising = true;
+    // close-windows may overtake a snapshot on the serial command queue.
+    // Only the newest inventory can replace the live jar. Its own change
+    // list belongs to that read, never to a particular tab or connection.
+    const changes = [];
+    authChanges = changes;
     try {
       const values = await allSessionCookies();
-      if (authFrozen) { authInitialising = false; authChanges.length = 0; publishAuth(); return privateAuthSnapshot(); }
+      if (authFrozen || authChanges !== changes) return privateAuthSnapshot();
       authJar.clear();
       for (const cookie of values) authJar.set(cookieState.key(cookie), cookie);
-      authInitialising = false;
-      flushAuthChanges();
+      for (const change of changes) applyAuthChange(change);
       publishAuth(); return privateAuthSnapshot();
-    } catch (error) { authInitialising = false; authFailure(); throw error; }
+    } catch (error) { authFailure(); throw error; }
+    finally { if (authChanges === changes) authChanges = undefined; }
   }
   chrome.cookies.onChanged.addListener(change => {
     if (!authRestored || authFrozen) return;
     try {
       const cookie = cookieState.fromChrome(change.cookie); if (!cookie) return;
-      if (authInitialising) {
+      // Reconnect and final window removal both publish synchronously, even
+      // if getAll never settles. Apply each event now AND replay it over the
+      // pending inventory so an older API reply cannot undo a login/logout.
+      const event = { removed: change.removed === true, cookie };
+      if (authChanges) {
         if (authChanges.length >= 1024) throw Error('storage_unavailable');
-        authChanges.push({ removed: change.removed === true, cookie }); return;
+        authChanges.push(event);
       }
-      applyAuthChange({ removed: change.removed === true, cookie }); privateAuthSnapshot();
-      // Changes are applied immediately; only private transport publication is
-      // coalesced. Startup/window-close/cleanup explicitly flush the final jar.
-      clearTimeout(authTimer); authTimer = setTimeout(() => { try { publishAuth(); } catch { authFailure(); } }, 50);
+      applyAuthChange(event);
+      if (!authChanges) privateAuthSnapshot();
+      // Batch changes from one burst without extending a debounce window
+      // on every event. Native Quit can stop the worker before a 50ms timer.
+      authTimer ??= setTimeout(() => { try { publishAuth(); } catch { authFailure(); } }, 0);
     } catch { authFailure(); }
   });
-  function windowClosing(windowId, earlyTabEvent = false) {
+  function windowClosing(windowId) {
     if (!authRestored || authFrozen) return;
-    // Cookie changes already delivered before the tab-close event belong to
-    // the user session (including logout). Later profile-cleanup removals do
-    // not. The later window-removed notification must not flush those again.
-    if (earlyTabEvent) { try { flushAuthChanges(); privateAuthSnapshot(); } catch { authFailure(); } }
     if (windowInventoryReady && ![...ownedWindows].some(id => id !== windowId)) {
       // Do not await a windows.getAll() after the final close: Chromium can
       // tear down the profile before that API callback is dispatched. Track
       // native create/remove events instead, and synchronously freeze/send
       // before session cleanup. Popups count as owned windows too.
-      authFrozen = true; authChanges.length = 0;
+      authFrozen = true; authChanges = undefined;
       try { publishAuth(); } catch { authFailure(); }
     }
   }
@@ -503,7 +520,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (protectedSecretTab?.tabId === tabId) protectedSecretTab = undefined;
     if (followingSecretClick?.tabId === tabId) followingSecretClick = undefined;
     if (submittedPassword?.tabId === tabId) submittedPassword = undefined;
-    if (info.isWindowClosing) windowClosing(info.windowId, true);
+    if (info.isWindowClosing) windowClosing(info.windowId);
   });
   // Numeric main-document evidence only: no request/response headers or body,
   // and no URL path/query leaves this adapter. Transport errors have no status.
@@ -2331,18 +2348,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       authStarted = true;
       try {
         activeStartup();
+        const overlay = new Map(cookieState.validate(args.cookies).map(cookie => [cookieState.key(cookie), cookie]));
         if (args.replace) {
           // An explicitly empty saved jar represents logout. Remove stale
           // native session rows before restoring it, without touching persistent
           // cookies or visiting a provider URL. Legacy snapshots have no overlay
           // and retain their native session data during the first migration.
-          for (const cookie of await allSessionCookies()) {
+          for (const cookie of await allSessionCookies(overlay)) {
             activeStartup();
             const details = cookieState.forChrome(cookie);
             await chrome.cookies.remove({ url: details.url, name: details.name, storeId: '0', ...(details.partitionKey ? { partitionKey: details.partitionKey } : {}) });
           }
         }
-        for (const cookie of cookieState.validate(args.cookies)) { activeStartup(); if (!await chrome.cookies.set(cookieState.forChrome(cookie))) throw Error('storage_unavailable'); }
+        for (const cookie of overlay.values()) { activeStartup(); if (!await chrome.cookies.set(cookieState.forChrome(cookie))) throw Error('storage_unavailable'); }
         activeStartup(); authRestored = true; await refreshAuth(); activeStartup(); authReady.resolve(); return { state: 'saved_unverified' };
       } catch (error) { authReady.reject(error); throw error; }
     }
@@ -3282,10 +3300,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   function connect() {
     if (stopping || Date.now() >= config.deadlineAt) return;
     socket = new WebSocket(config.endpoint, ['trelio-visual-v1', config.token]);
+    let opened = false;
     // Register the exact download before it enters the serial queue. A lost
     // connection or a private cancel must also stop work that has yet to start.
     const downloads = new Map();
     socket.onopen = () => {
+      opened = true;
       startupProgress(startupFixturePhase);
       if (bootstrapState === 'ready') {
         // The worker still owns the live jar. Cookie changes (including a
@@ -3368,7 +3388,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         dialog.observation = undefined;
       }
       frame = undefined; followingSecretClick = undefined; protectedSecretTab = undefined; submittedPassword = undefined;
-      if (!stopping) setTimeout(connect, 1000);
+      // Re-establish a lost live channel on the next turn. Waiting a full
+      // second loses offline changes when Chromium quits in that interval.
+      // Failed connection attempts retain the ordinary retry delay.
+      if (!stopping) setTimeout(connect, opened && bootstrapState === 'ready' ? 0 : 1000);
     };
   }
   chrome.windows.onRemoved.addListener(windowId => {

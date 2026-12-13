@@ -1275,6 +1275,9 @@ publication tooling также остаются вне этого публичн
   republishes its current jar, including logout. Never restore twice or force
   a successful save from a stale connection. Keep [shutdown regression
   coverage](docs/visual-browser.md#visual-auth-shutdown).
+  Apply cookie events immediately and replay them over the latest pending
+  inventory. Closing a nonfinal window never consumes that replay. On restore,
+  preserve a native persistent replacement with the same full cookie identity.
   Legacy snapshots сохраняют native cookies, explicit empty overlay удаляет stale
   session rows. NetworkDataMigrated сохраняется вместе с native Cookie DB.
   Restore проверяет Base64 линейно до записи файлов: крупный IndexedDB entry
