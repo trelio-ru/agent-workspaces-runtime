@@ -4180,6 +4180,16 @@ test("catalogue transport reads no company content and never pairs or repairs cr
   assert.equal((await read()).companySkillManagement, false);
   current = true;
   assert.equal((await read()).companySkillManagement, true);
+  for (const accountLanguage of ["fr", "ar", "en?private", "invalid"]) {
+    const permissions = await loadLocalMcpCatalogPermissions("https://trelio.test", {
+      readToken: async () => "twb_fixture",
+      requestCatalog: async () => Response.json({
+        schemaVersion: 1, companySkillManagement: false, accountLanguage, extra: "unrelated",
+      }),
+    });
+    assert.deepEqual(permissions, { companySkillManagement: false,
+      ...(["fr", "ar"].includes(accountLanguage) ? { accountLanguage } : {}) });
+  }
   await assert.rejects(loadLocalMcpCatalogPermissions("https://trelio.test", {
     readToken: async () => "twb_fixture",
     requestCatalog: async () => { throw new Error("PRIVATE_HTTP_CANARY"); },
@@ -5754,6 +5764,47 @@ test("local proposal App keeps current and legacy fetches cache-safe", async () 
   assert.equal(currentAgain, current);
 });
 
+test("local proposal App binds both generations and languages to exact immutable resource URIs", async () => {
+  const origin = "https://proposal-languages.invalid";
+  const paths = [];
+  let language = "fr";
+  let cacheControl = "private";
+  const options = {
+    requireResourceToken: async () => "fixture",
+    requestResource: async (_origin, _token, path) => {
+      paths.push(path);
+      return new Response(`<!doctype html><html lang="${language}"><title>taskProposalBlocks</title></html>`, {
+        headers: { "content-language": language, "cache-control": cacheControl },
+      });
+    },
+  };
+  const read = uri => readLocalProposalAppResource(origin, `ui://trelio/task-proposals/${uri}.html`, options);
+  const split = await read("local/s1/fr");
+  assert.match(split.text, /lang="fr"/u);
+  language = "ar";
+  assert.match((await read("local/s1/ar")).text, /lang="ar"/u);
+  assert.match((await read("local/u1/ar")).text, /lang="ar"/u);
+  assert.equal(await read("local/s1/fr"), split);
+  assert.deepEqual(paths, [
+    "/api/agent-workspaces/mcp-app-resources/task-proposals-v13?lang=fr",
+    "/api/agent-workspaces/mcp-app-resources/task-proposals-v13?lang=ar",
+    "/api/agent-workspaces/mcp-app-resources/task-proposals-unified-v1?lang=ar",
+  ]);
+  await assert.rejects(read("local/u1/fr"), { code: "LOCAL_CONTEXT_RESOURCE_INVALID" });
+  language = "fr";
+  assert.match((await read("local/u1/fr")).text, /lang="fr"/u);
+  assert.match((await read("v14")).text, /lang="fr"/u);
+  language = "ru";
+  assert.match((await read("v14")).text, /lang="ru"/u, "old URI may follow a different account");
+  cacheControl = "private, no-store";
+  assert.notEqual(await read("local/u1/ru"), await read("local/u1/ru"));
+  const count = paths.length;
+  for (const invalid of ["local/s1/xx", "local/s1/fr?lang=en", "local/s1/../fr"]) {
+    await assert.rejects(read(invalid), { code: "LOCAL_CONTEXT_RESOURCE_NOT_FOUND" });
+  }
+  assert.equal(paths.length, count);
+});
+
 test("local proposal render returns a real MCP App result instead of JSON text only", async (t) => {
   const configDirectory = await createProposalCapabilityConfigDirectory(t);
   const proposalId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -5847,6 +5898,7 @@ test("local proposal Codex history keeps two review cards below the event bound 
   const before = structuredClone(source);
   const result = await buildLocalProposalRenderResult({ result: source, origin: "https://trelio.example",
     companySlug: "demo", kind: "bundle", operation: "save", configDirectory,
+    accountLanguage: "he",
     clientCapabilities: { extensions: { "io.modelcontextprotocol/ui": {} } } });
   // This is the complete transport envelope, including the text-compatible
   // delivery and App-only metadata. Measuring structuredContent alone missed
@@ -5854,6 +5906,8 @@ test("local proposal Codex history keeps two review cards below the event bound 
   const wire = JSON.stringify(deliverLocalMcpResult(result, true));
   assert.ok(Buffer.byteLength(wire) < 64 * 1024, "complete replay envelope must fit the Codex event bound");
   const restored = JSON.parse(wire);
+  assert.equal(restored._meta.ui.resourceUri, "ui://trelio/task-proposals/local/s1/he.html");
+  assert.equal(restored._meta["openai/outputTemplate"], restored._meta.ui.resourceUri);
   const cards = restored._meta["trelio/taskProposalPayload"].blocks;
   assert.equal(cards.length, 2);
   assert.equal(restored._meta["trelio/taskProposalApp"].capabilityToken,
@@ -5872,6 +5926,73 @@ test("local proposal Codex history keeps two review cards below the event bound 
   }
   assert.doesNotMatch(wire, /AUTHORING_ONLY|Прошлое обсуждение|Результат прошлого Run|LEGACY_DISCUSSION|LEGACY_EVIDENCE|HANDOFF_EVIDENCE/u);
   assert.deepEqual(source, before, "presentation projection must not modify the authoring/CAS source");
+});
+
+test("local proposal render localizes only form labels from its own paired handshake", async t => {
+  const configDirectory = await createProposalCapabilityConfigDirectory(t);
+  const uuid = n => `12345678-1234-4234-8234-${String(n).padStart(12, "0")}`;
+  const labels = Object.fromEntries([
+    "task", "comment", "status", "controls", "checklist", "keep", "publish", "apply", "dismiss",
+    "body", "bodyHelp", "attachments", "attachmentsHelp", "controlsTitle", "itemsTitle", "intro",
+  ].map(key => [key, "form-" + key]));
+  const blocks = [
+    ["commentProposal", { bodyText: "Опубликовать", attachments: [{ id: uuid(5), fileName: "Применить.pdf" }] }],
+    ["statusProposal", { targetStatus: { name: "Готово", code: "done" }, reason: "OK" }],
+    ["controlClearProposal", { items: [{ controlId: uuid(6), note: "Контроли" }] }],
+    ["checklistProposal", { items: [{ itemId: uuid(7), content: "Дело" }] }],
+  ].map(([type, fields], i) => ({
+    type, status: "ready", itemId: String(i + 1),
+    proposal: { currentDraft: { proposalId: uuid(i + 1), revision: 3, ...fields } },
+  }));
+  const formRequests = [];
+  const headerRequests = [];
+  const render = (clientCapabilities, accountLanguage, proposalFormLabels, operation = "save") =>
+    handleToolCall("https://proposal-fixture.invalid", "render_trelio_local_proposal",
+      { operation, kind: "bundle", companySlug: "demo", payload: { accountLanguage: "ru", proposalFormLabels: "forged" } }, {
+        clientCapabilities, proposalCapabilityConfigDirectory: configDirectory,
+        proposalOperation: async (_origin, _input, options) => {
+          headerRequests.push(options.requestProposalFormLabels);
+          options.onProposalPresentation({ accountLanguage, proposalFormLabels });
+          return { provider: "local_company_context", proposalBundle: { kind: "taskProposalBlocks", blocks } };
+        },
+        requestClient: async (method, params) => {
+          assert.equal(method, "elicitation/create");
+          formRequests.push(params);
+          return { action: "accept", content: { proposal_1_decision: "keep", proposal_2_decision: "apply",
+            proposal_3_decision: "apply", proposal_3_controls: [uuid(6)], proposal_4_decision: "keep" } };
+        },
+      });
+  const form = { elicitation: { form: {} } };
+  const [localized, app] = await Promise.all([
+    render(form, "de", labels),
+    render({ ...form, extensions: { "io.modelcontextprotocol/ui": {} } }, "en"),
+  ]);
+  assert.equal(app._meta.ui.resourceUri, "ui://trelio/task-proposals/local/s1/en.html");
+  assert.equal(localized._meta.ui.resourceUri, "ui://trelio/task-proposals/local/s1/de.html");
+  assert.doesNotMatch(JSON.stringify(localized), /form-intro|form-keep|forged|proposalFormLabels|accountLanguage/u);
+  const [status, control] = localized.structuredContent.interactiveReview.nextActions;
+  assert.equal(status.arguments.payload.targetStatusCode, "done");
+  assert.deepEqual(control.arguments.payload.controlIds, [uuid(6)]);
+  assert.equal(formRequests.length, 1);
+  const { message, requestedSchema: { properties } } = formRequests[0];
+  assert.ok(message.startsWith("form-intro\n1. form-task"));
+  assert.equal(properties.proposal_1_body.default, "Опубликовать");
+  assert.equal(properties.proposal_1_attachments.items.anyOf[0].title, "Применить.pdf");
+  assert.equal(properties.proposal_2_decision.description, "form-status: Готово. OK");
+  assert.equal(properties.proposal_3_controls.items.anyOf[0].title, "Контроли");
+  assert.equal(properties.proposal_4_items.items.anyOf[0].title, "Дело");
+  assert.deepEqual(properties.proposal_1_decision.oneOf, [
+    { const: "keep", title: labels.keep }, { const: "publish", title: labels.publish },
+    { const: "dismiss", title: labels.dismiss },
+  ]);
+  for (const value of Object.values(labels)) assert.ok(JSON.stringify(formRequests[0]).includes(value), value);
+  const old = await render({ elicitation: {} }, undefined, { intro: "incomplete" });
+  assert.equal(old._meta.ui.resourceUri, "ui://trelio/task-proposals/v14.html");
+  assert.match(formRequests[1].message, /^Проверьте предложения Trelio/u);
+  await render({ elicitation: { url: {} } }, "kl");
+  await render(form, "fr", undefined, "action");
+  assert.deepEqual(headerRequests, [true, false, true, false, false]);
+  assert.equal(formRequests.length, 2);
 });
 
 test("local proposal render treats an empty elicitation capability as form support", async (t) => {
@@ -6829,6 +6950,8 @@ test("local MCP initialize publishes the universal skill-first routing gate", as
   const instructions = await readRoutingInstructionsFromInitialize();
 
   assert.equal(instructions, AGENT_SKILL_ROUTING_INSTRUCTIONS);
+  assert.match(instructions, /user choice > human chat > account \(exact\/pinned rules\)/u);
+  assert.doesNotMatch(instructions, /Default to Russian/u);
   for (const invariant of [
     /Exact reads\/Run без поиска/u,
     /local route – server providerSelection/u,

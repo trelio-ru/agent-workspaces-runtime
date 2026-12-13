@@ -5577,6 +5577,20 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     const origin = `http://127.0.0.1:${serverAddress.port}`;
     await writeTestCredential(homeDirectory, origin, childEnvironment);
     const acceptedRoot = await createLocalRunRoot(origin, "accepted-clean", acceptedRunId);
+    // Both generations must be reclaimable. Even a one-byte local edit to
+    // the old ignored template must keep the entire checkout.
+    const previousTemplate = AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN.replace(
+      /^- Отвечай на выбранном пользователем языке.*$/mu,
+      "- По умолчанию отвечай по-русски; сохраняй явный выбор другого языка. Ограничение объясняй кратко: причина и следующий шаг. Обязательные точные цитаты и ссылки сохраняй, перевод цитаты обозначай. Команды, поля и коды ошибок не переводи.",
+    );
+    assert.notEqual(previousTemplate, AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
+    const writeIgnoredTemplate = async (root, template) => {
+      const directory = path.join(root, "workspace");
+      await mkdir(path.join(directory, ".git", "info"), { recursive: true });
+      await writeFile(path.join(directory, ".git", "info", "exclude"), "AGENTS.md\n");
+      await writeFile(path.join(directory, "AGENTS.md"), template);
+    };
+    await writeIgnoredTemplate(acceptedRoot, previousTemplate);
     await writeFile(path.join(acceptedRoot, ".DS_Store"), "finder metadata\n", "utf8");
     const dirtyRoot = await createLocalRunRoot(origin, "accepted-dirty", dirtyRunId, { dirty: true });
     // Real materialized related snapshots contain 0555 directories and 0444
@@ -5657,9 +5671,11 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     const committedRecoveryRoot = await createLocalRunRoot(origin, "committed-recovery", busyTerminalRunId, {
       recovery: "compact", committed: true,
     });
+    await writeIgnoredTemplate(recoveryRoots[0], AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
     const ignoredRecoveryRoot = await createLocalRunRoot(origin, "ignored-recovery", busyTerminalRunId, {
-      recovery: "legacy", ignored: true,
+      recovery: "legacy",
     });
+    await writeIgnoredTemplate(ignoredRecoveryRoot, previousTemplate + "!");
     const unmanagedRecoveryRoot = await createLocalRunRoot(origin, "unmanaged-recovery", busyTerminalRunId, {
       recovery: "historic", unmanaged: true,
     });
@@ -5790,6 +5806,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     assert.equal(await pathExists(unmanagedRoot), true, "unknown root data is never deleted");
     assert.equal(await pathExists(committedRoot), true, "unpublished clean commits are never deleted");
     assert.equal(await pathExists(ignoredRoot), true, "ignored user files are never deleted");
+    assert.equal(await readFile(path.join(ignoredRecoveryRoot, "workspace", "AGENTS.md"), "utf8"), previousTemplate + "!");
     assert.equal(await pathExists(busyRoot), true, "any open Run keeps the Workspace root active");
     assert.equal(await pathExists(expiredLocalRoot), false, "an old empty expired Run is reclaimed");
     assert.equal(await pathExists(expiredCheckpointRoot), true, "a checkpoint keeps an expired Run resumable");
@@ -13394,6 +13411,54 @@ test("concurrent desktop clients agree on a private installation identity scoped
   assert.notEqual(await readDesktopComputerGroupKey(origin, path.join(base, "another-computer")), keys[0]);
   assert.notEqual(await readDesktopComputerGroupKey("https://other.test", installation), keys[0]);
   assert.deepEqual(await readdir(installation), ["desktop-computer.json"]);
+});
+
+test("the proposal form header accompanies only the requested handshake including a rules update", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "trelio-form-compatibility-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const requests = [];
+  const server = createServer((incoming, response) => {
+    const labelMode = incoming.headers["x-trelio-proposal-labels"];
+    requests.push([incoming.url, labelMode, incoming.headers["x-trelio-agent-rules-sha256"]]);
+    response.setHeader("content-type", "application/json");
+    if (incoming.url.startsWith("/api/agent-workspaces/encryption/runtime?")) {
+      response.end(JSON.stringify({ suite: "trelio-e2ee-v1", company: testCompany, state: "plain" }));
+      return;
+    }
+    response.end(JSON.stringify({ ...buildTestBridgeCompatibility(incoming), accountLanguage: "de",
+      ...(labelMode ? { proposalFormLabels: { task: "Aufgabe" } } : {}) }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  // Keep the handshake's persistent rules cache isolated from real profiles.
+  // A plain provider returns before any save or mirror IO. That lets us
+  // exercise the real proposal adapter through its presentation callback.
+  const environment = workspaceFixtureEnvironment(home);
+  await writeTestCredential(home, origin, environment);
+  const script = `
+    import { ensureBridgeCompatibility } from ${JSON.stringify(pathToFileURL(bridgePath).href)};
+    import { handleTrelioLocalProposalOperation } from ${JSON.stringify(new URL("trelio-local-context.mjs", pathToFileURL(bridgePath)).href)};
+    const origin = ${JSON.stringify(origin)};
+    let form;
+    const provider = await handleTrelioLocalProposalOperation(origin, {
+      companySlug: ${JSON.stringify(testCompany.slug)}, operation: "save", kind: "comment", payload: {},
+    }, { requestProposalFormLabels: true, onProposalPresentation: value => { form = value; } });
+    const plain = await ensureBridgeCompatibility(origin, "twb_form_fixture");
+    console.log(JSON.stringify([form.accountLanguage, form.proposalFormLabels.task, !!plain.proposalFormLabels,
+      provider.provider, !!provider.proposalFormLabels]));
+  `;
+  const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
+    env: environment,
+  });
+  assert.deepEqual(JSON.parse(stdout), ["de", "Aufgabe", false, "native_trelio", false]);
+  const endpoint = "/api/agent-workspaces/bridge-compatibility";
+  assert.deepEqual(requests, [
+    [endpoint, "form-v1", undefined],
+    [endpoint, "form-v1", TEST_AGENT_RULES_SHA256],
+    [`/api/agent-workspaces/encryption/runtime?companySlug=${testCompany.slug}`, undefined, undefined],
+    [endpoint, undefined, TEST_AGENT_RULES_SHA256],
+  ]);
 });
 
 test("an existing bridge reports its computer during a supported handshake once per display name", async t => {

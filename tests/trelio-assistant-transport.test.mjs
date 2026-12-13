@@ -4998,6 +4998,10 @@ test('assistant protected bootstrap specializes human-only clauses and never rea
   const human=common.buildAgentWorkspaceRuntimeAgentsMarkdown();
   assert.equal(human,common.AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
   const assistant=common.buildAgentWorkspaceRuntimeAgentsMarkdown('WORKSPACE_CONTEXT.md',{assistant:true});
+  for (const template of [human,assistant]) {
+    assert.doesNotMatch(template,/по умолчанию отвечай по-русски/iu);
+    assert.match(template,/выбранном пользователем языке.*беседы с человеком.*языке аккаунта из закреплённых правил/u);
+  }
   assert.ok(assistant.includes('continue_assistant_workspace_action'));assert.ok(assistant.includes('complete_assistant_pass'));
   assert.ok(!assistant.includes('through `continue_trelio_workspace_action`'));
   assert.ok(!assistant.includes('`get_task_review_context`'));

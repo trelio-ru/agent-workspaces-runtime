@@ -18,7 +18,7 @@ import { PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
 import { isDirectModuleInvocation, sameLocalPath } from './trelio-local-path.mjs';
 import { createAssistantSetup, createAssistantWindowsBackground, createAssistantWindowsBackgroundRecovery, maintainAssistantBackgroundRecovery, validateAssistantBackgroundRecoveryObservation } from './trelio-assistant-setup.mjs';
 import { CODEX_UPDATE_INTERVAL, maintainAssistantCodexDesktop, downloadCodexDesktop, runAssistantWindowsCodexUpdate } from './trelio-assistant-setup.mjs';
-import { startLoadedCodexPluginPreservation, TrelioApiError, formatBridgeCommandError, assistantSkillGuideSelection, assistantSkillActionWithoutGuidePart, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
+import { AGENT_REPLY_LANGUAGE_RULE, startLoadedCodexPluginPreservation, TrelioApiError, formatBridgeCommandError, assistantSkillGuideSelection, assistantSkillActionWithoutGuidePart, projectAssistantSkillGuideResult } from './trelio-workspace.mjs';
 import { bridgeHttpDiagnosticCode } from './trelio-bridge-http-diagnostics.mjs';
 import { bindAssistantTaskSkillArtifact, bindAssistantTaskSkillRead, matchesAssistantTaskSkillArtifact, matchesAssistantTaskSkillRead } from './trelio-skill-secret-setup.mjs';
 import { validateAssistantWorkspaceCheckpoint, validateAssistantIntermediateDraft,
@@ -1799,6 +1799,7 @@ export const runAssistantSetupMcp = async ({ input = process.stdin, output = pro
       const response=respond({ protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: true } },
         serverInfo: { name: 'trelio-assistant', version: '1.0.0' },
         instructions: 'This computer uses assistant device pairing, not human OAuth. Read enabled company skills with list_assistant_skills, then use_assistant_skill in this ordinary chat; no task or Run is required. Use the SAME skill instructions and commands as human users. Telegram/email/MAX source tools are background-source setup, not the skill catalogue. External actions still need their user authority.'
+          +' '+AGENT_REPLY_LANGUAGE_RULE
           +(recovery?'\n\n'+recovery.TRELIO_COMPACTION_RECOVERY_CONTEXT:'') });
       // SAME immutable-shell preservation as the human MCP, after writing
       // initialize and outside the request queue. A marketplace update must not

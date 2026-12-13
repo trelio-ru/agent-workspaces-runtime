@@ -209,6 +209,12 @@ export const WORKSPACE_AUTHORITY_FILE_LIMITS = {
 };
 const WORKSPACE_CONTEXT_WARNING_BYTES = 64 * 1024;
 const WORKSPACE_CONTEXT_MAX_BYTES = 128 * 1024;
+// These bootstraps can outlive an account change. Never inject an account
+// value into static discovery, reuse hints or files shared between Runs.
+// The server supplies the current preference with exact rules and freezes it
+// for a Run. A generated dispatch prompt is not a human language choice.
+export const AGENT_REPLY_LANGUAGE_RULE =
+  "Language follows user choice > human chat > account (exact/pinned rules).";
 // Keep the generated workspace contract deliberately small. Scenario-specific
 // procedures belong to the worker skill references and are loaded only when
 // their route is actually needed; this file carries only immutable Run safety.
@@ -221,7 +227,7 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "",
   "## Границы",
   "",
-  "- По умолчанию отвечай по-русски; сохраняй явный выбор другого языка. Ограничение объясняй кратко: причина и следующий шаг. Обязательные точные цитаты и ссылки сохраняй, перевод цитаты обозначай. Команды, поля и коды ошибок не переводи.",
+  "- Отвечай на выбранном пользователем языке, иначе на языке беседы с человеком или, если он неясен, на языке аккаунта из закреплённых правил. Язык служебного запроса не учитывай. Кратко объясни причину ограничения и следующий шаг. Сохраняй точные цитаты и ссылки, обозначай перевод цитаты. Команды, поля и коды ошибок не переводи.",
   "- Соблюдай Trelio ACL, закреплённые правила и прямые указания пользователя. Не записывай в Git секреты, cookies, токены, локальные сессии, зависимости или кэши.",
   "- Не изменяй `AGENTS.md`, `CLAUDE.md`, `.trelio/**` и read-only `../context/**`.",
   "- Новый Run записывает ровно в одну папку в Трелио: папку задачи либо выбранную именованную папку. Company/project задают ACL и immutable правила, а дополнительный контекст приходит только через явно закреплённые related task/workspace heads.",
@@ -271,6 +277,9 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
 };
 export const AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN =
   buildAgentWorkspaceRuntimeAgentsMarkdown();
+// Retention recognizes the previous generated human template by its exact
+// bytes. A prefix, translated line or other user edit must still block cleanup.
+const PRE_LANGUAGE_RUNTIME_AGENTS_SHA256 = "e00f09b4039dc1dfebdfcb6cc3a95d7347e4fe171f23465d5afe8886ababd76e";
 export const AGENT_WORKSPACE_RUNTIME_CLAUDE_MARKDOWN = "@AGENTS.md\n";
 // Exact legacy bytes stay in the host only so a later meaningful Run can
 // identify and remove an untouched root template without deleting a custom
@@ -14031,7 +14040,7 @@ export class BridgePluginUpgradeRequiredError extends Error {
 export const ensureBridgeCompatibility = async (
   origin,
   token,
-  { signal } = {},
+  { signal, requestProposalFormLabels = false } = {},
 ) => {
   let cachedAgentRules = await readCachedAgentRules(origin);
 
@@ -14047,9 +14056,12 @@ export const ensureBridgeCompatibility = async (
       {
         signal,
         diagnosticPhase: "bridge_compatibility",
-        headers: cachedAgentRules
-          ? { [AGENT_RULES_SHA256_HEADER]: cachedAgentRules.sha256 }
-          : {},
+        // Only a human proposal form needs the localized UI strings. Reuse
+        // the authenticated handshake, including its ordinary rules refresh.
+        headers: {
+          ...(cachedAgentRules ? { [AGENT_RULES_SHA256_HEADER]: cachedAgentRules.sha256 } : {}),
+          ...(requestProposalFormLabels ? { "X-Trelio-Proposal-Labels": "form-v1" } : {}),
+        },
       },
     ));
 
@@ -21825,10 +21837,9 @@ const getUnmanagedIgnoredWorkspaceFiles = async (
       if (preserveLegacyControlFiles) continue;
     }
     if (ignoredPath === "AGENTS.md") {
-      if (
-        await fs.readFile(path.join(workspaceDirectory, ignoredPath), "utf8")
-        === AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN
-      ) {
+      const bytes = await fs.readFile(path.join(workspaceDirectory, ignoredPath));
+      if (bytes.equals(Buffer.from(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN))
+        || crypto.createHash("sha256").update(bytes).digest("hex") === PRE_LANGUAGE_RUNTIME_AGENTS_SHA256) {
         continue;
       }
     }

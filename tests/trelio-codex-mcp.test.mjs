@@ -404,6 +404,32 @@ test("unified Codex keeps per-call admission, local continuations and independen
   assert.ok(listedResources.result.resources.some(resource => resource.uri === nativeUri));
   for (const uri of [encryptedUri, nativeUri]) await handler(frame("resources/read", { uri }), callContext);
   assert.deepEqual(resources, [["local", encryptedUri], ["remote", nativeUri]]);
+
+  // The account language can change after discovery. A new render must use
+  // its own language without changing which App tools own the card.
+  const uri = (route, language) => `ui://trelio/task-proposals/local/${route}/${language}.html`;
+  callContext.loadCatalogPermissions = async () => ({ companySkillManagement: false, accountLanguage: "da" });
+  const next = await handler(frame("tools/list"), callContext);
+  const taskTool = next.result.tools.find(tool => tool.name === "render_trelio_local_proposal");
+  assert.equal(taskTool._meta.ui.resourceUri, uri("u1", "da"));
+  localMetadata.ui.resourceUri = uri("s1", "pt");
+  const rendered = await handler(frame("tools/call", {
+    name: taskTool.name, arguments: { operation: "save", kind: "bundle", companySlug: "demo", payload: {} },
+  }), callContext);
+  assert.equal(rendered.result._meta.ui.resourceUri, uri("u1", "pt"));
+  assert.equal(rendered.result._meta["openai/outputTemplate"], uri("u1", "pt"));
+  assert.equal(rendered.result._meta["trelio/taskProposalApp"].capabilityToken, "local-grant");
+  const read = address => handler(frame("resources/read", { uri: address }), callContext);
+  await read(uri("u1", "pt"));
+  for (const address of [uri("s1", "pt"), uri("u1", "xx"), uri("u1", "pt") + "?extra"]) {
+    assert.equal((await read(address)).error.code, -32002);
+  }
+  assert.deepEqual(resources, [["local", encryptedUri], ["remote", nativeUri], ["local", uri("u1", "pt")]]);
+  // The old App-only namespace can still reopen a split card from history.
+  const historic = { ...callContext, codexMcpRuntime: true, codexMcpAppCompatibility: true };
+  await handleLocalMcpMessage(frame("resources/read", { uri: uri("s1", "pt") }), historic);
+  assert.deepEqual(resources.at(-1), ["local", uri("s1", "pt")]);
+  assert.equal((await handleLocalMcpMessage(frame("resources/read", { uri: uri("u1", "pt") }), historic)).error.code, -32002);
 });
 
 test("the historic App catalogue keeps exact tool names and needs no second permissions lookup", async () => {

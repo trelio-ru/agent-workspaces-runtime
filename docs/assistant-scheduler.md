@@ -668,7 +668,11 @@ and passed as private turn instructions, each labelled with its exact relative
 platform-document name. The current execution adapter precedes both unchanged
 complete documents and explains that their platform-file read is already
 satisfied by this delivery. Fresh company and pinned Run authority remain
-independent. Disabled Code Mode is the intentional isolation policy, not evidence
+independent. The execution adapter and assistant MCP follow the shared
+[reply language order](agent-workspace-runtime.md#reply-language).
+Automated wake text does not select the owner's language. The host keeps
+native wake markers and verification inputs unchanged, including on resume.
+Disabled Code Mode is the intentional isolation policy, not evidence
 that direct MCP or signed guides are unavailable. Ordinary task prompts apply
 these delivered documents instead of asking to open them again. They do not
 change the installed skill or other chats. The ordinary user message carries the fixed

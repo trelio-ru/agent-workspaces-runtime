@@ -48,6 +48,26 @@ test("every local method has an individual schema budget, including App-only met
   }
 });
 
+test("both local proposal descriptors keep all account languages inside the existing method budget", async () => {
+  const fixture = JSON.parse(await readFile(new URL("./fixtures/local-tool-schema-budget.json", import.meta.url), "utf8"));
+  const name = "render_trelio_local_proposal";
+  const { maxBytes, maxTokens } = fixture.tools[name];
+  const languages = "en ru es fr pt de kk it tr pl uz id ro nl uk cs sv nb da fi el hu ar he sw bg hr et ga lt lv mt sk sl is fo ca sq sr mk hy az ka fa am kl".split(" ");
+  for (const codexMcpUnified of [false, true]) {
+    for (const accountLanguage of languages) {
+      const { result } = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, {
+        codexMcpUnified, loadCatalogPermissions: async () => ({ companySkillManagement: false, accountLanguage }),
+      });
+      const tool = result.tools.find(item => item.name === name);
+      const uri = `ui://trelio/task-proposals/local/${codexMcpUnified ? "u1" : "s1"}/${accountLanguage}.html`;
+      assert.equal(tool._meta.ui.resourceUri, uri);
+      assert.equal(tool._meta["openai/outputTemplate"], uri);
+      const actual = measureContextText(JSON.stringify(tool));
+      assert.ok(actual.bytesUtf8 <= maxBytes && actual.tokensO200kBase <= maxTokens, uri);
+    }
+  }
+});
+
 test("typical task Run plugin context stays inside explicit regression ceilings", async () => {
   const report = await buildPluginContextBudgetReport({ pluginRoot: pluginDirectory });
   const { layers, scenarios } = report;

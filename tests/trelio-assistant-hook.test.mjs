@@ -89,6 +89,7 @@ test('standalone assistant MCP signs the native turn for the exact pass using th
     }),
   });
   assert.equal(calls.length,1);
+  assert.match(responses[0].result.instructions,/user choice > human chat > account \(exact\/pinned rules\)/u);
   const directProof=verifyProof(f,{hookSpecificOutput:{updatedInput:calls[0]}},tool);
   assert.notEqual(directProof.runtimeSessionId,hookProof.runtimeSessionId);
   const directSession=[...f.records.values()].find(record=>record.runtimeSessionId===directProof.runtimeSessionId);

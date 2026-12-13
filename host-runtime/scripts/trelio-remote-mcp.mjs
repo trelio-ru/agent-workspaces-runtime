@@ -74,6 +74,7 @@ import {
 } from "./trelio-component-versions.mjs";
 
 import {
+  AGENT_REPLY_LANGUAGE_RULE,
   currentWorkspaceExecutionProfile,
   buildBridgeRequestHeaders,
   renderLocalFormPage, renderLocalFormMessage, LOCAL_FORM_CSP,
@@ -317,7 +318,8 @@ const localProposalRouteById = new Map();
 const localProposalAppCapabilityByToken = new Map();
 const localProposalAppActionCapabilityByToken = new Map();
 const localProposalAppSigningKeyPromiseByPath = new Map();
-const CODEX_LOCAL_PROPOSAL_RESOURCE_URI = "ui://trelio/task-proposals/local/unified-v1.html";
+const LOCAL_PROPOSAL_RESOURCE_PREFIX = "ui://trelio/task-proposals/local/";
+const CODEX_LOCAL_PROPOSAL_RESOURCE_URI = LOCAL_PROPOSAL_RESOURCE_PREFIX + "unified-v1.html";
 const CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX = "trelio_local_";
 const LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI = new Map([
   // The unified App uses distinct names for encrypted decisions. Never fall
@@ -335,6 +337,33 @@ const LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI = new Map([
     return [uri, `/api/agent-workspaces/mcp-app-resources/task-proposals-v${version}`];
   }),
 ]);
+// A card can be reopened after a language change, restart or switch between
+// the split and unified clients. Bind its route and language to the immutable
+// URI. Only these exact pairs can select a backend path, never a caller's
+// URI fragment, query or a process-wide "last user" preference.
+const PROPOSAL_LANGUAGES = new Set(
+  "en ru es fr pt de kk it tr pl uz id ro nl uk cs sv nb da fi el hu ar he sw bg hr et ga lt lv mt sk sl is fo ca sq sr mk hy az ka fa am kl".split(" "),
+);
+// Each URI occurs twice in the model-visible descriptor. Keep both versions
+// compact (s1 = split, u1 = unified) within its existing per-method budget.
+const localProposalResourceUri = (language, unified = false) => PROPOSAL_LANGUAGES.has(language)
+  ? `${LOCAL_PROPOSAL_RESOURCE_PREFIX}${unified ? "u1" : "s1"}/${language}.html`
+  : unified ? CODEX_LOCAL_PROPOSAL_RESOURCE_URI : TRELIO_LOCAL_PROPOSAL_RESOURCE_URI;
+const localizedProposalRoutes = new Map();
+for (const language of PROPOSAL_LANGUAGES) {
+  for (const unified of [false, true]) {
+    const baseUri = localProposalResourceUri(null, unified);
+    const uri = localProposalResourceUri(language, unified);
+    localizedProposalRoutes.set(uri, { language, unified });
+    LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI.set(uri,
+      `${LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI.get(baseUri)}?lang=${language}`);
+  }
+}
+const withLocalProposalResource = (metadata, resourceUri) => ({
+  ...metadata,
+  ui: { ...metadata.ui, resourceUri },
+  "openai/outputTemplate": resourceUri,
+});
 const localProposalAppResourceCache = new Map();
 const COMPANY_SKILL_PLAN_DIRECTORY = path.join(
   resolveWorkspaceBridgeConfigDirectory(),
@@ -351,7 +380,8 @@ const COMPANY_SKILL_MANAGEMENT_TOOL_NAMES = new Set([
 
 /**
  * Native backend owns business ACL/module decisions. Local tools/list reads
- * only one fresh boolean, never company names, rules, content or ciphertext.
+ * only fresh role flags and the optional account language, never company
+ * names, rules, content or ciphertext.
  * Do not call requireToken here: enumeration must not create a pairing request
  * or open an authorization surface. Missing credentials/legacy backend omit
  * owner-only definitions; diagnostic and setup tools remain discoverable.
@@ -385,6 +415,7 @@ export const loadLocalMcpCatalogPermissions = async (origin, {
       throw new RemoteMcpHostError("LOCAL_MCP_CATALOG_UNAVAILABLE", "Trelio вернул несовместимый MCP-каталог.");
     }
     return { companySkillManagement: payload.companySkillManagement,
+      ...(PROPOSAL_LANGUAGES.has(payload.accountLanguage) ? { accountLanguage: payload.accountLanguage } : {}),
       ...(typeof payload.companySkillAuthoring === "boolean" ? { companySkillAuthoring: payload.companySkillAuthoring } : {}) };
   },
 });
@@ -424,7 +455,7 @@ export const AGENT_SKILL_ROUTING_INSTRUCTIONS = [
   "Unreadable/snippet-only web result: open same public URL via use_trelio_browser if available and skill routing permits.",
   CAPTCHA_CONTINUATION_INSTRUCTIONS,
   "Explicit development/debug/audit/release in the named canonical repo permits maintainer tools and bounded read-only probes. Checkout alone is insufficient. Preserve scope/ACL, protected secret delivery, no logging, output bounds and external mutation authority. Ordinary company work uses the catalog. See the selected skill and external-services.md.",
-  "Default to Russian unless the user chose another language. State blockers and next steps. Preserve exact quotes and links, label translations, and keep commands, fields, tool names and error codes untranslated.",
+  AGENT_REPLY_LANGUAGE_RULE + " Explain blockers/next steps. Preserve quotes/links, commands, fields, tools and error codes. Label translations.",
 ].join("\n\n");
 
 const CODEX_LEGACY_MCP_RESTART_INSTRUCTION = "Runtime автоматически удалил legacy MCP server trelio-mcp из пользовательского config.toml Codex. Полностью перезапусти Codex/ChatGPT до следующего защищённого чтения. До перезапуска не вызывай уже загруженные mcp__trelio_mcp__*; используй только штатные mcp__trelio__* и mcp__trelio_remote_skills__* после restart.";
@@ -5661,7 +5692,29 @@ const boundedProposalFormText = (value, maximum = 180) => {
   return `${sliceUtf16CodePoints(normalized, 0, Math.max(0, maximum - 1))}…`;
 };
 
-const proposalFormLabel = (proposal) => {
+// Preserve the complete pre-localization form on older servers. The bridge
+// can supply only these static display strings. Field keys, wire values,
+// user content, revisions and selectable IDs stay under the existing rules.
+const LEGACY_PROPOSAL_FORM_LABELS = {
+  task: "Задача Trelio",
+  comment: "Отредактируйте текст ниже и выберите, публиковать ли его.",
+  status: "Новый статус",
+  controls: "Выберите контроли и подтвердите их снятие либо оставьте предложение без действия.",
+  checklist: "Выберите пункты чек-листа и подтвердите изменения либо оставьте предложение без действия.",
+  keep: "Оставить без действия",
+  publish: "Опубликовать",
+  apply: "Применить",
+  dismiss: "Отклонить предложение",
+  body: "Текст комментария",
+  bodyHelp: "Используется только если выбрано «Опубликовать».",
+  attachments: "Файлы комментария",
+  attachmentsHelp: "Снимите выбор с файлов, которые не нужно прикладывать.",
+  controlsTitle: "Контроли",
+  itemsTitle: "Пункты чек-листа",
+  intro: "Проверьте предложения Trelio. Каждая строка – отдельное решение; по умолчанию ничего не меняется.",
+};
+
+const proposalFormLabel = (proposal, labels) => {
   const taskNumber = typeof proposal?.task?.number === "string"
     || typeof proposal?.task?.number === "number"
     ? ` #${String(proposal.task.number)}`
@@ -5669,7 +5722,7 @@ const proposalFormLabel = (proposal) => {
   return boundedProposalFormText([
     boundedProposalFormText(proposal?.project?.name, 80),
     `${taskNumber} ${boundedProposalFormText(proposal?.task?.title, 100)}`.trim(),
-  ].filter(Boolean).join(" / "), 180) || "Задача Trelio";
+  ].filter(Boolean).join(" / "), 180) || labels.task;
 };
 
 const proposalKindFromBlockType = (type) => (
@@ -5684,17 +5737,17 @@ const proposalKindFromBlockType = (type) => (
           : null
 );
 
-const buildLocalProposalDecisionSchema = (kind, title, description) => ({
+const buildLocalProposalDecisionSchema = (kind, title, description, labels) => ({
   type: "string",
   title,
   description,
   oneOf: [
-    { const: "keep", title: "Оставить без действия" },
+    { const: "keep", title: labels.keep },
     {
       const: kind === "comment" ? "publish" : "apply",
-      title: kind === "comment" ? "Опубликовать" : "Применить",
+      title: kind === "comment" ? labels.publish : labels.apply,
     },
-    { const: "dismiss", title: "Отклонить предложение" },
+    { const: "dismiss", title: labels.dismiss },
   ],
   default: "keep",
 });
@@ -5704,7 +5757,7 @@ const buildLocalProposalDecisionSchema = (kind, title, description) => ({
  * proposal cards into one bounded form while retaining exact proposal IDs,
  * revisions and selectable item IDs exclusively in this in-memory descriptor.
  */
-const prepareLocalProposalElicitation = (structuredContent) => {
+const prepareLocalProposalElicitation = (structuredContent, proposalFormLabels) => {
   if (structuredContent?.localOperation !== "save" || !Array.isArray(structuredContent?.blocks)) {
     return null;
   }
@@ -5712,6 +5765,11 @@ const prepareLocalProposalElicitation = (structuredContent) => {
   const required = [];
   const cards = [];
   const messages = [];
+  // Do not mix languages or turn an already saved draft into a failed tool
+  // call if a backend in transition does not yet support the complete form.
+  const labels = Object.keys(LEGACY_PROPOSAL_FORM_LABELS).every(
+    key => typeof proposalFormLabels?.[key] === "string" && proposalFormLabels[key].trim(),
+  ) ? proposalFormLabels : LEGACY_PROPOSAL_FORM_LABELS;
 
   for (const block of structuredContent.blocks) {
     if (block?.status !== "ready" || !block.proposal) continue;
@@ -5728,21 +5786,20 @@ const prepareLocalProposalElicitation = (structuredContent) => {
     const cardNumber = cards.length + 1;
     const prefix = `proposal_${cardNumber}`;
     const decisionField = `${prefix}_decision`;
-    const label = proposalFormLabel(block.proposal);
+    const label = proposalFormLabel(block.proposal, labels);
     const description = kind === "comment"
-      ? "Отредактируйте текст ниже и выберите, публиковать ли его."
+      ? labels.comment
       : kind === "status"
         ? boundedProposalFormText(
-            `Новый статус: ${boundedProposalFormText(draft.targetStatus?.name, 80)}. ${boundedProposalFormText(draft.reason, 220)}`,
+            `${labels.status}: ${boundedProposalFormText(draft.targetStatus?.name, 80)}. ${boundedProposalFormText(draft.reason, 220)}`,
             320,
           )
-        : kind === "control_clear"
-          ? "Выберите контроли и подтвердите их снятие либо оставьте предложение без действия."
-          : "Выберите пункты чек-листа и подтвердите изменения либо оставьте предложение без действия.";
+        : kind === "control_clear" ? labels.controls : labels.checklist;
     properties[decisionField] = buildLocalProposalDecisionSchema(
       kind,
       `${cardNumber}. ${label}`,
       description,
+      labels,
     );
     required.push(decisionField);
     messages.push(`${cardNumber}. ${label}`);
@@ -5760,8 +5817,8 @@ const prepareLocalProposalElicitation = (structuredContent) => {
       const bodyField = `${prefix}_body`;
       properties[bodyField] = {
         type: "string",
-        title: `Текст комментария ${cardNumber}`,
-        description: "Используется только если выбрано «Опубликовать».",
+        title: `${labels.body} ${cardNumber}`,
+        description: labels.bodyHelp,
         minLength: 1,
         maxLength: 20_000,
         default: typeof draft.bodyText === "string" ? draft.bodyText : "",
@@ -5782,8 +5839,8 @@ const prepareLocalProposalElicitation = (structuredContent) => {
         const selectionField = `${prefix}_attachments`;
         properties[selectionField] = {
           type: "array",
-          title: `Файлы комментария ${cardNumber}`,
-          description: "Снимите выбор с файлов, которые не нужно прикладывать.",
+          title: `${labels.attachments} ${cardNumber}`,
+          description: labels.attachmentsHelp,
           minItems: 0,
           maxItems: choices.length,
           items: { anyOf: choices },
@@ -5812,8 +5869,8 @@ const prepareLocalProposalElicitation = (structuredContent) => {
         properties[selectionField] = {
           type: "array",
           title: kind === "control_clear"
-            ? `Контроли ${cardNumber}`
-            : `Пункты чек-листа ${cardNumber}`,
+            ? `${labels.controlsTitle} ${cardNumber}`
+            : `${labels.itemsTitle} ${cardNumber}`,
           minItems: 1,
           maxItems: choices.length,
           items: { anyOf: choices },
@@ -5832,10 +5889,7 @@ const prepareLocalProposalElicitation = (structuredContent) => {
     cards,
     params: {
       mode: "form",
-      message: [
-        "Проверьте предложения Trelio. Каждая строка – отдельное решение; по умолчанию ничего не меняется.",
-        ...messages,
-      ].join("\n"),
+      message: [labels.intro, ...messages].join("\n"),
       requestedSchema: { type: "object", properties, required },
     },
   };
@@ -5935,19 +5989,21 @@ const supportsFormElicitation = (clientCapabilities) => {
     );
 };
 
+const useProposalForm = (clientCapabilities, requestClient) =>
+  !clientCapabilities?.extensions?.[MCP_APP_CLIENT_EXTENSION]
+  && supportsFormElicitation(clientCapabilities)
+  && typeof requestClient === "function";
+
 const maybeElicitLocalProposalReview = async ({
   structuredContent,
+  proposalFormLabels,
   clientCapabilities,
   requestClient,
   signal,
 }) => {
-  if (
-    clientCapabilities?.extensions?.[MCP_APP_CLIENT_EXTENSION]
-    || !supportsFormElicitation(clientCapabilities)
-    || typeof requestClient !== "function"
-  ) return null;
+  if (!useProposalForm(clientCapabilities, requestClient)) return null;
 
-  const prepared = prepareLocalProposalElicitation(structuredContent);
+  const prepared = prepareLocalProposalElicitation(structuredContent, proposalFormLabels);
   if (!prepared) return null;
   let result;
   try {
@@ -6124,6 +6180,8 @@ const buildLocalProposalInteractivePresentation = ({
 
 export const buildLocalProposalRenderResult = async ({
   result,
+  accountLanguage,
+  proposalFormLabels,
   companySlug,
   kind,
   operation,
@@ -6143,6 +6201,7 @@ export const buildLocalProposalRenderResult = async ({
   });
   const interactiveReview = await maybeElicitLocalProposalReview({
     structuredContent,
+    proposalFormLabels,
     clientCapabilities,
     requestClient,
     signal,
@@ -6163,12 +6222,13 @@ export const buildLocalProposalRenderResult = async ({
     }),
     ...(interactiveReview ? { interactiveReview } : {}),
   };
+  const resourceUri = localProposalResourceUri(accountLanguage);
   return compactLocalMcpResult({
     structuredContent: modelReceipt,
     content: [{ type: "text", text: JSON.stringify(modelReceipt) }],
     _meta: {
-      ui: { resourceUri: TRELIO_LOCAL_PROPOSAL_RESOURCE_URI },
-      "openai/outputTemplate": TRELIO_LOCAL_PROPOSAL_RESOURCE_URI,
+      ui: { resourceUri },
+      "openai/outputTemplate": resourceUri,
       "trelio/taskProposalPayload": structuredContent,
       ...(localFiles.length ? { "trelio/taskProposalLocalFiles": localFiles } : {}),
       ...(capability
@@ -6630,6 +6690,13 @@ export const readLocalProposalAppResource = async (
     resourcePath,
     { signal },
   );
+  const route = localizedProposalRoutes.get(uri);
+  if (route && response.headers.get("content-language") !== route.language) {
+    throw new TrelioLocalContextError(
+      "LOCAL_CONTEXT_RESOURCE_INVALID",
+      "Trelio returned a different proposal App language.",
+    );
+  }
   const declaredLength = Number(response.headers.get("content-length") || 0);
   if (declaredLength > LOCAL_PROPOSAL_APP_MAX_BYTES) {
     throw new TrelioLocalContextError(
@@ -6658,7 +6725,13 @@ export const readLocalProposalAppResource = async (
       text: html,
       _meta: buildLocalProposalAppResourceMeta(),
     };
-    localProposalAppResourceCache.set(cacheKey, resource);
+    // Older servers served constant HTML. A language-aware server can choose
+    // the current account language for an unqualified historical URI, so its
+    // bytes are no longer reusable across accounts. Honor no-store as well.
+    if ((route || !PROPOSAL_LANGUAGES.has(response.headers.get("content-language")))
+      && !/\bno-store\b/iu.test(response.headers.get("cache-control") ?? "")) {
+      localProposalAppResourceCache.set(cacheKey, resource);
+    }
     return resource;
   } finally {
     bytes.fill(0);
@@ -6942,13 +7015,19 @@ const handleToolCallWithoutSkillHints = async (
         "render_trelio_local_proposal supports only save or action.",
       );
     }
-    const result = await proposalOperation(
-      origin,
-      rawArguments,
-      { signal },
-    );
+    // A previous tools/list may belong to a different account or locale.
+    // Bind this render to its own existing compatibility read. Neither the
+    // model's arguments nor a hydrated draft can select form wording.
+    let presentation;
+    const result = await proposalOperation(origin, rawArguments, {
+      signal,
+      requestProposalFormLabels: rawArguments.operation === "save" && useProposalForm(clientCapabilities, requestClient),
+      onProposalPresentation: value => { presentation = value; },
+    });
     return buildLocalProposalRenderResult({
       result,
+      accountLanguage: presentation?.accountLanguage,
+      proposalFormLabels: presentation?.proposalFormLabels,
       companySlug: rawArguments?.companySlug,
       kind: rawArguments?.kind,
       operation: rawArguments?.operation,
@@ -7984,17 +8063,19 @@ export const handleLocalMcpMessage = async (
     const availableTools = currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
       && (clientInfo?.name === "codex-mcp-client" || (!codexMcpRuntime && browserConnectionId))
       ? [...LOCAL_TOOLS, TRELIO_BROWSER_TOOL] : LOCAL_TOOLS;
-    const tools = codexMcpUnified ? availableTools.map(tool => {
-      if (CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
+    const toolsForLanguage = language => availableTools.map(tool => {
+      if (codexMcpUnified && CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
         return { ...tool, name: CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX + tool.name };
       }
       if (tool.name === TRELIO_LOCAL_PROPOSAL_RENDER_TOOL.name) {
-        return { ...tool, _meta: withCodexLocalProposalResource(tool._meta) };
+        const uri = localProposalResourceUri(language, codexMcpUnified);
+        return { ...tool, _meta: withLocalProposalResource(tool._meta, uri) };
       }
       return tool;
-    }) : availableTools;
+    });
     try {
       const permissions = await loadCatalogPermissions(origin, { signal });
+      const tools = toolsForLanguage(permissions.accountLanguage);
       return {
         jsonrpc: "2.0", id: message.id,
         result: { tools: tools.filter(tool => (permissions.companySkillManagement
@@ -8006,12 +8087,14 @@ export const handleLocalMcpMessage = async (
       // and diagnostic tools needed to recover an initial connection outage.
       // Keep the failure content-free; never reflect private native/HTTP causes.
       return { jsonrpc: "2.0", id: message.id, result: {
-        tools: tools.filter(tool => !COMPANY_SKILL_MANAGEMENT_TOOL_NAMES.has(tool.name) && !COMPANY_SKILL_DRAFT_TOOL_NAMES.has(tool.name)),
+        tools: toolsForLanguage().filter(tool => !COMPANY_SKILL_MANAGEMENT_TOOL_NAMES.has(tool.name) && !COMPANY_SKILL_DRAFT_TOOL_NAMES.has(tool.name)),
         _meta: { "trelio/catalogStatus": "unavailable", "trelio/catalogCode": "LOCAL_MCP_CATALOG_UNAVAILABLE" },
       } };
     }
   }
   if (message.method === "resources/list") {
+    // Discover base resources without pairing or repeating 46 descriptors.
+    // The renderer advertises the exact localized URI in both metadata fields.
     return {
       jsonrpc: "2.0",
       id: message.id,
@@ -8030,13 +8113,20 @@ export const handleLocalMcpMessage = async (
   }
   if (message.method === "resources/read") {
     try {
+      const uri = String(message.params?.uri || "");
+      if (uri.startsWith(LOCAL_PROPOSAL_RESOURCE_PREFIX)) {
+        const unified = uri === CODEX_LOCAL_PROPOSAL_RESOURCE_URI || localizedProposalRoutes.get(uri)?.unified;
+        if (unified !== codexMcpUnified) {
+          throw new TrelioLocalContextError("LOCAL_CONTEXT_RESOURCE_NOT_FOUND", "Unknown local Trelio MCP App resource.");
+        }
+      }
       return {
         jsonrpc: "2.0",
         id: message.id,
         result: {
-          contents: [message.params?.uri === CODEX_CONNECTION_RESOURCE ? codexConnectionAppResource() : await readResource(
+          contents: [uri === CODEX_CONNECTION_RESOURCE ? codexConnectionAppResource() : await readResource(
             origin,
-            String(message.params?.uri || ""),
+            uri,
             { signal },
           )],
         },
@@ -8184,8 +8274,10 @@ export const handleLocalMcpMessage = async (
         : value, textCompatibility, nativeTool);
       // Keep definitions and result-level App routing in agreement. Preserve
       // the existing hidden grants and the model-visible receipt byte for byte.
-      if (codexMcpUnified && result?._meta?.ui?.resourceUri === TRELIO_LOCAL_PROPOSAL_RESOURCE_URI) {
-        result._meta = withCodexLocalProposalResource(result._meta);
+      const uri = result?._meta?.ui?.resourceUri;
+      const route = localizedProposalRoutes.get(uri);
+      if (codexMcpUnified && (uri === TRELIO_LOCAL_PROPOSAL_RESOURCE_URI || route?.unified === false)) {
+        result._meta = withLocalProposalResource(result._meta, localProposalResourceUri(route?.language, true));
       }
       // Provider errors remain opaque. Only the exact native secret adapter
       // may report the compatible admission bucket.
@@ -10726,14 +10818,10 @@ const CODEX_LOCAL_PROPOSAL_APP_TOOLS = new Set(LOCAL_PROPOSAL_APP_TOOLS.map(tool
 const CODEX_LOCAL_TOOL_NAMES = new Set([...LOCAL_TOOLS, TRELIO_BROWSER_TOOL]
   .map(tool => tool.name).filter(name => !CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(name)));
 // Old encrypted URIs can coincide with former plain App URIs. The old
-// local registration retains its resource reader; only the unique new URI
-// is local on the unified registration, including when opening chat history.
-const CODEX_LOCAL_RESOURCE_URIS = new Set([CODEX_CONNECTION_RESOURCE, CODEX_LOCAL_PROPOSAL_RESOURCE_URI]);
-const withCodexLocalProposalResource = metadata => ({
-  ...metadata,
-  ui: { ...metadata.ui, resourceUri: CODEX_LOCAL_PROPOSAL_RESOURCE_URI },
-  "openai/outputTemplate": CODEX_LOCAL_PROPOSAL_RESOURCE_URI,
-});
+// local registration retains its resource reader. Reserve the entire local
+// namespace here so even malformed local URIs cannot go upstream.
+const isCodexLocalResource = uri => uri === CODEX_CONNECTION_RESOURCE
+  || (typeof uri === "string" && uri.startsWith(LOCAL_PROPOSAL_RESOURCE_PREFIX));
 
 export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ...options } = {}) => {
   const remote = createCodexMcpHandler({ ...options, unified: true });
@@ -10764,7 +10852,7 @@ export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ..
       }
       if (CODEX_LOCAL_TOOL_NAMES.has(name)) return local(message, localContext);
     }
-    if (message.method === "resources/read" && CODEX_LOCAL_RESOURCE_URIS.has(message.params?.uri)) {
+    if (message.method === "resources/read" && isCodexLocalResource(message.params?.uri)) {
       return local(message, localContext);
     }
     const inventory = message.method === "tools/list" ? "tools" : message.method === "resources/list" ? "resources" : null;
@@ -10776,7 +10864,7 @@ export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ..
     const identity = inventory === "tools" ? "name" : "uri";
     const isLocal = inventory === "tools"
       ? name => CODEX_LOCAL_TOOL_NAMES.has(name) || name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX)
-      : uri => CODEX_LOCAL_RESOURCE_URIS.has(uri);
+      : isCodexLocalResource;
     // Upstream discovery cannot shadow local operations, including tools
     // hidden by local permissions. The local wizard remains available when the
     // upstream is disconnected or cannot deliver discovery.

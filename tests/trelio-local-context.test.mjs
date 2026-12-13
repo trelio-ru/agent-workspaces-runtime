@@ -5329,6 +5329,21 @@ test("encrypted instruction batches cap escaped JSON and retain the actual conti
   assert.equal(batch.nextPageIndex, single.nextPageIndex);
 });
 
+test("encrypted exact reads refresh a changed account language without a new company rules revision", () => {
+  const fixture = structuredClone(mirror);
+  const target = { companySlug: "acme", projectSlug: "mobile", taskNumber: 17 };
+  fixture.instructions.company = { compiledMarkdown: "Account language: fr",
+    company: { revisionId: "company-r1", version: 1 } };
+  const first = handleNativeLocalContextRead(fixture, "get_task", target);
+  fixture.instructions.company.compiledMarkdown = "Account language: he";
+  const next = handleNativeLocalContextRead(fixture, "get_task", {
+    ...target, ...first.effectiveInstructions.nextReadArguments,
+  });
+  assert.notEqual(next.tasks[0].instructionScope.effectiveRevisionKey, first.tasks[0].instructionScope.effectiveRevisionKey);
+  assert.equal(first.effectiveInstructions.layers[0].markdown, "Account language: fr\n");
+  assert.equal(next.effectiveInstructions.layers[0].markdown, "Account language: he\n");
+});
+
 test("encrypted same-context task reads reuse complete authority and reload changed/lost layers", () => {
   const fixture = structuredClone(mirror);
   fixture.instructions.company = { compiledMarkdown: "Полное проверенное правило. ".repeat(200),

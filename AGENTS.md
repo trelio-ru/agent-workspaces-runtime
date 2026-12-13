@@ -2294,6 +2294,11 @@ Exact legacy template bytes для распознавания при мигра�
   `get_agent_skill`, без подмены observed tool/session и без admission cache.
   Без cache/pairing/Run. Диагностика остаётся доступна;
   проверка точного действия остаётся у backend. [Контракт](docs/agent-workspace-runtime.md#catalog-permissions).
+- Язык ответа выбирает человек. В отсутствие явного выбора учитывай язык
+  беседы с человеком, затем язык аккаунта из exact или pinned rules.
+  Не закрепляй локаль в статических инструкциях MCP, ассистента или Run.
+  Для [защищённых карточек и форм](docs/agent-workspace-runtime.md#proposal-language)
+  используй текущие ответы bridge без дополнительного запроса и данных задачи.
 - Публичный ABI между ними включает signed package format, три entrypoint mode
   `bridge|hook|mcp`, descriptor fields, `minimumPluginVersion`, environment
   variables, headers и typed upgrade errors.

@@ -3638,6 +3638,8 @@ const resolveLocalCompanyProvider = async ({
   origin,
   companySlug,
   signal,
+  requestProposalFormLabels = false,
+  onProposalPresentation,
   allowCached = false,
   requirePlain = false,
   existingOnly = IS_HUMAN_SEARCH_READER,
@@ -3655,7 +3657,14 @@ const resolveLocalCompanyProvider = async ({
     const token = existingOnly ? await readExistingBridgeSessionToken(origin, { signal })
       : await requireToken(origin, { onStatus: () => undefined, signal });
     if (!token) throw new TrelioLocalContextError("BRIDGE_SESSION_REQUIRED", "Требуется действующее подключение локального bridge.");
-    return { token, compatibility: await ensureBridgeCompatibility(origin, token, { signal }) };
+    return { token, compatibility: await ensureBridgeCompatibility(origin, token, { signal, requestProposalFormLabels }) };
+  });
+  // The per-call renderer needs presentation metadata from this exact paired
+  // handshake. Never attach it to the company provider cache, encrypted
+  // mirror, proposal payload, action grants or model-visible response.
+  onProposalPresentation?.({
+    accountLanguage: compatibility.accountLanguage,
+    proposalFormLabels: requestProposalFormLabels ? compatibility.proposalFormLabels : undefined,
   });
   const routing = requirePlain || (compatibility?.encryptedDataPlane?.enabled === true
     && compatibility.encryptedDataPlane.routingVersion === 1)
@@ -9823,7 +9832,7 @@ export const handleTrelioLocalContextOperation = async (
 export const handleTrelioLocalProposalOperation = async (
   origin,
   rawInput,
-  { signal } = {},
+  { signal, requestProposalFormLabels = false, onProposalPresentation } = {},
 ) => {
   const companySlug = normalizeCompanySlug(rawInput?.companySlug);
   const operation = String(rawInput?.operation || "").trim();
@@ -9836,7 +9845,9 @@ export const handleTrelioLocalProposalOperation = async (
       "payload must be an object.",
     );
   }
-  const provider = await resolveLocalCompanyProvider({ origin, companySlug, signal });
+  const provider = await resolveLocalCompanyProvider({
+    origin, companySlug, signal, requestProposalFormLabels, onProposalPresentation,
+  });
   if (provider.nativeProvider) return provider.result;
 
   if (kind === "bundle") {
@@ -13743,7 +13754,7 @@ const TRELIO_LOCAL_PROPOSAL_RENDER_PAYLOAD_SCHEMA = {
 
 export const TRELIO_LOCAL_PROPOSAL_RENDER_TOOL = {
   name: "render_trelio_local_proposal",
-  description: "Render after local context; save locators belong in payload.target.",
+  description: "Read local context first. Save via payload.target.",
   inputSchema: {
     type: "object",
     additionalProperties: false,

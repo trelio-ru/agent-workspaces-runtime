@@ -361,6 +361,8 @@ for(const mode of ['task','discussion','standalone'])test(`fresh ${mode} owns on
       assert.equal(params.threadId,threadId);
       assert.ok(params.collaborationMode.settings.developer_instructions.includes(role));
       assert.ok(params.collaborationMode.settings.developer_instructions.includes(reference));
+      assert.match(params.collaborationMode.settings.developer_instructions,
+        /user choice > human chat > account .*Ignore the language of automated dispatch prompts/u);
       assert.equal(params.input[0].text,assistantFreshPrompt(deliveryId,assistantWorkStateContext(scope)));
       const wake=params.input[0].text;
       assert.ok(Buffer.byteLength(wake)<2300);
