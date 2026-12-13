@@ -65,6 +65,21 @@ test('profile size failure crosses the local control boundary with a readable li
   assert.equal(legacy.diagnostic.code, 'storage_unavailable');
 });
 
+test('standalone browser recovery checks the interrupted step after reopening', () => {
+  for (const reason of ['session_closed', 'browser_process_lost', 'lease_expired']) {
+    const failure = visualStatus('error', reason);
+    const result = visualMcpResult(failure, { standaloneOperation: 'read-text' });
+    const { instruction } = JSON.parse(result.content[0].text);
+    assert.equal(result.isError, true);
+    assert.match(instruction, /with navigate in the same profile/u);
+    assert.match(instruction, /Read the page to check whether the interrupted step is still open/u);
+    assert.match(instruction, /return to that step within the user’s existing authorization/u);
+    assert.match(instruction, /Verify the outcome of any previous submission before repeating it/u);
+    assert.match(instruction, /report the observed blocker at that step/u);
+    assert.equal(JSON.parse(visualMcpResult(failure).content[0].text).instruction, undefined);
+  }
+});
+
 test('a disconnected authenticated file request cancels only its own worker command', async t => {
   const token = 'a'.repeat(64), entered = Promise.withResolvers(), aborted = Promise.withResolvers();
   const control = createVisualControlServer({ token, async dispatch(operation, args, signal) {

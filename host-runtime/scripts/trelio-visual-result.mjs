@@ -66,7 +66,15 @@ const standaloneRecoveryInstructions = new Map([
   ['site_dialog_answer_unverified', 'The browser could not verify the dialog response. Continue independent work. Read the original site state after the dialog closes before repeating an action.'],
 ]);
 for (const reason of ['session_closed', 'browser_process_lost', 'lease_expired']) {
-  standaloneRecoveryInstructions.set(reason, 'Reopen the intended page with navigate in the same profile when the page address is known. Verify the state of any previous submission first. Continue independent work if reopening fails.');
+  // A restored profile can land on the site's starting page. The agent still
+  // needs to find the interrupted step and reconcile any previous submission.
+  standaloneRecoveryInstructions.set(reason, [
+    'Reopen the intended page with navigate in the same profile when the page address is known.',
+    'Read the page to check whether the interrupted step is still open.',
+    'If the site opens at a starting page, return to that step within the user’s existing authorization.',
+    'Verify the outcome of any previous submission before repeating it.',
+    'If you cannot resume, report the observed blocker at that step and continue independent work.',
+  ].join(' '));
 }
 const fail = () => { const error = new Error('VISUAL_RESULT_INVALID'); error.code = 'VISUAL_RESULT_INVALID'; throw error; };
 
