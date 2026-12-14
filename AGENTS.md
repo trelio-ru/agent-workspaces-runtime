@@ -1,5 +1,10 @@
 # AGENTS.md
 
+Remote MCP diagnostics preserve the provider's outer `isError` before wrapping
+the result for text delivery. Count it once as the fixed provider code. Keep
+the original receipt and omit provider data from telemetry.
+[Contract](docs/agent-skills-and-secrets.md#remote-mcp).
+
 Protected Telegram setup failures preserve only the reviewed provider code and
 bounded wait alongside the original process-exit bucket; see the
 [setup diagnostic contract](docs/assistant-scheduler.md#telegram-login-diagnostics).

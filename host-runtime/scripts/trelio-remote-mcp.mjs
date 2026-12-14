@@ -7410,6 +7410,11 @@ export const handleToolCall = async (origin, name, input, options = {}) =>
       : name === TRELIO_WORKSPACE_ACTION_TOOL.name ? input?.operation : name,
   });
 
+// The local Remote MCP receipt wraps the provider's result in a text-only
+// envelope. Carry the original protocol refusal privately to the observer so
+// successful delivery of that text is not counted as provider success.
+const remoteMcpRefusalResults = new WeakSet();
+
 /** Shared operation boundary for human and managed callers. Authentication,
  * namespace, pass and exact owner decisions belong to the selected profile;
  * HTTP/OAuth/PAT/forms/tool-policy/doctor/call remain one implementation. */
@@ -7593,11 +7598,13 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
           } : {}),
         },
       ), createOAuthVault);
-    return buildTextResult({
+    const receipt = buildTextResult({
       toolName,
       result: compactLocalMcpResult(result),
       trust: "untrusted_external_data",
     });
+    if (result?.isError === true) remoteMcpRefusalResults.add(receipt);
+    return receipt;
   }
   if (name === "forget_remote_agent_skill_credential") {
     const oauth = resolved.remoteMcp.config.authentication.type === "oauth2_pkce";
@@ -8363,11 +8370,12 @@ export const handleLocalMcpMessage = async (
       if (codexMcpUnified && (uri === TRELIO_LOCAL_PROPOSAL_RESOURCE_URI || route?.unified === false)) {
         result._meta = withLocalProposalResource(result._meta, localProposalResourceUri(route?.language, true));
       }
-      // Provider errors remain opaque. Only the exact native secret adapter
-      // may report the compatible admission bucket.
+      // Provider errors remain opaque. The private marker only carries the
+      // admitted response's protocol flag from before the receipt was built.
+      const providerRefused = result?.isError === true || remoteMcpRefusalResults.has(value);
       try { recordDiagnostic?.(message.params?.name, nativeTool === TRELIO_BROWSER_TOOL.name ? undefined : message.params?.arguments,
         secretAdmission ? LEGACY_RUNTIME_ADMISSION_CODE
-          : result?.isError === true ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK"); }
+          : providerRefused ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK"); }
       catch { /* Keep original result. */ }
       return {
         jsonrpc: "2.0",

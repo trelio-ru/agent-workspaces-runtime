@@ -24,6 +24,7 @@ import {
   collectCredentialThroughLoopback,
   confirmRemoteWriteAction,
   doctorWithCredential,
+  executeRemoteMcpTool,
   fingerprintCompanySkillApplyPlan,
   fingerprintRemoteMcpConfig,
   handleLocalMcpMessage as handleLocalMcpMessageProduction,
@@ -1899,6 +1900,40 @@ const strictReadOnlyTool = (name) => ({
     readOnlyHint: true,
     destructiveHint: false,
   },
+});
+
+test("the Remote MCP text wrapper preserves provider refusals in closed telemetry", async () => {
+  const name = "call_remote_agent_skill_tool";
+  const toolName = "read_sample";
+  const content = [{ type: "text", text: "PRIVATE_CANARY: an error-looking message is still opaque" }];
+  for (const [providerResult, expected] of [
+    [{ content, isError: true, structuredContent: { code: "PRIVATE_CANARY" } }, "REMOTE_MCP_PROVIDER_ERROR"],
+    [{ content, structuredContent: { isError: true } }, "OK"],
+  ]) {
+    let calls = 0;
+    const observed = [];
+    const reply = await handleLocalMcpMessage({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { toolName, arguments: {} } },
+    }, {
+      callTool: (origin, method, args, { signal }) => executeRemoteMcpTool(origin, method, args, {
+        signal, resolveDeclaration: async () => resolvedLiveReadOnly, loadCredential: async () => null,
+        httpRequest: async ({ payload }) => {
+          if (payload.method === "notifications/initialized") return { message: null };
+          const result = payload.method === "initialize"
+            ? { capabilities: { tools: {} }, protocolVersion: liveReadOnlyConfig.protocolVersion }
+            : payload.method === "tools/list" ? { tools: [strictReadOnlyTool(toolName)] } : providerResult;
+          if (payload.method === "tools/call") calls += 1;
+          return { message: { jsonrpc: "2.0", id: payload.id, result } };
+        },
+      }),
+      recordDiagnostic: (tool, _args, code) => observed.push([tool, code]),
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(reply.result, { content: [{ type: "text", text: JSON.stringify({
+      toolName, result: providerResult, trust: "untrusted_external_data",
+    }) }] });
+    assert.deepEqual(observed, [[name, expected]]);
+  }
 });
 
 const routedFallbackReasons = [
