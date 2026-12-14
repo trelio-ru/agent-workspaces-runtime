@@ -16,38 +16,61 @@ const canonical = managed("Папка привязана к компании «C
 const localBridge = { findTrelioWorkingFolderRoot, readWorkingFolderInstructionFile };
 const execFileAsync = promisify(execFile);
 
-test("browser confirmation uses only a local listener and sends its verifier to the exact challenge", async () => {
-  const id = randomUUID();
-  const receipt = "A".repeat(43);
-  let port, challenge, callback;
-  const bridge = {
-    loadToken: async () => "twb_fixture",
-    request: async (origin, token, endpoint, request) => {
-      assert.equal(origin, "https://trelio.ru");
-      assert.equal(token, "twb_fixture");
-      const input = JSON.parse(request.body);
-      if (!endpoint.endsWith("/finish")) {
-        assert.equal(input.provider, "mimo-desktop");
-        ({ port, codeChallenge: challenge } = input);
-        return { json: async () => ({ id }) };
-      }
-      assert.match(endpoint, new RegExp(`/${id}/finish$`, "u"));
-      assert.equal(input.receipt, receipt);
-      assert.equal(createHash("sha256").update(input.verifier).digest("base64url"), challenge);
-      return { json: async () => ({ connected: true }) };
-    },
-  };
-  assert.deepEqual(await confirmDesktopBrowser("https://trelio.ru", { companySlug: "company-a", provider: "mimo-desktop" }, {
-    bridge,
-    openBrowser: async url => {
-      assert.equal(url, `https://trelio.ru/company-a/agent-work/?confirmComputer=${id}`);
-      const base = `http://127.0.0.1:${port}`;
-      assert.equal((await fetch(`${base}/wrong?receipt=${receipt}`)).status, 403);
-      callback = await fetch(`${base}/trelio-device?receipt=${receipt}`, { redirect: "manual" });
-    },
-  }), { connected: true });
-  assert.equal(callback.status, 303);
-  assert.equal(callback.headers.get("location"), "https://trelio.ru/company-a/agent-work/");
+test("desktop onboarding opens browser confirmation on the working site and finishes through the paired API", async t => {
+  const cases = [
+    { clientKind: "minimax-code", apiOrigin: "https://trelio.ru", browserOrigin: "https://fippo.to" },
+    { clientKind: "mimo-desktop", apiOrigin: "https://fippo.ru", browserOrigin: "https://fippo.to" },
+    { clientKind: "minimax-code", apiOrigin: "https://fippo.to", browserOrigin: "https://fippo.to" },
+    { clientKind: "minimax-code", apiOrigin: "https://trelio.example", browserOrigin: "https://trelio.example" },
+  ];
+  for (const { clientKind, apiOrigin, browserOrigin } of cases) {
+    await t.test(`${clientKind} paired with ${apiOrigin}`, async () => {
+      const id = randomUUID();
+      const receipt = "A".repeat(43);
+      const connections = "/api/agent-workspaces";
+      const returnUrl = `${browserOrigin}/company-a/agent-work/`;
+      let port, challenge, openedUrl, callback;
+      const bridge = {
+        loadToken: async origin => {
+          assert.equal(origin, apiOrigin);
+          return "twb_fixture";
+        },
+        request: async (origin, token, endpoint, request) => {
+          assert.equal(origin, apiOrigin);
+          assert.equal(token, "twb_fixture");
+          const input = JSON.parse(request.body);
+          if (endpoint === `${connections}/companies/company-a/desktop-connections/challenges`) {
+            assert.equal(input.provider, clientKind);
+            ({ port, codeChallenge: challenge } = input);
+            return { json: async () => ({ id }) };
+          }
+          assert.equal(endpoint, `${connections}/desktop-connections/challenges/${id}/finish`);
+          assert.equal(input.receipt, receipt);
+          assert.equal(createHash("sha256").update(input.verifier).digest("base64url"), challenge);
+          return { json: async () => ({ connected: true }) };
+        },
+      };
+      const result = await handleToolCall(apiOrigin, "diagnose_trelio_installation", {
+        clientKind, intent: "onboarding",
+        folderOnboarding: { companySlug: "company-a", confirmBrowser: true },
+      }, {
+        confirmDesktopBrowserOperation: (origin, scope, execution) => confirmDesktopBrowser(origin, scope, {
+          ...execution,
+          bridge,
+          openBrowser: async url => {
+            openedUrl = url;
+            const base = `http://127.0.0.1:${port}`;
+            assert.equal((await fetch(`${base}/wrong?receipt=${receipt}`)).status, 403);
+            callback = await fetch(`${base}/trelio-device?receipt=${receipt}`, { redirect: "manual" });
+          },
+        }),
+      });
+      assert.deepEqual(JSON.parse(result.content[0].text), { connected: true });
+      assert.equal(openedUrl, `${returnUrl}?confirmComputer=${id}`);
+      assert.equal(callback.status, 303);
+      assert.equal(callback.headers.get("location"), returnUrl);
+    });
+  }
 });
 const state = { runtimeSessionId: "11111111-1111-4111-8111-111111111111",
   observation: { clientFamily: "codex" }, expiresAt: new Date(Date.now() + 60_000).toISOString() };

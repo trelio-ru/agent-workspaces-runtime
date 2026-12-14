@@ -137,8 +137,8 @@ publication tooling также остаются вне этого публичн
   A desktop-profile refusal can use the current native Codex session on the
   original bridge. The server verifies that session before creating a request.
   Other failures report the actual stage and reviewed diagnostics without replay.
-  Codex opens and returns to the Fippo work site on `fippo.to` for the
-  production aliases. Keep both challenge requests on the original paired API origin.
+  All desktop clients open and return to the Fippo work site on `fippo.to` for
+  the production aliases. Keep both challenge requests on the original paired API origin.
   The wizard shows the browser action until confirmation succeeds. Link additional
   browser profiles from Trelio’s «Работа с агентом» section.
   The opener reports preparation. An exact native chat checks one App receipt;

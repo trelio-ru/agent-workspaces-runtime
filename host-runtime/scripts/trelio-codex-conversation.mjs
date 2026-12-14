@@ -580,13 +580,11 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
   const verifier = crypto.randomBytes(32).toString("base64url");
   const codeChallenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const base = "/api/agent-workspaces/desktop-connections/challenges";
-  // Codex can keep a paired API connection on a legacy Fippo domain.
-  // Open the confirmation and return page on the working site where the
-  // browser session lives. Both challenge requests still use the paired API
-  // origin. Only the known production aliases imply the public site, so a
-  // separate deployment keeps its own approval page.
-  const browserOrigin = provider === "codex" && FIPPO_LEGACY_WEB_ORIGINS.has(new URL(origin).origin)
-    ? FIPPO_WORK_WEB_ORIGIN : origin;
+  // Every desktop client confirms on the Fippo work site, where the browser's
+  // session and remembered profile live. The paired API origin still owns
+  // challenge creation and completion. Only the known production aliases
+  // map to the public site, so separate deployments keep their own page.
+  const browserOrigin = FIPPO_LEGACY_WEB_ORIGINS.has(new URL(origin).origin) ? FIPPO_WORK_WEB_ORIGIN : origin;
   const page = new URL(`/${encodeURIComponent(companySlug)}/agent-work/`, browserOrigin);
   let challengeId, port, finishing = false, finishError;
   let complete;
