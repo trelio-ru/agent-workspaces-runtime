@@ -658,6 +658,7 @@ test("run-bound actions accept an exact identity without a model-carried cwd", a
     origin: "https://trelio.example",
     startDirectory: actionWorkingDirectory,
     exactRunOnly: true,
+    selectExactWorkingDirectory: true,
   });
   assert.deepEqual(captured, {
     origin: "https://trelio.example/path",

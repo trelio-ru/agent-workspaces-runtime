@@ -14419,7 +14419,8 @@ const pathEntryExists = async (candidatePath) => {
 };
 
 export const resolveRegisteredWorkspaceRootDirectory = async (
-  { workspaceId, runId, origin, startDirectory = process.cwd(), exactRunOnly = false },
+  { workspaceId, runId, origin, startDirectory = process.cwd(), exactRunOnly = false,
+    selectExactWorkingDirectory = false },
   { readRegistry = readRunRegistry } = {},
 ) => {
   const candidates = [];
@@ -14510,17 +14511,23 @@ export const resolveRegisteredWorkspaceRootDirectory = async (
     // Это только выбор пути, прежний live/Git preflight остаётся обязательным.
     const currentDirectory = await fs.realpath(startDirectory).catch(() => null);
     const currentCandidates = [];
+    const explicitlySelectedRoots = [];
     if (currentDirectory) {
       for (const candidate of selectedCandidates) {
         const realRoot = await fs.realpath(candidate.rootDirectory).catch(() => null);
         if (!realRoot) continue;
         const relative = path.relative(realRoot, currentDirectory);
+        // The retry of an already-open Run can explicitly name a root from
+        // the refusal. A containing parent must not make that exact selection
+        // ambiguous again. Ambient cwd and the open path keep the old rules.
+        if (exactRunOnly && selectExactWorkingDirectory && relative === "") explicitlySelectedRoots.push(candidate);
         if (
           relative === ""
           || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
         ) currentCandidates.push(candidate);
       }
     }
+    if (explicitlySelectedRoots.length === 1) return explicitlySelectedRoots[0].rootDirectory;
     if (currentCandidates.length === 1) return currentCandidates[0].rootDirectory;
 
     // A managed working-folder binding defines one canonical persistent path

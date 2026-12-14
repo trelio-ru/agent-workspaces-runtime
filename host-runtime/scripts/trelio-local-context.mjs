@@ -11487,6 +11487,7 @@ const resolveWorkspaceActionWorkingDirectory = async (
       origin: normalizeOrigin(origin),
       startDirectory: invocation.workingDirectory ?? process.cwd(),
       exactRunOnly: true,
+      selectExactWorkingDirectory: invocation.workingDirectory !== null,
     });
   } catch (error) {
     if (error instanceof WorkspaceDirectoryRequiredError) {
@@ -11954,11 +11955,15 @@ export const handleTrelioWorkspaceActionOperation = async (origin, rawInput, opt
     return manager.poll(key, invocation.parameters.finishOperationId, options.signal, scope);
   }
   if (invocation.operation === "finish") {
+    // A Run-bound continuation selects the registered root. Its workspace/
+    // is the child cwd and could itself be inside another registered root.
+    // Legacy callers without runIdentity still pass a literal child cwd.
+    const workingDirectory = invocation.runIdentity ? path.dirname(directory) : directory;
     return manager.start({ key, scope, fingerprint: JSON.stringify(invocation.argumentsList), signal: options.signal,
-      pollAction: { schemaVersion: 1, operation: "status", workingDirectory: directory,
+      pollAction: { schemaVersion: 1, operation: "status", workingDirectory,
         ...(rawInput.runIdentity ? { runIdentity: rawInput.runIdentity } : {}) },
       execute: (onProgress) => executeTrelioWorkspaceActionOperation(origin,
-        { ...rawInput, workingDirectory: directory }, { ...options, signal: undefined, onProgress }),
+        { ...rawInput, workingDirectory }, { ...options, signal: undefined, onProgress }),
     });
   }
   const active = manager.active(key);

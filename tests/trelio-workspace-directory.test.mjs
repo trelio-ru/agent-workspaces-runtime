@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { assistantArtifactPathDigest } from "../host-runtime/scripts/trelio-local-path.mjs";
+import { createWorkspaceFinishOperations } from "../host-runtime/scripts/trelio-workspace-finish-progress.mjs";
 import {
   formatBridgeCommandError,
   resolveRegisteredWorkspaceRootDirectory,
@@ -558,9 +559,11 @@ test("identity-bound status and finish leave a different Run's checkout alone", 
   }
 });
 
-test("duplicate copies of an opened Run give a usable cwd hint for the original action", async (t) => {
+test("duplicate copies of an opened Run give a usable cwd hint even for a nested root", async (t) => {
   const f = await fixture(t);
-  const duplicate = await f.add("second copy of first run", firstRun);
+  const duplicate = await f.add(path.join("first root", "nested copy"), firstRun);
+  await assert.rejects(f.resolve({ runId: firstRun, exactRunOnly: true, startDirectory: duplicate }),
+    { code: WORKSPACE_DIRECTORY_REQUIRED }, "an implicit cwd still describes both containing roots");
   const action = { schemaVersion: 1, operation: "status", parameters: {},
     runIdentity: { workspaceId, runId: firstRun } };
   const resolveRunRootDirectory = (input) => resolveRegisteredWorkspaceRootDirectory({
@@ -588,6 +591,47 @@ test("duplicate copies of an opened Run give a usable cwd hint for the original 
       return { stdout: '{"dirty":false}', stderr: "" };
     },
   });
+});
+
+test("managed finish keeps the selected nested Run root through its polling continuation", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const duplicate = await f.add(path.join("first root", "nested copy"), firstRun);
+  const checkout = path.join(duplicate, "workspace");
+  const started = Promise.withResolvers();
+  const child = Promise.withResolvers();
+  t.after(() => child.resolve({ stdout: "accepted", stderr: "" }));
+  const launches = [];
+  const runIdentity = { workspaceId, runId: firstRun };
+  const options = {
+    finishOperations: createWorkspaceFinishOperations({ waitMs: 2 }),
+    resolveRunRootDirectory: (input) => resolveRegisteredWorkspaceRootDirectory(input, {
+      readRegistry: async () => f.roots,
+    }),
+    resolveFinishRunIdentity: async (directory) => {
+      assert.equal(directory, checkout);
+      return runIdentity;
+    },
+    runBridge: async (_origin, _argv, { cwd }) => {
+      launches.push(cwd);
+      started.resolve();
+      return child.promise;
+    },
+  };
+  const first = await handleTrelioWorkspaceActionOperation(origin, {
+    schemaVersion: 1, operation: "finish", runIdentity, workingDirectory: duplicate,
+    parameters: { summary: "Подготовлен итог" },
+  }, options);
+  assert.equal(first.state, "running");
+  assert.equal(first.nextCall.arguments.workingDirectory, duplicate);
+  assert.deepEqual(first.nextCall.arguments.runIdentity, runIdentity);
+  // The short observation wait can expire before the worker finishes
+  // resolving the Run's directory. Observe its launch before completing it.
+  await started.promise;
+  child.resolve({ stdout: "accepted", stderr: "" });
+  const final = await handleTrelioWorkspaceActionOperation(origin, first.nextCall.arguments, options);
+  assert.equal(final.state, "completed");
+  assert.equal(final.operationId, first.operationId);
+  assert.deepEqual(launches, [checkout]);
 });
 
 test("directory recovery ignores missing, corrupt, wrong-scope and invalid-Run registry entries", async (t) => {

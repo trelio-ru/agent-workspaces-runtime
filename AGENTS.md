@@ -2577,6 +2577,8 @@ after the browser closes. Keep browser operations and assertions single-run.
 - Выбор рабочей папки – [контракт](docs/agent-workspace-runtime.md#выбор-локальной-папки).
   Считать физические каталоги, а не варианты написания пути в реестре.
   Действия с `runIdentity` требуют exact Run checkout, переиспользование — только при open.
+  При вложенных копиях явно выбранный корень того же Run важнее содержащего
+  каталога. Продолжение `finish` сохраняет выбранный корень.
   Только подтверждённый terminal legacy Run без всего `workspace/` может
   уступить существующей привязанной копии. Обычные проверки local Git и native
   Run идут до claim; старые каталоги не удаляются.
