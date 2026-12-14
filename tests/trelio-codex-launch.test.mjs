@@ -701,6 +701,8 @@ test("Codex opens browser confirmation through its observed session when the exi
     const request = fixture.bridge.request;
     fixture.bridge.request = async (origin, token, endpoint, options = {}) => {
       if (endpoint.endsWith("/desktop-connections/challenges")) {
+        assert.equal(origin, fixture.origin, "Challenge creation uses the original bridge origin");
+        assert.equal(token, "twb_wizard-fixture");
         const body = JSON.parse(options.body);
         calls.push(body.runtimeSessionId ?? null);
         assert.equal(body.runtimeSessionProof, undefined, "A native setup proof cannot be sent to a different endpoint");
@@ -716,7 +718,11 @@ test("Codex opens browser confirmation through its observed session when the exi
         port = body.port;
         return { json: async () => ({ id }) };
       }
-      if (endpoint.endsWith("/finish")) return { json: async () => ({ connected: true }) };
+      if (endpoint.endsWith("/finish")) {
+        assert.equal(origin, fixture.origin, "Challenge completion uses the original bridge origin");
+        assert.equal(token, "twb_wizard-fixture");
+        return { json: async () => ({ connected: true }) };
+      }
       if (endpoint.includes("/codex-connection")) {
         assert.equal(new URL(endpoint, origin).searchParams.get("runtimeSessionId"), runtimeSessionId);
       }
@@ -725,11 +731,14 @@ test("Codex opens browser confirmation through its observed session when the exi
     };
     fixture.bridge.openBrowser = async url => {
       const page = new URL(url);
+      assert.equal(page.origin, "https://fippo.to", "Open the working site directly from a legacy bridge");
+      assert.equal(page.pathname, "/company-a/agent-work/");
       assert.equal(page.searchParams.get("confirmComputer"), id);
       assert.equal(page.searchParams.has("runtimeSessionId"), false);
       assert.equal(page.searchParams.has("reuseBrowser"), false);
-      assert.equal((await fetch(`http://127.0.0.1:${port}/trelio-device?receipt=${receipt}`,
-        { redirect: "manual" })).status, 303);
+      const callback = await fetch(`http://127.0.0.1:${port}/trelio-device?receipt=${receipt}`, { redirect: "manual" });
+      assert.equal(callback.status, 303);
+      assert.equal(callback.headers.get("location"), "https://fippo.to/company-a/agent-work/");
       opens++;
     };
     const bind = () => requestCodexBrowserBinding(fixture, threadId, {

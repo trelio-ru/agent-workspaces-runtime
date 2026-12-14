@@ -11,6 +11,8 @@ import { projectFolderGitHistoryBlocker } from "./trelio-folder-onboarding.mjs";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const NAVIGATION_THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const FIPPO_WORK_WEB_ORIGIN = "https://fippo.to";
+const FIPPO_LEGACY_WEB_ORIGINS = new Set(["https://trelio.ru", "https://fippo.ru"]);
 
 export const normalizeCodexNavigationThreadId = (value) => (
   typeof value === "string" && value.length === 36 && NAVIGATION_THREAD_ID.test(value)
@@ -578,7 +580,14 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
   const verifier = crypto.randomBytes(32).toString("base64url");
   const codeChallenge = crypto.createHash("sha256").update(verifier).digest("base64url");
   const base = "/api/agent-workspaces/desktop-connections/challenges";
-  const page = new URL(`/${encodeURIComponent(companySlug)}/agent-work/`, origin);
+  // Codex can keep a paired API connection on a legacy Fippo domain.
+  // Open the confirmation and return page on the working site where the
+  // browser session lives. Both challenge requests still use the paired API
+  // origin. Only the known production aliases imply the public site, so a
+  // separate deployment keeps its own approval page.
+  const browserOrigin = provider === "codex" && FIPPO_LEGACY_WEB_ORIGINS.has(new URL(origin).origin)
+    ? FIPPO_WORK_WEB_ORIGIN : origin;
+  const page = new URL(`/${encodeURIComponent(companySlug)}/agent-work/`, browserOrigin);
   let challengeId, port, finishing = false, finishError;
   let complete;
   const result = new Promise(resolve => { complete = resolve; });
@@ -1960,8 +1969,8 @@ export const createDeepseekDesktopNavigation = ({
       // The second keeps the editable paragraph visually empty but present.
       // The public draft link can migrate without changing the paired origin
       // used by the private bridge or the folder identity checks above.
-      const taskLink = ["https://trelio.ru", "https://fippo.ru"].includes(taskUrl.origin)
-        ? new URL(taskUrl.pathname, "https://fippo.to").href : taskUrl.href;
+      const taskLink = FIPPO_LEGACY_WEB_ORIGINS.has(taskUrl.origin)
+        ? new URL(taskUrl.pathname, FIPPO_WORK_WEB_ORIGIN).href : taskUrl.href;
       return reply({ kind: "start", workspaceId: selected.workspaceId,
         prompt: `Fippo Agent Workspaces ${taskLink} \u2060\n\n\u2060` });
     } catch {
