@@ -22425,6 +22425,14 @@ const hasUnmanagedWorkspaceRootEntries = async (rootDirectory) => {
       continue;
     }
 
+    // Encrypted uploads own one child per Run. Publication removes that
+    // child, leaving its shared parent behind. Only an empty real directory
+    // is inert. Never follow a link or discard a staged upload as residue.
+    if (entry.name === ".encrypted-uploads" && entry.isDirectory() && !entry.isSymbolicLink()
+      && (await fs.readdir(path.join(rootDirectory, entry.name))).length === 0) {
+      continue;
+    }
+
     if (!(await inspectBenignWorkspaceMetadataFile(rootDirectory, entry.name)).isBenign) {
       return true;
     }

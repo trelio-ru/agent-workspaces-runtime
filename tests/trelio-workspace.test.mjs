@@ -4134,6 +4134,18 @@ test("future Runs reuse one persistent Workspace folder and sync accepted head b
       claimedAt: staleActivityAt,
       lastUsedAt: staleActivityAt,
     }));
+    // A prior encrypted publish removes its own per-Run staging area.
+    // Even an empty per-Run subdirectory still belongs to that upload.
+    const cache = path.join(path.dirname(firstMetadataPath), ".encrypted-uploads");
+    const upload = path.join(cache, runId);
+    await mkdir(upload, { recursive: true, mode: 0o700 });
+    await assert.rejects(execFileAsync(process.execPath, command, executionOptions),
+      /TRELIO_WORKSPACE_RUN_RECLAIM_REQUIRED/u);
+    assert.equal(startCount, 1);
+    assert.deepEqual(await readdir(cache), [runId]);
+    await rm(upload, { recursive: true });
+    // The remaining empty parent is ordinary bridge layout. Leave it intact
+    // and reuse the exact same root under the usual native and Git checks.
     const eventOffset = events.length;
     const secondOpen = await execFileAsync(process.execPath, command, executionOptions);
     assert.equal(secondOpen.stdout.trim(), expectedWorkspaceDirectory);

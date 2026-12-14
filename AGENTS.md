@@ -41,6 +41,11 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- The empty `.encrypted-uploads` parent is part of the shared Workspace
+  layout after publication. A link or any remaining entry still counts as
+  local work during root reuse, migration and retention.
+
+
 - Каталог инструментов ассистента показывает публичные схемы. Прямой MCP
   и legacy hook используют одну политику допуска из объявления команды.
   `use_assistant_skill` подписывается в обычном чате по данным текущего
