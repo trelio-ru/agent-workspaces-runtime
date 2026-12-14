@@ -668,16 +668,18 @@ test("manual Codex setup verifies the exact managed folder before opening browse
   assert.equal(await fs.readFile(instructions, "utf8"), canonical);
 });
 
-const requestCodexBrowserBinding = async (fixture, threadId, options) => {
+const requestCodexBrowserBinding = async (fixture, threadId, options, hostOptions = {}) => {
   const { result } = await handleLocalMcpMessage({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: {
-      name: "diagnose_trelio_installation", _meta: { threadId },
+      name: "diagnose_trelio_installation", _meta: { threadId,
+        "x-codex-turn-metadata": { thread_id: threadId, turn_id: "fixture-turn", model: "fixture-model" } },
       arguments: { clientKind: "codex", intent: "onboarding",
         folderOnboarding: { companySlug: "company-a", confirmBrowser: true } },
     },
   }, {
     origin: fixture.origin,
     clientInfo: { name: "codex-mcp-client", version: "fixture" },
+    ...hostOptions,
     callTool: (origin, tool, input, context) => handleToolCall(origin, tool, input, {
       ...context, confirmDesktopBrowserOperation: (source, scope, execution) =>
         confirmDesktopBrowser(source, scope, { ...execution, bridge: fixture.bridge }),
@@ -686,6 +688,82 @@ const requestCodexBrowserBinding = async (fixture, threadId, options) => {
   });
   return JSON.parse(result.content[0].text);
 };
+
+test("Codex opens browser confirmation through its observed session when the existing bridge needs one", async t => {
+  for (const needsFolder of [false, true]) await t.test(needsFolder ? "register the bound folder" : "already registered", async t => {
+    const fixture = await wizardFixture(t, false, { openWizard: false });
+    const folderPath = path.join(fixture.root, "Bound company");
+    await fs.mkdir(folderPath);
+    await fs.writeFile(path.join(folderPath, "AGENTS.md"), canonical);
+    const threadId = randomUUID(), runtimeSessionId = randomUUID(), id = randomUUID(), receipt = "B".repeat(43);
+    const calls = [];
+    let port, observed = false, opens = 0;
+    const request = fixture.bridge.request;
+    fixture.bridge.request = async (origin, token, endpoint, options = {}) => {
+      if (endpoint.endsWith("/desktop-connections/challenges")) {
+        const body = JSON.parse(options.body);
+        calls.push(body.runtimeSessionId ?? null);
+        assert.equal(body.runtimeSessionProof, undefined, "A native setup proof cannot be sent to a different endpoint");
+        if (!body.runtimeSessionId) {
+          const message = "A paired human desktop connection is required.";
+          throw new TrelioApiError(403, message, null, null, { message });
+        }
+        assert.equal(body.runtimeSessionId, runtimeSessionId);
+        if (needsFolder && !fixture.puts) {
+          const message = "Сначала завершите настройку Codex на этом компьютере.";
+          throw new TrelioApiError(403, message, null, null, { message });
+        }
+        port = body.port;
+        return { json: async () => ({ id }) };
+      }
+      if (endpoint.endsWith("/finish")) return { json: async () => ({ connected: true }) };
+      if (endpoint.includes("/codex-connection")) {
+        assert.equal(new URL(endpoint, origin).searchParams.get("runtimeSessionId"), runtimeSessionId);
+      }
+      if (options.method === "PUT") assert.equal(JSON.parse(options.body).runtimeSessionId, runtimeSessionId);
+      return request(origin, token, endpoint, options);
+    };
+    fixture.bridge.openBrowser = async url => {
+      const page = new URL(url);
+      assert.equal(page.searchParams.get("confirmComputer"), id);
+      assert.equal(page.searchParams.has("runtimeSessionId"), false);
+      assert.equal(page.searchParams.has("reuseBrowser"), false);
+      assert.equal((await fetch(`http://127.0.0.1:${port}/trelio-device?receipt=${receipt}`,
+        { redirect: "manual" })).status, 303);
+      opens++;
+    };
+    const bind = () => requestCodexBrowserBinding(fixture, threadId, {
+      readCodexBrowserFolder: actualThread => {
+        assert.equal(needsFolder, true, "An already registered device does not need a folder read");
+        assert.equal(actualThread, threadId);
+        return { folderPath };
+      },
+      confirmCodexFolderBrowser: (origin, input, context) =>
+        confirmManualCodexBrowser(origin, input, { ...context, bridge: fixture.bridge }),
+    }, {
+      prepareCodexBrowserArguments: ({ metadata, clientInfo, input, toolName }) => {
+        assert.equal(metadata.threadId, threadId);
+        assert.equal(metadata["x-codex-turn-metadata"].turn_id, "fixture-turn");
+        assert.equal(clientInfo.name, "codex-mcp-client");
+        assert.deepEqual(input, { companySlug: "company-a" });
+        assert.equal(toolName, "mcp__trelio__prepare_codex_connection");
+        return observed ? { runtimeSessionProof: { runtimeSessionId, signature: "private-fixture-proof" } } : input;
+      },
+    });
+
+    const refused = await bind();
+    assert.equal(refused.code, "TRELIO_BACKEND_HTTP_403");
+    assert.equal(refused.details.stage, "create_challenge");
+    assert.deepEqual(calls, [null], "Missing native observation preserves the original 403");
+    assert.equal(opens, 0);
+
+    observed = true;
+    assert.deepEqual(await bind(), { connected: true });
+    assert.deepEqual(calls, [null, null, runtimeSessionId, ...(needsFolder ? [runtimeSessionId] : [])]);
+    assert.equal(fixture.puts, needsFolder ? 1 : 0);
+    assert.equal(opens, 1);
+  });
+});
 
 test("Codex recovers the browser-only 403 in the same call by verifying its bound native project", async t => {
   const fixture = await wizardFixture(t, true, { openWizard: false });

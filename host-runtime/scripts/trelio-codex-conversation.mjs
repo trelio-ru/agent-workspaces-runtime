@@ -539,6 +539,14 @@ const desktopBrowserFailures = new WeakMap();
 const desktopBrowserDeviceDigest = token => crypto.createHash("sha256").update(token).digest("hex");
 export const readDesktopBrowserFailureStage = error => desktopBrowserFailures.get(error)?.stage;
 
+const assertOriginalBrowserDevice = (token, previousChallengeError) => {
+  // Both recovery paths can wait on another local component. A new credential
+  // appearing during that wait must not inherit the original browser request.
+  if (previousChallengeError && desktopBrowserFailures.get(previousChallengeError)?.deviceDigest !== desktopBrowserDeviceDigest(token)) {
+    throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
+  }
+};
+
 const desktopBrowserStep = async (stage, operation, token) => {
   try { return await operation(); }
   catch (error) {
@@ -565,6 +573,7 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
   const signal = dependencies.signal ? AbortSignal.any([deadline, dependencies.signal]) : deadline;
   const token = await desktopBrowserStep("device", () => bridge.loadToken(origin, { signal }));
   if (!token?.startsWith("twb_")) throw wizardError("CODEX_CONNECTION_PAIRING_REQUIRED");
+  assertOriginalBrowserDevice(token, dependencies.previousChallengeError);
   await dependencies.prepareFolder?.({ bridge, token, signal });
   const verifier = crypto.randomBytes(32).toString("base64url");
   const codeChallenge = crypto.createHash("sha256").update(verifier).digest("base64url");
@@ -944,14 +953,10 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
   if (!safeFolderPath(folderPath) || typeof companySlug !== "string" || !/^[a-z0-9][a-z0-9_-]{0,119}$/u.test(companySlug)) {
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
   }
-  const { context, token, bridge } = await liveWizardContext(origin, { companySlug }, dependencies, dependencies.signal);
-  const { previousChallengeError } = dependencies;
-  // Only the original paired device may repair the rejected challenge. The
-  // private digest prevents registering under a different grant after a
-  // concurrent account change while reading the native Codex directory.
-  if (previousChallengeError && desktopBrowserFailures.get(previousChallengeError)?.deviceDigest !== desktopBrowserDeviceDigest(token)) {
-    throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
-  }
+  const { previousChallengeError, runtimeSessionId } = dependencies;
+  const connection = { companySlug, ...(runtimeSessionId && { runtimeSessionId }) };
+  const { context, token, bridge } = await liveWizardContext(origin, connection, dependencies, dependencies.signal);
+  assertOriginalBrowserDevice(token, previousChallengeError);
   const busyKey = wizardBindingKey(origin, token, context);
   if (wizardBusy.has(busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
   wizardBusy.add(busyKey);
@@ -961,7 +966,7 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     const inspect = () => inspectCodexLaunchFolder(resolvedPath, { bridge, filesystem });
     const verifyAccount = async () => {
       dependencies.signal?.throwIfAborted();
-      const current = await liveWizardContext(origin, { companySlug }, dependencies, dependencies.signal);
+      const current = await liveWizardContext(origin, connection, dependencies, dependencies.signal);
       if (busyKey !== wizardBindingKey(origin, current.token, current.context)) {
         throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
       }
@@ -999,6 +1004,7 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     await verifyWizardFolderReadiness(folder.folderPath, context.company, checks);
     const receipt = await (dependencies.register ?? registerAndVerifyCodexLaunchFolder)({
       origin, token, folder, signal: dependencies.signal,
+      ...(runtimeSessionId && { state: { runtimeSessionId } }),
     }, dependencies);
     if (receipt?.verified !== true) throw wizardError("CODEX_CONNECTION_REGISTRATION_UNCONFIRMED");
     const recheck = async () => {
@@ -1009,7 +1015,7 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
     try {
       // Keep the browser challenge on the same verified device as registration.
       const result = await (dependencies.confirmBrowser ?? confirmDesktopBrowser)(origin,
-        { companySlug, provider: "codex", reuseBrowser: !previousChallengeError },
+        { ...connection, provider: "codex", reuseBrowser: !previousChallengeError },
         { ...dependencies, bridge: { ...bridge, loadToken: async () => token } });
       await recheck();
       return result;

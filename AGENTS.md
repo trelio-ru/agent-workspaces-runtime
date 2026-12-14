@@ -134,6 +134,8 @@ publication tooling также остаются вне этого публичн
   Manual Codex setup applies the existing folder plan only to the exact native chat root with a missing binding. Preserve a competing scope in the planner and CAS. Browser reuse is verified by Trelio for the current browser and device.
   Browser-only repair registers an existing matching native chat folder on the
   same paired device only after the server's pre-challenge setup refusal.
+  A desktop-profile refusal can use the current native Codex session on the
+  original bridge. The server verifies that session before creating a request.
   Other failures report the actual stage and reviewed diagnostics without replay.
   The wizard shows the browser action until confirmation succeeds. Link additional
   browser profiles from Trelio’s «Работа с агентом» section.

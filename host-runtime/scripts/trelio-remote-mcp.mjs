@@ -546,13 +546,15 @@ export class RemoteMcpHostError extends Error {
   }
 }
 
-// Current production returns a fixed AccessDeniedError message for this exact
-// pre-insert guard. A bare 403 (scope, account or policy) must never be treated
-// as authority to register a folder and submit another challenge.
+// Current production returns fixed AccessDeniedError messages for these
+// pre-insert guards. A bare 403 (scope, account or policy) never authorizes
+// preparing a session, registering a folder, or submitting another challenge.
 const CODEX_BROWSER_DEVICE_SETUP_REQUIRED_MESSAGE = "Сначала завершите настройку Codex на этом компьютере.";
-const isCodexBrowserDeviceSetupRequired = error => error instanceof TrelioApiError
+const CODEX_BROWSER_PERSONAL_PROFILE_REQUIRED_MESSAGE = "A paired human desktop connection is required.";
+const isDesktopBrowserChallengeRefusal = (error, message) => error instanceof TrelioApiError
   && readDesktopBrowserFailureStage(error) === "create_challenge"
-  && error.statusCode === 403 && error.payload?.message === CODEX_BROWSER_DEVICE_SETUP_REQUIRED_MESSAGE;
+  && error.statusCode === 403 && error.payload?.message === message;
+const isCodexBrowserDeviceSetupRequired = error => isDesktopBrowserChallengeRefusal(error, CODEX_BROWSER_DEVICE_SETUP_REQUIRED_MESSAGE);
 
 const browserConfirmationStages = {
   device: "Не удалось прочитать локальное подключение Fippo.",
@@ -576,7 +578,7 @@ const browserConfirmationMessages = {
 // Project only reviewed fixed responses of the desktop endpoints. Unknown
 // codes and response prose stay private even when the status is the same.
 const browserConfirmationAccessMessages = new Map([
-  ["A paired human desktop connection is required.", "Для привязки требуется личное подключение приложения Codex на этом устройстве."],
+  [CODEX_BROWSER_PERSONAL_PROFILE_REQUIRED_MESSAGE, "Для привязки требуется личное подключение приложения Codex на этом устройстве."],
   ["The desktop client is unavailable for this member.", "Политика компании или права участника не разрешают подключение этого приложения."],
   ['The MCP authorization used to pair this bridge must include "mcp:read".', "У подключения устройства нет права OAuth mcp:read."],
   ['The MCP authorization used to pair this bridge must include "mcp:workspaces:read".', "У подключения устройства нет права OAuth mcp:workspaces:read."],
@@ -6823,6 +6825,7 @@ const handleToolCallWithoutSkillHints = async (
     confirmDesktopBrowserOperation = confirmDesktopBrowser,
     confirmCodexFolderBrowser = confirmManualCodexBrowser,
     readCodexBrowserFolder = readCodexBrowserBindingFolder,
+    prepareCodexBrowserSession = null,
     confirmHarnessBrowser = null,
     proposalOperation = handleTrelioLocalProposalOperation,
     proposalProviderSelectionRecorder = null,
@@ -7197,8 +7200,23 @@ const handleToolCallWithoutSkillHints = async (
         if (clientKind === "deepseek-harness" && confirmHarnessBrowser) {
           return buildTextResult(await confirmHarnessBrowser(companySlug, signal));
         }
+        const target = { companySlug, provider: providers[clientKind] };
+        let runtimeSessionId;
         try {
-          return buildTextResult(await confirmDesktopBrowserOperation(origin, { companySlug, provider: providers[clientKind] }, { signal }));
+          try {
+            return buildTextResult(await confirmDesktopBrowserOperation(origin, target, { signal }));
+          } catch (error) {
+            if (clientKind !== "codex" || !codexFolderSetupClient || !prepareCodexBrowserSession
+              || !isDesktopBrowserChallengeRefusal(error, CODEX_BROWSER_PERSONAL_PROFILE_REQUIRED_MESSAGE)) throw error;
+            // This bridge needs the existing observed-Codex admission route.
+            // Only native metadata may select a current session. The backend
+            // still checks its observation, ownership and exact bridge.
+            runtimeSessionId = await prepareCodexBrowserSession(companySlug, signal);
+            throwIfAborted(signal);
+            if (!UUID_PATTERN.test(runtimeSessionId ?? "")) throw error;
+            return buildTextResult(await confirmDesktopBrowserOperation(origin,
+              { ...target, runtimeSessionId }, { signal, previousChallengeError: error }));
+          }
         } catch (error) {
           if (clientKind !== "codex" || !codexFolderSetupClient || !isCodexBrowserDeviceSetupRequired(error)) throw error;
           // The server refused before creating a challenge. Reuse the native
@@ -7209,7 +7227,7 @@ const handleToolCallWithoutSkillHints = async (
           if (!nativeFolder?.folderPath) throw error;
           preparesFolder = true;
           return buildTextResult(await confirmCodexFolderBrowser(origin,
-            { companySlug, folderPath: nativeFolder.folderPath }, { signal, codexThreadId, previousChallengeError: error }));
+            { companySlug, folderPath: nativeFolder.folderPath }, { signal, codexThreadId, previousChallengeError: error, runtimeSessionId }));
         }
       } catch (error) {
         throwIfAborted(signal);
@@ -8091,6 +8109,7 @@ export const handleLocalMcpMessage = async (
     proposalCapabilityConfigDirectory,
     clientCapabilities = null,
     clientInfo = null,
+    prepareCodexBrowserArguments = prepareCodexMcpToolArguments,
     codexMcpRuntime = false,
     codexMcpUnified = false,
     codexMcpAppCompatibility = false,
@@ -8275,9 +8294,21 @@ export const handleLocalMcpMessage = async (
             ? await prepareCodexMcpToolArguments({ metadata: message.params?._meta, clientInfo,
               toolName: "mcp__trelio_remote_skills__continue_trelio_local_action", input: message.params?.arguments, signal: callSignal })
             : message.params?.arguments;
+          const prepareCodexBrowserSession = nativeCodex && name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
+            ? async (companySlug, signal) => {
+                // Reuse the production Codex preparation for the existing
+                // server setup tool. Only its session locator is needed by
+                // the local browser endpoint. Never forward a signed proof
+                // made for another tool or expose it in the local result.
+                const prepared = await prepareCodexBrowserArguments({ metadata: message.params?._meta, clientInfo,
+                  toolName: "mcp__trelio__prepare_codex_connection", input: { companySlug }, signal });
+                return prepared.runtimeSessionProof?.runtimeSessionId;
+              }
+            : null;
           const dispatch = () => callTool(origin, name, args,
             { signal: callSignal, proposalProviderSelectionRecorder, proposalCapabilityConfigDirectory, clientCapabilities, textCompatibility, codexMcpRuntime,
               codexMcpUnified, requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, onTransferProgress, ...(codexThreadId ? { codexThreadId } : {}),
+              prepareCodexBrowserSession,
               ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
               ...(nativeCodex && (name === "open_codex_connection_wizard" || name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)
                 ? { codexFolderSetupClient: true } : {}) });
