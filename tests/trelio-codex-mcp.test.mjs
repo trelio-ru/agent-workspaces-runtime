@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
-import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, createKimiMcpHandler, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
+import { withFippoMcpNames, createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, createKimiMcpHandler, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
   RemoteMcpHostError, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
 import { SKILL_FIRST_ROUTING } from "../host-runtime/scripts/trelio-agent-guidance-search.mjs";
@@ -644,10 +644,10 @@ test("Codex first sign-in joins the same cold Keychain build after its initial c
   const handler = createCodexUnifiedMcpHandler({ local: async () => null,
     connect: (_caps, recovery) => createHarnessConnection({
       nativeClient: "codex", ...recovery, vault,
-      httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
+      httpJson: async () => ({ body: { issuer: "https://fippo.to", scopes_supported: ["mcp:read"] } }),
       connectOAuth: async () => {
         oauthStarts++;
-        return { issuer: "https://trelio.ru", clientId: "trelio_agent_workspaces_v1",
+        return { issuer: "https://fippo.to", clientId: "trelio_agent_workspaces_v1",
           accessToken: "fixture-grant", expiresAt: Date.now() + 60_000 };
       },
       httpRequest: async ({ payload }) => retryFixtureResult(payload, "fixture-session",
@@ -897,7 +897,7 @@ test("Codex native skill reads report a read deadline for direct and recovery ca
     assert.equal(signal.aborted, true);
     assert.deepEqual(readResult(response), {
       code: "TRELIO_CALL_TIMEOUT",
-      message: "Trelio не завершил чтение навыков за 60 секунд.",
+      message: "Fippo не завершил чтение навыков за 60 секунд.",
       details: { timeoutMs: 60_000, automaticRetry: false },
     });
   }
@@ -2111,3 +2111,92 @@ test("Windows Codex continuations use one registered bridge for open, encrypted 
   assert.doesNotMatch(JSON.stringify(unavailable.result), /paired-remote-bridge|Users\/fixture/u);
   assert.equal(calls.length, 4);
 });
+
+test("clean Fippo registration exposes one catalog, preserves canonical calls, App URIs and customer content", async () => {
+  const calls = [];
+  const task = { title: "Trelio", description: "use_trelio_browser", body: { name: "trelio_read" } };
+  const action = { server: "trelio-remote-skills", tool: "continue_trelio_local_action",
+    arguments: { route: "context", parameters: { seed: "Trelio", name: "trelio_connect" } } };
+  const context = { clientInfo, origin: "https://fixture.invalid",
+    loadCatalogPermissions: async () => ({ companySkillManagement: false }),
+    callTool: async (_origin, name, args) => { calls.push([name, args]); return { content: [] }; } };
+  const handler = withFippoMcpNames(createCodexUnifiedMcpHandler({
+    local: (message, options) => message.method === "tools/call"
+      ? options.callTool(options.origin, message.params.name, message.params.arguments).then(result => ({ result }))
+      : handleLocalMcpMessage(message, options),
+    prepare: async ({ input }) => input,
+    connect: () => ({
+      instructions: () => "Unknown Trelio tool: search_trelio_tools. Use get_trelio_tool_contract.",
+      listTools: async () => ["get_task", "search_trelio_tools", "get_trelio_tool_contract", "prepare_agent_workspace_read"]
+        .map(name => ({ name, title: "Trelio", inputSchema: { type: "object" }, _meta: { "trelio/readRecovery": 1 },
+          annotations: { readOnlyHint: true, destructiveHint: false } })),
+      call: async (name, args) => {
+        calls.push([name, args]);
+        return { structuredContent: name === "search_trelio_tools"
+          ? { query: args.query, tools: [{ name: args.query, title: "Trelio" }] }
+          : { task, bridge: { action }, providerSelection: action }, content: [] };
+      },
+    }),
+  }));
+  const init = await handler(frame("initialize"), context);
+  assert.equal(init.result.serverInfo.name, "Fippo");
+  assert.match(init.result.instructions, /mcp__fippo_runtime.*search_fippo_tools/u);
+  assert.doesNotMatch(init.result.instructions, /\bTrelio\b|mcp__trelio_runtime|trelio_read/u);
+  const list = (await handler(frame("tools/list"), context)).result.tools;
+  for (const name of ["fippo_connect", "fippo_read", "fippo_call_tool", "get_fippo_tool_contract",
+    "search_fippo_tools", "diagnose_fippo_installation", "continue_fippo_local_action"]) {
+    assert.equal(list.filter(tool => tool.name === name).length, 1, name);
+    assert.ok(!list.some(tool => tool.name === name.replace("fippo", "trelio")), name);
+  }
+  const invoke = async (name, args) => handler(frame("tools/call", { name, arguments: args, _meta: meta("gpt-5.5", "high") }), context);
+  const found = readResult(await invoke("search_fippo_tools", { query: "get_fippo_tool_contract" }));
+  assert.equal(found.tools[0].name, "get_fippo_tool_contract");
+  assert.deepEqual(calls[0], ["search_trelio_tools", { query: "get_trelio_tool_contract" }]);
+  const result = readResult(await invoke("prepare_agent_workspace_read", {}));
+  assert.deepEqual(result.task, task);
+  assert.deepEqual(result.bridge.action, { ...action, server: "fippo-remote-skills", tool: "continue_fippo_local_action" });
+  assert.deepEqual(result.providerSelection, result.bridge.action);
+  const schema = readResult(await invoke("fippo_read", { name: "search_fippo_tools" }));
+  assert.equal(schema.tool.name, "search_fippo_tools");
+  assert.match(schema.instruction, /fippo_read/u);
+  await invoke(result.bridge.action.tool, result.bridge.action.arguments);
+  assert.deepEqual(calls.at(-1), [action.tool, action.arguments]);
+  await handler.close();
+});
+
+for (const [resource, issuer] of [
+  ["https://trelio.ru/mcp", "https://trelio.ru"],
+  ["https://fippo.to/mcp", "https://trelio.ru"],
+  ["https://fippo.to/mcp", "https://fippo.to"],
+]) {
+  test(`Codex renews expired ${resource} at the original issuer ${issuer}`, async () => {
+    let saved = { resource, issuer, expiresAt: 0 };
+    const connection = createHarnessConnection({
+      nativeClient: "codex",
+      vault: {
+        read: async (_origin, target) => target.fixedCodexGrant.resource === resource ? saved : null,
+        write: async (_origin, _key, grant) => { saved = grant; },
+      },
+      httpJson: async url => {
+        assert.equal(url, issuer + "/.well-known/oauth-authorization-server");
+        return { body: { issuer, scopes_supported: ["mcp:read"] } };
+      },
+      connectOAuth: async (config, options) => {
+        assert.equal(config.endpoint, resource);
+        assert.equal(config.authentication.clientIssuer ?? "https://trelio.ru", issuer);
+        assert.equal(options.resourceMetadataUrl, resource === "https://trelio.ru/mcp" ? undefined
+          : "https://fippo.to/.well-known/oauth-protected-resource" + (issuer === "https://trelio.ru" ? "/mcp" : ""));
+        return { issuer, accessToken: "fixture-renewed", expiresAt: Date.now() + 60_000 };
+      },
+      httpRequest: async ({ config, payload }) => {
+        assert.equal(config.endpoint, resource);
+        return { message: { jsonrpc: "2.0", id: payload.id, result: { protocolVersion: "2025-03-26" } } };
+      },
+    });
+    try {
+      await connection.connect(new AbortController().signal, false);
+      assert.equal(saved.resource, resource);
+      assert.equal(saved.accessToken, "fixture-renewed");
+    } finally { await connection.close(); }
+  });
+}

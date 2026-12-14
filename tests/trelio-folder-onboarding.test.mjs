@@ -138,7 +138,7 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
   });
 }
 
-test("MultiTool adds the stable loader to an already bound folder and loads a new module without rewriting it", async () => {
+for (const fippo of [false, true]) test(`MultiTool installs and reuses the ${fippo ? "new" : "original"} loader for a bound folder`, async () => {
   const root = await makeRoot();
   const previous = await prepareTrelioFolderOnboarding({ folderPath: root, clientKind: "mimo-desktop", ...binding });
   await applyTrelioFolderOnboarding(previous.plan.apply.arguments.parameters);
@@ -147,6 +147,7 @@ test("MultiTool adds the stable loader to an already bound folder and loads a ne
   await assert.rejects(fs.stat(path.join(root, MULTITOOL_FOLDER_LOADER)), { code: "ENOENT" });
 
   const { loader, dependencies } = await mockMultiToolLauncher();
+  dependencies.multiToolLauncher.fippo = fippo;
   const exactFolder = await fs.realpath(root);
   const writeArtifact = (version) => fs.writeFile(loader, [
     "import assert from 'node:assert/strict';",
@@ -168,6 +169,7 @@ test("MultiTool adds the stable loader to an already bound folder and loads a ne
   await applyTrelioFolderOnboarding(args, dependencies);
   const extension = path.join(root, MULTITOOL_FOLDER_LOADER);
   const source = await fs.readFile(extension, "utf8");
+  assert.equal(source.includes('artifact.scope, "fippo"'), fippo);
   const { trelio: adapter } = await import(pathToFileURL(extension).href);
   assert.deepEqual(await adapter({ directory: root }), { version: 1 });
   await writeArtifact(2);
@@ -181,16 +183,16 @@ test("MultiTool adds the stable loader to an already bound folder and loads a ne
   assert.equal(await fs.readFile(extension, "utf8"), "// Local plugin\n");
 });
 
-for (const encrypted of [false, true]) {
-  test(`MultiTool transfers complete ${encrypted ? "encrypted project" : "plain company"} rules through the native extension`, async () => {
+for (const server of ["trelio", "fippo"]) for (const encrypted of [false, true]) {
+  test(`MultiTool ${server} transfers complete ${encrypted ? "encrypted project" : "plain company"} rules through the native extension`, async () => {
     const root = await makeRoot();
     const source = buildMultiToolExtensionSource(root, root);
     const { createTrelioMultiToolExtension: factory } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
     const scope = { companySlug: "test-company", ...(encrypted && { projectSlug: "work-project" }) };
     const hooks = factory({ client: { session: {
       get: async ({ path: { id } }) => ({ data: id === "child" ? { parentID: "chat" } : { id } }),
-    } } }, scope);
-    const read = { sessionID: "chat", callID: "1", tool: `trelio_${MULTITOOL_SCOPE_TOOL_NAME}` };
+    } } }, scope, server === "trelio" ? undefined : server);
+    const read = { sessionID: "chat", callID: "1", tool: `${server}_${MULTITOOL_SCOPE_TOOL_NAME}` };
     const browser = { ...read, callID: "browser", tool: "browser_tabs_list" };
     const prompt = async (sessionID) => {
       const output = { system: [] };
@@ -241,7 +243,7 @@ for (const encrypted of [false, true]) {
     await hooks["tool.execute.before"]({ ...browser, sessionID: "child" }, { args: {} });
     assert.equal(await prompt("child"), "");
     await hooks["chat.message"]({ sessionID: read.sessionID });
-    assert.match(await prompt(read.sessionID), /trelio_multitool_scope_authority/u);
+    assert.ok((await prompt(read.sessionID)).includes(read.tool));
     await assert.rejects(hooks["tool.execute.before"](browser, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
     const output = { args: { companySlug: "other", knownInstructionRevisionKey: "old" } };
     await hooks["tool.execute.before"](read, output);
@@ -259,7 +261,7 @@ for (const encrypted of [false, true]) {
     assert.equal(await prompt("another-chat"), "");
     await hooks["tool.execute.before"](browser, { args: {} });
     await hooks["experimental.compaction.autocontinue"]({ sessionID: read.sessionID });
-    assert.match(await prompt(read.sessionID), /trelio_multitool_scope_authority/u);
+    assert.ok((await prompt(read.sessionID)).includes(read.tool));
     await assert.rejects(hooks["tool.execute.before"](browser, { args: {} }), /TRELIO_MULTITOOL_SCOPE_READ_REQUIRED/u);
   });
 }

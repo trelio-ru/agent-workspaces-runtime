@@ -46,7 +46,13 @@ test("standalone config retains the original MCP App names and excludes the hist
   const formatted = patch.nextSource.replace('["direct","deferred","code_mode"]', '[ "direct", "deferred", "code_mode" ]');
   assert.equal(buildCodexStandaloneMcpPatch(formatted, standalonePaths).nextSource, formatted);
   const fresh = buildCodexStandaloneMcpPatch("", standalonePaths);
-  assert.doesNotMatch(fresh.nextSource, /plugins|token|runtimeSessionProof/u);
+  assert.doesNotMatch(fresh.nextSource, /plugins|token|runtimeSessionProof|trelio-runtime|app-compat/u);
+  assert.match(fresh.nextSource, /\[mcp_servers\.fippo-runtime\][\s\S]*"mcp","--codex","fippo"/u);
+  assert.equal(buildCodexStandaloneMcpPatch(fresh.nextSource, standalonePaths).nextSource, fresh.nextSource);
+  const old = patch.nextSource.slice(patch.nextSource.indexOf("[mcp_servers.trelio-runtime]"));
+  assert.equal(buildCodexStandaloneMcpPatch(old, standalonePaths).nextSource, old);
+  assert.throws(() => buildCodexStandaloneMcpPatch(old + fresh.nextSource, standalonePaths),
+    { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
 });
 
 test("assistant standalone setup switches its two legacy plugins atomically and preserves human settings", () => {

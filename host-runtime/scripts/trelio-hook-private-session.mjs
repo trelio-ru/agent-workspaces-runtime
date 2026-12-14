@@ -451,7 +451,7 @@ export const withHttpTimeoutEvidence = (error, stage) => calls.getStore()?.trace
  */
 export class TrelioCallTimeoutError extends Error {
   constructor({ timeoutMs = TRELIO_CALL_BUDGET_MS, idle = false,
-    message = idle ? "Передача Trelio остановилась: истёк срок ожидания новых данных." : `Trelio не завершил вызов за ${timeoutMs / 1000} секунд. Результат записи может быть неизвестен; перед повтором проверьте состояние на сервере.`,
+    message = idle ? "Передача Fippo остановилась: истёк срок ожидания новых данных." : `Fippo не завершил вызов за ${timeoutMs / 1000} секунд. Результат записи может быть неизвестен; перед повтором проверьте состояние на сервере.`,
   } = {}) {
     super(message);
     this.code = "TRELIO_CALL_TIMEOUT";

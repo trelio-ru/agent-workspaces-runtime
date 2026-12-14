@@ -37,7 +37,7 @@ import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, LEGACY_SKILL_AC
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
-  CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
+  FIPPO_RUNTIME_SERVER, FIPPO_RUNTIME_PROFILE, CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
   configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
   readCodexPluginEnablement, readCodexAssistantMarketplaceSource,
 } from "./trelio-codex-routing.mjs";
@@ -228,12 +228,12 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "## Границы",
   "",
   "- Отвечай на выбранном пользователем языке, иначе на языке беседы с человеком или, если он неясен, на языке аккаунта из закреплённых правил. Язык служебного запроса не учитывай. Кратко объясни причину ограничения и следующий шаг. Сохраняй точные цитаты и ссылки, обозначай перевод цитаты. Команды, поля и коды ошибок не переводи.",
-  "- Соблюдай Trelio ACL, закреплённые правила и прямые указания пользователя. Не записывай в Git секреты, cookies, токены, локальные сессии, зависимости или кэши.",
+  "- Соблюдай Fippo ACL, закреплённые правила и прямые указания пользователя. Не записывай в Git секреты, cookies, токены, локальные сессии, зависимости или кэши.",
   "- Не изменяй `AGENTS.md`, `CLAUDE.md`, `.trelio/**` и read-only `../context/**`.",
-  "- Новый Run записывает ровно в одну папку в Трелио: папку задачи либо выбранную именованную папку. Company/project задают ACL и immutable правила, а дополнительный контекст приходит только через явно закреплённые related task/workspace heads.",
+  "- Новый Run записывает ровно в одну папку в Fippo: папку задачи либо выбранную именованную папку. Company/project задают ACL и immutable правила, а дополнительный контекст приходит только через явно закреплённые related task/workspace heads.",
   `- Для изменения личного профиля или company/project правил оцени область \`current_request\` / \`task\` / \`personal\` / \`project\` / \`company\`, подготовь exact diff через \`plan_my_agent_profile_update\` или \`plan_agent_instructions_update\` и публикуй только после явного подтверждения. Не прячь инструкции в \`${workspaceContextFileName}\`; новая revision действует только на будущие Runs.`,
   "- Доказательство допуска добавляет клиент. Не создавай, не копируй и не передавай runtimeSessionProof либо model attestation вручную. При отказе останови защищённую работу, сохрани код и reason, используй trelio-diagnostics для фактического маршрута. Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code. Не обходи gate другим MCP, HTTP, browser или shell.",
-  "- Native Trelio MCP и bundled bridge – единственный control/data plane папки. Для внешних сервисов, Agent Secrets, поиска контекста и task proposals загружай только соответствующий reference навыка trelio-workspace-worker; не читай все references заранее и не заменяй защищённый маршрут альтернативным инструментом.",
+  "- Native Fippo MCP и bundled bridge – единственный control/data plane папки. Для внешних сервисов, Agent Secrets, поиска контекста и task proposals загружай только соответствующий reference навыка trelio-workspace-worker; не читай все references заранее и не заменяй защищённый маршрут альтернативным инструментом.",
   "- При наличии `../context/workspace-files.json` используй `workspace_fetch` перед чтением или правкой указателя, `workspace_fetch_all` для всей основной папки.",
   "",
   "## Начало Run",
@@ -245,7 +245,7 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "## Маршрутизация",
   "",
   "- Выполняй returned `action.arguments` без изменений через `continue_trelio_workspace_action` из exact папки, без shell. Имя поля не operation. Неизменный reference используй повторно, пока полный текст в контексте.",
-  "- За пределами Run соблюдай exact instruction scope ответа Trelio; не переноси company/project/personal layer на непривязанную задачу.",
+  "- За пределами Run соблюдай exact instruction scope ответа Fippo; не переноси company/project/personal layer на непривязанную задачу.",
   "- Секретные значения никогда не передавай модели, MCP, prompt, env, argv, literal Browser/Chrome tool, логам или Git. Допустим только защищённый bridge flow из agent-secrets reference; в папке сохраняется лишь safe ссылка по secretId без value, grant, setup URL или runtime arguments.",
   "",
   "## Работа и результат",
@@ -257,14 +257,14 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "- Перед блокирующим вопросом с полезными изменениями выполни action `pause` с exact папкой, `summary`, `questions` и `nextAction`; подготовительный вопрос не требует draft.",
   "- Комментарий, статус, checklist и control задачи являются отдельными user-decision flows. Примени exact reference и свежий proposal context (можно из `get_task_review_context`) и не публикуй, не применяй и не отклоняй proposal без действия пользователя в MCP App либо его явной команды. Accepted Run, вывод агента и inferred progress сами не разрешают immediate mutation.",
   "- Заверши Run action `finish` из exact папки с результатом, evidence, файлами, вопросами и `nextAction`. Для task scope оцени всю задачу и передай returned `taskOutcome`; он только рекомендует status proposal.",
-  "- Сначала сообщай человеку итог и требуемое решение, не SHA/UUID/Run status. Candidate отправляй только через bridge. Если Trelio отклонил устаревший base head, начни новый Run и перенеси изменения осознанно; не переписывай protected refs и не обходи conflict guard.",
+  "- Сначала сообщай человеку итог и требуемое решение, не SHA/UUID/Run status. Candidate отправляй только через bridge. Если Fippo отклонил устаревший base head, начни новый Run и перенеси изменения осознанно; не переписывай protected refs и не обходи conflict guard.",
   "",
 ];
   if (!assistant) return lines.join("\n");
   // These human-only instructions are replaced only for the trusted
   // assistant execution profile. Immutable actorRole in pinned instructions
   // owns authority; this protected local bootstrap adds no permissions.
-  const humanPrefixes = ["- Для изменения личного профиля", "- Native Trelio MCP", "- Выполняй returned",
+  const humanPrefixes = ["- Для изменения личного профиля", "- Native Fippo MCP", "- Выполняй returned",
     "- При наличии `../context/workspace-files.json`",
     "- До финального ответа", "- Комментарий, статус", "- Заверши Run action"];
   return [...lines.filter(line => !humanPrefixes.some(prefix => line.startsWith(prefix))),
@@ -282,6 +282,7 @@ export const AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN =
 // Retention recognizes previously generated human templates by exact bytes.
 // A prefix, translated line or other user edit must still block cleanup.
 const LEGACY_RUNTIME_AGENTS_SHA256 = new Set([
+  "56d655cbd30919f9df727c06cc10d3436ca21cb84bcb352dc1e45f82b6698417", // Last pre-Fippo template, including deferred files.
   "e00f09b4039dc1dfebdfcb6cc3a95d7347e4fe171f23465d5afe8886ababd76e", // Before the account language rule.
   "50249370c4695cc57a1a30eb039b5afd5b5b5b0bf02cfe97ce635bc99309d3e4", // Before deferred file delivery.
 ]);
@@ -932,7 +933,7 @@ export const normalizeOrigin = (value) => {
   const parsed = new URL(String(value || DEFAULT_ORIGIN));
 
   if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
-    throw new Error("origin должен быть обычным HTTP(S) адресом Trelio.");
+    throw new Error("origin должен быть обычным HTTP(S) адресом Fippo.");
   }
 
   parsed.pathname = "";
@@ -1106,7 +1107,8 @@ export const usesCodexMcpRuntime = (manifest) => {
         "./scripts/trelio-host-runtime-loader.mjs", "mcp", "--codex", profile,
       ]);
   };
-  return matches(CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE)
+  return matches(FIPPO_RUNTIME_SERVER, FIPPO_RUNTIME_PROFILE)
+    || matches(CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE)
     || (matches(CODEX_RUNTIME_REMOTE_SERVER, "remote") && matches(CODEX_RUNTIME_LOCAL_SERVER, "local"));
 };
 
@@ -1560,7 +1562,7 @@ const doctorCodexStandalone = async (options) => {
     process.stdout.write(`${JSON.stringify(report)}\n`);
   } else {
     if (configuration.issue) throw new Error(`${configuration.issue.code}: ${configuration.issue.message}`);
-    process.stdout.write(`Codex: регистрации Trelio в ${configuration.path} совпадают с настройкой установщика.\n`
+    process.stdout.write(`Codex: регистрации Fippo в ${configuration.path} совпадают с настройкой установщика.\n`
       + `Node.js ${report.node.version}, подписанный host runtime v${report.hostRuntime.loadedVersion}.\n`);
   }
   return report;
@@ -1688,7 +1690,7 @@ export class TrelioApiError extends Error {
     code = null,
     payload = null,
   ) {
-    super(`Trelio API ${statusCode}: ${sliceUtf16CodePoints(String(message), 0, 1000)}`);
+    super(`Fippo API ${statusCode}: ${sliceUtf16CodePoints(String(message), 0, 1000)}`);
     this.statusCode = statusCode;
     this.retryAfterMilliseconds = retryAfterMilliseconds;
     this.code = code;
@@ -1726,7 +1728,7 @@ export class BridgeTransportError extends Error {
     // The native fetch cause may contain an address, URL or proxy diagnostic.
     // Preserve only fixed protocol fields across CLI stderr and MCP; the
     // original cause stays local for transport classification/cooldown.
-    super("Trelio bridge transport failed before an HTTP response.", { cause });
+    super("Fippo bridge transport failed before an HTTP response.", { cause });
     this.code = "TRELIO_BRIDGE_TRANSPORT_FAILED";
     this.phase = phase;
     this.causeCode = bridgeTransportCauseCode(cause);
@@ -1813,7 +1815,7 @@ export const formatBridgeCommandError = (error, command = "") => {
     if (error.code === "RUN_NOT_CLAIMABLE") {
       return `${error.code}: ${detail} Run находится в terminal/review состоянии; не повторяйте сохранение.`;
     }
-    return `${error.code}: ${detail} Повторно откройте этот exact Run через Trelio, чтобы получить новую lease, затем повторите исходное действие один раз.`;
+    return `${error.code}: ${detail} Повторно откройте этот exact Run через Fippo, чтобы получить новую lease, затем повторите исходное действие один раз.`;
   }
   const browserEvidence = readDiagnosticDetail(error);
   if (error instanceof SecretBrowserFillError) {
@@ -2127,7 +2129,7 @@ export const resolveEncryptedDataPlaneOrigin = (canonicalOrigin, rawDataPlaneOri
     || parsedDataPlaneOrigin.username
     || parsedDataPlaneOrigin.password
   ) {
-    throw new Error("Trelio вернул небезопасный origin encrypted data plane.");
+    throw new Error("Fippo вернул небезопасный origin encrypted data plane.");
   }
   const normalizedDataPlaneOrigin = normalizeOrigin(parsedDataPlaneOrigin.toString());
 
@@ -2141,7 +2143,7 @@ export const resolveEncryptedDataPlaneOrigin = (canonicalOrigin, rawDataPlaneOri
     return normalizedDataPlaneOrigin;
   }
 
-  throw new Error("Trelio вернул неподдерживаемый origin encrypted data plane.");
+  throw new Error("Fippo вернул неподдерживаемый origin encrypted data plane.");
 };
 
 export const resolveCompanyEncryptionRequestOrigin = (canonicalOrigin, companyEncryption) => (
@@ -2172,7 +2174,7 @@ export const resolveBridgeDataPlaneRoutingResponse = ({
     || (companySlug && routing.company.slug !== companySlug)
     || (routing.encryptionState !== "encrypted" && routing.encryptedDataPlaneOrigin)
   ) {
-    throw new Error("Trelio вернул некорректный маршрут encrypted data plane.");
+    throw new Error("Fippo вернул некорректный маршрут encrypted data plane.");
   }
 
   return {
@@ -2279,14 +2281,14 @@ const runRateLimitRetry = async (operation, {
 
       if (!Number.isFinite(delayMilliseconds) || delayMilliseconds < 0 || delayMilliseconds > MAX_RATE_LIMIT_WAIT_MS) {
         throw new Error(
-          "Trelio запросил слишком долгую паузу Retry-After; повторите submit позже.",
+          "Fippo запросил слишком долгую паузу Retry-After; повторите submit позже.",
           { cause: error },
         );
       }
 
       retryCount += 1;
       report(
-        `Trelio ограничил скорость запросов. Повтор ${retryCount}/${MAX_RATE_LIMIT_RETRIES} через ${
+        `Fippo ограничил скорость запросов. Повтор ${retryCount}/${MAX_RATE_LIMIT_RETRIES} через ${
           Math.ceil(delayMilliseconds / 1000)
         } сек.\n`,
       );
@@ -3384,7 +3386,7 @@ const saveRuntimeSkillAdmission = async (key, token, resolution, verifiedAt) => 
 
 const normalizeAgentRulesSnapshot = (rawSnapshot, { requireMarkdown = true } = {}) => {
   if (!rawSnapshot || typeof rawSnapshot !== "object") {
-    throw new Error("Trelio вернул некорректный снимок платформенных правил.");
+    throw new Error("Fippo вернул некорректный снимок платформенных правил.");
   }
 
   const revisionId = rawSnapshot.revisionId === null
@@ -3403,7 +3405,7 @@ const normalizeAgentRulesSnapshot = (rawSnapshot, { requireMarkdown = true } = {
     || !/^[0-9a-f]{64}$/u.test(sha256)
     || (requireMarkdown && rulesMarkdown === null)
   ) {
-    throw new Error("Trelio вернул некорректную metadata платформенных правил.");
+    throw new Error("Fippo вернул некорректную metadata платформенных правил.");
   }
 
   if (rulesMarkdown !== null) {
@@ -3496,7 +3498,7 @@ export const applyAgentRulesHandshake = async (
   { cacheRules = cacheAgentRules } = {},
 ) => {
   if (rawHandshake === undefined || rawHandshake === null) {
-    throw new Error("Trelio не вернул обязательный handshake платформенных правил.");
+    throw new Error("Fippo не вернул обязательный handshake платформенных правил.");
   }
 
   if (rawHandshake?.status === "current") {
@@ -3506,7 +3508,7 @@ export const applyAgentRulesHandshake = async (
 
     if (!cachedSnapshot || cachedSnapshot.sha256 !== metadata.sha256) {
       throw new Error(
-        "Trelio подтвердил хэш правил, которых нет в локальном проверенном cache.",
+        "Fippo подтвердил хэш правил, которых нет в локальном проверенном cache.",
       );
     }
 
@@ -3527,7 +3529,7 @@ export const applyAgentRulesHandshake = async (
   }
 
   if (rawHandshake?.status !== "update_required") {
-    throw new Error("Trelio вернул неизвестное состояние платформенных правил.");
+    throw new Error("Fippo вернул неизвестное состояние платформенных правил.");
   }
 
   const verifiedSnapshot = normalizeAgentRulesSnapshot(rawHandshake);
@@ -3638,7 +3640,7 @@ const assertCodexPluginVersionPath = (pluginDirectory, version, profile = "human
     || path.basename(marketplaceRoot) !== selected.marketplace
   ) {
     throw new Error(
-      "Codex вернул неподдерживаемый versioned path Trelio plugin.",
+      "Codex вернул неподдерживаемый versioned path Fippo plugin.",
     );
   }
 
@@ -3655,7 +3657,7 @@ const inspectImmutableCodexPluginTree = async (
     : path.resolve(pluginDirectory);
   const rootMetadata = await fs.lstat(absoluteDirectory);
   if (!rootMetadata.isDirectory() || rootMetadata.isSymbolicLink()) {
-    throw new Error("Каталог Trelio plugin для retention имеет небезопасный тип.");
+    throw new Error("Каталог Fippo plugin для retention имеет небезопасный тип.");
   }
   onRootValidated?.();
 
@@ -3709,7 +3711,7 @@ const inspectImmutableCodexPluginTree = async (
         fileCount > CODEX_RETAINED_PLUGIN_MAX_FILE_COUNT
         || totalBytes > CODEX_RETAINED_PLUGIN_MAX_BYTES
       ) {
-        throw new Error("Trelio plugin превышает безопасный размер retention.");
+        throw new Error("Fippo plugin превышает безопасный размер retention.");
       }
 
       const bytes = await fs.readFile(absolutePath);
@@ -3761,7 +3763,7 @@ const inspectImmutableCodexPluginTree = async (
     manifest?.name !== codexRetentionProfile(profile).name
     || manifest?.version !== expectedVersion
   ) {
-    throw new Error("Retention получил несовместимый manifest Trelio plugin.");
+    throw new Error("Retention получил несовместимый manifest Fippo plugin.");
   }
   return {
     installedPath: absoluteDirectory,
@@ -3827,7 +3829,7 @@ const readRetainedCodexPluginEntries = async (retentionDirectory, profile = "hum
         treeSha256: metadata.treeSha256,
       }) !== directoryEntry.name
     ) {
-      throw new Error("Некорректная metadata сохранённой версии Trelio plugin.");
+      throw new Error("Некорректная metadata сохранённой версии Fippo plugin.");
     }
 
     retainedEntries.push({
@@ -3852,7 +3854,7 @@ const assertRetainedCodexPluginEntry = async (entry) => {
   );
   if (inspection.treeSha256 !== entry.treeSha256) {
     throw new Error(
-      `Сохранённая версия Trelio plugin ${entry.version} повреждена.`,
+      `Сохранённая версия Fippo plugin ${entry.version} повреждена.`,
     );
   }
   return inspection;
@@ -4049,7 +4051,7 @@ const restoreOneRetainedCodexPlugin = async (entry) => {
     );
     if (copied.treeSha256 !== entry.treeSha256) {
       throw new Error(
-        `Копия Trelio plugin ${entry.version} изменилась при восстановлении.`,
+        `Копия Fippo plugin ${entry.version} изменилась при восстановлении.`,
       );
     }
 
@@ -4155,7 +4157,7 @@ export const retainLoadedCodexPluginInstallation = async ({
   try {
     const existingMetadata = await fs.lstat(entryDirectory);
     if (!existingMetadata.isDirectory() || existingMetadata.isSymbolicLink()) {
-      throw new Error("Небезопасный каталог сохранённой версии Trelio plugin.");
+      throw new Error("Небезопасный каталог сохранённой версии Fippo plugin.");
     }
     const [existingEntry] = (await readRetainedCodexPluginEntries(
       retentionDirectory, profile,
@@ -4195,7 +4197,7 @@ export const retainLoadedCodexPluginInstallation = async ({
       { requireCodexVersionPath: false, profile },
     );
     if (copied.treeSha256 !== source.treeSha256) {
-      throw new Error("Trelio plugin изменился при создании retention-копии.");
+      throw new Error("Fippo plugin изменился при создании retention-копии.");
     }
     await writePrivateJsonFile(path.join(temporaryDirectory, "metadata.json"), {
       schemaVersion: 1,
@@ -4419,7 +4421,7 @@ const runCodexPluginMutationWithRetention = async (
     else await restoreRetainedCodexPluginInstallations({ retentionDirectory, profile });
   } catch (retentionError) {
     throw new Error(
-      "Codex обновил plugin cache, но Trelio не смог восстановить пути активных задач.",
+      "Codex обновил plugin cache, но Fippo не смог восстановить пути активных задач.",
       { cause: retentionError },
     );
   }
@@ -4498,7 +4500,7 @@ const assertOfficialCodexMarketplace = async ({
     || marketplace.marketplaceSource.source !== selected.repository
   ) {
     throw new Error(
-      "Тихое обновление разрешено только для официального Git marketplace Trelio.",
+      "Тихое обновление разрешено только для официального Git marketplace Fippo.",
     );
   }
 };
@@ -5023,7 +5025,7 @@ export const resolveInstalledCodexPluginBridge = async ({
     !pluginDirectoryMetadata.isDirectory()
     || pluginDirectoryMetadata.isSymbolicLink()
   ) {
-    throw new Error("Codex вернул небезопасный каталог установленного Trelio plugin.");
+    throw new Error("Codex вернул небезопасный каталог установленного Fippo plugin.");
   }
 
   const manifestPath = path.join(installedPath, ".codex-plugin", "plugin.json");
@@ -5042,7 +5044,7 @@ export const resolveInstalledCodexPluginBridge = async ({
     || manifest?.name !== selected.name
     || manifest?.version !== version
   ) {
-    throw new Error("Установленный Trelio plugin не прошёл проверку manifest/entrypoint.");
+    throw new Error("Установленный Fippo plugin не прошёл проверку manifest/entrypoint.");
   }
 
   return {
@@ -5146,7 +5148,7 @@ export const updateCodexPluginMarketplace = async ({
         || !result.selectedMarketplaces.includes(selected.marketplace)
         || errors.length > 0
       ) {
-        throw new Error("Codex не подтвердил обновление Trelio marketplace.");
+        throw new Error("Codex не подтвердил обновление Fippo marketplace.");
       }
 
       const installation = await resolveInstalledCodexPluginBridge({
@@ -5164,7 +5166,7 @@ export const updateCodexPluginMarketplace = async ({
         throw new Error(
           minimumVersion
             ? `Codex marketplace не установил требуемую стабильную версию v${minimumVersion}.`
-            : "Codex marketplace не вернул проверяемую стабильную версию Trelio plugin.",
+            : "Codex marketplace не вернул проверяемую стабильную версию Fippo plugin.",
         );
       }
 
@@ -5185,7 +5187,7 @@ export const updateCodexPluginMarketplace = async ({
   }
 
   throw new Error(
-    `Тихое обновление Trelio plugin не выполнено: ${buildChildProcessErrorDetail(lastError)}`,
+    `Тихое обновление Fippo plugin не выполнено: ${buildChildProcessErrorDetail(lastError)}`,
   );
 };
 
@@ -5719,7 +5721,7 @@ const normalizeRuntimePolicySnapshotFromAdmission = (value) => {
     || typeof value.policy !== "object"
     || !["disabled", "observe", "enforce"].includes(value.policy.mode)
   ) {
-    throw new Error("Trelio вернул некорректный снимок политики модели.");
+    throw new Error("Fippo вернул некорректный снимок политики модели.");
   }
 
   // Disabled policy не использует model rules. Для observe/enforce требуем
@@ -5734,7 +5736,7 @@ const normalizeRuntimePolicySnapshotFromAdmission = (value) => {
       || !["allow", "deny"].includes(value.policy.otherClientsAction)
     )
   ) {
-    throw new Error("Trelio вернул неполную политику модели.");
+    throw new Error("Fippo вернул неполную политику модели.");
   }
 
   return value;
@@ -5750,7 +5752,7 @@ const normalizeRuntimePolicyAdmissionPayload = (value, requestedTarget) => {
     || !UUID_PATTERN.test(String(value.company.id || ""))
     || !RUNTIME_POLICY_COMPANY_SLUG_PATTERN.test(String(value.company.slug || ""))
   ) {
-    throw new Error("Trelio вернул некорректный контекст политики модели.");
+    throw new Error("Fippo вернул некорректный контекст политики модели.");
   }
 
   const companyId = String(value.company.id).toLowerCase();
@@ -5759,7 +5761,7 @@ const normalizeRuntimePolicyAdmissionPayload = (value, requestedTarget) => {
     requestedTarget.companyId && requestedTarget.companyId !== companyId
     || requestedTarget.companySlug && requestedTarget.companySlug !== companySlug
   ) {
-    throw new Error("Trelio вернул политику другой компании.");
+    throw new Error("Fippo вернул политику другой компании.");
   }
 
   return {
@@ -5819,7 +5821,7 @@ const fetchRuntimePolicyAdmission = async ({
     }
   }
 
-  throw lastError ?? new Error("Не удалось проверить политику модели Trelio.");
+  throw lastError ?? new Error("Не удалось проверить политику модели Fippo.");
 };
 
 const normalizeRuntimeHookSessionPayload = (value) => {
@@ -5830,7 +5832,7 @@ const normalizeRuntimeHookSessionPayload = (value) => {
     || !UUID_PATTERN.test(String(value.runtimeSessionId || ""))
     || Number.isNaN(Date.parse(String(value.expiresAt || "")))
   ) {
-    throw new Error("Trelio вернул некорректную runtime-сессию hook.");
+    throw new Error("Fippo вернул некорректную runtime-сессию hook.");
   }
   return {
     schemaVersion: 1,
@@ -6048,7 +6050,7 @@ export const readDesktopComputerGroupKey = async (
     }
   }
   if (typeof seed !== "string" || !/^[0-9a-f]{64}$/u.test(seed)) {
-    throw new Error("Некорректный локальный идентификатор компьютера Trelio.");
+    throw new Error("Некорректный локальный идентификатор компьютера Fippo.");
   }
   // Origin separation avoids linking installations across separate services.
   // The shared seed and any OS hardware identifiers never go to the server.
@@ -6114,7 +6116,7 @@ const beginBridgePairing = async (origin, { signal } = {}) => {
     !UUID_PATTERN.test(pairing.pairingId)
     || !Number.isFinite(Date.parse(pairing.expiresAt))
   ) {
-    throw new Error("Trelio вернул некорректную pairing-заявку.");
+    throw new Error("Fippo вернул некорректную pairing-заявку.");
   }
 
   // Verifier остаётся только в приватном локальном файле. В stderr публикуем
@@ -6158,7 +6160,7 @@ const exchangePendingBridgePairing = async (
     const accessToken = String(payload.accessToken || "");
 
     if (!accessToken.startsWith("twb_")) {
-      throw new Error("Trelio вернул некорректную bridge device-session.");
+      throw new Error("Fippo вернул некорректную bridge device-session.");
     }
 
     let storage;
@@ -6195,7 +6197,7 @@ const exchangePendingBridgePairing = async (
 
     await deletePendingPairing(origin);
     onStatus(
-      `Устройство ${pairing.deviceName} подключено к Trelio. Device-session сохранена в ${storage}.\n`,
+      `Устройство ${pairing.deviceName} подключено к Fippo. Device-session сохранена в ${storage}.\n`,
     );
     return accessToken;
   } catch (error) {
@@ -6519,7 +6521,7 @@ export const normalizeAgentSkillDeviceConsentChallenge = (value) => {
     || typeof changes?.packageChanged !== "boolean"
     || typeof changes?.instructionsChanged !== "boolean"
   ) {
-    throw new Error("Trelio вернул некорректный запрос согласия на runtime компании.");
+    throw new Error("Fippo вернул некорректный запрос согласия на runtime компании.");
   }
 
   return {
@@ -7020,10 +7022,10 @@ export const renderAgentSkillDeviceConsentPage = ({ challenge, nonce }) => {
   ].filter(Boolean);
   const previousVersion = challenge.changes.previousVersion ? ` после v${challenge.changes.previousVersion}` : "";
   return renderLocalFormPage({
-    title: "Установка навыка компании", heading: "Навык не проверен Trelio",
+    title: "Установка навыка компании", heading: "Навык не проверен Fippo",
     notice: { tone: "warning", text: "Код загрузил администратор компании. Он будет запущен с правами вашей учётной записи ОС." },
     sections: [
-      { paragraphs: ["Подпись Trelio подтверждает, что пакет не изменился при доставке, но не означает, что Trelio проверил код."] },
+      { paragraphs: ["Подпись Fippo подтверждает, что пакет не изменился при доставке, но не означает, что Fippo проверил код."] },
       { heading: `${challenge.skill.title} · v${challenge.skill.version}${previousVersion}`, rows: [
         { label: "Компания", value: challenge.company.name },
         { label: "Опубликовал", value: publisher ? `${publisher.displayName} (@${publisher.username})` : "Администратор компании" },
@@ -7242,7 +7244,7 @@ export const collectAgentSkillDeviceConsentThroughLoopback = async ({
         writeAgentSkillConsentHtml(
           outgoing,
           409,
-          renderLocalFormMessage("Навык не установлен", "Версия могла измениться или Trelio сейчас недоступен. Закройте вкладку, перечитайте текущую публикацию и повторите запуск.", "error"),
+          renderLocalFormMessage("Навык не установлен", "Версия могла измениться или Fippo сейчас недоступен. Закройте вкладку, перечитайте текущую публикацию и повторите запуск.", "error"),
           () => fail(error),
         );
         return;
@@ -7312,11 +7314,11 @@ export const collectAgentSkillDeviceConsentThroughLoopback = async ({
 };
 
 export const renderCompanyEncryptionKeyPage = ({ companyName, nonce }) => renderLocalFormPage({
-  title: "Ключ шифрования Trelio", heading: "Подключить Agent Workspaces",
+  title: "Ключ шифрования Fippo", heading: "Подключить Agent Workspaces",
   sections: [
     { paragraphs: [
       `Компания «${companyName}» зашифрована. Введите ключ шифрования в этой локальной форме.`,
-      "Фраза останется на компьютере и не попадёт в Trelio, командную строку, папку в Трелио или логи.",
+      "Фраза останется на компьютере и не попадёт в Fippo, командную строку, папку в Fippo или логи.",
     ] },
     { fields: [
       { name: "secret", label: "Ключ шифрования", type: "password", minLength: 12, maxLength: 4096, autocomplete: "new-password", required: true, autofocus: true },
@@ -7489,7 +7491,7 @@ export const collectCompanyEncryptionKeyThroughLoopback = async ({
     expectedHost = `127.0.0.1:${address.port}`;
     expectedPort = address.port;
     onListening({ port: address.port, nonce });
-    process.stdout.write("Открываю локальную форму ключа шифрования Trelio.\n");
+    process.stdout.write("Открываю локальную форму ключа шифрования Fippo.\n");
     await openBrowserFn(`${expectedOrigin}/?${new URLSearchParams({ nonce }).toString()}`);
     let timeoutId;
     const timeout = new Promise((_, reject) => {
@@ -7644,7 +7646,7 @@ const readCompanyEncryptionRuntime = async ({
     || runtime.company?.slug !== companySlug
     || !UUID_PATTERN.test(String(runtime.company?.id || ""))
   ) {
-    throw new Error("Trelio вернул некорректный encryption runtime компании.");
+    throw new Error("Fippo вернул некорректный encryption runtime компании.");
   }
   requireCompanyEncryptionSuite(runtime.suite);
   return runtime;
@@ -7659,7 +7661,7 @@ const assertEncryptedCompanyRuntimeState = (runtime) => {
     failed: "Переход компании в режим шифрования завершился ошибкой. Сначала устраните её в настройках компании.",
   };
   const explanation = stateExplanations[runtime.state]
-    || `Trelio вернул неподдерживаемое состояние шифрования: ${String(runtime.state || "unknown")}.`;
+    || `Fippo вернул неподдерживаемое состояние шифрования: ${String(runtime.state || "unknown")}.`;
 
   // Transitional and unknown states are deliberately fail-closed. Creating a
   // device while the company key hierarchy is unstable could bind the local
@@ -7679,11 +7681,11 @@ export const waitForCompanyDeviceSelfEnrollment = async ({
     connectAgentDevice: runtime.device.id, deviceFingerprint: runtime.device.fingerprint,
   })}`;
   if (runtime.selfEnrollmentPath !== path) {
-    throw new Error("Trelio вернул некорректную ссылку подключения устройства.");
+    throw new Error("Fippo вернул некорректную ссылку подключения устройства.");
   }
   signal?.throwIfAborted();
   const deadline = Date.now() + timeoutMs;
-  const timeoutError = new Error("Подключение не подтверждено в Trelio. Подтвердите его в браузере и повторите настройку.");
+  const timeoutError = new Error("Подключение не подтверждено в Fippo. Подтвердите его в браузере и повторите настройку.");
   const controller = new AbortController();
   const deadlineTimer = setTimeout(() => controller.abort(timeoutError), timeoutMs);
   const enrollmentSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -7762,7 +7764,7 @@ export const ensureCompanyEncryptionContext = async ({
     denyWorkspaceExecutionProfile();
   }
   if (!initialRuntime.viewer?.userId) {
-    throw new Error("Trelio не вернул пользователя для локального encryption device.");
+    throw new Error("Fippo не вернул пользователя для локального encryption device.");
   }
 
   let paths, device;
@@ -7865,7 +7867,7 @@ export const ensureCompanyEncryptionContext = async ({
     || runtime.envelope.scopeId !== runtime.scope.id
     || runtime.envelope.scopeEpoch !== runtime.scope.epoch
   ) {
-    throw new Error("Trelio вернул envelope другого устройства или scope.");
+    throw new Error("Fippo вернул envelope другого устройства или scope.");
   }
 
   return {
@@ -8311,10 +8313,10 @@ const pairBridge = async (origin) => {
       // merely because a new value exists in the local credential store.
       const verified = await probeBridgeSessionToken(origin, recovered);
       if (verified.status !== "ready") throw verified.error;
-      process.stdout.write("Подключение к Trelio восстановлено; device-session проверена на сервере.\n");
+      process.stdout.write("Подключение к Fippo восстановлено; device-session проверена на сервере.\n");
       return;
     }
-    process.stdout.write("Trelio bridge уже подключён через device-session.\n");
+    process.stdout.write("Fippo bridge уже подключён через device-session.\n");
     return;
   }
 
@@ -8338,7 +8340,7 @@ const pairBridge = async (origin) => {
 
 const writeResponseToFile = async (response, destination) => {
   if (!response.body) {
-    throw new Error("Trelio вернул пустой поток файла.");
+    throw new Error("Fippo вернул пустой поток файла.");
   }
 
   // Bundle и workspace object могут быть значительно больше памяти процесса.
@@ -8378,7 +8380,7 @@ export const writeAndDecryptCompanyWorkspaceBundle = async ({
     || responseScopeId !== companyEncryption.runtime.scope.id
     || responseScopeEpoch !== companyEncryption.runtime.scope.epoch
   ) {
-    throw new Error("Trelio вернул зашифрованный пакет папки другой области или формата.");
+    throw new Error("Fippo вернул зашифрованный пакет папки другой области или формата.");
   }
 
   try {
@@ -9490,7 +9492,7 @@ export const normalizeResolvedSkillRuntimeArtifact = (
       && localIdentity.skillId !== artifact?.skillId
     )
   ) {
-    throw new Error("Trelio вернул некорректную runtime resolution.");
+    throw new Error("Fippo вернул некорректную runtime resolution.");
   }
 
   return {
@@ -10627,11 +10629,11 @@ const assertOrdinaryRuntimePolicyForCompany = async ({
   });
   const evaluation = admission.evaluation;
   if (!evaluation) {
-    throw new Error("Trelio не вернул оценку политики модели для запуска навыка.");
+    throw new Error("Fippo не вернул оценку политики модели для запуска навыка.");
   }
   if (evaluation.enforced && !evaluation.satisfied) {
     throw new Error(
-      `Trelio заблокировал запуск навыка политикой модели (${evaluation.reasonCode}). `
+      `Fippo заблокировал запуск навыка политикой модели (${evaluation.reasonCode}). `
         + "Выберите разрешённую модель и достаточный уровень рассуждений.",
     );
   }
@@ -10685,7 +10687,7 @@ export const hydrateEncryptedAgentSkillRuntimeResolution = async ({
     || typeof rawResolution.company?.slug !== "string"
     || typeof rawResolution.company?.name !== "string"
   ) {
-    throw new Error("Trelio вернул некорректную E2EE binding runtime resolution.");
+    throw new Error("Fippo вернул некорректную E2EE binding runtime resolution.");
   }
   const companyEncryption = await ensureCompanyEncryptionContextFn({
     origin,
@@ -11006,7 +11008,7 @@ const skillCommand = async (
   const secretAccountSelector = skillSubcommand === "run" ? splitSkillSecretAccountArguments(positional.slice(1)) : null;
   if (secretAccountSelector && (currentWorkspaceExecutionProfile()
     || browserText !== undefined || skillInput !== undefined || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
-    throw Object.assign(new Error("Choose a Trelio credential through its protected account checkout."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
+    throw Object.assign(new Error("Choose a Fippo credential through its protected account checkout."), {code:"SKILL_SECRET_ACCOUNT_UNAVAILABLE"});
   }
   // This flag is added only after verifying the signed command opt-in.
   // A caller must not be able to reinterpret protected checkout stdin as input.
@@ -11132,7 +11134,7 @@ const skillCommand = async (
       )
     )
   ) {
-    throw new Error("Trelio runtime resolution не совпадает с get_agent_skill.");
+    throw new Error("Fippo runtime resolution не совпадает с get_agent_skill.");
   }
 
   // Server admission and executable cache remain independent. The same
@@ -11379,7 +11381,7 @@ const skillCommand = async (
   }
   if (requireMultiToolBrowserOwner && (artifactForCache.parsedPackage.browserSession || controllerCommand)
     && !executionContext.browserChatOwner && !["commands", "help", "--help", "-h"].includes(runtimeArguments[0])) {
-    throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED: Откройте чат в привязанной папке MultiTool и перезапустите приложение, чтобы загрузить расширение Trelio.");
+    throw new Error("TRELIO_MULTITOOL_CHAT_REQUIRED: Откройте чат в привязанной папке MultiTool и перезапустите приложение, чтобы загрузить расширение Fippo.");
   }
   if (controllerCommand) {
     const { runBrowserControllerCommand } = await import('./trelio-browser-session.mjs');
@@ -11797,7 +11799,7 @@ const validateCachedObject = async (pointer) => {
 
 const downloadResponseIntoCache = async (response, pointer) => {
   if (!response.body) {
-    throw new Error("Trelio вернул пустой поток файлового объекта папки.");
+    throw new Error("Fippo вернул пустой поток файлового объекта папки.");
   }
 
   const cachePath = getCachedObjectPath(pointer.sha256);
@@ -12599,7 +12601,7 @@ const stageEncryptedDerivedArtifactInventory = async ({
       [...inventory.artifacts].sort((left, right) => left.id.localeCompare(right.id)),
     )
   ) {
-    throw new Error("Trelio вернул другой encrypted derived-artifact inventory.");
+    throw new Error("Fippo вернул другой encrypted derived-artifact inventory.");
   }
   return result;
 };
@@ -12616,7 +12618,7 @@ const authorizeAndCacheRunWorkspaceObject = async ({ origin, token, runId, point
   });
   const location = response.headers.get("location");
   await response.body?.cancel();
-  if (response.status !== 302 || !location) throw new Error("Trelio не подтвердил доступ к файлу текущего Run.");
+  if (response.status !== 302 || !location) throw new Error("Fippo не подтвердил доступ к файлу текущего Run.");
   return ensureCachedWorkspaceObject({ pointer, fetchResponse: async () => {
     const object = await fetchBridgeBinaryUrl(new URL(location, origin + "/"), { redirect: "follow" });
     if (!object.ok) throw new TrelioApiError(object.status, await object.text());
@@ -13819,7 +13821,7 @@ const normalizeAgentInstructionsSnapshot = (rawSnapshot) => {
     : "";
 
   if (!compiledMarkdown || Buffer.byteLength(compiledMarkdown, "utf8") > WORKSPACE_AUTHORITY_FILE_LIMITS["agent-instructions.md"]) {
-    throw new Error("Trelio вернул некорректный снимок рабочих правил.");
+    throw new Error("Fippo вернул некорректный снимок рабочих правил.");
   }
 
   const normalizeRevision = (revision) => (
@@ -13872,7 +13874,7 @@ const normalizeUserProfileSnapshot = (rawSnapshot) => {
     : "";
 
   if (!compiledMarkdown || Buffer.byteLength(compiledMarkdown, "utf8") > WORKSPACE_AUTHORITY_FILE_LIMITS["user-profile.md"]) {
-    throw new Error("Trelio вернул некорректный снимок личного профиля.");
+    throw new Error("Fippo вернул некорректный снимок личного профиля.");
   }
 
   const profile = snapshot.profile
@@ -14082,7 +14084,7 @@ export class BridgePluginUpgradeRequiredError extends Error {
       : "актуальная";
 
     super(
-      `Версия Trelio Agent Workspaces v${PLUGIN_VERSION} больше не поддерживается; `
+      `Версия Fippo Agent Workspaces v${PLUGIN_VERSION} больше не поддерживается; `
       + `требуется ${minimumVersion === "актуальная" ? minimumVersion : `v${minimumVersion}`}.`,
     );
     this.code = "AGENT_WORKSPACE_PLUGIN_UPGRADE_REQUIRED";
@@ -14140,7 +14142,7 @@ export const ensureBridgeCompatibility = async (
   }
 
   throw new Error(
-    "Платформенные правила Trelio изменились несколько раз подряд и не были подтверждены.",
+    "Платформенные правила Fippo изменились несколько раз подряд и не были подтверждены.",
   );
 };
 
@@ -14674,7 +14676,7 @@ const resolveWorkspaceRootDirectory = async ({
 const ensureWorkingFolderWorkspacesDirectory = async (workingFolderRoot) => {
   const workingFolderStat = await fs.lstat(workingFolderRoot);
   if (!workingFolderStat.isDirectory() || workingFolderStat.isSymbolicLink()) {
-    throw new Error("Привязанная рабочая папка Trelio больше не является безопасным каталогом.");
+    throw new Error("Привязанная рабочая папка Fippo больше не является безопасным каталогом.");
   }
   await ensureWorkingFolderGitIgnore(workingFolderRoot);
 
@@ -14716,14 +14718,14 @@ const matchesMaterializedRootIdentity = (
 
 const assertValidMaterializedRoot = async (rootDirectory, metadata, workspaceId, origin) => {
   if (!matchesMaterializedRootIdentity(rootDirectory, metadata, workspaceId, origin)) {
-    throw new Error("Локальный каталог принадлежит другой или повреждённой папке в Трелио.");
+    throw new Error("Локальный каталог принадлежит другой или повреждённой папке в Fippo.");
   }
 
   const workspaceDirectory = path.join(rootDirectory, "workspace");
   let gitDirectoryStat;
   try {
     const workspaceStat = await fs.lstat(workspaceDirectory);
-    if (!workspaceStat.isDirectory()) throw new Error("Локальная рабочая копия папки в Трелио не является обычным каталогом.");
+    if (!workspaceStat.isDirectory()) throw new Error("Локальная рабочая копия папки в Fippo не является обычным каталогом.");
     gitDirectoryStat = await fs.lstat(path.join(workspaceDirectory, ".git"));
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
@@ -14734,7 +14736,7 @@ const assertValidMaterializedRoot = async (rootDirectory, metadata, workspaceId,
     });
   }
   if (!gitDirectoryStat.isDirectory()) {
-    throw new Error("Каталог папки в Трелио повреждён: локальный Git-каталог небезопасен.");
+    throw new Error("Каталог папки в Fippo повреждён: локальный Git-каталог небезопасен.");
   }
 };
 
@@ -14832,7 +14834,7 @@ const loadExactWorkspaceRun = async ({
     || (rawSnapshot.latestCheckpoint !== null
       && rawSnapshot.latestCheckpoint?.runId !== runId)
   ) {
-    throw new Error("Trelio вернул Agent Run другой папки.");
+    throw new Error("Fippo вернул Agent Run другой папки.");
   }
   return hydrateAgentCompanyEncryptedJson({
     value: rawSnapshot,
@@ -14876,7 +14878,7 @@ const preflightWorkspaceDirectory = async ({
       && overview?.company?.id
       && existingMetadata.company.id !== overview.company.id
     ) {
-      throw new Error("Локальная копия папки принадлежит другой компании Trelio.");
+      throw new Error("Локальная копия папки принадлежит другой компании Fippo.");
     }
     const localRunState = await loadRunState(existingMetadata.runId);
     const continuingSameRun = requestedRunId === existingMetadata.runId;
@@ -14953,8 +14955,8 @@ const preflightWorkspaceDirectory = async ({
   if (directoryOption || !sameLocalPath(rootDirectory, defaultPersistentRoot)) {
     throw new Error(
       directoryOption
-        ? "Выбранный --dir уже существует, но не принадлежит папке в Трелио."
-        : "Локальный root уже существует, но не принадлежит папке в Трелио.",
+        ? "Выбранный --dir уже существует, но не принадлежит папке в Fippo."
+        : "Локальный root уже существует, но не принадлежит папке в Fippo.",
     );
   }
 
@@ -15035,7 +15037,7 @@ const preflightWorkspaceDirectory = async ({
       && overview?.company?.id
       && legacyMetadata.company.id !== overview.company.id
     ) {
-      throw new Error("Legacy Run принадлежит другой компании Trelio.");
+      throw new Error("Legacy Run принадлежит другой компании Fippo.");
     }
     const materializedRunState = await loadRunState(legacyMetadata.runId);
     if (!materializedRunState) {
@@ -15124,7 +15126,7 @@ const synchronizePersistentWorkspaceToAcceptedHead = async ({
   companyEncryption,
 }) => {
   if (!GIT_OBJECT_PATTERN.test(String(acceptedHead || ""))) {
-    throw new Error("Trelio не вернул корректную принятую ревизию папки.");
+    throw new Error("Fippo не вернул корректную принятую ревизию папки.");
   }
 
   const workspaceDirectory = metadata.workspaceDirectory;
@@ -15167,14 +15169,14 @@ const synchronizePersistentWorkspaceToAcceptedHead = async ({
         expectedWorkspaceHead: acceptedHead,
         inspectResponse: (response) => {
           if (response.headers.get("x-trelio-accepted-head") !== acceptedHead) {
-            throw new Error("Trelio вернул bundle другой принятой ревизии папки.");
+            throw new Error("Fippo вернул bundle другой принятой ревизии папки.");
           }
         },
       });
     } else {
       const response = await request(origin, token, pathname);
       if (response.headers.get("x-trelio-accepted-head") !== acceptedHead) {
-        throw new Error("Trelio вернул bundle другой принятой ревизии папки.");
+        throw new Error("Fippo вернул bundle другой принятой ревизии папки.");
       }
       await writeResponseToFile(response, bundlePath);
     }
@@ -15380,7 +15382,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       || !UUID_PATTERN.test(String(rawOverview.company.id || ""))
       || typeof rawOverview.company.slug !== "string"
     ) {
-      throw new Error("Trelio не вернул компанию папки.");
+      throw new Error("Fippo не вернул компанию папки.");
     }
     if (
       workspaceRouting.company
@@ -15389,7 +15391,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
         || rawOverview.company.slug !== workspaceRouting.company.slug
       )
     ) {
-      throw new Error("Trelio вернул папку другой компании после выбора data plane.");
+      throw new Error("Fippo вернул папку другой компании после выбора data plane.");
     }
     // Продолжение существующего Run может содержать зашифрованные pinned
     // инструкции. Поэтому устройство и scope открываются до чтения snapshot и
@@ -15694,14 +15696,14 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
   }
 
   if (!runPayload) {
-    throw new Error("Trelio не создал Agent Run после синхронизации правил.");
+    throw new Error("Fippo не создал Agent Run после синхронизации правил.");
   }
   if (
     !runPayload.company
     || !UUID_PATTERN.test(String(runPayload.company.id || ""))
     || typeof runPayload.company.slug !== "string"
   ) {
-    throw new Error("Trelio не вернул компанию папки.");
+    throw new Error("Fippo не вернул компанию папки.");
   }
   if (
     workspaceRouting.company
@@ -15710,7 +15712,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       || runPayload.company.slug !== workspaceRouting.company.slug
     )
   ) {
-    throw new Error("Trelio вернул Run другой компании после выбора data plane.");
+    throw new Error("Fippo вернул Run другой компании после выбора data plane.");
   }
   // Encryption access is resolved before any bundle or context bytes are
   // downloaded. For a protected company this is the fail-closed boundary:
@@ -15776,7 +15778,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
         authorOverview?.company?.id !== runPayload.company.id
         || authorOverview?.workspace?.id !== workspaceId
       ) {
-        throw new Error("Trelio вернул другую область при чтении автора Agent Run.");
+        throw new Error("Fippo вернул другую область при чтении автора Agent Run.");
       }
       openedRunAuthor = selectAgentWorkspaceRunAuthor(
         authorOverview.runs?.find((item) => item?.id === runId),
@@ -15991,7 +15993,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
   }
 
   if (rootDirectoryExists && !directoryPreflight.legacyContainer) {
-    throw new Error("Локальный root существует, но не прошёл проверку постоянной папки в Трелио.");
+    throw new Error("Локальный root существует, но не прошёл проверку постоянной папки в Fippo.");
   }
 
   if (!rootDirectoryExists) {
@@ -16193,7 +16195,7 @@ const validateWorkspaceReadSnapshot = (rawSnapshot, workspaceId) => {
     || typeof company?.name !== "string"
     || !rawSnapshot.agentInstructionsSnapshot
   ) {
-    throw new Error("Trelio вернул некорректный снимок папки для чтения.");
+    throw new Error("Fippo вернул некорректный снимок папки для чтения.");
   }
 
   return { acceptedHead, company };
@@ -16440,7 +16442,7 @@ const materializeWorkspaceInspection = async ({
         localMaterializationSignal: signal,
         inspectResponse: (response) => {
           if (response.headers.get("x-trelio-accepted-head") !== acceptedHead) {
-            throw new Error("Trelio вернул read-only bundle другой принятой ревизии.");
+            throw new Error("Fippo вернул read-only bundle другой принятой ревизии.");
           }
           return requireUuid(
             response.headers.get("x-trelio-encrypted-revision-id"),
@@ -16452,7 +16454,7 @@ const materializeWorkspaceInspection = async ({
     } else {
       const response = await request(origin, token, pathname);
       if (response.headers.get("x-trelio-accepted-head") !== acceptedHead) {
-        throw new Error("Trelio вернул read-only bundle другой принятой ревизии.");
+        throw new Error("Fippo вернул read-only bundle другой принятой ревизии.");
       }
       await writeResponseToFile(response, bundlePath);
     }
@@ -16989,7 +16991,7 @@ const migrateEncryptedWorkspaceBrowserFiles = async (origin, options) => {
       || !UUID_PATTERN.test(String(result.projectionId || ""))
       || Number(result.fileCount) !== projection.fileCount
     ) {
-      throw new Error("Trelio не подтвердил перенос encrypted browser projection.");
+      throw new Error("Fippo не подтвердил перенос encrypted browser projection.");
     }
 
     process.stdout.write(
@@ -17078,7 +17080,7 @@ const withRun = async (handler, { validateMetadata } = {}) => {
         || routing.encryptionState !== "encrypted"
       )
     ) {
-      throw new Error("Trelio вернул другой company route для текущего Agent Run.");
+      throw new Error("Fippo вернул другой company route для текущего Agent Run.");
     }
     workspaceOrigin = routing.requestOrigin;
   }
@@ -17295,7 +17297,7 @@ const fetchRunContextObject = async (
     || authorization.sha256 !== pointer.sha256
     || authorization.sizeBytes !== pointer.sizeBytes
   ) {
-    throw new Error("Trelio вернул несовпадающее разрешение на context object.");
+    throw new Error("Fippo вернул несовпадающее разрешение на context object.");
   }
 
   const cached = await ensureCachedWorkspaceObject({
@@ -17360,7 +17362,7 @@ const fetchRunContextObject = async (
     contextObjects,
   });
   process.stdout.write(`${absolutePath}\n`);
-  process.stdout.write(cached.cacheHit ? "Источник: локальный cache.\n" : "Источник: Trelio object storage.\n");
+  process.stdout.write(cached.cacheHit ? "Источник: локальный cache.\n" : "Источник: Fippo object storage.\n");
 };
 
 const normalizeWritableFetchPath = (filePath) => {
@@ -17620,7 +17622,7 @@ const selectAgentWorkspaceRunAuthor = (...candidates) => {
   // accepted durable record to the wrong person. Stop instead of merging two
   // independently returned identities under one friendly label.
   if (authors.some((author) => author.memberId !== memberId)) {
-    throw new Error("Trelio вернул несовпадающее авторство текущего Agent Run.");
+    throw new Error("Fippo вернул несовпадающее авторство текущего Agent Run.");
   }
 
   const displayName = authors.find((author) => author.displayName)?.displayName;
@@ -18516,7 +18518,7 @@ const checkpoint = async (options, nativeInput = null, {
   if (finalAssistantDraftHead && (checkpointPayload.runId !== metadata.runId
     || checkpointPayload.checkpointType !== "handoff"
     || checkpointPayload.candidateHead !== finalAssistantDraftHead)) {
-    throw new Error("Trelio подтвердил handoff для другой ревизии draft.");
+    throw new Error("Fippo подтвердил handoff для другой ревизии draft.");
   }
   if (draftSnapshot) {
     const nextMetadata = {
@@ -19203,7 +19205,7 @@ const registerWorkspaceObject = async ({
   });
 
   if (result.pointer !== expectedPointer) {
-    throw new Error(`Trelio вернул некорректный указатель для ${filePath}.`);
+    throw new Error(`Fippo вернул некорректный указатель для ${filePath}.`);
   }
 
   return {
@@ -20022,7 +20024,7 @@ export const uploadIncrementalEncryptedWorkspaceProjection = async ({
   })).json() });
   if (result.projectionId !== record.projectionId || result.workspaceHead !== workspaceHead
     || result.fileCount !== record.files.length - 1 || !["staging", "accepted"].includes(result.state)) {
-    throw new Error("Trelio вернул другую encrypted browser projection.");
+    throw new Error("Fippo вернул другую encrypted browser projection.");
   }
   return result;
 };
@@ -20120,7 +20122,7 @@ const parseEncryptedDraftRevisionDescriptor = (draft, expected) => {
       || (descriptor.bundleFormat === "full" && descriptor.parentRevisionId !== null)
     ))
   ) {
-    throw new Error("Trelio вернул metadata другого encrypted draft.");
+    throw new Error("Fippo вернул metadata другого encrypted draft.");
   }
   return descriptor;
 };
@@ -20347,7 +20349,7 @@ const saveRunDraftSnapshot = async ({
     result?.draft?.head !== prepared.head
     || result?.run?.draftHead !== prepared.head
   ) {
-    throw new Error("Trelio вернул draft head, который не совпадает с локальным snapshot.");
+    throw new Error("Fippo вернул draft head, который не совпадает с локальным snapshot.");
   }
 
   const encryptedDraft = companyEncryption
@@ -20590,7 +20592,7 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
     }
 
     if (result.run.status !== "accepted") {
-      throw new Error(`Trelio вернул неожиданный статус Agent Run: ${result.run.status}.`);
+      throw new Error(`Fippo вернул неожиданный статус Agent Run: ${result.run.status}.`);
     }
     await writeRunMetadata(metadataPath, {
       ...submissionMetadata,
@@ -20609,7 +20611,7 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
     process.stdout.write(
       promotedDraft
         ? "Зашифрованный draft принят без повторной отправки полного snapshot.\n"
-        : "Зашифрованный результат записан в папку в Трелио.\n",
+        : "Зашифрованный результат записан в папку в Fippo.\n",
     );
     if (encryptedContextWarning) {
       process.stdout.write(`Предупреждение: ${encryptedContextWarning}\n`);
@@ -20652,7 +20654,7 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
       });
       const result = await response.json();
       if (result.run.status !== "accepted") {
-        throw new Error(`Trelio вернул неожиданный статус Agent Run: ${result.run.status}.`);
+        throw new Error(`Fippo вернул неожиданный статус Agent Run: ${result.run.status}.`);
       }
       // Accepted Run остаётся на месте для проверки результата. Cleanup увидит
       // terminal mark, но удалит root только после server-confirmed retention.
@@ -20666,7 +20668,7 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
         lastUsedAt: new Date().toISOString(),
         cleanupEligibleAfterDays: workspaceRootRetentionDays({ rootDirectory: path.dirname(metadataPath), metadata }, await readLocalSettings()),
       });
-      process.stdout.write("Результат записан в папку в Трелио.\n");
+      process.stdout.write("Результат записан в папку в Fippo.\n");
       process.stdout.write("Статус: принят автоматически.\n");
       process.stdout.write("Проверки структуры, безопасности и актуальности базовой версии пройдены.\n");
       for (const warning of result.validation?.warnings ?? []) {
@@ -20916,7 +20918,7 @@ const normalizeAgentSecretBridgeFields = (rawFields) => {
     || rawFields.length < 1
     || rawFields.length > AGENT_SECRET_MAX_FIELD_COUNT
   ) {
-    throw new Error("Trelio вернул некорректную схему полей Agent Secret.");
+    throw new Error("Fippo вернул некорректную схему полей Agent Secret.");
   }
 
   const seenKeys = new Set();
@@ -20928,7 +20930,7 @@ const normalizeAgentSecretBridgeFields = (rawFields) => {
       || !AGENT_SECRET_FIELD_TYPES.has(field.type)
       || typeof field.required !== "boolean"
     ) {
-      throw new Error("Trelio вернул некорректную схему полей Agent Secret.");
+      throw new Error("Fippo вернул некорректную схему полей Agent Secret.");
     }
     seenKeys.add(field.key);
     return {
@@ -20968,7 +20970,7 @@ const fetchAgentSecretWriteContext = async ({
       && context.encryptionState !== "plain"
     )
   ) {
-    throw new Error("Trelio вернул некорректный контекст записи Agent Secret.");
+    throw new Error("Fippo вернул некорректный контекст записи Agent Secret.");
   }
   return {
     ...context,
@@ -20987,7 +20989,7 @@ export const buildCompleteAgentSecretValues = ({ valuePayload, context }) => {
     values[fields[0].key] = valuePayload.value;
   }
   for (const [key, value] of Object.entries(valuePayload.values || {})) {
-    if (!allowedKeys.has(key)) throw new Error(`Поле Agent Secret «${key}» отсутствует в схеме Trelio.`);
+    if (!allowedKeys.has(key)) throw new Error(`Поле Agent Secret «${key}» отсутствует в схеме Fippo.`);
     if (value === null || value === "") delete values[key];
     else values[key] = value;
   }
@@ -21166,7 +21168,7 @@ const setSecretValue = async (options, positional) => withRun(async ({
   // задаче, не сохраняя secret value на диск или в process arguments.
   await ensureBridgeCompatibility(origin, token);
   if (!metadata.runId) {
-    throw new Error("Текущая папка не содержит активный Trelio Agent Run.");
+    throw new Error("Текущая папка не содержит активный Fippo Agent Run.");
   }
   const context = await fetchAgentSecretWriteContext({
     requestOrigin: workspaceOrigin,
@@ -21358,7 +21360,7 @@ export const openCompanyE2eeAgentSecretCheckout = async ({
     || marker?.id !== payload.secretId
     || marker?.field !== "values_json"
   ) {
-    throw new Error("Trelio вернул некорректный E2EE checkout Agent Secret.");
+    throw new Error("Fippo вернул некорректный E2EE checkout Agent Secret.");
   }
 
   const fields = normalizeAgentSecretBridgeFields(payload.fields);
@@ -21453,7 +21455,7 @@ const resolveCheckoutSecretValues = async (payload, companyEncryption) => {
     (payload.storageMode !== undefined && payload.storageMode !== "trelio")
     || companyEncryption
   ) {
-    throw new Error("Trelio вернул checkout с неподдерживаемым storage mode.");
+    throw new Error("Fippo вернул checkout с неподдерживаемым storage mode.");
   }
 
   const rawValues = typeof payload.value === "string"
@@ -21468,7 +21470,7 @@ const resolveCheckoutSecretValues = async (payload, companyEncryption) => {
       !AGENT_SECRET_FIELD_KEY_PATTERN.test(key) || typeof value !== "string"
     ))
   ) {
-    throw new Error("Trelio вернул некорректный набор полей Agent Secret.");
+    throw new Error("Fippo вернул некорректный набор полей Agent Secret.");
   }
   return rawValues;
 };
@@ -21491,7 +21493,7 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
   }
 
   if (!metadata.runId) {
-    throw new Error("Текущая папка не содержит активный Trelio Agent Run.");
+    throw new Error("Текущая папка не содержит активный Fippo Agent Run.");
   }
   const profile=currentWorkspaceExecutionProfile();
   if(profile?.kind==='digital_assistant'){
@@ -21567,7 +21569,7 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
   }
 
   if (payload.runId !== metadata.runId) {
-    throw new Error("Checkout grant принадлежит другому Trelio Agent Run.");
+    throw new Error("Checkout grant принадлежит другому Fippo Agent Run.");
   }
 
   const secretValues = await resolveCheckoutSecretValues(payload, companyEncryption);
@@ -21575,7 +21577,7 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
   if (!Array.isArray(fileKeys) || new Set(fileKeys).size !== fileKeys.length
     || fileKeys.some(key => !Object.hasOwn(secretValues, key))
     || (fileKeys.length && payload.deliveryMode !== "file")) {
-    throw new Error("Trelio вернул некорректный транспорт файла Agent Secret.");
+    throw new Error("Fippo вернул некорректный транспорт файла Agent Secret.");
   }
   const secretValue = typeof payload.value === "string"
     ? payload.value
@@ -21583,7 +21585,7 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
       ? secretValues[payload.fieldKeys[0]]
       : JSON.stringify(secretValues);
   if (typeof secretValue !== "string") {
-    throw new Error("Trelio вернул некорректный набор полей Agent Secret.");
+    throw new Error("Fippo вернул некорректный набор полей Agent Secret.");
   }
 
   await spawnSecretCommand({
@@ -21647,7 +21649,7 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
     throw new Error("Для browser-fill требуется один exact --target HTTPS_URL.");
   }
   if (!metadata.runId) {
-    throw new Error("Текущая папка не содержит активный Trelio Agent Run.");
+    throw new Error("Текущая папка не содержит активный Fippo Agent Run.");
   }
 
   const profile=currentWorkspaceExecutionProfile();
@@ -21722,7 +21724,7 @@ const executeSecretBrowserFill = async (options, positional) => {
       || !Array.isArray(payload.browserSteps)
       || payload.browserSteps.length === 0
     ) {
-      throw rememberDiagnosticDetail(new Error("Trelio вернул некорректный browser-fill grant."),
+      throw rememberDiagnosticDetail(new Error("Fippo вернул некорректный browser-fill grant."),
         { kind: "browser", stage: "consume", reason: "unknown" });
     }
 
@@ -21759,7 +21761,7 @@ const executeSecretBrowserFill = async (options, positional) => {
       if (result.outcome !== "succeeded") {
         const reasonCode = result.reasonCode || "adapter_error";
         throw rememberDiagnosticDetail(new SecretBrowserFillError(
-          `Trelio Secret Browser не выполнил автоматическую подстановку значения (${reasonCode}).`,
+          `Fippo Secret Browser не выполнил автоматическую подстановку значения (${reasonCode}).`,
           reasonCode,
         ), { kind: "browser", stage: "fill", reason: reasonCode });
       }
@@ -21978,7 +21980,7 @@ const readRunStatusMap = async ({ origin, token, roots }) => {
         || overview.company?.slug !== routing.company.slug
       )
     ) {
-      throw new Error("Trelio вернул другую папку при проверке локального retention.");
+      throw new Error("Fippo вернул другую папку при проверке локального retention.");
     }
 
     for (const run of Array.isArray(overview.runs) ? overview.runs : []) {
@@ -22033,7 +22035,7 @@ const readRunStatusMap = async ({ origin, token, roots }) => {
         || snapshot?.run?.workspaceId !== workspaceId
         || (snapshot.latestCheckpoint !== null && snapshot.latestCheckpoint?.runId !== runId)
       ) {
-        throw new Error("Trelio вернул другой Agent Run при проверке локального retention.");
+        throw new Error("Fippo вернул другой Agent Run при проверке локального retention.");
       }
       statusByRunId.set(runId, snapshot.run);
       exactSnapshotByRunId.set(runId, snapshot);
@@ -22915,7 +22917,7 @@ export const buildDeepseekBundle = ({ pluginRoot }) => {
         inject: ["@deepseek-ai/dsh-api-workspace-controller", "@deepseek-ai/dsh-client-ui-workspace"] } } }, null, 2)}\n`,
     "cordis.patch.yml": "- insert:\n    - id: trelio-deepseek-harness\n      name: ./index.mjs\n",
     "client.js": buildDeepseekDesktopClientBundle(),
-    "index.mjs": `// Generated native bootstrap. Business code stays in the signed runtime.\nimport { pathToFileURL } from 'node:url';\nimport path from 'node:path';\nimport { selectHostRuntime } from ${JSON.stringify(loader)};\nimport { PLUGIN_VERSION } from ${JSON.stringify(shell)};\nconst selected = await selectHostRuntime();\nif (!selected) throw new Error('TRELIO_HOST_RUNTIME_REQUIRED');\nprocess.env.TRELIO_PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};\nprocess.env.TRELIO_PLUGIN_VERSION = PLUGIN_VERSION;\nprocess.env.TRELIO_HOST_RUNTIME_VERSION = selected.runtimeVersion;\nconst native = await import(pathToFileURL(path.join(selected.runtimeDirectory, 'scripts', 'trelio-remote-mcp.mjs')).href).then(module => module.deepseekHarnessPlugin);\nexport const name = native.name;\nexport const inject = native.inject;\nexport const apply = native.apply;\n`,
+    "index.mjs": `// Generated native bootstrap. Business code stays in the signed runtime.\nimport { pathToFileURL } from 'node:url';\nimport path from 'node:path';\nimport { selectHostRuntime } from ${JSON.stringify(loader)};\nimport { PLUGIN_VERSION } from ${JSON.stringify(shell)};\nconst selected = await selectHostRuntime();\nif (!selected) throw new Error('TRELIO_HOST_RUNTIME_REQUIRED');\nprocess.env.TRELIO_PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};\nprocess.env.TRELIO_PLUGIN_VERSION = PLUGIN_VERSION;\nprocess.env.TRELIO_HOST_RUNTIME_VERSION = selected.runtimeVersion;\nconst native = await import(pathToFileURL(path.join(selected.runtimeDirectory, 'scripts', 'trelio-remote-mcp.mjs')).href).then(module => module.deepseekHarnessPlugin);\nexport const name = native.name;\nexport const inject = native.inject;\nexport const apply = native.applyFippo ?? native.apply;\n`,
   };
 };
 
@@ -22948,7 +22950,7 @@ export const installDeepseekBundle = async ({ pluginRoot = process.env.TRELIO_PL
   }
   return { bundleDirectory: directory, qualifiedHarnessVersion: DEEPSEEK_HARNESS_QUALIFIED_VERSION,
     supportedHarnessVersionRange: DEEPSEEK_HARNESS_VERSION_RANGE,
-    installedInHarness: false, nextAction: "Use dsh plugin --profile <actual-profile> add <bundleDirectory>; reload that profile, then call trelio_connect." };
+    installedInHarness: false, nextAction: "Use dsh plugin --profile <actual-profile> add <bundleDirectory>; reload that profile, then call fippo_connect." };
 };
 
 /** Build the two files handed to Kimi Work. Both stdio servers start through
@@ -22972,9 +22974,9 @@ export const buildKimiWorkBundle = ({ pluginRoot, nodePath = process.execPath })
       description: "Fippo Agent Workspaces for Kimi Work", interface: {
         displayName: "Fippo Agent Workspaces", iconUrl: "https://fippo.to/favicon-v2.png",
       },
-      mcpServers: { trelio: server("remote"), "trelio-remote-skills": server("local") },
-      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via trelio_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps and secret browser-fill are unavailable. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
-    "bootstrap.mjs": `// Generated bootstrap; the official loader owns update, verification and startup.\nimport { runHostRuntimeLoader } from ${JSON.stringify(loader)};\nconst profile = process.argv[2];\nif (process.argv.length !== 3 || !['remote','local'].includes(profile)) throw new Error('TRELIO_KIMI_PROFILE_INVALID');\nif (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');\nprocess.env.TRELIO_WORKSPACE_CLIENT_PROFILE = 'kimi-work';\nprocess.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--kimi-work',profile] });\n`,
+      mcpServers: { fippo: server("remote"), "fippo-remote-skills": server("local") },
+      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps and secret browser-fill are unavailable. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
+    "bootstrap.mjs": `// Generated bootstrap; the official loader owns update, verification and startup.\nimport { runHostRuntimeLoader } from ${JSON.stringify(loader)};\nconst profile = process.argv[2];\nif (process.argv.length !== 3 || !['remote','local'].includes(profile)) throw new Error('TRELIO_KIMI_PROFILE_INVALID');\nif (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');\nprocess.env.TRELIO_WORKSPACE_CLIENT_PROFILE = 'kimi-work';\nprocess.env.FIPPO_MCP_NAMES = '1';\nprocess.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--kimi-work',profile] });\n`,
   };
 };
 
@@ -23006,7 +23008,7 @@ export const installKimiWorkBundle = async ({ pluginRoot = process.env.TRELIO_PL
   return {
     bundleDirectory: directory,
     installedInKimiWork: false,
-    nextAction: "Register this exact directory as a personal plugin in Kimi Work, install it from Plugins → Personal, then call trelio_connect.",
+    nextAction: "Register this exact directory as a personal plugin in Kimi Work, install it from Plugins → Personal, then call fippo_connect.",
   };
 };
 
@@ -23140,6 +23142,7 @@ export const prepareMultiToolInstallation = async ({
     "if (process.argv.length !== 2) throw new Error('TRELIO_MULTITOOL_PROFILE_INVALID');",
     "if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');",
     "process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = 'multitool';",
+    "process.env.FIPPO_MCP_NAMES = '1';",
     "process.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--multitool'] });",
     "",
   ].join("\n");
@@ -23162,7 +23165,7 @@ export const prepareMultiToolInstallation = async ({
   return {
     bundleDirectory,
     configurationPath: path.join(configurationRoot, "gigatool", "opencode.json"),
-    serverName: "trelio",
+    serverName: "fippo",
     mcpServer: { type: "local", command: [nodePath, bootstrap], enabled: true },
     installedInMultiTool: false,
   };
@@ -23192,6 +23195,7 @@ const prepareDesktopStdioBundle = async ({
     `if (process.argv.length !== 3 || !['remote','local'].includes(lane)) throw new Error('${errorPrefix}_PROFILE_INVALID');`,
     "if (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');",
     `process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = '${profile}';`,
+    "process.env.FIPPO_MCP_NAMES = '1';",
     `process.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--${profile}',lane] });`,
     "",
   ].join("\n");
@@ -23248,7 +23252,7 @@ export const prepareMimoDesktopInstallation = async ({
   return {
     bundleDirectory,
     configurationPath,
-    mcpServers: { trelio: server("remote"), "trelio-remote-skills": server("local") },
+    mcpServers: { fippo: server("remote"), "fippo-remote-skills": server("local") },
     installedInMimoDesktop: false,
   };
 };
@@ -23263,14 +23267,14 @@ export const prepareMiniMaxCodeInstallation = async (options = {}) => {
   const server = lane => ({ type: "stdio", command: nodePath, args: [bootstrap, lane], enabled: true, timeout: 360_000 });
   return {
     bundleDirectory,
-    mcpServers: { trelio: server("remote"), "trelio-remote-skills": server("local") },
+    mcpServers: { fippo: server("remote"), "fippo-remote-skills": server("local") },
     installedInMiniMaxCode: false,
   };
 };
 
 const printHelp = () => {
   process.stdout.write(
-    `Trelio Agent Workspace Runtime ${HOST_RUNTIME_VERSION} (plugin ${PLUGIN_VERSION})\n\n`,
+    `Fippo Agent Workspace Runtime ${HOST_RUNTIME_VERSION} (plugin ${PLUGIN_VERSION})\n\n`,
   );
   process.stdout.write("Команды:\n");
   process.stdout.write("  trelio-workspace doctor [--json] [--origin URL]\n");
@@ -23333,7 +23337,7 @@ const runUpdatedBridgeEntrypoint = async (
     child.once("error", reject);
     child.once("exit", (exitCode, signal) => {
       if (signal) {
-        reject(new Error(`Обновлённый Trelio bridge завершён сигналом ${signal}.`));
+        reject(new Error(`Обновлённый Fippo bridge завершён сигналом ${signal}.`));
         return;
       }
       resolve(exitCode ?? 1);
@@ -23360,11 +23364,11 @@ const runStableHostRuntimeLoader = async (
   child.once("error", reject);
   child.once("exit", (exitCode, signal) => {
     if (signal) {
-      reject(new Error(`Trelio host runtime loader завершён сигналом ${signal}.`));
+      reject(new Error(`Fippo host runtime loader завершён сигналом ${signal}.`));
       return;
     }
     if (!allowNonzeroExit && (exitCode ?? 1) !== 0) {
-      reject(new Error(`Trelio host runtime loader завершён с кодом ${exitCode ?? 1}.`));
+      reject(new Error(`Fippo host runtime loader завершён с кодом ${exitCode ?? 1}.`));
       return;
     }
     resolve(exitCode ?? 0);
@@ -23458,7 +23462,7 @@ const buildPluginUpdateFallbackError = ({
 
   if (updated) {
     return new Error(
-      `Trelio Agent Workspaces обновлён до ${minimumVersion}, но текущая задача `
+      `Fippo Agent Workspaces обновлён до ${minimumVersion}, но текущая задача `
       + "не смогла безопасно перечитать plugin. Начните новую задачу и повторите "
       + "исходное действие. Полностью перезапускайте Codex только если новая "
       + "задача по-прежнему видит старую версию или не загружает MCP tools.",
@@ -23467,7 +23471,7 @@ const buildPluginUpdateFallbackError = ({
 
   if (!codexRuntime) {
     return new Error(
-      `Обновите Trelio Agent Workspaces до ${minimumVersion} штатным plugin manager `
+      `Обновите Fippo Agent Workspaces до ${minimumVersion} штатным plugin manager `
       + "клиента и сначала перечитайте plugins или начните новую задачу. Полный "
       + "перезапуск нужен только если новый контекст остаётся на старой версии.",
     );
@@ -23477,7 +23481,7 @@ const buildPluginUpdateFallbackError = ({
     ? ` Причина автоматического обновления: ${buildChildProcessErrorDetail(cause)}`
     : "";
   return new Error(
-    `Не удалось тихо обновить Trelio Agent Workspaces до ${minimumVersion}. `
+    `Не удалось тихо обновить Fippo Agent Workspaces до ${minimumVersion}. `
     + `Выполните \`${updateCommand}\` и повторите действие в этой задаче. `
     + "Если она продолжает использовать старую версию, начните новую задачу; "
     + `полный перезапуск Codex оставьте последним fallback.${causeDetail}`,

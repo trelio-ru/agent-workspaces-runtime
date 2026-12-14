@@ -8,9 +8,13 @@ export const CODEX_TRELIO_DIRECT_TOOL_NAMESPACES = Object.freeze([
   "mcp__trelio",
   "mcp__trelio_remote_skills",
 ]);
+// Compatibility registry: fippo-mcp-original-clients.
 // Separate MCP registration names keep the immutable legacy PreToolUse
 // matchers away from new Desktop calls, even while both plugins are enabled.
 // Backend tool names and server-selected route identifiers stay canonical.
+export const FIPPO_RUNTIME_SERVER = "fippo-runtime";
+export const FIPPO_RUNTIME_PROFILE = "fippo";
+export const FIPPO_RUNTIME_NAMESPACE = "mcp__fippo_runtime";
 export const CODEX_RUNTIME_REMOTE_SERVER = "trelio-runtime";
 export const CODEX_RUNTIME_LOCAL_SERVER = "trelio-runtime-local";
 export const CODEX_RUNTIME_REMOTE_NAMESPACE = "mcp__trelio_runtime";
@@ -39,7 +43,7 @@ export const CODEX_ROUTING_APPLY_TOOL_NAME = "apply_codex_trelio_hook_routing";
 // protected read. Preserve the client's selected folder without requiring
 // host project metadata, and keep a new chat conditional on the live retry.
 export const CODEX_ROUTING_RESTART_VERIFICATION =
-  "После apply полностью перезапустите Codex/ChatGPT, вернитесь в этот же чат и повторите одно защищённое чтение Trelio. Новый чат с той же выбранной папкой нужен только если проверка здесь снова не прошла.";
+  "После apply полностью перезапустите Codex/ChatGPT, вернитесь в этот же чат и повторите одно защищённое чтение Fippo. Новый чат с той же выбранной папкой нужен только если проверка здесь снова не прошла.";
 
 const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
 const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
@@ -915,7 +919,7 @@ const buildPublicPlan = ({ patch, planHash = null }) => ({
   restartRequired: patch.status === "action_required",
   verification: patch.status === "action_required"
     ? CODEX_ROUTING_RESTART_VERIFICATION
-    : "Пользовательский config Codex уже закрепляет Trelio MCP за direct routing; итог проверяет защищённое чтение в текущем чате.",
+    : "Пользовательский config Codex уже закрепляет Fippo MCP за direct routing; итог проверяет защищённое чтение в текущем чате.",
 });
 
 const prepareCodexRoutingPlan = async ({
@@ -1024,6 +1028,7 @@ const standaloneCodexServers = ({ nodePath, loaderPath }) => {
     startup_timeout_sec: 60,
   });
   return new Map([
+    [FIPPO_RUNTIME_SERVER, server(FIPPO_RUNTIME_PROFILE, ["deferred"])],
     [CODEX_RUNTIME_REMOTE_SERVER, server(CODEX_RUNTIME_UNIFIED_PROFILE, ["deferred"])],
     // A saved App addresses its original registration. Omit all three model
     // surfaces, while retaining native App resource/read and action dispatch.
@@ -1078,7 +1083,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
         // Only names and fields from the expected settings may enter diagnostics.
         // A foreign command, its arguments and its environment stay private.
         const setting = Object.hasOwn(expected, field) ? `${name}.${field}` : name;
-        failUnsupported(`Настройка MCP ${setting} отличается от установленной Trelio. Сохраните её и разрешите конфликт.`);
+        failUnsupported(`Настройка MCP ${setting} отличается от установленной Fippo. Сохраните её и разрешите конфликт.`);
       }
     } else if ((!isTable || arrayTable) && keyPathEquals(key ?? [], ["mcp_servers"])) {
       failUnsupported("Секция mcp_servers задана inline. Для безопасного подключения нужны отдельные таблицы.");
@@ -1086,13 +1091,13 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
     const pluginId = key && pluginIds.find(id => keyPathStartsWith(["plugins",id,"enabled"],key));
     if (!pluginId) continue;
     if (isTable) {
-      if (arrayTable) failUnsupported("Неподдерживаемая форма настроек Trelio plugin.");
+      if (arrayTable) failUnsupported("Неподдерживаемая форма настроек Fippo plugin.");
       continue;
     }
     const value = stripTrailingTomlComment(statement.text).slice(assignment.equalsIndex + 1).trim();
     if (!keyPathEquals(key, ["plugins",pluginId,"enabled"]) || pluginAssignments.has(pluginId)
       || !["true", "false"].includes(value)) {
-      failUnsupported("Настройка Trelio plugin enabled должна быть единственным boolean.");
+      failUnsupported("Настройка Fippo plugin enabled должна быть единственным boolean.");
     }
     const offset = statement.text.indexOf(value, assignment.equalsIndex + 1);
     pluginAssignments.set(pluginId,{ offset: statement.start + offset, value });
@@ -1103,11 +1108,26 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
       failUnsupported(`Неполная регистрация MCP ${name}. Сохраните её и разрешите конфликт.`);
     }
   }
+  if (!assistant) {
+    // Saved App cards route back by server name. Even a disabled plugin or a
+    // single remaining half of a split registration is historical evidence.
+    // Once installed, the explicit registration wins on every subsequent run.
+    const legacy = seen.has(CODEX_RUNTIME_REMOTE_SERVER) || seen.has(CODEX_RUNTIME_LOCAL_SERVER);
+    if (legacy && seen.has(FIPPO_RUNTIME_SERVER)) {
+      failUnsupported("Две регистрации MCP для Fippo. Сохраните подключение, через которое открывали карточки.");
+    }
+    if (legacy || (!seen.has(FIPPO_RUNTIME_SERVER) && pluginAssignments.size)) {
+      servers.delete(FIPPO_RUNTIME_SERVER);
+    } else {
+      servers.delete(CODEX_RUNTIME_REMOTE_SERVER);
+      servers.delete(CODEX_RUNTIME_LOCAL_SERVER);
+    }
+  }
   return { servers, seen, pluginAssignments };
 };
 
 const CODEX_PLUGIN_MIGRATION_MESSAGE =
-  "Плагин Trelio включён. Для перехода в той же конфигурации используйте codex install --migrate-plugin.";
+  "Плагин Fippo включён. Для перехода в той же конфигурации используйте codex install --migrate-plugin.";
 
 export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderPath }) => {
   // Use the installer's exact compatibility checks, with no plan or write.
@@ -1179,7 +1199,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
       "",
     ].join(newline);
   }
-  return { nextSource, migratedPlugin };
+  return { nextSource, migratedPlugin, ...(servers.has(FIPPO_RUNTIME_SERVER) ? { serverName: FIPPO_RUNTIME_SERVER } : {}) };
 };
 
 export const configureCodexStandaloneMcp = async ({
@@ -1207,7 +1227,7 @@ export const configureCodexStandaloneMcp = async ({
     nextBytes: Buffer.from((state.bom ? "\ufeff" : "") + patch.nextSource, "utf8"),
   } });
   return { configurationPath: configPath,
-    ...(assistant ? {serverName:CODEX_ASSISTANT_MCP_SERVER} : {
+    ...(assistant ? {serverName:CODEX_ASSISTANT_MCP_SERVER} : patch.serverName ? { serverName: patch.serverName } : {
       serverName:CODEX_RUNTIME_REMOTE_SERVER,compatibilityServerName:CODEX_RUNTIME_LOCAL_SERVER,
     }),
     changed, migratedPlugin: patch.migratedPlugin, restartRequired: changed };
@@ -1386,7 +1406,7 @@ export const applyCodexTrelioHookRouting = async ({
   if (verified.patch.status !== "ready") {
     throw new CodexRoutingConfigError(
       "TRELIO_CODEX_ROUTING_WRITE_FAILED",
-      "Настройка записана, но read-back не подтвердил оба Trelio namespace.",
+      "Настройка записана, но read-back не подтвердил оба Fippo namespace.",
     );
   }
   return {

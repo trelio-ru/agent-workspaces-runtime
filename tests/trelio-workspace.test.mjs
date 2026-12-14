@@ -805,7 +805,7 @@ test("storage billing blocker preserves the current Run and gives one exact reco
   assert.match(finishMessage, /текущий Agent Run сохранён/u);
   assert.match(finishMessage, /не создавайте новый/u);
   assert.match(finishMessage, /повторите ту же команду trelio-workspace finish/u);
-  assert.doesNotMatch(finishMessage, /Trelio API 400/u);
+  assert.doesNotMatch(finishMessage, /Fippo API 400/u);
 
   assert.match(
     formatBridgeCommandError(error, "open"),
@@ -856,7 +856,7 @@ test("storage billing blocker preserves the current Run and gives one exact reco
   const httpFrame = JSON.parse(formatBridgeCommandError(httpError, "open"));
   assert.deepEqual(httpFrame, {
     code: "TRELIO_BRIDGE_HTTP_ERROR",
-    message: "Trelio API 429: Rate limited",
+    message: "Fippo API 429: Rate limited",
     details: { httpStatus: 429 },
   });
   assert.doesNotMatch(JSON.stringify(httpFrame), /PRIVATE_CANARY|credentials|retryAfter/u);
@@ -883,7 +883,7 @@ test("bridge transport diagnostics preserve phase and safe cause code without le
   const diagnostic = new BridgeTransportError("bridge_compatibility", cause);
   assert.deepEqual(JSON.parse(formatBridgeCommandError(diagnostic)), {
     code: "TRELIO_BRIDGE_TRANSPORT_FAILED",
-    message: "Trelio bridge transport failed before an HTTP response.",
+    message: "Fippo bridge transport failed before an HTTP response.",
     details: { phase: "bridge_compatibility", causeCode: "ECONNRESET" },
   });
   assert.doesNotMatch(formatBridgeCommandError(diagnostic), /private-proxy|secret-token/u);
@@ -1459,7 +1459,7 @@ test("Codex plugin updater refuses a marketplace name redirected to another sour
         };
       },
     }),
-    /только для официального Git marketplace Trelio/u,
+    /только для официального Git marketplace Fippo/u,
   );
   assert.equal(invocationCount, 1);
 });
@@ -1788,7 +1788,7 @@ test("company runtime consent page exposes provenance and escapes admin text", (
     nonce: "private-nonce",
   });
 
-  assert.match(html, /Навык не проверен Trelio/u);
+  assert.match(html, /Навык не проверен Fippo/u);
   assert.match(html, /Нужно проверить новую версию generic host protocol/u);
   assert.match(html, /Company Admin \(@company-admin\)/u);
   assert.match(html, /Synthetic &lt;Runtime&gt;/u);
@@ -1807,7 +1807,7 @@ test("company encryption key page is local-only copy and escapes company names",
   assert.match(html, /Ключ шифрования/u);
   assert.match(html, /Private &lt;Company&gt; &amp; &quot;team&quot;/u);
   assert.doesNotMatch(html, /Private <Company>/u);
-  assert.match(html, /не попадёт в Trelio, командную строку, папку в Трелио или логи/u);
+  assert.match(html, /не попадёт в Fippo, командную строку, папку в Fippo или логи/u);
   assert.match(html, /name="secret"/u);
   assert.match(html, /name="confirmation"/u);
 });
@@ -2027,7 +2027,7 @@ test("company runtime consent requires a real loopback form decision before serv
       const consentUrl = new URL(url);
       const pageResponse = await fetch(consentUrl);
       assert.equal(pageResponse.status, 200);
-      assert.match(await pageResponse.text(), /Навык не проверен Trelio/u);
+      assert.match(await pageResponse.text(), /Навык не проверен Fippo/u);
 
       const decisionResponse = await fetch(new URL("/decision", consentUrl), {
         method: "POST",
@@ -2923,7 +2923,7 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
     );
     assert.match(
       AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN,
-      /Native Trelio MCP и bundled bridge – единственный control\/data plane/u,
+      /Native Fippo MCP и bundled bridge – единственный control\/data plane/u,
     );
     assert.match(
       AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN,
@@ -5371,7 +5371,7 @@ test("context fetch downloads one exact path, reuses verified cache and rejects 
         env: { ...process.env, HOME: homeDirectory },
       },
     );
-    assert.match(firstFetch.stdout, /Trelio object storage/);
+    assert.match(firstFetch.stdout, /Fippo object storage/);
     assert.deepEqual(await readFile(firstRun.objectPath), objectBytes);
     assert.equal(authorizationRequests, 1);
     assert.equal(objectDownloads, 1);
@@ -5411,7 +5411,7 @@ test("context fetch downloads one exact path, reuses verified cache and rejects 
         env: { ...process.env, HOME: homeDirectory },
       },
     );
-    assert.match(thirdFetch.stdout, /Trelio object storage/);
+    assert.match(thirdFetch.stdout, /Fippo object storage/);
     assert.deepEqual(await readFile(thirdRun.objectPath), objectBytes);
     assert.equal(authorizationRequests, 3);
     assert.equal(objectDownloads, 2, "tampered cache bytes must be discarded and downloaded again");
@@ -5666,14 +5666,18 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     const acceptedRoot = await createLocalRunRoot(origin, "accepted-clean", acceptedRunId);
     // All generated versions are reclaimable, but a one-byte edit to an
     // ignored template must keep the entire checkout.
-    const preDeferredTemplate = AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN.replace(
+    // Older templates predate both the brand change and deferred files.
+    // Reconstruct their exact spelling, including the localized folder name.
+    const preFippo = AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN
+      .replace("одну папку в Fippo:", "одну папку в Трелио:").replaceAll("Fippo", "Trelio");
+    const preDeferredTemplate = preFippo.replace(
       /^- При наличии `\.\.\/context\/workspace-files\.json`[^\n]*\n/mu, "",
     );
     const previousTemplate = preDeferredTemplate.replace(
       /^- Отвечай на выбранном пользователем языке.*$/mu,
       "- По умолчанию отвечай по-русски; сохраняй явный выбор другого языка. Ограничение объясняй кратко: причина и следующий шаг. Обязательные точные цитаты и ссылки сохраняй, перевод цитаты обозначай. Команды, поля и коды ошибок не переводи.",
     );
-    assert.notEqual(preDeferredTemplate, AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
+    assert.notEqual(preDeferredTemplate, preFippo);
     assert.notEqual(previousTemplate, preDeferredTemplate);
     const writeIgnoredTemplate = async (root, template) => {
       const directory = path.join(root, "workspace");
@@ -5764,6 +5768,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     });
     await writeIgnoredTemplate(recoveryRoots[0], AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
     await writeIgnoredTemplate(recoveryRoots[1], preDeferredTemplate);
+    await writeIgnoredTemplate(recoveryRoots[2], preFippo);
     const ignoredRecoveryRoot = await createLocalRunRoot(origin, "ignored-recovery", busyTerminalRunId, {
       recovery: "legacy",
     });
@@ -6372,13 +6377,13 @@ test("compact protected runtime keeps the immutable Run safety kernel", () => {
   for (const invariant of [
     /Не записывай в Git секреты, cookies, токены, локальные сессии, зависимости или кэши/u,
     /Не изменяй `AGENTS\.md`, `CLAUDE\.md`, `\.trelio\/\*\*` и read-only `\.\.\/context\/\*\*`/u,
-    /Новый Run записывает ровно в одну папку в Трелио: папку задачи либо выбранную именованную папку/u,
+    /Новый Run записывает ровно в одну папку в Fippo: папку задачи либо выбранную именованную папку/u,
     /exact diff.*только после явного подтверждения/u,
     /Доказательство допуска добавляет клиент/u,
     /сохрани код и reason.*trelio-diagnostics/u,
     /Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code/u,
     /Не обходи gate другим MCP, HTTP, browser или shell/iu,
-    /Native Trelio MCP и bundled bridge – единственный control\/data plane/u,
+    /Native Fippo MCP и bundled bridge – единственный control\/data plane/u,
     /загружай только соответствующий reference.*не читай все references заранее/u,
     /`\.\.\/context\/agent-instructions\.md`.*`\.\.\/context\/user-profile\.md`.*`\.\.\/context\/run-checkpoint\.json`.*`WORKSPACE_CONTEXT\.md`/u,
     /pinned authority snapshot.*не заменяй его более новой live revision/u,
@@ -8632,7 +8637,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
         await assert.rejects(fill, (error) => {
           assert.equal(error.code, 1);
           assert.doesNotMatch(error.stdout + error.stderr, /synthetic-roundtrip-login|synthetic-roundtrip-password/u);
-          assert.doesNotMatch(error.stderr, /audit outcome|Trelio API 404/u);
+          assert.doesNotMatch(error.stderr, /audit outcome|Fippo API 404/u);
           return true;
         });
       }
@@ -8805,7 +8810,7 @@ test("secret checkout self-dispatches trelio-workspace without resolving PATH", 
       },
     );
 
-    assert.match(result.stdout, /Trelio Agent Workspace Runtime/u);
+    assert.match(result.stdout, /Fippo Agent Workspace Runtime/u);
     assert.equal(result.stdout.includes(secretValue), false);
     assert.equal(result.stderr, "");
     assert.equal(consumeCount, 1);
@@ -11354,7 +11359,7 @@ test("bridge pairs once through MCP approval and reuses the narrow local device 
       encoding: "utf8",
       env: childEnvironment,
     });
-    assert.match(completed.stdout, /подключено к Trelio/);
+    assert.match(completed.stdout, /подключено к Fippo/);
     assert.equal(await pathExists(pairingFile), false);
 
     const credentialFile = path.join(configDirectory, "credentials.json");
@@ -11418,7 +11423,7 @@ test("bridge pairs once through MCP approval and reuses the narrow local device 
     assert.equal(rejectedReads, 2);
     assert.equal(createRequests, 2);
     const replacement = await login();
-    assert.match(replacement.stdout, /Подключение к Trelio восстановлено/u);
+    assert.match(replacement.stdout, /Подключение к Fippo восстановлено/u);
     assert.equal(exchangeRequests, 2);
     assert.equal(rejectedReads, 4);
     assert.match((await login()).stdout, /уже подключён через device-session/u);
@@ -12222,7 +12227,7 @@ test("bridge resumes external object registration from durable per-file progress
           env: { ...process.env, HOME: homeDirectory },
         },
       ),
-      (error) => /Trelio API 503: Synthetic interruption/.test(String(error.stderr)),
+      (error) => /Fippo API 503: Synthetic interruption/.test(String(error.stderr)),
     );
 
     const interruptedMetadata = JSON.parse(await readFile(metadataPath, "utf8"));

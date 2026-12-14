@@ -983,19 +983,23 @@ Rollout: сначала совместимый backend и подписанный
 ```json
 {
   "mcpServers": {
-    "trelio": {
+    "fippo": {
       "command": "node",
+      "env": { "FIPPO_MCP_NAMES": "1" },
       "args": ["/path/to/scripts/trelio-host-runtime-loader.mjs", "mcp", "--generic", "remote"]
     },
-    "trelio-remote-skills": {
+    "fippo-remote-skills": {
       "command": "node",
+      "env": { "FIPPO_MCP_NAMES": "1" },
       "args": ["/path/to/scripts/trelio-host-runtime-loader.mjs", "mcp", "--generic", "local"]
     }
   }
 }
 ```
 
-Укажите абсолютный путь к загрузчику. Если приложение запускается без системного PATH, укажите и абсолютный путь к Node.js. Для OAuth используется браузер и защищённое хранилище ОС. На Linux требуется работающий Secret Service и `secret-tool`. После загрузки серверов вызовите `trelio_connect` и подтвердите доступ в браузере. Для первой операции с рабочими файлами рантайм выдаёт заявку на привязку устройства. Подтвердите её через `approve_agent_workspace_bridge_pairing` и повторите исходную операцию.
+Укажите абсолютный путь к загрузчику. Если приложение запускается без системного PATH, укажите и абсолютный путь к Node.js. Для OAuth используется браузер и защищённое хранилище ОС. На Linux требуется работающий Secret Service и `secret-tool`. После загрузки серверов вызовите `fippo_connect` и подтвердите доступ в браузере. Для первой операции с рабочими файлами рантайм выдаёт заявку на привязку устройства. Подтвердите её через `approve_agent_workspace_bridge_pairing` и повторите исходную операцию.
+
+Для ранее настроенной пары сохраните старые имена и конфигурацию без переменной `FIPPO_MCP_NAMES`. Команда входа в таком профиле — `trelio_connect`.
 
 Обе регистрации используют отдельный общий локальный профиль `generic`. Подписанный entrypoint задаёт его перед запуском процесса. Удалённая часть регистрирует обычного OAuth-клиента и хранит его сессию в собственной ячейке. Локальная часть использует собственную привязку устройства и штатные действия для файлов, Agent Run и шифрованного содержания. Для шифрованной компании действуют обычные права доступа устройства к ключу. OAuth и ACL проверяются сервером. В компаниях со строгой политикой действует проверка допуска. Этот профиль не подтверждает модель и уровень рассуждений.
 
@@ -1027,7 +1031,7 @@ metadata/registration, OS handoff и ручной переход. Повторн
 срок не продлевает. Подтверждение может прийти раньше завершения OS helper;
 тогда callback выигрывает, helper останавливается и устаревшая ссылка не выдаётся.
 
-В shared native connection (`trelio_connect` в Codex, Kimi Work, MultiTool и
+В shared native connection (`fippo_connect`, ранее `trelio_connect`, в Codex, Kimi Work, MultiTool и
 DeepSeek Harness) ошибка opener возвращает обычный успешный tool result с
 `connected:false`, `status:awaiting_authorization`, `authorizationUrl`,
 `expiresAt` (UTC ISO), безопасной диагностикой `browser` и дальнейшим действием.
@@ -1854,7 +1858,20 @@ primary project. Registry/contact/meeting связи semantic и сами дос
 
 ### Единый MCP Codex
 
-`mcp --codex unified` под именем `trelio-runtime` даёт один каталог обычных
+Чистая установка использует `fippo-runtime` с `mcp --codex fippo`.
+Первый вход выполняет `fippo_connect`, поиск — `search_fippo_tools`,
+точную схему возвращает `get_fippo_tool_contract`. Оба маршрута доступны
+через `mcp__fippo_runtime`. При переустановке сохраняется выбранный вариант.
+Переход с прежнего плагина сохраняет оба исторических имени для карточек.
+См. запись `fippo-mcp-original-clients` в реестре совместимости основного проекта.
+
+Новые загрузчики Kimi Work, MiMo и MiniMax Code используют `fippo` и
+`fippo-remote-skills`. Мультитул использует `fippo`. В DeepSeek Harness
+новый загрузчик выбирает `applyFippo`. Установленные загрузчики и публичный
+плагин сохраняют свой словарь. Рантайм переводит имена на границе клиента
+и сохраняет значения аргументов, содержимое файлов, коды и URI карточек.
+
+Для прежнего профиля `mcp --codex unified` под именем `trelio-runtime` даёт один каталог обычных
 инструментов и совмещает локальные resources с native. Backend по-прежнему
 выбирает маршрут и выдаёт exact continuation. Stdio host направляет его к
 прежнему local handler, а native запросы к прежнему OAuth proxy с теми же
@@ -5364,7 +5381,9 @@ and folder materials through the existing bridge.
 Список фиксированных client ID общий для адаптера и проверки OAuth.
 Новый профиль использует `https://fippo.to/mcp`. Сохранённое подключение
 к `https://trelio.ru/mcp` продолжает использовать прежнюю audience, в том числе
-при повторном согласии. OAuth issuer остаётся `https://trelio.ru`; хост хранит
+при повторном согласии. Для нового подключения issuer — `https://fippo.to`.
+У пилотных подключений к этому же ресурсу сохраняется прежний
+issuer `https://trelio.ru` и discovery по пути с суффиксом `/mcp`. Хост хранит
 разрешения разных ресурсов в отдельных ячейках ОС.
 Начальный grant
 запрашивает `mcp:read`, `mcp:workspaces:read` и `mcp:workspaces:write`.

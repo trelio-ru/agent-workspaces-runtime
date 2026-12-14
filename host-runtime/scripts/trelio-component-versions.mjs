@@ -67,24 +67,24 @@ export const HOST_RUNTIME_VERSION = getHostRuntimeVersion();
 const desktopOAuthProfiles = Object.freeze({
   "claude-code": Object.freeze({
     id: "trelio_agent_workspaces_v1",
-    name: "Trelio – Claude Code",
+    name: "Fippo – Claude Code",
     authRequired: "TRELIO_CLAUDE_AUTH_REQUIRED",
   }),
   cursor: Object.freeze({
     id: "trelio_cursor_local_agent_workspaces_v1",
-    name: "Trelio – Cursor Desktop",
+    name: "Fippo – Cursor Desktop",
     authRequired: "TRELIO_CURSOR_AUTH_REQUIRED",
   }),
   generic: Object.freeze({
     // The shared profile uses the ordinary OAuth registration and does not
     // inherit the runtime-policy exemptions of a pre-registered client.
     id: null,
-    name: "Trelio – локальный MCP",
+    name: "Fippo – локальный MCP",
     authRequired: "TRELIO_GENERIC_AUTH_REQUIRED",
   }),
   antigravity: Object.freeze({
     id: "trelio_antigravity_local_agent_workspaces_v1",
-    name: "Trelio – Antigravity",
+    name: "Fippo – Antigravity",
     authRequired: "TRELIO_ANTIGRAVITY_AUTH_REQUIRED",
   }),
 });

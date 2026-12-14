@@ -56,7 +56,7 @@ import {
   CODEX_ROUTING_PLAN_TOOL_NAME,
   CODEX_RUNTIME_LOCAL_SERVER,
   CODEX_RUNTIME_ROUTING_INSTRUCTIONS,
-  CODEX_RUNTIME_UNIFIED_PROFILE,
+  CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE,
   CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS,
   CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS,
   CodexRoutingConfigError,
@@ -253,7 +253,7 @@ const nativeTrelioToolBudget = name => {
   if (name !== "search") return {};
   const timeoutMs = TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS;
   return { timeoutMs, timeoutError: () => new TrelioCallTimeoutError({
-    timeoutMs, message: `Trelio не завершил поиск за ${timeoutMs / 1000} секунд.`,
+    timeoutMs, message: `Fippo не завершил поиск за ${timeoutMs / 1000} секунд.`,
   }) };
 };
 // The stable loader may wait up to ninety seconds for a racing updater and
@@ -415,7 +415,7 @@ export const loadLocalMcpCatalogPermissions = async (origin, {
     }
     const payload = await response.json();
     if (payload?.schemaVersion !== 1 || typeof payload.companySkillManagement !== "boolean") {
-      throw new RemoteMcpHostError("LOCAL_MCP_CATALOG_UNAVAILABLE", "Trelio вернул несовместимый MCP-каталог.");
+      throw new RemoteMcpHostError("LOCAL_MCP_CATALOG_UNAVAILABLE", "Fippo вернул несовместимый MCP-каталог.");
     }
     return { companySkillManagement: payload.companySkillManagement,
       ...(PROPOSAL_LANGUAGES.has(payload.accountLanguage) ? { accountLanguage: payload.accountLanguage } : {}),
@@ -623,7 +623,7 @@ const transientRemoteHttpFailures = new WeakSet();
 // failure retryable. A timeout-shaped tool result, local admission failure or
 // parent cancellation grants no replay authority.
 class CodexMcpTransientTransportError extends RemoteMcpHostError {
-  constructor(code = "REMOTE_MCP_TIMEOUT", message = "Истекло время ожидания сетевого соединения с Trelio.") {
+  constructor(code = "REMOTE_MCP_TIMEOUT", message = "Истекло время ожидания сетевого соединения с Fippo.") {
     super(code, message);
   }
 }
@@ -895,7 +895,7 @@ export const validateResolvedRemoteMcp = (payload) => {
   ) {
     throw new RemoteMcpHostError(
       "REMOTE_MCP_INVALID_DECLARATION",
-      "Trelio вернул неполную декларацию Remote MCP.",
+      "Fippo вернул неполную декларацию Remote MCP.",
     );
   }
   if (
@@ -1219,7 +1219,7 @@ export const resolveRemoteMcpDeclaration = async (
     timeoutMs: TRELIO_RESOLVE_TIMEOUT_MS,
     timeoutError: () => new RemoteMcpHostError(
       "REMOTE_MCP_TRELIO_TIMEOUT",
-      "Trelio не вернул декларацию Remote MCP за безопасный абсолютный интервал.",
+      "Fippo не вернул декларацию Remote MCP за безопасный абсолютный интервал.",
     ),
     operation: async (operationSignal) => {
       // stdout is reserved for stdio JSON-RPC framing. A successful pending
@@ -1297,7 +1297,7 @@ export const resolveRemoteMcpDeclaration = async (
       ) {
         throw new RemoteMcpHostError(
           "REMOTE_MCP_INVALID_DECLARATION",
-          "Trelio не вернул company binding зашифрованной Remote MCP декларации.",
+          "Fippo не вернул company binding зашифрованной Remote MCP декларации.",
         );
       }
       const companyEncryption = await ensureCompanyEncryptionContext({
@@ -1343,7 +1343,7 @@ export const resolveRemoteMcpDeclaration = async (
   ) {
     throw new RemoteMcpHostError(
       "REMOTE_MCP_IDENTITY_MISMATCH",
-      "Remote MCP declaration не совпала с запрошенным Trelio-контекстом.",
+      "Remote MCP declaration не совпала с запрошенным Fippo-контекстом.",
     );
   }
 
@@ -1811,14 +1811,18 @@ export const resolveSafeRemoteMcpEndpoint = async (
 
 const resolveFixedTrelioEndpoint = async (rawEndpoint) => {
   const endpoint = new URL(rawEndpoint);
-  // Only the Fippo MCP resource and its own discovery endpoint are new.
-  // Authorization, token exchange and registration still use the fixed issuer.
+  // Only the built-in resource and its OAuth endpoints use the apex. No
+  // issuer from a provider response can expand the built-in resolver.
   const allowed = endpoint.origin === DEFAULT_ORIGIN
-    || endpoint.href === FIPPO_MCP_RESOURCE || endpoint.href === FIPPO_MCP_METADATA_URL;
+    || endpoint.href === FIPPO_MCP_RESOURCE || endpoint.href === FIPPO_MCP_METADATA_URL
+    || (endpoint.origin === "https://fippo.to" && !endpoint.search && [
+      "/.well-known/oauth-protected-resource", "/.well-known/oauth-authorization-server",
+      "/oauth/register", "/oauth/token", "/oauth/authorize",
+    ].includes(endpoint.pathname));
   if (!allowed || endpoint.username || endpoint.password || endpoint.hash) {
     throw new RemoteMcpHostError(
       "REMOTE_MCP_ENDPOINT_BLOCKED",
-      "Встроенное подключение использует только HTTPS origin Trelio.",
+      "Встроенное подключение использует только HTTPS origin Fippo.",
     );
   }
   // Only the built-in connection can select this resolver. System DNS may
@@ -2895,7 +2899,7 @@ export const renderCredentialPage = ({ resolved, nonce, errorMessage = "" }) => 
   return renderLocalFormPage({
     title: `Подключение ${resolved.skill.title}`, heading: resolved.skill.title,
     sections: [
-      { paragraphs: ["Credential сохраняется только на этом устройстве и не передаётся Trelio, агенту, чату или папке в Трелио."] },
+      { paragraphs: ["Credential сохраняется только на этом устройстве и не передаётся Fippo, агенту, чату или папке в Трелио."] },
       ...(help ? [{ paragraphs: [help.instructions], links: [{ label: `${help.label} · ${new URL(help.url).hostname}`, url: help.url }] }] : []),
       { ...(errorMessage ? { notice: { tone: "error", text: errorMessage } } : {}), fields: [
         { name: "credential", label: "Personal Bearer PAT", type: "password", minLength: 8, maxLength: MAX_CREDENTIAL_BYTES, required: true, autofocus: true },
@@ -3370,7 +3374,7 @@ export const collectCredentialThroughLoopback = async (
           // in HTML; recovery uses the caller's exact native receipt read.
           writeLoopbackHtml(outgoing, 409, renderLocalFormMessage(
             "Сохранение не подтверждено",
-            "Проверьте результат сохранения в Trelio. Повторный ввод в этой форме закрыт.", "warning"), {
+            "Проверьте результат сохранения в Fippo. Повторный ввод в этой форме закрыт.", "warning"), {
             onFinished: () => fail(new RemoteMcpHostError("PROTECTED_FORM_SAVE_UNCONFIRMED",
               "Сохранение не подтверждено. Нужна проверка точной квитанции без повторной записи.")),
           });
@@ -3893,7 +3897,7 @@ const readCompanyPrivateSkillManagementContext = async ({
   ) {
     throw new RemoteMcpHostError(
       "AGENT_SKILL_MANAGEMENT_INVALID_CONTEXT",
-      "Trelio вернул неполный owner/admin-контекст приватного навыка.",
+      "Fippo вернул неполный owner/admin-контекст приватного навыка.",
     );
   }
 
@@ -3957,7 +3961,7 @@ export const normalizeCompanyPrivateSkillAuthoringContract = (
   ) {
     throw new RemoteMcpHostError(
       "AGENT_SKILL_AUTHORING_INVALID_CONTRACT",
-      "Trelio вернул несовместимый authoring contract приватного навыка.",
+      "Fippo вернул несовместимый authoring contract приватного навыка.",
     );
   }
 
@@ -4485,7 +4489,7 @@ const applyCompanyPrivateSkillPlan = async (
   ) {
     throw new RemoteMcpHostError(
       "AGENT_SKILL_MANAGEMENT_INVALID_RESPONSE",
-      "Trelio применил запрос, но не вернул exact страницу приватного навыка.",
+      "Fippo применил запрос, но не вернул exact страницу приватного навыка.",
     );
   }
   await fs.rm(planPath, { force: true });
@@ -4803,7 +4807,7 @@ const buildLocalProposalAppTool = (
 ) => ({
   name,
   title,
-  description: "App-only continuation of the current encrypted Trelio proposal. Models must not call this tool.",
+  description: "App-only continuation of the current encrypted Fippo proposal. Models must not call this tool.",
   inputSchema,
   annotations: {
     readOnlyHint,
@@ -4983,7 +4987,7 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
-  title: "Trelio browser",
+  title: "Fippo browser",
   description: "Reuse profileId. Read text or screenshot for frameId. Select options by index and label. Upload absolute paths. Navigate is headless. For authorized manual sign-in, call setup before asking for input. Recover or continue independent work.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
@@ -5081,7 +5085,7 @@ const LOCAL_TOOLS = [
   {
     name: CODEX_ROUTING_PLAN_TOOL_NAME,
     title: "Plan direct Fippo tool routing in Codex",
-    description: "Read-only: проверьте пользовательский config.toml Codex и подготовьте exact planHash для добавления только отсутствующих Trelio MCP namespaces в features.code_mode.direct_only_tool_namespaces. Legacy boolean Code Mode переносится в table без изменения enabled. Содержимое и путь config не возвращаются. Если нужна правка, покажите план пользователю и запросите отдельное явное подтверждение до apply.",
+    description: "Read-only: проверьте пользовательский config.toml Codex и подготовьте exact planHash для добавления только отсутствующих Fippo MCP namespaces в features.code_mode.direct_only_tool_namespaces. Legacy boolean Code Mode переносится в table без изменения enabled. Содержимое и путь config не возвращаются. Если нужна правка, покажите план пользователю и запросите отдельное явное подтверждение до apply.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -5096,7 +5100,7 @@ const LOCAL_TOOLS = [
   {
     name: CODEX_ROUTING_APPLY_TOOL_NAME,
     title: "Apply approved Fippo tool routing in Codex",
-    description: "Добавьте только отсутствующие Trelio MCP namespaces в пользовательский config.toml Codex по exact CAS-bound planHash. confirmed=true требует отдельного явного подтверждения этого плана пользователем. После успеха полностью перезапустите Codex/ChatGPT и повторите protected read в этом же чате; новый чат с той же выбранной папкой нужен лишь при сбое.",
+    description: "Добавьте только отсутствующие Fippo MCP namespaces в пользовательский config.toml Codex по exact CAS-bound planHash. confirmed=true требует отдельного явного подтверждения этого плана пользователем. После успеха полностью перезапустите Codex/ChatGPT и повторите protected read в этом же чате; новый чат с той же выбранной папкой нужен лишь при сбое.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -5186,7 +5190,7 @@ const LOCAL_TOOLS = [
   {
     name: "create_company_private_agent_skill",
     title: "Create a planned company-private Agent Skill",
-    description: "Owner/admin only. Apply one exact, separately confirmed create plan. Creation installs the private skill but never assigns or enables it; the result includes the exact Trelio settings URL.",
+    description: "Owner/admin only. Apply one exact, separately confirmed create plan. Creation installs the private skill but never assigns or enables it; the result includes the exact Fippo settings URL.",
     inputSchema: companySkillApplySchema,
     annotations: {
       readOnlyHint: false,
@@ -5228,7 +5232,7 @@ const LOCAL_TOOLS = [
   {
     name: "publish_company_private_agent_skill_release",
     title: "Publish a planned company-private Agent Skill release",
-    description: "Owner/admin only. Apply one exact, separately confirmed release plan with current-release CAS and idempotency. Assignment is unchanged; the result includes the exact Trelio settings URL.",
+    description: "Owner/admin only. Apply one exact, separately confirmed release plan with current-release CAS and idempotency. Assignment is unchanged; the result includes the exact Fippo settings URL.",
     inputSchema: companySkillApplySchema,
     annotations: {
       readOnlyHint: false,
@@ -5323,7 +5327,7 @@ const codexRuntimeAdmissionPayload = (payload, missingObservation = false) => {
     ...admission,
     message: missingObservation
       ? "Codex не передал наблюдение текущего хода. Проверьте текущий маршрут через diagnose_trelio_installation."
-      : "Trelio отклонил допуск рантайма. Проверьте текущий маршрут через diagnose_trelio_installation.",
+      : "Fippo отклонил допуск рантайма. Проверьте текущий маршрут через diagnose_trelio_installation.",
     protectedWorkBlocked: true,
     recovery: { diagnosticSkill: "trelio-diagnostics",
       nextCall: { toolName: "diagnose_trelio_installation", arguments: { clientKind: "codex", intent: "diagnostics" } },
@@ -5536,14 +5540,14 @@ const readLocalProposalAppSigningKeyRecord = (record) => {
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_PROPOSAL_CAPABILITY_KEY_INVALID",
-      "Не удалось проверить защищённые карточки. Перезапустите Trelio plugin после проверки локального хранилища.",
+      "Не удалось проверить защищённые карточки. Перезапустите Fippo plugin после проверки локального хранилища.",
     );
   }
   const key = Buffer.from(record.secret, "base64url");
   if (key.byteLength !== 32) {
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_PROPOSAL_CAPABILITY_KEY_INVALID",
-      "Не удалось проверить защищённые карточки. Перезапустите Trelio plugin после проверки локального хранилища.",
+      "Не удалось проверить защищённые карточки. Перезапустите Fippo plugin после проверки локального хранилища.",
     );
   }
   return key;
@@ -5740,7 +5744,7 @@ const readLocalProposalAppCapabilityTarget = async (
   if (capability.origin !== origin) {
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_PROPOSAL_CAPABILITY_INVALID",
-      "Карточка относится к другому серверу Trelio. Откройте её в исходном контуре.",
+      "Карточка относится к другому серверу Fippo. Откройте её в исходном контуре.",
     );
   }
   const target = capability.targets.get(normalizedProposalId);
@@ -5767,7 +5771,7 @@ const boundedProposalFormText = (value, maximum = 180) => {
 // can supply only these static display strings. Field keys, wire values,
 // user content, revisions and selectable IDs stay under the existing rules.
 const LEGACY_PROPOSAL_FORM_LABELS = {
-  task: "Задача Trelio",
+  task: "Задача Fippo",
   comment: "Отредактируйте текст ниже и выберите, публиковать ли его.",
   status: "Новый статус",
   controls: "Выберите контроли и подтвердите их снятие либо оставьте предложение без действия.",
@@ -5782,7 +5786,7 @@ const LEGACY_PROPOSAL_FORM_LABELS = {
   attachmentsHelp: "Снимите выбор с файлов, которые не нужно прикладывать.",
   controlsTitle: "Контроли",
   itemsTitle: "Пункты чек-листа",
-  intro: "Проверьте предложения Trelio. Каждая строка – отдельное решение; по умолчанию ничего не меняется.",
+  intro: "Проверьте предложения Fippo. Каждая строка – отдельное решение; по умолчанию ничего не меняется.",
 };
 
 const proposalFormLabel = (proposal, labels) => {
@@ -7688,11 +7692,11 @@ export const startHostRuntimeMcpDelegate = async ({
 } = {}) => {
   if (!initializeParams || typeof initializeParams !== "object") {
     throw new Error(
-      "Trelio host runtime не может обновить MCP до завершённого initialize.",
+      "Fippo host runtime не может обновить MCP до завершённого initialize.",
     );
   }
   if (typeof enqueueResponse !== "function") {
-    throw new Error("Trelio host runtime handoff требует внешний MCP transport.");
+    throw new Error("Fippo host runtime handoff требует внешний MCP transport.");
   }
   const loaderOptions = { environment, statFile, accessFile, spawnProcess, timeoutMs: updateTimeoutMs };
   const loaderPath = existingInitializeResult
@@ -7717,7 +7721,7 @@ export const startHostRuntimeMcpDelegate = async ({
   }
   if (!child.stdin || !child.stdout) {
     child.kill?.();
-    throw new Error("Обновлённый Trelio MCP не открыл stdio transport.");
+    throw new Error("Обновлённый Fippo MCP не открыл stdio transport.");
   }
 
   const initializeId = `trelio-runtime-handoff-${crypto.randomUUID()}`;
@@ -7770,11 +7774,11 @@ export const startHostRuntimeMcpDelegate = async ({
     });
     child.once("exit", (exitCode, signal) => {
       const error = signal
-        ? new Error(`Обновлённый Trelio MCP завершён сигналом ${signal}.`)
+        ? new Error(`Обновлённый Fippo MCP завершён сигналом ${signal}.`)
         : (exitCode ?? 1) === 0
           ? null
-          : new Error(`Обновлённый Trelio MCP завершён с кодом ${exitCode ?? 1}.`);
-      terminalError = error || new Error("Обновлённый Trelio MCP transport закрыт.");
+          : new Error(`Обновлённый Fippo MCP завершён с кодом ${exitCode ?? 1}.`);
+      terminalError = error || new Error("Обновлённый Fippo MCP transport закрыт.");
       if (!ready) rejectInitialize(terminalError);
       failPendingRequests(terminalError);
       if (error) reject(error);
@@ -7796,7 +7800,7 @@ export const startHostRuntimeMcpDelegate = async ({
     try {
       frame = JSON.parse(line);
     } catch {
-      terminalError = new Error("Обновлённый Trelio MCP вернул повреждённый JSON-RPC frame.");
+      terminalError = new Error("Обновлённый Fippo MCP вернул повреждённый JSON-RPC frame.");
       rejectInitialize(terminalError);
       failPendingRequests(terminalError);
       child.kill?.();
@@ -7805,7 +7809,7 @@ export const startHostRuntimeMcpDelegate = async ({
     if (!ready && frame?.id === initializeId) {
       if (frame.error) {
         terminalError = new Error(
-          String(frame.error.message || "Обновлённый Trelio MCP отклонил initialize."),
+          String(frame.error.message || "Обновлённый Fippo MCP отклонил initialize."),
         );
         rejectInitialize(terminalError);
         child.kill?.();
@@ -7817,7 +7821,7 @@ export const startHostRuntimeMcpDelegate = async ({
     if (!ready) {
       // No application request is sent before initialize completes, so any
       // other frame would be impossible to correlate safely with the client.
-      terminalError = new Error("Обновлённый Trelio MCP нарушил initialize sequence.");
+      terminalError = new Error("Обновлённый Fippo MCP нарушил initialize sequence.");
       rejectInitialize(terminalError);
       child.kill?.();
       return;
@@ -7873,7 +7877,7 @@ export const startHostRuntimeMcpDelegate = async ({
     nestedInitialize = await waitWithTimeout(
       initializeResult,
       initializeTimeoutMs,
-      `Обновлённый Trelio MCP не ответил на initialize за ${initializeTimeoutMs} мс.`,
+      `Обновлённый Fippo MCP не ответил на initialize за ${initializeTimeoutMs} мс.`,
       () => child.kill?.(),
     );
   } catch (error) {
@@ -7903,7 +7907,7 @@ export const startHostRuntimeMcpDelegate = async ({
     closing = true;
     childOutput.close();
     child.kill?.();
-    throw new Error("Обновлённый Trelio MCP требует нового согласования возможностей.");
+    throw new Error("Обновлённый Fippo MCP требует нового согласования возможностей.");
   }
   ready = true;
   try {
@@ -7976,7 +7980,7 @@ export const startHostRuntimeMcpDelegate = async ({
       await waitWithTimeout(
         childExit,
         closeTimeoutMs,
-        `Обновлённый Trelio MCP не завершён за ${closeTimeoutMs} мс.`,
+        `Обновлённый Fippo MCP не завершён за ${closeTimeoutMs} мс.`,
         () => child.kill?.(),
       ).catch(() => undefined);
       childOutput.close();
@@ -8006,7 +8010,7 @@ const nativeOAuthTimeoutDetails = error => (
 const skillReadTimeoutPayload = (error, nativeTool) =>
   error instanceof TrelioCallTimeoutError && !error.idle
     && (nativeTool === "list_agent_skills" || nativeTool === "get_agent_skill")
-    ? { ...error.toJSON(), message: `Trelio не завершил чтение навыков за ${error.timeoutMs / 1000} секунд.` }
+    ? { ...error.toJSON(), message: `Fippo не завершил чтение навыков за ${error.timeoutMs / 1000} секунд.` }
     : null;
 
 // Preserve known structural codes without exposing arbitrary backend payloads.
@@ -8361,7 +8365,7 @@ export const handleLocalMcpMessage = async (
       const budget = diagnostic ? {
         timeoutMs: INSTALLATION_DIAGNOSTIC_BUDGET_MS,
         timeoutError: () => new RemoteMcpHostError(INSTALLATION_DIAGNOSTIC_TIMEOUT_CODE,
-          "Диагностика установки Trelio не вернула отчёт за 180 секунд.",
+          "Диагностика установки Fippo не вернула отчёт за 180 секунд.",
           { timeoutMs: INSTALLATION_DIAGNOSTIC_BUDGET_MS, automaticRetry: false }),
       } : secretBrowserFill ? {
         timeoutMs: BROWSER_FILL_CALL_BUDGET_MS,
@@ -8936,11 +8940,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
   const nativeError = error => {
     const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{2,127}$/u.test(error.code) ? error.code : "TRELIO_HARNESS_FAILED";
     const { nextAction } = nativeOAuthTimeoutDetails(error);
-    return fail(code, `${code}: ${error instanceof Error ? error.message : "Ошибка native адаптера Trelio."}${nextAction ? ` ${nextAction}` : ""}`);
+    return fail(code, `${code}: ${error instanceof Error ? error.message : "Ошибка native адаптера Fippo."}${nextAction ? ` ${nextAction}` : ""}`);
   };
   const cleanInput = input => {
     if (!record(input) || Buffer.byteLength(JSON.stringify(input)) > MAX_ARGUMENT_BYTES) {
-      throw fail("TRELIO_HARNESS_INPUT_INVALID", "Некорректные аргументы инструмента Trelio.");
+      throw fail("TRELIO_HARNESS_INPUT_INVALID", "Некорректные аргументы инструмента Fippo.");
     }
     return Object.fromEntries(Object.entries(structuredClone(input)).filter(([key]) => !PRIVATE_ARGUMENT_KEYS.has(key)));
   };
@@ -8985,7 +8989,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
    */
   const projectHarnessMcpResult = (result, nativeTool, admittedImages) => {
     if (!record(result) || !Array.isArray(result.content)) {
-      throw fail("TRELIO_HARNESS_RESULT_INVALID", "Trelio вернул несовместимый MCP-ответ.");
+      throw fail("TRELIO_HARNESS_RESULT_INVALID", "Fippo вернул несовместимый MCP-ответ.");
     }
     const projected = deliverLocalMcpResult(result, true, nativeTool);
     let imageIndex = 0;
@@ -9116,7 +9120,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         }
         const original = recoverSelectedContinuation({ method: row.method, original: row.input,
           result: row.result, input });
-        if (!original) throw fail("LOCAL_CONTEXT_INVALID_INPUT", "Продолжение не совпало с выбранным Trelio маршрутом.");
+        if (!original) throw fail("LOCAL_CONTEXT_INVALID_INPUT", "Продолжение не совпало с выбранным Fippo маршрутом.");
         const { arguments: _supplied, ...requested } = input.parameters;
         const { nativeCallRef: _ref, nativeArgumentKeys: _keys, ...parameters } = requested;
         return { ...input, parameters: { ...parameters, arguments: original } };
@@ -9145,13 +9149,13 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     const isMultiTool = nativeClient === "multitool";
     const isCodex = nativeClient === "codex";
     const publicProfile = desktopProfile ?? (isCodex
-      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS.codex, name: "Trelio – Codex", authRequired: "TRELIO_CODEX_AUTH_REQUIRED" }
+      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS.codex, name: "Fippo – Codex", authRequired: "TRELIO_CODEX_AUTH_REQUIRED" }
       : textDesktopProfile
-      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS[nativeClient], name: `Trelio – ${textDesktopProfile.label}`, authRequired: `${textDesktopProfile.errorPrefix}_AUTH_REQUIRED` }
+      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS[nativeClient], name: `Fippo – ${textDesktopProfile.label}`, authRequired: `${textDesktopProfile.errorPrefix}_AUTH_REQUIRED` }
       : isMultiTool
-      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS.multitool, name: "Trelio – Мультитул", authRequired: "TRELIO_MULTITOOL_AUTH_REQUIRED" }
+      ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS.multitool, name: "Fippo – Мультитул", authRequired: "TRELIO_MULTITOOL_AUTH_REQUIRED" }
       : isKimi
-        ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS["kimi-work"], name: "Trelio – Kimi Work", authRequired: "TRELIO_KIMI_AUTH_REQUIRED" }
+        ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS["kimi-work"], name: "Fippo – Kimi Work", authRequired: "TRELIO_KIMI_AUTH_REQUIRED" }
         : null);
     // MultiTool's onboarding verifies task reads and Workspace lifecycle.
     // Consent for these capabilities never requests unrelated domain writes.
@@ -9163,13 +9167,13 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           ...(isLegacy ? [] : ["fippo"]), "credential.json") });
     const legacyVault = nativeVault(true);
     const fippoVault = nativeVault(false);
-    const readScopes = async signal => {
+    const readScopes = async (signal, issuer = ORIGIN) => {
       if (scopes) return scopes;
-      const response = await readRemoteMcpOAuthMetadata(`${ORIGIN}/.well-known/oauth-authorization-server`, {
+      const response = await readRemoteMcpOAuthMetadata(`${issuer}/.well-known/oauth-authorization-server`, {
         httpJson, signal, resolveEndpoint: resolveFixedTrelioEndpoint,
       });
       const supported = response.body?.scopes_supported;
-      if (response.body?.issuer !== ORIGIN || !Array.isArray(supported) || !supported.length || supported.length > 128
+      if (response.body?.issuer !== issuer || !Array.isArray(supported) || !supported.length || supported.length > 128
           || supported.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) {
         throw fail("TRELIO_HARNESS_OAUTH_METADATA_INVALID", "Fippo не предоставил актуальный каталог OAuth scopes.");
       }
@@ -9206,10 +9210,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         : await route.store.read(ORIGIN, route.target, { signal, onStage });
       return { ...route, current };
     };
-    const config = () => ({ schemaVersion: 3, endpoint: activeRoute.resource, protocolVersion: PROTOCOL,
+    const config = (issuer = ORIGIN) => ({ schemaVersion: 3, endpoint: activeRoute.resource, protocolVersion: PROTOCOL,
       headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: {
         type: "oauth2_pkce", scopes: scopes ?? [],
-        ...(activeRoute.resource === FIPPO_MCP_RESOURCE ? { clientIssuer: ORIGIN } : {}),
+        ...(activeRoute.resource === FIPPO_MCP_RESOURCE ? { clientIssuer: issuer } : {}),
       } });
     const credential = async (signal, onStage) => {
       const { current } = await selectGrant(signal, onStage);
@@ -9233,7 +9237,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       } catch (error) {
         if (standaloneReadRecovery && !signal?.aborted && isTransientMcpTransportError(error)) {
           const failure = codexCatalogTransportFailure(error);
-          throw new CodexMcpTransientTransportError(error.code, failure?.message ?? "Временный сетевой сбой соединения с Trelio.");
+          throw new CodexMcpTransientTransportError(error.code, failure?.message ?? "Временный сетевой сбой соединения с Fippo.");
         }
         throw error;
       }
@@ -9368,11 +9372,19 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       const { resource, store, target, current } = await selectGrant(signal);
       throwIfAborted(signal);
       if (reauthorize || !current || current.expiresAt <= Date.now()) {
-        await withOAuthTimeoutStage("metadata", () => readScopes(signal));
-        const created = await connectOAuth(config(), { signal, onManualAuthorization, onAuthorizationReceived,
+        // The vault account key stays stable across the change. A pilot
+        // credential on the Fippo audience still renews at its original issuer.
+        const issuer = resource === FIPPO_MCP_RESOURCE && (!current || current.issuer === "https://fippo.to")
+          ? "https://fippo.to" : ORIGIN;
+        // Codex can look up a saved grant by client ID and resource before
+        // reading scopes. Other native vault keys already include the scope
+        // fingerprint, so use the metadata cached by selectGrant for them.
+        await withOAuthTimeoutStage("metadata", () => readScopes(signal, issuer));
+        const created = await connectOAuth(config(issuer), { signal, onManualAuthorization, onAuthorizationReceived,
           resolveEndpoint: resolveFixedTrelioEndpoint,
-          clientName: publicProfile?.name ?? "Trelio – DeepSeek Harness", resource,
-          ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: FIPPO_MCP_METADATA_URL } : {}),
+          clientName: publicProfile?.name ?? "Fippo – DeepSeek Harness", resource,
+          ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: issuer === ORIGIN
+            ? FIPPO_MCP_METADATA_URL : "https://fippo.to/.well-known/oauth-protected-resource" } : {}),
           ...(publicProfile ? { publicClientId: publicProfile.id } : {}),
           maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
         throwIfAborted(signal);
@@ -9491,6 +9503,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
    * proof, bearer and hidden metadata never become its recorded argument value.
    */
   const applyHarnessAdapter = async (ctx, {
+    fippo = false,
     connection = createHarnessConnection(), prepare = prepareNativeRuntimeToolArguments,
     localMessage = handleLocalMcpMessage,
     desktopNavigation = isDeepseekDesktopHost() ? createDeepseekDesktopNavigation() : null,
@@ -9500,7 +9513,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     // per-call session observation remains an independent dispatch guard.
     if (typeof ctx?.tools?.register !== "function" || typeof ctx?.inject !== "function"
       || typeof ctx?.effect !== "function") {
-      throw fail("TRELIO_HARNESS_API_INCOMPATIBLE", "Harness не предоставил совместимый native API плагина Trelio.");
+      throw fail("TRELIO_HARNESS_API_INCOMPATIBLE", "Harness не предоставил совместимый native API плагина Fippo.");
     }
     const transferConnectionId = crypto.randomUUID();
     let disposed = false;
@@ -9525,13 +9538,16 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       return schema;
     };
     const definition = (tool, server, call) => ({
-      name: harnessToolName(server, tool.name), description: tool.description ?? "",
-      parameters: publicSchema(tool),
+      // Registration belongs to the imported bundle. The canonical server
+      // below still selects the same proof and continuation correlation.
+      name: fippo ? harnessToolName(server.replace("trelio", "fippo"), fippoName(tool.name)) : harnessToolName(server, tool.name),
+      description: (fippo ? fippoCopy(tool.description) : tool.description) ?? "",
+      parameters: publicSchema(fippo ? fippoDefinition(tool) : tool),
       output: { schema: { type: "object", properties: {}, additionalProperties: true },
         render: (_args, result) => result.content },
       async execute(raw, execution) {
         try {
-          if (disposed) throw fail("TRELIO_HARNESS_DISPOSED", "Плагин Trelio остановлен.");
+          if (disposed) throw fail("TRELIO_HARNESS_DISPOSED", "Плагин Fippo остановлен.");
           let input = cleanInput(raw);
           // Browser fill requires a trusted client browser delivery surface. This
           // native transport has none and must not issue a grant.
@@ -9552,8 +9568,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
             input = await prepare({ ...observed, desktop: desktopNavigation?.hasSession(observed.sessionId) === true,
               toolName: `mcp__${server}__${tool.name}`, input, signal: execution.signal });
           }
-          const result = await withPrivateProcessSession(() => call(input, execution.signal, execution), execution.signal);
-          if (server === "trelio") continuations.remember(execution.agent, tool.name, raw, result);
+          if (fippo && server === "trelio") input = discoveryInput(tool.name, input);
+          const receipt = await withPrivateProcessSession(() => call(input, execution.signal, execution), execution.signal);
+          if (server === "trelio") continuations.remember(execution.agent, tool.name, raw, receipt);
+          const result = fippo ? fippoResult(receipt, tool.name) : receipt;
           const value = projectHarnessMcpResult(result, server === "trelio" ? tool.name : input.parameters?.nativeTool);
           if (value.isError) throw fail("TRELIO_MCP_ERROR", value.content.map(block => block.text).join("\n"));
           const images = await admitHarnessImages(ctx, execution, result);
@@ -9564,7 +9582,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     const refresh = signal => withPrivateProcessSession(async () => {
       const remote = await connection.listTools(signal);
       const local = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: ORIGIN, signal });
-      if (!Array.isArray(local?.result?.tools)) throw fail("TRELIO_HARNESS_CATALOG_INVALID", "Локальный каталог Trelio недоступен.");
+      if (!Array.isArray(local?.result?.tools)) throw fail("TRELIO_HARNESS_CATALOG_INVALID", "Локальный каталог Fippo недоступен.");
       if (disposed) return;
       const definitions = [
         ...remote.filter(publicTool).map(tool => definition(tool, "trelio", (input, callSignal) => connection.call(tool.name, input, callSignal))),
@@ -9580,7 +9598,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
               localTransferOwner: observeHarnessRuntime(execution).sessionId }),
             confirmHarnessBrowser,
             textCompatibility: tool.name === "continue_trelio_local_action" && input.parameters?.nativeTool === "get_agent_skill" });
-          if (!reply?.result) throw fail("TRELIO_HARNESS_LOCAL_FAILED", "Локальный компонент Trelio отклонил вызов.");
+          if (!reply?.result) throw fail("TRELIO_HARNESS_LOCAL_FAILED", "Локальный компонент Fippo отклонил вызов.");
           return reply.result;
         })),
       ];
@@ -9590,25 +9608,25 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       try { for (const tool of definitions) disposers.push(ctx.tools.register(tool)); }
       catch (error) { for (const dispose of disposers) dispose(); disposers = []; throw error; }
     }, signal);
-    ctx.tools.register({ name: "trelio_connect",
-      description: "Connect Trelio or refresh its MCP session. If awaiting_authorization, show authorizationUrl and expiresAt, then call again after consent to check the same attempt. Set reauthorize only to replace a revoked or insufficient grant. Never supply codes or tokens.",
+    ctx.tools.register({ name: fippo ? "fippo_connect" : "trelio_connect",
+      description: "Connect Fippo or refresh its MCP session. If awaiting_authorization, show authorizationUrl and expiresAt, then call again after consent to check the same attempt. Set reauthorize only to replace a revoked or insufficient grant. Never supply codes or tokens.",
       parameters: { type: "object", properties: { reauthorize: { type: "boolean", description: "Explicitly replace a revoked or insufficient OAuth grant in the browser." } }, additionalProperties: false },
       output: { schema: { type: "object", properties: {}, additionalProperties: true },
         render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }] },
       async execute(input, execution) {
         try {
           const connected = await connection.connect(execution.signal, input.reauthorize === true);
-          if (!connected.connected) return connected;
+          if (!connected.connected) return fippo ? fippoPayload(connected, "trelio_connect") : connected;
           await refresh(execution.signal);
           return connected;
         } catch (error) { throw nativeError(error); }
       },
     });
     ctx.inject(["systemPrompt"], inner => inner.systemPrompt.section({
-      name: "mcp:trelio", order: inner.systemPrompt.getSectionOrder("MCP_SERVERS"), interpolate: false,
+      name: fippo ? "mcp:fippo" : "mcp:trelio", order: inner.systemPrompt.getSectionOrder("MCP_SERVERS"), interpolate: false,
       // Preserve both ordinary MCP prefixes: local skill/Secret routing must
       // remain available just as it is with the two-server stdio setup.
-      text: () => [connection.instructions(), AGENT_SKILL_ROUTING_INSTRUCTIONS].filter(Boolean).join("\n\n"),
+      text: () => [connection.instructions(), AGENT_SKILL_ROUTING_INSTRUCTIONS].filter(Boolean).map(text => fippo ? fippoCopy(text) : text).join("\n\n"),
     }));
     ctx.effect(() => () => {
       disposed = true;
@@ -9629,7 +9647,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
 
   return { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     createHarnessContinuations, createHarnessConnection, applyHarnessAdapter,
-    deepseekHarnessPlugin: { name, inject, apply } };
+    deepseekHarnessPlugin: { name, inject, apply, applyFippo: ctx => applyHarnessAdapter(ctx, { fippo: true }) } };
 })();
 
 const DESKTOP_LOCAL_SERVER = "trelio-remote-skills";
@@ -9659,6 +9677,34 @@ const projectResultList = (list, project) => {
   return mapped.some((value, index) => value !== list[index]) ? mapped : list;
 };
 
+// Keep the set of action-bearing fields identical across clients and
+// vocabularies. In particular skill routing can be nested in runtimeExecution.
+const projectActionFields = (source, project, implicitActions) => {
+  let payload = source;
+  for (const key of ["providerSelection", "contentProvider", "materialize", "localUpload", "localAction", "nextCall", "cancelCall"]) {
+    payload = projectResultField(payload, key, project);
+  }
+  payload = projectResultField(payload, "runtimeExecution", execution => projectResultField(execution, "localAction", project));
+  payload = projectResultField(payload, "companies", companies => projectResultList(companies,
+    company => projectResultField(company, "contentProvider", project)));
+  payload = projectResultField(payload, "bridge", bridge => {
+    const projected = projectResultField(bridge, "action", project);
+    return projectResultField(projected, "actions", actions => Object.keys(actions ?? {}).reduce(
+      (current, key) => projectResultField(current, key, project), actions));
+  });
+  if (implicitActions) {
+    // These same-server actions have a toolName but no server field.
+    const implicit = action => project(action, "toolName");
+    payload = projectResultField(payload, "plan", plan => projectResultField(plan, "apply", implicit));
+    payload = projectResultField(payload, "workingFolder", folder => projectResultField(folder, "refresh",
+      refresh => projectResultField(refresh, "action", implicit)));
+    payload = projectResultField(payload, "requiredActions", actions => projectResultList(actions,
+      action => ["START_BRIDGE_PAIRING", "CONTINUE_BRIDGE_PAIRING"].includes(action?.code)
+        ? projectResultField(action, "call", implicit) : action));
+  }
+  return payload;
+};
+
 /** Project only reviewed response fields, after the native route is selected.
  * The backend's descriptors remain canonical for admission and correlation.
  * Never walk action arguments or domain content for route-like objects.
@@ -9685,28 +9731,7 @@ const projectDesktopLocalResult = (result, client, { workspaceToolName = TRELIO_
     return client === "multitool" && action.server === DESKTOP_LOCAL_SERVER
       && [workspaceToolName, TRELIO_LOCAL_ACTION_TOOL.name].includes(name) ? { ...action, server: "trelio" } : action;
   };
-  let payload = source;
-  for (const key of ["providerSelection", "contentProvider", "materialize", "localUpload", "localAction", "nextCall", "cancelCall"]) {
-    payload = projectResultField(payload, key, project);
-  }
-  payload = projectResultField(payload, "runtimeExecution", execution => projectResultField(execution, "localAction", project));
-  payload = projectResultField(payload, "companies", companies => projectResultList(companies,
-    company => projectResultField(company, "contentProvider", project)));
-  payload = projectResultField(payload, "bridge", bridge => {
-    const projected = projectResultField(bridge, "action", project);
-    return projectResultField(projected, "actions", actions => Object.keys(actions ?? {}).reduce(
-      (current, key) => projectResultField(current, key, project), actions));
-  });
-  if (client === "kimi-work") {
-    // These same-server actions have a toolName but no server field.
-    const implicit = action => project(action, "toolName");
-    payload = projectResultField(payload, "plan", plan => projectResultField(plan, "apply", implicit));
-    payload = projectResultField(payload, "workingFolder", folder => projectResultField(folder, "refresh",
-      refresh => projectResultField(refresh, "action", implicit)));
-    payload = projectResultField(payload, "requiredActions", actions => projectResultList(actions,
-      action => ["START_BRIDGE_PAIRING", "CONTINUE_BRIDGE_PAIRING"].includes(action?.code)
-        ? projectResultField(action, "call", implicit) : action));
-  }
+  const payload = projectActionFields(source, project, client === "kimi-work");
   if (payload === source) return result;
   if (textOnly) return { ...result, content: [{ ...singleText, text: JSON.stringify(payload) }] };
   const oldRoute = source.providerSelection;
@@ -9898,7 +9923,7 @@ export const createKimiMcpHandler = ({
       if (message.method !== "tools/call") return { jsonrpc: "2.0", id: message.id,
         error: { code: -32000, message: code, data: { code } } };
       const reason = code === "TRELIO_MULTITOOL_CHAT_BINDING_INVALID"
-        ? "Привязка вызова к чату истекла или недействительна. Проверьте, что расширение Trelio загружено в этой папке MultiTool. Не повторяйте действие с неизвестным исходом."
+        ? "Привязка вызова к чату истекла или недействительна. Проверьте, что расширение Fippo загружено в этой папке MultiTool. Не повторяйте действие с неизвестным исходом."
         : error instanceof RemoteMcpOAuthError
         || (error instanceof TrelioCallTimeoutError && error.timeoutMs === TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS)
         ? error.message : code === authRequired
@@ -9914,6 +9939,10 @@ export const createKimiMcpHandler = ({
   return handler;
 };
 
+// Only newly generated bootstraps request the display vocabulary. This
+// process-local flag never selects the native client, permission or vault.
+const desktopPresentation = handler => process.env.FIPPO_MCP_NAMES === "1" ? withFippoMcpNames(handler) : handler;
+
 export const runKimiStdioHost = (options = {}) => {
   // Source tests may inject a synthetic connection. Real startup must enter
   // through the generated bootstrap before importing any private state reader.
@@ -9921,7 +9950,7 @@ export const runKimiStdioHost = (options = {}) => {
     throw new Error("TRELIO_KIMI_PROFILE_REQUIRED");
   }
   return runStdioHost({ ...options,
-  origin: DEFAULT_ORIGIN, handleMessage: createKimiMcpHandler(options),
+  origin: DEFAULT_ORIGIN, handleMessage: desktopPresentation(createKimiMcpHandler(options)),
   // Kimi has its own installer/profile. Even inherited CODEX_* values cannot
   // authorize migration of another client's configuration or plugin cache.
   migrateClientConfiguration: async () => null, preservePlugin: () => null,
@@ -9980,7 +10009,7 @@ export const createKimiLocalMcpHandler = ({
 export const runKimiLocalStdioHost = (options = {}) => {
   if (workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE !== "kimi-work") throw new Error("TRELIO_KIMI_PROFILE_REQUIRED");
   return runStdioHost({ ...options,
-  handleMessage: createKimiLocalMcpHandler(options),
+  handleMessage: desktopPresentation(createKimiLocalMcpHandler(options)),
   origin: DEFAULT_ORIGIN, migrateClientConfiguration: async () => null, preservePlugin: () => null,
   });
 };
@@ -9995,7 +10024,7 @@ const runTextDesktopStdioHost = (nativeClient, { lane, ...options }) => {
   // from other clients. This startup never migrates Codex configuration.
   const handleMessage = lane === "remote" ? createKimiMcpHandler({ ...options, nativeClient })
     : createKimiLocalMcpHandler({ ...options, nativeClient });
-  return runStdioHost({ ...options, origin: DEFAULT_ORIGIN, handleMessage,
+  return runStdioHost({ ...options, origin: DEFAULT_ORIGIN, handleMessage: desktopPresentation(handleMessage),
     migrateClientConfiguration: async () => null, preservePlugin: () => null,
   });
 };
@@ -10256,8 +10285,8 @@ const CODEX_CONNECT_TOOL = {
 // lookup and the ordinary backend approval still own dispatch and authority.
 const CODEX_PAIRING_APPROVAL_TOOL = {
   name: "approve_agent_workspace_bridge_pairing",
-  title: "Connect local Trelio Agent Workspace device",
-  description: "When Trelio requests device pairing, submit its exact pairingId and deviceName through normal Codex tool approval. After approval, retry the original call once.",
+  title: "Connect local Fippo Agent Workspace device",
+  description: "When Fippo requests device pairing, submit its exact pairingId and deviceName through normal Codex tool approval. After approval, retry the original call once.",
   inputSchema: { type: "object", properties: {
     pairingId: { type: "string", format: "uuid" },
     deviceName: { type: "string", minLength: 1, maxLength: 120 },
@@ -10283,7 +10312,7 @@ const CODEX_CATALOG_STARTUP_TIMEOUT_MS = 25_000;
 const CODEX_CATALOG_RECOVERY_TIMEOUT_MS = 45_000;
 const CODEX_RETRY_CATALOG_TOOL = {
   name: "trelio_retry_catalog",
-  description: "Retry only the Trelio tool catalogue read. Does not open OAuth, change credentials or replay a business action.",
+  description: "Retry only the Fippo tool catalogue read. Does not open OAuth, change credentials or replay a business action.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 };
@@ -10295,7 +10324,7 @@ const CODEX_CATALOG_DIAGNOSTIC_READ_TOOLS = [
 // exact contract and its reviewed invocation mode from the owning server.
 const CODEX_RECOVERY_READ_TOOL = {
   name: "trelio_read",
-  description: "Read through Trelio in this turn when its native tool is missing. Use the exact name from Trelio or use search_trelio_tools via this tool. Omit arguments for the full input schema, or pass native arguments ({} for no inputs). Follow any returned local continuation with the original arguments. Only server-approved reads.",
+  description: "Read through Fippo in this turn when its native tool is missing. Use the exact name from Fippo or use search_trelio_tools via this tool. Omit arguments for the full input schema, or pass native arguments ({} for no inputs). Follow any returned local continuation with the original arguments. Only server-approved reads.",
   inputSchema: {
     type: "object",
     properties: { name: { type: "string", pattern: "^[a-z][a-z0-9_]{0,119}$" }, arguments: { type: "object" } },
@@ -10305,7 +10334,7 @@ const CODEX_RECOVERY_READ_TOOL = {
 };
 const CODEX_RECOVERY_CALL_TOOL = {
   name: "trelio_call_tool",
-  description: "When a native Trelio tool is missing, call it once by exact name and arguments. First use search_trelio_tools or get_trelio_tool_contract through trelio_read as needed. This can change data. Keep the native authorization, confirmations and local continuation. Tools that open or act from an MCP App retain their native entry points. Verify an uncertain write before retry.",
+  description: "When a native Fippo tool is missing, call it once by exact name and arguments. First use search_trelio_tools or get_trelio_tool_contract through trelio_read as needed. This can change data. Keep the native authorization, confirmations and local continuation. Tools that open or act from an MCP App retain their native entry points. Verify an uncertain write before retry.",
   inputSchema: {
     type: "object",
     properties: CODEX_RECOVERY_READ_TOOL.inputSchema.properties,
@@ -10334,20 +10363,20 @@ const codexCatalogTransportFailure = error => {
   if (error instanceof CodexMcpTransientTransportError) return { reason: code, message: error.message };
   if (error instanceof RemoteMcpHostError) {
     if (["TRELIO_CODEX_CATALOG_TIMEOUT", "REMOTE_MCP_TIMEOUT"].includes(code)) {
-      return { reason: code, message: "Истекло время ожидания каталога инструментов Trelio." };
+      return { reason: code, message: "Истекло время ожидания каталога инструментов Fippo." };
     }
     if (code === "REMOTE_MCP_HTTP_ERROR") {
-      return { reason: code, message: "Сервер вернул HTTP-ошибку при загрузке каталога инструментов Trelio." };
+      return { reason: code, message: "Сервер вернул HTTP-ошибку при загрузке каталога инструментов Fippo." };
     }
     if (code === "REMOTE_MCP_CONNECTION_CLOSED") {
-      return { reason: code, message: "Соединение прервалось до получения каталога инструментов Trelio." };
+      return { reason: code, message: "Соединение прервалось до получения каталога инструментов Fippo." };
     }
   }
   if (error instanceof RemoteMcpOAuthError) {
     const messages = {
-      REMOTE_MCP_OAUTH_TIMEOUT: "Истекло время ожидания служебных данных подключения Trelio.",
-      REMOTE_MCP_OAUTH_NETWORK_ERROR: "Не удалось получить служебные данные подключения Trelio из-за сетевого сбоя.",
-      REMOTE_MCP_OAUTH_HTTP_ERROR: "Сервер вернул HTTP-ошибку при чтении служебных данных подключения Trelio.",
+      REMOTE_MCP_OAUTH_TIMEOUT: "Истекло время ожидания служебных данных подключения Fippo.",
+      REMOTE_MCP_OAUTH_NETWORK_ERROR: "Не удалось получить служебные данные подключения Fippo из-за сетевого сбоя.",
+      REMOTE_MCP_OAUTH_HTTP_ERROR: "Сервер вернул HTTP-ошибку при чтении служебных данных подключения Fippo.",
     };
     if (Object.hasOwn(messages, code)) return { reason: code, message: messages[code] };
   }
@@ -10355,15 +10384,15 @@ const codexCatalogTransportFailure = error => {
   // errors. Do not reflect arbitrary error codes or infer a TLS/ACL repair.
   if (error instanceof Error) {
     const messages = {
-      ENOTFOUND: "DNS не смог определить адрес сервера Trelio.",
-      EAI_AGAIN: "DNS временно не смог определить адрес сервера Trelio.",
-      ECONNREFUSED: "Сервер Trelio отклонил сетевое соединение.",
-      ECONNRESET: "Соединение сброшено до получения каталога инструментов Trelio.",
-      ECONNABORTED: "Соединение прервано до получения каталога инструментов Trelio.",
-      ETIMEDOUT: "Истекло время ожидания сетевого соединения с Trelio.",
-      EHOSTUNREACH: "Сервер Trelio недоступен по сети.",
-      ENETUNREACH: "Сеть недоступна при подключении к Trelio.",
-      EPIPE: "Соединение закрылось при запросе каталога инструментов Trelio.",
+      ENOTFOUND: "DNS не смог определить адрес сервера Fippo.",
+      EAI_AGAIN: "DNS временно не смог определить адрес сервера Fippo.",
+      ECONNREFUSED: "Сервер Fippo отклонил сетевое соединение.",
+      ECONNRESET: "Соединение сброшено до получения каталога инструментов Fippo.",
+      ECONNABORTED: "Соединение прервано до получения каталога инструментов Fippo.",
+      ETIMEDOUT: "Истекло время ожидания сетевого соединения с Fippo.",
+      EHOSTUNREACH: "Сервер Fippo недоступен по сети.",
+      ENETUNREACH: "Сеть недоступна при подключении к Fippo.",
+      EPIPE: "Соединение закрылось при запросе каталога инструментов Fippo.",
     };
     if (Object.hasOwn(messages, code)) return { reason: code, message: messages[code] };
   }
@@ -10560,7 +10589,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           // an older concurrent read cannot overwrite a newer observation.
           throwIfAborted(catalogSignal);
           if (tools.some(tool => reservedToolNames.has(tool.name))) {
-            throw new RemoteMcpHostError("TRELIO_CODEX_CATALOG_CONFLICT", "Trelio вернул несовместимый каталог.");
+            throw new RemoteMcpHostError("TRELIO_CODEX_CATALOG_CONFLICT", "Fippo вернул несовместимый каталог.");
           }
           if (generation === catalogGeneration) toolsByName = new Map(tools.map(tool => [tool.name, tool]));
           return [...tools.map(tool => {
@@ -10691,7 +10720,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
 
       let { name, arguments: raw = {}, _meta: metadata } = message.params ?? {};
       if (typeof name !== "string" || !/^[a-z][a-z0-9_]{0,127}$/u.test(name) || !raw || typeof raw !== "object" || Array.isArray(raw)) {
-        throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректный вызов Trelio.");
+        throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректный вызов Fippo.");
       }
       if (name === CODEX_RETRY_CATALOG_TOOL.name) {
         if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Повтор чтения каталога не принимает параметры.");
@@ -10717,7 +10746,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       }
       if (name === CODEX_CONNECT_TOOL.name) {
         if (Object.keys(raw).some(key => key !== "reauthorize") || (raw.reauthorize !== undefined && typeof raw.reauthorize !== "boolean")) {
-          throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректные параметры входа в Trelio.");
+          throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректные параметры входа в Fippo.");
         }
         const connected = await connection.connect(signal, raw.reauthorize === true);
         if (connected?.connected === false) return reply(buildTextResult(connected));
@@ -10733,7 +10762,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       const schemaOnly = recoveryRead && !Object.hasOwn(raw, "arguments");
       if (pairingApproval && (Object.keys(raw).length !== 2
         || typeof raw.pairingId !== "string" || typeof raw.deviceName !== "string")) {
-        throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Для привязки нужны точные pairingId и deviceName из ответа Trelio.");
+        throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Для привязки нужны точные pairingId и deviceName из ответа Fippo.");
       }
       if (recoveryRead || recoveryCall) {
         if (typeof raw.name !== "string" || !/^[a-z][a-z0-9_]{0,119}$/u.test(raw.name)
@@ -10792,10 +10821,10 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           }
           if (!eligible || tool.inputSchema?.type !== "object") {
             throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", pairingApproval
-              ? "Подтверждение устройства недоступно в актуальном каталоге Trelio."
-              : nativeSetupTool ? "Мастер подключения недоступен в актуальном каталоге Trelio."
-                : recoveryCall ? "Инструмент недоступен в актуальном каталоге Trelio."
-                  : "Чтение недоступно в актуальном каталоге Trelio.");
+              ? "Подтверждение устройства недоступно в актуальном каталоге Fippo."
+              : nativeSetupTool ? "Мастер подключения недоступен в актуальном каталоге Fippo."
+                : recoveryCall ? "Инструмент недоступен в актуальном каталоге Fippo."
+                  : "Чтение недоступно в актуальном каталоге Fippo.");
           }
           if (schemaOnly) {
             const schema = structuredClone(tool.inputSchema);
@@ -10870,7 +10899,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         if (!exactLookup && !toolsByName) await catalog(callSignal);
         const listedTool = exactLookup ? null : toolsByName?.get(name);
         if (!exactLookup && !listedTool) {
-          throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Инструмент недоступен в каталоге Trelio.");
+          throw new RemoteMcpHostError("TRELIO_CODEX_TOOL_UNAVAILABLE", "Инструмент недоступен в каталоге Fippo.");
         }
         const run = attempt => execute(callSignal, listedTool, attempt);
         // Native setup can issue a one-use continuation or approve it. A
@@ -10920,11 +10949,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         : preparationTimeout ? preparationTimeout.message
         : pairing ? CODEX_PAIRING_REQUIRED_MESSAGE
         : authFailure(error) ? (code === authRequired
-          ? "Подключите Trelio через trelio_connect и продолжите исходный запрос."
+          ? "Подключите Fippo через trelio_connect и продолжите исходный запрос."
           : "Повторно подтвердите доступ через trelio_connect с reauthorize=true и продолжите исходный запрос.")
         : error instanceof RemoteMcpHostError || error instanceof RemoteMcpOAuthError
           || (error instanceof TrelioCallTimeoutError && error.timeoutMs === TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS) ? error.message
-        : "Trelio не смог подготовить или завершить вызов. Для записи сначала проверьте состояние.";
+        : "Fippo не смог подготовить или завершить вызов. Для записи сначала проверьте состояние.";
       const details = { code, message: reason,
         ...(skillReadTimeout ? { details: skillReadTimeout.details }
           : approvalTimeout ? { details: error.toJSON().details } : {}),
@@ -11012,12 +11041,179 @@ export const createCodexUnifiedMcpHandler = ({ local = handleLocalMcpMessage, ..
   return handler;
 };
 
+// The outer MCP vocabulary belongs to the saved registration. Keep one
+// implementation and one set of policy names inside the signed host. In
+// particular never rewrite App-only names, URI, proof, seed or file content.
+const fippoTools = new Map([
+  "trelio_connect", "trelio_retry_catalog", "trelio_find_tools", "trelio_read", "trelio_call_tool",
+  "search_trelio_tools", "get_trelio_tool_contract", "diagnose_trelio_installation", "use_trelio_browser",
+  "continue_trelio_workspace_action", "continue_trelio_local_action", "render_trelio_local_proposal",
+  "plan_codex_trelio_hook_routing", "apply_codex_trelio_hook_routing", "trelio_workspace_open", "trelio_workspace_inspect",
+].map(name => [name, name.replace("trelio", "fippo")]));
+const nativeTools = new Map([...fippoTools].map(([key, alias]) => [alias, key]));
+const nativeName = name => nativeTools.get(name) ?? name;
+const fippoName = name => fippoTools.get(name) ?? name;
+const fippoCopy = text => typeof text === "string" ? text
+  .replaceAll(CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS,
+    "Both Fippo routes use mcp__fippo_runtime. Call the selected tool directly or via Code Mode. Preserve the route, validated seed and required original arguments. ")
+  .replaceAll("mcp__trelio_runtime_local", "mcp__fippo_runtime")
+  .replaceAll("mcp__trelio_runtime", "mcp__fippo_runtime")
+  .replaceAll("trelio-remote-skills", "fippo-remote-skills")
+  .replaceAll("on trelio ", "on fippo ")
+  .replaceAll("mcp__trelio__", "mcp__fippo__").replaceAll("mcp__trelio_remote_skills__", "mcp__fippo_remote_skills__")
+  .replace(/\bTrelio\b/gu, "Fippo")
+  .replace(/\b[a-z_]*trelio[a-z_]*\b/gu, fippoName) : text;
+
+// Transform only authored catalog prose. A schema can also contain examples,
+// enum values or property names which are part of the actual wire contract.
+const fippoSchema = schema => {
+  if (!schema || typeof schema !== "object") return schema;
+  if (Array.isArray(schema)) return schema.map(fippoSchema);
+  return Object.fromEntries(Object.entries(schema).map(([key, value]) => [
+    key, ["description", "title"].includes(key) && typeof value === "string" ? fippoCopy(value) : fippoSchema(value),
+  ]));
+};
+const fippoDefinition = tool => ({ ...tool, name: fippoName(tool.name),
+  ...(tool.title && { title: fippoCopy(tool.title) }),
+  ...(tool.description && { description: fippoCopy(tool.description) }),
+  ...(tool.summary && { summary: fippoCopy(tool.summary) }),
+  ...(tool.inputSchema && { inputSchema: fippoSchema(tool.inputSchema) }),
+});
+const fippoAction = (action, field = "tool") => {
+  if (!action || typeof action !== "object") return action;
+  if (action.server === "trelio-remote-skills" || action.server === "trelio") {
+    return { ...action, server: action.server === "trelio" ? "fippo" : "fippo-remote-skills",
+      ...(action[field] && { [field]: fippoName(action[field]) }) };
+  }
+  if (action.server === undefined && fippoTools.has(action.toolName)) {
+    return { ...action, toolName: fippoName(action.toolName) };
+  }
+  return action;
+};
+
+const fippoPayload = (payload, name) => {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return payload;
+  let result = payload;
+  // A missing login or a rejected grant can be returned by any native
+  // method, including the first list_companies call before the user signs in.
+  if (typeof payload.code === "string" && (/^TRELIO_[A-Z_]+_AUTH_REQUIRED$/u.test(payload.code)
+      || ["REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(payload.code))) {
+    result = { ...payload, ...(payload.message && { message: fippoCopy(payload.message) }),
+      ...(payload.nextAction && { nextAction: fippoCopy(payload.nextAction) }) };
+  }
+  // Only service-owned replies carry instructions to translate. Ordinary
+  // tasks, registry values and published skill instructions are opaque.
+  if (["trelio_connect", "trelio_retry_catalog", "trelio_find_tools", "search_trelio_tools", "get_trelio_tool_contract",
+    "diagnose_trelio_installation", "trelio_read"].includes(name)) {
+    result = { ...result };
+    for (const key of ["instructions", "instruction", "nextAction", "description", "message"]) {
+      if (typeof result[key] === "string") result[key] = fippoCopy(result[key]);
+    }
+    if (name === "get_trelio_tool_contract" && payload.name) result = fippoDefinition(result);
+    if (["trelio_find_tools", "trelio_read"].includes(name) && payload.tool?.name) result.tool = fippoDefinition(payload.tool);
+    if (["trelio_find_tools", "search_trelio_tools"].includes(name) && Array.isArray(payload.tools)) {
+      result.tools = payload.tools.map(fippoDefinition);
+      result.query = fippoName(payload.query);
+    }
+    if (Array.isArray(payload.readTools)) result.readTools = payload.readTools.map(fippoName);
+    if (payload.toolName) result.toolName = fippoName(payload.toolName);
+    const exposure = payload.clientInspection?.toolExposure;
+    if (name === "diagnose_trelio_installation" && exposure) {
+      result.clientInspection = { ...payload.clientInspection, toolExposure: { ...exposure,
+        instructions: fippoCopy(exposure.instructions),
+        expectedNamespaces: exposure.expectedNamespaces?.map(fippoCopy),
+      } };
+    }
+  }
+  if (name === "diagnose_trelio_installation" && payload.liveVerification?.read) {
+    const read = payload.liveVerification.read;
+    result.liveVerification = { ...payload.liveVerification, read: { ...read,
+      ...(read.namespace && { namespace: fippoCopy(read.namespace) }),
+      ...(read.instructions && { instructions: fippoCopy(read.instructions) }),
+    } };
+  }
+  if (payload.recovery?.checkCurrentGrant?.server) {
+    result = { ...result, recovery: { ...payload.recovery, checkCurrentGrant: fippoAction(payload.recovery.checkCurrentGrant) } };
+  }
+  return projectActionFields(result, fippoAction, true);
+};
+
+const discoveryInput = (tool, input) => {
+  if (["trelio_find_tools", "search_trelio_tools"].includes(tool) && typeof input?.query === "string") {
+    return { ...input, query: nativeName(input.query) };
+  }
+  if (tool === "get_trelio_tool_contract" && typeof input?.name === "string") return { ...input, name: nativeName(input.name) };
+  return input;
+};
+
+const fippoResult = (result, name) => {
+  const projected = { ...result };
+  if (result.structuredContent) projected.structuredContent = fippoPayload(result.structuredContent, name);
+  if (Array.isArray(result.content)) projected.content = result.content.map(part => {
+    if (part.type !== "text" || typeof part.text !== "string") return part;
+    // The local host serializes these envelopes as JSON text. Never
+    // substitute across the serialized response or into arbitrary text.
+    const route = result.structuredContent?.providerSelection;
+    if (route && ["MCP_LOCAL_CONTEXT_REQUIRED", "MCP_LOCAL_BRIDGE_REQUIRED"].includes(result.structuredContent.code)
+        && part.text.startsWith(result.structuredContent.code + ":")) {
+      const updated = projected.structuredContent.providerSelection;
+      return { ...part, text: part.text.replaceAll(`"${route.server}"`, `"${updated.server}"`)
+        .replaceAll(`"${route.tool}"`, `"${updated.tool}"`) };
+    }
+    if (part.text.startsWith("{") && (result.isError || fippoTools.has(name) || /"(?:server|toolName|providerSelection|contentProvider)"\s*:/u.test(part.text))) {
+      let payload;
+      try { payload = JSON.parse(part.text); } catch { return part; }
+      const next = fippoPayload(payload, name);
+      if (next !== payload) return { ...part, text: JSON.stringify(next) };
+    }
+    if ((name === "get_trelio_tool_contract" || name === "trelio_find_tools" || result.isError) && !part.text.startsWith("{")) {
+      return { ...part, text: fippoCopy(part.text) };
+    }
+    return part;
+  });
+  return projected;
+};
+
+export const withFippoMcpNames = handler => {
+  const exposed = async (message, context) => {
+    const { method, params } = message;
+    let name = nativeName(params?.name);
+    let request = message;
+    if (method === "tools/call" && typeof name === "string") {
+      let args = params.arguments;
+      const nested = ["trelio_read", "trelio_call_tool"].includes(name);
+      if (nested && typeof args?.name === "string") {
+        args = { ...args, name: nativeName(args.name) };
+      }
+      const target = nested ? args?.name : name;
+      const input = nested ? args?.arguments : args;
+      const mapped = discoveryInput(target, input);
+      if (mapped !== input) args = nested ? { ...args, arguments: mapped } : mapped;
+      request = { ...message, params: { ...params, name, ...(args !== undefined && { arguments: args }) } };
+      if (nested && args?.arguments !== undefined) name = target;
+    }
+    const response = await handler(request, context);
+    const result = response?.result;
+    if (!result) return response;
+    if (method === "initialize") return { ...response, result: { ...result,
+      serverInfo: { ...result.serverInfo, name: "Fippo" }, instructions: fippoCopy(result.instructions) } };
+    if (method === "tools/list" && result.tools) return { ...response, result: { ...result,
+      tools: result.tools.map(fippoDefinition) } };
+    if (method !== "tools/call") return response;
+    return { ...response, result: fippoResult(result, name) };
+  };
+  exposed.close = handler.close;
+  exposed.hasPendingOAuth = handler.hasPendingOAuth;
+  return exposed;
+};
+
 export const runCodexMcpStdioHost = ({ profile, ...options }) => runStdioHost({
   ...options, origin: DEFAULT_ORIGIN, codexMcpRuntime: true, runtimeArguments: ["--codex", profile],
   // This namespace does not own the legacy configuration. An old loaded
   // client may still depend on those registrations during the transition.
   migrateClientConfiguration: async () => null,
-  ...(profile === CODEX_RUNTIME_UNIFIED_PROFILE ? { handleMessage: createCodexUnifiedMcpHandler(options) }
+  ...(profile === FIPPO_RUNTIME_PROFILE ? { handleMessage: withFippoMcpNames(createCodexUnifiedMcpHandler(options)) }
+    : profile === CODEX_RUNTIME_UNIFIED_PROFILE ? { handleMessage: createCodexUnifiedMcpHandler(options) }
     : profile === "remote" ? { handleMessage: createCodexMcpHandler(options) }
       : profile === "app-compat" ? {
         handleMessage: (message, context) => handleLocalMcpMessage(message, { ...context, codexMcpAppCompatibility: true }),
@@ -11040,7 +11236,7 @@ const runGenericMcpStdioHost = lane => {
     origin: DEFAULT_ORIGIN,
     // A client name from initialize is descriptive on this route. Do not
     // enable Codex-only local session binding from a caller-authored name.
-    handleMessage: lane === "remote" ? createDesktopOAuthMcpHandler("generic")
+    handleMessage: desktopPresentation(lane === "remote" ? createDesktopOAuthMcpHandler("generic")
       : async (message, context) => {
         const response = await handleLocalMcpMessage(message, { ...context, clientInfo: null });
         if (message?.method === "initialize" && response?.result?.instructions) {
@@ -11050,7 +11246,7 @@ const runGenericMcpStdioHost = lane => {
               WORKSPACE_CONTEXT_REVIEW);
         }
         return response;
-      },
+      }),
     migrateClientConfiguration: async () => null,
     preservePlugin: () => null,
     runtimeArguments: ["--generic", lane],
@@ -11062,7 +11258,7 @@ export const runMultiToolStdioHost = (options = {}) => {
     throw new Error("TRELIO_MULTITOOL_PROFILE_REQUIRED");
   }
   return runStdioHost({ ...options, origin: DEFAULT_ORIGIN,
-    handleMessage: createKimiMcpHandler({ connection: options.connection ?? createMultiToolConnection(), multiTool: true }),
+    handleMessage: desktopPresentation(createKimiMcpHandler({ connection: options.connection ?? createMultiToolConnection(), multiTool: true })),
     migrateClientConfiguration: async () => null, preservePlugin: () => null,
   });
 };
@@ -11074,7 +11270,7 @@ if (isDirectModuleInvocation(import.meta.url)) {
   // can observe a partially initialized module during direct Node startup.
   const args = process.argv.slice(2);
   const start = args.length === 0 ? runStdioHost
-    : args.length === 2 && args[0] === "--codex" && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, "app-compat"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
+    : args.length === 2 && args[0] === "--codex" && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE, "app-compat"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "remote" ? runKimiStdioHost
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost
       : args.length === 2 && args[0] === "--mimo-desktop" && ["remote", "local"].includes(args[1]) ? () => runMimoDesktopStdioHost({ lane: args[1] })

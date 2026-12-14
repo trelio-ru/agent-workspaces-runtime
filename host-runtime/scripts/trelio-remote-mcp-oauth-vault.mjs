@@ -151,7 +151,11 @@ export const createRemoteMcpOAuthVault = ({
       // Older fixed-profile records omit resource, although authorization and
       // token exchange both targeted the fixed MCP resource. The live server
       // still verifies the actual audience and grants for every request.
-      return record.issuer === origin && record.clientId === clientId
+      // Pilot and new grants share this audience-specific cell. Neither may
+      // ever be used as a credential for the original resource.
+      const issuerMatches = record.issuer === origin
+        || (resource === "https://fippo.to/mcp" && record.issuer === "https://fippo.to");
+      return issuerMatches && record.clientId === clientId
         && (record.resource === resource
           || (record.resource === undefined && resource === "https://trelio.ru/mcp")) ? record : null;
     }

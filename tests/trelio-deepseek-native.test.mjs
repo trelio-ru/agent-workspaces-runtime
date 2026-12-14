@@ -295,9 +295,9 @@ test("a fresh DeepSeek connection uses Fippo, reuses its grant and never retries
     connectOAuth: async (config, options) => {
       logins++; assert.equal(config.endpoint, "https://fippo.to/mcp");
       assert.equal(options.resource, config.endpoint);
-      assert.equal(config.authentication.clientIssuer, "https://trelio.ru");
-      assert.equal(options.clientName, "Trelio – DeepSeek Harness");
-      return { accessToken: "synthetic-native-token", expiresAt: Date.now() + 10_000 };
+      assert.equal(config.authentication.clientIssuer, "https://fippo.to");
+      assert.equal(options.clientName, "Fippo – DeepSeek Harness");
+      return { issuer: config.authentication.clientIssuer, accessToken: "synthetic-native-token", expiresAt: Date.now() + 10_000 };
     },
     httpRequest: async ({ payload, credential, config }) => {
       assert.equal(credential, "synthetic-native-token");
@@ -462,4 +462,24 @@ test("native text compatibility preserves the shared complete skill-response bud
   assert.equal(recovered.structuredContent, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(recovered)) <= 40000);
   assert.ok(recovered.content.some(block => block.text === JSON.stringify(withinBudget.structuredContent)));
+});
+
+test("new Harness bundle uses Fippo names while admission and discovery keep the native method", async t => {
+  const ctx = new Context(); new Prompt(ctx, {}); new Tools(ctx);
+  t.after(() => ctx.fiber.dispose());
+  const observed = [], calls = [];
+  await applyHarnessAdapter(ctx, { fippo: true,
+    connection: { listTools: async () => [tool("get_trelio_tool_contract")],
+      instructions: () => "search_trelio_tools", call: async (method, args) => { calls.push({ method, args }); return result; } },
+    localMessage: async () => ({ result: { tools: [] } }),
+    prepare: async input => { observed.push(input.toolName); return input.input; },
+  });
+  assert.ok(ctx.tools.get("fippo_connect"));
+  assert.equal(ctx.tools.get("trelio_connect"), undefined);
+  const name = harnessToolName("fippo", "get_fippo_tool_contract");
+  const executed = await ctx.tools.execute({ name, callId: "fresh", arguments: { name: "search_fippo_tools" },
+    agent: agent(), signal: signal() });
+  assert.equal(executed.isError, false);
+  assert.deepEqual(observed, ["mcp__trelio__get_trelio_tool_contract"]);
+  assert.deepEqual(calls, [{ method: "get_trelio_tool_contract", args: { name: "search_trelio_tools" } }]);
 });

@@ -54,13 +54,13 @@ test("Kimi installer prepares a fresh signed launch after Plugin Builder updates
   assert.equal(manifest.version, "0.1.2");
   assert.equal(manifest.interface.displayName, "Fippo Agent Workspaces");
   assert.equal(manifest.interface.iconUrl, "https://fippo.to/favicon-v2.png");
-  assert.match(manifest.systemPrompt, /Use Fippo in Kimi Work.*trelio_connect/u);
-  assert.deepEqual(Object.keys(manifest.mcpServers), ["trelio", "trelio-remote-skills"]);
+  assert.match(manifest.systemPrompt, /Use Fippo in Kimi Work.*fippo_connect/u);
+  assert.deepEqual(Object.keys(manifest.mcpServers), ["fippo", "fippo-remote-skills"]);
   assert.equal(manifest.hooks, undefined);
-  assert.equal(manifest.mcpServers.trelio.command, path.basename(process.execPath));
-  assert.equal(path.isAbsolute(manifest.mcpServers.trelio.command), false, "Kimi rejects absolute plugin command paths");
-  assert.deepEqual(manifest.mcpServers.trelio.args, ["./bootstrap.mjs", "remote"]);
-  assert.deepEqual(manifest.mcpServers["trelio-remote-skills"].args, ["./bootstrap.mjs", "local"]);
+  assert.equal(manifest.mcpServers.fippo.command, path.basename(process.execPath));
+  assert.equal(path.isAbsolute(manifest.mcpServers.fippo.command), false, "Kimi rejects absolute plugin command paths");
+  assert.deepEqual(manifest.mcpServers.fippo.args, ["./bootstrap.mjs", "remote"]);
+  assert.deepEqual(manifest.mcpServers["fippo-remote-skills"].args, ["./bootstrap.mjs", "local"]);
   const bootstrap = await fs.readFile(path.join(result.bundleDirectory, "bootstrap.mjs"), "utf8");
   assert.match(bootstrap, /await runHostRuntimeLoader\(/u);
   assert.match(bootstrap, /\['mcp','--kimi-work',profile\]/u);
@@ -197,17 +197,19 @@ for (const { nativeClient, clientId } of [
   test(`${nativeClient} connects through the real S256/state/loopback OAuth engine and its own vault cell`, async () => {
     let credential, authorize, exchange, registered, writes = 0, dcrCalls = 0;
     const httpJson = async (url, options = {}) => {
-      if (url === "https://fippo.to/.well-known/oauth-protected-resource/mcp") {
-        return { body: { resource: "https://fippo.to/mcp", authorization_servers: [origin] } };
+      if (url === "https://fippo.to/.well-known/oauth-protected-resource") {
+        return { body: { resource: "https://fippo.to/mcp", authorization_servers: ["https://fippo.to"] } };
       }
-      if (url.includes(".well-known")) return { body: metadata };
-      if (url === metadata.registration_endpoint) {
+      if (url.includes(".well-known")) return { body: url.startsWith(origin) ? metadata
+        : { ...metadata, issuer: "https://fippo.to", authorization_endpoint: "https://fippo.to/oauth/authorize",
+          token_endpoint: "https://fippo.to/oauth/token", registration_endpoint: "https://fippo.to/oauth/register" } };
+      if (url === "https://fippo.to/oauth/register") {
         dcrCalls++;
         assert.equal(nativeClient, "generic", "a fixed profile must not use DCR");
         registered = JSON.parse(options.body);
         return { body: { client_id: clientId, token_endpoint_auth_method: "none", redirect_uris: registered.redirect_uris } };
       }
-      assert.equal(url, metadata.token_endpoint);
+      assert.equal(url, "https://fippo.to/oauth/token");
       exchange = new URLSearchParams(options.body);
       return { body: { access_token: `synthetic-${nativeClient}-oauth`, token_type: "Bearer", expires_in: 3600,
         scope: metadata.scopes_supported.join(" ") } };
@@ -218,7 +220,7 @@ for (const { nativeClient, clientId } of [
         openBrowserFn: async url => {
           authorize = new URL(url);
           assert.equal(authorize.searchParams.get("client_id"), clientId);
-          assert.equal(authorize.origin, origin);
+          assert.equal(authorize.origin, "https://fippo.to");
           assert.equal(authorize.searchParams.get("resource"), "https://fippo.to/mcp");
           const callback = new URL(authorize.searchParams.get("redirect_uri"));
           assert.equal(callback.hostname, "127.0.0.1"); assert.equal(callback.pathname, "/callback");
@@ -297,7 +299,7 @@ test("MiMo installer generates both JSONC entries and starts each through the si
   assert.equal(result.installedInMimoDesktop, false);
   assert.equal(result.configurationPath, path.join(directory, ".config", "mimocode", "mimocode.jsonc"));
   await assert.rejects(fs.stat(result.configurationPath), { code: "ENOENT" });
-  assert.deepEqual(Object.keys(result.mcpServers), ["trelio", "trelio-remote-skills"]);
+  assert.deepEqual(Object.keys(result.mcpServers), ["fippo", "fippo-remote-skills"]);
   const env = { ...process.env,
     HOME: directory, USERPROFILE: directory, LOCALAPPDATA: path.join(directory, "local"),
     XDG_CACHE_HOME: path.join(directory, "cache"), CODEX_HOME: path.join(directory, "foreign-codex"),
@@ -312,7 +314,7 @@ test("MiMo installer generates both JSONC entries and starts each through the si
     const invoked = spawnSync(node, args, { env, input, encoding: "utf8", timeout: 20_000 });
     assert.equal(invoked.status, 0, invoked.stderr);
     const initialize = JSON.parse(invoked.stdout).result;
-    assert.equal(initialize.serverInfo.name, name === "trelio" ? "trelio-mimo-desktop" : name);
+    assert.equal(initialize.serverInfo.name, "Fippo");
   }
   for (const script of ["trelio-host-runtime-entry.mjs", "trelio-remote-mcp.mjs"]) {
     const executable = fileURLToPath(new URL("../host-runtime/scripts/" + script, import.meta.url));
@@ -334,7 +336,7 @@ test("MiMo installer generates both JSONC entries and starts each through the si
     environment: { MIMOCODE_HOME: mimoHome, XDG_CONFIG_HOME: path.join(directory, "other") } });
   assert.equal(windows.configurationPath, existingConfig);
   assert.equal(await fs.readFile(existingConfig, "utf8"), "{}\n");
-  const bootstrap = result.mcpServers.trelio.command[1];
+  const bootstrap = result.mcpServers.fippo.command[1];
   await fs.appendFile(bootstrap, "// user change");
   await assert.rejects(prepareMimoDesktopInstallation(options), /TRELIO_MIMO_BUNDLE_CHANGED/u);
   assert.match(await fs.readFile(bootstrap, "utf8"), /user change$/u);
@@ -351,7 +353,7 @@ test("MiniMax Code produces two standard stdio entries and starts both in its ow
   const result = await prepareMiniMaxCodeInstallation(options);
   assert.deepEqual(await prepareMiniMaxCodeInstallation(options), result);
   assert.equal(result.installedInMiniMaxCode, false);
-  assert.deepEqual(Object.keys(result.mcpServers), ["trelio", "trelio-remote-skills"]);
+  assert.deepEqual(Object.keys(result.mcpServers), ["fippo", "fippo-remote-skills"]);
   const env = { ...process.env, HOME: directory, USERPROFILE: directory, LOCALAPPDATA: path.join(directory, "local"),
     XDG_CACHE_HOME: path.join(directory, "cache"), CODEX_HOME: path.join(directory, "foreign-codex"),
     TRELIO_PLUGIN_VERSION: "3.3.2", TRELIO_HOST_RUNTIME_VERSION: "3.36.0" };
@@ -365,12 +367,12 @@ test("MiniMax Code produces two standard stdio entries and starts both in its ow
     });
     assert.equal(install.status, 0, install.stderr);
     const cliResult = JSON.parse(install.stdout);
-    assert.equal(cliResult.mcpServers.trelio.type, "stdio");
-    assert.equal(cliResult.mcpServers["trelio-remote-skills"].args[1], "local");
+    assert.equal(cliResult.mcpServers.fippo.type, "stdio");
+    assert.equal(cliResult.mcpServers["fippo-remote-skills"].args[1], "local");
   }
   const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
     params: { protocolVersion: "2025-03-26" } }) + "\n";
-  for (const [serverName, lane] of [["trelio", "remote"], ["trelio-remote-skills", "local"]]) {
+  for (const [serverName, lane] of [["fippo", "remote"], ["fippo-remote-skills", "local"]]) {
     const { type, command, args, enabled } = result.mcpServers[serverName];
     assert.equal(type, "stdio");
     assert.equal(enabled, true);
@@ -379,7 +381,7 @@ test("MiniMax Code produces two standard stdio entries and starts both in its ow
     const child = spawnSync(command, args, { env, input, encoding: "utf8", timeout: 20_000 });
     assert.equal(child.status, 0, child.stderr);
     const initialize = JSON.parse(child.stdout).result;
-    assert.equal(initialize.serverInfo.name, lane === "remote" ? "trelio-minimax-code" : serverName);
+    assert.equal(initialize.serverInfo.name, "Fippo");
     if (lane === "remote") assert.match(initialize.instructions, /clientKind=minimax-code/u);
   }
   for (const script of ["trelio-host-runtime-entry.mjs", "trelio-remote-mcp.mjs"]) {
@@ -1118,7 +1120,7 @@ test("MultiTool installer prepares an exact signed-loader launch without modifyi
   const first = await prepareMultiToolInstallation(options);
   const second = await prepareMultiToolInstallation(options);
   assert.equal(first.installedInMultiTool, false);
-  assert.equal(first.serverName, "trelio");
+  assert.equal(first.serverName, "fippo");
   assert.equal(first.configurationPath, configurationPath);
   assert.equal(await fs.readFile(configurationPath, "utf8"), existing);
   assert.notEqual(first.bundleDirectory, second.bundleDirectory);
@@ -1163,7 +1165,7 @@ test("signed MultiTool stdio startup checks its own namespace before exposing OA
   delete startupEnv.TRELIO_WORKSPACE_CLIENT_PROFILE;
   const started = spawnSync(node, args, { env: startupEnv, input, encoding: "utf8", timeout: 20_000 });
   assert.equal(started.status, 0, started.stderr);
-  assert.equal(JSON.parse(started.stdout).result.serverInfo.name, "trelio-multitool");
+  assert.equal(JSON.parse(started.stdout).result.serverInfo.name, "Fippo");
   const foreign = launch(["--multitool"], { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work" });
   assert.notEqual(foreign.status, 0);
   assert.match(foreign.stderr, /TRELIO_MULTITOOL_PROFILE_REQUIRED/u);

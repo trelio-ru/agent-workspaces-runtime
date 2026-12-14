@@ -84,7 +84,7 @@ if (process.env.TRELIO_TEST_LAYOUT_FAILURE === "1") {
   if (process.env.TRELIO_TEST_TRANSPORT_STYLE === "prefix") process.stderr.write("PRIVATE_CANARY warning before bridge failure\\n");
   process.stderr.write("Ошибка: " + JSON.stringify({
     code: "TRELIO_BRIDGE_TRANSPORT_FAILED",
-    message: "Trelio bridge transport failed before an HTTP response.",
+    message: "Fippo bridge transport failed before an HTTP response.",
     details: {
       phase: "bridge_compatibility",
       causeCode: "UND_ERR_CONNECT_TIMEOUT",
@@ -418,7 +418,7 @@ test("Workspace bridge forwards only sanitized transport diagnostics without rep
   const fixture = await createFixture(t);
   const outcome = await fixture.run({ transportFailure: true });
   assert.equal(outcome.error?.code, "TRELIO_BRIDGE_TRANSPORT_FAILED");
-  assert.equal(outcome.error.message, "Trelio bridge transport failed before an HTTP response.");
+  assert.equal(outcome.error.message, "Fippo bridge transport failed before an HTTP response.");
   assert.deepEqual(outcome.error.details, {
     operation: "skill_run",
     phase: "bridge_compatibility",

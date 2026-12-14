@@ -1,7 +1,7 @@
 import path from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { readCodexTranscript, parseCodexMcpOutput } from "./trelio-instruction-reuse.mjs";
-import { CODEX_RUNTIME_LOCAL_NAMESPACE, CODEX_RUNTIME_REMOTE_NAMESPACE } from "./trelio-codex-routing.mjs";
+import { CODEX_RUNTIME_LOCAL_NAMESPACE, CODEX_RUNTIME_REMOTE_NAMESPACE, FIPPO_RUNTIME_NAMESPACE } from "./trelio-codex-routing.mjs";
 import { MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -70,6 +70,7 @@ export const collectLocalContinuationArguments = ({ header, rows, hookInput, inp
   const remoteNamespace = useMcpNamespaces ? CODEX_RUNTIME_REMOTE_NAMESPACE : "mcp__trelio";
   const calls = new Map();
   let candidate = null;
+  let candidateNamespace;
   let duplicates = false;
   for (const row of rows) {
     // A continuation cannot borrow a call from another turn or a summary. It
@@ -86,18 +87,31 @@ export const collectLocalContinuationArguments = ({ header, rows, hookInput, inp
       try { args = JSON.parse(p.arguments); } catch { continue; }
       if (!record(args)) continue;
       if (p.call_id === hookInput.tool_use_id) {
-        const sameCall = localNamespaces.includes(p.namespace) && p.name === "continue_trelio_local_action"
-          && canonical(clean(args)) === canonical(clean(input));
+        // An old chat can contain multiple registrations. Require the exact
+        // source, provider receipt and local call to use one vocabulary.
+        const matched = candidateNamespace === FIPPO_RUNTIME_NAMESPACE
+          ? p.namespace === FIPPO_RUNTIME_NAMESPACE && p.name === "continue_fippo_local_action"
+          : localNamespaces.includes(p.namespace) && p.name === "continue_trelio_local_action";
+        const sameCall = matched && canonical(clean(args)) === canonical(clean(input));
         return sameCall && !duplicates ? candidate : null;
       }
-      if (p.namespace === remoteNamespace && p.name === input.parameters.nativeTool) {
-        calls.set(p.call_id, args);
+      if ((p.namespace === remoteNamespace || useMcpNamespaces && p.namespace === FIPPO_RUNTIME_NAMESPACE)
+          && p.name === input.parameters.nativeTool) {
+        calls.set(p.call_id, { args, namespace: p.namespace });
       }
     } else if (p.type === "function_call_output") {
-      const original = calls.get(p.call_id);
+      const source = calls.get(p.call_id);
+      const original = source?.args;
       calls.delete(p.call_id);
       if (!original || p.success === false) continue;
-      const result = parseCodexMcpOutput(p.output, row.metadata, true, true);
+      let result = parseCodexMcpOutput(p.output, row.metadata, true, true);
+      if (source.namespace === FIPPO_RUNTIME_NAMESPACE) {
+        const route = result?.providerSelection;
+        if (route?.server !== "fippo-remote-skills" || route.tool !== "continue_fippo_local_action") continue;
+        // Only the two display names are different. Seed and scope still
+        // pass through the same receipt validation as all other clients.
+        result = { ...result, providerSelection: { ...route, server: "trelio-remote-skills", tool: "continue_trelio_local_action" } };
+      }
       const selection = result?.providerSelection;
       const envelope = selection?.arguments;
       const age = now - Date.parse(row.timestamp);
@@ -116,6 +130,7 @@ export const collectLocalContinuationArguments = ({ header, rows, hookInput, inp
       if (!recovered) return null;
       if (candidate) duplicates = true;
       candidate = recovered;
+      candidateNamespace = source.namespace;
     }
   }
   return null;

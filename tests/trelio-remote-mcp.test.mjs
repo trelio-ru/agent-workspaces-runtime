@@ -124,8 +124,8 @@ test("ordinary MCP calls share one 60s budget and a timed-out stdio call does no
 
 test("local skill reads report the deadline without the unknown-write warning", async () => {
   for (const [nativeTool, expectedMessage] of [
-    ["list_agent_skills", /^Trelio не завершил чтение навыков за 60 секунд\.$/u],
-    ["get_agent_skill", /^Trelio не завершил чтение навыков за 60 секунд\.$/u],
+    ["list_agent_skills", /^Fippo не завершил чтение навыков за 60 секунд\.$/u],
+    ["get_agent_skill", /^Fippo не завершил чтение навыков за 60 секунд\.$/u],
     ["update_task_title", /Результат записи может быть неизвестен/u],
   ]) {
     let attempts = 0;
@@ -976,7 +976,7 @@ test("local MCP preserves the known company-context HTTP conflict without exposi
   assert.equal(response.result.isError, true);
   assert.deepEqual(JSON.parse(response.result.content[0].text), {
     code: "LOCAL_CONTEXT_GENERATION_CHANGED",
-    message: `Trelio API 409: ${message}`,
+    message: `Fippo API 409: ${message}`,
   });
   assert.doesNotMatch(JSON.stringify(response), /PRIVATE-BACKEND-PAYLOAD|PRIVATE-TASK-ID/u);
   assert.equal(calls, 1, "Serializing a conflict must not replay the original tool call.");
@@ -1018,7 +1018,7 @@ test("in-process bridge transport errors retain closed diagnostics without repla
     assert.equal(response.result.isError, true);
     assert.deepEqual(JSON.parse(response.result.content[0].text), {
       code: "TRELIO_BRIDGE_TRANSPORT_FAILED",
-      message: "Trelio bridge transport failed before an HTTP response.",
+      message: "Fippo bridge transport failed before an HTTP response.",
       details: { phase, causeCode: "ECONNRESET" },
     });
     assert.doesNotMatch(JSON.stringify(response), /PRIVATE-/u);
@@ -4291,7 +4291,7 @@ test("local MCP exposes bounded provider routes plus skill-management and execut
     const tool = response.result.tools.find(({ name }) => name === toolName);
     assert.equal(tool.inputSchema.properties.confirmed.const, true);
     assert.equal(tool.inputSchema.additionalProperties, false);
-    assert.match(tool.description, /exact Trelio settings URL/u);
+    assert.match(tool.description, /exact Fippo settings URL/u);
   }
   const findTool = (name) => response.result.tools.findIndex(tool => tool.name === name);
   const providerTools = response.result.tools.slice(findTool("continue_trelio_local_action"), findTool("get_task_proposal_app_state"));
@@ -4791,7 +4791,7 @@ test("Codex recovery keeps plugin toggle and full exit conditional on client evi
   assert.equal(fallback.method, "toggle_trelio_plugin");
   assert.equal(fallback.state, "requires_client_evidence");
   assert.equal(fallback.automatic, false);
-  assert.match(fallback.instructions, /сам плагин Trelio Agent Workspaces/u);
+  assert.match(fallback.instructions, /сам плагин Fippo Agent Workspaces/u);
   assert.match(fallback.instructions, /текущее MCP-подключение предоставляет включённый плагин/u);
   assert.equal(recovery.restartAlternative.method, "fully_quit_and_reopen_application");
   assert.equal(recovery.restartAlternative.state, "requires_client_evidence");
@@ -6023,7 +6023,7 @@ test("local proposal render localizes only form labels from its own paired hands
   for (const value of Object.values(labels)) assert.ok(JSON.stringify(formRequests[0]).includes(value), value);
   const old = await render({ elicitation: {} }, undefined, { intro: "incomplete" });
   assert.equal(old._meta.ui.resourceUri, "ui://trelio/task-proposals/v14.html");
-  assert.match(formRequests[1].message, /^Проверьте предложения Trelio/u);
+  assert.match(formRequests[1].message, /^Проверьте предложения Fippo/u);
   await render({ elicitation: { url: {} } }, "kl");
   await render(form, "fr", undefined, "action");
   assert.deepEqual(headerRequests, [true, false, true, false, false]);

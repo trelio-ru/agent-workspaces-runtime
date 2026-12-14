@@ -2248,9 +2248,10 @@ Exact legacy template bytes для распознавания при мигра�
   Для заявленных команд браузерных и API-навыков ввод передаётся через `parameters.skillInput`
   по тому же приватному каналу.
 - [Прямой MCP Codex](docs/agent-workspace-runtime.md#codex-standalone-mcp)
-  использует оригинальный signed loader и тот же профиль OAuth. Только
-  `trelio-runtime` виден модели. `trelio-runtime-local` обслуживает App из
-  истории под прежним именем. Инструкции выдаёт MCP. Переход по явному
+  использует оригинальный signed loader и тот же профиль OAuth. Чистая установка
+  регистрирует `fippo-runtime`. Прежний профиль оставляет `trelio-runtime` и
+  скрытый `trelio-runtime-local` для App из истории. Не дублируй каталог.
+  Сохраняй issuer и ресурс выданного разрешения. Инструкции выдаёт MCP. Переход по явному
   install сохраняет чужой config и не меняет hook trust/admission.
   При сбое старта используйте `diagnosticCommand` из установщика. Terminal doctor
   сверяет настройки того же профиля локально через signed loader. На Windows

@@ -341,16 +341,17 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       // Exercise the resolver that production supplies to OAuth discovery,
       // registration and exchange. Only the DNS answer and HTTP peer are fake.
       await checkNativeEndpoint(url, resolveEndpoint);
-      if (url === "https://fippo.to/.well-known/oauth-protected-resource/mcp") {
-        return { body: { resource: "https://fippo.to/mcp", authorization_servers: ["https://trelio.ru"] } };
+      if (url === "https://fippo.to/.well-known/oauth-protected-resource") {
+        return { body: { resource: "https://fippo.to/mcp", authorization_servers: ["https://fippo.to"] } };
       }
-      if (url.includes(".well-known")) return { body: { issuer: "https://trelio.ru",
-        authorization_endpoint: "https://trelio.ru/authorize", token_endpoint: "https://trelio.ru/token",
-        registration_endpoint: "https://trelio.ru/register", code_challenge_methods_supported: ["S256"],
+      if (url.startsWith("https://trelio.ru/")) return { body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"] } };
+      if (url.includes(".well-known")) return { body: { issuer: "https://fippo.to",
+        authorization_endpoint: "https://fippo.to/oauth/authorize", token_endpoint: "https://fippo.to/oauth/token",
+        registration_endpoint: "https://fippo.to/oauth/register", code_challenge_methods_supported: ["S256"],
         scopes_supported: ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"] } };
       if (url.endsWith("/register")) return { body: { client_id: "synthetic-native", token_endpoint_auth_method: "none",
         redirect_uris: JSON.parse(request.body).redirect_uris } };
-      assert.equal(url, "https://trelio.ru/token");
+      assert.equal(url, "https://fippo.to/oauth/token");
       exchanges++;
       const params = new URLSearchParams(request.body);
       assert.equal(params.get("resource"), "https://fippo.to/mcp");
@@ -380,7 +381,7 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       assert.equal(pending.status, "awaiting_authorization");
       assert.equal(pending.connected, false);
       assert.equal(pending.authorizationUrl, authorization.href);
-      assert.equal(authorization.origin, "https://trelio.ru");
+      assert.equal(authorization.origin, "https://fippo.to");
       assert.equal(authorization.searchParams.get("resource"), "https://fippo.to/mcp");
       assert.equal(pending.browser.nativeCode, 5);
       assert.ok(Date.parse(pending.expiresAt) > Date.now() + 590_000);

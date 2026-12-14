@@ -173,7 +173,7 @@ const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime, cod
     state: restartRequired ? "not_applicable" : "requires_client_evidence",
     automatic: false,
     ...(!restartRequired && {
-      instructions: "Предлагай выключить и снова включить сам плагин Trelio Agent Workspaces только после наблюдения из evidence.accepted и подтверждения, что текущее MCP-подключение предоставляет включённый плагин с доступным переключателем. Вернись в тот же чат. Не подменяй этот шаг правкой config, переустановкой плагина или изменением OAuth, pairing либо hook trust.",
+      instructions: "Предлагай выключить и снова включить сам плагин Fippo Agent Workspaces только после наблюдения из evidence.accepted и подтверждения, что текущее MCP-подключение предоставляет включённый плагин с доступным переключателем. Вернись в тот же чат. Не подменяй этот шаг правкой config, переустановкой плагина или изменением OAuth, pairing либо hook trust.",
     }),
   } }),
   restartAlternative: {
@@ -325,7 +325,7 @@ const buildRemovedLegacyMcpRestartAction = () => ({
   authority: "client_restart_required",
   removedServerName: "trelio-mcp",
   restartRequired: true,
-  nextStep: "Полностью перезапустите Codex/ChatGPT и повторите защищённое чтение Trelio в этом же чате.",
+  nextStep: "Полностью перезапустите Codex/ChatGPT и повторите защищённое чтение Fippo в этом же чате.",
 });
 
 const buildBlockedLegacyMcpRemovalAction = (migration) => ({
@@ -564,7 +564,7 @@ export const buildTrelioInstallationDiagnostic = ({
     warnings.push({
       code: "CODEX_TRELIO_HOOK_DISABLED_IN_USER_CONFIG",
       effect: "persisted_disable_candidate_effective_state_unknown",
-      nextStep: "В пользовательском config сохранено отключение hooks или Trelio PreToolUse. trusted_hash не включает hook. Проверь именно PreToolUse в Hooks текущего клиента; включение и trust выполняет пользователь. После изменения полностью перезапусти приложение и повтори одно защищённое чтение. Если настройка уже включена в текущем App Server, продолжи clientInspection.hookDispatch.",
+      nextStep: "В пользовательском config сохранено отключение hooks или Fippo PreToolUse. trusted_hash не включает hook. Проверь именно PreToolUse в Hooks текущего клиента; включение и trust выполняет пользователь. После изменения полностью перезапусти приложение и повтори одно защищённое чтение. Если настройка уже включена в текущем App Server, продолжи clientInspection.hookDispatch.",
     });
   }
   if (local.runtimeSessions?.status === "attention") {

@@ -891,19 +891,19 @@ export const chooseCodexConnectionFolder = async ({ signal, platform = process.p
   let executable, args;
   if (platform === "darwin") {
     executable = "/usr/bin/osascript";
-    args = ["-e", 'POSIX path of (choose folder with prompt "Выберите отдельную рабочую папку Trelio")'];
+    args = ["-e", 'POSIX path of (choose folder with prompt "Выберите отдельную рабочую папку Fippo")'];
   } else if (platform === "win32") {
     if (typeof environment.SystemRoot !== "string" || !path.win32.isAbsolute(environment.SystemRoot)) {
       throw wizardError("CODEX_CONNECTION_PICKER_UNAVAILABLE");
     }
     executable = path.win32.join(environment.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const script = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description="Выберите отдельную рабочую папку Trelio"; try { if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Write($d.SelectedPath)} } finally {$d.Dispose()}';
+    const script = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description="Выберите отдельную рабочую папку Fippo"; try { if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Write($d.SelectedPath)} } finally {$d.Dispose()}';
     args = ["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
   } else if (platform === "linux") {
     if (await filesystem.access("/usr/bin/zenity").then(() => true, () => false)) {
-      executable = "/usr/bin/zenity"; args = ["--file-selection", "--directory", "--title=Рабочая папка Trelio"];
+      executable = "/usr/bin/zenity"; args = ["--file-selection", "--directory", "--title=Рабочая папка Fippo"];
     } else if (await filesystem.access("/usr/bin/kdialog").then(() => true, () => false)) {
-      executable = "/usr/bin/kdialog"; args = ["--getexistingdirectory", ".", "--title", "Рабочая папка Trelio"];
+      executable = "/usr/bin/kdialog"; args = ["--getexistingdirectory", ".", "--title", "Рабочая папка Fippo"];
     } else throw wizardError("CODEX_CONNECTION_PICKER_UNAVAILABLE");
   } else throw wizardError("CODEX_CONNECTION_PICKER_UNAVAILABLE");
   try {
@@ -1138,7 +1138,7 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
 
 const wizardResult = (capabilityToken, capability, state, mount = false) => ({
   content: [{ type: "text", text: state.stage === "ready"
-    ? "Codex connection verified: the selected folder was registered in Trelio and read back."
+    ? "Codex connection verified: the selected folder was registered in Fippo and read back."
     : mount ? wizardPreparedText : "Codex folder setup is awaiting confirmation." }],
   structuredContent: { stage: state.stage, verified: state.stage === "ready",
     ...(mount && capability.presentation ? {
@@ -1194,7 +1194,7 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
   // A projectless Mac can start in a home folder without prompting for the
   // separate macOS Documents permission. Previously saved paths still win.
   const suggestedRoot = threadId && process.platform === "darwin"
-    ? path.join(os.homedir(), "Trelio") : path.join(os.homedir(), "Documents", "Trelio");
+    ? path.join(os.homedir(), "Fippo") : path.join(os.homedir(), "Documents", "Fippo");
   const state = { stage: "folder",
     folderPath: project?.folderPath ?? previous.folderPath ?? path.join(suggestedRoot, context.company.slug),
     displayName: previous.displayName ?? `Fippo · ${context.company.name}`.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, ""),
@@ -1574,26 +1574,26 @@ export const codexConnectionAppResource = () => ({
   uri: CODEX_CONNECTION_RESOURCE, mimeType: "text/html;profile=mcp-app",
   _meta: { ui: { prefersBorder: false, csp: { connectDomains: [], resourceDomains: [] } },
     "openai/widgetPrefersBorder": false, "openai/widgetCSP": { connect_domains: [], resource_domains: [] },
-    "openai/widgetDescription": "Мастер подключения Codex: рабочая папка и проверенная регистрация в Trelio." },
+    "openai/widgetDescription": "Мастер подключения Codex: рабочая папка и проверенная регистрация в Fippo." },
   text: String.raw`<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Подключение Codex</title>
 <style>
 :root{color-scheme:light dark;font:15px/1.5 Arial,sans-serif;color:var(--color-text-primary,light-dark(#20242b,#f1f3f6));background:var(--color-background-primary,light-dark(#fff,#181b20))}*{box-sizing:border-box}body{margin:0;padding:20px}main{max-width:640px;margin:auto}h1{font-size:22px;line-height:1.3;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}p{margin:0 0 16px}.muted{color:var(--color-text-secondary,light-dark(#555e6e,#b7c0cf));font-size:14px}.surface{border:1px solid var(--color-border-primary,light-dark(#dfe3e9,#3c4350));border-radius:12px;padding:18px;margin:16px 0}.row{display:flex;align-items:center;justify-content:space-between;gap:12px}.path{overflow-wrap:anywhere;font-family:ui-monospace,monospace;font-size:13px}.check{margin:8px 0}.check span{margin-right:8px}button,input,select{font:inherit}button{min-height:44px;padding:10px 16px;border:1px solid var(--color-border-primary,light-dark(#ccd2dc,#515b6e));border-radius:8px;cursor:pointer;color:inherit;background:transparent}button.primary{background:light-dark(#303d8f,#adbaff);color:light-dark(#fff,#10183c);border-color:transparent}button.text{border:0;text-decoration:underline;padding:8px}button:disabled{cursor:wait;opacity:.6}button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid light-dark(#6672cc,#aab8ff);outline-offset:3px}label{display:block;font-weight:600;margin:14px 0 6px}input[type=text],select{width:100%;min-height:44px;border:1px solid var(--color-border-primary,light-dark(#bbc4d3,#596579));border-radius:8px;padding:10px;background:inherit;color:inherit}label.choice{font-weight:400;display:flex;gap:8px;align-items:center;min-height:44px;margin:0}input[type=checkbox]{width:18px;height:18px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}#status{margin:12px 0;overflow-wrap:anywhere}#chrome-status:empty{margin:0}#status.error{color:light-dark(#a52429,#ffabb0)}[hidden]{display:none!important}summary{cursor:pointer;min-height:44px;display:flex;align-items:center;text-decoration:underline}@media(max-width:420px){body{padding:12px}.surface{padding:14px}.actions>*{width:100%}.row{align-items:flex-start}}
 </style></head><body><main aria-busy="false">
-<h1 id="title">Подключить Trelio к Codex</h1><p class="muted" id="company">Загрузка подключения…</p>
-<div id="setup" hidden><div class="check"><span aria-hidden="true">✓</span>Вход в Trelio подтверждён</div><div class="check"><span aria-hidden="true">✓</span>Разрешение Codex проверено</div>
+<h1 id="title">Подключить Fippo к Codex</h1><p class="muted" id="company">Загрузка подключения…</p>
+<div id="setup" hidden><div class="check"><span aria-hidden="true">✓</span>Вход в Fippo подтверждён</div><div class="check"><span aria-hidden="true">✓</span>Разрешение Codex проверено</div>
 <section class="surface" aria-labelledby="folder-heading"><div class="row"><h2 id="folder-heading">Рабочая папка</h2><button class="text" id="modify" type="button" aria-controls="settings" aria-expanded="false">Изменить</button></div>
-<div id="selected-folder"><p id="name"></p><p id="path" class="path"></p><p class="muted">Здесь будут файлы настройки и рабочие материалы Trelio</p></div>
-<div id="choose-target" hidden><p class="muted" id="choose-help">Выберите проект Codex или локальную папку для Trelio</p>
+<div id="selected-folder"><p id="name"></p><p id="path" class="path"></p><p class="muted">Здесь будут файлы настройки и рабочие материалы Fippo</p></div>
+<div id="choose-target" hidden><p class="muted" id="choose-help">Выберите проект Codex или локальную папку для Fippo</p>
 <div class="actions"><button id="project-list" type="button" aria-controls="project-picker">Выбрать проект</button><button id="choose-folder" type="button">Выбрать папку</button></div></div>
 <div id="project-picker" hidden><label for="projects">Проекты Codex</label><select id="projects"></select>
 <div class="actions"><button id="use-project" type="button">Выбрать</button></div></div>
 <form id="settings" hidden><label for="display-name">Название подключения</label><input id="display-name" type="text" maxlength="200" required aria-describedby="name-help"><p class="muted" id="name-help">Сохраняется на этом компьютере</p>
-<label for="folder-path">Локальная папка</label><input id="folder-path" type="text" maxlength="4096" required autocomplete="off" aria-describedby="path-help"><p class="muted" id="path-help">Отдельная постоянная папка для Trelio. Репозиторий с кодом не подойдёт</p>
+<label for="folder-path">Локальная папка</label><input id="folder-path" type="text" maxlength="4096" required autocomplete="off" aria-describedby="path-help"><p class="muted" id="path-help">Отдельная постоянная папка для Fippo. Репозиторий с кодом не подойдёт</p>
 <label class="choice"><input id="create" type="checkbox">Создать папку, если её ещё нет</label><div class="actions"><button id="pick" type="button">Выбрать существующую</button><button type="submit">Сохранить выбор</button></div></form></section>
-<p class="muted" id="connect-help">По кнопке «Подключить» сохраним в папке файлы AGENTS.md и CLAUDE.md и зарегистрируем путь в вашем аккаунте Trelio. Файлы настройки сохраняют существующий текст</p>
+<p class="muted" id="connect-help">По кнопке «Подключить» сохраним в папке файлы AGENTS.md и CLAUDE.md и зарегистрируем путь в вашем аккаунте Fippo. Файлы настройки сохраняют существующий текст</p>
 <div id="chrome-choice" hidden><label class="choice"><input id="recover-chrome-with-setup" type="checkbox" aria-describedby="chrome-help">Плагин для Chrome недоступен. Восстановить @Chrome</label><p class="muted" id="chrome-help">Chrome скачает расширение с сервера Google и попросит включить его</p></div>
 <div class="actions"><button id="connect" class="primary" type="button">Подключить</button></div></div>
-<section class="surface" id="done" hidden><h2>Codex подключён</h2><p>Папка зарегистрирована в Trelio и проверена</p><p class="path" id="done-path"></p><p id="browser-help">Свяжите браузер с Codex, чтобы открывать новые чаты из задач Trelio.</p><div class="actions" id="browser-actions"><button class="primary" id="confirm-browser" type="button">Привязать к браузеру</button></div>
+<section class="surface" id="done" hidden><h2>Codex подключён</h2><p>Папка зарегистрирована в Fippo и проверена</p><p class="path" id="done-path"></p><p id="browser-help">Свяжите браузер с Codex, чтобы открывать новые чаты из задач Fippo.</p><div class="actions" id="browser-actions"><button class="primary" id="confirm-browser" type="button">Привязать к браузеру</button></div>
 <div id="chrome-recovery" hidden><div class="actions"><button class="text" id="recover-chrome" type="button">Плагин для Chrome недоступен?</button></div><p class="muted" id="chrome-status" role="status" aria-live="polite"></p></div></section>
 <p id="status" role="status" aria-live="polite"></p>
 </main><script>
@@ -1696,8 +1696,8 @@ function render(result) {
   var browserConfirmed = meta.browserConfirmed === true;
   $('browser-actions').hidden = browserConfirmed;
   $('browser-help').textContent = browserConfirmed
-    ? 'Привязка подтверждена. Из задачи Trelio можно открыть новый чат в Codex.'
-    : 'Свяжите браузер с Codex, чтобы открывать новые чаты из задач Trelio.';
+    ? 'Привязка подтверждена. Из задачи Fippo можно открыть новый чат в Codex.'
+    : 'Свяжите браузер с Codex, чтобы открывать новые чаты из задач Fippo.';
   if (meta.errorCode) {
     var messages = {
       DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED:'Привязка не завершена. Откройте страницу привязки снова',
@@ -1707,8 +1707,8 @@ function render(result) {
       CODEX_CONNECTION_PROJECT_LIST_UNAVAILABLE:'Список проектов недоступен. Откройте нужную папку в Codex и запустите мастер из её проекта',
       CODEX_CONNECTION_PROJECT_OPEN_UNAVAILABLE:'Откройте выбранную папку в Codex, подтвердите доверие и повторите проверку здесь',
       CODEX_CONNECTION_SELECTION_REQUIRED:'Выберите проект или папку',
-      CODEX_CONNECTION_REGISTRATION_UNCONFIRMED:'Trelio пока не подтвердил регистрацию. Проверьте соединение и повторите проверку',
-      CODEX_CONNECTION_READBACK_FAILED:'Не удалось подтвердить путь в Trelio. Повторите проверку',
+      CODEX_CONNECTION_REGISTRATION_UNCONFIRMED:'Fippo пока не подтвердил регистрацию. Проверьте соединение и повторите проверку',
+      CODEX_CONNECTION_READBACK_FAILED:'Не удалось подтвердить путь в Fippo. Повторите проверку',
       CODEX_CONNECTION_FOLDER_UNSAFE:'Папка содержит символическую ссылку. Выберите обычную локальную папку'
     };
     notice((meta.gitBlockerMessage || messages[meta.errorCode] || 'Настройка не завершена. Проверьте папку, повторите проверку или передайте код ошибки агенту') + ' (' + meta.errorCode + ')', true);
@@ -1789,7 +1789,7 @@ async function action(kind, settings) {
   setBusy(true);
   if (kind !== 'chrome') notice(kind === 'connect' && (state.selection === 'folder' || settings?.selection === 'folder')
     ? 'Если Codex спросит о доверии, подтвердите его и вернитесь к этому чату.'
-    : kind === 'connect' ? 'Проверяем папку, сохраняем настройки и подтверждаем регистрацию в Trelio…'
+    : kind === 'connect' ? 'Проверяем папку, сохраняем настройки и подтверждаем регистрацию в Fippo…'
     : kind === 'confirm_browser' ? 'Проверяем привязку в браузере…' : 'Проверяем подключение…', false);
   try {
     if (kind === 'chrome') return await recoverChrome(requestCap);
@@ -1875,7 +1875,7 @@ window.addEventListener('message', function(event) {
 rpc('ui/initialize', {appInfo:{name:'trelio-codex-connection', version:'1.0.0'},
   appCapabilities:{tools:{}}, protocolVersion:'2026-01-26'}).then(function() {
   window.parent.postMessage({jsonrpc:'2.0', method:'ui/notifications/initialized'}, '*'); resize();
-}).catch(function() { notice('Этот клиент не открыл MCP App. Используйте ручную настройку в Trelio', true) });
+}).catch(function() { notice('Этот клиент не открыл MCP App. Используйте ручную настройку в Fippo', true) });
 })();
 </script></body></html>`,
 });
