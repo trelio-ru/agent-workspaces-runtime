@@ -1805,6 +1805,13 @@ test('assistant Workspace preflight binds own protected pass and server Run befo
   common.runWorkspaceCommand=async()=>{throw new native.TrelioApiError(409,'untrusted response prose',null,'TRELIO_RUNTIME_HOOK_REQUIRED',{reason:'expired'});};
   await assert.rejects(executeAssistantWorkspacePlan(plan,{withProfile,loadCommon:async()=>common}),
     error=>error.code==='TRELIO_RUNTIME_HOOK_REQUIRED' && error.reason==='expired');
+  common.runWorkspaceCommand=async()=>{throw Object.assign(new Error('private folder'),{code:'EACCES'});};
+  await assert.rejects(executeAssistantWorkspacePlan(plan,{withProfile,loadCommon:async()=>common}),
+    {code:'TRELIO_WORKSPACE_PERMISSION_DENIED'});
+  common.runWorkspaceCommand=async()=>{throw Object.assign(new Error('private folder'),{
+    workspaceOpenFailure:'TRELIO_WORKSPACE_CHECKOUT_FAILED'});};
+  await assert.rejects(executeAssistantWorkspacePlan(plan,{withProfile,loadCommon:async()=>common}),
+    {code:'TRELIO_WORKSPACE_CHECKOUT_FAILED'});
   const filesBeforeDenied=files;
   allowed=false;
   await assert.rejects(executeAssistantWorkspacePlan(plan,{withProfile,loadCommon:async()=>common}));

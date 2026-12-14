@@ -1089,7 +1089,14 @@ for(const component of ['Desktop','plugin'])test(`a failed ${component} update s
   assert.deepEqual(await executeAssistantRuntimeRequest({operation:'call',name:'get_task',arguments:{}},options),response);
   assert.equal((await executeAssistantRuntimeRequest({operation:'health_check'},options)).code,'runtime_update_failed');
   assert.deepEqual(f.reports.map(value=>value.code),Array(3).fill('runtime_update_failed'));
+  // A concurrent delivery incident replaces the displayed update error.
+  // Its business receipt still cannot establish that the installer recovered.
+  f.state={...f.state,code:'dispatch_review_required',latchedCodes:['dispatch_review_required']};
+  await options.context(reportAssistantDispatchRecovery);
+  assert.equal(f.reports.length,3,'no premature ready notification');
   repaired=true;
+  await options.context(reportAssistantDispatchRecovery);
+  assert.equal(f.reports.at(-1).clearedReason,'dispatch_review_required');
   assert.equal((await executeAssistantRuntimeRequest({operation:'health_check'},options)).code,'ready');
 });
 

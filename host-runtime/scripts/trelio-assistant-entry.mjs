@@ -2631,7 +2631,7 @@ export const createAssistantRuntimeHost = async ({ context=productionContext, de
       // Only the coordinator's committed business/native completion boundary
       // may clear dispatch review. A metadata check, READY provision, model
       // catalogue or an empty queue is never evidence of repaired work.
-      onBusinessConfirmed:()=>invoke(live=>reportAssistantDispatchRecovery(live)),
+      onBusinessConfirmed:()=>invoke((live,host)=>reportAssistantDispatchRecovery(live,host)),
       ...(dependencies.now?{now:dependencies.now}:{}),...(dependencies.notify?{notify:dependencies.notify}:{}),
     });
     return {identity:stableIdentity,coordinator,
@@ -3178,11 +3178,22 @@ export const reportAssistantMaintenanceFailure = async (error, client = null) =>
   return client?report(client):productionContext(report);
 };
 
+// A successful task can follow a failed installer on the previous host.
+// Both recovery paths must read the same installed state before they can
+// announce readiness. A standalone Codex has no plugin to service.
+const verifyAssistantInstalledUpdates=async host=>{
+  const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
+  const update=isCodexAssistantStandaloneShell()?null:await host.readPluginUpdate?.();
+  if(update?.failedVersion||update?.stage==='failed')fail('ASSISTANT_PLUGIN_UPDATE_FAILED');
+  const codex=await host.readCodexUpdate?.();
+  if(codex?.failedVersion||codex&&codex.phase!=='ready')fail('ASSISTANT_CODEX_UPDATE_FAILED');
+};
+
 /** Called only after the SAME coordinator has committed its exact native +
  * business receipt and released the protected pass. No status read calls this
  * function. Preserve a newer unrelated incident; CAS/network failures cannot
  * roll back the committed work or replay the native/provider action. */
-export const reportAssistantDispatchRecovery = async client => {
+export const reportAssistantDispatchRecovery = async (client,host) => {
   try {
     // Only this committed business/native boundary clears either obligation.
     // Re-read between independent CAS reports; an auth/hook/other dispatch
@@ -3191,6 +3202,7 @@ export const reportAssistantDispatchRecovery = async client => {
       const current=await client.readHealth();
       if(!['dispatch_review_required','codex_capacity_wait'].includes(current.code))return;
       if(current.code!==reason&&!current.latchedCodes?.includes(reason))continue;
+      if(host)await verifyAssistantInstalledUpdates(host);
       await client.reportHealth({expectedRevision:current.revision,clientRequestId:randomUUID(),
         code:'ready',clearedReason:reason});
     }
@@ -3476,11 +3488,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       let catalog=null;
       const state=await maintainAssistantHost({client,versions:versions(),update:async()=>{},
         probe:async signal=>{
-          const {isCodexAssistantStandaloneShell}=await import('./trelio-workspace.mjs');
-          const update=isCodexAssistantStandaloneShell()?null:await host.readPluginUpdate?.();
-          if(update?.failedVersion||update?.stage==='failed')fail('ASSISTANT_PLUGIN_UPDATE_FAILED');
-          const codex=await host.readCodexUpdate?.();
-          if(codex?.failedVersion||codex&&!['ready'].includes(codex.phase))fail('ASSISTANT_CODEX_UPDATE_FAILED');
+          await verifyAssistantInstalledUpdates(host);
           const proxy=await proxyFor();if(!proxy)fail('ASSISTANT_HOST_NOT_CONFIGURED');
           catalog=assistantWorkerToolCatalogue(await proxy.listTools(signal));
         },
@@ -5085,7 +5093,7 @@ export const executeAssistantWorkspacePlan = async (raw,{withProfile=withProduct
       // authoritative; this translation grants no task/status permission.
       return {...plan.localAction,parameters};
     })();
-    let nativeReason,nativeHealthCause,nativeCommandPolicyCause,nativeBrowserPreflight,taskSkillRead,taskSkillArtifact,taskDraftCheckpoint;
+    let nativeReason,nativeHealthCause,nativeCommandPolicyCause,openFailure,nativeBrowserPreflight,taskSkillRead,taskSkillArtifact,taskDraftCheckpoint;
     try {
       const managedBrowserFill=action.operation==='secret_browser_fill'&&action.parameters.observation!==undefined;
       const dispatched=managedBrowserFill?{...action,parameters:{grantId:action.parameters.grantId}}:assistantSkillActionWithoutGuidePart(action);
@@ -5200,6 +5208,7 @@ export const executeAssistantWorkspacePlan = async (raw,{withProfile=withProduct
           return {stdout,stderr:''};
         }
         catch(error) {
+          if(opening)openFailure=error?.workspaceOpenFailure;
           if(skill && browserProfileFailure(error)){
             // The common executor has already failed the provider invocation.
             // Send only the existing visual refusal through the validated
@@ -5246,7 +5255,12 @@ export const executeAssistantWorkspacePlan = async (raw,{withProfile=withProduct
       if(materialization?.aborted && (error===materialization.reason || error?.cause===materialization.reason))
         fail(materializationFailure);
       if(nativeBrowserPreflight)throw nativeBrowserPreflight;
-      const diagnostic=error?.details?.http?.failureCode;
+      // The common bridge already classifies local errors. HTTP is only
+      // one possible cause. Keep its explicit refusal first, then use the
+      // bridge's own closed local category, never command output or prose.
+      const local=opening?error?.diagnosticCode:undefined;
+      const diagnostic=error?.details?.http?.failureCode ?? (openFailure&&
+        ['TRELIO_WORKSPACE_ACTION_FAILED','TRELIO_WORKSPACE_CHILD_PROCESS_FAILED'].includes(local)?openFailure:local);
       if(error?.code==='TRELIO_WORKSPACE_ACTION_FAILED' && typeof diagnostic==='string')error.code=diagnostic;
       if(nativeHealthCause)error.code=nativeHealthCause;
       if(nativeCommandPolicyCause)error.code=nativeCommandPolicyCause;

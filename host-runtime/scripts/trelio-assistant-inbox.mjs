@@ -707,6 +707,32 @@ export const ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR=`${deliveryWithoutCo
 const deliveryWithoutReleasedWriter=`NOT EXISTS (
   SELECT 1 FROM assistant_retired_task_writers w WHERE w.delivery_id=d.delivery_id AND w.released=1)`;
 
+// The scheduler and its read-only view use one definition of a wake. A
+// released writer frees the device but keeps its original events until the
+// operation is settled. Older read-only journals may predate those receipts.
+// The writer always has the current tables, even before its first retirement.
+const unresolvedRetirement=`d.state<>'complete' AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR}`;
+const withoutRetiredEvent = version => version < 32 ? '1' : `NOT EXISTS (
+  SELECT 1 FROM assistant_inbox_delivery_events de
+  JOIN assistant_inbox_deliveries d ON d.delivery_id=de.delivery_id
+  JOIN assistant_retired_task_writers w ON w.delivery_id=d.delivery_id
+  WHERE de.event_key=e.event_key AND d.state<>'complete'
+    ${version>=39 ? `AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR}`
+      :version>=36 ? `AND ${deliveryWithoutCompletedSuccessor}` : ''})`;
+const eventWithoutRetiredDelivery=withoutRetiredEvent(41);
+const dispatchEvents = (version=41) => `FROM assistant_inbox_events e
+  JOIN assistant_inbox_sources es ON es.source_key=e.source_key
+  JOIN assistant_inbox_sources s ON s.source_key=coalesce(e.dispatch_source_key,e.source_key)
+  JOIN assistant_inbox_tasks t ON t.source_key=s.source_key AND t.task_id=e.task_id
+  WHERE e.processed=0 AND e.dispatched=0 AND (e.wake=1 OR e.dispatch_source_key IS NOT NULL AND e.provider_wake=1)
+  AND es.state='active' AND s.state='active' AND t.state='accepted'
+  AND ${withoutRetiredEvent(version)}`;
+
+// A confirmed reply remains available for exact read-back. Only outstanding
+// replies participate in scheduling, irrespective of how long the host ran.
+const outstandingReplies=`FROM assistant_owner_intakes WHERE prepared_reply_json IS NOT NULL
+  AND json_type(prepared_reply_json,'$.confirmed') IS NOT 'true'`;
+
 export const readAssistantInboxDispatchSummary = ({ database: db, identity, companies }) => {
   if (!db || typeof db.prepare !== 'function' || !Array.isArray(companies) || companies.length > 256) inputError();
   const scopes=companies.map(company=>scopeOf({origin:identity.origin,assistantId:identity.assistantId,
@@ -735,11 +761,8 @@ export const readAssistantInboxDispatchSummary = ({ database: db, identity, comp
       const source=get('SELECT scope_json FROM assistant_inbox_sources WHERE source_key=? AND state=\'active\'',scope.key);
       if(!source)continue;
       if(source.scope_json!==JSON.stringify(scope))fail('ASSISTANT_INBOX_CONFLICT');
-      // Only native task-bound accepted work can be called queued. Unknown or
-      // unrouted external references and future timers invent no task demand.
-      result.pendingEvents+=get(`SELECT count(*) AS n FROM assistant_inbox_events e
-        JOIN assistant_inbox_tasks t ON t.source_key=e.source_key AND t.task_id=e.task_id
-        WHERE e.source_key=? AND e.processed=0 AND t.state='accepted'`,scope.key).n;
+      result.pendingEvents+=get(`SELECT count(*) AS n ${dispatchEvents(versions[0].version)}
+        AND s.source_key=?`,scope.key).n;
       const accepted=db.prepare('SELECT task_id FROM assistant_inbox_tasks WHERE source_key=? AND state=\'accepted\' LIMIT 10001').all(scope.key);
       if(accepted.length>10_000)fail('ASSISTANT_INBOX_FULL');
       result.acceptedTasks+=accepted.length;
@@ -773,7 +796,7 @@ export const readAssistantInboxDispatchSummary = ({ database: db, identity, comp
     result.uncertainDeliveries=get(`SELECT count(*) AS n FROM assistant_inbox_deliveries d
       WHERE (state IN ('started','uncertain') OR state='leased' AND native_started=1)${currentOnly}`).n+uncertainIntakes;
     if(versions[0].version>=27){
-      const prepared=db.prepare('SELECT prepared_reply_json FROM assistant_owner_intakes WHERE prepared_reply_json IS NOT NULL LIMIT 10001').all();
+      const prepared=db.prepare(`SELECT prepared_reply_json ${outstandingReplies} LIMIT 10001`).all();
       if(prepared.length>10_000)fail('ASSISTANT_INBOX_FULL');
       result.uncertainDeliveries+=prepared.filter(row=>!preparedReply(JSON.parse(row.prepared_reply_json)).confirmed).length;
     }
@@ -872,6 +895,9 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         event_key TEXT NOT NULL REFERENCES assistant_inbox_events(event_key),
         PRIMARY KEY(delivery_id,event_key)
       );
+      -- The primary key starts with delivery_id. Dispatch looks up each
+      -- pending event in the opposite direction across retained history.
+      CREATE INDEX IF NOT EXISTS assistant_inbox_delivery_by_event ON assistant_inbox_delivery_events(event_key,delivery_id);
       CREATE TABLE IF NOT EXISTS assistant_inbox_streams (
         source_key TEXT NOT NULL REFERENCES assistant_inbox_sources(source_key), stream_id TEXT NOT NULL,
         signal_revision TEXT NOT NULL, signal_generation INTEGER NOT NULL DEFAULT 1,
@@ -1215,12 +1241,12 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       }
     }
   };
-  // Keep parent attempts and their extra structural batch refs under the
-  // SAME durable inbox bound, including explicit generation/redirect recovery.
-  // Overflow never evicts originals, advances a cursor or releases a fence.
+  // Backpressure applies to outstanding work. Completed deliveries and
+  // settled batch references are immutable history and consume no queue slot.
   const assertIntakeRoom=(count,newIntake=true)=>{
-    if(get('SELECT count(*) AS n FROM assistant_source_intake_events').n+count>MAX_EVENTS
-      ||newIntake&&get('SELECT count(*) AS n FROM assistant_owner_intakes').n>=MAX_EVENTS)fail('ASSISTANT_INBOX_FULL');
+    if(get(`SELECT count(*) AS n FROM assistant_source_intake_events b
+      JOIN assistant_owner_intakes i ON i.id=b.intake_id WHERE i.settled=0`).n+count>MAX_EVENTS
+      ||newIntake&&get('SELECT count(*) AS n FROM assistant_owner_intakes WHERE settled=0').n>=MAX_EVENTS)fail('ASSISTANT_INBOX_FULL');
   };
   const commitEvents = (scope,page) => {
     let added=0;
@@ -1245,8 +1271,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         continue;
       }
       const pending=get('SELECT count(*) AS total FROM assistant_inbox_events WHERE processed=0').total;
-      const total=get('SELECT count(*) AS total FROM assistant_inbox_events').total;
-      if(pending>=MAX_PENDING || total>=MAX_EVENTS)fail('ASSISTANT_INBOX_FULL');
+      if(pending>=MAX_PENDING)fail('ASSISTANT_INBOX_FULL');
       run('INSERT INTO assistant_inbox_events(event_key,source_key,event_id,event_revision,original_task_id,task_id,wake,owner_question_id,conversation_key,provider_wake,automatic_ack) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
         key,scope.key,event.id,event.revision,event.taskId,event.taskId,Number(event.wake),event.ownerQuestionId,event.conversationKey,Number(event.providerWake),Number(event.automaticAck));
       if(event.ownerIdentityId!==null){
@@ -1306,10 +1331,6 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
     if(readRetiredWriter(row)||readWriterRetirementAttempt(row))fail('ASSISTANT_INBOX_STALE_DELIVERY');
     return row;
   };
-  // A confirmed NEW answer delivery has its own business receipt. The old
-  // schedule remains visibly interrupted, without blocking later work after
-  // its exact successor has acknowledged the real event.
-  const unresolvedRetirement=`d.state<>'complete' AND ${ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR}`;
   // The due time advances in the same transaction that completes a scheduled
   // successor. That settles dispatch of the prior slot without settling its
   // unknown effects. A mention-driven early review does not consume a slot.
@@ -1326,12 +1347,6 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
   const isTaskWriterRetired = taskId => Boolean(get(`SELECT 1 FROM assistant_retired_task_writers w
     JOIN assistant_inbox_deliveries d ON d.delivery_id=w.delivery_id
     WHERE d.task_id=? AND ${retirementBlocksOrdinaryWork} LIMIT 1`,taskId));
-  // Starting work on a new slot never reattaches the unresolved old events.
-  const eventWithoutRetiredDelivery=`NOT EXISTS (
-    SELECT 1 FROM assistant_inbox_delivery_events de
-    JOIN assistant_inbox_deliveries d ON d.delivery_id=de.delivery_id
-    JOIN assistant_retired_task_writers w ON w.delivery_id=d.delivery_id
-    WHERE de.event_key=e.event_key AND ${unresolvedRetirement})`;
   const deferredAnswer="n.state='not_accepted' AND n.native_started=0 AND n.external_receipt='host:retired-answer-not-admitted'";
   const answerEvent=(row,questionId)=>all(`SELECT e.* FROM assistant_inbox_events e
     JOIN assistant_inbox_sources s ON s.source_key=e.source_key
@@ -2231,7 +2246,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       run('UPDATE assistant_owner_intakes SET prepared_reply_json=? WHERE id=?',JSON.stringify({...old,confirmed:true}),id);
     });},
     hasPendingPreparedOwnerReply(){
-      const rows=all('SELECT id FROM assistant_owner_intakes WHERE prepared_reply_json IS NOT NULL LIMIT 10001');
+      const rows=all(`SELECT id ${outstandingReplies} LIMIT 10001`);
       if(rows.length>10_000)fail('ASSISTANT_INBOX_FULL');
       return rows.some(row=>!this.preparedOwnerReply(row.id).confirmed);
     },
@@ -2553,15 +2568,10 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         // A released writer no longer owns ordinary work on this task.
         // An older server still requires a restricted calendar successor.
         // In both cases each original event stays with its original attempt.
-        return get(`SELECT t.source_key,e.task_id,t.revision,s.scope_json,s.revision AS source_revision FROM assistant_inbox_events e
-          JOIN assistant_inbox_sources es ON es.source_key=e.source_key
-          JOIN assistant_inbox_sources s ON s.source_key=coalesce(e.dispatch_source_key,e.source_key)
-          JOIN assistant_inbox_tasks t ON t.source_key=s.source_key AND t.task_id=e.task_id
-          WHERE e.processed=0 AND e.dispatched=0 AND (e.wake=1 OR e.dispatch_source_key IS NOT NULL AND e.provider_wake=1)
-          AND es.state='active' AND s.state='active' AND t.state='accepted'
+        return get(`SELECT t.source_key,e.task_id,t.revision,s.scope_json,s.revision AS source_revision ${dispatchEvents()}
           ${independentTaskPasses?'':`AND NOT EXISTS (SELECT 1 FROM assistant_retired_task_writers w JOIN assistant_inbox_deliveries d
             ON d.delivery_id=w.delivery_id WHERE d.task_id=t.task_id AND ${retirementBlocksOrdinaryWork})`}
-          AND ${eventWithoutRetiredDelivery}${exclusion} ORDER BY e.rowid LIMIT 1`,...excluded);
+          ${exclusion} ORDER BY e.rowid LIMIT 1`,...excluded);
       });
       if (!candidate) return null;
       const scope = JSON.parse(candidate.scope_json);
@@ -2579,7 +2589,6 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           ORDER BY CASE WHEN e.dispatched=0 AND (e.wake=1 OR e.dispatch_source_key IS NOT NULL AND e.provider_wake=1)
             THEN 0 ELSE 1 END,e.rowid LIMIT 100`,scope.key,task.task_id);
         if (!events.length && !scheduled) return null;
-        if (get('SELECT count(*) AS total FROM assistant_inbox_deliveries').total >= MAX_EVENTS) fail('ASSISTANT_INBOX_FULL');
         const id = randomUUID();
         const kind = provisionTask ? 'provision' : 'task';
         run("INSERT INTO assistant_inbox_deliveries(delivery_id,source_key,task_id,task_revision,state,expires_at,scheduled,kind) VALUES (?,?,?,?,'leased',?,?,?)", id, scope.key, task.task_id, task.revision, time() + LEASE_MS, Number(Boolean(scheduledTask)), kind);
@@ -3250,7 +3259,6 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           ?this.reconciliationMentionCandidates(id).find(event=>event.notificationId===ownerWake.notificationId)
           :this.reconciliationWake(id);
         if(!isDeepStrictEqual(wake??null,ownerWake))return null;
-        if(get('SELECT count(*) AS total FROM assistant_inbox_deliveries').total>=MAX_EVENTS)fail('ASSISTANT_INBOX_FULL');
         if(deferred){
           run("UPDATE assistant_inbox_deliveries SET state='started',external_receipt=NULL,expires_at=? WHERE delivery_id=?",
             time()+LEASE_MS,last.delivery_id);
@@ -3346,7 +3354,6 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
           run("UPDATE assistant_inbox_deliveries SET state='started',external_receipt=NULL,expires_at=? WHERE delivery_id=?",time()+LEASE_MS,existing.delivery_id);
           return {...this.readDelivery(existing.delivery_id),events:deliveryEvents(existing.delivery_id)};
         }
-        if(get('SELECT count(*) AS total FROM assistant_inbox_deliveries').total>=MAX_EVENTS)fail('ASSISTANT_INBOX_FULL');
         const event=answerEvent(row,candidate.questionId)[0],next=randomUUID();
         // This is an intent to begin a NEW ordinary event pass. A disconnect
         // from here is reconciled under next, never by restarting id.

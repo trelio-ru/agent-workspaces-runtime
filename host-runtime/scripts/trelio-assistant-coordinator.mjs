@@ -4,7 +4,7 @@ import { createAssistantInbox, readAssistantInboxDispatchSummary, assistantDeliv
   assistantOwnerReadOnlyRecovery, assistantOwnerReplyCapacityOpen, validateAssistantRetainedHandoff,
   assistantWorkspaceCheckpointLocator, validateAssistantIntermediateDraft, isAssistantLocalDraftFinalization,
   assistantRetiredOutcomeCompletion, validateAssistantTaskWriterRetirement, ASSISTANT_DELIVERY_WITHOUT_COMPLETED_SUCCESSOR } from './trelio-assistant-inbox.mjs';
-import { createAssistantScheduler } from './trelio-assistant-scheduler.mjs';
+import { createAssistantScheduler, claimNextAssistantTask } from './trelio-assistant-scheduler.mjs';
 import { assistantExecutionConfiguration, assistantWorkStateContext } from './trelio-assistant-codex.mjs';
 import { validateAssistantPassOutcome, sameAssistantSourceRegistration as sameRegistration, assistantMaxChatUrl, ASSISTANT_SOURCE_MONITOR_ERROR_CODES } from './trelio-assistant-transport.mjs';
 import { matchesAssistantRetiredPass, validateAssistantActivePass } from './trelio-assistant-hook.mjs';
@@ -3478,44 +3478,14 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       // Readiness includes the dedicated assistant MCP/plugin admission. A
       // working executable or human OAuth alone cannot enable business work.
       if(await native.ready(identity,signal)!==true) fail('ASSISTANT_COORDINATOR_SETUP_REQUIRED');
-      // Use the heartbeat from the existing discovery. Pre-upgrade servers
-      // still require a restricted successor for a released task writer.
-      const independent = independentTaskPasses;
-      const claim = async input => {
-        const before=blockedCompanies.size;
-        try { return await inbox.claimDelivery({...input,independentTaskPasses:independent,
-          excludeCompanyIds:[...blockedCompanies],authorize:value=>authorize(value,signal)}); }
-        catch(error) {
-          // A policy-blocked first candidate must not starve another company.
-          // No delivery was allocated, events acknowledged or schedule changed.
-          if(error.code==='ASSISTANT_INBOX_ACCESS_DENIED' && blockedCompanies.size>before) return undefined;
-          throw error;
-        }
-      };
-      for(const {scope,state} of inbox.listSources()) {
-        if(scope.provider!=='trelio'||state!=='active'||blockedCompanies.has(scope.companyId)
-          ||deferredProvisionCompanies.has(scope.companyId)) continue;
-        for(const task of inbox.listTasks(scope).filter(task=>task.state==='accepted' && !findSchedule(scope,task.taskId))) {
-          const job=await claim({provisionTask:{scope,taskId:task.taskId}});
-          if(job) return perform(job,signal);
-          if(blockedCompanies.has(scope.companyId)) break;
-        }
-      }
-      for(let attempt=0;attempt<=256;attempt++) {
-        const job=await claim({});
-        if(job) return perform(job,signal);
-        if(job===null) break;
-      }
-      for(let attempt=0;attempt<=256;attempt++) {
-        const due=schedule.nextDue([...blockedCompanies],independent?[]:inbox.tasksAwaitingRetiredSlot());
-        if(!due) break;
-        const job=await claim({scheduledTask:{scope:due.source,taskId:due.taskId}});
-        if(job) return perform(job,signal);
-        if(job===null) break;
-      }
+      // A claim is the only hand-off to the executor. Its cause selects the
+      // schedule semantics, never a different set of tools for the task.
+      const job=await claimNextAssistantTask({inbox,schedule,findSchedule,blockedCompanies,
+        deferredProvisionCompanies,independentTaskPasses,authorize:value=>authorize(value,signal)});
+      if(job)return perform(job,signal);
       // Holds from already-started recovery remain in reconcile() above. New
       // work on a released binding needs no historical restricted model turn.
-      const legacyRecovery = independent ? null
+      const legacyRecovery = independentTaskPasses ? null
         : await takeRetiredAnswer(signal)??await settleEmptyReconciliation(signal)??await resolveRetiredAcceptedTask(signal)
           ??await reconcileRetiredTask(signal)??await inspectRetiredTask(signal);
       return legacyRecovery

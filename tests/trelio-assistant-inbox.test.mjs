@@ -840,6 +840,48 @@ const routedFixture=(t,provider='telegram')=>{
   return {...f,canonical,external,taskId,route,pending,mapping};
 };
 
+test('one dispatch selection counts routed wakes and leaves interrupted originals with their writer',async t=>{
+  const {database,inbox,canonical,external,taskId,route,mapping,advance}=routedFixture(t);
+  createAssistantScheduler({database});
+  const pending=()=>readAssistantInboxDispatchSummary({database,
+    identity:{origin:canonical.origin,assistantId:canonical.assistantId,deviceId:canonical.bindingId},
+    companies:[{companyId:canonical.companyId,memberId:canonical.accountId}]}).pendingEvents;
+  page(inbox,canonical,[event(taskId,false)]);
+  assert.equal(pending(),0,'neither an unrouted message nor context is a wake');
+  inbox.routeExternalEvents(external,mapping);
+  assert.equal(pending(),1,'the provider routes through the canonical task');
+  const claim=()=>inbox.claimDelivery({authorize:authorized,independentTaskPasses:true});
+  const job=await claim();
+  inbox.startDelivery(job.deliveryId);
+  advance(60*60_000);
+  const pass={assistantId:canonical.assistantId,deviceId:canonical.bindingId,companyId:canonical.companyId,taskId,
+    bindingId:route.bindingId,bindingRevision:route.bindingRevision,deliveryId:job.deliveryId,passId:randomUUID(),threadId:randomUUID()};
+  const retirement={...pass,schemaVersion:1,state:'retired',receiptId:randomUUID(),leaseRevision:0};
+  inbox.recordRetiredTaskWriter(pass,retirement);
+  inbox.releaseRetiredTaskWriter(job.deliveryId,retirement);
+  assert.equal(pending(),0);
+  assert.equal(await claim(),null);
+  const fresh=event(taskId);
+  page(inbox,canonical,[fresh],'second');
+  assert.equal(pending(),1);
+  assert.deepEqual((await claim()).events.map(row=>row.event_id),[fresh.id]);
+});
+
+test('confirmed history never exhausts future event or timer delivery capacity',async t=>{
+  const {database,inbox}=memory(t),source=scope(),taskId=randomUUID();
+  inbox.register(source);accept(inbox,source,taskId);
+  const {source_key:key}=database.prepare('SELECT source_key FROM assistant_inbox_sources').get();
+  database.prepare(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<50000)
+    INSERT INTO assistant_inbox_events(event_key,source_key,event_id,event_revision,wake,processed,acked)
+    SELECT 'old-'||n,?,'old-'||n,'1',0,1,1 FROM seq`).run(key);
+  database.prepare(`INSERT INTO assistant_inbox_deliveries(delivery_id,source_key,task_id,task_revision,state,expires_at,scheduled,kind)
+    SELECT event_key,source_key,?,1,'complete',1,1,'task' FROM assistant_inbox_events`).run(taskId);
+  page(inbox,source,[event(taskId)]);
+  const next=await inbox.claimDelivery({authorize:authorized,scheduledTask:{scope:source,taskId}});
+  assert.equal(next.events.length,1);
+  assert.equal(database.prepare("SELECT count(*) n FROM assistant_inbox_deliveries WHERE state='complete'").get().n,50000);
+});
+
 test('email exact original bytes survive read/processing/restart; one UID ACK cannot cover another in its thread',async t=>{
   const {createAssistantSourceReadObserver}=await import('../host-runtime/scripts/trelio-assistant-transport.mjs');
   const f=routedFixture(t,'email');f.inbox.routeExternalEvents(f.external,f.mapping);

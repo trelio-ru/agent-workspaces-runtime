@@ -39,8 +39,13 @@ and arbitrary provider payloads are forbidden. A cursor must be a non-authorizin
 provider checkpoint, never an access token or raw encoded message. The provider
 owns this classification, live access and encryption routing.
 
-The store bounds one page to 100 events, pending events to 10,000, retained events
-and delivery records to 50,000 each, sources to 256 and task bindings to 10,000.
+The store bounds one page to 100 events, pending events to 10,000, sources to
+256 and task bindings to 10,000. The 50,000 intake and reference budgets count
+unsettled parents and their original references. Completed deliveries, processed
+events and confirmed replies remain in history without consuming queue capacity.
+The status reader and the dispatcher select the same undispatched wakes through
+the active source and its canonical task route. Context, original events held
+by retired writers and future timers do not contribute to pendingEvents.
 Overflow returns `ASSISTANT_INBOX_FULL` before cursor advancement. An upper host
 must surface that blocked condition; this version does not silently prune dedup
 history or promise unlimited retention. Domain error codes contain no input
@@ -509,8 +514,8 @@ pending signal generation and completed generation. The additive schema v4
 retains all existing source/task state, leases, unknown deliveries and ACKs.
 No new database, credential store, provider or account namespace is created.
 
-One shared page-acceptance routine enforces the original dedup/snapshot/50,000
-event and 10,000 pending bounds for both account and child pages. The global
+One shared page-acceptance routine enforces the same deduplication, snapshot
+and 10,000 pending bounds for both account and child pages. The global
 10,000-stream bound fails before account advancement; stream IDs/revisions,
 native cursors (including the ORIGINAL account checkpoint before a new hint),
 counters and timestamps are the only new persisted fields.

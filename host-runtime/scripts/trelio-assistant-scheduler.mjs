@@ -155,6 +155,16 @@ export const createAssistantScheduler = ({ database: db, now = Date.now }) => {
     nextRunAt: row.state === 'active' ? row.next_run_at : null, lastCompletedAt: row.last_completed_at,
     lastCycleAt: row.last_cycle_at,
     ...(row.daily_local_time !== null ? {dailyLocalTime:clockOf(row.daily_local_time,row.cadence)} : {}) } : null;
+  // The host bounds the schedule to 10,000 rows. Snapshot the ordered
+  // candidates before awaiting admission so no SQLite cursor spans an RPC.
+  const dueTasks=(excludeCompanyIds=[],excludeTaskIds=[])=>{
+    if(!Array.isArray(excludeCompanyIds)||excludeCompanyIds.length>256
+      ||!Array.isArray(excludeTaskIds)||excludeTaskIds.length>10_000)invalid();
+    const companies=new Set(excludeCompanyIds.map(id)),tasks=new Set(excludeTaskIds.map(id));
+    return all(`SELECT * FROM assistant_schedule_tasks WHERE state='active' AND next_run_at<=?
+      ORDER BY next_run_at,task_key`,timestamp(now())).map(output)
+      .filter(task=>!companies.has(task.companyId)&&!tasks.has(task.taskId));
+  };
   return {
     register({ scope, source, threadId, cadence, timeZone }) {
       const { key, scope: exact } = keyOf(scope); threadId = id(threadId); cadenceOf(cadence); formatter(timeZone);
@@ -198,17 +208,9 @@ export const createAssistantScheduler = ({ database: db, now = Date.now }) => {
         return output(rowOf(exact));
       });
     },
-    nextDue(excludeCompanyIds = [], excludeTaskIds = []) {
-      if (!Array.isArray(excludeCompanyIds) || excludeCompanyIds.length > 256
-        || !Array.isArray(excludeTaskIds) || excludeTaskIds.length > 10_000) invalid();
-      const companies = [...new Set(excludeCompanyIds.map(id))], tasks = [...new Set(excludeTaskIds.map(id))];
-      // Keep the original due time. Excluding an uncertain task allocates
-      // nothing and never changes its cadence or last successful completion.
-      const exclusion = (column, values) => values.length ? ` AND json_extract(scope_json,'$.${column}') NOT IN
-        (SELECT value FROM json_each(?))` : '';
-      return output(get(`SELECT * FROM assistant_schedule_tasks WHERE state='active' AND next_run_at<=?
-        ${exclusion('companyId',companies)}${exclusion('taskId',tasks)} ORDER BY next_run_at,task_key LIMIT 1`,
-      timestamp(now()),...[companies,tasks].filter(values=>values.length).map(values=>JSON.stringify(values))));
+    dueTasks,
+    nextDue(excludeCompanyIds,excludeTaskIds) {
+      return dueTasks(excludeCompanyIds,excludeTaskIds)[0]??null;
     },
     setState(scope, { state, expectedRevision }) {
       if (!['active','paused','done','revoked'].includes(state) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) invalid();
@@ -280,3 +282,51 @@ export const createAssistantScheduler = ({ database: db, now = Date.now }) => {
     },
   };
 };
+
+/** One ordinary dispatch decision per tick. The scheduler has no memory of
+ * past attempts of its own. The inbox leases a job under live task authority,
+ * and the caller hands it to the same executor regardless of the wake source.
+ * Policy decisions last only until the next tick. */
+export async function claimNextAssistantTask({inbox,schedule,findSchedule,blockedCompanies,
+  deferredProvisionCompanies,independentTaskPasses,authorize}) {
+  // A chat must exist before its first ordinary task message can be sent.
+  // A deferred account affects provisioning only, never its existing chats.
+  function* candidates() {
+    for(const {scope,state} of inbox.listSources()) {
+      if(scope.provider!=='trelio'||state!=='active'||deferredProvisionCompanies.has(scope.companyId)
+        ||blockedCompanies.has(scope.companyId))continue;
+      for(const {taskId,state} of inbox.listTasks(scope)) {
+        if(blockedCompanies.has(scope.companyId))break;
+        if(state==='accepted'&&!findSchedule(scope,taskId))yield {provisionTask:{scope,taskId}};
+      }
+    }
+    // A wake is independent of the timer. Re-select only when admission
+    // removed a company. No model or provider call has started at that point.
+    while(true) {
+      const before=blockedCompanies.size;
+      yield {};
+      if(blockedCompanies.size===before)break;
+    }
+    // A stale timer (for example a paused source) must not starve the next
+    // task. Skip it for this selection only, without advancing its clock.
+    const held=independentTaskPasses?[]:inbox.tasksAwaitingRetiredSlot();
+    for(const due of schedule.dueTasks([...blockedCompanies],held)) {
+      if(!blockedCompanies.has(due.companyId))
+        yield {scheduledTask:{scope:due.source,taskId:due.taskId}};
+    }
+  }
+
+  for(const candidate of candidates()) {
+    const before=blockedCompanies.size;
+    try {
+      const job=await inbox.claimDelivery({...candidate,independentTaskPasses,
+        excludeCompanyIds:[...blockedCompanies],authorize});
+      if(job)return job;
+    } catch(error) {
+      // Only a new policy exclusion removes a candidate. Other errors still
+      // belong to the original caller, including a real task ACL refusal.
+      if(error.code!=='ASSISTANT_INBOX_ACCESS_DENIED'||blockedCompanies.size===before)throw error;
+    }
+  }
+  return null;
+}

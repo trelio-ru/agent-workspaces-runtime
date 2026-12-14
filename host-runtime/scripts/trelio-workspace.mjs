@@ -16012,6 +16012,10 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
   let ownsRootDirectory = !rootDirectoryExists;
   const temporaryDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-workspace-"));
 
+  // The worker returns no stderr to a managed client. Keep the failing
+  // operation on the original exception so a Git checkout, context write or
+  // registry failure is distinguishable after the temporary tree is gone.
+  let openFailure = "TRELIO_WORKSPACE_BUNDLE_FAILED";
   try {
     const baseBundlePath = path.join(temporaryDirectory, "base.bundle");
     const pathname = `/api/agent-workspaces/runs/${runId}/${companyEncryption ? "encrypted-bundle" : "bundle"}`;
@@ -16043,6 +16047,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       const baseResponse = await request(workspaceOrigin, token, pathname, { signal: localMaterializationSignal });
       await writeResponseToFile(baseResponse, baseBundlePath);
     }
+    openFailure = "TRELIO_WORKSPACE_CHECKOUT_FAILED";
     await materializeBundle({
       bundlePath: baseBundlePath,
       directory: workspaceDirectory,
@@ -16050,6 +16055,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       branch: "trelio-candidate",
       signal: localMaterializationSignal,
     });
+    openFailure = "TRELIO_WORKSPACE_FILES_FAILED";
     await materializeRuntimeControlFiles(workspaceDirectory);
     const workspaceFiles = await materializeWorkspaceObjects({
       origin: workspaceOrigin,
@@ -16063,6 +16069,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
 
     await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
     const contextHeads = agentRun.contextHeadsJson || {};
+    openFailure = "TRELIO_WORKSPACE_CONTEXT_FAILED";
     const contexts = await materializeRunContexts({
       origin: workspaceOrigin,
       token,
@@ -16119,13 +16126,17 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     // A long local history restore is not authority. Native independently
     // checks the exact own Run/pass and current lease before local publication.
     await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
+    openFailure = "TRELIO_WORKSPACE_LEASE_FAILED";
     await assertAssistantMaterializationCurrent?.(agentRun);
+    openFailure = "TRELIO_WORKSPACE_METADATA_FAILED";
     await writeRunMetadata(metadataPath, metadata);
     await writeWorkspaceFilesInventory(metadataPath, metadata);
+    openFailure = "TRELIO_WORKSPACE_REGISTRY_FAILED";
     await registerOpenedRoot();
     await synchronizeRunCodexTitle({ metadata, workspaceOrigin, token, companyEncryption });
     process.stdout.write(`${workspaceDirectory}\n`);
   } catch (error) {
+    if (error instanceof Error && Object.isExtensible(error)) error.workspaceOpenFailure = openFailure;
     // Не оставляем полуматериализованный Run: следующий open должен либо найти
     // полностью готовый metadata, либо начать в чистом каталоге. Для нового
     // root удаляется exact каталог; в legacy-container удаляются только три

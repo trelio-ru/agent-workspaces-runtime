@@ -2767,6 +2767,12 @@ after the browser closes. Keep browser operations and assertions single-run.
   projection. Test actual daily completion, health boundary, read-only SQLite
   reopen and the next scheduled cycle; unknown schema and retained uncertainty
   stay closed. Status never migrates schedules or clears health by itself.
+  Keep ordinary selection in claimNextAssistantTask. Use the same wake query
+  for read-only status and claims. A paused source cannot starve the next timer.
+  Test a fresh wake after 50,000 completed records. Retain original receipts.
+  For new Workspace checkouts keep the common error category or failing step
+  through the worker, without paths or command output. Dispatch recovery and
+  maintenance consult the same update journals before announcing readiness.
   Dispatch and its diagnostics share the journal's committed writer-release
   predicate. A retired attempt remains in history, including unknown effects.
   Only a later confirmed business outcome can clear the device incident.

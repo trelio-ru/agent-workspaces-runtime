@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { nextAssistantRun, createAssistantScheduler } from '../host-runtime/scripts/trelio-assistant-scheduler.mjs';
+import { nextAssistantRun, createAssistantScheduler, claimNextAssistantTask } from '../host-runtime/scripts/trelio-assistant-scheduler.mjs';
 import { createAssistantInbox,readAssistantInboxDispatchSummary } from '../host-runtime/scripts/trelio-assistant-inbox.mjs';
 const at = text => Date.parse(text);
 const next = (cadence, anchor, after, timeZone='Europe/Moscow') => new Date(nextAssistantRun({ cadence,
@@ -206,4 +206,26 @@ test('forward SQLite migration preserves v1 cursors and task state', t => {
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('assistant_owner_intakes','assistant_source_intake_events')").get().count, 2);
   assert.ok(db.prepare('PRAGMA table_info(assistant_owner_intakes)').all().some(row => row.name === 'kind'));
   assert.ok(db.prepare('PRAGMA table_info(assistant_owner_intakes)').all().some(row => row.name === 'reply_abandon_receipt_id'));
+});
+
+test('a paused first source cannot monopolize due work or move either clock',async t=>{
+  const database=new DatabaseSync(':memory:');t.after(()=>database.close());
+  let clock=at('2026-12-14T05:00:00Z');
+  const now=()=>clock, schedule=createAssistantScheduler({database,now}), inbox=createAssistantInbox({database,now});
+  const identity={origin:'https://example.test',assistantId:randomUUID()},deviceId=randomUUID();
+  const register=()=>{
+    const companyId=randomUUID(),taskId=randomUUID(),scope={...identity,companyId,taskId};
+    const source={...identity,companyId,provider:'trelio',accountId:randomUUID(),bindingId:deviceId};
+    inbox.register(source);
+    inbox.applyTaskState(source,{taskId,state:'accepted',expectedRevision:0});
+    return schedule.register({scope,source,threadId:randomUUID(),cadence:'hourly',timeZone:'Europe/Moscow'});
+  };
+  const old=register();clock+=1000;
+  const live=register();clock+=3600000;
+  inbox.setSourceState(old.source,{state:'paused',expectedRevision:0});
+  const claim=()=>claimNextAssistantTask({inbox,schedule,findSchedule:(source,taskId)=>
+    schedule.get({...identity,companyId:source.companyId,taskId}),blockedCompanies:new Set(),
+    deferredProvisionCompanies:new Set(),independentTaskPasses:true,authorize:async()=>true});
+  assert.equal((await claim()).taskId,live.taskId);
+  assert.deepEqual(schedule.dueTasks(),[old,live]);
 });

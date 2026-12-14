@@ -443,6 +443,20 @@ lost committed/noncommitted cancellations and exactly one reply.
 
 ## Cycles
 
+The ordinary dispatcher uses a single inbox claim for each selected job.
+It first provisions missing task chats, then selects routed wakes, then walks
+the due tasks in clock order. It reads the ordered timers once per selection.
+A paused source leaves its timer untouched and the next eligible task can run.
+New company policy exclusions apply to the rest of that selection. After the
+claim, the same native executor runs the task in its permanent chat. The
+scheduler has no provider commands, model prompt or independent completion flag.
+Old-server reconciliation remains separate from ordinary dispatch.
+
+The common Workspace opener keeps the failing materialization step on the
+original error. For new checkouts an assistant receives the local category or
+the failed step if only a generic failure was available. Only the closed code
+crosses the worker pipe. A failed open cannot advance the task clock.
+
 Cadences: 30 minutes; 1, 3, 6, 12 hours; daily, weekly, fortnightly, monthly.
 Short cycles use elapsed time. Day/week/month retain the original local wall time;
 month-end clamps per occurrence without drifting Jan31 -> Feb28 -> Mar28. DST
@@ -3238,7 +3252,10 @@ reason. This classification never clears the failed candidate, repeats installat
 approves hooks, or reports business recovery; a compatible old worker may continue.
 Successful tool discovery and calls refresh contact while retaining a reported
 update failure. The signed maintenance health check reads both update journals
-and checks live compatibility before reporting recovery.
+and checks live compatibility before reporting recovery. A concurrent dispatch
+incident can replace the displayed update error. Before clearing dispatch or
+capacity after a business receipt, the installed worker consults the same
+journals. An unfinished or failed installer defers that recovery report.
 
 The health API remains independent of business minimum/model policy but retains
 live device/owner/lifecycle/expiry. It returns shared plugin/runtime minimums;
