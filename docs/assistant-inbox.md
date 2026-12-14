@@ -183,8 +183,11 @@ from retirement.
 
 The host checks the exact fixed device route for retirement eligibility, then
 holds the tool-free native chat writer through the server request. The server
-must reconfirm the current assignment, expired pass and lease revision. The
-host records one request UUID before HTTP. If the result is lost, only exact
+must reconfirm the current assignment, pass and lease revision. A returned
+live lease requires the exact completed or failed turn under that writer and
+server support. Otherwise normal expiry recovery applies. The local heartbeat
+deadline detects lost workers and imposes no extra delay after a verified stop.
+The host records one request UUID before HTTP. If the result is lost, only exact
 receipt read-back is allowed for that UUID. A further eligible response never
 permits another retirement request.
 

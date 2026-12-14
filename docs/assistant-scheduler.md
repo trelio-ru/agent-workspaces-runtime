@@ -96,6 +96,12 @@ its local signer, the normal queue can select the same task's next delivery.
 After reading the original business receipt, the dispatcher can retire an
 expired ordinary writer under the existing exclusive native claim without
 classifying its past tool history. A reserved continuation keeps its own path.
+When the server advertises `canReleaseStoppedWriter` on a leased task, the
+dispatcher may instead return that lease once the native turn has completed
+or failed and there is no remaining recovery step. The exclusive writer
+verifies the same delivery marker, turn ID, terminal state and empty queue
+before `action=release`. A missing reply or an interrupted observation alone
+still requires expiry. An older server uses the existing expiry path.
 Scheduled work and a new wake use the original chat, current task binding and
 ordinary tools. The stopped delivery keeps its original events, receipts and
 unconfirmed effects. A scheduled outcome advances its clock through the normal
@@ -304,13 +310,13 @@ old starts or adding another pass/chat. Twenty remains the attempt limit for
 one actual prerequisite fingerprint: the native trusted hook definition hashes
 and the exact immutable signed worker version selected by the existing loader.
 After a started continuation stops without a business receipt, the host can
-retire its expired writer and admit another task. It binds the latest persisted
+return its writer as described above and admit another task. It binds the latest persisted
 resume and start to their exact turn ID, marker and status under exclusive native
 ownership, with an empty queue and the current server retirement receipt. The same
 check applies when a completed continuation has spent this prerequisite's budget.
 An ordinary continuation with a recorded prerequisite fingerprint that
-completes without a business receipt uses the same retirement as soon as its
-current lease expires. It does not renew solely to repeat the outcome check.
+completes without a business receipt uses the same retirement. It does not
+renew solely to repeat the outcome check.
 Historical unkeyed hook attempts and specialized recovery with a positive
 draft, accepted-file or native receipt witness keep their existing paths.
 The pending task outcome and every old start remain in the journal.

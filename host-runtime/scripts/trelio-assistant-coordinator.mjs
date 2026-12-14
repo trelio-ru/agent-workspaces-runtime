@@ -2184,19 +2184,26 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       ||typeof client.retireTaskWriter!=='function'||typeof passHost.releaseRetiredTaskPass!=='function')return false;
     const live=await client.readTaskPass({companyId:saved.companyId,taskId:saved.taskId,passId:saved.passId},signal);
     lease();signal.throwIfAborted();
-    if(live?.state!=='review_required'||live.workMode!=='task'||!(Date.parse(live.leaseExpiresAt)<=now())
-      ||['passId','bindingId','bindingRevision','deliveryId','threadId'].some(key=>live[key]!==saved[key]))return false;
+    // A native completed/failed turn can return its own slot before renewal
+    // expires. An interrupted history item can also describe a live GUI turn.
+    // It still follows normal expiry recovery, never voluntary release.
+    const releaseStopped=live?.state==='leased'&&live.canReleaseStoppedWriter===true
+      &&(result?.state==='completed'||result?.state==='failed');
+    if(!releaseStopped&&!(live?.state==='review_required'&&Date.parse(live.leaseExpiresAt)<=now()))return false;
+    if(live.workMode!=='task'||['passId','bindingId','bindingRevision','deliveryId','threadId']
+      .some(key=>live[key]!==saved[key]))return false;
     if(!sameReconciliationScope(saved,live))return false;
     // A reserved or partially resumed marker may still start. Only retire a
     // continuation after its persisted native start and an exact observation
     // of that distinct turn. The writer repeats the observation on its own RPC.
     if(continued&&(!continued.started||!continued.resumeAttempted||!continued.resumed
       ||continued.passId!==saved.passId||!uuid.test(continued.reviewId??'')
-      ||live.leaseRevision<=continued.expectedLeaseRevision||!uuid.test(result?.turnId??'')
-      ||result.turnId===continued.terminalTurnId||!['uncertain','failed','completed'].includes(result.state)
+      ||live.leaseRevision<=continued.expectedLeaseRevision||result?.turnId===continued.terminalTurnId))return false;
+    if((continued||releaseStopped)&&(!uuid.test(result?.turnId??'')
+      ||!['uncertain','failed','completed'].includes(result.state)
       ||result.state==='completed'&&result.receipt!==`codex:${threadId}:${result.turnId}`
       ||result.state==='failed'&&result.receipt!==`codex-failed:${threadId}:${result.turnId}`))return false;
-    const stoppedContinuation=continued?{deliveryId:continued.reviewId,turnId:result.turnId,
+    const stoppedContinuation=continued||releaseStopped?{deliveryId:continued?.reviewId??job.deliveryId,turnId:result.turnId,
       status:result.state==='uncertain'?'interrupted':result.state}:null;
     const scope={...saved,leaseRevision:live.leaseRevision,clientRequestId:randomUUID()};
     const cwd=await workspaceForTask(scopeFor(job.scope,job.taskId));
@@ -2206,7 +2213,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       // Hold the exclusive native writer through the server CAS. If either
       // the process or HTTP is lost after this point, reopen by exact read.
       inbox.startTaskWriterRetirement(job.deliveryId,scope);
-      return client.retireTaskWriter(scope,writerSignal);
+      return client.retireTaskWriter(releaseStopped?{...scope,releaseStopped}:scope,writerSignal);
     },{signal,...(stoppedContinuation?{stoppedContinuation}:{})});
     lease();signal.throwIfAborted();
     return finishWriterRetirement(job,saved,response,signal);
@@ -2794,7 +2801,7 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
           // The ordinary continuation already had its chance to recover
           // this outcome. Starting it again without a new witness just
           // renews the device-wide lease. Match the last turn under the
-          // exclusive native writer and retire only after server expiry.
+          // exclusive native writer and return its lease when supported.
           // Old unkeyed hook attempts keep their existing repair path. The
           // original task, events and unknown effects stay unsettled.
           return !await retireInterruptedWriter(job,saved,threadId,signal,continued,result);
@@ -2984,8 +2991,8 @@ export const createAssistantCoordinator = ({ database, client, native, workspace
       return continueCapacityProvision(job,result,signal,marker);
     // There is no recoverable step left in this original invocation. Whether
     // Codex recorded a terminal error or lost the turn cannot establish any
-    // business effect. The exclusive writer, expired lease and server CAS can
-    // release the computer in either case, retaining the original task fence.
+    // business effect. Return a verified failed turn or recover the expired
+    // writer, preserving the original operation receipts in either case.
     if ((result.state === 'uncertain' || result.state === 'failed')
       && await retireInterruptedWriter(job,saved,threadId,signal,continued,result)) return false;
     if(result.state==='failed') emit('ASSISTANT_COORDINATOR_DELIVERY_REVIEW_REQUIRED');

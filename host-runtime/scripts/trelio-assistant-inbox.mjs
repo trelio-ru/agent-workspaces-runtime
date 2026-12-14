@@ -2985,7 +2985,10 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
       return transaction(()=>{
         recoverExpired();
         const row=mutableDelivery(id);
-        if(row.kind!=='task'||row.state!=='uncertain'||row.native_started!==1||row.expires_at>time())
+        // The native writer has been acquired exclusively. The local
+        // heartbeat deadline only detects a lost worker; it is not another
+        // wait after that worker has positively surrendered the turn.
+        if(row.kind!=='task'||row.state!=='uncertain'||row.native_started!==1)
           fail('ASSISTANT_INBOX_STALE_DELIVERY');
         run('INSERT INTO assistant_task_writer_retirement_attempts VALUES (?,?,?,?)',row.delivery_id,passId,clientRequestId,leaseRevision);
         run('UPDATE assistant_inbox_meta SET version=32 WHERE version=31');
@@ -3035,7 +3038,7 @@ export function createAssistantInbox({ database: db, now = Date.now, onDeliveryC
         }
         const task=get('SELECT authority_binding_id,authority_revision FROM assistant_inbox_tasks WHERE source_key=? AND task_id=?',row.source_key,row.task_id);
         const scope=JSON.parse(get('SELECT scope_json FROM assistant_inbox_sources WHERE source_key=?',row.source_key).scope_json);
-        if(row.expires_at>time()||receipt.taskId!==row.task_id||scope.provider!=='trelio'
+        if((!attempt&&row.expires_at>time())||receipt.taskId!==row.task_id||scope.provider!=='trelio'
           ||task?.authority_binding_id!==receipt.bindingId||task?.authority_revision!==receipt.bindingRevision
           ||row.native_thread_id!==null&&row.native_thread_id!==receipt.threadId||get('SELECT 1 FROM assistant_retired_task_writers WHERE released=0 AND delivery_id<>? LIMIT 1',row.delivery_id))
           fail('ASSISTANT_INBOX_STALE_DELIVERY');

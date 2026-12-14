@@ -320,7 +320,10 @@ publication tooling также остаются вне этого публичн
   poll, claim,
   migration, ACK or active-process inference from retained uncertain markers.
   An ordinary completed continuation without a business receipt retires its
-  own expired writer using the same exact native marker and server CAS.
+  own writer using the same exact native marker and server CAS. A completed
+  or failed turn can return its live lease when the server offers
+  'canReleaseStoppedWriter'. A missing or interrupted turn retains expiry
+  recovery. Neither path settles business effects.
   It does not start another generic continuation. Keep the task's unknown
   effects, native events and old starts intact while unrelated tasks proceed.
   SAME journal v11 retains only closed original delivery code/stage, atomically

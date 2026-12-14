@@ -3359,7 +3359,7 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
     async readTaskPass(input,signal) {
       const value=await call('passRead',{companyId:id(input.companyId),taskId:id(input.taskId),passId:id(input.passId)},signal);
       if(value.passId!==input.passId || !['leased','closed','review_required'].includes(value.state)) fail('ASSISTANT_TRANSPORT_INVALID_RESPONSE');
-      return {...retiredAnswerLink(value),passId:id(value.passId),bindingId:id(value.bindingId),bindingRevision:revision(value.bindingRevision),
+      return {...(value.canReleaseStoppedWriter===true?{canReleaseStoppedWriter:true}:{}),...retiredAnswerLink(value),passId:id(value.passId),bindingId:id(value.bindingId),bindingRevision:revision(value.bindingRevision),
         deliveryId:id(value.deliveryId),threadId:id(value.threadId),leaseRevision:revision(value.leaseRevision),
         leaseExpiresAt:isoTimestamp(value.leaseExpiresAt),state:value.state,execution:passExecution(value),...workMode(value.workMode),...reconcileField(value)};
     },
@@ -3372,7 +3372,7 @@ export const createAssistantDeviceClient = ({ origin, assistantId, deviceId, sto
       return taskWriterRetirement(input,'read',signal);
     },
     async retireTaskWriter(input,signal){
-      return taskWriterRetirement(input,'retire',signal);
+      return taskWriterRetirement(input,input.releaseStopped===true?'release':'retire',signal);
     },
     async settleCarriedAnswer(retirement,previousReceiptId,review,observe,signal){
       const old=validateAssistantTaskWriterRetirement(retirement);

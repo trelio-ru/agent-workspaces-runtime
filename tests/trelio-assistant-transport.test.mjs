@@ -1503,7 +1503,7 @@ test('task-pass and observed-runtime transport retain exact bindings and project
   const client=createAssistantDeviceClient({origin,assistantId,deviceId,store,http:async(operation,input)=>{
     operations.push(operation);
     if(['passBegin','passRead','passRenew'].includes(operation))return {passId,bindingId,bindingRevision:3,deliveryId,threadId,
-      state:operation==='passRenew'&&expiredRenewal?'review_required':'leased',
+      canReleaseStoppedWriter:true,state:operation==='passRenew'&&expiredRenewal?'review_required':'leased',
       leaseRevision:operation==='passRenew'?input.expectedLeaseRevision+1:0,
       leaseExpiresAt:operation==='passRenew'?(expiredRenewal?expiredAt:renewedExpiry):firstExpiry,
       execution:{modelId:'gpt-6.1-sol',effortLevel:'high',revision:1},secret:'PRIVATE'};
@@ -1515,7 +1515,8 @@ test('task-pass and observed-runtime transport retain exact bindings and project
   const begin=await client.beginTaskPass({companyId,taskId,bindingId,bindingRevision:3,deliveryId,threadId});
   assert.equal(begin.passId,passId);assert.ok(!JSON.stringify(begin).includes('PRIVATE'));
   assert.deepEqual(begin.execution,{modelId:'gpt-6.1-sol',effortLevel:'high',revision:1});
-  const locator={companyId,taskId,passId};assert.equal((await client.readTaskPass(locator)).threadId,threadId);
+  const locator={companyId,taskId,passId};const live=await client.readTaskPass(locator);
+  assert.equal(live.threadId,threadId);assert.equal(live.canReleaseStoppedWriter,true);
   const renewed=await client.renewTaskPass({...locator,expectedLeaseRevision:0,clientRequestId:randomUUID()});
   assert.deepEqual(renewed,{...begin,leaseRevision:1,leaseExpiresAt:renewedExpiry});
   expiredRenewal=true;
@@ -1706,6 +1707,8 @@ test('writer retirement uses one fixed device route and checks the exact origina
   assert.deepEqual(await client.readTaskWriterRetirement(input),{state:'eligible'});
   value=confirmed;
   assert.deepEqual(await client.readTaskWriterRetirement(input),{state:'retired',receipt});
+  action='release';
+  assert.deepEqual(await client.retireTaskWriter({...input,releaseStopped:true}),{state:'retired',receipt});
   action='retire';
   assert.deepEqual(await client.retireTaskWriter(input),{state:'retired',receipt});
   for(const altered of [eligible,{...confirmed,clientRequestId:randomUUID()},
@@ -1721,7 +1724,7 @@ test('writer retirement uses one fixed device route and checks the exact origina
   await assert.rejects(client.readTaskWriterRetirement(input),error=>error.status===403);
   action='retire';status=404;
   await assert.rejects(client.retireTaskWriter(input),error=>error.status===404);
-  assert.equal(calls,11,'the transport never retries an attempted write or switches routes');
+  assert.equal(calls,12,'the transport never retries an attempted write or switches routes');
 });
 
 test('carried answer uses writer retirement with exact coordinates, including on read-back',async()=>{

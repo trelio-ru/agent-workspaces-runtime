@@ -1290,8 +1290,8 @@ test(`retired accepted task can settle only its existing scheduled receipt (${mo
   }finally{await restarted.close();}
 });
 
-for(const [committed,terminal] of [[true,'uncertain'],[false,'uncertain'],[true,'failed']])
-test(`retirement lost its HTTP reply and only the original device receipt can release it (committed=${committed}, terminal=${terminal})`,async t=>{
+for(const [committed,terminal,early=false] of [[true,'uncertain'],[false,'uncertain'],[true,'failed'],[true,'failed',true]])
+test(`retirement lost its HTTP reply and only the original device receipt can release it (committed=${committed}, terminal=${terminal}, early=${early})`,async t=>{
   const f=fixture(t);f.authority.workMode='task';
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-writer-retirement-'));
   t.after(()=>fs.rm(directory,{recursive:true,force:true}));
@@ -1320,13 +1320,16 @@ test(`retirement lost its HTTP reply and only the original device receipt can re
   await assert.rejects(f.coordinator.workOnce(),{code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'});
   assert.deepEqual(starts,[f.taskId]);
   const saved=f.activePass(),pass=f.passes.get(saved.deliveryId);
-  f.advance(21*60_000);pass.state='review_required';
-  const terminalResult=terminal==='failed'?{state:terminal,turnId:errorTurn}:{state:terminal};
-  f.options.native.readDelivery=async()=>terminalResult;
+  if(early)pass.canReleaseStoppedWriter=true;
+  else { f.advance(21*60_000);pass.state='review_required'; }
+  const terminalResult=terminal==='failed'?{state:terminal,turnId:errorTurn,receipt:`codex-failed:${saved.threadId}:${errorTurn}`}:{state:terminal};
+  let observedTurn=terminalResult;
+  f.options.native.readDelivery=async()=>observedTurn;
   const inbox=createAssistantInbox({database:f.database,now:f.options.now});
   let retained,receipt,attempts=0,reads=0,writer=false,setupLocked=false;
-  f.options.native.withWriter=async(thread,cwd,action,{signal})=>{
+  f.options.native.withWriter=async(thread,cwd,action,{signal,stoppedContinuation})=>{
     assert.equal(thread,saved.threadId);
+    if(early)assert.deepEqual(stoppedContinuation,{deliveryId:saved.deliveryId,turnId:errorTurn,status:'failed'});
     assert.equal(cwd,path.join(assistantTaskStorageDirectory(directory,{...f.identity,companyId:f.companyId,taskId:f.taskId}),'chat'));
     writer=true;
     try{return await action(signal);}finally{writer=false;}
@@ -1341,7 +1344,8 @@ test(`retirement lost its HTTP reply and only the original device receipt can re
     return receipt?{state:'retired',receipt}:{state:'eligible'};
   };
   f.options.client.retireTaskWriter=async input=>{
-    assert.ok(writer&&setupLocked);assert.equal(++attempts,1);assert.deepEqual(input,retained);
+    assert.ok(writer&&setupLocked);assert.equal(++attempts,1);
+    assert.deepEqual(input,early?{...retained,releaseStopped:true}:retained);
     const journaled=inbox.readTaskWriterRetirementAttempt(saved.deliveryId);
     assert.deepEqual(journaled,{passId:saved.passId,leaseRevision:pass.leaseRevision,clientRequestId:input.clientRequestId});
     if(committed){
@@ -1368,6 +1372,18 @@ test(`retirement lost its HTTP reply and only the original device receipt can re
         'workspace_execution','owner_decisions','background_service']}}),
   }});
   let host=await openHost();
+  if(early){
+    // A disconnected observer or a receipt for another turn does not prove
+    // this writer stopped, even on a server supporting voluntary release.
+    for(const observed of [{state:'uncertain',turnId:errorTurn},
+      {...terminalResult,receipt:`codex-failed:${saved.threadId}:${randomUUID()}`}]){
+      observedTurn=observed;
+      assert.equal((await host.coordinator.workOnce()).state,'blocked');
+      assert.equal(inbox.readTaskWriterRetirementAttempt(saved.deliveryId),null);
+      assert.equal(reads,0);
+    }
+    observedTurn=terminalResult;
+  }
   await assert.rejects(host.coordinator.workOnce(),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE'});
   assert.equal(attempts,1);assert.equal(reads,1);assert.deepEqual(f.activePass(),saved);
   const before=f.counts();
@@ -5790,6 +5806,7 @@ test(`a completed restricted pass resumes on its own marker after rereading the 
     };
     f.options.client.retireTaskWriter=async input=>{
       assert.equal(underWriter,true);assert.equal(++retirements,1);
+      assert.equal(input.releaseStopped===true,ending==='completed_pending');
       assert.equal(input.passId,pass.passId);
       live.state='closed';
       const {retiredReconcile:_restriction,...identity}=pass;
@@ -5813,8 +5830,9 @@ test(`a completed restricted pass resumes on its own marker after rereading the 
         assert.equal((await restarted.workOnce()).state,'blocked');
         assert.equal(inbox.readTaskWriterRetirementAttempt(child.deliveryId),null);
         assert.deepEqual(started,[marker]);
-        f.advance(60_000);
-        live.state='review_required';
+        // A server advertising voluntary release can close this same writer
+        // now, but only under the verified, exclusive Codex writer below.
+        live.canReleaseStoppedWriter=true;
       }
       await assert.rejects(restarted.workOnce(),{code:'ASSISTANT_CODEX_THREAD_BUSY'});
       assert.equal(retirements,0);
