@@ -238,6 +238,8 @@ test("typed Workspace dispatcher covers every public bridge operation without sh
     ["context_sync", {}, actionWorkingDirectory],
     ["context_attach", { workspaceId: actionWorkspaceId }, actionWorkingDirectory],
     ["context_fetch", { path: "../context/related/source.md" }, actionWorkingDirectory],
+    ["workspace_fetch", { filePaths: ["sources/main.bin"] }, actionWorkingDirectory],
+    ["workspace_fetch_all", {}, actionWorkingDirectory],
     ["clean", { dryRun: true }],
     ["checkpoint", { type: "draft", summary: "Сохранить завершённую часть" }, actionWorkingDirectory],
     ["pause", {
@@ -6670,4 +6672,16 @@ test("published workspace handoff fields are typed and scoped to the three savin
     assert.throws(() => buildTrelioWorkspaceActionInvocation({ ...action, parameters: { ...parameters, ...invalid } }),
       error => error.diagnosticCode === "TRELIO_WORKSPACE_INPUT_UNKNOWN_FIELD");
   }
+});
+
+test("deferred main file actions keep the exact paths and an explicit bulk action", () => {
+  const fetch = (operation, parameters) => buildTrelioWorkspaceActionInvocation({
+    schemaVersion: 1, operation, workingDirectory: actionWorkingDirectory, parameters,
+  });
+  assert.deepEqual(fetch("workspace_fetch_all", {}).argumentsList, ["files", "fetch", "--all"]);
+  assert.deepEqual(fetch("workspace_fetch", { filePaths: [" spaced name.pdf "] }).argumentsList,
+    ["files", "fetch", "--path= spaced name.pdf "]);
+  assert.throws(() => fetch("workspace_fetch", {}), { code: "TRELIO_WORKSPACE_ACTION_INVALID_INPUT" });
+  assert.throws(() => fetch("workspace_fetch_all", { filePaths: ["main.pdf"] }),
+    error => error.diagnosticCode === "TRELIO_WORKSPACE_INPUT_UNKNOWN_FIELD");
 });

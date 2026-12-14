@@ -232,6 +232,8 @@ const TRELIO_WORKSPACE_ACTION_OPERATIONS = new Set([
   "context_sync",
   "context_attach",
   "context_fetch",
+  "workspace_fetch",
+  "workspace_fetch_all",
   "clean",
   "checkpoint",
   "pause",
@@ -265,6 +267,8 @@ const TRELIO_WORKSPACE_ACTION_CWD_OPERATIONS = new Set([
   "context_sync",
   "context_attach",
   "context_fetch",
+  "workspace_fetch",
+  "workspace_fetch_all",
   "checkpoint",
   "pause",
   "finish",
@@ -11232,6 +11236,16 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
         maximumLength: 8_192,
       }),
     ];
+  } else if (operation === "workspace_fetch") {
+    assertWorkspaceActionKeys(parameters, new Set(["filePaths"]));
+    const filePaths = normalizeWorkspaceActionStringArray(parameters.filePaths, "parameters.filePaths", {
+      maximumItems: 1000, allowEmptyValues: true,
+    });
+    if (!filePaths.length) throw workspaceInputError("workspace_fetch requires exact filePaths.", "parameters.filePaths");
+    argumentsList = ["files", "fetch", ...filePaths.map(value => `--path=${value}`)];
+  } else if (operation === "workspace_fetch_all") {
+    assertWorkspaceActionKeys(parameters, new Set());
+    argumentsList = ["files", "fetch", "--all"];
   } else if (operation === "clean") {
     assertWorkspaceActionKeys(parameters, new Set(["dryRun"]));
     if (typeof parameters.dryRun !== "boolean") {
@@ -12092,6 +12106,7 @@ const executeTrelioWorkspaceActionOperation = async (
       operation: invocation.operation,
       ...(includeAuthorityReadPlan && workspaceDirectory ? { workspaceDirectory } : {}),
       ...(includeAuthorityReadPlan ? { authorityReadPlan: await buildWorkspaceAuthorityReadPlan(workspaceDirectory) } : {}),
+      ...(includeAuthorityReadPlan && identity?.workspaceFiles ? { workspaceFiles: identity.workspaceFiles } : {}),
       ...(skillConnections ? { skillConnections } : {}),
       ...(visual ? { visual } : {
         stdout: truncateWorkspaceActionOutput(result.stdout),
@@ -13078,6 +13093,11 @@ export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expecte
   return {
     workspaceId: metadata.workspaceId,
     runId: metadata.runId,
+    ...(metadata.deferredObjects?.length > 0 ? { workspaceFiles: {
+      inventoryPath: path.join(path.dirname(workspaceDirectory), "context", "workspace-files.json"),
+      pendingCount: metadata.deferredObjects.length,
+      instruction: "Read inventoryPath after authorityReadPlan. For original bytes use workspace_fetch with parameters.filePaths, or workspace_fetch_all with empty parameters. Pass this exact workspaceDirectory as workingDirectory.",
+    } } : {}),
     ...(includeNavigationLease && UUID_PATTERN.test(metadata.leaseId ?? "") && Number.isSafeInteger(metadata.fencingToken)
       && metadata.company?.slug ? { navigationLease: { company: metadata.company, leaseId: metadata.leaseId,
         fencingToken: metadata.fencingToken } } : {}),

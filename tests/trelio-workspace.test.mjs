@@ -2622,9 +2622,20 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
     "content-type application/pdf",
     "",
   ].join("\n");
+  const primaryFiles = [
+    ["sources/copy-of-one.bin", Buffer.from([0, 1, 2])],
+    ["sources/one.bin", Buffer.from([0, 1, 2])],
+    ["sources/two.bin", Buffer.from([0, 3, 4])],
+    ["sources/removed.bin", Buffer.from([0, 5, 6])],
+  ].map(([filePath, bytes]) => {
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const pointer = `version https://trelio.ru/spec/workspace-object/v1\noid sha256:${sha256}\nsize ${bytes.length}\ncontent-type application/octet-stream\n`;
+    return { filePath, bytes, sha256, pointer };
+  });
   const [baseExport, companyExport] = await Promise.all([
     createExportBundle(path.join(temporaryDirectory, "base"), {
       "WORKSPACE_CONTEXT.md": "# Task context\n",
+      ...Object.fromEntries(primaryFiles.map(file => [file.filePath, file.pointer])),
     }),
     createExportBundle(path.join(temporaryDirectory, "company"), {
       "WORKSPACE_CONTEXT.md": "# Company context\n",
@@ -2633,11 +2644,20 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
   ]);
   const seenUrls = [];
   let compatibilityRequests = 0;
+  let denyObjectRead = false;
   let serverError = null;
 
   const server = createServer(async (request, response) => {
     try {
       seenUrls.push(request.url || "");
+      const signedFile = primaryFiles.find(file => request.url === `/signed-main-object/${file.sha256}`);
+      if (signedFile) {
+        assert.equal(request.headers.authorization, undefined, "signed storage requests must not carry the Trelio token");
+        response.setHeader("content-type", "application/octet-stream");
+        response.end(signedFile.bytes);
+        return;
+      }
+
       assert.equal(request.headers["x-trelio-agent-workspaces-version"], PLUGIN_VERSION);
       assert.equal(request.headers.authorization, "Bearer integration-token");
 
@@ -2771,6 +2791,27 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
       if (request.url === `/api/agent-workspaces/runs/${runId}/context/company/bundle`) {
         response.setHeader("content-type", "application/octet-stream");
         response.end(companyExport.bundle);
+        return;
+      }
+
+      if (request.url === `/api/agent-workspaces/workspaces/${writableWorkspaceId}/runs/${runId}`) {
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ run: {
+          id: runId, workspaceId: writableWorkspaceId, status: "running",
+          leaseId: "55555555-5555-4555-8555-555555555555", fencingToken: 1, baseHead: baseExport.head,
+        }, latestCheckpoint: null }));
+        return;
+      }
+
+      const selected = primaryFiles.find(file => request.url === `/api/agent-workspaces/runs/${runId}/objects/${file.sha256}`);
+      if (selected) {
+        if (denyObjectRead) {
+          response.writeHead(403);
+          response.end("Run no longer permits reading this object.");
+          return;
+        }
+        response.writeHead(302, { location: `/signed-main-object/${selected.sha256}` });
+        response.end();
         return;
       }
 
@@ -2957,6 +2998,40 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
       seenUrls.filter((url) => url.includes("/objects/") || url.includes("/context-objects/")).length,
       0,
     );
+    const cwd = path.join(rootDirectory, "workspace");
+    for (const file of primaryFiles) assert.equal(await readFile(path.join(cwd, file.filePath), "utf8"), file.pointer);
+    const inventoryPath = path.join(rootDirectory, "context", "workspace-files.json");
+    const inventory = JSON.parse(await readFile(inventoryPath, "utf8"));
+    assert.deepEqual(inventory.files.map(file => file.filePath).sort(), primaryFiles.map(file => file.filePath).sort());
+
+    if (!codexGit) {
+      const fetchFiles = (...args) => execFileAsync(process.execPath, [bridgePath, "files", "fetch", ...args], {
+        cwd, env: environment, encoding: "utf8", timeout: 8000,
+      }).then(result => JSON.parse(result.stdout));
+      const [copy, one, two, removed] = primaryFiles;
+      assert.deepEqual(await fetchFiles("--path", one.filePath), { fetched: 1, skipped: [], pending: 3 });
+      assert.deepEqual(await readFile(path.join(cwd, one.filePath)), one.bytes);
+      denyObjectRead = true;
+      await assert.rejects(fetchFiles("--path", copy.filePath), /Run no longer permits reading this object/u);
+      denyObjectRead = false;
+      assert.equal(await readFile(path.join(cwd, copy.filePath), "utf8"), copy.pointer,
+        "cached bytes still need a live authorization for this Run");
+      assert.equal(await readFile(path.join(cwd, two.filePath), "utf8"), two.pointer);
+      const partiallyHydrated = JSON.parse(await readFile(path.join(rootDirectory, ".trelio-run.json"), "utf8"));
+      assert.equal(await getGitStatus(cwd, partiallyHydrated.objects), "");
+      // Fetch-all uses the same Run and must respect an already removed
+      // local path, even while the deletion is staged in the index.
+      await runGit(cwd, ["rm", "--", removed.filePath]);
+      assert.deepEqual(await fetchFiles("--all"), { fetched: 2, skipped: [removed.filePath], pending: 1 });
+      // A matching working pointer also cannot override a staged deletion.
+      await writeFile(path.join(cwd, removed.filePath), removed.pointer);
+      assert.deepEqual(await fetchFiles("--all"), { fetched: 0, skipped: [removed.filePath], pending: 1 });
+      assert.equal(await readFile(path.join(cwd, removed.filePath), "utf8"), removed.pointer);
+      assert.deepEqual(await readFile(path.join(cwd, copy.filePath)), copy.bytes);
+      assert.deepEqual(await readFile(path.join(cwd, two.filePath)), two.bytes);
+      assert.deepEqual(seenUrls.filter(url => url.startsWith("/signed-main-object/")).map(url => url.split("/").at(-1)),
+        [one.sha256, two.sha256]);
+    }
     await assert.rejects(
       open(temporaryDirectory),
       /незавершённый Agent Run/u,
@@ -2977,8 +3052,8 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
   }
 };
 
-test("bridge open keeps a large parent context pointer-first and downloads zero object bytes", {
-  timeout: 15_000,
+test("bridge open defers main and related objects, then fetches one main file or the remainder", {
+  timeout: 30_000,
 }, () => verifyOpenWithLazyParentContext());
 
 test("bridge open repairs the ignore rule in the bound Codex folder despite existing snapshots", {
@@ -5577,13 +5652,17 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     const origin = `http://127.0.0.1:${serverAddress.port}`;
     await writeTestCredential(homeDirectory, origin, childEnvironment);
     const acceptedRoot = await createLocalRunRoot(origin, "accepted-clean", acceptedRunId);
-    // Both generations must be reclaimable. Even a one-byte local edit to
-    // the old ignored template must keep the entire checkout.
-    const previousTemplate = AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN.replace(
+    // All generated versions are reclaimable, but a one-byte edit to an
+    // ignored template must keep the entire checkout.
+    const preDeferredTemplate = AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN.replace(
+      /^- При наличии `\.\.\/context\/workspace-files\.json`[^\n]*\n/mu, "",
+    );
+    const previousTemplate = preDeferredTemplate.replace(
       /^- Отвечай на выбранном пользователем языке.*$/mu,
       "- По умолчанию отвечай по-русски; сохраняй явный выбор другого языка. Ограничение объясняй кратко: причина и следующий шаг. Обязательные точные цитаты и ссылки сохраняй, перевод цитаты обозначай. Команды, поля и коды ошибок не переводи.",
     );
-    assert.notEqual(previousTemplate, AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
+    assert.notEqual(preDeferredTemplate, AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
+    assert.notEqual(previousTemplate, preDeferredTemplate);
     const writeIgnoredTemplate = async (root, template) => {
       const directory = path.join(root, "workspace");
       await mkdir(path.join(directory, ".git", "info"), { recursive: true });
@@ -5672,6 +5751,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
       recovery: "compact", committed: true,
     });
     await writeIgnoredTemplate(recoveryRoots[0], AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
+    await writeIgnoredTemplate(recoveryRoots[1], preDeferredTemplate);
     const ignoredRecoveryRoot = await createLocalRunRoot(origin, "ignored-recovery", busyTerminalRunId, {
       recovery: "legacy",
     });
@@ -11764,9 +11844,7 @@ test("bridge draft and finish survive explicit 429 at every saving stage without
   }
 });
 
-test("bridge registers inherited objects for a clean precommitted candidate", {
-  timeout: 15_000,
-}, async () => {
+const verifySubmitInheritedObject = async ({ deferred = false, moved = false } = {}) => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-precommitted-submit-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
   const environment = workspaceFixtureEnvironment(homeDirectory);
@@ -11783,13 +11861,23 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
     "content-type application/octet-stream",
     "",
   ].join("\n");
+  const filePath = moved ? "sources/moved.bin" : "sources/inherited.bin";
   let registerAttempts = 0;
   let candidateAttempts = 0;
+  let downloadAttempts = 0;
+  let uploadAttempts = 0;
   let serverError = null;
 
   const server = createServer(async (request, response) => {
     try {
       const body = await readRequestBody(request);
+      if (request.method === "GET" && request.url === "/signed-inherited-object") {
+        assert.equal(request.headers.authorization, undefined);
+        downloadAttempts++;
+        response.end(binaryBytes);
+        return;
+      }
+
       assert.equal(request.headers["x-trelio-agent-workspaces-version"], PLUGIN_VERSION);
       assert.equal(request.headers.authorization, "Bearer integration-token");
 
@@ -11805,7 +11893,7 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
         assert.deepEqual(registration, {
           leaseId: "55555555-5555-4555-8555-555555555555",
           fencingToken: 7,
-          filePath: "sources/inherited.bin",
+          filePath,
           sha256: binaryDigest,
           sizeBytes: binaryBytes.byteLength,
           contentType: "application/octet-stream",
@@ -11814,9 +11902,24 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
         // exact path binding, а содержимое повторно не загружается.
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify({
-          uploadRequired: false,
+          uploadRequired: moved,
           pointer: expectedPointer,
         }));
+        return;
+      }
+
+      if (request.method === "GET" && request.url?.endsWith(`/objects/${binaryDigest}`)) {
+        response.writeHead(302, { location: "/signed-inherited-object" });
+        response.end();
+        return;
+      }
+
+      if (request.method === "PUT" && request.url?.endsWith(`/objects/${binaryDigest}/content`)) {
+        uploadAttempts++;
+        assert.deepEqual(body, binaryBytes, "the newly bound path must send the original bytes, not its pointer");
+        assert.equal(decodeURIComponent(request.headers["x-trelio-file-path"]), filePath);
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ pointer: expectedPointer }));
         return;
       }
 
@@ -11857,10 +11960,13 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
     await runGit(workspaceDirectory, ["commit", "-m", "Base"]);
     const baseHead = (await runGit(workspaceDirectory, ["rev-parse", "HEAD"])).stdout.trim();
 
-    // `open` materializes bytes while Git keeps the accepted pointer. The
-    // user then commits an unrelated text change before calling submit.
-    await writeFile(path.join(objectDirectory, "inherited.bin"), binaryBytes);
-    await runGit(workspaceDirectory, ["update-index", "--skip-worktree", "sources/inherited.bin"]);
+    // Exercise both an older expanded checkout and a cold pointer-first
+    // checkout. The candidate builder must bind both to the same receipt.
+    if (!deferred) {
+      await writeFile(path.join(objectDirectory, "inherited.bin"), binaryBytes);
+      await runGit(workspaceDirectory, ["update-index", "--skip-worktree", "sources/inherited.bin"]);
+    }
+    if (moved) await runGit(workspaceDirectory, ["mv", "sources/inherited.bin", filePath]);
     await writeFile(path.join(workspaceDirectory, "README.md"), "# Candidate\n", "utf8");
     await runGit(workspaceDirectory, ["add", "README.md"]);
     await runGit(workspaceDirectory, ["commit", "-m", "Precommitted candidate"]);
@@ -11896,7 +12002,7 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
         workspaceDirectory,
         contextHeads: {},
         contexts: [],
-        objects: [{
+        [deferred ? "deferredObjects" : "objects"]: [{
           filePath: "sources/inherited.bin",
           sha256: binaryDigest,
           sizeBytes: binaryBytes.byteLength,
@@ -11920,9 +12026,12 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
     assert.match(submitted.stdout, /Статус: принят автоматически/);
     assert.equal(registerAttempts, 1);
     assert.equal(candidateAttempts, 1);
-    assert.deepEqual(await readFile(path.join(objectDirectory, "inherited.bin")), binaryBytes);
+    assert.equal(downloadAttempts, moved ? 1 : 0);
+    assert.equal(uploadAttempts, moved ? 1 : 0);
+    assert.deepEqual(await readFile(path.join(workspaceDirectory, filePath)),
+      deferred ? Buffer.from(expectedPointer) : binaryBytes);
     assert.equal(
-      (await runGit(workspaceDirectory, ["show", "HEAD:sources/inherited.bin"])).stdout,
+      (await runGit(workspaceDirectory, ["show", `HEAD:${filePath}`])).stdout,
       expectedPointer,
     );
     assert.ifError(serverError);
@@ -11930,7 +12039,14 @@ test("bridge registers inherited objects for a clean precommitted candidate", {
     await new Promise((resolve) => server.close(resolve));
     await rm(temporaryDirectory, { recursive: true, force: true });
   }
-});
+};
+
+test("bridge registers inherited objects for a clean precommitted candidate", { timeout: 15_000 },
+  () => verifySubmitInheritedObject());
+test("bridge saves a text change without downloading a deferred inherited object", { timeout: 15_000 },
+  () => verifySubmitInheritedObject({ deferred: true }));
+test("bridge fetches only the original bytes needed to register a renamed deferred object", { timeout: 15_000 },
+  () => verifySubmitInheritedObject({ deferred: true, moved: true }));
 
 test("bridge resumes external object registration from durable per-file progress", {
   timeout: 15_000,

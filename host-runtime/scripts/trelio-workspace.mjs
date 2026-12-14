@@ -234,6 +234,7 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   `- Для изменения личного профиля или company/project правил оцени область \`current_request\` / \`task\` / \`personal\` / \`project\` / \`company\`, подготовь exact diff через \`plan_my_agent_profile_update\` или \`plan_agent_instructions_update\` и публикуй только после явного подтверждения. Не прячь инструкции в \`${workspaceContextFileName}\`; новая revision действует только на будущие Runs.`,
   "- Доказательство допуска добавляет клиент. Не создавай, не копируй и не передавай runtimeSessionProof либо model attestation вручную. При отказе останови защищённую работу, сохрани код и reason, используй trelio-diagnostics для фактического маршрута. Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code. Не обходи gate другим MCP, HTTP, browser или shell.",
   "- Native Trelio MCP и bundled bridge – единственный control/data plane папки. Для внешних сервисов, Agent Secrets, поиска контекста и task proposals загружай только соответствующий reference навыка trelio-workspace-worker; не читай все references заранее и не заменяй защищённый маршрут альтернативным инструментом.",
+  "- При наличии `../context/workspace-files.json` используй `workspace_fetch` перед чтением или правкой указателя, `workspace_fetch_all` для всей основной папки.",
   "",
   "## Начало Run",
   "",
@@ -264,6 +265,7 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   // assistant execution profile. Immutable actorRole in pinned instructions
   // owns authority; this protected local bootstrap adds no permissions.
   const humanPrefixes = ["- Для изменения личного профиля", "- Native Trelio MCP", "- Выполняй returned",
+    "- При наличии `../context/workspace-files.json`",
     "- До финального ответа", "- Комментарий, статус", "- Заверши Run action"];
   return [...lines.filter(line => !humanPrefixes.some(prefix => line.startsWith(prefix))),
     "## Digital assistant execution",
@@ -277,9 +279,12 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
 };
 export const AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN =
   buildAgentWorkspaceRuntimeAgentsMarkdown();
-// Retention recognizes the previous generated human template by its exact
-// bytes. A prefix, translated line or other user edit must still block cleanup.
-const PRE_LANGUAGE_RUNTIME_AGENTS_SHA256 = "e00f09b4039dc1dfebdfcb6cc3a95d7347e4fe171f23465d5afe8886ababd76e";
+// Retention recognizes previously generated human templates by exact bytes.
+// A prefix, translated line or other user edit must still block cleanup.
+const LEGACY_RUNTIME_AGENTS_SHA256 = new Set([
+  "e00f09b4039dc1dfebdfcb6cc3a95d7347e4fe171f23465d5afe8886ababd76e", // Before the account language rule.
+  "50249370c4695cc57a1a30eb039b5afd5b5b5b0bf02cfe97ce635bc99309d3e4", // Before deferred file delivery.
+]);
 export const AGENT_WORKSPACE_RUNTIME_CLAUDE_MARKDOWN = "@AGENTS.md\n";
 // Exact legacy bytes stay in the host only so a later meaningful Run can
 // identify and remove an untouched root template without deleting a custom
@@ -2018,10 +2023,11 @@ export const readBridgeResponseBody = (response, consume) => withTrelioCallPhase
 });
 
 export const request = async (origin, token, pathname, options = {}) => {
-  const { diagnosticPhase = "api_request", maximumErrorResponseBytes, ...fetchOptions } = options;
+  const { diagnosticPhase = "api_request", maximumErrorResponseBytes, returnObjectRedirect = false, ...fetchOptions } = options;
+  if (returnObjectRedirect) fetchOptions.redirect = "manual";
   // Keep short metadata requests on the absolute deadline. An explicit
   // caller or managed pass signal still takes precedence on a binary route.
-  const clock = isBridgeBinaryTransfer(pathname, fetchOptions) ? createBridgeTransferClock() : null;
+  const clock = !returnObjectRedirect && isBridgeBinaryTransfer(pathname, fetchOptions) ? createBridgeTransferClock() : null;
   const requestDeadline = clock?.signal ?? AbortSignal.timeout(TRELIO_CALL_BUDGET_MS);
   const callerSignal = trelioCallSignal(fetchOptions.signal);
   fetchOptions.signal = callerSignal ? AbortSignal.any([callerSignal, requestDeadline]) : requestDeadline;
@@ -2062,6 +2068,9 @@ export const request = async (origin, token, pathname, options = {}) => {
   }
   bridgeResponseDeadlines.set(response, { signal: requestSignal, request: requestDeadline });
 
+  // An exact object redirect is a small authorization receipt. The caller
+  // obtains the large body separately only on a verified local cache miss.
+  if (returnObjectRedirect && response.status === 302) return response;
   if (!response.ok) {
     // Advisory bounded readers must bound failures too; a proxy's error body
     // cannot allocate arbitrary memory under a short lifecycle-hook deadline.
@@ -11853,7 +11862,7 @@ const downloadResponseIntoCache = async (response, pointer) => {
   return verifiedCachePath;
 };
 
-const copyCachedObjectToDestination = async (cachePath, destination, pointer) => {
+const copyCachedObjectToDestination = async (cachePath, destination, pointer, beforeReplace) => {
   const parentDirectory = path.dirname(destination);
   const temporaryPath = path.join(
     parentDirectory,
@@ -11879,7 +11888,8 @@ const copyCachedObjectToDestination = async (cachePath, destination, pointer) =>
       throw new Error(`Локальная копия файлового объекта папки ${pointer.sha256} повреждена.`);
     }
 
-    if (process.platform === "win32") {
+    await beforeReplace?.();
+    if (process.platform === "win32" && !beforeReplace) {
       await fs.rm(destination, { force: true });
     }
     await fs.rename(temporaryPath, destination);
@@ -11902,7 +11912,7 @@ const ensureCachedWorkspaceObject = async ({ pointer, fetchResponse }) => {
   };
 };
 
-export const inspectWorkspaceFile = async (filePath) => {
+export const inspectWorkspaceFile = async (filePath, deferredPointers) => {
   const fileStat = await fs.lstat(filePath);
 
   if (!fileStat.isFile() || fileStat.isSymbolicLink()) {
@@ -11911,6 +11921,12 @@ export const inspectWorkspaceFile = async (filePath) => {
 
   if (fileStat.size <= MAX_INLINE_TEXT_BYTES) {
     const bytes = await fs.readFile(filePath);
+    // Only pointers already discovered in this Run's worktree are treated as
+    // references during save. Ordinary text cannot register a foreign digest.
+    const parsedPointer = deferredPointers?.size && bytes.length <= POINTER_MAX_BYTES
+      ? parseWorkspaceObjectPointer(bytes) : null;
+    const pointer = parsedPointer && deferredPointers.get(serializeWorkspaceObjectPointer(parsedPointer));
+    if (pointer) return { ...pointer, external: true, deferred: true, pointerSizeBytes: bytes.length };
 
     if (isUtf8(bytes) && !bytes.includes(0)) {
       return { external: false, sizeBytes: bytes.byteLength };
@@ -12594,6 +12610,20 @@ export const shouldUploadEncryptedDerivedArtifactPayloads = (error) => (
   && error.code === "ENCRYPTED_DERIVED_ARTIFACT_PAYLOADS_MISSING"
 );
 
+const authorizeAndCacheRunWorkspaceObject = async ({ origin, token, runId, pointer }) => {
+  const response = await request(origin, token, `/api/agent-workspaces/runs/${runId}/objects/${pointer.sha256}`, {
+    returnObjectRedirect: true,
+  });
+  const location = response.headers.get("location");
+  await response.body?.cancel();
+  if (response.status !== 302 || !location) throw new Error("Trelio не подтвердил доступ к файлу текущего Run.");
+  return ensureCachedWorkspaceObject({ pointer, fetchResponse: async () => {
+    const object = await fetchBridgeBinaryUrl(new URL(location, origin + "/"), { redirect: "follow" });
+    if (!object.ok) throw new TrelioApiError(object.status, await object.text());
+    return object;
+  } });
+};
+
 const downloadAndVerifyWorkspaceObject = async ({
   origin,
   token,
@@ -12634,6 +12664,7 @@ const materializeWorkspaceObjects = async ({
   runId,
   workspaceDirectory,
   knownObjects = [],
+  defer = false,
 }) => {
   const objectsByPath = new Map(
     knownObjects
@@ -12648,18 +12679,28 @@ const materializeWorkspaceObjects = async ({
   );
   const trackedPaths = await listTrackedWorkspacePaths(workspaceDirectory);
   const trackedPathSet = new Set(trackedPaths);
+  const deferredObjects = [];
 
   for (const filePath of trackedPaths) {
     const absolutePath = path.join(workspaceDirectory, filePath);
-    const fileStat = await fs.lstat(absolutePath);
+    const fileStat = await fs.lstat(absolutePath).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
 
-    if (!fileStat.isFile() || fileStat.size > POINTER_MAX_BYTES) {
+    if (!fileStat?.isFile() || fileStat.size > POINTER_MAX_BYTES) {
       continue;
     }
 
     const pointer = parseWorkspaceObjectPointer(await fs.readFile(absolutePath));
 
     if (!pointer) {
+      continue;
+    }
+
+    if (defer) {
+      objectsByPath.delete(filePath);
+      deferredObjects.push({ filePath, ...pointer });
       continue;
     }
 
@@ -12675,12 +12716,24 @@ const materializeWorkspaceObjects = async ({
 
   const objects = [...objectsByPath.values()]
     .filter((object) => trackedPathSet.has(object.filePath));
-  await setSkipWorktree(
-    workspaceDirectory,
-    objects.map((object) => object.filePath),
-    true,
-  );
-  return objects;
+  // Only hydrated bytes need skip-worktree. Unfetched pointers agree with
+  // the index and Git must still see ordinary deletions and replacements.
+  await setSkipWorktree(workspaceDirectory, deferredObjects.map(object => object.filePath), false);
+  await setSkipWorktree(workspaceDirectory, objects.map(object => object.filePath), true);
+  return { objects, deferredObjects };
+};
+
+const writeWorkspaceFilesInventory = async (metadataPath, metadata) => {
+  const inventory = path.join(path.dirname(metadataPath), "context", "workspace-files.json");
+  if (!metadata.deferredObjects?.length) {
+    await fs.rm(inventory, { force: true });
+    return;
+  }
+  await writePrivateJsonFile(inventory, {
+    schemaVersion: 1,
+    instruction: "These files currently contain pointers. Fetch their bytes before reading or editing them. Run 'files fetch --path <path>' or 'files fetch --all'.",
+    files: metadata.deferredObjects.map(({ filePath, sizeBytes, contentType }) => ({ filePath, sizeBytes, contentType })),
+  });
 };
 
 const materializeBundle = async ({ bundlePath, directory, head, branch, temporary = false, signal }) => {
@@ -15887,12 +15940,13 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       companyEncryption,
       localMaterializationSignal,
     });
-    const objects = await materializeWorkspaceObjects({
+    const workspaceFiles = await materializeWorkspaceObjects({
       origin: workspaceOrigin,
       token,
       runId,
       workspaceDirectory,
       knownObjects: existingMetadata.objects || [],
+      defer: !companyEncryption && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant",
     });
     await writeContextIndex(
       rootDirectory,
@@ -15908,9 +15962,10 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     await writeRunMetadata(metadataPath, {
       ...refreshedMetadata,
       contexts: serializeMaterializedContexts(contexts),
-      objects,
+      ...workspaceFiles,
       lastUsedAt: new Date().toISOString(),
     });
+    await writeWorkspaceFilesInventory(metadataPath, workspaceFiles);
     await registerOpenedRoot();
     await synchronizeRunCodexTitle({ metadata: refreshedMetadata, workspaceOrigin, token, companyEncryption });
     process.stdout.write(`${workspaceDirectory}\n`);
@@ -15978,11 +16033,14 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       signal: localMaterializationSignal,
     });
     await materializeRuntimeControlFiles(workspaceDirectory);
-    const objects = await materializeWorkspaceObjects({
+    const workspaceFiles = await materializeWorkspaceObjects({
       origin: workspaceOrigin,
       token,
       runId,
       workspaceDirectory,
+      // Encrypted Git bundles and managed-assistant consumers retain their
+      // materialization contracts. Plain interactive Runs can defer objects.
+      defer: !companyEncryption && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant",
     });
 
     await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
@@ -16034,7 +16092,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       runtimeAttestation: agentRun.runtimeAttestationJson,
       runAuthor: openedRunAuthor,
       contexts: serializeMaterializedContexts(contexts),
-      objects,
+      ...workspaceFiles,
       createdAt: now,
       claimedAt: now,
       lastUsedAt: now,
@@ -16045,6 +16103,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
     await assertAssistantMaterializationCurrent?.(agentRun);
     await writeRunMetadata(metadataPath, metadata);
+    await writeWorkspaceFilesInventory(metadataPath, metadata);
     await registerOpenedRoot();
     await synchronizeRunCodexTitle({ metadata, workspaceOrigin, token, companyEncryption });
     process.stdout.write(`${workspaceDirectory}\n`);
@@ -17275,6 +17334,136 @@ const fetchRunContextObject = async (
   process.stdout.write(cached.cacheHit ? "Источник: локальный cache.\n" : "Источник: Trelio object storage.\n");
 };
 
+const normalizeWritableFetchPath = (filePath) => {
+  if (typeof filePath !== "string" || !filePath || filePath === "."
+    || path.isAbsolute(filePath) || path.posix.normalize(filePath) !== filePath
+    || /^[A-Za-z]:/u.test(filePath) || isProtectedWorkspaceControlPath(filePath)
+    || filePath === ".git" || filePath.startsWith(".git/")) {
+    throw new Error("Укажите точный относительный путь файла основной папки.");
+  }
+  assertSafeDerivedManifestPath(filePath, "workspace file");
+  return filePath;
+};
+
+const fetchWritableWorkspaceFiles = async (options, positional) => {
+  const all = options.all === true;
+  const selected = options.path === undefined ? [] : [options.path].flat().map(normalizeWritableFetchPath);
+  if (positional.length !== 1 || positional[0] !== "fetch" || Object.keys(options).some(key =>
+    !["origin", "path", "all"].includes(key)) || (options.all !== undefined && !all)
+    || all === Boolean(selected.length)) {
+    throw new Error("Укажите 'files fetch --path <path>' или 'files fetch --all'.");
+  }
+  const { metadata: initial } = await findRunMetadata();
+  await withWorkspaceOpenLock(requireUuid(initial.workspaceId, "workspace"), () =>
+    withWorkspaceFinishLock(requireUuid(initial.runId, "run"), () => withRun(async ({
+      metadata, metadataPath, workspaceOrigin, token, companyEncryption,
+    }) => {
+      if (metadata.runId !== initial.runId || metadata.terminalStatus || companyEncryption) {
+        throw new Error("Запрос файлов требует текущего открытого обычного Agent Run.");
+      }
+      const deferred = new Map((metadata.deferredObjects ?? []).map(object => [object.filePath, object]));
+      const objects = new Map((metadata.objects ?? []).map(object => [object.filePath, object]));
+      const paths = all ? [...deferred.keys()].map(normalizeWritableFetchPath) : [...new Set(selected)];
+      if (paths.some(filePath => !deferred.has(filePath) && !objects.has(filePath))) {
+        throw new Error("Запрошенный путь отсутствует в списке внешних файлов этой папки.");
+      }
+      if (paths.some(filePath => deferred.has(filePath))) {
+        // A cache hit must not borrow the authority from the earlier open.
+        // Read the live Run before hydrating even when all bytes are cached.
+        const { run } = await loadExactWorkspaceRun({ origin: workspaceOrigin, token,
+          workspaceId: metadata.workspaceId, runId: metadata.runId });
+        if (run.status !== "running" || run.leaseId !== metadata.leaseId
+          || run.fencingToken !== metadata.fencingToken || run.baseHead !== metadata.baseHead) {
+          throw new Error("Agent Run изменился. Откройте актуальный Run перед загрузкой файлов.");
+        }
+      }
+      const directory = metadata.workspaceDirectory;
+      const realDirectory = await fs.realpath(directory);
+      const root = path.dirname(metadataPath);
+      const save = async () => {
+        const current = await readOptionalRunMetadata(root);
+        if (current?.runId !== metadata.runId || current.leaseId !== metadata.leaseId
+          || current.fencingToken !== metadata.fencingToken) {
+          throw new Error("Локальный Agent Run изменился во время загрузки файлов.");
+        }
+        await writeRunMetadata(metadataPath, { ...current, objects: [...objects.values()], deferredObjects: [...deferred.values()] });
+      };
+      let fetched = 0;
+      const skipped = [];
+      try {
+        for (const filePath of paths) {
+          const object = deferred.get(filePath);
+          if (!object) continue;
+          const destination = path.join(directory, filePath);
+          const expected = serializeWorkspaceObjectPointer(object);
+          const matchesPointer = value => {
+            const pointer = value === null ? null : parseWorkspaceObjectPointer(value);
+            return pointer && serializeWorkspaceObjectPointer(pointer) === expected;
+          };
+          const hasExpectedParent = async () => {
+            const parent = await fs.realpath(path.dirname(destination)).catch(error => {
+              if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+              return null;
+            });
+            return parent && sameLocalPath(parent, path.join(realDirectory, path.dirname(filePath)));
+          };
+          const matchesWorkingPointer = async () => await hasExpectedParent()
+            && matchesPointer(await readBoundedLocalTextFile(destination, POINTER_MAX_BYTES));
+          if (!await matchesWorkingPointer()) {
+            // A stopped materialization can have swapped verified bytes before
+            // retiring its pointer entry. Reconcile only an exact regular file.
+            const recorded = objects.get(filePath);
+            if (recorded?.sha256 === object.sha256 && await hasExpectedParent()) {
+              const inspection = await inspectWorkspaceFile(destination).catch(error => {
+                if (!["ENOENT", "ELOOP"].includes(error.code)) throw error;
+                return null;
+              });
+              if (inspection?.sha256 === object.sha256 && inspection.sizeBytes === object.sizeBytes) {
+                deferred.delete(filePath);
+                await save();
+                continue;
+              }
+            }
+            if (!all) throw new Error("Указатель выбранного файла изменился или удалён. Локальная версия сохранена.");
+            skipped.push(filePath);
+            continue;
+          }
+          // A staged deletion or replacement can differ from the working file.
+          // Bound the Git read even when the staged replacement is a large blob.
+          const indexLookup = `:${filePath}`;
+          const { stdout: indexInfo } = await runGit(["cat-file", "--batch-check=%(objecttype) %(objectsize)"], {
+            cwd: directory, input: `${indexLookup}\n`,
+          });
+          const indexSize = indexInfo.match(/^blob ([0-9]+)\n$/u)?.[1];
+          const indexed = indexSize && Number(indexSize) <= POINTER_MAX_BYTES
+            ? await runGit(["show", indexLookup], { cwd: directory }) : null;
+          if (!indexed || !matchesPointer(indexed.stdout)) {
+            if (!all) throw new Error("Выбранный указатель больше не совпадает с Git index.");
+            skipped.push(filePath);
+            continue;
+          }
+          const { cachePath } = await authorizeAndCacheRunWorkspaceObject({
+            origin: workspaceOrigin, token, runId: metadata.runId, pointer: object,
+          });
+          await copyCachedObjectToDestination(cachePath, destination, object, async () => {
+            if (!await matchesWorkingPointer()) throw new Error("Указатель изменился во время загрузки.");
+            // Persist tracking before replacing the pointer. A stopped process
+            // may leave both lists populated, but never untracked binary bytes.
+            objects.set(filePath, object);
+            await save();
+            await setSkipWorktree(directory, [filePath], true);
+          });
+          deferred.delete(filePath);
+          await save();
+          fetched++;
+        }
+      } finally {
+        await writeWorkspaceFilesInventory(metadataPath, { deferredObjects: [...deferred.values()] });
+      }
+      process.stdout.write(`${JSON.stringify({ fetched, skipped, pending: deferred.size })}\n`);
+    })));
+};
+
 const contextCommand = async (options, positional) => withRun(async (runContext) => {
   if (positional[0] === "sync") {
     await synchronizeRunContext(runContext);
@@ -18456,6 +18645,12 @@ const getGitStatusEntries = async (workspaceDirectory, knownObjects = [], gitOpt
 
     try {
       const inspection = await inspectWorkspaceFile(absolutePath);
+      // Fetch journals the mapping before swapping the bytes. A process
+      // stopped in that narrow window may still have the original pointer.
+      if (!inspection.external && inspection.sizeBytes <= POINTER_MAX_BYTES) {
+        const pointer = parseWorkspaceObjectPointer(await fs.readFile(absolutePath));
+        if (pointer && serializeWorkspaceObjectPointer(pointer) === serializeWorkspaceObjectPointer(object)) continue;
+      }
       const changed = !inspection.external
         || inspection.sizeBytes !== object.sizeBytes
         || inspection.sha256 !== object.sha256;
@@ -18566,7 +18761,7 @@ const preserveOutdatedWorkspaceRun = async (options) => {
  * No source/target worktree is changed until Git has resolved every path.
  * Native merge drivers/filters cannot come from company files or user config;
  * external-object pointers are atomic values, never mergeable JSON text. */
-export const mergeWorkspaceSnapshots = async ({ source, target, beforeApply = async () => {} }) => {
+export const mergeWorkspaceSnapshots = async ({ source, target, readDeferredObject, beforeApply = async () => {} }) => {
   const sourceHead = source.draftHead;
   const targetHead = target.baseHead;
   for (const head of [sourceHead, source.baseHead, targetHead]) {
@@ -18614,7 +18809,8 @@ export const mergeWorkspaceSnapshots = async ({ source, target, beforeApply = as
     // process launches before a merge that is otherwise linear in its paths.
     const [baseTree, targetTree, sourceTree] = await Promise.all([source.baseHead, targetHead, sourceHead].map(readTree));
     const conflicts = new Set();
-    for (const object of [...source.objects || [], ...target.objects || []]) {
+    for (const object of [...source.objects || [], ...source.deferredObjects || [],
+      ...target.objects || [], ...target.deferredObjects || []]) {
       const base = baseTree.get(object.filePath), ours = targetTree.get(object.filePath), theirs = sourceTree.get(object.filePath);
       if (ours !== base && theirs !== base && ours !== theirs) conflicts.add(object.filePath);
     }
@@ -18643,10 +18839,12 @@ export const mergeWorkspaceSnapshots = async ({ source, target, beforeApply = as
       if (fileStat && fileStat.size <= POINTER_MAX_BYTES) {
         const pointer = parseWorkspaceObjectPointer(await fs.readFile(stagedPath));
         if (pointer) {
-          const owner = [source, target].find(metadata => (metadata.objects || []).some(object =>
-            object.filePath === filePath && object.sha256 === pointer.sha256 && object.sizeBytes === pointer.sizeBytes));
-          if (!owner) throw new Error("Merge references an unknown Workspace object.");
-          const original = path.join(owner.workspaceDirectory, filePath);
+          const sameFile = object => object.filePath === filePath
+            && object.sha256 === pointer.sha256 && object.sizeBytes === pointer.sizeBytes;
+          const owner = [source, target].find(metadata => (metadata.objects || []).some(sameFile));
+          const deferredOwner = !owner && [source, target].find(metadata => (metadata.deferredObjects || []).some(sameFile));
+          if (!owner && (!deferredOwner || !readDeferredObject)) throw new Error("Merge references an unknown Workspace object.");
+          const original = owner ? path.join(owner.workspaceDirectory, filePath) : await readDeferredObject(deferredOwner, pointer);
           const matches = value => value.sha256 === pointer.sha256 && value.sizeBytes === pointer.sizeBytes;
           if (!matches(await hashFile(original))) throw new Error("Merge object changed after its draft was saved.");
           await fs.copyFile(original, stagedPath);
@@ -18731,17 +18929,22 @@ const mergeWorkspaceRunUnlocked = async (options) => {
     if (source.runId !== sourceRunId || source.draftHead !== sourceHead || source.baseHead !== snapshot.run.baseHead) {
       throw new Error("Local source does not match the portable draft.");
     }
-    const result = await mergeWorkspaceSnapshots({ source, target, beforeApply: async () => {
-      // Preparing the Git merge can outlive a claim/revocation. Recheck native
-      // ACL/lease and the exact local generation immediately before editing;
-      // never write an earlier lease back over metadata from a newer open.
-      assertTarget((await loadExactWorkspaceRun({ origin: context.workspaceOrigin, token: context.token,
-        workspaceId: target.workspaceId, runId: target.runId, companyEncryption: context.companyEncryption })).run);
-      const local = await readOptionalRunMetadata(path.dirname(context.metadataPath));
-      if (local?.runId !== target.runId || local?.workspaceId !== target.workspaceId
-        || local?.leaseId !== target.leaseId || local?.fencingToken !== target.fencingToken
-        || local?.baseHead !== target.baseHead) throw new Error("Local merge Run generation changed.");
-    } });
+    const result = await mergeWorkspaceSnapshots({ source, target,
+      readDeferredObject: async (owner, pointer) => (await authorizeAndCacheRunWorkspaceObject({
+        origin: context.workspaceOrigin, token: context.token, runId: owner.runId, pointer,
+      })).cachePath,
+      beforeApply: async () => {
+        // Preparing the Git merge can outlive a claim/revocation. Recheck native
+        // ACL/lease and the exact local generation immediately before editing;
+        // never write an earlier lease back over metadata from a newer open.
+        assertTarget((await loadExactWorkspaceRun({ origin: context.workspaceOrigin, token: context.token,
+          workspaceId: target.workspaceId, runId: target.runId, companyEncryption: context.companyEncryption })).run);
+        const local = await readOptionalRunMetadata(path.dirname(context.metadataPath));
+        if (local?.runId !== target.runId || local?.workspaceId !== target.workspaceId
+          || local?.leaseId !== target.leaseId || local?.fencingToken !== target.fencingToken
+          || local?.baseHead !== target.baseHead) throw new Error("Local merge Run generation changed.");
+      },
+    });
     if (result.conflicts.length) throw new WorkspaceMergeRequiredError({ workspaceId: target.workspaceId,
       sourceRunId, sourceHead, baseHead: source.baseHead, acceptedHead: target.baseHead, conflicts: result.conflicts });
     await writeRunMetadata(context.metadataPath, { ...target, mergedFrom: { runId: sourceRunId, head: sourceHead } });
@@ -18937,7 +19140,12 @@ const registerWorkspaceObject = async ({
   let result = await registerResponse.json();
 
   if (result.uploadRequired) {
-    const absolutePath = path.join(metadata.workspaceDirectory, filePath);
+    // At the original path the pinned base usually makes registration
+    // metadata-only. A moved pointer needs a new binding: use verified source
+    // bytes from the same authorized Run, never upload the pointer text.
+    const absolutePath = inspection.deferred
+      ? (await authorizeAndCacheRunWorkspaceObject({ origin, token, runId: metadata.runId, pointer: inspection })).cachePath
+      : path.join(metadata.workspaceDirectory, filePath);
     const uploadResponse = await requestWithRateLimitRetry({
       origin,
       token,
@@ -19026,7 +19234,7 @@ const prepareCandidateIndex = async ({
     await runGit(["add", "--", ...retainedFiles.keys()], { cwd: workspaceDirectory });
     // A plain recovered delta contains only the witnessed inline text.
     // Existing external mappings stay pinned to the original index paths.
-    if (!companyEncryption) return metadata.objects || [];
+    if (!companyEncryption) return { objects: metadata.objects || [], deferredObjects: metadata.deferredObjects || [] };
   } else {
     await normalizeLegacyWorkspaceScaffold(workspaceDirectory);
     await setSkipWorktree(workspaceDirectory, knownObjectPaths, false);
@@ -19044,18 +19252,22 @@ const prepareCandidateIndex = async ({
       baseHead: metadata.baseHead,
       storageLimits: storage?.limits,
     });
-    return [];
+    return { objects: [], deferredObjects: [] };
   }
   const candidateObjects = [];
+  const deferredObjects = [];
+  const deferredPointers = new Map((metadata.deferredObjects || []).map(object =>
+    [serializeWorkspaceObjectPointer(object), object]));
   const trackedPaths = await listTrackedWorkspacePaths(workspaceDirectory);
   const inspections = new Map();
   const inlineCandidates = [];
   let inlineTreeBytes = 0;
 
   for (const filePath of trackedPaths) {
-    const inspection = await inspectWorkspaceFile(path.join(workspaceDirectory, filePath));
+    const inspection = await inspectWorkspaceFile(path.join(workspaceDirectory, filePath), deferredPointers);
     inspections.set(filePath, inspection);
 
+    if (inspection.deferred) inlineTreeBytes += inspection.pointerSizeBytes;
     if (!inspection.external) {
       inlineTreeBytes += inspection.sizeBytes;
 
@@ -19096,7 +19308,7 @@ const prepareCandidateIndex = async ({
     return [{
       filePath,
       inspection,
-      contentType: inferWorkspaceObjectContentType(filePath),
+      contentType: inspection.deferred ? inspection.contentType : inferWorkspaceObjectContentType(filePath),
     }];
   });
   const plannedObjectsByPath = new Map(
@@ -19181,7 +19393,7 @@ const prepareCandidateIndex = async ({
       ["update-index", "--add", "--cacheinfo", mode, pointerObjectId, filePath],
       { cwd: workspaceDirectory },
     );
-    candidateObjects.push({
+    (inspection.deferred ? deferredObjects : candidateObjects).push({
       filePath: object.filePath,
       sha256: object.sha256,
       sizeBytes: object.sizeBytes,
@@ -19189,7 +19401,7 @@ const prepareCandidateIndex = async ({
     });
   }
 
-  return candidateObjects;
+  return { objects: candidateObjects, deferredObjects };
 };
 
 const hasStagedChanges = async (workspaceDirectory) => {
@@ -19213,13 +19425,13 @@ const prepareLocalCandidateSnapshot = async ({
   const gitStatus = await getGitStatus(workspaceDirectory, metadata.objects || []);
   const initialHeadResult = await runGit(["rev-parse", "HEAD"], { cwd: workspaceDirectory });
   const hasCommittedCandidate = initialHeadResult.stdout.trim() !== metadata.baseHead;
-  let candidateObjects = metadata.objects || [];
+  let candidateFiles = { objects: metadata.objects || [], deferredObjects: metadata.deferredObjects || [] };
 
   if (gitStatus || hasCommittedCandidate) {
     // Подготовку нельзя пропускать для clean precommitted candidate: exact
     // external-object mappings принадлежат Run и должны восстановиться перед
     // draft/submit даже когда working tree уже чист.
-    candidateObjects = await prepareCandidateIndex({
+    candidateFiles = await prepareCandidateIndex({
       metadata,
       metadataPath,
       origin,
@@ -19238,23 +19450,23 @@ const prepareLocalCandidateSnapshot = async ({
   const head = headResult.stdout.trim();
   await setSkipWorktree(
     workspaceDirectory,
-    candidateObjects.map((object) => object.filePath),
+    candidateFiles.objects.map((object) => object.filePath),
     true,
   );
   const candidateMetadata = {
     ...metadata,
     schemaVersion: 3,
-    objects: candidateObjects,
+    ...candidateFiles,
     candidateHead: head,
     materializedHead: head,
     objectRegistrationProgress: undefined,
     objectRegistrationProgressUpdatedAt: undefined,
   };
   await writeRunMetadata(metadataPath, candidateMetadata);
+  await writeWorkspaceFilesInventory(metadataPath, candidateMetadata);
 
   return {
     head,
-    candidateObjects,
     candidateMetadata,
   };
 };
@@ -21839,7 +22051,7 @@ const getUnmanagedIgnoredWorkspaceFiles = async (
     if (ignoredPath === "AGENTS.md") {
       const bytes = await fs.readFile(path.join(workspaceDirectory, ignoredPath));
       if (bytes.equals(Buffer.from(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN))
-        || crypto.createHash("sha256").update(bytes).digest("hex") === PRE_LANGUAGE_RUNTIME_AGENTS_SHA256) {
+        || LEGACY_RUNTIME_AGENTS_SHA256.has(crypto.createHash("sha256").update(bytes).digest("hex"))) {
         continue;
       }
     }
@@ -23040,6 +23252,7 @@ const printHelp = () => {
   process.stdout.write("  trelio-workspace context sync\n");
   process.stdout.write("  trelio-workspace context attach --workspace UUID\n");
   process.stdout.write("  trelio-workspace context fetch --path ../context/project/path/to/file\n");
+  process.stdout.write("  trelio-workspace files fetch --path path/to/file | --all\n");
   process.stdout.write("  trelio-workspace clean --dry-run\n");
   process.stdout.write("  trelio-workspace clean\n");
   process.stdout.write("  trelio-workspace checkpoint --type draft --summary TEXT\n");
@@ -23439,6 +23652,8 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
     await heartbeat();
   } else if (command === "context") {
     await contextCommand(options, positional);
+  } else if (command === "files") {
+    await fetchWritableWorkspaceFiles(options, positional);
   } else if (command === "clean") {
     const token = await requireToken(origin);
     await ensureBridgeCompatibility(origin, token);

@@ -8044,7 +8044,7 @@ const safeErrorPayload = (error) => {
 
 const transferWorkspaceOperations = new Set([
   "inspect", "open", "download_file", "checkpoint", "pause", "submit", "merge",
-  "context_sync", "context_attach", "context_fetch",
+  "context_sync", "context_attach", "context_fetch", "workspace_fetch", "workspace_fetch_all",
 ]);
 const transferActionTools = new Set([
   "download_attachment", "upload_attachment", "upload_knowledge_base_attachment",
