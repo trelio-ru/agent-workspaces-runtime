@@ -2941,7 +2941,9 @@ test('observed browser plans carry native document proof through plain and encry
         return action({identity:f.identity,host:f.host,store:f.store,prepareWorkspaceRun:async()=>null});
       },
       loadCommon:async()=>({requireToken:async()=>({}),request:async()=>({run:{id:runIdentity.runId,workspaceId:runIdentity.workspaceId}}),
-        readBoundedResponseBuffer:async response=>Buffer.from(JSON.stringify(response)),ensurePrivateDirectory:async()=>{}}),
+        readBoundedResponseBuffer:async response=>Buffer.from(JSON.stringify(response)),
+        // Browser fill uses the already opened checkout. It must not create one.
+        assertPrivatePathKind:async(_root,kind)=>assert.equal(kind,'directory')}),
       loadContext:async()=>({readOpenedWorkspaceRunIdentity:async()=>runIdentity,
         handleTrelioWorkspaceActionOperation:(origin,action,options)=>dispatcher.handleTrelioWorkspaceActionOperation(origin,action,
           {...options,runBridge:async(_origin,argv,runOptions)=>{
