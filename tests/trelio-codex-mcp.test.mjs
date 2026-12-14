@@ -9,6 +9,7 @@ import { gzipSync } from "node:zlib";
 import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, createKimiMcpHandler, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
   RemoteMcpHostError, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
+import { SKILL_FIRST_ROUTING } from "../host-runtime/scripts/trelio-agent-guidance-search.mjs";
 import { createMacosBridgeKeychainPreparation, MacosKeychainHelperError, TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createRemoteMcpOAuthVault } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
 import { RemoteMcpOAuthError } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
@@ -27,6 +28,18 @@ const meta = (model, effort, windowId = "window-1") => ({
 });
 const frame = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 const readResult = response => response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
+
+test("Codex initialize puts unnamed skill discovery before web lookup once with either backend", async () => {
+  for (const upstream of ["Backend rules.", SKILL_FIRST_ROUTING + "Backend rules."]) {
+    const handler = createCodexUnifiedMcpHandler({
+      connect: () => ({ instructions: () => upstream, listTools: async () => [] }),
+    });
+    const { result } = await handler(frame("initialize"), { clientInfo });
+    assert.match(result.instructions, /^Fippo: resolve skills by intent before web search or external tools, even without a service name/u);
+    assert.equal(result.instructions.split(SKILL_FIRST_ROUTING.trimEnd()).length, 2);
+    assert.match(result.instructions, /Backend rules\./u);
+  }
+});
 
 const retryFixtureTask = {
   name: "get_task", inputSchema: { type: "object" },

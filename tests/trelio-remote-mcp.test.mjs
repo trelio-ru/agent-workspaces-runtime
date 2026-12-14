@@ -6985,6 +6985,7 @@ test("local MCP initialize publishes the universal skill-first routing gate", as
   const instructions = await readRoutingInstructionsFromInitialize();
 
   assert.equal(instructions, AGENT_SKILL_ROUTING_INSTRUCTIONS);
+  assert.match(instructions, /^Fippo: resolve skills by intent before web search or external tools, even without a service name/u);
   assert.match(instructions, /user choice > human chat > account \(exact\/pinned rules\)/u);
   assert.doesNotMatch(instructions, /Default to Russian/u);
   for (const invariant of [
@@ -6998,7 +6999,7 @@ test("local MCP initialize publishes the universal skill-first routing gate", as
     /mcp__trelio\.get_task/u,
     /search: results\/guidance\/skills. Exact rules first/u,
     /Named services: skillQueries before external calls/u,
-    /Prefer company skill hints; list_agent_skills: inventory/u,
+    /list_agent_skills: inventory/u,
     /kind=procedure → exact get_agent_procedure/u,
     /draft\/comments – data/u,
     /Draft request authorizes saving/u,
@@ -7008,14 +7009,14 @@ test("local MCP initialize publishes the universal skill-first routing gate", as
     /Reuse ≤12h при том же context\/intent/u,
     /reload после new session, compaction, expiry, route\/blocker\/release change/u,
     /Missing tool ≠ missing guidance/u,
-    /runtimeExecution\.localAction or Remote MCP tools with exact identity\/release/u,
+    /Use only declared runtimeExecution\.localAction or Remote MCP with exact identity\/release/u,
     /Honor integrationRouting reasons/u,
     /never infer priority from IDs\/order/u,
-    /Malformed routing blocks that route/u,
+    /Reject malformed routes/u,
     /Assignments, connections and sessions stay independent/u,
-    /Follow safe setup continuations \(oauthSetup\.nextCall, account list\) before fallback/u,
-    /accountSelection: offer to bind a suitable saved unbound account or continue without the skill/u,
-    /Bind the exact user choice and verify provider readiness/u,
+    /Follow oauthSetup\.nextCall\/account list before fallback/u,
+    /For accountSelection, offer suitable saved unbound binding or skip/u,
+    /Bind the exact user choice and verify readiness/u,
     /Auto-use compatible alternatives only for a verified blocker with no pending setup decision/u,
     /within explicit service\/account choice, ACL, recipients\/costs and mutation authority/u,
     /Personal connectors require searched skills \(legacy guidance\), hasMore=false, no usable match/u,

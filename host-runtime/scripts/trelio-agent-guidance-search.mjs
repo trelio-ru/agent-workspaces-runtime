@@ -6,6 +6,9 @@ export const DEFAULT_GUIDANCE_RESULTS = 3;
 export const MAX_GUIDANCE_RESULTS = 5;
 export const getCategorizedGuidanceLimit = (limit) => Math.min(2, limit ?? 2);
 export const MAX_NAMED_SKILL_QUERIES = 3;
+// Both MCP initializers need this decision before the model can pick a host
+// tool. Keep it independent of the selected company and its private inventory.
+export const SKILL_FIRST_ROUTING = "Fippo: resolve skills by intent before web search or external tools, even without a service name. ";
 export const NAMED_SKILL_ROUTING = "Before external action, resolve each named service via search.skillQueries in its exact scope or read its known exact skill. Reuse verified routes. ";
 export const NAMED_SKILL_SEARCH_DESCRIPTION = "Use one skillQueries entry per service. Follow skills.named; refine no_match before fallback. Older host without skills.named: search each unresolved name as intent in the same scope. ";
 export const NAMED_SKILL_QUERIES_DESCRIPTION = "Up to three named services, published skill aliases or IDs. One outcome per entry in skills.named, independent of guidanceLimit.";

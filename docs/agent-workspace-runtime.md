@@ -4955,6 +4955,10 @@ member/assignment ACL и project-only ограничения сохраняют�
 дополнительного catalog search. Selected skill требует обычных полных instruction
 и execution reads. Explicit user choice и published fallback/approval остаются.
 
+Перед встроенным веб-поиском и другими внешними инструментами проверяй
+навыки выбранной области по смыслу запроса, даже если сервис не назван.
+При недостаточных подсказках ищи с исходным `intent`. Codex получает это
+правило в начале unified initialize, включая работу с прежним backend.
 До первого внешнего действия разрешай каждый явно названный сервис через
 `search.skillQueries` или используй известный exact skill ID. В encrypted scope
 локальный host проверяет `skillQueries` и возвращает `skills.named` из того же
