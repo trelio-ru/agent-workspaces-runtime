@@ -261,7 +261,7 @@ test("protected company/private input saves once through the same local form wit
         assert.equal(form.html.includes('autocomplete="off"'), true);
         const saved = await protectedFormRequest(new URL("/credential", url), protectedFormBody(url));
         assert.equal(saved.status, 200);
-        assert.match(saved.html, /Trelio подтвердил сохранение/u);
+        assert.match(saved.html, /Fippo подтвердил сохранение/u);
         assert.equal(saved.html.includes("synthetic-secret"), false);
       },
     });

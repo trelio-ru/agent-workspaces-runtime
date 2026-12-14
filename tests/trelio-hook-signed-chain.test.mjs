@@ -137,14 +137,22 @@ test("signed package reaches the real hook and the standalone Codex doctor throu
       const config = resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: home });
       const pointerPath = path.join(config, "host-runtimes/current.json");
       const pointerBefore = await fs.readFile(pointerPath, "utf8");
-      if (index === 0) {
-        await shellTest.test("the install receipt diagnoses a broken MCP command", async () => {
-          const codexHome = path.join(home, "doctor's profile");
+      if (index === 0) for (const [server, profile] of [["fippo-runtime", "fippo"], ["trelio-runtime", "unified"]]) {
+        await shellTest.test(`the install receipt diagnoses a broken MCP command for ${server}`, async () => {
+          const codexHome = path.join(home, `doctor's profile ${profile}`);
+          // A disabled plugin marks a profile that may own historical App
+          // cards. Let the signed installer choose its actual registrations.
+          if (server === "trelio-runtime") {
+            await fs.mkdir(codexHome);
+            await fs.writeFile(path.join(codexHome, "config.toml"),
+              '[plugins."trelio-agent-workspaces@trelio-plugins"]\nenabled = false\n');
+          }
           const standalone = await runProcess(process.execPath, [
             path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "codex", "install",
           ], { ...environment, CODEX_HOME: codexHome });
           assert.equal(standalone.code, 0, standalone.stderr);
-          const { configurationPath, diagnosticCommand } = JSON.parse(standalone.stdout);
+          const { configurationPath, diagnosticCommand, serverName } = JSON.parse(standalone.stdout);
+          assert.equal(serverName, server);
           assert.equal(configurationPath, path.join(codexHome, "config.toml"));
           const diagnose = () => runProcess(diagnosticCommand.command, diagnosticCommand.args, environment);
           const healthy = await diagnose();
@@ -154,15 +162,16 @@ test("signed package reaches the real hook and the standalone Codex doctor throu
           assert.equal(healthyReport.configuration.status, "configured");
           assert.equal(healthyReport.hostRuntime.loadedVersion, "0.0.0");
 
-          // Break the model-facing registration while leaving the signed
-          // terminal launcher and the historical App registration installed.
+          // Break only the model-facing command. The independent terminal
+          // launcher and any historical App registration must remain intact.
           const healthyConfig = await fs.readFile(configurationPath, "utf8");
           const missingCommand = path.join(home, "private-fixture-command-does-not-exist");
-          const brokenConfig = healthyConfig.replace(`command = ${JSON.stringify(diagnosticCommand.command)}`,
-            `command = ${JSON.stringify(missingCommand)}`);
+          const registration = `[mcp_servers.${server}]\ncommand = `;
+          const brokenConfig = healthyConfig.replace(registration + JSON.stringify(diagnosticCommand.command),
+            registration + JSON.stringify(missingCommand));
           assert.notEqual(brokenConfig, healthyConfig);
           await fs.writeFile(configurationPath, brokenConfig);
-          assert.equal(spawnSync(missingCommand, [diagnosticCommand.args[0], "mcp", "--codex", "unified"]).error?.code, "ENOENT");
+          assert.equal(spawnSync(missingCommand, [diagnosticCommand.args[0], "mcp", "--codex", profile]).error?.code, "ENOENT");
           const terminal = process.platform === "win32"
             ? [windowsPowerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", diagnosticCommand.shellCommand]]
             : ["/bin/sh", ["-c", diagnosticCommand.shellCommand]];
@@ -172,7 +181,7 @@ test("signed package reaches the real hook and the standalone Codex doctor throu
           const report = JSON.parse(broken.stdout);
           assert.equal(report.status, "action_required");
           assert.equal(report.configuration.issue.code, "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED");
-          assert.match(report.configuration.issue.message, /trelio-runtime\.command/u);
+          assert.ok(report.configuration.issue.message.includes(`${server}.command`), report.configuration.issue.message);
           assert.equal(await fs.readFile(configurationPath, "utf8"), brokenConfig);
         });
       }

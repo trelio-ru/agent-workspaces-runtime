@@ -708,7 +708,7 @@ export const buildTrelioInstallationDiagnostic = ({
         },
         instructionRefresh: {
           when: "workingFolder.refresh exists and the exact scope protected read succeeded",
-          instructions: "A diagnostic request includes refreshing the existing managed Trelio instructions unless the user forbids changes. Explain the exact local file delta, execute refresh.action unchanged, and verify its result. All other repairs require their existing setup/approval flow. Do not create/rebind scope, change trust/OAuth or use shell edits. Stale plans need a fresh diagnosis. Report the new-chat/session requirement after apply; unchanged templates are a no-op.",
+          instructions: "A diagnostic request includes refreshing the existing managed Fippo instructions unless the user forbids changes. Explain the exact local file delta, execute refresh.action unchanged, and verify its result. All other repairs require their existing setup/approval flow. Do not create/rebind scope, change trust/OAuth or use shell edits. Stale plans need a fresh diagnosis. Report the new-chat/session requirement after apply; unchanged templates are a no-op.",
         },
       } : {}),
       separation: [

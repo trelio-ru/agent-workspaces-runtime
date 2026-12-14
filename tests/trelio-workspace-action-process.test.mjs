@@ -469,7 +469,7 @@ test("Workspace bridge distinguishes a missing active Run from a legacy-layout b
   const fixture = await createFixture(t);
   const outcome = await fixture.run({ activeRunFailure: true });
   assert.equal(outcome.error?.code, "TRELIO_WORKSPACE_ACTIVE_RUN_REQUIRED");
-  assert.equal(outcome.error.message.includes("активный Trelio Agent Run"), true);
+  assert.equal(outcome.error.message.includes("активный Fippo Agent Run"), true);
   assert.deepEqual(outcome.error.details, {
     requiredAction: "prepare_and_open_workspace_run",
     reasonCode: "READ_ONLY_INSPECTION",

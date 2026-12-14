@@ -356,7 +356,7 @@ export class WorkspaceRunReclaimRequiredError extends Error {
   }
 }
 
-const ACTIVE_RUN_MESSAGE = "Для этого действия нужен открытый активный Trelio Agent Run. "
+const ACTIVE_RUN_MESSAGE = "Для этого действия нужен открытый активный Fippo Agent Run. "
   + "Подготовьте нужную папку через prepare_agent_workspace_run, выполните возвращённый "
   + "open и повторите исходное действие один раз. Отсутствие .trelio-run.json в read-only "
   + "inspection является штатным и само по себе не означает старую локальную структуру.";
