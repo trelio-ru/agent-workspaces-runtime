@@ -2988,8 +2988,9 @@ client-facing projection of typed protocol results. Cover original file delivery
 and encrypted continuations as well as open/inspect; preserve native arguments
 and all existing admission, scope and approval guards.
 Kimi's MCP discovery, invocation and local continuation guidance belong to
-its MCP. The shared folder block contains only the binding and the instruction
-to use Trelio for every request. Refresh replaces the managed range in place.
+its MCP. The shared English Fippo folder block contains the binding and the
+context instruction. The ordinary diagnostic refresh migrates published Russian
+declarations in place and preserves their exact scope and surrounding bytes.
 See [Kimi Work](docs/agent-workspace-runtime.md#kimi-work).
 [Xiaomi MiMo Desktop](docs/agent-workspace-runtime.md#xiaomi-mimo-desktop)
 shares the guarded Kimi stdio transport. Its two JSONC entries use its own

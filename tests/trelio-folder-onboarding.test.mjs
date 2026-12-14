@@ -112,9 +112,9 @@ for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deep
     assert.equal(result.status, "applied");
     const current = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
     assert.equal(current, personal + "\n" + [
-      "<!-- trelio-agent-workspaces:start -->", "## Trelio", "",
-      'Папка привязана к компании «Тестовая компания» (`test-company`). Это контекст работы, а не привязка Git-репозитория.', "",
-      "Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.",
+      "<!-- trelio-agent-workspaces:start -->", "## Fippo", "",
+      'This folder is linked to the company "Тестовая компания" (`test-company`).', "",
+      "Use Fippo context for every request in this folder.",
       "<!-- trelio-agent-workspaces:end -->", "",
     ].join("\n"));
     assert.equal((current.match(/trelio-agent-workspaces:start/gu) ?? []).length, 1);
@@ -468,11 +468,12 @@ const configuredRoot = async (instructionTarget = "AGENTS.md", project = null) =
   const prepared = await prepareTrelioFolderOnboarding({ folderPath: root, instructionTarget, ...binding });
   await applyTrelioFolderOnboarding(prepared.plan.apply.arguments.parameters);
   if (project) {
-    // Fixture for a managed project binding written by a previously released runtime.
+    // New setup is company-only. A diagnostic refresh still writes the project
+    // declaration in the current format when it migrates an older binding.
     const file = path.join(root, instructionTarget);
     const content = await fs.readFile(file, "utf8");
-    await fs.writeFile(file, content.replace("Для любого запроса",
-      `Работа ограничена проектом «${project.name}» (\`${project.slug}\`).\n\nДля любого запроса`));
+    await fs.writeFile(file, content.replace("Use Fippo context",
+      `Work is limited to the project "${project.name}" (\`${project.slug}\`).\n\nUse Fippo context`));
   }
   return root;
 };
@@ -480,7 +481,7 @@ const configuredRoot = async (instructionTarget = "AGENTS.md", project = null) =
 const makeTemplateOutdated = async (root, instructionTarget = "AGENTS.md") => {
   const filePath = path.join(root, instructionTarget);
   const current = await fs.readFile(filePath, "utf8");
-  const outdated = current.replace("## Trelio", "## Trelio (old template)");
+  const outdated = current.replace("## Fippo", "## Fippo (old template)");
   await fs.writeFile(filePath, outdated);
   return { current, outdated };
 };
@@ -499,9 +500,14 @@ test("diagnostics without the client root do not infer a working folder", async 
     { code: "TRELIO_FOLDER_ONBOARDING_INVALID_INPUT" });
 });
 
-// Published onboarding templates predating runtime-owned folder refresh.
-// Keep fictional names/slugs; production instruction files never become fixtures.
+// Published Russian folder formats. Use fictional names and slugs so tests
+// can exercise migration without reading anyone's actual binding.
+const russianCompanySentence = 'Папка привязана к компании «Тестовая компания» (`test-company`). Это контекст работы, а не привязка Git-репозитория.';
+const englishCompanySentence = 'This folder is linked to the company "Тестовая компания" (`test-company`).';
+const russianProjectSentence = 'Работа ограничена проектом «Рабочий проект» (`work-project`).';
+const englishProjectSentence = 'Work is limited to the project "Рабочий проект" (`work-project`).';
 const legacyCompanySentences = [
+  russianCompanySentence,
   'Эта обычная локальная папка задаёт Trelio-контекст компании «Тестовая компания»\n(`test-company`) и не связывает с Trelio Git-репозиторий.',
   'Эта обычная локальная папка задаёт Trelio-контекст компании «Тестовая компания» (`test-company`) и не связывает с Trelio Git-репозиторий.',
   'Эта рабочая папка связана с компанией Trelio «Тестовая компания» (`test-company`).',
@@ -518,7 +524,7 @@ for (const [index, sentence] of legacyCompanySentences.entries()) {
       const target = path.join(root, "AGENTS.md");
       const prefix = "# Personal  \r\n\r\n";
       const suffix = "\r\n\r\nKeep this rule  \r\n";
-      const block = legacyManagedBlock(sentence, projectBound ? 'Работа ограничена проектом «Рабочий проект» (`work-project`).' : "")
+      const block = legacyManagedBlock(sentence, projectBound ? russianProjectSentence : "")
         .replaceAll("\n", "\r\n");
       const before = prefix + block + suffix;
       await fs.writeFile(target, before);
@@ -532,25 +538,31 @@ for (const [index, sentence] of legacyCompanySentences.entries()) {
         { code: "TRELIO_FOLDER_ONBOARDING_BINDING_MISMATCH" });
       await applyTrelioFolderOnboarding(parameters);
       const after = await fs.readFile(target, "utf8");
-      assert.ok(after.startsWith(prefix));
-      assert.ok(after.endsWith(suffix));
-      assert.match(after, /Папка привязана к компании «Тестовая компания» \(`test-company`\)/u);
-      assert.equal((after.match(/Работа ограничена проектом/gu) ?? []).length, projectBound ? 1 : 0);
-      assert.equal((await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex")).status, "ready");
+      assert.equal(after, prefix + [
+        "<!-- trelio-agent-workspaces:start -->", "## Fippo", "", englishCompanySentence, "",
+        ...(projectBound ? [englishProjectSentence, ""] : []),
+        "Use Fippo context for every request in this folder.", "<!-- trelio-agent-workspaces:end -->",
+      ].join("\n") + suffix);
+      const repeated = await prepareTrelioFolderDiagnostic({ folderPath: root }, "codex");
+      assert.equal(repeated.status, "ready");
+      assert.deepEqual(repeated.scope, diagnostic.scope);
     });
   }
 }
 
-test("legacy scope parsing rejects mixed, duplicated and malformed declarations without widening", async () => {
-  const canonical = 'Папка привязана к компании «Тестовая компания» (`test-company`). Это контекст работы, а не привязка Git-репозитория.';
-  const legacy = legacyCompanySentences[0];
+test("scope parsing rejects mixed, duplicated and malformed declarations without widening", async () => {
+  const legacy = legacyCompanySentences[1];
   for (const [company, project] of [
-    [legacy + "\n" + canonical, ""], [legacy + "\n" + legacy, ""],
+    [legacy + "\n" + russianCompanySentence, ""], [legacy + "\n" + legacy, ""],
+    [englishCompanySentence + "\n" + russianCompanySentence, ""],
+    [englishCompanySentence, englishProjectSentence + "\n" + russianProjectSentence],
+    [englishCompanySentence, englishProjectSentence.replace('project "', 'project"')],
+    [englishCompanySentence, englishProjectSentence.replace("work-project", "invalid.project")],
     [legacy.replace("test-company", "invalid.company"), ""],
     [legacy, 'Работа ограничена проектом «Проект» (`invalid.project`).'],
     [legacy, ' Работа ограничена проектом «Проект» (`work-project`).'],
     [legacy, 'Работа ограничена проектом«Проект» (`work-project`).'],
-    [legacy + '\n' + canonical.replace('компании «', 'компании«'), ""],
+    [legacy + '\n' + russianCompanySentence.replace('компании «', 'компании«'), ""],
     [legacy, 'Работа ограничена проектом «Проект» (`work-project`).\nРабота ограничена проектом «Другой» (`other`).'],
   ]) {
     const root = await makeRoot();
@@ -569,11 +581,12 @@ test("diagnostic refresh replaces the published direct-only rule and preserves p
   // This was written by the signed runtime even when the client used the
   // new stdio MCP. Fresh setup and refresh must agree on the replacement.
   const directOnlyRule = "Codex: direct mcp__trelio.get_task вне functions.exec; ALL_TOOLS ≠ direct inventory, ready/CLI ≠ tools модели. Нет direct schema – сразу read-only trelio-diagnostics.";
-  const outdated = current.replace(
-    "Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.",
-    directOnlyRule + "\nМультитул: после open и inspect прочитай файлы из authorityReadPlan.",
-  );
-  assert.ok(outdated !== current, "the published rule must differ from the generated block");
+  const outdated = [
+    "<!-- trelio-agent-workspaces:start -->", "## Trelio", "", russianCompanySentence, "",
+    russianProjectSentence, "", directOnlyRule,
+    "Мультитул: после open и inspect прочитай файлы из authorityReadPlan.",
+    "<!-- trelio-agent-workspaces:end -->", "",
+  ].join("\n");
   const prefix = "# Personal  \r\n\r\n";
   const suffix = "\r\n\r\nKeep this rule  \r\n";
   await fs.writeFile(path.join(root, "AGENTS.md"), prefix + outdated + suffix);
@@ -808,7 +821,7 @@ test("an active AGENTS.override.md requires an explicit target decision", async 
   });
   assert.equal(prepared.plan.instructionTarget, "AGENTS.override.md");
   assert.match(prepared.plan.preview.managedBlock, /Тестовая компания/u);
-  assert.match(prepared.plan.preview.managedBlock, /Для любого запроса в этой папке используй рабочий контекст Трелио/u);
+  assert.match(prepared.plan.preview.managedBlock, /Use Fippo context for every request in this folder\./u);
 });
 
 const prepareLegacyGitOnboarding = (input, dependencies) =>

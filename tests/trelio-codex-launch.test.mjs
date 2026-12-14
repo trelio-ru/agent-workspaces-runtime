@@ -838,7 +838,7 @@ test("manual Codex onboarding configures only the native chat's selected root an
   assert.deepEqual(JSON.parse((await call(selected, { threadId })).result.content[0].text), { connected: true });
   const saved = await fs.readFile(path.join(selected, "AGENTS.md"), "utf8");
   assert.ok(saved.startsWith(personal));
-  assert.match(saved, /Папка привязана к компании.+`company-a`/u);
+  assert.match(saved, /This folder is linked to the company .+`company-a`/u);
   assert.equal(projectReads, 1, "The already bound folder needs no native selection read on retry");
   assert.equal(fixture.puts, 1);
 });

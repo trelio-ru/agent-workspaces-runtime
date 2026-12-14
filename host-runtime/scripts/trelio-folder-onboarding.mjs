@@ -369,24 +369,27 @@ export const readManagedBinding = (text) => {
   // Normalize CRLF for parsing only. CAS and the refresh writer still use the
   // original snapshot, preserving every personal byte outside the block.
   const block = text.slice(ranges[0].start, ranges[0].end).replaceAll("\r\n", "\n");
-  const companyLines = [...block.matchAll(/^Папка привязана к компании «(.+)» \(`([a-z0-9_-]+)`\)\. Это контекст работы, а не привязка Git-репозитория\.$/gmu)];
-  // Legacy registry: folder-managed-binding-sentences. These exact published
-  // pre-runtime templates contain the same explicit company slug. Read them
-  // through the ordinary same-scope refresh; do not infer a scope from prose.
-  const legacyCompanyLines = [
+  // Legacy registry: folder-managed-binding-ru and folder-managed-binding-sentences.
+  // Accept the published Russian declarations so the ordinary refresh can
+  // migrate them in place after reading their exact scope.
+  const companyLines = [
+    ...block.matchAll(/^This folder is linked to the company "(.+)" \(`([a-z0-9_-]+)`\)\.$/gmu),
+    ...block.matchAll(/^Папка привязана к компании «(.+)» \(`([a-z0-9_-]+)`\)\. Это контекст работы, а не привязка Git-репозитория\.$/gmu),
     ...block.matchAll(/^Эта обычная локальная папка задаёт Trelio-контекст компании «(.+)»(?:\n| )\(`([a-z0-9_-]+)`\) и не связывает с Trelio Git-репозиторий\.$/gmu),
     ...block.matchAll(/^Эта рабочая папка связана с компанией Trelio «(.+)» \(`([a-z0-9_-]+)`\)\.$/gmu),
   ];
-  const allCompanyLines = [...companyLines, ...legacyCompanyLines];
-  const projectLines = [...block.matchAll(/^Работа ограничена проектом «(.+)» \(`([a-z0-9_-]+)`\)\.$/gmu)];
+  const projectLines = [
+    ...block.matchAll(/^Work is limited to the project "(.+)" \(`([a-z0-9_-]+)`\)\.$/gmu),
+    ...block.matchAll(/^Работа ограничена проектом «(.+)» \(`([a-z0-9_-]+)`\)\.$/gmu),
+  ];
   // A malformed project line must never silently widen a project binding to
   // company scope. Count the recognized prefixes as well as exact valid lines.
   // Recognize the declaration prefix even when its separator is damaged.
   // Otherwise a missing space before «project» could silently remove the
   // project restriction while leaving a valid company line behind.
-  const companyPrefixes = [...block.matchAll(/^[\t ]*(?:Папка привязана к компании|Эта обычная локальная папка задаёт Trelio-контекст компании|Эта рабочая папка связана с компанией Trelio)/gmu)];
-  const projectPrefixes = [...block.matchAll(/^[\t ]*Работа ограничена проектом/gmu)];
-  if (allCompanyLines.length !== 1 || companyPrefixes.length !== allCompanyLines.length
+  const companyPrefixes = [...block.matchAll(/^[\t ]*(?:This folder is linked to the company|Папка привязана к компании|Эта обычная локальная папка задаёт Trelio-контекст компании|Эта рабочая папка связана с компанией Trelio)/gmu)];
+  const projectPrefixes = [...block.matchAll(/^[\t ]*(?:Work is limited to the project|Работа ограничена проектом)/gmu)];
+  if (companyLines.length !== 1 || companyPrefixes.length !== companyLines.length
     || projectLines.length > 1 || projectPrefixes.length !== projectLines.length) {
     throw new TrelioFolderOnboardingError(
       "TRELIO_FOLDER_ONBOARDING_BINDING_AMBIGUOUS",
@@ -395,7 +398,7 @@ export const readManagedBinding = (text) => {
   }
   const decodeName = (value) => value.replace(/\\([\\`*_<>])/gu, "$1");
   return {
-    company: { name: decodeName(allCompanyLines[0][1]), slug: allCompanyLines[0][2] },
+    company: { name: decodeName(companyLines[0][1]), slug: companyLines[0][2] },
     ...(projectLines.length ? {
       project: { name: decodeName(projectLines[0][1]), slug: projectLines[0][2] },
     } : {}),
@@ -740,20 +743,20 @@ const replaceExistingManagedBlock = (text, block) => {
 const buildManagedBindingBlock = ({ company, project }) => {
   const lines = [
     MANAGED_START,
-    "## Trelio",
+    "## Fippo",
     "",
-    `Папка привязана к компании «${company.name}» (\`${company.slug}\`). Это контекст работы, а не привязка Git-репозитория.`,
+    `This folder is linked to the company "${company.name}" (\`${company.slug}\`).`,
     "",
   ];
   if (project) {
     lines.push(
-      `Работа ограничена проектом «${project.name}» (\`${project.slug}\`).`,
+      `Work is limited to the project "${project.name}" (\`${project.slug}\`).`,
       "",
     );
   }
-  // The binding can be read by several clients in the same folder. Keep
-  // tool names and operational procedures in their MCP contracts.
-  lines.push("Для любого запроса в этой папке используй рабочий контекст Трелио в указанной области.", MANAGED_END);
+  // Several clients can refresh the same folder. Keep this template language
+  // fixed and let the authenticated MCP rules supply each user's reply language.
+  lines.push("Use Fippo context for every request in this folder.", MANAGED_END);
   return lines.join("\n");
 };
 
