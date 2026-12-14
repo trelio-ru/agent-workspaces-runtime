@@ -9,6 +9,34 @@ export const safeHttpFailure = (value) => {
   } catch { return {}; }
 };
 
+// Serialized into the isolated top-frame reader. Nothing from the page is
+// returned verbatim: error pages can echo request parameters or form data.
+export function recognizeBrowserHttpNotice(status, renderedText) {
+  const text = renderedText.slice(0, 2048).replace(/\s+/gu, ' ').trim();
+  if (status >= 500) {
+    if (/(?:ведутся|проводятся) (?:плановые )?технические работы|^технические работы(?:[ .!]|$)|\b(?:under maintenance|scheduled maintenance|maintenance in progress)\b/iu.test(text))
+      return 'maintenance';
+    if (/сервис временно недоступен|сайт временно недоступен|\b(?:temporarily unavailable|service unavailable)\b/iu.test(text))
+      return 'temporarily_unavailable';
+  }
+  if (status === 429 && /слишком много запросов|превышен лимит запросов|\b(?:too many requests|rate limit exceeded)\b/iu.test(text))
+    return 'request_limit';
+  if (status === 403 && /доступ (?:запрещ[её]н|ограничен)|\baccess denied\b/iu.test(text))
+    return 'access_denied';
+  return null;
+}
+
+// Keep the receipt closed across the worker/host boundary. The presentation
+// is generated here, independently of any raw response text or headers.
+export function browserHttpNoticeMessage(status, notice) {
+  if (!Number.isInteger(status) || status < 400 || status > 599) return undefined;
+  if (status >= 500 && notice === 'maintenance') return 'The page says maintenance is in progress.';
+  if (status >= 500 && notice === 'temporarily_unavailable') return 'The page says the service is temporarily unavailable.';
+  if (status === 429 && notice === 'request_limit') return 'The page says the request limit was reached.';
+  if (status === 403 && notice === 'access_denied') return 'The page says access is denied.';
+  return undefined;
+}
+
 // Hash changes in a SPA do not load another document. Paths and queries remain
 // exact in RAM so a failed callback cannot be attributed to a different page.
 const documentUrl = (value) => { const url = new URL(value); url.hash = ""; return url.href; };

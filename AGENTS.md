@@ -89,6 +89,12 @@ publication tooling также остаются вне этого публичн
   перенаправления, порядок ниже экрана, исключения и неполное чтение в
   [контракте браузера](docs/visual-browser.md#ссылки-на-открытые-документы).
 
+- Результат HTTP-ошибки сохраняет код и origin основного ответа. Читаемое
+  пояснение берётся только из закрытой классификации текущего отрисованного
+  документа. Защищённые и заблокированные страницы, произвольный текст,
+  ссылки и допуск к повторному действию из ошибки не выдаются.
+  [Контракт](docs/visual-browser.md#http-error-notices).
+
 - Native exports from an observed file action use Chromium’s launch-private
   download directory and the existing attachment receipt. Match the top frame
   or direct child and the native download item for that one click. Import the

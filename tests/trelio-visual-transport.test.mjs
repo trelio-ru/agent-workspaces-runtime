@@ -53,6 +53,27 @@ test('document refusal exposes only closed browser evidence', () => {
   assert.throws(() => visualStatus('ready', 'none', { documentDiagnostic: evidence }), /VISUAL_RESULT_INVALID/);
 });
 
+test('HTTP failure retains its status and projects only a reviewed visible notice', () => {
+  const failure = { httpStatus: 503, origin: 'https://service.test' };
+  const original = visualStatus('error', 'http_document_failure', failure);
+  const httpNotice = 'maintenance';
+  const updated = visualStatus('error', 'http_document_failure', { ...failure, httpNotice });
+  for (const options of [undefined, { standaloneOperation: 'navigate' }]) {
+    const result = visualMcpResult(parseVisualSkillOutput(JSON.stringify(updated)), options);
+    assert.equal(result.isError, true);
+    assert.equal(result.content.length, 1);
+    const { message, instruction, ...receipt } = JSON.parse(result.content[0].text);
+    assert.deepEqual(receipt, { state: 'error', reason: 'http_document_failure', ...failure, httpNotice });
+    assert.equal(message, 'The page says maintenance is in progress.');
+    assert.equal(JSON.parse(visualMcpResult(original, options).content[0].text).message, undefined);
+  }
+  for (const payload of [
+    { ...updated, httpNotice: 'PRIVATE_PAGE_TEXT' }, { ...updated, httpStatus: 429 },
+    { ...updated, message: 'PRIVATE_PAGE_TEXT' }, { ...updated, state: 'ready' },
+    { kind: updated.kind, state: 'error', reason: 'operation_failed', httpNotice },
+  ]) assert.throws(() => parseVisualSkillOutput(JSON.stringify(payload)), /VISUAL_RESULT_INVALID/);
+});
+
 test('document retirement explains the failure and offers a read-only navigation at the MCP boundary', () => {
   const evidence = { stage: 'response_interception', frame: 'unresolved', resolution: 'block', failure: 'request_retired' };
   const status = visualStatus('error', 'document_blocked', { documentDiagnostic: evidence });

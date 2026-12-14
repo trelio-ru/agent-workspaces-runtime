@@ -1,4 +1,5 @@
 import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, validExpectedPageUrl, validVisualControlMatch } from './trelio-browser-text.mjs';
+import { browserHttpNoticeMessage } from './trelio-browser-http.mjs';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
@@ -261,7 +262,7 @@ export function normalizeVisualThumbnailPng(bytes, width, height) {
 }
 
 function validateResult(value, discardBrowserColorProfile) {
-  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic', 'manualWindowPresentation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'httpNotice', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic', 'manualWindowPresentation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
   // The host can report the outcome of an explicit handoff without returning
   // window identifiers or page content alongside the protected form.
   if (value.manualWindowPresentation !== undefined && (value.state !== 'manual_input_required' || value.reason !== 'none'
@@ -317,7 +318,8 @@ function validateResult(value, discardBrowserColorProfile) {
     let url;
     try { url = new URL(value.origin); } catch { fail(); }
     if (value.state !== 'error' || !Number.isInteger(value.httpStatus) || value.httpStatus < 400 || value.httpStatus > 599 || url.protocol !== 'https:' || url.origin !== value.origin || url.username || url.password || url.port) fail();
-  } else if (value.httpStatus !== undefined || value.origin !== undefined) fail();
+    if (value.httpNotice !== undefined && !browserHttpNoticeMessage(value.httpStatus, value.httpNotice)) fail();
+  } else if (value.httpStatus !== undefined || value.origin !== undefined || value.httpNotice !== undefined) fail();
   if (value.sessionId !== undefined && !uuid.test(value.sessionId)) fail();
   if (value.hasStoredSession !== undefined && typeof value.hasStoredSession !== 'boolean') fail();
   const hasImage = value.image !== undefined;
@@ -423,6 +425,7 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
 export function visualMcpResult(value, { standaloneOperation } = {}) {
   validateVisualResult(value);
   const { image, kind, ...metadata } = value;
+  if (value.httpNotice !== undefined) metadata.message = browserHttpNoticeMessage(value.httpStatus, value.httpNotice);
   if (value.reason === 'profile_too_large') metadata.message = BROWSER_PROFILE_LIMIT_MESSAGE;
   if (metadata.credentialContentOmitted === true) {
     metadata.instruction = 'This observation includes the form and its controls. Protected field values are omitted. Use the visible controls and the authorized sign-in flow.';

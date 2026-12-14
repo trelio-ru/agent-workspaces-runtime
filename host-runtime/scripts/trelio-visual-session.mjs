@@ -1492,7 +1492,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
  * Top-frame origin, document token, uniqueness, form destination and the whole
  * challenge are checked again immediately before each field and submission.
  */
-export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation, optionLabel) {
+export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation, optionLabel, recognizeHttpNotice) {
   if (window.top !== window) return;
   const documentId = crypto.randomUUID(), spent = new Set();
   const visible = element => {
@@ -1605,12 +1605,23 @@ export function installVisualAuthentication(definition, manualCompletion, select
             && !item.blocked.some(selector => [...document.querySelectorAll(selector)].some(visible)));
         respond(success ? { state: 'success', documentId } : { state: 'unknown' }); return;
       }
-      if (message?.kind === 'authentication-guard') {
+      if (message?.kind === 'authentication-guard' || message?.kind === 'http-error-notice') {
         // A visible credential field determines the capture format. Ordinary
         // actions on an already reviewed redacted form do not read its value.
         // A signed login recipe still owns its own active challenge.
-        const blocked = (message.formActions !== true || definition) && sensitive()
+        const isNotice = message.kind === 'http-error-notice';
+        const blocked = (isNotice || message.formActions !== true || definition) && sensitive()
           || Boolean(definition?.steps.some(step => challenge(step)));
+        if (isNotice) {
+          // Check the document and its authentication form synchronously with
+          // extraction. Return a fixed classification from the rendered body.
+          const current = new URL(location.href);
+          current.hash = '';
+          const body = document.body;
+          const notice = !blocked && current.href === message.url && body?.getClientRects().length
+            ? recognizeHttpNotice(message.httpStatus, body.innerText) : null;
+          respond(notice); return;
+        }
         respond({ blocked: Boolean(blocked), documentId }); return;
       }
       if (message?.kind === 'browser-table-clipboard') {

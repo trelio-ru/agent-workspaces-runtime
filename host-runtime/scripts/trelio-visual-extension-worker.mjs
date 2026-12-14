@@ -392,7 +392,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     tabCleanup = tabCleanup.then(() => chrome.tabs.remove(tab.id)).catch(() => { tabCleanupFailed = true; });
   };
   chrome.tabs.onCreated.addListener(admitTab);
-  const httpFailures = new Map(), blockedRedirects = new Set();
+  const httpFailures = new Map(), mainHttpRequests = new Map(), blockedRedirects = new Set();
   const allowed = raw => {
     try {
       const u = new URL(raw);
@@ -513,7 +513,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     windowDiagnostic('created');
   });
   chrome.tabs.onRemoved.addListener((tabId, info) => {
-    tabBudget.removed(tabId); httpFailures.delete(tabId); documentFailures.delete(tabId); blockedRedirects.delete(tabId); childFrames.delete(tabId);
+    tabBudget.removed(tabId); httpFailures.delete(tabId); mainHttpRequests.delete(tabId);
+    documentFailures.delete(tabId); blockedRedirects.delete(tabId); childFrames.delete(tabId);
     navigationGenerations.delete(tabId);
     rootFrames.delete(tabId);
     secretDocumentMasks.delete(tabId);
@@ -522,10 +523,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (submittedPassword?.tabId === tabId) submittedPassword = undefined;
     if (info.isWindowClosing) windowClosing(info.windowId);
   });
-  // Numeric main-document evidence only: no request/response headers or body,
-  // and no URL path/query leaves this adapter. Transport errors have no status.
+  // Keep the address and native request identity inside the browser. The
+  // public receipt can contain status, origin and a fixed visible notice.
   const mainDocuments = { urls: config.matches, types: ['main_frame'] };
   chrome.webRequest.onBeforeRequest.addListener(details => {
+    if (tabBudget.contains(details.tabId)) mainHttpRequests.set(details.tabId, details.requestId);
     httpFailures.delete(details.tabId);
     // A canceled follow-up can leave the old renderer in place. A tab with a
     // retired unresolved response waits for the replacement's native commit.
@@ -543,7 +545,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }, mainDocuments);
   chrome.webRequest.onHeadersReceived.addListener(details => {
     const url = new URL(details.url);
-    if (url.protocol === 'https:' && allowed(details.url) && details.statusCode >= 400 && details.statusCode <= 599) httpFailures.set(details.tabId, { origin: url.origin, httpStatus: details.statusCode });
+    if (url.protocol === 'https:' && allowed(details.url) && mainHttpRequests.get(details.tabId) === details.requestId
+      && details.statusCode >= 400 && details.statusCode <= 599) {
+      url.hash = '';
+      httpFailures.set(details.tabId, { url: url.href, origin: url.origin, httpStatus: details.statusCode });
+    }
   }, { urls: config.matches, types: ['main_frame'] });
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.kind === 'trelio-svg-rasterizer-result') {
@@ -1818,6 +1824,47 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       .finally(() => { execution.settled = true; });
     return awaitExecution(execution);
   }
+
+  async function describeHttpFailure(tab, evidence) {
+    const result = { state: 'error', reason: 'http_document_failure', origin: evidence.origin, httpStatus: evidence.httpStatus };
+    // A provisional same-URL navigation can still be displaying the old
+    // document. Also skip statuses for which the reader has no notice type.
+    if (tab.status !== 'complete' || evidence.httpStatus < 500 && ![403, 429].includes(evidence.httpStatus)) return result;
+    const tabId = tab.id;
+    const generation = navigationGeneration(tabId);
+    let active = true;
+    const current = () => active && !manual && !authenticating && !guardFailed && !currentDialog()
+      && !documentFailures.has(tabId) && httpFailures.get(tabId) === evidence
+      && navigationGeneration(tabId) === generation && Date.now() < config.deadlineAt;
+    if (!current()) return result;
+
+    const inspect = async () => {
+      // Reuse the already owned renderer. A refused response may have left
+      // the previous page or Chromium's own error document on the screen.
+      const { frameTree: { frame: before } } = await command(tabId, 'Page.getFrameTree');
+      if (!current() || before.mimeType !== 'text/html' || before.url.split('#')[0] !== evidence.url
+        || isSecretDocumentMasked(tabId, before.loaderId)) return result;
+      const httpNotice = await chrome.tabs.sendMessage(tabId, {
+        kind: 'http-error-notice', url: evidence.url, httpStatus: evidence.httpStatus,
+      }, { frameId: 0 });
+      if (!httpNotice || !current()) return result;
+      const { frameTree: { frame: after } } = await command(tabId, 'Page.getFrameTree');
+      return current() && after.id === before.id && after.loaderId === before.loaderId
+        && after.url.split('#')[0] === evidence.url && !isSecretDocumentMasked(tabId, after.loaderId)
+        ? { ...result, httpNotice } : result;
+    };
+    // An auxiliary renderer read must never replace a useful HTTP status
+    // with an operation timeout or consume the remaining browser lease.
+    let timer;
+    try {
+      return await Promise.race([
+        inspect(),
+        new Promise(resolve => { timer = setTimeout(() => resolve(result), Math.min(1500, config.deadlineAt - Date.now())); }),
+      ]);
+    } catch { return result; }
+    finally { active = false; clearTimeout(timer); }
+  }
+
   async function captureImageValue(navigationStage) {
     frame = undefined;
     navigationStage?.('observe_tab');
@@ -1830,9 +1877,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const until = Math.min(Date.now() + 8000, config.deadlineAt);
     while (tab.status === 'loading' && Date.now() < until) { await pause(100); tab = await chrome.tabs.get(tab.id); }
     allowedNavigation(tab.url);
-    // The numeric status describes the exact main response even when the
-    // MIME guard also refused it. Report it before any renderer observation.
-    if (httpFailures.has(tab.id)) return { state: 'error', reason: 'http_document_failure', ...httpFailures.get(tab.id) };
+    const httpFailure = httpFailures.get(tab.id);
+    if (httpFailure) return describeHttpFailure(tab, httpFailure);
     // Capture the selected renderer without selecting its browser tab: on
     // macOS even tabs.update({active:true}) can activate the containing app.
     navigationStage?.('observe_attach');
@@ -2163,7 +2209,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const until = Math.min(Date.now() + 8000, config.deadlineAt);
     while (tab.status === 'loading' && Date.now() < until) { await pause(100); tab = await chrome.tabs.get(tab.id); }
     allowedNavigation(tab.url);
-    if (httpFailures.has(tab.id)) return { state: 'error', reason: 'http_document_failure', ...httpFailures.get(tab.id) };
+    const httpFailure = httpFailures.get(tab.id);
+    if (httpFailure) return describeHttpFailure(tab, httpFailure);
     navigationStage?.('observe_attach');
     await attach(tab.id);
     if (documentFailures.has(tab.id)) throw documentBlocked(documentFailures.get(tab.id));

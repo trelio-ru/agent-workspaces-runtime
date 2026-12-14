@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { createDocumentHttpObserver, safeHttpFailure } from '../host-runtime/scripts/trelio-browser-session.mjs';
+import { runInNewContext } from 'node:vm';
+import { createDocumentHttpObserver, recognizeBrowserHttpNotice, safeHttpFailure } from '../host-runtime/scripts/trelio-browser-session.mjs';
+import { installVisualAuthentication } from '../host-runtime/scripts/trelio-visual-session.mjs';
 const fixture = () => {
   const context = new EventEmitter();
   const page = { url: () => page.current, isClosed: () => false, mainFrame: () => frame, current: 'https://service.test/' };
@@ -48,4 +50,50 @@ test('safe metadata validates numeric status and canonical HTTPS origin without 
   for (const httpStatus of [true, '503', 399, 600, NaN, 503.5]) assert.deepEqual(safeHttpFailure({ httpStatus, origin: 'https://service.test' }), {});
   for (const origin of ['http://service.test', 'https://service.test/path', 'https://u:p@service.test', 'https://service.test:8443', 'https://service.test?secret=x']) assert.deepEqual(safeHttpFailure({ httpStatus: 503, origin }), {});
   assert.deepEqual(safeHttpFailure({ httpStatus: 429, origin: 'https://service.test', body: 'secret', headers: {} }), { httpStatus: 429, origin: 'https://service.test' });
+});
+
+test('HTTP notice recognizes the visible explanation instead of assuming it from the status', () => {
+  assert.equal(recognizeBrowserHttpNotice(503, 'На портале ведутся\nтехнические работы. Код заявки: PRIVATE'), 'maintenance');
+  assert.equal(recognizeBrowserHttpNotice(503, 'Scheduled maintenance — expected back soon'), 'maintenance');
+  assert.equal(recognizeBrowserHttpNotice(503, 'Service Unavailable'), 'temporarily_unavailable');
+  assert.equal(recognizeBrowserHttpNotice(503, 'Request reference SECRET. Contact support.'), null);
+  assert.equal(recognizeBrowserHttpNotice(429, 'Слишком много запросов'), 'request_limit');
+  assert.equal(recognizeBrowserHttpNotice(403, 'Доступ запрещён'), 'access_denied');
+  assert.equal(recognizeBrowserHttpNotice(403, 'Maintenance in progress'), null);
+  assert.equal(recognizeBrowserHttpNotice(503, ' '.repeat(2048) + 'Under maintenance'), null);
+});
+
+test('isolated notice reader returns only a code from the current non-credential document', () => {
+  let handler, hasPassword = false, bodyReads = 0;
+  const top = {}; top.top = top;
+  class CredentialField {
+    closest() { return null; }
+    getBoundingClientRect() { return { width: 10, height: 10 }; }
+  }
+  const window = top;
+  const location = new URL('https://service.test/current#section');
+  const document = {
+    body: { getClientRects: () => [1], get innerText() { bodyReads++; return 'Ведутся технические работы. PRIVATE_TEXT'; } },
+    querySelectorAll: () => hasPassword ? [new CredentialField()] : [],
+  };
+  const runtime = { id: 'extension', onMessage: { addListener: value => { handler = value; } } };
+  // Use the same serialized content adapter as the extension, with no
+  // dependency on closures or access to the page's JS world.
+  runInNewContext(`(${installVisualAuthentication.toString()})(null, null, null, null, ${recognizeBrowserHttpNotice.toString()})`, {
+    window, location, document, URL, crypto, chrome: { runtime }, HTMLElement: CredentialField,
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+  });
+  const inspect = (url, sender = runtime.id) => {
+    let reply;
+    handler({ kind: 'http-error-notice', url, httpStatus: 503 }, { id: sender }, value => { reply = value; });
+    return reply;
+  };
+  assert.equal(inspect('https://service.test/previous'), null);
+  assert.equal(inspect('https://service.test/current', 'other-extension'), undefined);
+  hasPassword = true;
+  assert.equal(inspect('https://service.test/current'), null);
+  assert.equal(bodyReads, 0);
+  hasPassword = false;
+  assert.equal(inspect('https://service.test/current'), 'maintenance');
+  assert.equal(bodyReads, 1);
 });
