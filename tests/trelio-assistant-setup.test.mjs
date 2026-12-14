@@ -1847,7 +1847,7 @@ test('assistant lifecycle uses the native target scope and keeps draft/pause out
       }
       return {run:{id:p.runId,workspaceId:p.workspaceId}};
     },
-    readBoundedResponseBuffer:async value=>Buffer.from(JSON.stringify(value)),ensurePrivateDirectory:async()=>{},
+    readBoundedResponseBuffer:async value=>Buffer.from(JSON.stringify(value)),assertPrivatePathKind:async()=>{},
     formatBridgeCommandError:error=>String(error.code??'UNKNOWN'),runWorkspaceCommand:async args=>{
       calls++;
       const option=name=>{const i=args.indexOf('--'+name);return i<0?'':args[i+1];};
@@ -1892,7 +1892,6 @@ test('assistant reuses the shared local recovery and keeps heartbeat/status on i
     await native.writePrivateJsonFile(path.join(root,'.trelio-run.json'),{schemaVersion:3,...identity,
       origin:identity.origin,workspaceId:p.workspaceId,runId,workspaceDirectory:path.join(root,'workspace')});
   };
-  await metadata(base,oldRun);await fs.writeFile(oldFile,'synthetic unsaved original\n',{mode:0o600});
   const earlier=workspaceRecoveryDirectory(base,p.workspaceId,randomUUID());
   const otherEarlier=workspaceRecoveryDirectory(earlier,p.workspaceId,randomUUID());
   await metadata(earlier,randomUUID());await metadata(otherEarlier,randomUUID());
@@ -1906,9 +1905,9 @@ test('assistant reuses the shared local recovery and keeps heartbeat/status on i
   let openCalls=0,allowed=true;const actions=[];
   const common={resolveWorkspaceBridgeConfigDirectory:()=>config,requireToken:async()=>({}),
     request:async()=>{if(!allowed)throw Object.assign(new Error('synthetic revoked'),{code:'ASSISTANT_ACCESS_DENIED'});
-      return {run:{id:p.runId,workspaceId:p.workspaceId}};},
+      return {run:{id:p.runId,workspaceId:p.workspaceId,status:'running',baseHead:'a'.repeat(40)}};},
     readBoundedResponseBuffer:async value=>Buffer.from(JSON.stringify(value)),
-    ensurePrivateDirectory:native.ensurePrivateDirectory,formatBridgeCommandError:native.formatBridgeCommandError,
+    ensurePrivateDirectory:native.ensurePrivateDirectory,assertPrivatePathKind:native.assertPrivatePathKind,formatBridgeCommandError:native.formatBridgeCommandError,
     runWorkspaceCommand:async args=>{
       actions.push({args,cwd:process.cwd()});
       if(args[0]==='open'){
@@ -1926,6 +1925,20 @@ test('assistant reuses the shared local recovery and keeps heartbeat/status on i
   const withProfile=async action=>action({identity,prepareWorkspaceRun:async()=>null,
     host:{readActivePass:async()=>active},store:{get:async()=>({state:{runtimeSessionId:p.runtimeSessionId}})}});
   const runPlan=raw=>executeAssistantWorkspacePlan(raw,{withProfile,loadCommon:async()=>common});
+  const status={...raw,localAction:{schemaVersion:1,operation:'status',parameters:{},runIdentity:plan.runIdentity}};
+  // The target Run was admitted but open has not yet registered a checkout.
+  // The prior Run still owns the canonical root. Its files must stay private.
+  const beforeCheckout=await runPlan(status);
+  assert.equal(beforeCheckout.localWorkspaceState,'unverified');
+  await assert.rejects(fs.stat(base),{code:'ENOENT'});
+  await metadata(base,oldRun);await fs.writeFile(oldFile,'synthetic unsaved original\n',{mode:0o600});
+  const beforeOpen=await runPlan(status);
+  assert.deepEqual(beforeOpen,{schemaVersion:1,operation:'status',stdout:'',stderr:'',
+    nativeRunStatus:{status:'running',baseHead:'a'.repeat(40),candidateHead:null},localWorkspaceState:'unverified'});
+  assert.equal(actions.length,0);
+  await assert.rejects(runPlan({...status,localAction:{...status.localAction,operation:'heartbeat'}}),
+    {code:'ASSISTANT_WORKSPACE_BINDING_CHANGED'});
+  assert.equal(actions.length,0);
   let scheduled;
   const options={configDirectory:config,runPlan,
     heartbeatOptions:{scheduleTimer:callback=>(scheduled=callback),cancelTimer:()=>{}}};
@@ -1940,7 +1953,6 @@ test('assistant reuses the shared local recovery and keeps heartbeat/status on i
     assert.equal(await resolveAssistantWorkspaceRoot(config,plan),recovered);
   }finally{executor.stop();}
   const restarted=await createAssistantWorkspaceExecutor(options);
-  const status={...raw,localAction:{schemaVersion:1,operation:'status',parameters:{},runIdentity:plan.runIdentity}};
   try{
     await restarted.execute(status);assert.equal(actions.at(-1).args[0],'status');
     allowed=false;const before=actions.length;

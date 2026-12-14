@@ -733,6 +733,13 @@ rules, profile and checkpoint reads. Successful open and reopen return the two
 ordered `authorityReads` calls with exact Run coordinates and the local
 `source:"authority"` selector. The model follows `nextOffset` to finish each
 file. These are read arguments only, with a fresh native admission per call.
+
+A status request reads the current native Run even before the first successful
+open. If the private checkout is missing or still belongs to a previous Run
+of the same Workspace, return the native status with `localWorkspaceState`
+set to `unverified` and empty output. This creates no directory and supplies
+no local Git evidence. Only a matching checkout admits heartbeat or changes.
+
 Link targets, protected controls, absolute
 paths and nontext bodies are refused. A local edit changes the draft only.
 Ordinary checkpoint/finish still performs durable submission and CAS.

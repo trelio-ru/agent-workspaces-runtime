@@ -358,6 +358,9 @@ publication tooling также остаются вне этого публичн
   session; polling retains a fresh native admission and the original handle.
   A new native open after completion reaches the common Run claim again.
   The old open receipt is only for exact polls, never a current lease.
+  Status never creates a checkout. When the base still belongs to a prior
+  Run of the same Workspace, report only the verified native status with
+  unverified local state. Keep heartbeat and edits on the exact opened Run.
   The assistant starts Workspace heartbeat early enough for its shorter leases.
 - The initial task catalogue includes the native exact accepted-file reader
   for an independently authorized Workspace/head/path. It works before a Run

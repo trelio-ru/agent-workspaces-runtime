@@ -5017,18 +5017,26 @@ export const executeAssistantWorkspacePlan = async (raw,{withProfile=withProduct
     // trips its ownership guard. Prepare ONLY its private parent for open;
     // never weaken that guard or adopt an unrecognized existing folder.
     const opening=plan.localAction.operation==='open';
-    if(!inspecting)await common.ensurePrivateDirectory(opening?path.dirname(root):root);
+    // Lifecycle reads never create a checkout. An empty root left by status
+    // would otherwise divert a later open into incomplete-root recovery.
+    if(opening||skill)await common.ensurePrivateDirectory(opening?path.dirname(root):root);
     if(!inspecting && !skill && !opening) {
-      // An ordinary native-authorized read-back can outlive a lost open
-      // handle. Without an exact local checkout, report the server status
-      // separately; empty stdout must never stand for a clean tree.
+      // The server already verified this Run. A missing checkout and a base
+      // still owned by an earlier Run of this Workspace are the same for
+      // status. In both cases skip local Git entirely. All other operations
+      // still require the exact opened pair before touching the checkout.
       let local;
-      try{local=await context.readOpenedWorkspaceRunIdentity(directory,identity.origin);}
-      catch(error){
-        if(plan.localAction.operation!=='status'||!nativeRunStatus||error?.code!=='LOCAL_WORKSPACE_RUN_MISMATCH')throw error;
+      try{
+        await common.assertPrivatePathKind(root,'directory');
+        local=await context.readOpenedWorkspaceRunIdentity(directory,identity.origin);
+      }catch(error){
+        if(!nativeRunStatus||!['ENOENT','LOCAL_WORKSPACE_RUN_MISMATCH'].includes(error?.code))throw error;
+      }
+      if(local&&local.workspaceId!==plan.runIdentity.workspaceId)fail('ASSISTANT_WORKSPACE_BINDING_CHANGED');
+      if(local?.runId!==plan.runIdentity.runId){
+        if(!nativeRunStatus)fail('ASSISTANT_WORKSPACE_BINDING_CHANGED');
         return {schemaVersion:1,operation:'status',stdout:'',stderr:'',nativeRunStatus,localWorkspaceState:'unverified'};
       }
-      if(local.workspaceId!==plan.runIdentity.workspaceId || local.runId!==plan.runIdentity.runId)fail('ASSISTANT_WORKSPACE_BINDING_CHANGED');
       if((pending?.namedArchive===true||portableFinish||localDraftRecovery)
         &&plan.localAction.operation==='status'&&nativeRunStatus?.status==='accepted'){
         // An accepted server revision can arrive before its local terminal
