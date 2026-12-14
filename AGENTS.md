@@ -2575,6 +2575,8 @@ after the browser closes. Keep browser operations and assertions single-run.
   `git:finish-worktree` из canonical checkout.
   Git paths и complete-read guards – [контракт](docs/agent-workspace-runtime.md#git-output).
 - Выбор рабочей папки – [контракт](docs/agent-workspace-runtime.md#выбор-локальной-папки).
+  Считать физические каталоги, а не варианты написания пути в реестре.
+  Действия с `runIdentity` требуют exact Run checkout, переиспользование — только при open.
   Только подтверждённый terminal legacy Run без всего `workspace/` может
   уступить существующей привязанной копии. Обычные проверки local Git и native
   Run идут до claim; старые каталоги не удаляются.

@@ -11479,18 +11479,26 @@ const resolveWorkspaceActionWorkingDirectory = async (
 
   let rootDirectory;
   try {
+    // An opened Run action uses its checkout's metadata for the native call.
+    // Only open can consider a different Run's root and run its reuse checks.
     rootDirectory = await resolveRunRootDirectory({
       workspaceId: invocation.runIdentity.workspaceId,
       runId: invocation.runIdentity.runId,
       origin: normalizeOrigin(origin),
       startDirectory: invocation.workingDirectory ?? process.cwd(),
+      exactRunOnly: true,
     });
   } catch (error) {
     if (error instanceof WorkspaceDirectoryRequiredError) {
-      throw new TrelioLocalContextError(error.code, error.message, {
-        ...error.details,
-        operation: invocation.operation,
-      });
+      // Unlike open these actions do not accept parameters.directory.
+      // The cwd hint can distinguish copies of this exact Run without
+      // reopening it or accidentally claiming a different lease.
+      throw new TrelioLocalContextError(error.code,
+        "Зарегистрировано несколько локальных копий этого Run. Повторите исходное действие с тем же runIdentity и укажите выбранный корень в workingDirectory.", {
+          ...error.details,
+          parameter: "workingDirectory",
+          operation: invocation.operation,
+        });
     }
     throw error;
   }

@@ -528,6 +528,68 @@ test("directory recovery preserves duplicate-Run and nested-root ambiguity", asy
   await assert.rejects(f.resolve({ runId: null, startDirectory: nested }), { code: WORKSPACE_DIRECTORY_REQUIRED });
 });
 
+test("a registered root with two path spellings does not make an exact open ambiguous", async (t) => {
+  const f = await fixture(t);
+  f.roots.push(f.first + path.sep);
+  assert.equal(await f.resolve({ runId: firstRun, exactRunOnly: true }), f.first);
+});
+
+test("identity-bound status and finish leave a different Run's checkout alone", async (t) => {
+  const f = await fixture(t);
+  f.roots.splice(1);
+  const resolveRunRootDirectory = (input) => resolveRegisteredWorkspaceRootDirectory(input, {
+    readRegistry: async () => f.roots,
+  });
+  for (const [operation, parameters] of [
+    ["status", {}],
+    ["finish", { summary: "Подготовлен итог" }],
+  ]) {
+    await assert.rejects(handleTrelioWorkspaceActionOperation(origin, {
+      schemaVersion: 1, operation, parameters, runIdentity: { workspaceId, runId: newRun },
+      workingDirectory: path.join(f.first, "workspace"),
+    }, {
+      resolveRunRootDirectory,
+      runBridge: async () => assert.fail("the bridge must not start in the other Run's directory"),
+    }), {
+      code: "TRELIO_WORKSPACE_ACTIVE_RUN_REQUIRED",
+      details: { reasonCode: "RUN_METADATA_NOT_FOUND", workspaceId, runId: newRun, operation,
+        requiredAction: "prepare_and_open_workspace_run", automaticChangesPerformed: false },
+    });
+  }
+});
+
+test("duplicate copies of an opened Run give a usable cwd hint for the original action", async (t) => {
+  const f = await fixture(t);
+  const duplicate = await f.add("second copy of first run", firstRun);
+  const action = { schemaVersion: 1, operation: "status", parameters: {},
+    runIdentity: { workspaceId, runId: firstRun } };
+  const resolveRunRootDirectory = (input) => resolveRegisteredWorkspaceRootDirectory({
+    startDirectory: f.root, ...input,
+  }, { readRegistry: async () => f.roots });
+  await assert.rejects(handleTrelioWorkspaceActionOperation(origin, {
+    ...action, workingDirectory: f.root,
+  }, {
+    resolveRunRootDirectory,
+    runBridge: async () => assert.fail("ambiguity must stop the action before launch"),
+  }), (error) => {
+    assert.equal(error.code, WORKSPACE_DIRECTORY_REQUIRED);
+    assert.equal(error.details.operation, "status");
+    assert.equal(error.details.parameter, "workingDirectory");
+    assert.deepEqual(error.details.candidates, [
+      { directory: f.first, runId: firstRun }, { directory: duplicate, runId: firstRun },
+    ]);
+    return true;
+  });
+  await handleTrelioWorkspaceActionOperation(origin, { ...action, workingDirectory: duplicate }, {
+    resolveRunRootDirectory,
+    runBridge: async (_origin, argv, { cwd }) => {
+      assert.deepEqual(argv, ["status"]);
+      assert.equal(cwd, path.join(duplicate, "workspace"));
+      return { stdout: '{"dirty":false}', stderr: "" };
+    },
+  });
+});
+
 test("directory recovery ignores missing, corrupt, wrong-scope and invalid-Run registry entries", async (t) => {
   const f = await fixture(t);
   f.roots.splice(1);
@@ -541,7 +603,7 @@ test("directory recovery ignores missing, corrupt, wrong-scope and invalid-Run r
   assert.equal(await f.resolve(), f.first);
 });
 
-test("Windows resolves a registered Run when metadata spells its directory with different casing", {
+test("Windows resolves one registered Run despite casing differences in metadata and registry", {
   skip: process.platform !== "win32",
 }, async (t) => {
   const f = await fixture(t);
@@ -550,6 +612,7 @@ test("Windows resolves a registered Run when metadata spells its directory with 
   const metadata = JSON.parse(await fs.readFile(metadataPath, "utf8"));
   metadata.workspaceDirectory = metadata.workspaceDirectory.toUpperCase();
   await fs.writeFile(metadataPath, JSON.stringify(metadata));
+  f.roots.push(path.join(f.root, path.basename(f.first).toUpperCase()));
 
   assert.equal(await f.resolve({ runId: firstRun }), f.first);
   const operations = [

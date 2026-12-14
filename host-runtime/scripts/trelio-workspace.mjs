@@ -14423,14 +14423,15 @@ export const resolveRegisteredWorkspaceRootDirectory = async (
   { readRegistry = readRunRegistry } = {},
 ) => {
   const candidates = [];
+  const physicalRoots = new Set();
 
-  for (const registeredRoot of [...new Set(await readRegistry())]) {
-    const rootDirectory = path.resolve(registeredRoot);
+  for (const rootDirectory of new Set((await readRegistry()).map((registeredRoot) => path.resolve(registeredRoot)))) {
+    let rootStat;
     let metadata;
     let metadataOrigin;
 
     try {
-      const rootStat = await fs.lstat(rootDirectory);
+      rootStat = await fs.lstat(rootDirectory, { bigint: true });
       if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) continue;
       metadata = await readOptionalRunMetadata(rootDirectory);
       metadataOrigin = metadata
@@ -14459,6 +14460,16 @@ export const resolveRegisteredWorkspaceRootDirectory = async (
       && metadataOrigin === origin
       && sameWorkspaceDirectory
     ) {
+      // The registry can retain multiple spellings of one directory, notably
+      // on Windows. Collapse only validated entries with the same filesystem
+      // identity and Run. Copies of the same Run in distinct directories must
+      // still go through the ordinary ambiguity check. File ID zero means that
+      // the filesystem cannot supply this evidence.
+      if (rootStat.ino !== 0n) {
+        const physicalRoot = `${rootStat.dev}:${rootStat.ino}:${metadata.runId}`;
+        if (physicalRoots.has(physicalRoot)) continue;
+        physicalRoots.add(physicalRoot);
+      }
       candidates.push({ rootDirectory, runId: String(metadata.runId || "") });
     }
   }
