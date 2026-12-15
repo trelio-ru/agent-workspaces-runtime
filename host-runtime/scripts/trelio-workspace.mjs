@@ -284,6 +284,7 @@ export const AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN =
 // Retention recognizes previously generated human templates by exact bytes.
 // A prefix, translated line or other user edit must still block cleanup.
 const LEGACY_RUNTIME_AGENTS_SHA256 = new Set([
+  "9df323bc22d94b73cb4fbbf8b807cca2144fc5c74146dec2273f5139adcfe42c", // Published 3.40.57, before catalog-specific action names.
   "56d655cbd30919f9df727c06cc10d3436ca21cb84bcb352dc1e45f82b6698417", // Last pre-Fippo template, including deferred files.
   "e00f09b4039dc1dfebdfcb6cc3a95d7347e4fe171f23465d5afe8886ababd76e", // Before the account language rule.
   "50249370c4695cc57a1a30eb039b5afd5b5b5b0bf02cfe97ce635bc99309d3e4", // Before deferred file delivery.

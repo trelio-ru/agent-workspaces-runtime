@@ -11057,6 +11057,11 @@ const fippoName = name => fippoTools.get(name) ?? name;
 // them the review itself and keep Codex-only discovery out of desktop MCP.
 // Restrict substitutions to authored guidance, never caller files or arguments.
 const fippoCopy = text => typeof text === "string" ? text
+  // A signed native client receives the saved wire vocabulary even on the
+  // new endpoint. Neither the bundled skill path nor the Codex-only prefix
+  // exists in a fresh native profile. Keep the actual review obligation.
+  .replaceAll("Codex: direct Trelio outside functions.exec: mcp__trelio.get_task. ALL_TOOLS/ready/CLI ≠ model exposure. No direct schema: trelio-diagnostics before reporting a blocker. ", "")
+  .replaceAll("Before final Trelio reply, including research without Run, follow trelio-workspace-worker/references/workspace-context-review.md under exact rules.", WORKSPACE_CONTEXT_REVIEW)
   .replaceAll(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
   .replaceAll("Перед итогом работы/внешнего поиска без Run выполни trelio-workspace-worker/references/workspace-context-review.md по effective rules.", WORKSPACE_CONTEXT_REVIEW)
   .replaceAll("trelio-diagnostics", "diagnose_fippo_installation")

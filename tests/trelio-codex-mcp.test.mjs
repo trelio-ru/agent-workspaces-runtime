@@ -2115,7 +2115,10 @@ test("Windows Codex continuations use one registered bridge for open, encrypted 
 test("desktop and unified MCP publish clean Fippo catalogs without mutating saved registrations", async () => {
   const context = { clientInfo, origin: "https://fixture.invalid",
     loadCatalogPermissions: async () => ({ companySkillManagement: true }) };
-  const connect = () => ({ instructions: () => "Use trelio-diagnostics and search_trelio_tools.",
+  const connect = () => ({ instructions: () =>
+    "Codex: direct Trelio outside functions.exec: mcp__trelio.get_task. ALL_TOOLS/ready/CLI ≠ model exposure. No direct schema: trelio-diagnostics before reporting a blocker. "
+    + "Use trelio-diagnostics and search_trelio_tools. "
+    + "Before final Trelio reply, including research without Run, follow trelio-workspace-worker/references/workspace-context-review.md under exact rules. ",
     listTools: async () => ["get_task", "search_trelio_tools", "get_trelio_tool_contract"].map(name =>
       ({ name, title: "Trelio", description: "Use continue_trelio_local_action.", inputSchema: { type: "object" } })) });
   const handlers = [createCodexUnifiedMcpHandler({ connect }), createKimiLocalMcpHandler(),
