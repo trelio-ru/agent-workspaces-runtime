@@ -1,5 +1,4 @@
 import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
-import { browserHttpNoticeMessage, recognizeBrowserHttpNotice } from './trelio-browser-http.mjs';
 import { buildTextObserverScript, buildReadablePageUrlScript, visualOptionLabel, validateTextResult, projectVisualDocumentReference, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, readableLinkUrl } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -15,7 +14,7 @@ import { visualCookieState, visualCookieStateSource } from './trelio-visual-cook
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
-import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
+import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualErrorPage, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
@@ -186,7 +185,7 @@ export function visualExtensionManifest(matches, port, observationMode = 'image'
   return { manifest_version: 3, name: 'Fippo Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
     permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink || embeddedButtons ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
-    background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', ...(observationMode === 'text' ? ['text-observer.js'] : []), ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' }, ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],
+    background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', observationMode === 'text' ? 'text-observer.js' : 'error-text-observer.js', ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' }, ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],
   };
 }
 
@@ -943,14 +942,17 @@ export class ExtensionVisualBrowser {
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
-    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()},${visualOptionLabel.toString()},${recognizeBrowserHttpNotice.toString()});`, { mode: 0o600 });
+    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()},${visualOptionLabel.toString()});`, { mode: 0o600 });
     if (this.audioDownloads) {
       await fs.writeFile(path.join(extension, 'audio-receiver.js'), `(${visualAudioReceiver.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
       await fs.writeFile(path.join(extension, 'audio-router.js'), `(${visualAudioRouter.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
     }
-    if (textObserver) await fs.writeFile(path.join(extension, 'text-observer.js'),
-      buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy,
-        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy), { mode: 0o600 });
+    // Image-mode skills can read a verified HTTP failure through the same
+    // privacy filter, while their ordinary documents stay in image mode.
+    await fs.writeFile(path.join(extension, textObserver ? 'text-observer.js' : 'error-text-observer.js'),
+      textObserver ? buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy,
+        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy)
+        : buildTextObserverScript(false, false, null, false, false, null, true), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
     // A download/native vault wait does not grant a fresh launch budget. Do
@@ -1631,7 +1633,7 @@ export class ExtensionVisualBrowser {
         ...(['document_blocked', 'request_not_reviewed'].includes(value.reason) && value.documentDiagnostic
           ? { documentDiagnostic: validateVisualDocumentDiagnostic(value.documentDiagnostic) } : {}),
         ...(value.reason === 'http_document_failure' ? { httpStatus: value.httpStatus, origin: value.origin,
-          ...(browserHttpNoticeMessage(value.httpStatus, value.httpNotice) ? { httpNotice: value.httpNotice } : {}) } : {}) });
+          ...(validVisualErrorPage(value.errorPage) ? { errorPage: value.errorPage } : {}) } : {}) });
       if (value.reason === 'protected_submit_dispatched') {
         // Acknowledging the click leaves ordinary later observations available.
         if (operation !== 'click' || !this.#assistantBrowserSecrets || value.state !== 'manual_input_required'

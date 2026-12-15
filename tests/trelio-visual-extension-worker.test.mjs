@@ -174,7 +174,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (message.kind === 'cancel_link_copy') { copyNonce = undefined; return {}; }
           if (message.kind === 'resolve_navigation_link') return resolveNavigationLink?.(message);
           if (authenticationMessage && message.kind.startsWith('authentication-')) return authenticationMessage(message, target);
-          const observation = message.kind === 'read_rendered_text' && await textObservation?.(message);
+          const observation = ['read_rendered_text', 'read_rendered_http_error'].includes(message.kind)
+            && await textObservation?.(message);
           if (observation === true) return { error: 'credential_form_visible' };
           return { title: 'Site', text: 'Original site result', controls: [], nextOffset: null, scanLimited: false, ...observation };
         },
@@ -224,8 +225,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
       selectedTab = tabId;
     },
     reportRedirect(redirectUrl) { beforeRedirect({ tabId: 1, url: currentUrl, redirectUrl }); },
-    reportDocumentRequest(url) { beforeRequest({ tabId: 1, url }); },
-    reportHttpError(statusCode) { headersReceived({ tabId: 1, url: currentUrl, statusCode }); },
+    reportDocumentRequest(url, requestId) { beforeRequest({ tabId: 1, url, requestId }); },
+    reportHttpError(statusCode, requestId) { headersReceived({ tabId: 1, url: currentUrl, statusCode, requestId }); },
     rejectDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html-invalid', tabId),
     allowDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html', tabId),
     detach: () => detached({ tabId: 1 }),
@@ -1106,6 +1107,47 @@ test('a confirmed main document 403 has the same diagnostic for text and screens
   }
   assert.equal(worker.counts().reads, reads, 'diagnostics do not observe the blocked document');
 });
+
+for (const image of [false, true]) {
+  test(`an allowed HTTP document can be read in ${image ? 'image' : 'text'} mode without repeating navigation`, async () => {
+    const url = 'https://example.test/callback?code=private%2Bcode&state=nonce&reference=123';
+    const text = 'Registros temporariamente indisponíveis.';
+    const status = { state: 'error', reason: 'http_document_failure', origin: 'https://example.test', httpStatus: 503 };
+    const pageReads = [];
+    let duringRead, protectedForm = false;
+    const worker = await dialogWorker({ image, pageAddress: buildReadablePageUrlScript(),
+      credentialCheck: () => protectedForm, textObservation(message) {
+        assert.equal(message.kind, 'read_rendered_http_error');
+        assert.equal(message.expectedUrl, url);
+        assert.ok(message.privateValues.includes('private+code') && message.privateValues.includes('private%2Bcode'));
+        assert.ok(message.privateValues.includes('nonce') && !message.privateValues.includes('123'));
+        pageReads.push(message.offset);
+        duringRead?.();
+        return message.offset === 0 ? { text, nextOffset: text.length } : { text: 'Até às 22:30.' };
+      },
+    });
+    worker.reportDocumentRequest(url, 'provider');
+    worker.replaceCommittedUrl(url);
+    worker.reportHttpError(503, 'provider');
+    assert.deepEqual(await worker.dispatch('screenshot'), {
+      ...status, errorPage: { text, offset: 0, nextOffset: text.length, scanLimited: false },
+    });
+    const more = image ? 'read-error-text' : 'read-text';
+    assert.deepEqual(await worker.dispatch(more, { offset: text.length }), {
+      ...status, errorPage: { text: 'Até às 22:30.', offset: text.length, nextOffset: null, scanLimited: false },
+    });
+    protectedForm = true;
+    assert.deepEqual(await worker.dispatch('screenshot'), status);
+    protectedForm = false;
+    duringRead = () => worker.restoreDocument('replacement');
+    assert.deepEqual(await worker.dispatch('screenshot'), status);
+    duringRead = undefined;
+    assert.deepEqual(await worker.dispatch(more, { offset: text.length }), status);
+    assert.deepEqual(pageReads, [0, text.length, 0]);
+    assert.equal(worker.nativeCommands.some(command => command.method === 'Page.captureScreenshot'), false);
+    assert.deepEqual(worker.navigation, ['https://example.test/']);
+  });
+}
 
 test('a blocked child Document invalidates the old frame but allows fresh parent observation', async () => {
   const worker = await dialogWorker();

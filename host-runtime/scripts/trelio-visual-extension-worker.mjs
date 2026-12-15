@@ -523,8 +523,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (submittedPassword?.tabId === tabId) submittedPassword = undefined;
     if (info.isWindowClosing) windowClosing(info.windowId);
   });
-  // Keep the address and native request identity inside the browser. The
-  // public receipt can contain status, origin and a fixed visible notice.
+  // Keep the address and native request identity inside the browser. They
+  // pin later rendered error text without exposing the URL path or query.
   const mainDocuments = { urls: config.matches, types: ['main_frame'] };
   chrome.webRequest.onBeforeRequest.addListener(details => {
     if (tabBudget.contains(details.tabId)) mainHttpRequests.set(details.tabId, details.requestId);
@@ -1825,16 +1825,34 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     return awaitExecution(execution);
   }
 
-  async function describeHttpFailure(tab, evidence) {
+  function errorPagePrivateValues(tabId, address) {
+    const values = new Set(secretDocumentMasks.get(tabId)?.values);
+    if (readablePageUrl(address)) return [...values];
+    // Error pages sometimes echo a failed OAuth callback. Keep the address
+    // and its private query values in the existing renderer redaction.
+    const url = new URL(address);
+    values.add(address);
+    const fragment = url.hash.slice(1);
+    const queryStart = fragment.indexOf('?');
+    const fragmentParams = new URLSearchParams(queryStart < 0 ? fragment : fragment.slice(queryStart + 1));
+    for (const [key, value] of [...url.searchParams, ...fragmentParams]) {
+      if (!value || readablePageUrl(url.origin + '/?' + new URLSearchParams([[key, '1']]))) continue;
+      values.add(value);
+      values.add(encodeURIComponent(value));
+      values.add(new URLSearchParams([['v', value]]).toString().slice(2));
+    }
+    return [...values];
+  }
+
+  async function describeHttpFailure(tab, evidence, { offset = 0, expectedDocumentUrl, expectedPageUrl, includeText = true } = {}) {
     const result = { state: 'error', reason: 'http_document_failure', origin: evidence.origin, httpStatus: evidence.httpStatus };
-    // A provisional same-URL navigation can still be displaying the old
-    // document. Also skip statuses for which the reader has no notice type.
-    if (tab.status !== 'complete' || evidence.httpStatus < 500 && ![403, 429].includes(evidence.httpStatus)) return result;
+    // A provisional same-URL navigation can still be displaying the old document.
+    if (!includeText || tab.status !== 'complete') return result;
     const tabId = tab.id;
     const generation = navigationGeneration(tabId);
     let active = true;
     const current = () => active && !manual && !authenticating && !guardFailed && !currentDialog()
-      && !documentFailures.has(tabId) && httpFailures.get(tabId) === evidence
+      && !blockedRedirects.has(tabId) && !documentFailures.has(tabId) && httpFailures.get(tabId) === evidence
       && navigationGeneration(tabId) === generation && Date.now() < config.deadlineAt;
     if (!current()) return result;
 
@@ -1844,14 +1862,29 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const { frameTree: { frame: before } } = await command(tabId, 'Page.getFrameTree');
       if (!current() || before.mimeType !== 'text/html' || before.url.split('#')[0] !== evidence.url
         || isSecretDocumentMasked(tabId, before.loaderId)) return result;
-      const httpNotice = await chrome.tabs.sendMessage(tabId, {
-        kind: 'http-error-notice', url: evidence.url, httpStatus: evidence.httpStatus,
+      const address = committedBrowserFrameUrl(before);
+      if (expectedDocumentUrl && address !== expectedDocumentUrl
+        || expectedPageUrl && !matchesExpectedPage(address, expectedPageUrl)) return result;
+      // The response's continuation belongs to the loader that produced the
+      // first page. A different HTTP error in this tab starts at offset zero.
+      if (offset > 0 && (evidence.textDocument?.loaderId !== before.loaderId
+        || evidence.textDocument?.generation !== generation)) return result;
+      // The signed provider's challenge guard can protect a form even before
+      // a password field is rendered. The text reader also applies its own
+      // guard and filters known copies of secrets on the current document.
+      await credentialGuard(tabId);
+      if (!current()) return result;
+      const page = await chrome.tabs.sendMessage(tabId, {
+        kind: 'read_rendered_http_error', expectedUrl: evidence.url, offset,
+        privateDocument: isSecretDocumentMasked(tabId, before.loaderId),
+        privateValues: errorPagePrivateValues(tabId, address),
       }, { frameId: 0 });
-      if (!httpNotice || !current()) return result;
+      if (!page || page.error || !current()) return result;
       const { frameTree: { frame: after } } = await command(tabId, 'Page.getFrameTree');
-      return current() && after.id === before.id && after.loaderId === before.loaderId
-        && after.url.split('#')[0] === evidence.url && !isSecretDocumentMasked(tabId, after.loaderId)
-        ? { ...result, httpNotice } : result;
+      if (!current() || after.id !== before.id || after.loaderId !== before.loaderId
+        || committedBrowserFrameUrl(after) !== address || isSecretDocumentMasked(tabId, after.loaderId)) return result;
+      if (offset === 0 && page.nextOffset !== null) evidence.textDocument = { loaderId: before.loaderId, generation };
+      return { ...result, errorPage: { text: page.text, offset, nextOffset: page.nextOffset, scanLimited: page.scanLimited } };
     };
     // An auxiliary renderer read must never replace a useful HTTP status
     // with an operation timeout or consume the remaining browser lease.
@@ -2210,7 +2243,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     while (tab.status === 'loading' && Date.now() < until) { await pause(100); tab = await chrome.tabs.get(tab.id); }
     allowedNavigation(tab.url);
     const httpFailure = httpFailures.get(tab.id);
-    if (httpFailure) return describeHttpFailure(tab, httpFailure);
+    if (httpFailure) return describeHttpFailure(tab, httpFailure, {
+      offset: readerArgs.offset, expectedDocumentUrl, expectedPageUrl,
+      includeText: !(originalDocument || readerArgs.embeddedControlPath || readerArgs.embeddedTextPath || readerArgs.controlMatch),
+    });
     navigationStage?.('observe_attach');
     await attach(tab.id);
     if (documentFailures.has(tab.id)) throw documentBlocked(documentFailures.get(tab.id));
@@ -2828,6 +2864,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // The original frame remains spent and neither pixels nor text escape
       // the same credential guard, including if the site stays on that page.
       return await waitForProtectedPasswordReceipt() ?? { state: 'manual_input_required', reason: 'protected_submit_dispatched' };
+    }
+    if (op === 'read-error-text') {
+      const tab = await selected(), evidence = httpFailures.get(tab.id);
+      if (!evidence) throw Error('stale_frame');
+      return describeHttpFailure(tab, evidence, { offset: args.offset });
     }
     if (['read-text', 'submit', 'request-ready'].includes(op) && config.observationMode !== 'text') throw Error('invalid_input');
     if (op === 'read-text') return captureText(args, navigationStage);

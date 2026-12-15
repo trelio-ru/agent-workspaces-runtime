@@ -165,6 +165,8 @@ test('extension transport has an exact loopback CSP without expanding page navig
   const matches = ['https://example.test/*'], manifest = visualExtensionManifest(matches, 23145);
   assert.deepEqual(manifest.host_permissions, [...matches, 'http://127.0.0.1/*']);
   assert.deepEqual(manifest.content_scripts[0].matches, matches);
+  assert.ok(manifest.content_scripts[0].js.includes('error-text-observer.js'));
+  assert.ok(visualExtensionManifest(matches, 23145, 'text').content_scripts[0].js.includes('text-observer.js'));
   assert.equal(manifest.content_security_policy.extension_pages, "script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:23145");
   const savedProfile = visualExtensionManifest(matches, 23145, 'image', false, false, true);
   assert.ok(savedProfile.host_permissions.includes('https://*/*'), 'the owned profile can restore an identity host cookie');

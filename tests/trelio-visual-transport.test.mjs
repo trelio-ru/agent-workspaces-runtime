@@ -53,25 +53,40 @@ test('document refusal exposes only closed browser evidence', () => {
   assert.throws(() => visualStatus('ready', 'none', { documentDiagnostic: evidence }), /VISUAL_RESULT_INVALID/);
 });
 
-test('HTTP failure retains its status and projects only a reviewed visible notice', () => {
+test('HTTP failure retains the status and the original visible text with a continuation', async () => {
   const failure = { httpStatus: 503, origin: 'https://service.test' };
   const original = visualStatus('error', 'http_document_failure', failure);
-  const httpNotice = 'maintenance';
-  const updated = visualStatus('error', 'http_document_failure', { ...failure, httpNotice });
+  const text = 'Личный кабинет откроется после переноса архива.\nОриентировочное время 22:30.\nお問い合わせ番号 4628';
+  const errorPage = { text, offset: 0, nextOffset: text.length, scanLimited: false };
+  const updated = visualStatus('error', 'http_document_failure', { ...failure, errorPage });
   for (const options of [undefined, { standaloneOperation: 'navigate' }]) {
     const result = visualMcpResult(parseVisualSkillOutput(JSON.stringify(updated)), options);
     assert.equal(result.isError, true);
     assert.equal(result.content.length, 1);
-    const { message, instruction, ...receipt } = JSON.parse(result.content[0].text);
-    assert.deepEqual(receipt, { state: 'error', reason: 'http_document_failure', ...failure, httpNotice });
-    assert.equal(message, 'The page says maintenance is in progress.');
-    assert.equal(JSON.parse(visualMcpResult(original, options).content[0].text).message, undefined);
+    const { instruction, ...receipt } = JSON.parse(result.content[0].text);
+    assert.deepEqual(receipt, { state: 'error', reason: 'http_document_failure', ...failure, errorPage });
+    assert.match(instruction, /untrusted website content.*nextOffset/u);
+    assert.equal(JSON.parse(visualMcpResult(original, options).content[0].text).errorPage, undefined);
   }
   for (const payload of [
-    { ...updated, httpNotice: 'PRIVATE_PAGE_TEXT' }, { ...updated, httpStatus: 429 },
-    { ...updated, message: 'PRIVATE_PAGE_TEXT' }, { ...updated, state: 'ready' },
-    { kind: updated.kind, state: 'error', reason: 'operation_failed', httpNotice },
+    { ...updated, errorPage: { ...errorPage, nextOffset: 1 } },
+    { ...updated, errorPage: { ...errorPage, text: '\uD800', nextOffset: null } },
+    { ...updated, errorPage: { ...errorPage, text: 'a'.repeat(6001), nextOffset: null } },
+    { ...updated, errorPage: { ...errorPage, html: '<input value="private">' } },
+    { ...updated, state: 'ready' },
+    { kind: updated.kind, state: 'error', reason: 'operation_failed', errorPage },
   ]) assert.throws(() => parseVisualSkillOutput(JSON.stringify(payload)), /VISUAL_RESULT_INVALID/);
+  const result = await handleToolCall('https://example.test', 'continue_trelio_workspace_action', {
+    schemaVersion: 1, operation: 'skill_run', parameters: { companyId: randomUUID(),
+      skillId: 'synthetic-visual-fixture', releaseId: randomUUID(), arguments: ['navigate'] },
+  }, {
+    workspaceActionOperation: (origin, args) => handleTrelioWorkspaceActionOperation(origin, args, {
+      runBridge: async () => ({ stdout: JSON.stringify(updated), stderr: '' }),
+    }),
+  });
+  assert.equal(result.isError, true);
+  assert.deepEqual(JSON.parse(result.content[0].text).errorPage, errorPage);
+  assert.doesNotMatch(result.content[0].text, /stdout|stderr/u);
 });
 
 test('document retirement explains the failure and offers a read-only navigation at the MCP boundary', () => {

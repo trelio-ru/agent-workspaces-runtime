@@ -310,7 +310,8 @@ export function visualOptionLabel(option) {
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
-  standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null, controlMatchValid = validVisualControlMatch) {
+  standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null, controlMatchValid = validVisualControlMatch,
+  errorOnly = false) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   // Keep the live iframe document and controls in the isolated renderer.
   // A replaced node can have the same label and coordinates but must not
@@ -633,7 +634,18 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       ? null : pageOrderedIds(ids, selectedId, offset);
   };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || message?.kind !== 'read_rendered_text') return;
+    if (sender.id !== chrome.runtime.id) return;
+    const errorPage = message?.kind === 'read_rendered_http_error';
+    if (!errorPage && (errorOnly || message?.kind !== 'read_rendered_text')) return;
+    if (errorPage) {
+      // The worker has the HTTPS response evidence. This second check runs
+      // in the renderer that actually supplies the text, with the same
+      // visibility and secret-value filtering as a regular observation.
+      if (location.href.split('#')[0] !== message.expectedUrl || document.readyState === 'loading')
+        return respond({ error: 'invalid_input' });
+      message = { offset: message.offset, includeControls: false, privateValues: message.privateValues,
+        privateDocument: message.privateDocument };
+    }
     const { query = '', offset = 0, includeControls = true, controlQuery = '', controlOffset = 0, controlView,
       includeUnlabelledTextboxes } = message;
     const controlMatch = message.controlMatch;
@@ -656,7 +668,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // The worker can mark an existing document after protected input even
     // when it contains only an ordinary username field or a changed form.
     let protectedContent = message.privateDocument === true;
-    if (protectedContent && (!redactCredentialForms || message.checks)) return respond({ error: 'credential_form_visible' });
+    if (protectedContent && (errorPage || !redactCredentialForms || message.checks)) return respond({ error: 'credential_form_visible' });
     const privateValues = new Set((message.privateValues ?? []).map(value => compact(normalize(value))).filter(Boolean));
     const embeddedControls = message.embeddedControlPath;
     const embedded = embeddedControls ?? message.embeddedTextPath;
@@ -692,7 +704,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (hidden(field)) continue;
       // A business comparison needs the actual eligible controls. Returning
       // "missing" from a redacted view could be mistaken for an empty form.
-      if (!redactCredentialForms || message.checks || sourceFrame) return respond({ error: 'credential_form_visible' });
+      if (errorPage || !redactCredentialForms || message.checks || sourceFrame) return respond({ error: 'credential_form_visible' });
       // Redact the value, not its form. The same renderer keeps visible field
       // labels, help text and action controls available for normal review.
       protectedContent = true;
@@ -865,6 +877,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     let page;
     try { page = readUtf16TextChunk(all, offset, 6000); }
     catch { return respond({ error: 'invalid_input' }); }
+    // Error content is data only. It never includes a control, link target,
+    // title from an authorization surface or a frame that could be clicked.
+    if (errorPage) return respond({ ...page, scanLimited });
     const { text, nextOffset } = page;
     const controls = [];
     const panelActions = message.panelInput === true && embeddedControls !== undefined && !protectedContent ? [] : null;
@@ -1454,5 +1469,5 @@ export function validateTextResult(v, referenceRoutes) {
  * script. No page code, selector, caller source or text content is evaluated.
  */
 export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
-  redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()});`;
+  redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null, errorOnly = false) =>
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true});`;

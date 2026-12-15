@@ -1660,6 +1660,57 @@ test('isolated observer pages and metadata keep emoji whole using the packaged c
   assert.equal(read(6000).error, 'invalid_input');
   for (const key of ['title', 'text']) assert.throws(() => validateTextResult({ ...sample(), [key]: '\uD83D' }), /VISUAL_RESULT_INVALID/);
 });
+
+test('the isolated HTTP error reader pages every visible line and refuses protected documents', () => {
+  let handler, hasPassword = false;
+  const parent = { parentElement: null, closest: () => null, getAttribute: () => null,
+    getClientRects: () => [{}] };
+  const heading = 'La cause est affichée par le site. Retour prévu à 22 h 30.';
+  const tail = '最後の行も表示されます。';
+  const text = 'а'.repeat(5998 - heading.length) + '🕙' + ' details'.repeat(1300);
+  const nodes = [
+    { textContent: heading, parentElement: parent },
+    { textContent: text, parentElement: parent },
+    { textContent: 'HIDDEN_VALUE', parentElement: { ...parent, hidden: true } },
+    { textContent: 'FORM_VALUE', parentElement: { ...parent, closest: () => ({}) } },
+    { textContent: 'CALLBACK_SECRET', parentElement: parent },
+    { textContent: tail, parentElement: parent },
+  ];
+  const context = vm.createContext({ URL, URLSearchParams, TextEncoder,
+    location: { href: 'https://example.test/error#detail' },
+    NodeFilter: { SHOW_TEXT: 4 }, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    chrome: { runtime: { id: 'synthetic-extension', onMessage: { addListener(value) { handler = value; } } } },
+    document: { readyState: 'complete', body: {}, querySelectorAll: () => hasPassword ? [parent] : [],
+      createTreeWalker() { let index = 0; return { nextNode: () => nodes[index++] ?? null }; } } });
+  vm.runInContext(buildTextObserverScript(false, false, null, false, false, null, true), context);
+  const read = (offset, fields = {}, sender = 'synthetic-extension') => {
+    let result;
+    handler({ kind: 'read_rendered_http_error', expectedUrl: 'https://example.test/error',
+      offset, privateValues: ['CALLBACK_SECRET'], ...fields }, { id: sender },
+    value => { result = JSON.parse(JSON.stringify(value)); });
+    return result;
+  };
+  let offset = 0, rebuilt = '', pages = 0;
+  for (;;) {
+    const result = read(offset);
+    assert.deepEqual(Object.keys(result), ['text', 'nextOffset', 'scanLimited']);
+    assert.ok(result.text.length <= 6000 && result.text.isWellFormed());
+    assert.equal(result.scanLimited, false);
+    rebuilt += result.text;
+    assert.ok(++pages < 10);
+    if (result.nextOffset === null) break;
+    assert.equal(result.nextOffset, offset + result.text.length);
+    offset = result.nextOffset;
+  }
+  assert.ok(pages > 1);
+  assert.equal(rebuilt, [heading, text, tail].join('\n'));
+  assert.equal(read(0, { kind: 'read_rendered_text' }), undefined);
+  assert.equal(read(0, {}, 'other-extension'), undefined);
+  assert.deepEqual(read(0, { expectedUrl: 'https://example.test/other' }), { error: 'invalid_input' });
+  assert.deepEqual(read(0, { privateDocument: true }), { error: 'credential_form_visible' });
+  hasPassword = true;
+  assert.deepEqual(read(0), { error: 'credential_form_visible' });
+});
 test('text crosses the actual typed MCP action handler without generic stdout truncation', async () => {
   const { handleToolCall } = await import('../host-runtime/scripts/trelio-remote-mcp.mjs');
   const { handleTrelioWorkspaceActionOperation } = await import('../host-runtime/scripts/trelio-local-context.mjs');
@@ -1695,7 +1746,7 @@ test('both closed variants cross MCP; default image mode rejects text commands b
   const browser = new ExtensionVisualBrowser({ policy: {}, store: { close() {} }, lease: { deadlineAt: Date.now() + 1000 } });
   try { for (const op of ['read-text', 'submit', 'request-ready']) assert.equal((await browser.call(op)).reason, 'invalid_input'); }
   finally { await browser.close(); }
-  assert.deepEqual(visualExtensionManifest(['https://example.test/*'], 1234).content_scripts[0].js, ['link-router.js', 'authentication.js']);
+  assert.deepEqual(visualExtensionManifest(['https://example.test/*'], 1234).content_scripts[0].js, ['link-router.js', 'authentication.js', 'error-text-observer.js']);
   assert.deepEqual(visualExtensionManifest(['https://example.test/*'], 1234, 'text').content_scripts[0].js, ['link-router.js', 'authentication.js', 'text-observer.js']);
 });
 
