@@ -482,7 +482,7 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
     && document.resolution === 'block' && document.failure === 'request_retired') {
     // Explain the closed evidence where the agent prepares its report. Keep
     // prose outside the worker ABI and avoid guessing why Chromium retired it.
-    metadata.message = 'Chromium ended the intercepted request before Trelio could finish blocking it. The frame could not be identified, so the current document is unavailable.';
+    metadata.message = 'Chromium ended the intercepted request before Fippo could finish blocking it. The frame could not be identified, so the current document is unavailable.';
     retirementInstruction = 'For an unfinished read, try one fresh navigation to the intended page with the same account. Verify any previous submission before repeating an action. If still blocked, include the browser explanation and document_blocked in the user-facing update.';
   }
   const standaloneFallback = standaloneOperation && ['error', 'manual_input_required'].includes(value.state)

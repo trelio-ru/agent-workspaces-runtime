@@ -495,7 +495,7 @@ test('actual Codex isolated assistant refuses alternate tools across process res
    const input=[data.instructions??'',...(data.input??[]).filter(row=>row.role==='developer')
      .map(row=>typeof row.content==='string'?row.content:(row.content??[]).map(part=>part.text??'').join('\n'))].join('\n');
    sawWorkflow ||= input.includes('Synthetic role from the admitted plugin')&&input.includes('Synthetic reference from the admitted plugin');
-   sawDirectInstruction ||= input.includes('Call the exposed Trelio assistant MCP tools directly');
+   sawDirectInstruction ||= input.includes('Call the exposed Fippo assistant MCP tools directly');
    if(resumedAfterBlocker){
     // Observe actual model input after a new owned process resumes the SAME
     // native transcript. A turn/start setting alone is not delivery evidence;
@@ -509,7 +509,7 @@ test('actual Codex isolated assistant refuses alternate tools across process res
      roleLabel:input.includes('assistant-task-worker/SKILL.md (complete installed document)'),
      stateLabel:input.includes('assistant-task-worker/references/work-state.md (complete installed document)'),
      currentReview:userInput.includes('Before carrying a technical blocker forward'),
-     direct:input.includes('Call the exposed Trelio assistant MCP tools directly'),
+     direct:input.includes('Call the exposed Fippo assistant MCP tools directly'),
      codeModeNotFailure:input.includes('not a missing working environment'),
     });
    }

@@ -45,7 +45,7 @@ const PREFLIGHT_TIMEOUT_STEPS = new Map([
 
 export const secretBrowserPreflightTimeoutMessage = (phase) => {
   const step = PREFLIGHT_TIMEOUT_STEPS.get(phase);
-  return step ? `Trelio не успел ${step}. Секрет в этой попытке не запрашивался.` : null;
+  return step ? `Fippo не успел ${step}. Секрет в этой попытке не запрашивался.` : null;
 };
 
 export const withSecretBrowserPreflight = async (prepare, timeoutMs = BROWSER_PREFLIGHT_TIMEOUT_MS) => {

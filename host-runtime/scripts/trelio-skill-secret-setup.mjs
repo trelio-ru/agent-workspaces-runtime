@@ -526,7 +526,7 @@ export const deliverSkillSetupEnvironment = async ({ request, origin, token, com
     || typeof result.value !== "string" || !result.value.length
     || Buffer.byteLength(result.value, "utf8") > 64 * 1024 || result.value.includes("\0")) {
     // Never interpolate a malformed value-bearing response in an error.
-    throw new Error("Trelio вернул несовпадающее разрешение настройки навыка.");
+    throw new Error("Fippo вернул несовпадающее разрешение настройки навыка.");
   }
   return { [command.environmentVariable]: result.value };
 };

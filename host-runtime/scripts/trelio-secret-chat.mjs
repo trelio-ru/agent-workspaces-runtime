@@ -38,9 +38,9 @@ const NEW_SECRET_KEYS = new Set([
 ]);
 const SAFE_INPUT_REASONS = new Set(["unsupported_new_secret_field", "invalid_secret_type"]);
 const SAFE_NATIVE_FAILURES = new Map([
-  ["TRELIO_RUNTIME_HOOK_REQUIRED", "Trelio отклонил допуск рантайма. Проверьте текущий маршрут через trelio-diagnostics."],
+  ["TRELIO_RUNTIME_HOOK_REQUIRED", "Fippo отклонил допуск рантайма. Проверьте текущий маршрут через trelio-diagnostics."],
   ["AGENT_RUNTIME_POLICY_NOT_SATISFIED", "Проверьте допуск через trelio-diagnostics. При ограничении модели или уровня рассуждений выберите разрешённые настройки в текущем чате."],
-  ["MCP_REAUTHORIZATION_REQUIRED", "Вызовите list_agent_secrets для исходной области через подключение Trelio: оно покажет штатное расширение OAuth-доступа. Сохраните ранее выданные scopes и повторите сохранение с тем же clientRequestId."],
+  ["MCP_REAUTHORIZATION_REQUIRED", "Вызовите list_agent_secrets для исходной области через подключение Fippo: оно покажет штатное расширение OAuth-доступа. Сохраните ранее выданные scopes и повторите сохранение с тем же clientRequestId."],
 ]);
 const INPUT_KEYS = new Set([
   "secretId", "runId", "expectedCurrentVersion", "clientRequestId",

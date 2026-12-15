@@ -48,7 +48,7 @@ export const ownedRpc = ({threadId,cwd=process.cwd(),onInput=()=>{},onCreate=()=
   let input='',turnId=randomUUID(),phase='read',snapshot=0;
   const rpc=nativeRpc(request=>{
     onRequest(request);
-    if(request.method==='thread/name/set'){if(nameFailure)return {error:{code:-32601,message:'Synthetic unsupported name RPC'}};assert.equal(request.params.threadId,threadId);assert.ok(['Работа по задаче Trelio','Переписка с владельцем','Разбор входящих сообщений'].includes(request.params.name));return {result:{}};}
+    if(request.method==='thread/name/set'){if(nameFailure)return {error:{code:-32601,message:'Synthetic unsupported name RPC'}};assert.equal(request.params.threadId,threadId);assert.ok(['Работа по задаче Fippo','Переписка с владельцем','Разбор входящих сообщений'].includes(request.params.name));return {result:{}};}
     if(request.method==='thread/start'){onCreate(request);return {result:{thread:{id:threadId}}};}
     if(request.method==='thread/resume'){
       assert.equal(request.params.threadId,threadId);assert.equal(request.params.sandbox,'read-only');

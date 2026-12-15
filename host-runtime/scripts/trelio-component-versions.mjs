@@ -37,7 +37,7 @@ export const requireTrelioComponentVersions = (environment = process.env) => {
 
   if (invalidVariables.length > 0) {
     throw new Error(
-      `Trelio host runtime requires exact stable ${invalidVariables.join(" and ")} values from the plugin loader.`,
+      `Fippo host runtime requires exact stable ${invalidVariables.join(" and ")} values from the plugin loader.`,
     );
   }
 

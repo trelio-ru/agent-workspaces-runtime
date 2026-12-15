@@ -1322,7 +1322,7 @@ export async function configureVisualAuthentication({ store, definition, signal,
     renderForm: ({ nonce, errorMessage }) => renderLocalFormPage({
       title: 'Данные входа',
       sections: [
-        { paragraphs: ['Сохранение только на этом устройстве. Агент и Trelio не получат значения.', `Адреса входа: ${[...new Set(definition.steps.map(step => step.origin))].join(', ')}`] },
+        { paragraphs: ['Сохранение только на этом устройстве. Агент и Fippo не получат значения.', `Адреса входа: ${[...new Set(definition.steps.map(step => step.origin))].join(', ')}`] },
         ...(definition.setup ? [definition.setup] : []),
         { ...(errorMessage ? { notice: { tone: 'error', text: 'Проверьте поля. Данные не сохранены; повторите ввод или отмените настройку.' } } : {}), fields: [
           ...(uses('login') ? [field('login', 'Логин')] : []),

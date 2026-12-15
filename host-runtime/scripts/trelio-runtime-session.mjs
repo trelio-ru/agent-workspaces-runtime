@@ -1422,7 +1422,7 @@ export const formatRuntimeHookFailure = (error) => {
             )
           : "Устраните указанную причину и повторите запрос в текущей задаче.";
 
-  return `${code}: активный hook остановил защищённую работу Trelio. ${message} ${recovery}\n`;
+  return `${code}: активный hook остановил защищённую работу Fippo. ${message} ${recovery}\n`;
 };
 
 if (isDirectModuleInvocation(import.meta.url)) {

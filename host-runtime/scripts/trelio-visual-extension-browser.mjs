@@ -183,7 +183,7 @@ export function visualExtensionManifest(matches, port, observationMode = 'image'
   // current pass cannot visit them. Content matches and navigation rules stay
   // scoped to the current pass. The extension cannot connect to another host.
   const cookieHosts = profileAuthentication ? ['http://*/*', 'https://*/*'] : [];
-  return { manifest_version: 3, name: 'Trelio Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
+  return { manifest_version: 3, name: 'Fippo Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
     permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink || embeddedButtons ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
     background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', ...(observationMode === 'text' ? ['text-observer.js'] : []), ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' }, ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],

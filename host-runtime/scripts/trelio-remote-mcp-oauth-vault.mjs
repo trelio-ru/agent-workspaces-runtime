@@ -42,7 +42,7 @@ export const remoteMcpOAuthSessionAccount = (origin, resolved, namespace = null,
 
 const runSecretTool = (mode, account, value = null) => new Promise((resolve, reject) => {
   const argumentsList = mode === "store"
-    ? ["store", "--label=Trelio Remote MCP OAuth", "service", KEYCHAIN_SERVICE, "account", account]
+    ? ["store", "--label=Fippo Remote MCP OAuth", "service", KEYCHAIN_SERVICE, "account", account]
     : [mode, "service", KEYCHAIN_SERVICE, "account", account];
   const child = spawn("secret-tool", argumentsList, {
     shell: false,

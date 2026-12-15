@@ -141,7 +141,7 @@ export const resolveTrustedSecretBrowserExecutable = async ({
     return canonical;
   }
   throw new SecretBrowserFillError(
-    "Не найден поддерживаемый системный Chrome, Edge или Chromium для Trelio Secret Browser.",
+    "Не найден поддерживаемый системный Chrome, Edge или Chromium для Fippo Secret Browser.",
     "browser_unavailable",
   );
 };
@@ -297,7 +297,7 @@ class DevToolsClient {
     const rejectPending = () => {
       for (const request of this.pending.values()) {
         clearTimeout(request.timeoutHandle);
-        request.reject(new SecretBrowserFillError("Trelio Secret Browser был закрыт.", "browser_closed"));
+        request.reject(new SecretBrowserFillError("Fippo Secret Browser был закрыт.", "browser_closed"));
       }
       this.pending.clear();
     };
@@ -313,7 +313,7 @@ class DevToolsClient {
       const socket = new WebSocket(webSocketUrl);
       const timeoutHandle = setTimeout(() => {
         socket.close();
-        reject(new SecretBrowserFillError("Trelio Secret Browser не открыл DevTools transport.", "browser_unavailable"));
+        reject(new SecretBrowserFillError("Fippo Secret Browser не открыл DevTools transport.", "browser_unavailable"));
       }, timeoutMs);
       socket.addEventListener("open", () => {
         clearTimeout(timeoutHandle);
@@ -321,7 +321,7 @@ class DevToolsClient {
       }, { once: true });
       socket.addEventListener("error", () => {
         clearTimeout(timeoutHandle);
-        reject(new SecretBrowserFillError("Trelio Secret Browser не открыл DevTools transport.", "browser_unavailable"));
+        reject(new SecretBrowserFillError("Fippo Secret Browser не открыл DevTools transport.", "browser_unavailable"));
       }, { once: true });
     });
   }
@@ -413,7 +413,7 @@ const acquireSecretBrowser = async ({
         await wait(100);
       }
       throw new SecretBrowserFillError(
-        "Trelio Secret Browser не открыл локальный DevTools transport.",
+        "Fippo Secret Browser не открыл локальный DevTools transport.",
         "browser_unavailable",
       );
     }, { waitMs: browserStartTimeoutMs, signal });
@@ -421,7 +421,7 @@ const acquireSecretBrowser = async ({
     acquiredClient?.close();
     if (error?.code === "BROWSER_SESSION_STATE_BUSY") {
       throw new SecretBrowserFillError(
-        "Trelio Secret Browser не завершил запуск выделенного профиля вовремя.",
+        "Fippo Secret Browser не завершил запуск выделенного профиля вовремя.",
         "browser_unavailable",
       );
     }
@@ -835,7 +835,7 @@ const readExactTargetInfo = async ({
   if (allowInitialBlank && currentUrl === "about:blank") return null;
   if (targetOriginFromUrl(currentUrl) !== targetOrigin) {
     throw new SecretBrowserFillError(
-      "Вкладка Trelio Secret Browser ушла с закреплённого HTTPS origin.",
+      "Вкладка Fippo Secret Browser ушла с закреплённого HTTPS origin.",
       "target_origin_changed",
     );
   }
@@ -844,13 +844,13 @@ const readExactTargetInfo = async ({
     normalizedCurrentUrl = new URL(currentUrl).toString();
   } catch {
     throw new SecretBrowserFillError(
-      "Вкладка Trelio Secret Browser открыла некорректный URL.",
+      "Вкладка Fippo Secret Browser открыла некорректный URL.",
       "target_url_changed",
     );
   }
   if (hashSecretBrowserTargetUrl(normalizedCurrentUrl) !== targetUrlSha256) {
     throw new SecretBrowserFillError(
-      "Вкладка Trelio Secret Browser ушла с exact URL одноразового grant.",
+      "Вкладка Fippo Secret Browser ушла с exact URL одноразового grant.",
       "target_url_changed",
     );
   }
@@ -1082,7 +1082,7 @@ export const prepareSecretBrowserControllerViaDevTools = async ({
     newWindow: !headless,
   });
   if (typeof targetId !== "string") {
-    throw new SecretBrowserFillError("Не удалось открыть вкладку Trelio Secret Browser.", "browser_unavailable");
+    throw new SecretBrowserFillError("Не удалось открыть вкладку Fippo Secret Browser.", "browser_unavailable");
   }
   // A headless target navigates without activation. Keep the attended Chrome
   // behavior for explicit sessions, but never ask the OS to raise a fallback.
@@ -1101,7 +1101,7 @@ export const prepareSecretBrowserControllerViaDevTools = async ({
     await wait(100);
   }
   if (Date.now() >= deadline) {
-    throw new SecretBrowserFillError("Trelio Secret Browser не открыл exact target URL вовремя.", "timeout");
+    throw new SecretBrowserFillError("Fippo Secret Browser не открыл exact target URL вовремя.", "timeout");
   }
 
   const { sessionId } = await client.request("Target.attachToTarget", { targetId, flatten: true });
@@ -1213,7 +1213,7 @@ const prepareBoundSecretBrowserController = async ({
           ? state.reasonCode
           : "field_write_failed";
         throw new SecretBrowserFillError(
-          `Trelio Secret Browser отклонил value-free preflight (${reasonCode}).`,
+          `Fippo Secret Browser отклонил value-free preflight (${reasonCode}).`,
           reasonCode,
         );
       }
@@ -1424,7 +1424,7 @@ export const prepareSecretBrowserFill = async ({
     if (signal?.aborted) throw signal.reason;
     if (error instanceof SecretBrowserFillError) throw error;
     throw new SecretBrowserFillError(
-      "Trelio Secret Browser завершился локальной ошибкой.",
+      "Fippo Secret Browser завершился локальной ошибкой.",
       "adapter_error",
       { cause: error },
     );

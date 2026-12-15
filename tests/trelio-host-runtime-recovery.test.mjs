@@ -26,6 +26,10 @@ const fixture = async (t, source = "") => {
 const failureIs = (reason, code = "TRELIO_HOST_RUNTIME_RECOVERY_FAILED") => (error) => {
   assert.equal(error.code, code);
   assert.equal(error.details.reason, reason);
+  // Old signed loaders still send their original prefix. Only the diagnostic
+  // shown after decoding it belongs to the current product.
+  assert.match(error.message, /Fippo/u);
+  assert.doesNotMatch(error.message, /Trelio/u);
   assert.doesNotMatch(JSON.stringify(error), /PRIVATE_CANARY/u);
   return true;
 };

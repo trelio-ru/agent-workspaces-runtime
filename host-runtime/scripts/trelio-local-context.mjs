@@ -386,7 +386,7 @@ const normalizeCompanySlug = (value) => {
   if (!/^[a-z0-9](?:[a-z0-9-]{0,118}[a-z0-9])?$/u.test(companySlug)) {
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_INVALID_INPUT",
-      "companySlug must contain one exact Trelio company slug.",
+      "companySlug must contain one exact Fippo company slug.",
     );
   }
   return companySlug;
@@ -3128,7 +3128,7 @@ const parseLocalTaskAttachmentUploadSession = (rawResult, expected, nativeTool =
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_INVALID_UPLOAD_SESSION",
-      "Trelio returned an invalid or mismatched task attachment upload session.",
+      "Fippo returned an invalid or mismatched task attachment upload session.",
     );
   }
 
@@ -3230,7 +3230,7 @@ export const resolveLocalTaskAttachmentUploadSession = async ({
       ) {
         throw new TrelioLocalContextError(
           "LOCAL_ACTION_INVALID_UPLOAD_RESULT",
-          "Trelio returned an invalid task attachment recovery result.",
+          "Fippo returned an invalid task attachment recovery result.",
         );
       }
       return {
@@ -3293,7 +3293,7 @@ export const uploadLocalTaskAttachmentStream = async ({
       if (!structuredContent || typeof structuredContent !== "object" || Array.isArray(structuredContent)) {
         throw new TrelioLocalContextError(
           "LOCAL_ACTION_INVALID_UPLOAD_RESULT",
-          "Trelio returned an invalid task attachment result.",
+          "Fippo returned an invalid task attachment result.",
         );
       }
       // The binary endpoint is an internal HTTP data plane, not an MCP tool.
@@ -3709,7 +3709,7 @@ const resolveLocalCompanyProvider = async ({
       schemaVersion: 1,
       provider: "native_trelio",
       company: { slug: companySlug },
-      instruction: "Continue with the ordinary native Trelio tool for this operation.",
+      instruction: "Continue with the ordinary native Fippo tool for this operation.",
     },
   };
 };
@@ -3770,7 +3770,7 @@ const fetchManifest = async ({ origin, token, companySlug, signal, projection })
   // Only an absent discriminator can use that compatibility path. A selected
   // narrow projection must never be confused with another domain or full cache.
   if (manifest?.projection !== undefined && manifest.projection !== expected)
-    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_MANIFEST", "Trelio returned another context projection.");
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_MANIFEST", "Fippo returned another context projection.");
   return manifest;
 };
 
@@ -3788,7 +3788,7 @@ export const readFullCompanyContextGeneration = async ({ origin, token, companyS
       ? value.schemaVersion !== 1 || Object.keys(value).length !== 3
       : value.kind !== undefined || value.provider !== "local_company_context" || value.projection !== undefined
         || value.company?.slug !== companySlug)) {
-    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_MANIFEST", "Trelio returned an invalid search generation.");
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_MANIFEST", "Fippo returned an invalid search generation.");
   }
   signal?.throwIfAborted();
   return { generation: value.generation };
@@ -3842,7 +3842,7 @@ export const hydrateChangedCompanyMirrorRecords = async ({
     if (!Array.isArray(hydratedValues) || hydratedValues.length !== batch.length) {
       throw new TrelioLocalContextError(
         "LOCAL_CONTEXT_INVALID_HYDRATION",
-        "Trelio returned an invalid hydrated company-context batch.",
+        "Fippo returned an invalid hydrated company-context batch.",
       );
     }
     batch.forEach((record, batchIndex) => {
@@ -4097,7 +4097,7 @@ const buildMirror = async ({
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_INVALID_MANIFEST",
-      "Trelio returned an invalid local company-context manifest.",
+      "Fippo returned an invalid local company-context manifest.",
     );
   }
   if ((rawManifest.tasks?.length ?? 0) > MAX_CONTEXT_TASKS) {
@@ -5716,7 +5716,7 @@ const withLocalTaskTitleReminder = (payload, taskReads) => {
   return {
     ...payload,
     codexThreadTitleReminder: prefix
-      + "if this task is the selected subject of a new top-level chat not named by the user, call codex_app__set_thread_title once with tasks[0].task.title (omit Trelio and identifiers). Skip existing, forked or delegated chats and unavailable tools.",
+      + "if this task is the selected subject of a new top-level chat not named by the user, call codex_app__set_thread_title once with tasks[0].task.title (omit Fippo and identifiers). Skip existing, forked or delegated chats and unavailable tools.",
   };
 };
 
@@ -9447,7 +9447,7 @@ export const readNarrowCompanyContext = async ({
       || !Array.isArray(value.contextDocuments)
       || (value.schemaVersion === 2 && !Array.isArray(value.searchDocuments))
       || (projection === "workspaces" && !Array.isArray(value.workspaces))) {
-      throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_MANIFEST", "Trelio returned an invalid narrow context projection.");
+      throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_MANIFEST", "Fippo returned an invalid narrow context projection.");
     }
     return value;
   };
@@ -9662,7 +9662,7 @@ export const handleTrelioLocalContextOperation = async (
       ) {
         throw new TrelioLocalContextError(
           "LOCAL_WORKSPACE_COMPANY_MISMATCH",
-          "Trelio returned a Workspace overview for another encrypted company.",
+          "Fippo returned a Workspace overview for another encrypted company.",
         );
       }
       const overview = await hydrateAgentCompanyEncryptedJson({
@@ -9717,7 +9717,7 @@ export const handleTrelioLocalContextOperation = async (
     if (!LOCAL_ACTION_TOOL_NAME_PATTERN.test(nativeTool)) {
       throw new TrelioLocalContextError(
         "LOCAL_CONTEXT_INVALID_INPUT",
-        "nativeTool must contain the exact Trelio MCP read tool selected by the server.",
+        "nativeTool must contain the exact Fippo MCP read tool selected by the server.",
       );
     }
     if (nativeTool === "get_task_sections") {
@@ -10420,7 +10420,7 @@ const executeTrelioLocalActionOperation = async (
   if (!LOCAL_ACTION_TOOL_NAME_PATTERN.test(nativeTool)) {
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_INVALID_INPUT",
-      "nativeTool must contain one exact Trelio MCP tool name.",
+      "nativeTool must contain one exact Fippo MCP tool name.",
     );
   }
   if (
@@ -10444,7 +10444,7 @@ const executeTrelioLocalActionOperation = async (
     }
     const provider = await resolveLocalCompanyProvider({ origin, companySlug, signal });
     if (provider.nativeProvider) {
-      throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Trelio no longer selects this company's encrypted provider.");
+      throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Fippo no longer selects this company's encrypted provider.");
     }
     const { companyEncryption } = provider;
     // This action seals and publishes one task atomically. The generic
@@ -10716,7 +10716,7 @@ const assertWorkspaceBridgeFilesAvailable = async () => {
     // Keep the recovery code for existing hosts while describing the shared failure.
     throw new TrelioLocalContextError(
       "TRELIO_PLUGIN_RESTART_REQUIRED",
-      "The loaded Trelio runtime files are no longer available. Fully restart Codex or Claude Code to reload the runtime, then retry the action.",
+      "The loaded Fippo runtime files are no longer available. Fully restart Codex or Claude Code to reload the runtime, then retry the action.",
       { requiredAction: "restart_client", reason: "loaded_plugin_unavailable" },
     );
   }
@@ -10779,12 +10779,12 @@ const workspaceInputError = (message, field, reason = "INVALID_VALUE", expectedT
 
 const normalizeWorkspaceActionParameters = value => {
   if (!value || typeof value !== "object" || Array.isArray(value))
-    throw workspaceInputError("parameters must contain one structured Trelio Workspace action object.", "parameters", value === undefined ? "MISSING_FIELD" : "WRONG_TYPE", "object", value);
+    throw workspaceInputError("parameters must contain one structured Fippo Workspace action object.", "parameters", value === undefined ? "MISSING_FIELD" : "WRONG_TYPE", "object", value);
   return value;
 };
 const assertWorkspaceActionKeys = (parameters, allowedKeys) => {
   const unknownKey = Object.keys(parameters).find(key => !allowedKeys.has(key));
-  if (unknownKey) throw workspaceInputError(`parameters.${unknownKey} is not supported for this Trelio Workspace action.`, "parameters", "UNKNOWN_FIELD", "object", parameters, unknownKey);
+  if (unknownKey) throw workspaceInputError(`parameters.${unknownKey} is not supported for this Fippo Workspace action.`, "parameters", "UNKNOWN_FIELD", "object", parameters, unknownKey);
 };
 const normalizeWorkspaceActionString = (value, fieldName, {
   required = true, maximumLength = TRELIO_WORKSPACE_ACTION_MAX_ARGUMENT_LENGTH, trim = true, allowEmpty = false,
@@ -10923,7 +10923,7 @@ const normalizeWorkspaceActionRunIdentity = (value) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TrelioLocalContextError(
       "TRELIO_WORKSPACE_ACTION_INVALID_INPUT",
-      "runIdentity must contain the exact Workspace and Run identifiers returned by Trelio.",
+      "runIdentity must contain the exact Workspace and Run identifiers returned by Fippo.",
     );
   }
   const allowedKeys = new Set(["workspaceId", "runId"]);
@@ -11080,7 +11080,7 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
     const hint = TRELIO_WORKSPACE_ACTION_OPERATION_HINTS.get(operation);
     throw new TrelioLocalContextError(
       "TRELIO_WORKSPACE_ACTION_INVALID_INPUT",
-      "operation is not supported by this Trelio Workspace bridge dispatcher. "
+      "operation is not supported by this Fippo Workspace bridge dispatcher. "
         + (hint
           ? `Execute ${hint[1]} unchanged (operation=${hint[0]}).`
           : "Use the returned action.arguments, not an action-field or native tool name."),
@@ -11645,7 +11645,7 @@ const createWorkspaceRunStoppedError = (entry, operation) => {
   }
   return new TrelioLocalContextError(
     "TRELIO_WORKSPACE_RUN_RECLAIM_REQUIRED",
-    "Lease Run больше не действует, а автоматический claim не завершился. Повторно подготовьте и откройте этот exact Run через Trelio, затем повторите исходное действие один раз.",
+    "Lease Run больше не действует, а автоматический claim не завершился. Повторно подготовьте и откройте этот exact Run через Fippo, затем повторите исходное действие один раз.",
     {
       requiredAction: "prepare_and_open_existing_run",
       workspaceId: entry.workspaceId,
@@ -12350,7 +12350,7 @@ const executeTrelioWorkspaceActionOperation = async (
     // Preserve the wrapper ABI, but surface the exact closed cause and a native
     // context-read route. Never restart the plugin, replace a Run binding or
     // repeat the provider action while handling this error.
-    const runtimeMessage = runtime ? `Trelio runtime admission rejected (${runtime.reason}${runtime.expiredCause ? ": " + runtime.expiredCause : ""}). `
+    const runtimeMessage = runtime ? `Fippo runtime admission rejected (${runtime.reason}${runtime.expiredCause ? ": " + runtime.expiredCause : ""}). `
       + (recovery.requiredAction === "reload_agent_skill_in_current_chat"
         ? "Reload get_agent_skill with instructions/execution in the same company/project/skill and current chat; use its fresh execution declaration. "
         : "Use trelio-diagnostics to inspect this exact admission failure. ")
@@ -12358,7 +12358,7 @@ const executeTrelioWorkspaceActionOperation = async (
     const profileMessage = failureCode === BROWSER_PROFILE_LIMIT_ERROR ? BROWSER_PROFILE_LIMIT_HELP : null;
     const actionError = new TrelioLocalContextError(
       "TRELIO_WORKSPACE_ACTION_FAILED",
-      runtimeMessage || profileMessage || stderr || "The Trelio Workspace bridge action failed.",
+      runtimeMessage || profileMessage || stderr || "The Fippo Workspace bridge action failed.",
       {
         operation: invocation.operation,
         failureCode,
@@ -12756,7 +12756,7 @@ const readLocalWorkspaceRunHistoryDescriptor = async ({
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_COMPANY_MISMATCH",
-      "Trelio returned accepted Run history for another company, Run or Workspace.",
+      "Fippo returned accepted Run history for another company, Run or Workspace.",
     );
   }
   return {
@@ -12793,7 +12793,7 @@ const importLocalWorkspaceHistoryBundle = async ({
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_REVISION_MISMATCH",
-      "Trelio returned another encrypted revision during local history inspection.",
+      "Fippo returned another encrypted revision during local history inspection.",
     );
   }
   await writeAndDecryptCompanyWorkspaceBundle({
@@ -13088,7 +13088,7 @@ export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expecte
   } catch {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_RUN_MISMATCH",
-      "The opened local Run contains an invalid Trelio origin.",
+      "The opened local Run contains an invalid Fippo origin.",
     );
   }
   if (
@@ -13100,7 +13100,7 @@ export const readOpenedWorkspaceRunIdentity = async (workspaceDirectory, expecte
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_RUN_MISMATCH",
-      "The opened local directory does not contain the expected Trelio Run metadata.",
+      "The opened local directory does not contain the expected Fippo Run metadata.",
     );
   }
   return {
@@ -13200,7 +13200,7 @@ const recoverPreparedEncryptedRestore = async ({
     // parsing error would tempt callers to repeat a non-idempotent prepare.
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_PREPARE_UNCONFIRMED",
-      "Trelio did not confirm whether the encrypted restore Run was prepared. Do not repeat the restore blindly; inspect the Workspace Runs first.",
+      "Fippo did not confirm whether the encrypted restore Run was prepared. Do not repeat the restore blindly; inspect the Workspace Runs first.",
       { workspaceId },
     );
   }
@@ -13215,7 +13215,7 @@ const recoverPreparedEncryptedRestore = async ({
   if (!run) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_PREPARE_UNCONFIRMED",
-      "Trelio did not confirm whether the encrypted restore Run was prepared. Do not repeat the restore blindly; inspect the Workspace Runs first.",
+      "Fippo did not confirm whether the encrypted restore Run was prepared. Do not repeat the restore blindly; inspect the Workspace Runs first.",
       { workspaceId },
     );
   }
@@ -13325,14 +13325,14 @@ const restoreEncryptedWorkspaceLocally = async ({
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_RUN_MISMATCH",
-      "Trelio prepared another Workspace restore operation.",
+      "Fippo prepared another Workspace restore operation.",
     );
   }
   const formatVersion = Number(prepared?.workspace?.formatVersion);
   if (!Number.isSafeInteger(formatVersion) || formatVersion < 1) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_RUN_MISMATCH",
-      "Trelio did not return the exact Workspace format version for restore.",
+      "Fippo did not return the exact Workspace format version for restore.",
     );
   }
   const openArguments = ["open", "--workspace", workspaceId, "--run", runId];
@@ -13376,7 +13376,7 @@ const restoreEncryptedWorkspaceLocally = async ({
       if (response.headers.get("x-trelio-workspace-head") !== targetHead) {
         throw new TrelioLocalContextError(
           "LOCAL_WORKSPACE_REVISION_MISMATCH",
-          "Trelio returned another encrypted revision during restore.",
+          "Fippo returned another encrypted revision during restore.",
         );
       }
       await writeAndDecryptCompanyWorkspaceBundle({
@@ -13489,7 +13489,7 @@ const restoreEncryptedWorkspaceLocally = async ({
   ) {
     throw new TrelioLocalContextError(
       "LOCAL_WORKSPACE_RESTORE_UNCONFIRMED",
-      "Trelio did not confirm the accepted encrypted restore revision.",
+      "Fippo did not confirm the accepted encrypted restore revision.",
       { workspaceId, runId },
     );
   }
@@ -13534,7 +13534,7 @@ export const handleTrelioLocalWorkspaceOperation = async (
       // markers returned for another readable company or Workspace.
       throw new TrelioLocalContextError(
         "LOCAL_WORKSPACE_COMPANY_MISMATCH",
-        "Trelio returned Workspace history for another company or Workspace.",
+        "Fippo returned Workspace history for another company or Workspace.",
       );
     }
     return hydrateAgentCompanyEncryptedJson({

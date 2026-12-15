@@ -311,7 +311,7 @@ export const createCompanySearchOperations = ({ authorize, execute, validate, cl
   return {
     async read(origin, input, { signal, operationId } = {}) {
       signal?.throwIfAborted();
-      if (closed) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Поисковый host закрыт. Выполните новый поиск через native Trelio.");
+      if (closed) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Поисковый host закрыт. Выполните новый поиск через native Fippo.");
       // A poll obtains fresh provider and recipient admission even when its
       // only effect is to join an already running retry.
       let admission;
@@ -325,20 +325,20 @@ export const createCompanySearchOperations = ({ authorize, execute, validate, cl
         if (current) await retire(current);
         return admission.result;
       }
-      if (closed) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Поисковый host закрыт. Выполните новый поиск через native Trelio.");
+      if (closed) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Поисковый host закрыт. Выполните новый поиск через native Fippo.");
       const fingerprint = canonicalJson({ origin, input });
       let entry = current;
       const poll = input.operation === "search_poll";
       if (operationId && (!entry || entry.id !== operationId || (poll
         ? entry.input.companySlug !== input.companySlug || entry.input.nativeTool !== input.nativeTool || entry.origin !== origin
         : entry.fingerprint !== fingerprint)))
-        fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Операция поиска неизвестна этому host. Выполните новый поиск через native Trelio.");
+        fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Операция поиска неизвестна этому host. Выполните новый поиск через native Fippo.");
       if (poll && !operationId) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Продолжение поиска требует точный идентификатор операции.");
       if (entry && entry.binding !== admission.binding) {
         await retire(entry);
         fail("LOCAL_CONTEXT_SEARCH_ACCESS_CHANGED", "Доступ к подготовленному поиску изменился. Получите новый native маршрут.");
       }
-      if (entry?.retiring) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Операция поиска завершена. Выполните новый поиск через native Trelio.");
+      if (entry?.retiring) fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Операция поиска завершена. Выполните новый поиск через native Fippo.");
       if (!operationId && entry && entry.fingerprint !== fingerprint) {
         if (!entry.attempt.settled || entry.attempt.validations > 0)
           throw errorFactory("LOCAL_CONTEXT_SEARCH_IN_PROGRESS", "Предыдущий поиск ещё готовится. Продолжите его nextCall перед новым запросом.",
@@ -366,7 +366,7 @@ export const createCompanySearchOperations = ({ authorize, execute, validate, cl
         const value = await waiting;
         signal?.throwIfAborted();
         if (current !== entry || entry.retiring)
-          fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Операция поиска завершена. Выполните новый поиск через native Trelio.");
+          fail("LOCAL_CONTEXT_SEARCH_UNKNOWN", "Операция поиска завершена. Выполните новый поиск через native Fippo.");
         operationSignal.throwIfAborted();
         if (attempt !== entry.attempt || value.state === "running") return pending(entry);
         let valid, validationConflict;

@@ -23,7 +23,7 @@ const payload = (proof, toolName) => Buffer.from([
 
 export class RuntimeProofPreparationError extends Error {
   constructor(reason, expiredCause = null) {
-    super(`Trelio runtime proof rejected (${reason}${expiredCause ? `: ${expiredCause}` : ""}).`);
+    super(`Fippo runtime proof rejected (${reason}${expiredCause ? `: ${expiredCause}` : ""}).`);
     this.code = "TRELIO_RUNTIME_HOOK_REQUIRED";
     this.reason = reason;
     this.expiredCause = expiredCause;

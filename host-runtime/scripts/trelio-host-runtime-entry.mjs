@@ -29,7 +29,7 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
   const entrypointName = MODE_ENTRYPOINTS[mode];
 
   if (!entrypointName) {
-    throw new Error("Trelio host runtime ожидает mode bridge, hook или mcp.");
+    throw new Error("Fippo host runtime ожидает mode bridge, hook или mcp.");
   }
 
   // Kimi's generated bootstrap uses the SAME stable loader's MCP startup,
@@ -194,7 +194,7 @@ if (isDirectModuleInvocation(import.meta.url)) {
       process.exitCode = exitCode;
     })
     .catch((error) => {
-      process.stderr.write(`Trelio host runtime failed: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.stderr.write(`Fippo host runtime failed: ${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;
     });
 }

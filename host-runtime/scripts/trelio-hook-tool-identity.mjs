@@ -28,7 +28,7 @@ const invalid = (reason) => ({ status: "invalid", reason, toolName: null });
 // Не отражаем исходный payload в ошибке: в нём могут быть закрытые материалы.
 export class TrelioHookToolIdentityError extends Error {
   constructor(reason) {
-    super("Hook получил вызов Trelio, но его имя или структура аргументов не соответствуют контракту (" + reason + "). Вызов остановлен до отправки; сохраните этот код и проверьте версию клиента и server-returned action.");
+    super("Hook получил вызов Fippo, но его имя или структура аргументов не соответствуют контракту (" + reason + "). Вызов остановлен до отправки; сохраните этот код и проверьте версию клиента и server-returned action.");
     this.code = "TRELIO_HOOK_TOOL_IDENTITY_INVALID";
   }
 }

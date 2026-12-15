@@ -369,7 +369,7 @@ test("unified Codex keeps per-call admission, local continuations and independen
   const open = await handler(frame("initialize"), callContext);
   assert.equal(open.result.serverInfo.name, "Trelio");
   assert.equal(open.result.serverInfo.title, "Fippo");
-  assert.match(open.result.instructions, /both Trelio routes.*mcp__trelio_runtime/u);
+  assert.match(open.result.instructions, /both Fippo routes.*mcp__trelio_runtime/u);
   assert.match(open.result.instructions, /compare new facts, decisions and deliverables with accepted context/iu);
   assert.match(open.result.instructions, /diagnose_trelio_installation with intent=folder_onboarding/u);
   assert.match(open.result.instructions, /get_company_private_agent_skill_authoring_contract/u);

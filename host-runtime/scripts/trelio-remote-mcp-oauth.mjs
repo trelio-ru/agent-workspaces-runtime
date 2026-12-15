@@ -652,7 +652,7 @@ export const connectRemoteMcpOAuth = async (
   { resolveEndpoint, openBrowserFn = openBrowser, httpJson = oauthHttpJson, signal,
     // Host-only options: the native Trelio client shares this SAME S256/state/
     // origin-bound callback engine. External skill declarations cannot set them.
-    clientName = "Trelio Remote MCP host", resource = null, maximumLifetimeSeconds = 86_400,
+    clientName = "Fippo Remote MCP host", resource = null, maximumLifetimeSeconds = 86_400,
     resourceDiscovery = false, resourceMetadataUrl, probeResourceMetadata, clientCredential,
     previousSession, additionalScopes = [],
     publicClientId = null, onManualAuthorization, onAuthorizationReceived } = {},
