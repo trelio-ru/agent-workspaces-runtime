@@ -3252,7 +3252,13 @@ suppressed stderr; a failed child is uncertainty, not retry permission.
 Every five minutes, while the facade is idle, a maintenance child checks the
 signed updater and live device health. An active protected task pass defers
 updating. A fresh signed health_check child proves activation after a successful
-download; the old process version cannot claim the new runtime is loaded. The updater and signature verifier remain in the common stable shell;
+download; the old process version cannot claim the new runtime is loaded.
+Only a failure inside the signed updater can turn an unclassified error into
+`runtime_update_failed`. Losing the subsequent observation, including its
+health report response, defers the probe without another health write. A
+concurrent success or a pending incident survives until a verified check.
+Explicit compatibility, authentication and journal failures retain their codes.
+The updater and signature verifier remain in the common stable shell;
 missing/inaccessible shell is not replaced by a cache scan or human OAuth.
 A proven missing loaded shell reports `plugin_restart_required` directly over
 the retained protected diagnostic client, even when no loader can be spawned.

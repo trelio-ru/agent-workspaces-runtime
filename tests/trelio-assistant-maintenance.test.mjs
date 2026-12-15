@@ -1180,19 +1180,19 @@ test('optional releases do not block; real shared minimum is checked without rel
   for(const code of ['__proto__','constructor','toString'])assert.equal(assistantHealthFailure({code}),null,'health identity is a closed own-key map');
 });
 
-test('maintenance has no model turn, retries only signed update and cannot clear an unrelated auth/trust failure',async()=>{
-  const f=fixture();let probes=0,updates=0;
-  const options={client:f.client,versions,update:async()=>{updates++;},probe:async()=>{probes++;}};
+test('maintenance has no model turn and cannot clear an unrelated auth/trust failure',async()=>{
+  const f=fixture();let probes=0;
+  const options={client:f.client,versions,probe:async()=>{probes++;}};
   await maintainAssistantHost(options);assert.equal(f.state.code,'ready');
   f.state={...f.state,code:'hook_review_required'};await maintainAssistantHost(options);
   assert.equal(f.state.code,'hook_review_required','metadata success is not hook approval');
   f.state={...f.state,code:'codex_auth_required'};await maintainAssistantHost(options);assert.equal(f.state.code,'codex_auth_required');
-  await maintainAssistantHost({...options,update:async()=>{throw new Error('PRIVATE update log');}});
+  await maintainAssistantHost({...options,failure:'runtime_update_failed'});
   assert.equal(f.state.code,'runtime_update_failed');assert.ok(f.state.latchedCodes.includes('codex_auth_required'));
   await maintainAssistantHost(options);assert.equal(f.state.code,'codex_auth_required','the newer updater error did not erase native login');
   f.state={...snapshot(),revision:f.state.revision,code:'runtime_update_failed'};
   await maintainAssistantHost(options);assert.equal(f.state.code,'ready');
-  assert.equal(updates,5);assert.equal(probes,6);
+  assert.equal(probes,5,'a failed update never starts the activation probe');
   assert.ok(!JSON.stringify(f.reports).includes('PRIVATE'));
 });
 
@@ -1224,11 +1224,11 @@ test('a retained failed plugin candidate reports automatic servicing failure whi
 
 test('confirmed plugin floor requests owner action even if updater fails; unknown network error never reports recovery',async()=>{
   const f=fixture();f.state={...f.state,compatibility:{minimumPluginVersion:'3.3.0',minimumRuntimeVersion:'4.9.0'}};
-  await maintainAssistantHost({client:f.client,versions,update:async()=>{throw new Error();},probe:async()=>assert.fail('obsolete plugin must not probe business')});
+  await maintainAssistantHost({client:f.client,versions,failure:'runtime_update_failed',probe:async()=>assert.fail('obsolete plugin must not probe business')});
   assert.equal(f.state.code,'plugin_update_required');
   f.state={...snapshot(),code:'connection_lost'};
   const before=f.reports.length;
-  await assert.rejects(maintainAssistantHost({client:f.client,versions,update:async()=>{},probe:async()=>{throw Object.assign(new Error(),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE'});}}));
+  await assert.rejects(maintainAssistantHost({client:f.client,versions,probe:async()=>{throw Object.assign(new Error(),{code:'ASSISTANT_TRANSPORT_UNAVAILABLE'});}}));
   assert.equal(f.reports.length,before);
 });
 
@@ -1312,7 +1312,7 @@ test('a vanished exact loaded shell reports restart through the protected contro
   await reportAssistantMaintenanceFailure({code:'TRELIO_PLUGIN_RESTART_REQUIRED',message:'PRIVATE path'},f.client);
   assert.equal(f.state.code,'plugin_restart_required');
   assert.ok(!JSON.stringify(f.reports).includes('PRIVATE'));
-  await maintainAssistantHost({client:f.client,versions,update:async()=>{},probe:async()=>{}});
+  await maintainAssistantHost({client:f.client,versions,probe:async()=>{}});
   assert.equal(f.state.code,'ready','a new worker through the valid loaded shell confirms restart recovery');
   const before=f.reports.length;
   await reportAssistantMaintenanceFailure({code:'UNKNOWN',message:'Please reinstall'},f.client);
@@ -1343,7 +1343,7 @@ test('retained dispatch failures report one closed reason and only the committed
   const reported=f.reports.length;
   await reportAssistantMaintenanceFailure({code:'ASSISTANT_COORDINATOR_DELIVERY_UNCERTAIN'},f.client);
   assert.equal(f.reports.length,reported,'worker/parent observation of the same fence does not post twice');
-  await maintainAssistantHost({client:f.client,versions,update:async()=>{},probe:async()=>{}});
+  await maintainAssistantHost({client:f.client,versions,probe:async()=>{}});
   assert.equal(f.state.code,'dispatch_review_required','signed metadata/catalogue success never clears retained dispatch review');
   assert.deepEqual(assistantHealthyBoundary(f.state,{operation:'list'}),{code:'ready'});
   assert.deepEqual(assistantHealthyBoundary(f.state,{operation:'call',name:'get_task'}),{code:'ready'});
@@ -1401,7 +1401,7 @@ test('the signed tick returns a paced capacity wait without an old-parent generi
   assert.deepEqual(reports,['ASSISTANT_CODEX_MODEL_CAPACITY']);assert.ok(!result.dispatch.reasons.includes('delivery_uncertain'));
   const f=fixture();await reportAssistantMaintenanceFailure({code:'ASSISTANT_CODEX_MODEL_CAPACITY'},f.client);
   await reportAssistantMaintenanceFailure({code:'ASSISTANT_CODEX_MODEL_CAPACITY'},f.client);assert.equal(f.reports.length,1);
-  await maintainAssistantHost({client:f.client,versions,update:async()=>{},probe:async()=>{}});
+  await maintainAssistantHost({client:f.client,versions,probe:async()=>{}});
   assert.equal(f.state.code,'codex_capacity_wait');
   await reportAssistantDispatchRecovery(f.client);assert.equal(f.state.code,'ready');assert.equal(f.reports.at(-1).clearedReason,'codex_capacity_wait');
 });
@@ -1465,4 +1465,34 @@ test('an observed critical Windows event flushes before the ordinary five-minute
   await maintainAssistantHostHealth(dependencies);assert.equal(posts,1);
   at+=60_000;critical=1;
   await maintainAssistantHostHealth(dependencies);assert.equal(posts,2,'critical evidence does not wait another four minutes');
+});
+
+for(const retained of [false,true])test(`maintenance reports only an actual updater failure, not a lost probe (retained=${retained})`,async()=>{
+  const f=fixture(),steps=[];
+  const lost=Object.assign(new Error('private probe detail'),{code:'ASSISTANT_RUNTIME_REQUEST_EMPTY_RESPONSE'});
+  const options={
+    context:async action=>action(f.client,{readActivePass:async()=>retained?{}:null}),
+    createRuntimeHost:async()=>({coordinator:{updateRuntimeAtBoundary:async update=>{
+      await update();return true;
+    }},close:async()=>{}}),
+    versions:()=>versions,
+    upgradeRuntime:async()=>{steps.push('updated');},
+    requestRuntime:async()=>{steps.push('probe');throw lost;},
+    backgroundRecovery:async()=>assert.fail('an unknown probe cannot prove recovery'),
+  };
+  const check=overrides=>executeAssistantRuntimeRequest({operation:'health'},{...options,...overrides});
+  // A concurrent health writer may have already committed the correct state.
+  // Losing its response must neither invent a failure nor clear a real one.
+  for(const code of ['ready','runtime_update_failed']){
+    f.state={...snapshot(),code};
+    assert.deepEqual(await check(),{schemaVersion:1,state:'deferred'});
+    assert.deepEqual(f.reports,[]);
+    assert.equal(f.state.code,code);
+  }
+  assert.deepEqual(steps,['updated','probe','updated','probe']);
+  await check({upgradeRuntime:async()=>{throw new Error('private update detail');}});
+  assert.deepEqual(f.reports.map(r=>r.code),['runtime_update_failed']);
+  await check({requestRuntime:async()=>{throw Object.assign(new Error(),{code:'ASSISTANT_CODEX_AUTH_REQUIRED'});}});
+  assert.equal(f.state.code,'codex_auth_required');
+  assert.ok(!JSON.stringify(f.reports).includes('private'));
 });

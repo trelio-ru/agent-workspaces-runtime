@@ -2098,16 +2098,16 @@ export const assistantHealthyBoundary = (current,request) => current.code==='run
     && !hostSetupToolNames().includes(request.name) ? {clearedReason:'hook_review_required'} : {}),
 };
 
-export const maintainAssistantHost = async ({client,probe,update,versions,signal}) => {
-  let updateFailed=false;
-  try { await update(); } catch { updateFailed=true; }
+// Only the freshly loaded worker can prove readiness. Both it and the
+// caller reporting a known failure use the same live compatibility and CAS.
+export const maintainAssistantHost = async ({client,probe,failure,versions,signal}) => {
   const current=await client.readHealth(signal);
-  let code=assistantHealthCompatibility(current,versions);
+  let code=assistantHealthCompatibility(current,versions)??failure;
   if(!code) {
     try { await probe(signal); }
     catch(error) { code=assistantHealthFailure(error); if(!code) throw error; }
   }
-  code ??= updateFailed ? 'runtime_update_failed' : 'ready';
+  code ??= 'ready';
   return client.reportHealth({expectedRevision:current.revision,clientRequestId:randomUUID(),code},signal);
 };
 
@@ -3447,9 +3447,16 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   if(request.operation==='health') {
     const canUpdate=await context(async (_client,host)=>!await host.readActivePass());
     if(canUpdate===null)return null;
-    let health;
+    // The updater is the only source of an untyped install failure. A busy
+    // coordinator, a lost health_check pipe or a competing health report can
+    // happen on either side of it. None is evidence about the signed package.
+    let health,updateFailed=false;
+    const update=async()=>{
+      try { await upgradeRuntime({timeoutMs:30_000}); }
+      catch(error) { updateFailed=true;throw error; }
+    };
     try {
-      if(canUpdate)await upgradeRuntime({timeoutMs:30_000});
+      if(canUpdate)await update();
       else {
         // The current worker verifies an idle terminal boundary under the
         // existing SQLite lease. A completed retained pass must not deadlock
@@ -3461,7 +3468,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
           // A live pass can defer servicing. The same installed worker could
           // still read the catalogue, but that cannot verify a deferred update
           // or clear an existing update incident.
-          const checked=await runtime.coordinator.updateRuntimeAtBoundary(()=>upgradeRuntime({timeoutMs:30_000}));
+          const checked=await runtime.coordinator.updateRuntimeAtBoundary(update);
           if(!checked)return {schemaVersion:1,state:'deferred'};
         } finally{await runtime.close();}
       }
@@ -3469,13 +3476,12 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
       // pointer proves the actual loaded version before reporting recovery.
       health=await requestRuntime({operation:'health_check'});
     } catch(error) {
-      // The desktop MCP may check health while the supervisor owns the
-      // coordinator. That lease conflict precedes the update attempt.
-      if(!canUpdate&&error?.code==='ASSISTANT_COORDINATOR_BUSY')return {schemaVersion:1,state:'deferred'};
-      const direct=assistantHealthFailure(error);
-      return context(client=>maintainAssistantHost({client,versions:versions(),
-        update:async()=>{throw new Error();},probe:async()=>{if(direct)fail(error.code);},
-      }));
+      // Keep the last confirmed state until the next ordinary check. In
+      // particular, never replace a concurrent worker's successful report
+      // with a fabricated update error or acknowledge an unresolved incident.
+      const code=assistantHealthFailure(error)??(updateFailed?'runtime_update_failed':null);
+      if(!code)return {schemaVersion:1,state:'deferred'};
+      return context(client=>maintainAssistantHost({client,versions:versions(),failure:code}));
     }
     if(canUpdate){
       const recovery=await backgroundRecovery({context,createHost:createRuntimeHost});
@@ -3486,7 +3492,7 @@ export const executeAssistantRuntimeRequest = async (request,{context=production
   if(request.operation==='health_check') {
     return context(async (client,host)=>{
       let catalog=null;
-      const state=await maintainAssistantHost({client,versions:versions(),update:async()=>{},
+      const state=await maintainAssistantHost({client,versions:versions(),
         probe:async signal=>{
           await verifyAssistantInstalledUpdates(host);
           const proxy=await proxyFor();if(!proxy)fail('ASSISTANT_HOST_NOT_CONFIGURED');

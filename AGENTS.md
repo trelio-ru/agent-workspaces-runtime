@@ -41,6 +41,10 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
+- Distinguish an updater failure from a lost fresh-worker observation.
+  An unknown probe defers the check without overwriting device health.
+  See [maintenance](docs/assistant-scheduler.md#model-free-maintenance).
+
 - The empty `.encrypted-uploads` parent is part of the shared Workspace
   layout after publication. A link or any remaining entry still counts as
   local work during root reuse, migration and retention.
