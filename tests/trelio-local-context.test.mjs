@@ -6169,13 +6169,21 @@ test("local file formulations share bounded normalization and skip negative Unic
   const queries = ["согласование договора аренды", "проект поставки условия", "проверка счета заказчика"];
   const originalLower = String.prototype.toLocaleLowerCase;
   const originalTest = RegExp.prototype.test;
-  let normalizations = 0, scans = 0;
+  // Word normalization chooses its alphabet once per prepared chunk, even
+  // for a miss. Count that one input classifier separately. Every other
+  // long-text test (including root, phrase and token boundaries) must still
+  // be skipped when the literal prefilter rejects all three formulations.
+  const alphabetProbe = /[^\t\r\n\u0020-\u007eа-я]/u;
+  let normalizations = 0, alphabetChecks = 0, scans = 0;
   String.prototype.toLocaleLowerCase = function(...args) {
     if (this.length > 1000) normalizations++;
     return Reflect.apply(originalLower, this, args);
   };
   RegExp.prototype.test = function(value) {
-    if (typeof value === "string" && value.length > 1000) scans++;
+    if (typeof value === "string" && value.length > 1000) {
+      if (this.source === alphabetProbe.source && this.flags === alphabetProbe.flags) alphabetChecks++;
+      else scans++;
+    }
     return Reflect.apply(originalTest, this, [value]);
   };
   let result;
@@ -6183,6 +6191,7 @@ test("local file formulations share bounded normalization and skip negative Unic
   finally { String.prototype.toLocaleLowerCase = originalLower; RegExp.prototype.test = originalTest; }
   assert.deepEqual(result.results, []);
   assert.equal(normalizations, chunks.length, "Normalize file parts once across formulations");
+  assert.equal(alphabetChecks, chunks.length, "Choose the word alphabet once across formulations");
   assert.equal(scans, 0, "Absent necessary literals must not trigger Unicode boundary scans");
 });
 
