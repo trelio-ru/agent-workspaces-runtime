@@ -4,7 +4,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { installCodexStandaloneMcp, installDeepseekBundle, readCodexPluginUpdateInventory,
+import { resolveTrelioHookToolIdentity } from "../host-runtime/scripts/trelio-hook-tool-identity.mjs";
+import { buildTrelioInstallationDiagnostic } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
+
+import { installClaudeStandaloneMcp, inspectClaudeStandaloneMcp, installCodexStandaloneMcp, installDeepseekBundle, readCodexPluginUpdateInventory,
   verifyCodexStandaloneMigration } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { pluginDirectory } from "./test-layout.mjs";
 import { DEEPSEEK_HARNESS_VERSION_RANGE, DEEPSEEK_HARNESS_QUALIFIED_VERSION } from "../host-runtime/scripts/trelio-component-versions.mjs";
@@ -179,5 +182,107 @@ test("new Codex installations use only the Fippo registration and reuse its sign
   } finally {
     if (previous === undefined) delete process.env.FIPPO_MCP_NAMES;
     else process.env.FIPPO_MCP_NAMES = previous;
+  }
+});
+
+const claudeFixture = async t => {
+  // An isolated home is essential here. Neither the installer nor doctor may
+  // touch the developer's own Claude settings, OAuth store or approved hooks.
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "Fippo Claude's profile-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  return { home, environment: {}, shellRoot: pluginDirectory, configDirectory: path.join(home, "bridge") };
+};
+
+test("Claude Code installs both signed MCP routes and a direct-only proof hook without a plugin", async t => {
+  const options = await claudeFixture(t);
+  const result = await installClaudeStandaloneMcp(options);
+  assert.equal(result.restartRequired, true);
+  assert.equal(result.migratedPlugin, false);
+  const config = path.join(options.home, ".claude.json");
+  const settings = path.join(options.home, ".claude", "settings.json");
+  const { mcpServers } = JSON.parse(await fs.readFile(config, "utf8"));
+  const { hooks } = JSON.parse(await fs.readFile(settings, "utf8"));
+  const loader = mcpServers.fippo.args[0];
+  const root = path.dirname(path.dirname(loader));
+  assert.deepEqual(await fs.readdir(root), ["scripts"]);
+  assert.match(await fs.readFile(loader, "utf8"), /FIPPO_MCP_NAMES/);
+  assert.deepEqual(mcpServers.fippo, { type: "stdio", command: process.execPath,
+    args: [loader, "mcp", "--desktop-oauth", "claude-code"] });
+  assert.deepEqual(mcpServers["fippo-remote-skills"].args, [loader, "mcp"]);
+  for (const event of ["SessionStart", "PreToolUse", "SessionEnd"]) {
+    const handler = hooks[event][0].hooks[0];
+    assert.equal(handler.command, process.execPath);
+    assert.deepEqual(handler.args, [loader, "hook"]);
+    assert.ok(handler.args[0].includes("Claude's profile"));
+  }
+  const selected = new RegExp(hooks.PreToolUse[0].matcher);
+  assert.ok(selected.test("mcp__fippo__get_task"));
+  for (const server of ["fippo-remote-skills", "fippo_remote_skills"]) {
+    const tool_name = "mcp__" + server + "__continue_fippo_local_action";
+    assert.ok(selected.test(tool_name));
+    assert.equal(resolveTrelioHookToolIdentity({ tool_name,
+      tool_input: { schemaVersion: 1, route: "action", parameters: { nativeTool: "get_task" } },
+    }).toolName, "get_task");
+  }
+  for (const unrelated of ["mcp__plugin_fippo-agent-workspaces_fippo__get_task", "mcp__fippo-remote-skills__other", "Bash"]) {
+    assert.ok(!selected.test(unrelated));
+  }
+  assert.equal((await installClaudeStandaloneMcp(options)).changed, false);
+  const inspect = () => inspectClaudeStandaloneMcp({ ...options, pluginDirectory: root });
+  const plugin = await inspect();
+  assert.equal(plugin.status, "ready");
+  const diagnostic = buildTrelioInstallationDiagnostic({ clientKind: "claude-code", intent: "diagnostics",
+    local: { plugin, git: { status: "ready" }, node: { status: "ready" } } });
+  assert.equal(diagnostic.clientInspection.mcpInventory.remoteServerName, "fippo");
+  assert.equal(diagnostic.liveVerification.oauth.recovery.connectTool, "fippo_connect");
+  assert.equal(diagnostic.liveVerification.oauth.recovery.loginCommand, undefined);
+  assert.equal(diagnostic.liveVerification.hook.state, "client_managed_unknown");
+  await fs.writeFile(settings, JSON.stringify({ hooks, disableAllHooks: true }));
+  assert.deepEqual((await inspect()).issues, ["FIPPO_CLAUDE_HOOKS_DISABLED"]);
+  assert.equal((await installClaudeStandaloneMcp(options)).changed, false);
+});
+
+test("Claude migration respects the selected profile and preserves foreign settings and hooks", async t => {
+  const options = await claudeFixture(t);
+  const dir = path.join(options.home, "alternate");
+  await fs.mkdir(dir);
+  options.environment.CLAUDE_CONFIG_DIR = dir;
+  const config = path.join(dir, ".claude.json");
+  const settings = path.join(dir, "settings.json");
+  const legacy = "trelio-agent-workspaces@trelio-plugins";
+  const branded = "fippo-agent-workspaces@fippo-plugins";
+  const group = { matcher: "Write", hooks: [{ type: "command", command: "lint" }] };
+  const original = JSON.stringify({ enabledPlugins: { [legacy]: true, [branded]: true, other: true },
+    hooks: { PreToolUse: [group] }, permissions: { allow: ["Read"] } });
+  await fs.writeFile(settings, original);
+  await fs.writeFile(config, JSON.stringify({ projects: {}, mcpServers: { other: { command: "foreign" } } }));
+  await assert.rejects(installClaudeStandaloneMcp(options), { code: "FIPPO_CLAUDE_PLUGIN_MIGRATION_REQUIRED" });
+  assert.equal(await fs.readFile(settings, "utf8"), original);
+  assert.equal((await installClaudeStandaloneMcp({ ...options, migratePlugin: true })).migratedPlugin, true);
+  const updated = JSON.parse(await fs.readFile(settings, "utf8"));
+  assert.deepEqual(updated.enabledPlugins, { [legacy]: false, [branded]: false, other: true });
+  assert.deepEqual(updated.hooks.PreToolUse[0], group);
+  assert.deepEqual(updated.permissions, { allow: ["Read"] });
+  const profile = JSON.parse(await fs.readFile(config, "utf8"));
+  assert.deepEqual(profile.mcpServers.other, { command: "foreign" });
+  assert.deepEqual(profile.projects, {});
+  assert.equal((await installClaudeStandaloneMcp(options)).changed, false);
+  await assert.rejects(fs.stat(path.join(options.home, ".claude.json")), { code: "ENOENT" });
+});
+
+test("invalid Claude config or another server occupying either name cannot partially disable the plugin", async t => {
+  const options = await claudeFixture(t);
+  const settings = path.join(options.home, ".claude", "settings.json");
+  await fs.mkdir(path.dirname(settings));
+  const original = '{"enabledPlugins":{"fippo-agent-workspaces@fippo-plugins":true}}';
+  await fs.writeFile(settings, original);
+  for (const before of ['{"private":"hidden data"', '{"mcpServers":{"fippo":{"command":"other"}}}',
+    '{"mcpServers":{"fippo-remote-skills":{"command":"other"}}}']) {
+    const config = path.join(options.home, ".claude.json");
+    await fs.writeFile(config, before);
+    await assert.rejects(installClaudeStandaloneMcp({ ...options, migratePlugin: true }),
+      /^Error: FIPPO_CLAUDE_(CONFIG_INVALID|SERVER_CONFLICT)$/);
+    assert.equal(await fs.readFile(config, "utf8"), before);
+    assert.equal(await fs.readFile(settings, "utf8"), original);
   }
 });

@@ -27,6 +27,17 @@ export const FIPPO_PRE_TOOL_USE_MATCHER = TRELIO_PRE_TOOL_USE_MATCHER.replaceAll
 const FIPPO_FORMATS = FORMATS.map(format => ({ ...format,
   pattern: new RegExp(format.source.replaceAll("trelio", "fippo"), "iu"),
 }));
+// Claude Code can keep hyphens in a user-scoped stdio server name or
+// normalize them to underscores. The installed plugin matcher stays byte
+// identical, including its plugin-qualified names. Only the direct installer
+// selects this narrower contract and only the action facade receives proof.
+const claudeLocalAction = "^mcp__fippo-remote-skills__continue_fippo_local_action$";
+FIPPO_FORMATS.push({ kind: "local", spelling: "direct", pattern: new RegExp(claudeLocalAction, "u") });
+export const CLAUDE_DIRECT_MATCHER = [
+  "^mcp__fippo__[a-z0-9_]+$",
+  "^mcp__fippo_remote_skills__continue_fippo_local_action$",
+  claudeLocalAction,
+].join("|");
 const NATIVE_TOOL = /^[a-z][a-z0-9_]{0,127}$/u;
 const LOCAL_ROUTES = new Set(["context", "action", "proposal_context", "workspace"]);
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -99,7 +110,7 @@ export const resolveTrelioMcpToolName = (hookInput) => resolveTrelioHookToolIden
 export const inspectTrelioHookToolRouting = (matcher) => {
   // Only evaluate our known anchored pattern. A corrupted plugin regexp must
   // not execute arbitrary expensive matching inside the diagnostic process.
-  const fippo = matcher === FIPPO_PRE_TOOL_USE_MATCHER;
+  const fippo = matcher === FIPPO_PRE_TOOL_USE_MATCHER || matcher === CLAUDE_DIRECT_MATCHER;
   if (!fippo && matcher !== TRELIO_PRE_TOOL_USE_MATCHER) return { status: "definition_mismatch" };
   const selected = new RegExp(matcher, "u");
   const nativeName = fippo ? "mcp__fippo__get_agent_instructions" : "mcp__trelio__get_agent_instructions";

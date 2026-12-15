@@ -37,7 +37,14 @@ const CLAUDE_TRELIO_LOGIN_COMMAND = `claude mcp login ${CLAUDE_TRELIO_MCP_SERVER
 // tools do not prove auth failure, and the doctor must remain read-only.
 // macOS Claude CLI needs a terminal to open the browser automatically. The
 // PTY wraps the exact native command and keeps OAuth URLs out of tool output.
-const buildClaudeOAuthRecovery = () => ({
+// The direct stdio launcher owns browser OAuth. Claude's HTTP login command
+// can only repair a legacy plugin registration and would create a second flow.
+const buildClaudeOAuthRecovery = standalone => standalone ? {
+  serverName: "fippo",
+  connectTool: "fippo_connect",
+  inventoryCommand: "claude mcp list",
+  instructions: "Проверь list_companies в текущем чате. Если требуется вход, вызови fippo_connect один раз, дождись подтверждения в браузере и повтори list_companies. Если инструменты отсутствуют, проверь оба MCP-сервера и открой новую локальную сессию с той же папкой.",
+} : ({
   serverName: CLAUDE_TRELIO_MCP_SERVER,
   connectTool: "trelio_connect",
   inventoryCommand: "claude mcp list",
@@ -193,7 +200,7 @@ const buildCodexMcpRecoveryInspection = ({ restartRequired, codexMcpRuntime, cod
   },
 });
 
-const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRuntime, codexMcpUnified) => (
+const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRuntime, codexMcpUnified, claudeMcp) => (
   clientKind === "codex"
     ? {
         // These are expected client capabilities, not observations made by
@@ -258,8 +265,8 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
       } : {
         mcpInventory: {
           command: "claude mcp list",
-          remoteServerName: CLAUDE_TRELIO_MCP_SERVER,
-          localServerName: "plugin:trelio-agent-workspaces:trelio-remote-skills",
+          remoteServerName: claudeMcp ? "fippo" : CLAUDE_TRELIO_MCP_SERVER,
+          localServerName: claudeMcp ? "fippo-remote-skills" : "plugin:trelio-agent-workspaces:trelio-remote-skills",
           proves: ["remote_mcp_registration", "local_mcp_registration"],
           doesNotProve: ["oauth_bearer_usable", "hook_approved", "runtime_proof"],
         },
@@ -282,7 +289,13 @@ const buildGitAction = (local) => ({
   ...(local.git?.install ? { installationPlan: local.git.install } : {}),
 });
 
-const buildPluginAction = (local) => ({
+const buildPluginAction = (local) => local.plugin?.installation === "claude_mcp" ? {
+  code: "REVIEW_CLAUDE_MCP_CONFIGURATION",
+  reasonCode: local.plugin.issues[0],
+  issues: local.plugin.issues,
+  authority: "claude_user_settings",
+  nextStep: "Проверь регистрацию MCP и hooks в профиле Claude Code. Сохрани настройки других серверов и решение пользователя о доверии. Для восстановления отсутствующей регистрации используй bridge claude install.",
+} : ({
   code: "REPAIR_LOADED_PLUGIN_SHELL",
   reasonCode: "TRELIO_LOADED_PLUGIN_INCONSISTENT",
   authority: "plugin_manager",
@@ -487,7 +500,7 @@ export const buildTrelioBootstrapVerification = ({ local }) => {
         ? "Используй ветку фактического клиента. Для нового Codex MCP проверь доступный direct или Code Mode маршрут. Версия CLI сама не доказывает доступность инструментов."
         : "Используй только ветку фактического клиента. CLI не определяет clientKind, direct toolset или effective routing. Codex: обычный прямой MCP-вызов вне functions.exec; ветка codex применяется только после проверки её evidence. Для другого клиента используй его штатные возможности, не инструкции Codex.",
       codex: buildCodexMcpRecoveryInspection({ restartRequired: requiresClientRestart(requiredActions), codexMcpRuntime }),
-      claudeCode: buildClaudeOAuthRecovery(),
+      claudeCode: buildClaudeOAuthRecovery(local.plugin?.installation === "claude_mcp"),
     },
   };
 };
@@ -632,7 +645,8 @@ export const buildTrelioInstallationDiagnostic = ({
             : {}),
         }
       : null,
-    clientInspection: buildClientInspection(clientKind, intent, requiredActions, codexMcpRuntime, codexMcpUnified),
+    clientInspection: buildClientInspection(clientKind, intent, requiredActions, codexMcpRuntime, codexMcpUnified,
+      local.plugin?.installation === "claude_mcp"),
     requiredActions,
     warnings,
     ...(intent === "diagnostics" ? {
@@ -672,7 +686,7 @@ export const buildTrelioInstallationDiagnostic = ({
         state: "unverified",
         nextTool: "list_companies",
         successProves: "oauth_bearer_usable_for_current_client_process",
-        ...(clientKind === "claude-code" ? { recovery: buildClaudeOAuthRecovery() } : {}),
+        ...(clientKind === "claude-code" ? { recovery: buildClaudeOAuthRecovery(local.plugin?.installation === "claude_mcp") } : {}),
       },
       hook: codexMcpRuntime || ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(clientKind) ? { state: "not_applicable", nextTools: [] } : {
         state: startupBlocked ? "blocked_by_local_startup" : "client_managed_unknown",

@@ -245,6 +245,35 @@ test("signed package reaches the real hook and the standalone Codex doctor throu
         assert.equal(nonces.has(proof.nonce), false, "Each invocation must sign a new nonce");
         nonces.add(proof.nonce);
       }
+      // Exercise the actual CLI and the staged command, not an import of
+      // the source module. No plugin variables or Claude account are needed.
+      if (index === 0) await shellTest.test("Claude user MCP hooks use the signed package outside a plugin", async () => {
+        const profile = path.join(home, "Claude profile");
+        const env = { ...environment, CLAUDE_CONFIG_DIR: profile, FIPPO_MCP_NAMES: "1",
+          CLAUDE_CODE_ENTRYPOINT: "claude-desktop" };
+        for (const key of ["CODEX_THREAD_ID", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"]) delete env[key];
+        const install = await runProcess(process.execPath, [
+          path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "claude", "install",
+        ], env);
+        assert.equal(install.code, 0, install.stderr);
+        assert.equal(JSON.parse(install.stdout).restartRequired, true);
+        const settings = JSON.parse(await fs.readFile(path.join(profile, "settings.json"), "utf8"));
+        const handler = settings.hooks.PreToolUse[0].hooks[0];
+        const { mcpServers } = JSON.parse(await fs.readFile(path.join(profile, ".claude.json"), "utf8"));
+        const [launcher] = mcpServers.fippo.args;
+        assert.deepEqual(handler.args, [launcher, "hook"]);
+        const result = await runProcess(handler.command, handler.args, env,
+          { ...input, tool_name: "mcp__fippo__get_agent_instructions" });
+        assert.equal(result.code, 0, result.stderr);
+        const output = JSON.parse(result.stdout).hookSpecificOutput;
+        assert.equal(output.permissionDecision, "allow", output.permissionDecisionReason);
+        const proof = output.updatedInput.runtimeSessionProof;
+        assert.equal(proof.runtimeSessionId, runtimeSessionId);
+        assert.equal(nonces.has(proof.nonce), false);
+        assert.ok(crypto.verify(null, Buffer.from([
+          "trelio-runtime-proof-v1", runtimeSessionId, "get_agent_instructions", proof.issuedAt, proof.nonce,
+        ].join("\n")), signingSession.publicKey, Buffer.from(proof.signature, "base64url")));
+      });
       const rejected = await runProcess(shell.program, shell.args, environment, {
         ...input,
         tool_name: "mcp__trelio_remote_skills__continue_trelio_local_action",

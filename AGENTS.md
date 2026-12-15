@@ -2298,6 +2298,10 @@ namespace команд и URI карточек доступны старым к�
   Claude сохраняет проверку hook proof на exact remote tool. Cursor и Antigravity
   сохраняют свои company policies. Form relay живёт только на исходном MCP
   tool stream и не принимает URL/credential elicitation.
+- [Claude Code через MCP](docs/agent-workspace-runtime.md#claude-standalone-mcp)
+  использует два stdio-сервера и пользовательские hooks. Переход с плагина
+  меняет только его точные флаги в выбранном профиле. OAuth, разрешения
+  и допуск модели сохраняют свои проверки. Duet работает на облачном MCP.
 - Диагностика Claude Code Local возвращает точную проверку статуса OAuth и
   штатный запуск браузера агентом при подтверждённом запросе на подключение.
   [Контракт](docs/agent-workspace-runtime.md#readiness-diagnostics).

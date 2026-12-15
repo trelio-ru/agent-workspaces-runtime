@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { decodeSkillInstructionGuide, readSignedSkillInstructionGuides } from "./trelio-agent-skill-budget.mjs";
 import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
+import { isDeepStrictEqual } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { rememberDiagnosticDetail, readDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
@@ -66,7 +67,7 @@ import {
   HOST_RUNTIME_UPGRADE_REQUIRED_CODES, HostRuntimeRecoveryError,
   prepareHostRuntimeUpgrade, classifyHostRuntimeRecoveryFailure, resolveHostRuntimeLoader,
 } from "./trelio-host-runtime-recovery.mjs";
-import { FIPPO_PRE_TOOL_USE_MATCHER, TRELIO_PRE_TOOL_USE_MATCHER, inspectTrelioHookToolRouting } from "./trelio-hook-tool-identity.mjs";
+import { CLAUDE_DIRECT_MATCHER, FIPPO_PRE_TOOL_USE_MATCHER, TRELIO_PRE_TOOL_USE_MATCHER, inspectTrelioHookToolRouting } from "./trelio-hook-tool-identity.mjs";
 import { diagnoseWindowsHookStartup } from "./trelio-hook-startup-diagnostic.mjs";
 import { constants as fsConstants, createReadStream, createWriteStream, realpath, watch as watchDirectory } from "node:fs";
 import fs from "node:fs/promises";
@@ -1147,6 +1148,16 @@ export const inspectBundledPlugin = async ({
   environment = process.env,
   inspectHumanHooks = inspectHumanCodexHookComponent,
 } = {}) => {
+  if (clientKind === "claude-code" && /^[0-9a-f]{64}$/u.test(path.basename(pluginDirectory))) {
+    // Node resolves aliases when loading a module. Check the actual directory
+    // but compare registration against the path written by the installer.
+    const installed = path.join(claudeShells(installDirectory()), path.basename(pluginDirectory));
+    const resolve = promisify(realpath.native);
+    const paths = await Promise.all([resolve(installed), resolve(pluginDirectory)]).catch(() => []);
+    if (paths.length && sameLocalPath(paths[0], paths[1])) {
+      return inspectClaudeStandaloneMcp({ pluginDirectory: installed, environment });
+    }
+  }
   if (clientKind === "codex"
     && path.dirname(pluginDirectory) === codexStandaloneShells(installDirectory())
     && /^[0-9a-f]{64}$/u.test(path.basename(pluginDirectory))) {
@@ -23118,11 +23129,12 @@ export const verifyCodexStandaloneMigration = async ({ environment, execFileComm
 };
 
 /** Install only the stable trust root from the official shell that loaded this
- * signed command. Codex starts the same loader on every launch, so it still
+ * signed command. Each client starts the same loader on every launch and
  * verifies the current package and uses its original version policy. No
  * Marketplace manifest, hook, skill, OAuth file or transcript crosses over.
  */
-export const stageCodexStandaloneShell = async ({
+const stageStandaloneShell = async ({
+  claude = false,
   shellRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = installDirectory(),
   assistant = false,
@@ -23141,13 +23153,13 @@ export const stageCodexStandaloneShell = async ({
   }));
   // Include the public wrapper in the same immutable inventory. It delegates
   // to the original verified loader. Never repurpose an old shell's path.
-  if (!assistant && brandedInstall()) files.push(["scripts/fippo.mjs", Buffer.from(
+  if (!assistant && (claude || brandedInstall())) files.push(["scripts/fippo.mjs", Buffer.from(
     'process.env.FIPPO_MCP_NAMES = "1";\nconst { runLoaderCli } = await import("./trelio-host-runtime-loader.mjs");\nawait runLoaderCli();\n'
   )]);
   const digest = crypto.createHash("sha256")
     .update(JSON.stringify(files.map(([name,bytes])=>[assistant?name:path.basename(name),bytes.toString("base64")])))
     .digest("hex");
-  const root = codexStandaloneShells(configDirectory,assistant);
+  const root = claude ? claudeShells(configDirectory) : codexStandaloneShells(configDirectory,assistant);
   await ensurePrivateDirectory(root);
   const directory = path.join(root,digest);
 
@@ -23174,8 +23186,11 @@ export const stageCodexStandaloneShell = async ({
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  return path.join(directory, "scripts", assistant ? CODEX_STANDALONE_SHELL_FILES[0] : standaloneEntry());
+  return path.join(directory, "scripts", claude ? "fippo.mjs" : assistant ? CODEX_STANDALONE_SHELL_FILES[0] : standaloneEntry());
 };
+
+// Keep the task-role installer on the same Codex inventory and digest.
+export const stageCodexStandaloneShell = options => stageStandaloneShell({ ...options, claude: false });
 
 export const installCodexStandaloneMcp = async ({
   shellRoot,configDirectory,configPath=resolveCodexConfigPath(),nodePath=process.execPath,
@@ -23185,6 +23200,162 @@ export const installCodexStandaloneMcp = async ({
   const launcher={configPath,nodePath,loaderPath};
   const installed=await configureCodexStandaloneMcp({...launcher,migratePlugin,verifyMigration});
   return {...installed,diagnosticCommand:codexStandaloneDiagnosticCommand(launcher)};
+};
+
+// Claude Code stores user-scoped MCP servers separately from hooks. Never
+// place these in a repository's .mcp.json or share a folder's trust decision.
+// Both processes use the same signed loader. The remote one keeps Claude's
+// OAuth profile and the local one handles only the returned bridge actions.
+const claudeShells = directory => path.join(directory, "native-clients", "claude-code", "shells");
+const isClaudeShell = (directory, configDirectory) => typeof directory === "string"
+  && path.dirname(directory) === claudeShells(configDirectory) && /^[0-9a-f]{64}$/u.test(path.basename(directory));
+const claudePluginIds = ["fippo-agent-workspaces@fippo-plugins", "trelio-agent-workspaces@trelio-plugins"];
+const claudeConfigError = code => Object.assign(new Error(code), { code });
+const claudeRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// A profile can contain unrelated account data. Neither the installer receipt
+// nor parsing failures should include its contents, even in diagnostic mode.
+const readClaudeFile = async file => {
+  let before;
+  try {
+    if (!(await fs.lstat(file)).isFile()) throw claudeConfigError("FIPPO_CLAUDE_CONFIG_CONFLICT");
+    before = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return { file, before: null, data: {} };
+    throw error;
+  }
+  let data;
+  try { data = JSON.parse(before); } catch { throw claudeConfigError("FIPPO_CLAUDE_CONFIG_INVALID"); }
+  if (!claudeRecord(data)) throw claudeConfigError("FIPPO_CLAUDE_CONFIG_INVALID");
+  return { file, before, data };
+};
+
+const readClaudeProfile = async (home, environment) => {
+  const override = environment.CLAUDE_CONFIG_DIR;
+  const [profile, settings] = await Promise.all([
+    readClaudeFile(path.join(override || home, ".claude.json")),
+    readClaudeFile(path.join(override || path.join(home, ".claude"), "settings.json")),
+  ]);
+  for (const section of [profile.data.mcpServers, settings.data.hooks, settings.data.enabledPlugins]) {
+    if (section !== undefined && !claudeRecord(section)) throw claudeConfigError("FIPPO_CLAUDE_CONFIG_INVALID");
+  }
+  return { profile, settings };
+};
+
+// Claude's exec form starts the same Node executable for hooks and stdio
+// on every OS. Pass each path as a single argument, including spaces or
+// apostrophes, without a shell, PATH lookup or plugin placeholder.
+const claudeServers = (command, loader) => ({
+  fippo: { type: "stdio", command, args: [loader, "mcp", "--desktop-oauth", "claude-code"] },
+  "fippo-remote-skills": { type: "stdio", command, args: [loader, "mcp"] },
+});
+const claudeHooks = (node, loader) => Object.entries(EXPECTED_RUNTIME_HOOK_CONTRACT).map(([event, contract]) => [
+  event, {
+    matcher: event === "PreToolUse" ? CLAUDE_DIRECT_MATCHER : contract.matcher,
+    hooks: [{ type: "command", command: node, args: [loader, "hook"], timeout: contract.timeout }],
+  },
+]);
+
+// Compare the exact previous launcher pair before rotating paths. Never own
+// a server by name alone. The same plan is evaluated read-only by diagnostics.
+const planClaudeProfile = ({ profile, settings }, { configDirectory, nodePath, loaderPath, migratePlugin }) => {
+  const plugins = settings.data.enabledPlugins;
+  const active = claudePluginIds.filter(id => plugins?.[id] === true);
+  if (active.length && !migratePlugin) throw claudeConfigError("FIPPO_CLAUDE_PLUGIN_MIGRATION_REQUIRED");
+  for (const id of active) plugins[id] = false;
+
+  const servers = profile.data.mcpServers ??= {};
+  const previous = servers.fippo ?? servers["fippo-remote-skills"];
+  const oldLoader = previous?.args?.[0];
+  const managed = typeof oldLoader === "string" && typeof previous.command === "string"
+    && isClaudeShell(path.dirname(path.dirname(oldLoader)), configDirectory)
+    && oldLoader === path.join(path.dirname(path.dirname(oldLoader)), "scripts", "fippo.mjs");
+  const oldServers = managed ? claudeServers(previous.command, oldLoader) : {};
+  const desired = claudeServers(nodePath, loaderPath);
+  let serversChanged = false;
+  for (const [name, spec] of Object.entries(desired)) {
+    if (isDeepStrictEqual(servers[name], spec)) continue;
+    if (Object.hasOwn(servers, name) && !isDeepStrictEqual(servers[name], oldServers[name])) {
+      throw claudeConfigError("FIPPO_CLAUDE_SERVER_CONFLICT");
+    }
+    servers[name] = spec;
+    serversChanged = true;
+  }
+
+  const hooks = settings.data.hooks ??= {};
+  const oldHooks = managed ? Object.fromEntries(claudeHooks(previous.command, oldLoader)) : {};
+  let hooksChanged = false;
+  for (const [event, group] of claudeHooks(nodePath, loaderPath)) {
+    if (hooks[event] === undefined) hooks[event] = [];
+    const groups = hooks[event];
+    if (!Array.isArray(groups)) throw claudeConfigError("FIPPO_CLAUDE_CONFIG_INVALID");
+    if (groups.some(item => isDeepStrictEqual(item, group))) continue;
+    const index = groups.findIndex(item => isDeepStrictEqual(item, oldHooks[event]));
+    if (index === -1) groups.push(group);
+    else groups[index] = group;
+    hooksChanged = true;
+  }
+  return { serversChanged, hooksChanged, migratedPlugin: active.length > 0 };
+};
+
+// Claude itself may save settings while setup is running. Recheck the input
+// before each replacement. On a partial failure restore only our own bytes,
+// leaving any newer client edit intact. No backup of the account file remains.
+const replaceClaudeFile = async (entry, after) => {
+  const { file, before } = entry;
+  await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = file + ".fippo-" + crypto.randomUUID();
+  try {
+    if (after !== null) await fs.writeFile(temporary, after, { flag: "wx", mode: 0o600 });
+    if ((await readClaudeFile(file)).before !== before) throw claudeConfigError("FIPPO_CLAUDE_CONFIG_CHANGED");
+    if (after === null) await fs.unlink(file);
+    else if (before === null) await fs.link(temporary, file);
+    else await fs.rename(temporary, file);
+  } finally {
+    await fs.rm(temporary, { force: true });
+  }
+};
+
+export const installClaudeStandaloneMcp = async ({
+  shellRoot, configDirectory = installDirectory(), home = os.homedir(), environment = process.env,
+  nodePath = process.execPath, migratePlugin = false,
+} = {}) => {
+  const loaderPath = await stageStandaloneShell({ shellRoot, configDirectory, claude: true });
+  const files = await readClaudeProfile(home, environment);
+  const plan = planClaudeProfile(files, { configDirectory, nodePath, loaderPath, migratePlugin });
+  const { settings, profile } = files;
+  const settingsChanged = plan.hooksChanged || plan.migratedPlugin;
+  const settingsText = privateJsonFileText(settings.data);
+  if (settingsChanged) await replaceClaudeFile(settings, settingsText);
+  try {
+    if (plan.serversChanged) await replaceClaudeFile(profile, privateJsonFileText(profile.data));
+  } catch (error) {
+    if (settingsChanged) await replaceClaudeFile({ ...settings, before: settingsText }, settings.before);
+    throw error;
+  }
+  const changed = settingsChanged || plan.serversChanged;
+  return { changed, migratedPlugin: plan.migratedPlugin, restartRequired: changed,
+    servers: ["fippo", "fippo-remote-skills"], clientKind: "claude-code" };
+};
+
+export const inspectClaudeStandaloneMcp = async ({
+  pluginDirectory, environment = process.env, home = os.homedir(), configDirectory = installDirectory(),
+}) => {
+  const issues = [];
+  try {
+    const files = await readClaudeProfile(home, environment);
+    const plan = planClaudeProfile(files, { configDirectory, nodePath: process.execPath,
+      loaderPath: path.join(pluginDirectory, "scripts", "fippo.mjs") });
+    if (plan.serversChanged) issues.push("FIPPO_CLAUDE_MCP_REGISTRATION_REQUIRED");
+    if (plan.hooksChanged) issues.push("FIPPO_CLAUDE_HOOKS_REQUIRED");
+    if (files.settings.data.disableAllHooks === true) issues.push("FIPPO_CLAUDE_HOOKS_DISABLED");
+  } catch (error) {
+    issues.push(error.code || "FIPPO_CLAUDE_CONFIG_UNREADABLE");
+  }
+  const status = issues.length ? "action_required" : "ready";
+  return { status, installation: "claude_mcp", loadedVersion: null, issues,
+    hooks: { status, approvalStatus: "client_managed_unknown",
+      toolRouting: inspectTrelioHookToolRouting(CLAUDE_DIRECT_MATCHER) } };
 };
 
 /** MultiTool uses a local stdio command in its MCP configuration.
@@ -23358,6 +23529,7 @@ const printHelp = () => {
   process.stdout.write("Команды:\n");
   process.stdout.write("  trelio-workspace doctor [--json] [--origin URL]\n");
   process.stdout.write("  trelio-workspace doctor --client codex [--codex-home PATH] [--json]\n");
+  process.stdout.write("  trelio-workspace claude install [--migrate-plugin]\n");
   process.stdout.write("  trelio-workspace codex install [--migrate-plugin]\n");
   process.stdout.write("  trelio-workspace deepseek install\n");
   process.stdout.write("  trelio-workspace kimi install\n");
@@ -23701,12 +23873,13 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
 
   if (command === "assistant-plugin" && rawArguments.length === 2) {
     process.stdout.write(JSON.stringify(await setupAssistantPlugin(rawArguments[1])) + "\n");
-  } else if (command === "codex") {
+  } else if (command === "codex" || command === "claude") {
     const exactInstall = rawArguments.length === 2 || rawArguments.length === 3 && rawArguments[2] === "--migrate-plugin";
     if (rawArguments[1] !== "install" || !exactInstall) {
-      throw new Error("Команда codex поддерживает только install [--migrate-plugin].");
+      throw new Error("Команда " + command + " поддерживает только install [--migrate-plugin].");
     }
-    process.stdout.write(`${JSON.stringify(await installCodexStandaloneMcp({
+    const install = command === "claude" ? installClaudeStandaloneMcp : installCodexStandaloneMcp;
+    process.stdout.write(`${JSON.stringify(await install({
       migratePlugin: rawArguments[2] === "--migrate-plugin",
     }), null, 2)}\n`);
   } else if (command === "deepseek") {
