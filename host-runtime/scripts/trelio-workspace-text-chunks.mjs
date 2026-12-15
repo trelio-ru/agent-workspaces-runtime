@@ -71,6 +71,15 @@ const deferWorkspaceChunkPreview = (lexicalQuality, metadata, parts, buildPrevie
     lexicalQuality,
     renderPreview: () => buildPreview(parts.map(({ text, prefixMetadata }) => (buildPreview(prefixMetadata ? metadata + "\n" + text : text, 600))).join(" … ")),
 });
+// На каждом совпавшем фрагменте полный Unicode-класс разбирает даже
+// обычные пробелы между словами. В уже приведённом к нижнему регистру
+// тексте из печатного ASCII, табуляций, переводов строк и а–я (ё → е)
+// множество букв и цифр известно точно. Любой другой символ, включая
+// составные буквы и цифры других письменностей, требует общего правила.
+// Пробелы на краях оставляем для различения настоящих и обрезанных слов.
+const workspaceSearchWords = (referenceText) => /[^\t\r\n\u0020-\u007eа-я]/u.test(referenceText)
+    ? referenceText.replace(/[^\p{L}\p{N}]+/gu, " ")
+    : referenceText.replace(/[^a-z0-9а-я]+/g, " ");
 /** Prepare bounded witnesses once for every formulation of the same file.
  * The streaming caller holds at most one chunk per query pattern. Cache lives
  * only for that file; it never retains a company corpus or a plaintext index.
@@ -101,7 +110,7 @@ const createWorkspaceChunkMatcher = (metadata, chunks, hasContent, cachePrepared
             let part = prepared?.get(position);
             if (!part) {
                 const referenceText = original.text.toLocaleLowerCase("ru").replaceAll("ё", "е");
-                part = { ...original, referenceText, wordText: referenceText.replace(/[^\p{L}\p{N}]+/gu, " ") };
+                part = { ...original, referenceText, wordText: workspaceSearchWords(referenceText) };
                 // Reserve space for both representations and later segment values.
                 const weight = 2 * referenceText.length + part.wordText.length;
                 if (prepared && cachedCodeUnits + weight <= maximumCachedCodeUnits) {

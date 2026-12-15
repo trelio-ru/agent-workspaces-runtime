@@ -22,6 +22,11 @@ test("generated file matcher keeps field bonuses at real boundaries only", () =>
   assert.equal(quality("акт", " 🌲 Ёлка—и  газ! "), 200);
   assert.equal(quality("", " 🌲 Ёлка—и  газ! ", false), 200);
   assert.equal(quality("акт", "(Ёлка—и  газ)", false), 300);
+  // The restricted alphabet and the full Unicode fallback share the field
+  // rules. Supplementary letters and non-ASCII digits remain part of words.
+  assert.equal(quality("", "\tЁлка__и/газ! \r\n"), 300);
+  assert.equal(quality("", "𐐀Ёлка и газ"), undefined);
+  assert.equal(quality("", "Ёлка и газ٢"), undefined);
 });
 
 test("unified search reads cutover bundles without browser projections and keeps assigned guidance", async () => {
