@@ -13,6 +13,17 @@ import { createEncryptedSearchFileCache, handleNativeLocalContextRead, searchCom
 import { readEncryptedWorkspaceSearchDocuments, resolveWorkspaceBridgeConfigDirectory, resolveCompanyContextMirrorDirectory,
   runGit, withEncryptedAcceptedWorkspaceFiles, readAcceptedWorkspaceBlob, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
 
+test("generated file matcher keeps field bonuses at real boundaries only", () => {
+  // The same words earn a phrase score inside a longer field. Neither
+  // padding nor an artificial chunk boundary may turn it into a whole field.
+  const quality = (metadata, text, isLast = true) =>
+    matchWorkspaceTextChunks(metadata, [{ index: 0, text, isLast }], "елка и газ")?.lexicalQuality;
+  assert.equal(quality("", " 🌲 Ёлка—и  газ! "), 300);
+  assert.equal(quality("акт", " 🌲 Ёлка—и  газ! "), 200);
+  assert.equal(quality("", " 🌲 Ёлка—и  газ! ", false), 200);
+  assert.equal(quality("акт", "(Ёлка—и  газ)", false), 300);
+});
+
 test("unified search reads cutover bundles without browser projections and keeps assigned guidance", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "trelio-cutover-search-"));
   const workspaceId = "11111111-1111-4111-8111-111111111111";

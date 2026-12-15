@@ -132,7 +132,13 @@ const createWorkspaceChunkMatcher = (metadata, chunks, hasContent, cachePrepared
                 // Artificial chunk edges still cannot invent a complete source field.
                 // Punctuation-only references keep their previous empty comparable
                 // segment behavior even though no word phrase exists for them.
-                const normalizedSegments = part.segments ??= part.text.split(/[·:()]/u).map(normalizeContextSearchText);
+                // Если разделителей полей нет, весь фрагмент уже приведён к той
+                // же форме в wordText. Каждая серия знаков заменена одним пробелом,
+                // остаётся убрать пробелы по краям. При наличии разделителей важны
+                // и пустые поля, и регистр в контексте каждого исходного сегмента.
+                const normalizedSegments = part.segments ??= /[·:()]/u.test(part.text)
+                    ? part.text.split(/[·:()]/u).map(normalizeContextSearchText)
+                    : [part.wordText.trim()];
                 if (normalizedSegments.some((segment, index) => (index > 0 || part.index === 0)
                     && (index < normalizedSegments.length - 1 || part.isLast) && segment === normalizedQuery))
                     quality = 300;
