@@ -573,3 +573,35 @@ test("plan refuses a non-file config target", async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("assistant bootstrap uses only the official native installation and reconciles a lost reply", async t => {
+  const { setupAssistantPlugin } = await import("../host-runtime/scripts/trelio-workspace.mjs");
+  const home = await mkdtemp(path.join(os.tmpdir(), "fippo-assistant-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const name = "trelio-digital-assistants";
+  const pluginId = "trelio-digital-assistant@" + name;
+  let source = "https://github.com/trelio-ru/digital-assistants.git";
+  const writes = [];
+  let registered = false, installed = false, enabled = true;
+  const options = { environment: { CODEX_HOME: home }, execFileCommand: async (command, args) => {
+    assert.equal(command, "codex");
+    const json = object => ({ stdout: JSON.stringify(object) });
+    if (args[2] === "list") return json({ marketplaces: registered ? [
+      { name, root: home, marketplaceSource: { sourceType: "git", source } }] : [] });
+    if (args[1] === "list") return json({ installed: installed ? [{ pluginId, installed, enabled }] : [] });
+    writes.push(args);
+    if (args[1] === "marketplace") registered = true;
+    else installed = true;
+    throw new Error("lost reply");
+  } };
+  assert.equal((await setupAssistantPlugin("status", options)).installed, false);
+  assert.equal(writes.length, 0);
+  assert.deepEqual(await setupAssistantPlugin("install", options), { state: "plugin", installed: true, enabled: true });
+  assert.deepEqual(writes, [["plugin", "marketplace", "add", source, "--ref", "main", "--json"],
+    ["plugin", "add", pluginId, "--json"]]);
+  enabled = false;
+  assert.equal((await setupAssistantPlugin("install", options)).enabled, false);
+  source = "https://example.org/another.git";
+  await assert.rejects(setupAssistantPlugin("install", options), /официального/u);
+  assert.equal(writes.length, 2);
+});

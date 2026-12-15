@@ -20,6 +20,13 @@ const FORMATS = [
 export const TRELIO_PRE_TOOL_USE_MATCHER = FORMATS.map(({ source }) => (
   source.replace("(?<nativeTool>[a-z0-9_]+)", "[a-z0-9_]+")
 )).join("|");
+// Keep the original matcher byte-for-byte for clients that already trust
+// the installed hooks. Generate the other complete spelling separately,
+// so a mixed plugin/server name never becomes a match.
+export const FIPPO_PRE_TOOL_USE_MATCHER = TRELIO_PRE_TOOL_USE_MATCHER.replaceAll("trelio", "fippo");
+const FIPPO_FORMATS = FORMATS.map(format => ({ ...format,
+  pattern: new RegExp(format.source.replaceAll("trelio", "fippo"), "iu"),
+}));
 const NATIVE_TOOL = /^[a-z][a-z0-9_]{0,127}$/u;
 const LOCAL_ROUTES = new Set(["context", "action", "proposal_context", "workspace"]);
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -49,7 +56,8 @@ export const resolveTrelioHookToolIdentity = (hookInput) => {
   if (typeof rawName !== "string" || rawName.length > 512) {
     return { status: "unrelated", toolName: null };
   }
-  const format = FORMATS.find(({ pattern }) => pattern.test(rawName));
+  const format = FORMATS.find(({ pattern }) => pattern.test(rawName))
+    ?? FIPPO_FORMATS.find(({ pattern }) => pattern.test(rawName));
   if (!format) return { status: "unrelated", toolName: null };
   if (hookInput.tool_name !== undefined && hookInput.toolName !== undefined
     && hookInput.tool_name !== hookInput.toolName) return invalid("conflicting_names");
@@ -91,10 +99,11 @@ export const resolveTrelioMcpToolName = (hookInput) => resolveTrelioHookToolIden
 export const inspectTrelioHookToolRouting = (matcher) => {
   // Only evaluate our known anchored pattern. A corrupted plugin regexp must
   // not execute arbitrary expensive matching inside the diagnostic process.
-  if (matcher !== TRELIO_PRE_TOOL_USE_MATCHER) return { status: "definition_mismatch" };
-  const selected = new RegExp(TRELIO_PRE_TOOL_USE_MATCHER, "u");
-  const nativeName = "mcp__trelio__get_agent_instructions";
-  const localName = "mcp__trelio_remote_skills__continue_trelio_local_action";
+  const fippo = matcher === FIPPO_PRE_TOOL_USE_MATCHER;
+  if (!fippo && matcher !== TRELIO_PRE_TOOL_USE_MATCHER) return { status: "definition_mismatch" };
+  const selected = new RegExp(matcher, "u");
+  const nativeName = fippo ? "mcp__fippo__get_agent_instructions" : "mcp__trelio__get_agent_instructions";
+  const localName = fippo ? "mcp__fippo_remote_skills__continue_fippo_local_action" : "mcp__trelio_remote_skills__continue_trelio_local_action";
   const native = resolveTrelioHookToolIdentity({ tool_name: nativeName });
   const local = resolveTrelioHookToolIdentity({
     tool_name: localName,
@@ -107,7 +116,7 @@ export const inspectTrelioHookToolRouting = (matcher) => {
     evidence: "static_contract_check",
     hookInputField: "tool_name",
     canonicalExample: nativeName,
-    dispatchDisplayExample: "mcp__trelioget_agent_instructions",
+    dispatchDisplayExample: fippo ? "mcp__fippoget_agent_instructions" : "mcp__trelioget_agent_instructions",
     dispatchDisplayIsHookIdentity: false,
   };
 };

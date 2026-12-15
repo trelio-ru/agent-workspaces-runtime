@@ -1056,8 +1056,9 @@ export const confirmMultiToolBrowser = async (origin, { companySlug, folderPath 
   // A legacy project-bound folder stays usable for existing chats. Register
   // company setup only after the local managed binding matches that scope.
   if (folder.project) throw wizardError("DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT");
-  const { MULTITOOL_FOLDER_LOADER } = await import("./trelio-folder-onboarding.mjs");
-  const loader = await filesystem.lstat(path.join(selected, MULTITOOL_FOLDER_LOADER)).catch(() => null);
+  const { MULTITOOL_FOLDER_LOADER, FIPPO_MULTITOOL_FOLDER_LOADER } = await import("./trelio-folder-onboarding.mjs");
+  const loader = await filesystem.lstat(path.join(selected, MULTITOOL_FOLDER_LOADER)).catch(error =>
+    error.code === "ENOENT" ? filesystem.lstat(path.join(selected, FIPPO_MULTITOOL_FOLDER_LOADER)).catch(() => null) : null);
   if (!loader?.isFile() || loader.isSymbolicLink()) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
 
   let folderRegistered = false;
@@ -2059,9 +2060,9 @@ export function applyDeepseekDesktopClient(ctx) {
   }, "trelio: native desktop navigation");
 }
 
-export const buildDeepseekDesktopClientBundle = () =>
-  `window.__ModuleLoader__.load({ id: "@trelio/deepseek-harness", factory: () => ({
-    name: "trelio-desktop-navigation",
+export const buildDeepseekDesktopClientBundle = (fippo = false) =>
+  `window.__ModuleLoader__.load({ id: "@${fippo ? "fippo" : "trelio"}/deepseek-harness", factory: () => ({
+    name: "${fippo ? "fippo" : "trelio"}-desktop-navigation",
     inject: ["workspaces", "uiWorkspace"],
     apply: ${applyDeepseekDesktopClient.toString()}
   }) });\n`;

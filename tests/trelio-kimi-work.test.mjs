@@ -185,13 +185,13 @@ test("actual signed-runtime entry selects both Kimi carriers and rejects malform
 });
 
 for (const { nativeClient, clientId } of [
-  { nativeClient: "kimi-work", clientId: "trelio_kimi_work_agent_workspaces_v1" },
-  { nativeClient: "multitool", clientId: "trelio_multitool_agent_workspaces_v1" },
-  { nativeClient: "mimo-desktop", clientId: "trelio_mimo_desktop_agent_workspaces_v1" },
-  { nativeClient: "minimax-code", clientId: "trelio_minimax_code_agent_workspaces_v1" },
-  { nativeClient: "claude-code", clientId: "trelio_agent_workspaces_v1" },
-  { nativeClient: "cursor", clientId: "trelio_cursor_local_agent_workspaces_v1" },
-  { nativeClient: "antigravity", clientId: "trelio_antigravity_local_agent_workspaces_v1" },
+  { nativeClient: "kimi-work", clientId: "fippo_kimi_work_agent_workspaces_v1" },
+  { nativeClient: "multitool", clientId: "fippo_multitool_agent_workspaces_v1" },
+  { nativeClient: "mimo-desktop", clientId: "fippo_mimo_desktop_agent_workspaces_v1" },
+  { nativeClient: "minimax-code", clientId: "fippo_minimax_code_agent_workspaces_v1" },
+  { nativeClient: "claude-code", clientId: "fippo_agent_workspaces_v1" },
+  { nativeClient: "cursor", clientId: "fippo_cursor_local_agent_workspaces_v1" },
+  { nativeClient: "antigravity", clientId: "fippo_antigravity_local_agent_workspaces_v1" },
   { nativeClient: "generic", clientId: "synthetic-dynamic-client" },
 ]) {
   test(`${nativeClient} connects through the real S256/state/loopback OAuth engine and its own vault cell`, async () => {
@@ -1172,4 +1172,20 @@ test("signed MultiTool stdio startup checks its own namespace before exposing OA
   const extra = launch(["--multitool", "extra"]);
   assert.notEqual(extra.status, 0);
   assert.match(extra.stderr, /TRELIO_MCP_ARGUMENTS_UNSUPPORTED/u);
+});
+
+test("a fresh public Kimi manifest uses Fippo throughout", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fippo-kimi-install-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const previous = process.env.FIPPO_MCP_NAMES;
+  try {
+    process.env.FIPPO_MCP_NAMES = "1";
+    const { bundleDirectory } = await installKimiWorkBundle({ pluginRoot: pluginDirectory, configDirectory: directory });
+    const json = await fs.readFile(path.join(bundleDirectory, "kimi.plugin.json"), "utf8");
+    assert.equal(JSON.parse(json).name, "fippo-agent-workspaces");
+    assert.doesNotMatch(json, /trelio/iu);
+  } finally {
+    if (previous === undefined) delete process.env.FIPPO_MCP_NAMES;
+    else process.env.FIPPO_MCP_NAMES = previous;
+  }
 });

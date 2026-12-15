@@ -2223,7 +2223,7 @@ for (const [resource, issuer] of [
   ["https://fippo.to/mcp", "https://fippo.to"],
 ]) {
   test(`Codex renews expired ${resource} at the original issuer ${issuer}`, async () => {
-    let saved = { resource, issuer, expiresAt: 0 };
+    let saved = { resource, issuer, clientId: "trelio_agent_workspaces_v1", expiresAt: 0 };
     const connection = createHarnessConnection({
       nativeClient: "codex",
       vault: {
@@ -2236,6 +2236,7 @@ for (const [resource, issuer] of [
       },
       connectOAuth: async (config, options) => {
         assert.equal(config.endpoint, resource);
+        assert.equal(options.publicClientId, saved.clientId);
         assert.equal(config.authentication.clientIssuer ?? "https://trelio.ru", issuer);
         assert.equal(options.resourceMetadataUrl, resource === "https://trelio.ru/mcp" ? undefined
           : "https://fippo.to/.well-known/oauth-protected-resource" + (issuer === "https://trelio.ru" ? "/mcp" : ""));
@@ -2253,3 +2254,28 @@ for (const [resource, issuer] of [
     } finally { await connection.close(); }
   });
 }
+
+test("Fippo App links open through the original handler and saved URIs remain usable", async () => {
+  const uri = "ui://trelio/task-proposals/local/u1/en.html";
+  const visible = "ui://fippo/task-proposals/local/u1/en.html";
+  const metadata = { ui: { resourceUri: uri }, "openai/outputTemplate": uri, "trelio/taskProposalApp": { id: "unchanged" } };
+  const handle = withFippoMcpNames(async ({ method, params }) => {
+    if (method === "resources/read") {
+      assert.equal(params.uri, uri);
+      return { result: { contents: [{ uri, text: "Trelio" }] } };
+    }
+    return { result: { tools: [{ name: "render_trelio_local_proposal", _meta: metadata }],
+      resources: [{ uri, name: "trelio-local-task-proposals" }], _meta: metadata } };
+  });
+  const { resources } = (await handle(frame("resources/list"))).result;
+  assert.deepEqual(resources, [{ uri: visible, name: "fippo-local-task-proposals" }]);
+  for (const address of [visible, uri]) {
+    assert.deepEqual((await handle(frame("resources/read", { uri: address }))).result.contents, [{ uri: address, text: "Trelio" }]);
+  }
+  for (const meta of [(await handle(frame("tools/list"))).result.tools[0]._meta,
+    (await handle(frame("tools/call", { name: "render_fippo_local_proposal" }))).result._meta]) {
+    assert.equal(meta.ui.resourceUri, visible);
+    assert.equal(meta["openai/outputTemplate"], visible);
+    assert.equal(meta["trelio/taskProposalApp"], metadata["trelio/taskProposalApp"]);
+  }
+});

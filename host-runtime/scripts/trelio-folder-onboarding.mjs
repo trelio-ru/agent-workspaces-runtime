@@ -39,7 +39,7 @@ const MANAGED_START = "<!-- trelio-agent-workspaces:start -->";
 const MANAGED_END = "<!-- trelio-agent-workspaces:end -->";
 const IGNORE_START = "# trelio-agent-workspaces:ignore:start";
 const IGNORE_END = "# trelio-agent-workspaces:ignore:end";
-const IGNORE_BLOCK = [IGNORE_START, "/workspaces/", IGNORE_END].join("\n");
+const ignoreBlock = text => [markerFor(text, IGNORE_START), "/workspaces/", markerFor(text, IGNORE_END)].join("\n");
 // Codex checkpoint scope/turn identifiers use either two 32-hex segments or
 // two 64-hex segments. They are not the Git object ID stored in the ref. Match
 // only these complete known pairs: a width range or independent alternatives
@@ -312,7 +312,25 @@ const inspectOptionalRegularFile = async (filesystem, filePath) => {
   };
 };
 
+// A folder may be reopened by either client. Locate the exact pair in
+// the original string to keep offsets valid and never rewrite user prose.
+// An existing pair keeps its spelling even on a new client.
+const markerFor = (text, marker) => {
+  const branded = marker.replace("trelio-agent-workspaces", "fippo-agent-workspaces");
+  if (text.includes(marker)) return marker;
+  return text.includes(branded) || process.env.FIPPO_MCP_NAMES === "1" ? branded : marker;
+};
 const findMarkerRanges = (text, startMarker, endMarker) => {
+  const nextStart = startMarker.replace("trelio-agent-workspaces", "fippo-agent-workspaces");
+  const nextEnd = endMarker.replace("trelio-agent-workspaces", "fippo-agent-workspaces");
+  if (text.includes(nextStart) || text.includes(nextEnd)) {
+    if (text.includes(startMarker) || text.includes(endMarker)) {
+      throw new TrelioFolderOnboardingError("TRELIO_FOLDER_ONBOARDING_AMBIGUOUS_MARKERS",
+        "The folder contains two different managed marker sets.");
+    }
+    startMarker = nextStart;
+    endMarker = nextEnd;
+  }
   const starts = [];
   const ends = [];
   let index = -1;
@@ -357,7 +375,7 @@ const repairGitIgnoreText = (snapshot) => {
     : snapshot.text;
   // Put the positive rule last so a previous negation cannot re-include the
   // directory. Keep all user rules and whitespace outside the managed block.
-  return `${text}${text && !text.endsWith("\n") ? "\n" : ""}${IGNORE_BLOCK}\n`;
+  return `${text}${text && !text.endsWith("\n") ? "\n" : ""}${ignoreBlock(snapshot.text)}\n`;
 };
 
 // Diagnostics refresh an existing binding, not a newly selected scope. Parse
@@ -422,11 +440,13 @@ export const readMultiToolExtensionScope = async (folderPath, filesystem = fs) =
 };
 
 export const MULTITOOL_FOLDER_LOADER = ".gigatool/plugins/trelio.js";
+export const FIPPO_MULTITOOL_FOLDER_LOADER = ".gigatool/plugins/fippo.js";
 const STABLE_LOADER = "trelio-host-runtime-loader.mjs";
 
 const buildMultiToolFolderLoader = async ({
   filesystem = fs,
   fippo = process.env.FIPPO_MCP_NAMES === "1",
+  publicExport = fippo,
   pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
   nodePath = process.execPath,
 } = {}) => {
@@ -459,7 +479,7 @@ const buildMultiToolFolderLoader = async ({
     "const exec = promisify(execFile);",
     'const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");',
     "",
-    "export const trelio = async (context) => {",
+    `export const ${publicExport ? "fippo" : "trelio"} = async (context) => {`,
     "  if (await realpath(context.directory) !== await realpath(root)) return {};",
     "  try {",
     `    const { stdout } = await exec(${JSON.stringify(nodePath)}, [`,
@@ -745,9 +765,9 @@ const replaceExistingManagedBlock = (text, block) => {
   return `${text.slice(0, range.start)}${block}${text.slice(range.end)}`;
 };
 
-const buildManagedBindingBlock = ({ company, project }) => {
+const buildManagedBindingBlock = ({ company, project }, text) => {
   const lines = [
-    MANAGED_START,
+    markerFor(text, MANAGED_START),
     "## Fippo",
     "",
     `This folder is linked to the company "${company.name}" (\`${company.slug}\`).`,
@@ -761,7 +781,7 @@ const buildManagedBindingBlock = ({ company, project }) => {
   }
   // Several clients can refresh the same folder. Keep this template language
   // fixed and let the authenticated MCP rules supply each user's reply language.
-  lines.push("Use Fippo context for every request in this folder.", MANAGED_END);
+  lines.push("Use Fippo context for every request in this folder.", markerFor(text, MANAGED_END));
   return lines.join("\n");
 };
 
@@ -1254,7 +1274,7 @@ const inspectFolder = async ({
     const ignore = await inspectOptionalRegularFile(filesystem, path.join(rootPath, ".gitignore"));
     if (
       !exactManagedBlockPresent(activeInstruction.text, MANAGED_START, MANAGED_END)
-      || !exactManagedBlockPresent(ignore.text, IGNORE_START, IGNORE_END, IGNORE_BLOCK)
+      || !exactManagedBlockPresent(ignore.text, IGNORE_START, IGNORE_END, ignoreBlock(ignore.text))
     ) {
       throw new TrelioFolderOnboardingError(
         "TRELIO_FOLDER_ONBOARDING_GIT_UNSUPPORTED",
@@ -1454,7 +1474,7 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
   const ignoreSnapshot = inspection.folder.serviceGitPreserved
     ? await inspectOptionalRegularFile(filesystem, path.join(rootPath, ".gitignore"))
     : null;
-  const managedBlock = buildManagedBindingBlock(binding);
+  const managedBlock = buildManagedBindingBlock(binding, instructionSnapshot.text);
   let instructionText;
   if (managedBlockOnly || (clientKind === "codex"
     && exactManagedBlockPresent(instructionSnapshot.text, MANAGED_START, MANAGED_END))) {
@@ -1479,7 +1499,7 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
     });
     if (!isolated) ignoreText = repairGitIgnoreText(ignoreSnapshot);
   } else if (ignoreSnapshot && !refreshOnly) {
-    ignoreText = replaceManagedBlockAtEnd(ignoreSnapshot.text, IGNORE_BLOCK, IGNORE_START, IGNORE_END);
+    ignoreText = replaceManagedBlockAtEnd(ignoreSnapshot.text, ignoreBlock(ignoreSnapshot.text), IGNORE_START, IGNORE_END);
   }
   const changes = [
     buildFileChange(instructionTarget, instructionSnapshot, instructionText),
@@ -1492,16 +1512,33 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
   // executable code is reserved for an explicit MultiTool setup request.
   if (clientKind === "multitool" && !refreshOnly) {
     await inspectMultiToolPluginParents(filesystem, rootPath);
-    const text = await buildMultiToolFolderLoader({ ...dependencies.multiToolLauncher, filesystem });
-    const snapshot = await inspectOptionalRegularFile(filesystem, path.join(rootPath, MULTITOOL_FOLDER_LOADER));
+    // The desktop application imports every file here. Reuse the spelling
+    // already present, even when the folder is reopened from another profile.
+    // Include the chosen path in the plan hash and in rollback bookkeeping.
+    const old = await inspectOptionalRegularFile(filesystem, path.join(rootPath, MULTITOOL_FOLDER_LOADER));
+    const fresh = await inspectOptionalRegularFile(filesystem, path.join(rootPath, FIPPO_MULTITOOL_FOLDER_LOADER));
+    if (old.exists && fresh.exists) {
+      throw new TrelioFolderOnboardingError("TRELIO_MULTITOOL_PLUGIN_CONFLICT",
+        "Two MultiTool extensions are already present. Both files have been preserved.");
+    }
+    const branded = dependencies.multiToolLauncher?.fippo ?? (process.env.FIPPO_MCP_NAMES === "1");
+    const fippo = fresh.exists || (!old.exists && branded);
+    const file = fippo ? FIPPO_MULTITOOL_FOLDER_LOADER : MULTITOOL_FOLDER_LOADER;
+    let text = await buildMultiToolFolderLoader({ ...dependencies.multiToolLauncher, filesystem, fippo });
+    // A short-lived profile already used the Fippo server but exported
+    // trelio from the original filename. Match its entire source too.
+    if (old.exists && old.text !== text) {
+      text = await buildMultiToolFolderLoader({ ...dependencies.multiToolLauncher, filesystem, fippo: true, publicExport: false });
+    }
+    const snapshot = fippo ? fresh : old;
     if (snapshot.exists && snapshot.sha256 !== sha256(Buffer.from(text, "utf8"))) {
       throw new TrelioFolderOnboardingError(
         "TRELIO_MULTITOOL_PLUGIN_CONFLICT",
-        `${MULTITOOL_FOLDER_LOADER} already contains a different plugin. The existing file has been preserved.`,
+        `${file} already contains a different plugin. The existing file has been preserved.`,
       );
     }
-    multiToolLoader = { snapshot, text };
-    changes.push(buildFileChange(MULTITOOL_FOLDER_LOADER, snapshot, text));
+    multiToolLoader = { snapshot, text, file };
+    changes.push(buildFileChange(file, snapshot, text));
   }
   const planBasis = {
     schemaVersion: TRELIO_FOLDER_ONBOARDING_SCHEMA_VERSION,
@@ -1513,7 +1550,7 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
     changes,
     ...(refreshOnly ? { instructionRefreshClientKind: rawInput.instructionRefreshClientKind } : {}),
     ...(rawInput.clientKind ? { clientKind: rawInput.clientKind } : {}),
-    ...(multiToolLoader ? { multiToolExtension: { path: MULTITOOL_FOLDER_LOADER, restartRequired: !multiToolLoader.snapshot.exists } } : {}),
+    ...(multiToolLoader ? { multiToolExtension: { path: multiToolLoader.file, restartRequired: !multiToolLoader.snapshot.exists } } : {}),
   };
   const planHash = sha256(Buffer.from(JSON.stringify(planBasis), "utf8"));
   const changedFiles = changes.filter(({ action }) => action !== "none");
@@ -1548,7 +1585,7 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
       [instructionTarget]: { snapshot: instructionSnapshot, text: instructionText },
       "CLAUDE.md": { snapshot: claudeSnapshot, text: claudeText },
       ...(ignoreSnapshot ? { ".gitignore": { snapshot: ignoreSnapshot, text: ignoreText } } : {}),
-      ...(multiToolLoader ? { [MULTITOOL_FOLDER_LOADER]: multiToolLoader } : {}),
+      ...(multiToolLoader ? { [multiToolLoader.file]: multiToolLoader } : {}),
     },
   };
 };
@@ -1557,7 +1594,7 @@ export const prepareTrelioFolderOnboarding = async (rawInput, dependencies = {})
   const state = await buildPlanState(rawInput, dependencies);
   return {
     schemaVersion: TRELIO_FOLDER_ONBOARDING_SCHEMA_VERSION,
-    kind: "trelio-folder-onboarding",
+    kind: process.env.FIPPO_MCP_NAMES === "1" ? "fippo-folder-onboarding" : "trelio-folder-onboarding",
     inspection: state.inspection,
     plan: state.plan,
   };
@@ -1645,7 +1682,7 @@ const writeAtomicFile = async (filesystem, rootPath, relativePath, fileState) =>
   try {
     // The plugin only creates or reuses an exact file. Publish a complete
     // file exclusively so a concurrently installed different plugin wins.
-    if (relativePath === MULTITOOL_FOLDER_LOADER) {
+    if (relativePath === MULTITOOL_FOLDER_LOADER || relativePath === FIPPO_MULTITOOL_FOLDER_LOADER) {
       await filesystem.link(temporaryPath, targetPath);
     } else {
       await filesystem.rename(temporaryPath, targetPath);
@@ -1799,12 +1836,12 @@ export const applyTrelioFolderOnboarding = async (rawInput, dependencies = {}) =
         writtenFiles.push(relativePath);
       }
     }
-    const plugin = state.files[MULTITOOL_FOLDER_LOADER];
+    const plugin = state.files[MULTITOOL_FOLDER_LOADER] ?? state.files[FIPPO_MULTITOOL_FOLDER_LOADER];
     if (plugin && !plugin.snapshot.exists) {
       // Write the canonical binding before publishing executable code.
       await inspectMultiToolPluginParents(filesystem, rootPath, true);
-      await writeAtomicFile(filesystem, rootPath, MULTITOOL_FOLDER_LOADER, plugin);
-      writtenFiles.push(MULTITOOL_FOLDER_LOADER);
+      await writeAtomicFile(filesystem, rootPath, plugin.file, plugin);
+      writtenFiles.push(plugin.file);
     }
 
     verified = await buildPlanState(rawInput, dependencies);

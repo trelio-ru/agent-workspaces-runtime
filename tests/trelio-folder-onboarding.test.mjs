@@ -12,7 +12,7 @@ import {
   applyTrelioFolderOnboarding,
   buildMultiToolExtensionSource,
   ensureWorkingFolderGitIgnore,
-  MULTITOOL_FOLDER_LOADER,
+  MULTITOOL_FOLDER_LOADER, FIPPO_MULTITOOL_FOLDER_LOADER,
   MULTITOOL_CHAT_RECEIPT_FIELD,
   MULTITOOL_SCOPE_TOOL_NAME,
   MULTITOOL_SKILL_RECEIPT_FIELD,
@@ -161,16 +161,17 @@ for (const fippo of [false, true]) test(`MultiTool installs and reuses the ${fip
       source: 'export const createTrelioMultiToolExtension = () => ({ version: ${version} });' }));`,
   ].join("\n"));
   await writeArtifact(1);
+  const file = fippo ? FIPPO_MULTITOOL_FOLDER_LOADER : MULTITOOL_FOLDER_LOADER;
   const input = { folderPath: root, clientKind: "multitool", ...binding };
   const prepared = await prepareTrelioFolderOnboarding(input, dependencies);
   assert.deepEqual(prepared.plan.changes.map(({ path: file, action }) => [file, action]),
-    [["AGENTS.md", "none"], [MULTITOOL_FOLDER_LOADER, "create"]]);
+    [["AGENTS.md", "none"], [file, "create"]]);
   const args = prepared.plan.apply.arguments.parameters;
   await applyTrelioFolderOnboarding(args, dependencies);
-  const extension = path.join(root, MULTITOOL_FOLDER_LOADER);
+  const extension = path.join(root, file);
   const source = await fs.readFile(extension, "utf8");
   assert.equal(source.includes('artifact.scope, "fippo"'), fippo);
-  const { trelio: adapter } = await import(pathToFileURL(extension).href);
+  const adapter = (await import(pathToFileURL(extension).href))[fippo ? "fippo" : "trelio"];
   assert.deepEqual(await adapter({ directory: root }), { version: 1 });
   await writeArtifact(2);
   assert.deepEqual(await adapter({ directory: root }), { version: 2 });
@@ -1404,4 +1405,32 @@ test("failed apply rolls back every runtime-owned write", async () => {
   await assert.rejects(fs.access(path.join(root, ".gitignore")), { code: "ENOENT" });
   await assert.rejects(fs.access(path.join(root, "AGENTS.md")), { code: "ENOENT" });
   await assert.rejects(fs.access(path.join(root, "CLAUDE.md")), { code: "ENOENT" });
+});
+
+test("new MultiTool folders get one Fippo loader and preserve existing managed files", async () => {
+  const previous = process.env.FIPPO_MCP_NAMES;
+  const { dependencies } = await mockMultiToolLauncher();
+  const old = { folderPath: await makeRoot(), clientKind: "multitool", ...binding };
+  const fresh = { ...old, folderPath: await makeRoot() };
+  const install = async input => {
+    const { plan } = await prepareTrelioFolderOnboarding(input, dependencies);
+    await applyTrelioFolderOnboarding(plan.apply.arguments.parameters, dependencies);
+    return fs.readFile(path.join(input.folderPath, "AGENTS.md"), "utf8");
+  };
+  try {
+    delete process.env.FIPPO_MCP_NAMES;
+    const original = await install(old);
+    process.env.FIPPO_MCP_NAMES = "1";
+    assert.match(await install(fresh), /<!-- fippo-agent-workspaces:start -->/u);
+    const files = root => fs.readdir(path.join(root, ".gigatool/plugins"));
+    assert.deepEqual(await files(fresh.folderPath), ["fippo.js"]);
+    assert.equal((await prepareTrelioFolderOnboarding(old, dependencies)).plan.status, "already_configured");
+    assert.deepEqual(await files(old.folderPath), ["trelio.js"]);
+    assert.equal(await fs.readFile(path.join(old.folderPath, "AGENTS.md"), "utf8"), original);
+    delete process.env.FIPPO_MCP_NAMES;
+    assert.equal((await prepareTrelioFolderOnboarding(fresh, dependencies)).plan.status, "already_configured");
+  } finally {
+    if (previous === undefined) delete process.env.FIPPO_MCP_NAMES;
+    else process.env.FIPPO_MCP_NAMES = previous;
+  }
 });

@@ -131,7 +131,7 @@ import {
 } from "./trelio-folder-onboarding.mjs";
 import {
   RemoteMcpOAuthError,
-  TRELIO_NATIVE_OAUTH_CLIENT_IDS, TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE, FIPPO_MCP_METADATA_URL,
+  fippoClientId, TRELIO_NATIVE_OAUTH_CLIENT_IDS, TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE, FIPPO_MCP_METADATA_URL,
   connectRemoteMcpOAuth,
   oauthHttpJson,
   readRemoteMcpOAuthMetadata,
@@ -9186,7 +9186,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       .update(JSON.stringify({ endpoint: resource, protocolVersion: PROTOCOL, scopes,
         ...(publicProfile ? { nativeClient } : {}) })).digest("hex") } });
     const lookupIdentity = (resource) => isCodex
-      ? { fixedCodexGrant: { clientId: publicProfile.id, resource } } : grantIdentity(resource);
+      ? { fixedCodexGrant: { clientId: publicProfile.id, resource,
+        ...(resource === FIPPO_MCP_RESOURCE && { fippoId: fippoClientId(publicProfile.id) }) } } : grantIdentity(resource);
     const selectGrant = async (signal, onStage) => {
       if (activeRoute) {
         const { store, target } = activeRoute;
@@ -9385,7 +9386,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           clientName: publicProfile?.name ?? "Fippo – DeepSeek Harness", resource,
           ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: issuer === ORIGIN
             ? FIPPO_MCP_METADATA_URL : "https://fippo.to/.well-known/oauth-protected-resource" } : {}),
-          ...(publicProfile ? { publicClientId: publicProfile.id } : {}),
+          // Keep the original ID even on the Fippo audience for existing
+          // grants. A retired/unknown ID never selects a different family.
+          ...(publicProfile?.id ? { publicClientId: issuer === "https://fippo.to"
+            && (!current || current.clientId === fippoClientId(publicProfile.id))
+            ? fippoClientId(publicProfile.id) : publicProfile.id } : {}),
           maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
         throwIfAborted(signal);
         await store.write(ORIGIN, grantIdentity(resource), { ...created, resource });
@@ -11084,7 +11089,17 @@ const fippoSchema = schema => {
     key, ["description", "title"].includes(key) && typeof value === "string" ? fippoCopy(value) : fippoSchema(value),
   ]));
 };
+// The same App can be pinned in an older chat. Only change pointers on
+// discovery and translate them back before the local/remote routing decision.
+// Keep arguments, capability metadata, document bytes and App actions intact.
+const publicAppUri = uri => typeof uri === "string" ? uri.replace(/^ui:\/\/trelio\//u, "ui://fippo/") : uri;
+const publicAppMetadata = meta => ({
+  ...meta,
+  ...(meta.ui?.resourceUri && { ui: { ...meta.ui, resourceUri: publicAppUri(meta.ui.resourceUri) } }),
+  ...(meta["openai/outputTemplate"] && { "openai/outputTemplate": publicAppUri(meta["openai/outputTemplate"]) }),
+});
 const fippoDefinition = tool => ({ ...tool, name: fippoName(tool.name),
+  ...(tool._meta && { _meta: publicAppMetadata(tool._meta) }),
   ...(tool.title && { title: fippoCopy(tool.title) }),
   ...(tool.description && { description: fippoCopy(tool.description) }),
   ...(tool.summary && { summary: fippoCopy(tool.summary) }),
@@ -11092,6 +11107,7 @@ const fippoDefinition = tool => ({ ...tool, name: fippoName(tool.name),
 });
 const fippoAction = (action, field = "tool") => {
   if (!action || typeof action !== "object") return action;
+  if (action.provider === "native_trelio") return { ...action, provider: "native_fippo" };
   if (action.server === "trelio-remote-skills" || action.server === "trelio") {
     return { ...action, server: action.server === "trelio" ? "fippo" : "fippo-remote-skills",
       ...(action[field] && { [field]: fippoName(action[field]) }) };
@@ -11164,6 +11180,7 @@ const discoveryInput = (tool, input) => {
 
 const fippoResult = (result, name) => {
   const projected = { ...result };
+  if (result._meta) projected._meta = publicAppMetadata(result._meta);
   if (result.structuredContent) projected.structuredContent = fippoPayload(result.structuredContent, name);
   if (Array.isArray(result.content)) projected.content = result.content.map(part => {
     if (part.type !== "text" || typeof part.text !== "string") return part;
@@ -11193,6 +11210,14 @@ const fippoResult = (result, name) => {
 export const withFippoMcpNames = handler => {
   const exposed = async (message, context) => {
     const { method, params } = message;
+    if (method === "resources/read" && typeof params?.uri === "string" && params.uri.startsWith("ui://fippo/")) {
+      const uri = params.uri.replace(/^ui:\/\/fippo\//u, "ui://trelio/");
+      const response = await handler({ ...message, params: { ...params, uri } }, context);
+      const contents = response?.result?.contents;
+      if (!Array.isArray(contents)) return response;
+      return { ...response, result: { ...response.result, contents: contents.map(item =>
+        item.uri === uri ? { ...item, uri: params.uri } : item) } };
+    }
     let name = nativeName(params?.name);
     let request = message;
     if (method === "tools/call" && typeof name === "string") {
@@ -11213,6 +11238,13 @@ export const withFippoMcpNames = handler => {
     if (!result) return response;
     if (method === "initialize") return { ...response, result: { ...result,
       serverInfo: { ...result.serverInfo, name: "Fippo" }, instructions: fippoCopy(result.instructions) } };
+    if (method === "resources/list" || method === "resources/templates/list") {
+      const [key, field] = method === "resources/list" ? ["resources", "uri"] : ["resourceTemplates", "uriTemplate"];
+      if (!Array.isArray(result[key])) return response;
+      return { ...response, result: { ...result, [key]: result[key].map(item => ({
+        ...item, name: item.name?.replace(/^trelio-/u, "fippo-"), [field]: publicAppUri(item[field]),
+      })) } };
+    }
     if (method === "tools/list" && result.tools) return { ...response, result: { ...result,
       tools: result.tools.map(fippoDefinition) } };
     if (method !== "tools/call") return response;
@@ -11241,7 +11273,7 @@ export const runCodexMcpStdioHost = ({ profile, ...options }) => runStdioHost({
 });
 
 const runDesktopOAuthStdioHost = nativeClient => runStdioHost({
-  origin: DEFAULT_ORIGIN, handleMessage: createDesktopOAuthMcpHandler(nativeClient),
+  origin: DEFAULT_ORIGIN, handleMessage: desktopPresentation(createDesktopOAuthMcpHandler(nativeClient)),
   // Replacing an installed server must never edit another client's store or
   // let inherited Codex variables trigger its plugin/configuration recovery.
   migrateClientConfiguration: async () => null, preservePlugin: () => null,
@@ -11289,7 +11321,7 @@ if (isDirectModuleInvocation(import.meta.url)) {
   // This guard follows the native function declarations so neither carrier
   // can observe a partially initialized module during direct Node startup.
   const args = process.argv.slice(2);
-  const start = args.length === 0 ? runStdioHost
+  const start = args.length === 0 ? () => runStdioHost({ handleMessage: desktopPresentation(handleLocalMcpMessage) })
     : args.length === 2 && args[0] === "--codex" && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE, "app-compat"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "remote" ? runKimiStdioHost
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost

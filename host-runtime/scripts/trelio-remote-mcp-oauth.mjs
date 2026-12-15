@@ -39,6 +39,11 @@ export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
   antigravity: getDesktopOAuthProfile("antigravity").id,
   multitool: "trelio_multitool_agent_workspaces_v1",
 });
+// A fresh native installation uses an independent public registration.
+// Only reviewed native IDs get a second spelling. Dynamic registrations and
+// third-party Remote MCP providers always keep the exact supplied client.
+export const fippoClientId = original => original.replace(/^trelio_/u, "fippo_");
+const fippoClients = new Set(Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).map(fippoClientId));
 export const TRELIO_LEGACY_MCP_RESOURCE = "https://trelio.ru/mcp";
 export const FIPPO_MCP_RESOURCE = "https://fippo.to/mcp";
 export const FIPPO_MCP_METADATA_URL = "https://fippo.to/.well-known/oauth-protected-resource/mcp";
@@ -661,7 +666,10 @@ export const connectRemoteMcpOAuth = async (
   const usesStaticClient = config.authentication.clientRegistration === "static";
   // The native Trelio shortcut remains a separate host-owned profile. The
   // external preregistered client ID comes from the validated provider release.
-  if (publicClientId !== null && (usesStaticClient || !Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).includes(publicClientId)
+  if (publicClientId !== null && (usesStaticClient
+    || (!Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).includes(publicClientId)
+      && !(resource === FIPPO_MCP_RESOURCE && config.authentication.clientIssuer === "https://fippo.to"
+        && fippoClients.has(publicClientId)))
     || config.endpoint !== resource
     || ![TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE].includes(resource))) {
     throw fail("REMOTE_MCP_OAUTH_PROFILE_INVALID", "Недопустимый public OAuth profile.");

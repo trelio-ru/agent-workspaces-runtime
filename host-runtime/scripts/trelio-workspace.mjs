@@ -66,7 +66,7 @@ import {
   HOST_RUNTIME_UPGRADE_REQUIRED_CODES, HostRuntimeRecoveryError,
   prepareHostRuntimeUpgrade, classifyHostRuntimeRecoveryFailure, resolveHostRuntimeLoader,
 } from "./trelio-host-runtime-recovery.mjs";
-import { TRELIO_PRE_TOOL_USE_MATCHER, inspectTrelioHookToolRouting } from "./trelio-hook-tool-identity.mjs";
+import { FIPPO_PRE_TOOL_USE_MATCHER, TRELIO_PRE_TOOL_USE_MATCHER, inspectTrelioHookToolRouting } from "./trelio-hook-tool-identity.mjs";
 import { diagnoseWindowsHookStartup } from "./trelio-hook-startup-diagnostic.mjs";
 import { constants as fsConstants, createReadStream, createWriteStream, realpath, watch as watchDirectory } from "node:fs";
 import fs from "node:fs/promises";
@@ -1105,9 +1105,10 @@ const readObservedRuntimeHookContract = (hooksManifest, eventName) => {
 export const usesCodexMcpRuntime = (manifest) => {
   const matches = (name, profile) => {
     const server = manifest?.mcpServers?.[name];
-    return server?.command === "./scripts/launch-trelio-node" && !server.url
+    const brand = name === FIPPO_RUNTIME_SERVER && manifest.name === "fippo-agent-workspaces" ? "fippo" : "trelio";
+    return server?.command === "./scripts/launch-" + brand + "-node" && !server.url
       && JSON.stringify(server.args) === JSON.stringify([
-        "./scripts/trelio-host-runtime-loader.mjs", "mcp", "--codex", profile,
+        "./scripts/" + brand + "-host-runtime-loader.mjs", "mcp", "--codex", profile,
       ]);
   };
   return matches(FIPPO_RUNTIME_SERVER, FIPPO_RUNTIME_PROFILE)
@@ -1115,6 +1116,15 @@ export const usesCodexMcpRuntime = (manifest) => {
     || (matches(CODEX_RUNTIME_REMOTE_SERVER, "remote") && matches(CODEX_RUNTIME_LOCAL_SERVER, "local"));
 };
 
+// Keep private credentials and in-progress work in their exact existing
+// locations. Only newly generated, user-facing launchers get a public path.
+// Saved bootstraps continue to select the old location on every restart.
+const brandedInstall = () => process.env.FIPPO_MCP_NAMES === "1";
+const installDirectory = () => !brandedInstall() ? resolveWorkspaceBridgeConfigDirectory()
+  : process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Fippo", "workspace-bridge")
+    : path.join(os.homedir(), ".config", "fippo", "workspace-bridge");
+const standaloneEntry = () => brandedInstall() ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0];
 const codexStandaloneShells = (configDirectory,assistant=false) =>
   path.join(configDirectory,"native-clients","codex",assistant?"assistant-shells":"shells");
 export const codexAssistantStandaloneShellsDirectory = environment =>
@@ -1138,7 +1148,7 @@ export const inspectBundledPlugin = async ({
   inspectHumanHooks = inspectHumanCodexHookComponent,
 } = {}) => {
   if (clientKind === "codex"
-    && path.dirname(pluginDirectory) === codexStandaloneShells(CONFIG_DIRECTORY)
+    && path.dirname(pluginDirectory) === codexStandaloneShells(installDirectory())
     && /^[0-9a-f]{64}$/u.test(path.basename(pluginDirectory))) {
     // The signed loader already established the component versions. This
     // observation only controls setup advice, never admission or App grants.
@@ -1160,13 +1170,16 @@ export const inspectBundledPlugin = async ({
     const issues = [];
     if (!loadedVersion) issues.push("LOADED_PLUGIN_VERSION_INVALID");
     if (antigravityVersion !== loadedVersion) issues.push("ANTIGRAVITY_MANIFEST_VERSION_MISMATCH");
-    if (manifest.value?.name !== "trelio-agent-workspaces") issues.push("ANTIGRAVITY_MANIFEST_INVALID");
-    const remote = mcp.value?.mcpServers?.trelio;
-    const local = mcp.value?.mcpServers?.["trelio-remote-skills"];
-    if (!["https://trelio.ru/mcp", "https://fippo.to/mcp"].includes(remote?.serverUrl)
-      || remote?.oauth?.clientId !== "trelio_antigravity_agent_workspaces_v1"
+    const fippo = manifest.value?.name === "fippo-agent-workspaces";
+    if (!fippo && manifest.value?.name !== "trelio-agent-workspaces") issues.push("ANTIGRAVITY_MANIFEST_INVALID");
+    const brand = fippo ? "fippo" : "trelio";
+    const remote = mcp.value?.mcpServers?.[brand];
+    const local = mcp.value?.mcpServers?.[brand + "-remote-skills"];
+    const urls = fippo ? ["https://fippo.to/mcp"] : ["https://trelio.ru/mcp", "https://fippo.to/mcp"];
+    if (!urls.includes(remote?.serverUrl)
+      || remote?.oauth?.clientId !== brand + "_antigravity_agent_workspaces_v1"
       || !path.isAbsolute(String(local?.command || ""))
-      || JSON.stringify(local?.args) !== JSON.stringify([path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "mcp"])
+      || JSON.stringify(local?.args) !== JSON.stringify([path.join(pluginDirectory, "scripts/" + brand + "-host-runtime-loader.mjs"), "mcp"])
       || local?.cwd !== pluginDirectory) issues.push("ANTIGRAVITY_MCP_REGISTRATION_INVALID");
     return { status: issues.length ? "action_required" : "ready", loadedVersion,
       manifests: { antigravityVersion }, hooks: { status: "not_applicable" }, issues };
@@ -1235,10 +1248,17 @@ export const inspectBundledPlugin = async ({
       readObservedRuntimeHookContract(hooksManifest.value, eventName),
     ]),
   );
+  // Compare the complete definition selected by the installed manifest.
+  // The Windows bootstrap is the same encoded launcher in both packages.
+  const branded = claudeManifest.value?.name === "fippo-agent-workspaces";
   const hooksReady = Object.entries(EXPECTED_RUNTIME_HOOK_CONTRACT).every(
-    ([eventName, expected]) => (
-      JSON.stringify(observedEvents[eventName]) === JSON.stringify(expected)
-    ),
+    ([eventName, expected]) => {
+      const definition = branded ? { ...expected,
+        matcher: eventName === "PreToolUse" ? FIPPO_PRE_TOOL_USE_MATCHER : expected.matcher,
+        command: expected.command.replaceAll("trelio", "fippo"),
+      } : expected;
+      return JSON.stringify(observedEvents[eventName]) === JSON.stringify(definition);
+    },
   );
   if (component && component.status !== "ready") {
     issues.push("CODEX_HOOK_COMPONENT_REQUIRED");
@@ -1540,7 +1560,7 @@ const doctorCodexStandalone = async (options) => {
     throw new Error("Для doctor --codex-home нужен абсолютный путь к профилю Codex.");
   }
   const shellDigest = path.basename(LOADED_CODEX_PLUGIN_DIRECTORY);
-  const installedShell = path.join(codexStandaloneShells(CONFIG_DIRECTORY), shellDigest);
+  const installedShell = path.join(codexStandaloneShells(installDirectory()), shellDigest);
   // Match the loader's native realpath semantics on both sides. A Windows
   // junction or a short directory name can give the same directory different
   // spellings. Keep the installer's original spelling for the TOML comparison.
@@ -1555,7 +1575,7 @@ const doctorCodexStandalone = async (options) => {
   const configuration = await diagnoseCodexStandaloneMcp({
     configPath: codexHome ? path.join(codexHome, "config.toml") : resolveCodexConfigPath(),
     nodePath: process.execPath,
-    loaderPath: path.join(installedShell, "scripts", CODEX_STANDALONE_SHELL_FILES[0]),
+    loaderPath: path.join(installedShell, "scripts", standaloneEntry()),
   });
   // The stable loader verified the package before entering bridge mode.
   // This report uses only local evidence and is available without MCP stdio.
@@ -4506,6 +4526,57 @@ const assertOfficialCodexMarketplace = async ({
       "Тихое обновление разрешено только для официального Git marketplace Fippo.",
     );
   }
+};
+
+// Only an explicit local CLI invocation can request installation. Keep
+// marketplace IDs inside the native Codex command, separate from the user's
+// Fippo enrollment text. The same official source check as the updater rules
+// out an unrelated marketplace. No config writes, trust changes or login.
+export const setupAssistantPlugin = async (operation, options = {}) => {
+  if (!["status", "install"].includes(operation)) throw new Error("Используйте assistant-plugin status или install.");
+  const selected = codexRetentionProfile("assistant");
+  const environment = options.environment ?? process.env;
+  const { readCodexAssistantStandaloneLoader } = await import("./trelio-codex-routing.mjs");
+  const direct = await readCodexAssistantStandaloneLoader({
+    environment, nodePath: process.execPath,
+    acceptLoader: file => typeof file === "string" && path.basename(file) === "trelio-host-runtime-loader.mjs"
+      && sameLocalPath(path.dirname(file), path.join(path.dirname(path.dirname(file)), "scripts"))
+      && isCodexAssistantStandaloneShell({ ...environment, TRELIO_PLUGIN_ROOT: path.dirname(path.dirname(file)) }),
+  });
+  if (direct) return { state: "standalone", installed: true, enabled: true };
+  const read = async () => {
+    try { await assertOfficialCodexMarketplace({ ...options, profile: "assistant" }); }
+    catch (error) {
+      if (error instanceof AssistantCodexMarketplaceAbsentError) return { state: "no_marketplace", installed: false };
+      throw error;
+    }
+    const listing = await runCodexJsonCommand(["plugin", "list", "--marketplace", selected.marketplace, "--json"], options);
+    if (!Array.isArray(listing?.installed) || listing.installed.some(row => typeof row?.pluginId !== "string")) {
+      throw new Error("Не удалось проверить список установленных плагинов Codex.");
+    }
+    const rows = listing.installed.filter(row => row.pluginId === selected.pluginId);
+    if (!rows.length) return { state: "available", installed: false };
+    if (rows.length !== 1 || rows[0].installed !== true || typeof rows[0].enabled !== "boolean") {
+      throw new Error("Неоднозначное состояние плагина ассистента Fippo.");
+    }
+    return { state: "plugin", installed: true, enabled: rows[0].enabled };
+  };
+  // A lost reply may follow a successful native install. Check inventory once
+  // in either case and never retry or auto-enable a disabled installation.
+  const apply = async (args, expected) => {
+    let failure;
+    try { await runCodexJsonCommand(args, options); } catch (error) { failure = error; }
+    const after = await read();
+    if (!expected(after)) throw failure ?? new Error("Codex не подтвердил установку ассистента Fippo.");
+    return after;
+  };
+  let current = await read();
+  if (operation === "status" || current.installed) return current;
+  if (current.state === "no_marketplace") {
+    current = await apply(["plugin", "marketplace", "add", selected.repository, "--ref", "main", "--json"],
+      result => result.state !== "no_marketplace");
+  }
+  return current.installed ? current : apply(["plugin", "add", selected.pluginId, "--json"], result => result.installed);
 };
 
 // Native inventory and public discovery MUST interpret exactly the same fixed
@@ -22912,20 +22983,20 @@ export const buildDeepseekBundle = ({ pluginRoot }) => {
   const loader = pathToFileURL(path.join(pluginRoot, "scripts", "trelio-host-runtime-loader.mjs")).href;
   const shell = pathToFileURL(path.join(pluginRoot, "scripts", "trelio-host-runtime-shell.mjs")).href;
   return {
-    "package.json": `${JSON.stringify({ name: "@trelio/deepseek-harness", version: "0.2.0",
+    "package.json": `${JSON.stringify({ name: brandedInstall() ? "@fippo/deepseek-harness" : "@trelio/deepseek-harness", version: "0.2.0",
       private: true, type: "module", main: "./index.mjs",
       exports: { ".": "./index.mjs", "./client": "./client.js" },
       engines: { node: ">=24.9.0", dsh: DEEPSEEK_HARNESS_VERSION_RANGE },
       dsh: { bundle: { patch: "./cordis.patch.yml" }, client: { platform: "web",
         inject: ["@deepseek-ai/dsh-api-workspace-controller", "@deepseek-ai/dsh-client-ui-workspace"] } } }, null, 2)}\n`,
-    "cordis.patch.yml": "- insert:\n    - id: trelio-deepseek-harness\n      name: ./index.mjs\n",
-    "client.js": buildDeepseekDesktopClientBundle(),
-    "index.mjs": `// Generated native bootstrap. Business code stays in the signed runtime.\nimport { pathToFileURL } from 'node:url';\nimport path from 'node:path';\nimport { selectHostRuntime } from ${JSON.stringify(loader)};\nimport { PLUGIN_VERSION } from ${JSON.stringify(shell)};\nconst selected = await selectHostRuntime();\nif (!selected) throw new Error('TRELIO_HOST_RUNTIME_REQUIRED');\nprocess.env.TRELIO_PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};\nprocess.env.TRELIO_PLUGIN_VERSION = PLUGIN_VERSION;\nprocess.env.TRELIO_HOST_RUNTIME_VERSION = selected.runtimeVersion;\nconst native = await import(pathToFileURL(path.join(selected.runtimeDirectory, 'scripts', 'trelio-remote-mcp.mjs')).href).then(module => module.deepseekHarnessPlugin);\nexport const name = native.name;\nexport const inject = native.inject;\nexport const apply = native.applyFippo ?? native.apply;\n`,
+    "cordis.patch.yml": "- insert:\n    - id: " + (brandedInstall() ? "fippo" : "trelio") + "-deepseek-harness\n      name: ./index.mjs\n",
+    "client.js": buildDeepseekDesktopClientBundle(brandedInstall()),
+    "index.mjs": `// Generated native bootstrap. Business code stays in the signed runtime.\nimport { pathToFileURL } from 'node:url';\nimport path from 'node:path';\nimport { selectHostRuntime } from ${JSON.stringify(loader)};\nimport { PLUGIN_VERSION } from ${JSON.stringify(shell)};\nconst selected = await selectHostRuntime();\nif (!selected) throw new Error('TRELIO_HOST_RUNTIME_REQUIRED');\nprocess.env.TRELIO_PLUGIN_ROOT = ${JSON.stringify(pluginRoot)};\nprocess.env.TRELIO_PLUGIN_VERSION = PLUGIN_VERSION;\nprocess.env.TRELIO_HOST_RUNTIME_VERSION = selected.runtimeVersion;\nconst native = await import(pathToFileURL(path.join(selected.runtimeDirectory, 'scripts', 'trelio-remote-mcp.mjs')).href).then(module => module.deepseekHarnessPlugin);\nexport const name = ${brandedInstall() ? "'fippo-deepseek-harness'" : 'native.name'};\nexport const inject = native.inject;\nexport const apply = native.applyFippo ?? native.apply;\n`,
   };
 };
 
 export const installDeepseekBundle = async ({ pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
-  configDirectory = resolveWorkspaceBridgeConfigDirectory() } = {}) => {
+  configDirectory = installDirectory() } = {}) => {
   if (!pluginRoot) throw new Error("TRELIO_HARNESS_PLUGIN_ROOT_REQUIRED");
   const root = await fs.realpath(pluginRoot);
   const manifest = JSON.parse(await fs.readFile(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
@@ -22973,18 +23044,18 @@ export const buildKimiWorkBundle = ({ pluginRoot, nodePath = process.execPath })
   // Work reads the icon from the imported manifest. Advance the native plugin
   // version so Kimi can offer the branded import as an update of the same ID.
   return {
-    "kimi.plugin.json": `${JSON.stringify({ name: "trelio-agent-workspaces", version: "0.1.2",
+    "kimi.plugin.json": `${JSON.stringify({ name: brandedInstall() ? "fippo-agent-workspaces" : "trelio-agent-workspaces", version: "0.1.2",
       description: "Fippo Agent Workspaces for Kimi Work", interface: {
         displayName: "Fippo Agent Workspaces", iconUrl: "https://fippo.to/favicon-v2.png",
       },
       mcpServers: { fippo: server("remote"), "fippo-remote-skills": server("local") },
-      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps and secret browser-fill are unavailable. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
+      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${brandedInstall() ? "get_agent_instructions for the exact scope and the pinned instructions on Run open" : path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps and secret browser-fill are unavailable. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
     "bootstrap.mjs": `// Generated bootstrap; the official loader owns update, verification and startup.\nimport { runHostRuntimeLoader } from ${JSON.stringify(loader)};\nconst profile = process.argv[2];\nif (process.argv.length !== 3 || !['remote','local'].includes(profile)) throw new Error('TRELIO_KIMI_PROFILE_INVALID');\nif (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');\nprocess.env.TRELIO_WORKSPACE_CLIENT_PROFILE = 'kimi-work';\nprocess.env.FIPPO_MCP_NAMES = '1';\nprocess.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--kimi-work',profile] });\n`,
   };
 };
 
 export const installKimiWorkBundle = async ({ pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
-  configDirectory = resolveWorkspaceBridgeConfigDirectory(), nodePath = process.execPath } = {}) => {
+  configDirectory = installDirectory(), nodePath = process.execPath } = {}) => {
   if (!pluginRoot) throw new Error("TRELIO_KIMI_PLUGIN_ROOT_REQUIRED");
   const root = await fs.realpath(pluginRoot);
   const manifest = JSON.parse(await fs.readFile(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
@@ -23053,7 +23124,7 @@ export const verifyCodexStandaloneMigration = async ({ environment, execFileComm
  */
 export const stageCodexStandaloneShell = async ({
   shellRoot = process.env.TRELIO_PLUGIN_ROOT,
-  configDirectory = resolveWorkspaceBridgeConfigDirectory(),
+  configDirectory = installDirectory(),
   assistant = false,
 } = {}) => {
   if (!shellRoot || !path.isAbsolute(shellRoot)) throw new Error("TRELIO_CODEX_SHELL_REQUIRED");
@@ -23068,6 +23139,11 @@ export const stageCodexStandaloneShell = async ({
     if (!info.isFile() || info.size > 256 * 1024) throw new Error("TRELIO_CODEX_SHELL_INVALID");
     return [name, await fs.readFile(source)];
   }));
+  // Include the public wrapper in the same immutable inventory. It delegates
+  // to the original verified loader. Never repurpose an old shell's path.
+  if (!assistant && brandedInstall()) files.push(["scripts/fippo.mjs", Buffer.from(
+    'process.env.FIPPO_MCP_NAMES = "1";\nconst { runLoaderCli } = await import("./trelio-host-runtime-loader.mjs");\nawait runLoaderCli();\n'
+  )]);
   const digest = crypto.createHash("sha256")
     .update(JSON.stringify(files.map(([name,bytes])=>[assistant?name:path.basename(name),bytes.toString("base64")])))
     .digest("hex");
@@ -23098,7 +23174,7 @@ export const stageCodexStandaloneShell = async ({
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  return path.join(directory,"scripts",CODEX_STANDALONE_SHELL_FILES[0]);
+  return path.join(directory, "scripts", assistant ? CODEX_STANDALONE_SHELL_FILES[0] : standaloneEntry());
 };
 
 export const installCodexStandaloneMcp = async ({
@@ -23117,7 +23193,7 @@ export const installCodexStandaloneMcp = async ({
  */
 export const prepareMultiToolInstallation = async ({
   pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
-  configDirectory = resolveWorkspaceBridgeConfigDirectory(),
+  configDirectory = installDirectory(),
   homeDirectory = os.homedir(),
   environment = process.env,
   nodePath = process.execPath,
@@ -23178,7 +23254,7 @@ export const prepareMultiToolInstallation = async ({
 // and the installed loader verifies the signed runtime on every startup.
 const prepareDesktopStdioBundle = async ({
   profile, errorPrefix, pluginRoot = process.env.TRELIO_PLUGIN_ROOT,
-  configDirectory = resolveWorkspaceBridgeConfigDirectory(),
+  configDirectory = installDirectory(),
   nodePath = process.execPath, platform = process.platform,
 }) => {
   if (platform !== "darwin" && platform !== "win32") throw new Error(`${errorPrefix}_PLATFORM_UNSUPPORTED`);
@@ -23623,7 +23699,9 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
   const { command, options, positional } = parseArguments(rawArguments);
   const origin = normalizeOrigin(options.origin || DEFAULT_ORIGIN);
 
-  if (command === "codex") {
+  if (command === "assistant-plugin" && rawArguments.length === 2) {
+    process.stdout.write(JSON.stringify(await setupAssistantPlugin(rawArguments[1])) + "\n");
+  } else if (command === "codex") {
     const exactInstall = rawArguments.length === 2 || rawArguments.length === 3 && rawArguments[2] === "--migrate-plugin";
     if (rawArguments[1] !== "install" || !exactInstall) {
       throw new Error("Команда codex поддерживает только install [--migrate-plugin].");

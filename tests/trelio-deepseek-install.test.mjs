@@ -159,3 +159,25 @@ test("native adapter reaches the same private state and creates fresh method-bou
   assert.equal(result.code, 0, result.err);
   assert.equal(result.out, "verified");
 });
+
+test("new Codex installations use only the Fippo registration and reuse its signed launcher", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "fippo-codex-new-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const previous = process.env.FIPPO_MCP_NAMES;
+  try {
+    process.env.FIPPO_MCP_NAMES = "1";
+    const configPath = path.join(directory, "config.toml");
+    const options = { shellRoot: pluginDirectory, configDirectory: directory, configPath };
+    const installed = await installCodexStandaloneMcp(options);
+    const source = await fs.readFile(configPath, "utf8");
+    assert.match(source, /\[mcp_servers.fippo-runtime\]/u);
+    assert.match(source, /fippo\.mjs/u);
+    assert.doesNotMatch(source, /trelio-runtime|trelio-host-runtime-loader/u);
+    assert.match(JSON.stringify(installed.diagnosticCommand), /fippo\.mjs/u);
+    assert.equal((await installCodexStandaloneMcp(options)).changed, false);
+    assert.equal(await fs.readFile(configPath, "utf8"), source);
+  } finally {
+    if (previous === undefined) delete process.env.FIPPO_MCP_NAMES;
+    else process.env.FIPPO_MCP_NAMES = previous;
+  }
+});

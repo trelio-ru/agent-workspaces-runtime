@@ -146,7 +146,7 @@ export const createRemoteMcpOAuthVault = ({
       throw new Error("Сохранённая OAuth-сессия не совпала с текущим навыком.");
     }
     if (nativeClient === "codex" && resolved.fixedCodexGrant) {
-      const { clientId, resource } = resolved.fixedCodexGrant;
+      const { clientId, resource, fippoId } = resolved.fixedCodexGrant;
       // The record is already bound to this exact private Codex account cell.
       // Older fixed-profile records omit resource, although authorization and
       // token exchange both targeted the fixed MCP resource. The live server
@@ -155,7 +155,11 @@ export const createRemoteMcpOAuthVault = ({
       // ever be used as a credential for the original resource.
       const issuerMatches = record.issuer === origin
         || (resource === "https://fippo.to/mcp" && record.issuer === "https://fippo.to");
-      return issuerMatches && record.clientId === clientId
+      // Both registrations share the Fippo resource cell. The newer ID is
+      // valid only for its own issuer, never the pilot or original audience.
+      const matchesClient = record.clientId === clientId || (record.clientId === fippoId
+        && record.issuer === "https://fippo.to" && resource === "https://fippo.to/mcp");
+      return issuerMatches && matchesClient
         && (record.resource === resource
           || (record.resource === undefined && resource === "https://trelio.ru/mcp")) ? record : null;
     }

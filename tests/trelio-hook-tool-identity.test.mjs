@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
-  TRELIO_PRE_TOOL_USE_MATCHER,
+  FIPPO_PRE_TOOL_USE_MATCHER, TRELIO_PRE_TOOL_USE_MATCHER,
   inspectTrelioHookToolRouting,
   readTrelioHookToolInput,
   resolveTrelioHookToolIdentity,
@@ -109,5 +109,19 @@ test("recognized malformed local action has an explicit identity failure while v
       assert.doesNotMatch(error.message, /synthetic-secret/u);
       return true;
     });
+  }
+});
+
+test("Fippo hook signs only one coherent plugin and server spelling", () => {
+  const check = inspectTrelioHookToolRouting(FIPPO_PRE_TOOL_USE_MATCHER);
+  assert.equal(check.status, "compatible");
+  assert.match(check.canonicalExample, /mcp__fippo__/u);
+  const tool = tool_name => resolveTrelioHookToolIdentity({ tool_name,
+    tool_input: { schemaVersion: 1, route: "action", parameters: { nativeTool: "create_task" } } });
+  assert.equal(tool("mcp__plugin_fippo-agent-workspaces_fippo__get_task").toolName, "get_task");
+  assert.equal(tool("mcp__fippo_remote_skills__continue_fippo_local_action").toolName, "create_task");
+  for (const spelling of ["mcp__plugin_trelio-agent-workspaces_fippo__get_task",
+    "mcp__plugin_fippo-agent-workspaces_trelio__get_task", "mcp__fippo_remote_skills__continue_trelio_local_action"]) {
+    assert.equal(tool(spelling).status, "unrelated");
   }
 });
