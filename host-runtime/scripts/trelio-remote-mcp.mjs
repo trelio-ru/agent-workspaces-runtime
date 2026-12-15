@@ -11053,7 +11053,13 @@ const fippoTools = new Map([
 const nativeTools = new Map([...fippoTools].map(([key, alias]) => [alias, key]));
 const nativeName = name => nativeTools.get(name) ?? name;
 const fippoName = name => fippoTools.get(name) ?? name;
+// Standalone hosts do not carry the historic plugin reference tree. Give
+// them the review itself and keep Codex-only discovery out of desktop MCP.
+// Restrict substitutions to authored guidance, never caller files or arguments.
 const fippoCopy = text => typeof text === "string" ? text
+  .replaceAll(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
+  .replaceAll("Перед итогом работы/внешнего поиска без Run выполни trelio-workspace-worker/references/workspace-context-review.md по effective rules.", WORKSPACE_CONTEXT_REVIEW)
+  .replaceAll("trelio-diagnostics", "diagnose_fippo_installation")
   .replaceAll(CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS,
     "Both Fippo routes use mcp__fippo_runtime. Call the selected tool directly or via Code Mode. Preserve the route, validated seed and required original arguments. ")
   .replaceAll("mcp__trelio_runtime_local", "mcp__fippo_runtime")
@@ -11061,7 +11067,7 @@ const fippoCopy = text => typeof text === "string" ? text
   .replaceAll("trelio-remote-skills", "fippo-remote-skills")
   .replaceAll("on trelio ", "on fippo ")
   .replaceAll("mcp__trelio__", "mcp__fippo__").replaceAll("mcp__trelio_remote_skills__", "mcp__fippo_remote_skills__")
-  .replace(/\bTrelio\b/gu, "Fippo")
+  .replace(/\bTrelio\b|Трелио/gu, "Fippo")
   .replace(/\b[a-z_]*trelio[a-z_]*\b/gu, fippoName) : text;
 
 // Transform only authored catalog prose. A schema can also contain examples,
@@ -11117,12 +11123,17 @@ const fippoPayload = (payload, name) => {
     }
     if (Array.isArray(payload.readTools)) result.readTools = payload.readTools.map(fippoName);
     if (payload.toolName) result.toolName = fippoName(payload.toolName);
-    const exposure = payload.clientInspection?.toolExposure;
-    if (name === "diagnose_trelio_installation" && exposure) {
-      result.clientInspection = { ...payload.clientInspection, toolExposure: { ...exposure,
-        instructions: fippoCopy(exposure.instructions),
-        expectedNamespaces: exposure.expectedNamespaces?.map(fippoCopy),
-      } };
+    if (name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME) {
+      // Recovery contains separate UI instructions even when no tool exposure
+      // probe is available. Preserve the observed evidence and diagnostic codes.
+      const copyInstructions = field => projectResultField(field, "instructions", fippoCopy);
+      result = projectResultField(result, "clientInspection", inspection => {
+        let copy = projectResultField(inspection, "toolExposure", exposure =>
+          projectResultField(copyInstructions(exposure), "expectedNamespaces", names => projectResultList(names, fippoCopy)));
+        copy = projectResultField(copy, "nativeAdapter", copyInstructions);
+        return projectResultField(copy, "mcpRecovery", recovery =>
+          projectResultField(recovery, "evidence", copyInstructions));
+      });
     }
   }
   if (name === "diagnose_trelio_installation" && payload.liveVerification?.read) {
@@ -11200,7 +11211,11 @@ export const withFippoMcpNames = handler => {
     if (method === "tools/list" && result.tools) return { ...response, result: { ...result,
       tools: result.tools.map(fippoDefinition) } };
     if (method !== "tools/call") return response;
-    return { ...response, result: fippoResult(result, name) };
+    // Kimi dispatches its compact diagnosis alias itself. Interpret the
+    // resulting text-only JSON with the same vocabulary as the full call.
+    const resultTool = name === KIMI_LOCAL_NAMES.diagnose_trelio_installation
+      ? TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME : name;
+    return { ...response, result: fippoResult(result, resultTool) };
   };
   exposed.close = handler.close;
   exposed.hasPendingOAuth = handler.hasPendingOAuth;

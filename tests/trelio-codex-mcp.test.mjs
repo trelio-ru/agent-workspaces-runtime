@@ -6,9 +6,9 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
-import { withFippoMcpNames, createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, createKimiMcpHandler, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
+import { createKimiLocalMcpHandler, withFippoMcpNames, createCodexMcpHandler, createCodexUnifiedMcpHandler, createDesktopOAuthMcpHandler, createHarnessConnection, createKimiMcpHandler, handleLocalMcpMessage, handleToolCall, remoteMcpHttpRequest,
   RemoteMcpHostError, runCodexMcpStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
+import { buildTrelioInstallationDiagnostic, buildTrelioBootstrapVerification } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
 import { SKILL_FIRST_ROUTING } from "../host-runtime/scripts/trelio-agent-guidance-search.mjs";
 import { createMacosBridgeKeychainPreparation, MacosKeychainHelperError, TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createRemoteMcpOAuthVault } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
@@ -2110,6 +2110,56 @@ test("Windows Codex continuations use one registered bridge for open, encrypted 
   assert.match(JSON.stringify(unavailable.result), /исходное подключение Codex/u);
   assert.doesNotMatch(JSON.stringify(unavailable.result), /paired-remote-bridge|Users\/fixture/u);
   assert.equal(calls.length, 4);
+});
+
+test("desktop and unified MCP publish clean Fippo catalogs without mutating saved registrations", async () => {
+  const context = { clientInfo, origin: "https://fixture.invalid",
+    loadCatalogPermissions: async () => ({ companySkillManagement: true }) };
+  const connect = () => ({ instructions: () => "Use trelio-diagnostics and search_trelio_tools.",
+    listTools: async () => ["get_task", "search_trelio_tools", "get_trelio_tool_contract"].map(name =>
+      ({ name, title: "Trelio", description: "Use continue_trelio_local_action.", inputSchema: { type: "object" } })) });
+  const handlers = [createCodexUnifiedMcpHandler({ connect }), createKimiLocalMcpHandler(),
+    createKimiMcpHandler({ connection: connect() }), createKimiMcpHandler({ connection: connect(), multiTool: true })];
+  for (const nativeClient of ["mimo-desktop", "minimax-code"]) {
+    handlers.push(createKimiLocalMcpHandler({ nativeClient }), createKimiMcpHandler({ nativeClient, connection: connect() }));
+  }
+  for (const original of handlers) {
+    const current = withFippoMcpNames(original);
+    const init = (await current(frame("initialize"), context)).result;
+    assert.doesNotMatch(init.instructions, /trelio|трелио/iu);
+    const list = async handler => (await handler(frame("tools/list"), context)).result.tools;
+    const before = await list(original);
+    const after = await list(current);
+    // App-only operations and their URIs are saved in already open cards.
+    // Compare the model's actual discovery surface, not opaque transport data.
+    const visible = tools => tools.filter(tool => !tool._meta?.ui?.visibility?.every(value => value === "app"));
+    assert.deepEqual(visible(after).map(tool => tool.name), visible(before).map(tool => tool.name.replace("trelio", "fippo")));
+    for (const { name, title, description, inputSchema } of visible(after)) {
+      assert.doesNotMatch(JSON.stringify({ name, title, description, inputSchema }), /trelio|трелио/iu, name);
+    }
+    assert.deepEqual((await list(original)).map(tool => tool.name), before.map(tool => tool.name));
+    await original.close?.();
+  }
+});
+
+test("recovery guidance uses the called profile in diagnostic text and structured results", async () => {
+  for (const clientKind of ["codex", "deepseek-harness", "kimi-work"]) {
+    const report = buildTrelioInstallationDiagnostic({ clientKind, intent: "diagnostics", local: {},
+      codexMcpRuntime: clientKind === "codex", codexMcpUnified: clientKind === "codex" });
+    const handle = withFippoMcpNames(async () => ({ result: {
+      ...(clientKind === "kimi-work" ? {} : { structuredContent: report }),
+      content: [{ type: "text", text: JSON.stringify(report) }],
+    } }));
+    const response = await handle(frame("tools/call", { name: clientKind === "kimi-work" ? "diag" : "diagnose_fippo_installation" }));
+    const payload = JSON.parse(response.result.content[0].text);
+    if (response.result.structuredContent) assert.deepEqual(JSON.parse(JSON.stringify(response.result.structuredContent)), payload);
+    assert.deepEqual(payload.requiredActions, JSON.parse(JSON.stringify(report.requiredActions)));
+    if (clientKind === "codex") {
+      assert.match(payload.clientInspection.mcpRecovery.evidence.instructions, /fippo_read/u);
+      assert.match(report.clientInspection.mcpRecovery.evidence.instructions, /trelio_read/u);
+    }
+    if (clientKind === "deepseek-harness") assert.match(payload.clientInspection.nativeAdapter.instructions, /fippo_connect/u);
+  }
 });
 
 test("clean Fippo registration exposes one catalog, preserves canonical calls, App URIs and customer content", async () => {

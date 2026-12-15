@@ -6361,6 +6361,7 @@ test("POSIX Node launcher uses the bundled Codex runtime without a PATH alias", 
 });
 
 test("compact protected runtime keeps the immutable Run safety kernel", () => {
+  assert.doesNotMatch(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, /continue_(?:trelio|fippo)_workspace_action/u);
   // Runtime AGENTS.md is always loaded. Pin only immutable safety and lifecycle
   // boundaries here; scenario procedures are validated in their references.
   for (const identifier of [
@@ -6369,7 +6370,8 @@ test("compact protected runtime keeps the immutable Run safety kernel", () => {
     "runtimeSessionProof",
     "WORKSPACE_CONTEXT.md",
     "worklog-format.md",
-    "continue_trelio_workspace_action",
+    "action.server",
+    "action.tool",
   ]) {
     assert.match(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, new RegExp(identifier, "u"));
   }
@@ -6380,7 +6382,7 @@ test("compact protected runtime keeps the immutable Run safety kernel", () => {
     /Новый Run записывает ровно в одну папку в Fippo: папку задачи либо выбранную именованную папку/u,
     /exact diff.*только после явного подтверждения/u,
     /Доказательство допуска добавляет клиент/u,
-    /сохрани код и reason.*trelio-diagnostics/u,
+    /сохрани код и reason.*диагностику Fippo/u,
     /Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code/u,
     /Не обходи gate другим MCP, HTTP, browser или shell/iu,
     /Native Fippo MCP и bundled bridge – единственный control\/data plane/u,
@@ -6393,7 +6395,7 @@ test("compact protected runtime keeps the immutable Run safety kernel", () => {
     /Не создавай дубликат вручную/u,
     /Agent Secret: <текущее safe название> \(secretId: <UUID>\)/u,
     /Секретные значения никогда не передавай модели, MCP, prompt, env, argv/u,
-    /returned `action\.arguments` без изменений через `continue_trelio_workspace_action`/u,
+    /returned `action\.arguments` без изменений через указанные в ответе `action\.server` и `action\.tool`/u,
     /без shell/u,
     /`sources\/`.*`work\/`.*`artifacts\/`/u,
     /action `checkpoint`.*границы реплики\/сессии, compaction или передачи/u,
@@ -6746,9 +6748,9 @@ test("plugin exposes folder-first onboarding and delegates local setup decisions
   assert.match(onboardingSkill, /`project_membership`/u);
   assert.match(onboardingSkill, /строго проектные навыки появятся/u);
   assert.doesNotMatch(onboardingSkill, /\[TODO:/u);
-  assert.match(onboardingAgentMetadata, /Настройка Trelio в папке/u);
+  assert.match(onboardingAgentMetadata, /Настройка (?:Fippo|Trelio) в папке/u);
   assert.match(onboardingAgentMetadata, /\$trelio-project-onboarding/u);
-  assert.match(workerAgentMetadata, /для работы с Trelio и безопасного сохранения результата/u);
+  assert.match(workerAgentMetadata, /для работы с (?:Fippo|Trelio) и безопасного сохранения результата/u);
 });
 test("Codex installation checks the loaded transport before starter onboarding", async () => {
   const repositoryRoot = pluginRepositoryRoot;
@@ -6875,7 +6877,7 @@ test("plugin exposes focused value-free diagnostics through one runtime plan", a
   assert.match(diagnosticsSkill, /Новый чат с той же выбранной папкой\s+нужен\s+только/u);
   assert.doesNotMatch(diagnosticsSkill, /новый чат\s+(?:того же )?проекта/iu);
   assert.match(diagnosticsSkill, /счётчики без ID и ключей/u);
-  assert.match(diagnosticsAgentMetadata, /Диагностика Trelio/u);
+  assert.match(diagnosticsAgentMetadata, /Диагностика (?:Fippo|Trelio)/u);
   assert.match(diagnosticsAgentMetadata, /\$trelio-diagnostics/u);
   assert.match(workerSkill, /используй trelio-diagnostics/u);
 });
@@ -6939,7 +6941,7 @@ test("bundled skills distinguish missing proof from disabled hook trust", async 
       assert.match(instructions, /прежн(?:ий|ем)\s+маршрут/iu, filePath);
     } else {
       assert.match(instructions,
-        /(?:сам\s+Trelio\s+вернул\s+`TRELIO_RUNTIME_HOOK_REQUIRED`|`TRELIO_RUNTIME_HOOK_REQUIRED`\s+от Trelio)/u, filePath);
+        /(?:сам\s+(?:Fippo|Trelio)\s+вернул\s+`TRELIO_RUNTIME_HOOK_REQUIRED`|`TRELIO_RUNTIME_HOOK_REQUIRED`\s+от (?:Fippo|Trelio))/u, filePath);
       assert.match(instructions, /(?:текущего определения|подтверждённом\s+доверии|просмотр определения не подтверждён)/u, filePath);
       assert.match(instructions, /не повторяй/iu, filePath);
       assert.match(instructions, /владеющ[а-я]+\s+процесс/u, filePath);
@@ -6994,7 +6996,7 @@ test("workspace skill derives Agent Secret protection from company encryption", 
   assert.match(workspaceSkill, /Режим следует точному состоянию шифрования компании, а не выбору пользователя/u);
   assert.match(workspaceSkill, /plain: `storageMode=trelio`/u);
   assert.match(workspaceSkill, /encrypted: `storageMode=company_e2ee`/u);
-  assert.match(workspaceSkill, /Trelio хранит подписанный ciphertext\s+и не может его расшифровать/u);
+  assert.match(workspaceSkill, /(?:Fippo|Trelio) хранит подписанный ciphertext\s+и не может его расшифровать/u);
   assert.match(workspaceSkill, /У Agent Secret нет режима `local_device`/u);
   assert.match(workspaceSkill, /хочет credential только локально, не создавай\/настраивай Agent Secret/u);
   assert.match(workspaceSkill, /Не проси выбирать storage mode/u);
@@ -7035,12 +7037,12 @@ test("workspace setup keeps initial OAuth in one browser flow and retries the cu
     assert.match(workspaceSkill, /Наличие marketplace не доказывает установку плагина/u);
     assert.match(workspaceSkill, /codex plugin add trelio-agent-workspaces@trelio-plugins/u);
     assert.match(workspaceSkill, /сразу выполни\s+`codex mcp login trelio`/u);
-    assert.match(workspaceSkill, /Один браузерный flow включает вход в Trelio/u);
+    assert.match(workspaceSkill, /Один браузерный flow включает вход в (?:Fippo|Trelio)/u);
     assert.match(workspaceSkill, /написать «я вошёл» в чат/u);
   }
-  assert.match(workspaceSkill, /один раз повтори\s+исходное безопасное чтение Trelio в текущей задаче/u);
+  assert.match(workspaceSkill, /один раз повтори\s+исходное безопасное чтение (?:Fippo|Trelio) в текущей задаче/u);
   assert.match(workspaceSkill, /Переходи к новой задаче, только если повторная попытка в\s+текущей задаче подтвердила, что подключение в ней не загрузилось/u);
-  assert.match(workspaceSkill, /Сбой только `trelio-remote-skills`(?: в прежней схеме)? не означает сбой Trelio OAuth/u);
+  assert.match(workspaceSkill, /Сбой только `trelio-remote-skills`(?: в прежней схеме)? не означает сбой (?:Fippo|Trelio) OAuth/u);
 });
 
 test("workspace recovery installs missing Git through the native macOS or Windows flow", async () => {
@@ -7321,7 +7323,7 @@ test("workspace skill routes direct proposals independently of maintainer work a
   assert.match(mainSkill, /предложения комментария или ответа с Agent Run либо без него/u);
   assert.match(mainSkill, /Редактируемое предложение комментария или ответа/u);
   assert.match(mainSkill, workerHandlesFollowUpsAfterCompaction);
-  assert.match(proposalReference, /отдельная native-операция Trelio с Run или без него/u);
+  assert.match(proposalReference, /отдельная native-операция (?:Fippo|Trelio) с Run или без него/u);
   assert.match(proposalReference, /поздний запрос при разработке исходников, после compaction/u);
   assert.match(proposalReference, /Сохрани её как ожидаемый результат и выполни до финального\s+ответа/u);
   assert.match(proposalReference, /Прямая задача использует `companySlug`, `projectSlug`,\s+`taskNumber`/u);
@@ -7431,7 +7433,7 @@ test("workspace skill offers work start once and keeps completion status separat
   assert.match(taskRunReference, /незакрытые вопросы, блокирующие завершение/u);
   assert.match(taskRunReference, /task-status-proposals\.md#assess-completion-across-the-whole-task/u);
   assert.match(taskRunReference, /повторная оценка всей задачи, включая ранее\s+записанный `no_status_change`, до необязательных вопросов/u);
-  assert.doesNotMatch(taskRunReference, /Trelio moves the task|applies the outcome through the normal task-status service/u);
+  assert.doesNotMatch(taskRunReference, /(?:Fippo|Trelio) moves the task|applies the outcome through the normal task-status service/u);
 });
 
 test("workspace skill proposes checklist progress without applying inferred state", async () => {
@@ -7547,7 +7549,7 @@ test("hot-path skills use typed bridge actions exclusively", async () => {
   assert.match(catalogSkill, /без shell\/PATH/u);
   assert.match(workspaceSkill, /continue_trelio_workspace_action/u);
   assert.match(workspaceSkill, /а не shell-команду/u);
-  assert.match(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, /continue_trelio_workspace_action/u);
+  assert.match(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, /action\.server.*action\.tool/u);
   assert.match(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, /без shell/u);
   assert.doesNotMatch(catalogSkill, /If it is available in `PATH`/u);
   assert.doesNotMatch(workspaceSkill, /logical launcher/u);
@@ -7594,7 +7596,7 @@ test("workspace instructions keep a canonical safe Agent Secret reference and us
   assert.match(workspaceSkill, /не считай, что он наследует менеджер паролей системного Chrome/u);
   assert.match(workspaceSkill, /сессия уже авторизована, продолжай её без запроса\/\s+consume Agent Secret/u);
   assert.match(workspaceSkill, /пользователь прямо просит показать/u);
-  assert.match(workspaceSkill, /защищённому reveal точной карточки Trelio/u);
+  assert.match(workspaceSkill, /защищённому reveal точной карточки (?:Fippo|Trelio)/u);
   assert.match(workspaceSkill, /publicUrl/u);
   assert.match(workspaceSkill, /выбирает одно\/несколько полей/u);
   assert.match(workspaceSkill, /сам нажимает\s+копирование/u);
@@ -9878,8 +9880,8 @@ test("workspace worker gates external services but not native Trelio work", asyn
   assert.match(workerSkill, /точному `fallbackSkillId`/u);
   assert.match(workerSkill, /из её `fallbackWhen`/u);
   assert.match(workerSkill, /`ambiguousMutationFallback: forbidden` не разрешают fallback или автоповтор/u);
-  assert.match(workerSkill, /Native-чтения Trelio, discovery и управляющие операции Workspace этой проверки\s+каталога не требуют/u);
-  assert.match(workerSkill, /не используй каталог внешних навыков для native Trelio/u);
+  assert.match(workerSkill, /Native-чтения (?:Fippo|Trelio), discovery и управляющие операции Workspace этой проверки\s+каталога не требуют/u);
+  assert.match(workerSkill, /не используй каталог внешних навыков для native (?:Fippo|Trelio)/u);
   assert.match(catalogSkill, /основной рабочий маршрут/u);
   assert.match(workerSkill, /При `AGENT_SKILL_RELEASE_CHANGED` перечитай выбранный навык один раз/u);
   assert.match(workerSkill, /правило по инициативе агента/u);

@@ -118,8 +118,10 @@ const readLoaderDiagnostic = (stderr) => {
   // Разбирается только структурированный ABI stable loader, не текст ошибок
   // Node/ОС. Даже подходящий JSON проецируется полями allowlist, а не целиком.
   const line = stderr.trim().split(/\r?\n/u).at(-1);
-  const prefix = "Trelio host runtime loader failed: ";
-  if (!line?.startsWith(prefix)) return null;
+  // The installed updater keeps its original prefix. A new bootstrap can
+  // report the same diagnostic with the public name. Never parse bare stderr.
+  const prefix = /^(?:Trelio|Fippo) host runtime loader failed: /u.exec(line)?.[0];
+  if (!prefix) return null;
   try {
     const value = JSON.parse(line.slice(prefix.length));
     return value?.code === "TRELIO_HOST_RUNTIME_UPDATE_FAILED" ? projectLoaderDiagnostic(value) : null;

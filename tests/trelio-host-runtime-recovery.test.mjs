@@ -126,7 +126,7 @@ test("updater awaits stderr close after exit and never inherits private output",
     assert.deepEqual(options.stdio, ["ignore", "ignore", "pipe"]);
     queueMicrotask(() => {
       child.emit("exit", 1);
-      child.stderr.write('Trelio host runtime loader failed: {"code":"TRELIO_HOST_RUNTIME_UPDATE_FAILED","stage":"metadata_headers","reason":"network"}');
+      child.stderr.write('Fippo host runtime loader failed: {"code":"TRELIO_HOST_RUNTIME_UPDATE_FAILED","stage":"metadata_headers","reason":"network"}');
       child.emit("close", 1);
     });
     return child;
