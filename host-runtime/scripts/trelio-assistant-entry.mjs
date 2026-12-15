@@ -2719,8 +2719,12 @@ export const runProductionAssistantBackgroundRecovery=async({context=productionC
     await guard();await client.readHealth(signal);await guard();
     const supervisor=await host.readPluginSupervisor();
     if(supervisor?.generation!==prior.supervisor.generation) return {state:'changed'};
-    const plugin=await host.readPluginUpdate(),desktop=await host.readCodexUpdate();
     const common=await import('./trelio-workspace.mjs');
+    // Migration deliberately disables the plugin and leaves its journal in
+    // place. As in setup and servicing, the loaded shell selects the owner of
+    // this registration. Desktop servicing remains common to both profiles.
+    const standalone=common.isCodexAssistantStandaloneShell(environment);
+    const plugin=standalone?null:await host.readPluginUpdate(),desktop=await host.readCodexUpdate();
     const nativeOptions={environment,signal,guard,readIdentity:()=>host.readIdentity(),
       verifyContact:async()=>{await guard();await client.heartbeat(signal);await guard();}};
     // Keep one executable/environment selection for this invocation, never a
@@ -2794,7 +2798,13 @@ export const runProductionAssistantBackgroundRecovery=async({context=productionC
       await bootstrapGuard();return {state:'bootstrap_restored'};
     }
     let loader,treeSha256,pluginVersion,previousRoot=null;
-    if(plugin){
+    if(standalone){
+      // The standalone installer names the shell by its content digest.
+      // Use that digest for recovery accounting only. The native inspector
+      // still matches the exact loaded command before any start.
+      loader=await resolveHostRuntimeLoader({environment});
+      treeSha256=path.basename(environment.TRELIO_PLUGIN_ROOT);
+    }else if(plugin){
       const inventory=await installed();
       if(inventory.state!=='installed'||inventory.version!==plugin.targetVersion||inventory.treeSha256!==plugin.targetTreeSha256)
         fail('ASSISTANT_PLUGIN_UPDATE_FAILED');

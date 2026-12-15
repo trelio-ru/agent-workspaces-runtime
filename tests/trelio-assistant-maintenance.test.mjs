@@ -266,6 +266,38 @@ test('late pass/identity/registration guards and failed durable intent prevent a
   }
 });
 
+test('standalone recovery inspects its registered loader without the retired plugin or marketplace',async t=>{
+  const {codexAssistantStandaloneShellsDirectory}=await import('../host-runtime/scripts/trelio-workspace.mjs');
+  const home=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'assistant-direct-recovery-')));
+  t.after(()=>fs.rm(home,{recursive:true,force:true}));
+  t.mock.method(os,'homedir',()=>home);
+  const environment={LOCALAPPDATA:home,CODEX_HOME:home};
+  environment.TRELIO_PLUGIN_ROOT=path.join(codexAssistantStandaloneShellsDirectory(environment),'a'.repeat(64));
+  const loader=path.join(environment.TRELIO_PLUGIN_ROOT,'scripts','trelio-host-runtime-loader.mjs');
+  await fs.mkdir(path.dirname(loader),{recursive:true});await fs.writeFile(loader,'// inert standalone loader');
+  const identity={origin:'https://trelio.ru',assistantId:randomUUID(),deviceId:randomUUID()};
+  const supervisor={generation:randomUUID()};
+  let reads=0,inspections=0,desktop={phase:'ready'};
+  const host={readPluginSupervisor:async()=>supervisor,withSetupLock:fn=>fn(),
+    readIdentity:async()=>identity,readActivation:async()=>null,readActivePass:async()=>null,
+    readPluginUpdate:async()=>{reads++;return {stage:'ready',targetVersion:'0.1.14',targetTreeSha256:'c'.repeat(64)};},
+    readCodexUpdate:async()=>desktop};
+  const options={environment,platform:'win32',versions:()=>versions,
+    context:fn=>fn({identity,readHealth:async()=>({code:'ready'})},host),
+    createHost:async()=>({identity,coordinator:{maintainPluginAtIdleBoundary:fn=>fn(async()=>{})},close:async()=>{}}),
+    readInventory:async()=>({state:'disabled'}),
+    createRecovery:settings=>({inspect:async()=>{
+      assert.equal(await settings.resolveLoader(),loader);inspections++;
+      return {schemaVersion:1,state:'running',definitionSha256:'f'.repeat(64),lastRunAt:null,lastResult:null};
+    },start:async()=>assert.fail('never restart the running supervisor')}),
+  };
+  assert.equal((await runProductionAssistantBackgroundRecovery(options)).state,'running');
+  // A real Desktop operation still owns the GUI even on a standalone host.
+  desktop={phase:'starting'};
+  assert.equal((await runProductionAssistantBackgroundRecovery(options)).state,'maintenance_pending');
+  assert.equal(reads,0);assert.equal(inspections,1);
+});
+
 for(const previousRegistered of [false,true])test(`idle production recovery composes exact verified code and the SAME locks (previous registration=${previousRegistered})`,async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-recovery-composition-'));
   t.after(()=>fs.rm(directory,{recursive:true,force:true}));

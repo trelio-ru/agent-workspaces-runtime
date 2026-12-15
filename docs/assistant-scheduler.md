@@ -2588,7 +2588,11 @@ grants an automatic first start. Use the SAME coordinator idle lease, setup
 mutex, exact native registration/SID/settings validator and Windows IgnoreNew.
 A changed/disabled/missing task, normal exit, explicit Windows stop, unknown
 scheduler result, active pass or unresolved installer/GUI journal refuses or
-defers. The fresh verified native target must match its protected installation
+defers. A direct MCP worker inspects the exact loader from its own standalone
+shell, using the installer directory digest for recovery accounting. It never
+consults an obsolete plugin journal or requires the disabled plugin. Desktop
+servicing and the native registered command still apply. In the plugin profile
+the fresh verified native target must match its protected installation
 receipt even when an older facade still owns another loaded shell. No cache
 scan, task retarget/install, Desktop restart, hook approval or new scheduler is
 introduced by this recovery path.
