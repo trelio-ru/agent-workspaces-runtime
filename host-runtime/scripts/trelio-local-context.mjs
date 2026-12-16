@@ -11975,7 +11975,9 @@ export const handleTrelioWorkspaceActionOperation = async (origin, rawInput, opt
   return executeTrelioWorkspaceActionOperation(origin, rawInput, options);
 };
 
-const executeTrelioWorkspaceActionOperation = async (
+// Одноразовый cloud-процесс ждёт настоящий receipt. У него нет MCP-хоста,
+// который мог бы обслужить последующий poll по in-memory finishOperationId.
+export const executeTrelioWorkspaceActionOperation = async (
   origin,
   rawInput,
   {
@@ -12382,7 +12384,7 @@ const executeTrelioWorkspaceActionOperation = async (
     if (invocation.operation === "secret_browser_fill") rememberDiagnosticDetail(actionError, parseBrowserFailureEvidence(error?.stderr));
     throw actionError;
   } finally {
-    heartbeatManager?.endAction(activeHeartbeatEntry);
+    if (heartbeatManager) heartbeatManager.endAction(activeHeartbeatEntry);
   }
 };
 

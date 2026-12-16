@@ -55,6 +55,17 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
     throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED");
   }
 
+  if (mode === "bridge" && argumentsAfterMode[0] === "cloud") {
+    // Выбираем каталог до загрузки bridge. UUID из list_companies служит
+    // адресом профиля, полномочия даёт только подтверждённая сервером пара.
+    const [, grantId, option, origin] = argumentsAfterMode;
+    const loopback = argumentsAfterMode.length === 4 && option === "--origin"
+      && /^http:\/\/127\.0\.0\.1:\d+$/u.test(origin);
+    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u.test(grantId)
+      || (argumentsAfterMode.length !== 2 && !loopback)) throw new Error("FIPPO_CLOUD_GRANT_INVALID");
+    return { mode, profile: "cloud", entrypointPath: path.join(SCRIPT_DIRECTORY, MODE_ENTRYPOINTS.bridge), arguments: argumentsAfterMode };
+  }
+
   // Keep the stable three-mode shell ABI. The dedicated plugin selects an
   // explicit bridge subprofile; neither an unknown assistant command nor a
   // missing capability may fall through to human bridge/MCP authentication.
@@ -134,6 +145,7 @@ export const runHostRuntime = async ({
     throw new Error("TRELIO_HOST_RUNTIME_BRIDGE_CWD must be an absolute local directory.");
   }
   const childEnvironment = { ...environment };
+  if (invocation.profile === "cloud") childEnvironment.TRELIO_WORKSPACE_CLIENT_PROFILE = "cloud-" + invocation.arguments[1];
   delete childEnvironment.TRELIO_HOST_RUNTIME_BRIDGE_CWD;
   if (invocation.profile === "generic") {
     // Both halves of this connection must see the same local namespace.
@@ -187,6 +199,9 @@ if (isDirectModuleInvocation(import.meta.url)) {
     const invocation = resolveHostRuntimeInvocation(process.argv.slice(2));
     assertHostRuntimeNamespace(invocation, process.env);
     requireTrelioComponentVersions(process.env);
+    // Сборщик кэша запускается до основного процесса и наследует профиль.
+    // На облачной машине у него должен быть тот же каталог, что и у bridge.
+    if (invocation.profile === "cloud") process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = "cloud-" + invocation.arguments[1];
     if (invocation.profile !== "assistant") startMirrorCacheMaintenance();
     return runHostRuntime();
   })

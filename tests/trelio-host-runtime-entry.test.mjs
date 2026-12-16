@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import fs from "node:fs/promises";
@@ -39,6 +40,65 @@ import {
   resolveHostRuntimeInvocation,
   runHostRuntime,
 } from "../host-runtime/scripts/trelio-host-runtime-entry.mjs";
+
+test("cloud bridge uses a separate public grant profile before loading credentials", async () => {
+  const grant = "41123070-88aa-40e0-af11-d0553db33d43";
+  const environment = { TRELIO_WORKSPACE_CLIENT_PROFILE: "generic", TRELIO_PLUGIN_VERSION: "3.3.4", TRELIO_HOST_RUNTIME_VERSION: "3.3.4" };
+  const spawnProcess = (_command, args, { env }) => {
+    assert.equal(env.TRELIO_WORKSPACE_CLIENT_PROFILE, "cloud-" + grant);
+    assert.deepEqual(args.slice(1), ["cloud", grant]);
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit("exit", 0));
+    return child;
+  };
+  await runHostRuntime({ rawArguments: ["bridge", "cloud", grant], environment, spawnProcess });
+  assert.equal(environment.TRELIO_WORKSPACE_CLIENT_PROFILE, "generic");
+  for (const args of [[], ["../generic"], [grant, "--origin", "https://other.example"]]) {
+    await assert.rejects(runHostRuntime({ rawArguments: ["bridge", "cloud", ...args], environment,
+      spawnProcess: () => assert.fail("unexpected spawn") }), /FIPPO_CLOUD_GRANT_INVALID/u);
+  }
+});
+
+test("cloud bridge reveals only the public pairing and rejects a different source grant", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "fippo-cloud-"));
+  t.after(() => fs.rm(home, { force: true, recursive: true }));
+  const grant = "41123070-88aa-40e0-af11-d0553db33d43";
+  const pairingId = "89515d7b-03f2-475a-9722-150d16033690";
+  const requests = [];
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    request.resume();
+    response.setHeader("Content-Type", "application/json");
+    if (request.url.endsWith("/bridge-pairings")) {
+      response.end(JSON.stringify({ pairingId, deviceName: "Fippo Cloud", expiresAt: new Date(Date.now() + 60_000) }));
+    } else if (request.url.endsWith("/exchange")) {
+      response.end(JSON.stringify({ accessToken: "twb_fixture" }));
+    } else {
+      // A valid transport for a different connector must stop before any
+      // company routing or registration, even without cached platform rules.
+      response.end(JSON.stringify({ supported: true, cloudGrantId: pairingId }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const entry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
+  const run = () => new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [entry, "bridge", "cloud", grant,
+      "--origin", "http://127.0.0.1:" + server.address().port], {
+      cwd: home, env: { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot, TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1",
+        TRELIO_PLUGIN_VERSION: "3.3.4", TRELIO_HOST_RUNTIME_VERSION: "3.3.4" },
+    }, (error, stdout, stderr) => {
+      try { resolve({ exit: error?.code ?? 0, result: JSON.parse(stdout), stderr }); }
+      catch (parseError) { reject(parseError); }
+    });
+    child.stdin.on("error", reject).end(JSON.stringify({ schemaVersion: 1, operation: "setup", parameters: { companySlug: "demo" } }));
+  });
+  assert.deepEqual(await run(), { exit: 0, result: { status: "pairing_required", pairingId, deviceName: "Fippo Cloud" }, stderr: "" });
+  assert.deepEqual(await run(), { exit: 1, result: { status: "error", code: "FIPPO_CLOUD_GRANT_MISMATCH" }, stderr: "" });
+  assert.deepEqual(requests, ["/api/agent-workspaces/bridge-pairings",
+    "/api/agent-workspaces/bridge-pairings/" + pairingId + "/exchange", "/api/agent-workspaces/bridge-compatibility"]);
+});
 
 test("host runtime keeps one stable three-mode entrypoint", () => {
   const bridge = resolveHostRuntimeInvocation(["bridge", "doctor", "--json"]);

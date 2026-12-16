@@ -404,10 +404,12 @@ const USE_MACOS_KEYCHAIN = process.platform === "darwin"
 export const workspaceBridgeClientProfile = (environment = process.env) => {
   const value = environment.TRELIO_WORKSPACE_CLIENT_PROFILE;
   if (value === undefined) return null;
-  if (!NATIVE_SKILL_ACCOUNT_PROFILES.includes(value)) throw new Error("TRELIO_WORKSPACE_CLIENT_PROFILE_INVALID");
+  if (!NATIVE_SKILL_ACCOUNT_PROFILES.includes(value)
+    && !/^cloud-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/u.test(value)) throw new Error("TRELIO_WORKSPACE_CLIENT_PROFILE_INVALID");
   return value;
 };
 const WORKSPACE_CLIENT_PROFILE = workspaceBridgeClientProfile();
+const CLOUD_GRANT_ID = WORKSPACE_CLIENT_PROFILE?.startsWith("cloud-") ? WORKSPACE_CLIENT_PROFILE.slice(6) : null;
 export const workspaceBridgeClientEnvironment = () => WORKSPACE_CLIENT_PROFILE
   ? { TRELIO_WORKSPACE_CLIENT_PROFILE: WORKSPACE_CLIENT_PROFILE } : {};
 export const workspaceBridgeCredentialAccount = (origin, environment) => {
@@ -684,10 +686,12 @@ const CODEX_RETAINED_PLUGIN_MAX_BYTES = 32 * 1024 * 1024;
 // каталоге. Он остаётся compatibility-root для уже материализованных данных и
 // для ручного запуска bridge вне управляемой Trelio-папки; новые Workspace из
 // привязанной папки получают локальный `workspaces/` рядом с её AGENTS.md.
-const LEGACY_DEFAULT_WORKSPACES_DIRECTORY = path.join(os.homedir(), "Trelio Workspaces");
+// Два коннектора на одном облачном компьютере не должны подхватить
+// один checkout, ключ устройства или объект из чужого кэша.
+const LEGACY_DEFAULT_WORKSPACES_DIRECTORY = CLOUD_GRANT_ID ? path.join(CONFIG_DIRECTORY, "workspaces") : path.join(os.homedir(), "Trelio Workspaces");
 export const WORKING_FOLDER_WORKSPACES_DIRECTORY_NAME = "workspaces";
 const WORKING_FOLDER_INSTRUCTIONS_MAX_BYTES = 256 * 1024;
-const CACHE_ROOT_DIRECTORY = process.platform === "win32"
+const CACHE_ROOT_DIRECTORY = CLOUD_GRANT_ID ? path.join(CONFIG_DIRECTORY, "cache") : process.platform === "win32"
   ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Trelio", "workspace-bridge", "cache")
   : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "trelio", "workspace-bridge");
 const OBJECT_CACHE_DIRECTORY = path.join(CACHE_ROOT_DIRECTORY, "objects");
@@ -6170,7 +6174,7 @@ const syncDesktopComputer = async (origin, token, metadata, signal) => {
 };
 
 const buildBridgeDeviceIdentity = async (signal) => ({
-  deviceName: await readDesktopComputerName({ signal }),
+  deviceName: CLOUD_GRANT_ID ? "Fippo Cloud" : await readDesktopComputerName({ signal }),
   platform: `${process.platform}/${process.arch}`.slice(0, 64),
 });
 
@@ -7697,7 +7701,7 @@ const registerCompanyEncryptionDevice = async ({
       body: JSON.stringify({
         companySlug: runtime.company.slug,
         suite: device.suite,
-        name: sliceUtf16CodePoints(`Agent Workspaces – ${os.hostname()}`, 0, 255),
+        name: CLOUD_GRANT_ID ? "Fippo Cloud" : sliceUtf16CodePoints(`Agent Workspaces – ${os.hostname()}`, 0, 255),
         platform: `${process.platform}/${process.arch}`.slice(0, 64),
         publicEncryptionJwk: device.publicEncryptionJwk,
         publicSigningJwk: device.publicSigningJwk,
@@ -7769,6 +7773,10 @@ export const waitForCompanyDeviceSelfEnrollment = async ({
     throw new Error("Fippo вернул некорректную ссылку подключения устройства.");
   }
   signal?.throwIfAborted();
+  // Личный ключ остаётся на доверенном устройстве пользователя. Ссылка
+  // содержит только публичный идентификатор и отпечаток. Повторный setup
+  // использует сохранённую пару и заново проверяет envelope и текущую эпоху.
+  if (CLOUD_GRANT_ID) throw new CloudDeviceApprovalRequired(new URL(path, origin).href, runtime.device.fingerprint);
   const deadline = Date.now() + timeoutMs;
   const timeoutError = new Error("Подключение не подтверждено в Fippo. Подтвердите его в браузере и повторите настройку.");
   const controller = new AbortController();
@@ -7874,6 +7882,9 @@ export const ensureCompanyEncryptionContext = async ({
     // existing identity-unlock page. The bridge seals its separate device using
     // random local material and the same owner-only remembered-device store.
     // An older backend retains its previous protected local-form protocol.
+    if (CLOUD_GRANT_ID && initialRuntime.selfEnrollmentSupported !== true) {
+      throw new Error("FIPPO_CLOUD_DEVICE_ENROLLMENT_UNAVAILABLE");
+    }
     let encryptionSecret = initialRuntime.selfEnrollmentSupported === true
       ? crypto.randomBytes(32).toString("base64url")
       : await collectEncryptionKey({ companyName: initialRuntime.company.name });
@@ -14209,6 +14220,12 @@ export const ensureBridgeCompatibility = async (
       throw new BridgePluginUpgradeRequiredError(compatibility);
     }
 
+    // Связь с OAuth проверяется по живой bridge-сессии, включая дочерние
+    // процессы. Скопированный UUID сам по себе не открывает доступ.
+    if (CLOUD_GRANT_ID && compatibility.cloudGrantId !== CLOUD_GRANT_ID) {
+      throw new Error("FIPPO_CLOUD_GRANT_MISMATCH");
+    }
+
     const activeAgentRules = await applyAgentRulesHandshake(
       origin,
       compatibility.agentRules,
@@ -14216,7 +14233,7 @@ export const ensureBridgeCompatibility = async (
     );
 
     if (compatibility.agentRules.status === "current") {
-      await syncDesktopComputer(origin, token, compatibility.desktopComputer, signal);
+      if (!CLOUD_GRANT_ID) await syncDesktopComputer(origin, token, compatibility.desktopComputer, signal);
       return {
         ...compatibility,
         agentRules: activeAgentRules,
@@ -23866,11 +23883,94 @@ export const recoverBridgePluginUpgrade = async (
   }
 };
 
+class CloudDeviceApprovalRequired extends Error {
+  constructor(url, fingerprint) {
+    super("FIPPO_CLOUD_DEVICE_APPROVAL_REQUIRED");
+    this.url = url;
+    this.fingerprint = fingerprint;
+  }
+}
+
+// Только операции файлов и Run. Серверные аргументы остаются типизированными
+// на всём пути до штатного bridge. В частности, здесь нет shell-команд,
+// передачи секретов или привязки папки пользователя к настольному клиенту.
+const cloudWorkspaceOperations = new Set([
+  "open", "inspect", "status", "heartbeat", "checkpoint", "pause", "finish", "merge",
+  "context_sync", "context_attach", "context_fetch", "workspace_fetch", "workspace_fetch_all", "download_file",
+]);
+const runCloudAction = async (origin, grantId) => {
+  if (!CLOUD_GRANT_ID || CLOUD_GRANT_ID !== grantId) throw new Error("FIPPO_CLOUD_GRANT_INVALID");
+  const emit = result => process.stdout.write(JSON.stringify(result) + "\n");
+  try {
+    // Проверяем сессию до чтения stdin. Только на этом этапе допустимо
+    // восстановление пары без риска повторно отправить уже принятый finish.
+    const silent = { onStatus: () => undefined };
+    const token = await requireToken(origin, silent);
+    try {
+      await ensureBridgeCompatibility(origin, token);
+    } catch (error) {
+      if (error instanceof BridgePluginUpgradeRequiredError) throw error;
+      await ensureBridgeCompatibility(origin, await recoverRejectedBridgeSession(origin, token, error, silent));
+    }
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      if (bytes > MAX_INLINE_TEXT_BYTES) throw new Error("FIPPO_CLOUD_INPUT_TOO_LARGE");
+      chunks.push(chunk);
+    }
+    let input;
+    try { input = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+    catch { throw new Error("FIPPO_CLOUD_INPUT_INVALID"); }
+    if (input?.schemaVersion !== 1) throw new Error("FIPPO_CLOUD_INPUT_INVALID");
+    if (input.operation === "setup") {
+      await requireGitRuntime();
+      await setupCompanyEncryption(origin, { company: input.parameters?.companySlug, json: true });
+      return;
+    }
+    if (input.route) {
+      // Зашифрованные чтения и действия идут тем же путём, который проверяет
+      // выбор провайдера и локально обрабатывает защищённое содержимое.
+      const { handleToolCall } = await import("./trelio-remote-mcp.mjs");
+      const result = await handleToolCall(origin, "continue_trelio_local_action", input);
+      emit({ isError: result.isError === true, result: result.structuredContent ?? result.content });
+      return;
+    }
+    if (!cloudWorkspaceOperations.has(input.operation)) throw new Error("FIPPO_CLOUD_OPERATION_UNSUPPORTED");
+    const { executeTrelioWorkspaceActionOperation } = await import("./trelio-local-context.mjs");
+    emit(await executeTrelioWorkspaceActionOperation(origin, input, { runHeartbeatManager: false }));
+  } catch (error) {
+    if (error instanceof BridgePairingRequiredError) {
+      const { pairingId, deviceName } = error.pairing;
+      emit({ status: "pairing_required", pairingId, deviceName });
+    } else if (error instanceof CloudDeviceApprovalRequired) {
+      emit({ status: "approval_required", url: error.url, fingerprint: error.fingerprint });
+    } else if (error instanceof BridgePluginUpgradeRequiredError) {
+      throw error;
+    } else {
+      // Не проецируем stderr дочернего процесса, приватный verifier или
+      // произвольное тело HTTP-ошибки в диалог с моделью.
+      const code = error?.payload?.reasonCode ?? error?.code ?? error?.message;
+      // При истечении аренды сохраняем точные координаты прежнего Run.
+      // Весь объект details может содержать локальные пути и логи.
+      const recovery = error?.details;
+      emit({
+        status: "error",
+        code: /^[A-Z][A-Z_0-9]+$/u.test(code) ? code : "FIPPO_CLOUD_ACTION_FAILED",
+        ...(UUID_PATTERN.test(recovery?.runId) && UUID_PATTERN.test(recovery?.workspaceId)
+          ? { runIdentity: { workspaceId: recovery.workspaceId, runId: recovery.runId } } : {}),
+      });
+      process.exitCode = 1;
+    }
+  }
+};
+
 export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), { assistantGuidePart, retainedAssistantFinish, retainedAssistantHandoff,
   retainedTaskHandoff, portableFinish, localDraftRecovery, assistantMaterializationSignal, assertAssistantMaterializationCurrent } = {}) => {
   const { command, options, positional } = parseArguments(rawArguments);
   const origin = normalizeOrigin(options.origin || DEFAULT_ORIGIN);
 
+  if (command === "cloud") return runCloudAction(origin, positional[0]);
   if (command === "assistant-plugin" && rawArguments.length === 2) {
     process.stdout.write(JSON.stringify(await setupAssistantPlugin(rawArguments[1])) + "\n");
   } else if (command === "codex" || command === "claude") {
