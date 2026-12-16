@@ -4836,7 +4836,15 @@ test("canonical independent actions protect content without opening any company 
     scopePrivateEncryptionKey: { privateKey: device.privateKeys.encryptionPrivateKey,
       privateJwk: device.privateBundle.encryptionPrivateJwk } };
   const projectSlug = `e-${mirror.projects[0].id}`, companySlug = "acme";
+  const target = { companySlug, projectSlug, taskNumber: 24 };
+  const checkpoint = { ...target, controlDate: "2030-01-10", visibility: "shared",
+    note: "PRIVATE_ACTION_CHECK", clientRequestId: "checkpoint" };
   const cases = [
+    ["get_task_review_context", { runId: actionRunId, proposalKinds: ["comment", "control"] }],
+    ["get_task_review_context", { ...target, completionPlan: true }],
+    ["create_task_control", checkpoint],
+    ["update_task_control", { ...checkpoint, controlId: actionWorkspaceId, expectedControlDate: "2030-01-09",
+      expectedControlAt: null, controlTime: "15:30", clientRequestId: "move-checkpoint" }],
     ["update_contact", { companySlug, projectSlug, contactId: actionWorkspaceId, expectedRevision: 7,
       descriptionText: "PRIVATE_ACTION_CONTACT", channels: [{ kind: "email", value: "PRIVATE_ACTION_EMAIL" }] }],
     ["record_meeting_result", { meetingId: actionWorkspaceId, basedOnSourceIds: [actionRunId],
@@ -4861,6 +4869,14 @@ test("canonical independent actions protect content without opening any company 
       companyEncryption, mirror: prepared.mirror });
     assert.deepEqual(input, before);
     assert.doesNotMatch(JSON.stringify({ value: sealed.value, payloads: sealed.payloads }), /PRIVATE_ACTION_/u);
+    // The server alone resolves the task and checks the version. The local
+    // note must still be sealed, even on the minimal preparation path.
+    if (nativeTool === "get_task_review_context") assert.deepEqual(sealed.value, input);
+    if (nativeTool === "create_task_control" || nativeTool === "update_task_control") {
+      assert.match(sealed.value.note, /^~e1:/u);
+      assert.deepEqual(Object.values(sealed.expectedPayloadValues), [{ note: checkpoint.note }]);
+      assert.deepEqual({ ...sealed.value, note: checkpoint.note }, input);
+    }
     // Local preparation does not replace independent native CAS/confirmation.
     for (const key of ["contactId", "meetingId", "workspaceId", "taskId", "targetTaskId", "setId",
       "expectedRevision", "expectedResultRevision", "expectedUpdatedAt", "clientRequestId"])
@@ -4868,6 +4884,9 @@ test("canonical independent actions protect content without opening any company 
   }
   const nativeRefusal = new Error("synthetic unavailable mirror");
   for (const [nativeTool, input] of [
+    ["get_task_review_context", { ...target, projectSlug: "historical-project" }],
+    ["create_task_control", { ...checkpoint, projectSlug: "historical-project" }],
+    ["update_task_control", { ...checkpoint, controlId: actionWorkspaceId, projectSlug: "historical-project" }],
     ["update_contact", { projectSlug: "historical-project" }],
     ["update_knowledge_base_page", { pageSlug: "historical-page" }],
     ["update_registry_definition", { registrySlug: "historical-registry" }],

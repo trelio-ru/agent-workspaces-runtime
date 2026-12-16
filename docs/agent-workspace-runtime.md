@@ -3985,11 +3985,17 @@ clientRequestId, typed date/number values и оригинальные operations
 Закрытый reviewed allowlist `MIRROR_INDEPENDENT_LOCAL_ACTIONS` разрешает не
 загружать зеркало для операций с контактами/их обсуждением, встречами/источниками/
 итогами/планами/доступом, named Workspace metadata/связями/переносами, task relations,
+`get_task_review_context` по Run или точному адресу задачи, `create_task_control` и `update_task_control`,
 registry definitions/links, страницами БЗ/вложениями, regular-work sets/checks и
 procedure plan/apply/publication. Их protector не использует cached row locators,
 field types, deletion tombstone или reconstructed task document. Свежие provider,
 proof, schema/scopes, объектные ACL, CAS и независимое human approval остаются в
 прежнем native dispatch. Подготовка не даёт новых прав и не повторяет POST.
+
+Для контроля локальный обработчик шифрует заметку штатным способом.
+Ключ идемпотентности, дата, время, видимость и условия обновления передаются без
+изменений. Сервер возвращает `followUp` после записи или подтверждённого повтора.
+При потере ответа результат по-прежнему требует сверки.
 
 `projectSlug`, `sourceProjectSlug`, `targetProjectSlug`, `registrySlug`, `pageSlug`
 включая вложенные планы/пункты допускают этот путь только с canonical `e-UUID`

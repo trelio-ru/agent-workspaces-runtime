@@ -10350,6 +10350,12 @@ const MIRROR_INDEPENDENT_LOCAL_ACTIONS = new Set([
   "create_workspace", "update_workspace", "link_workspace_project", "unlink_workspace_project",
   "link_workspace_task", "unlink_workspace_task", "plan_workspace_transfer", "apply_workspace_transfer",
   "create_task_relation", "delete_task_relation",
+  // Review reads the live task by Run or canonical locator. Control writes
+  // seal only the supplied note and carry the caller's CAS/idempotency fields.
+  // Waiting for company discovery here can exhaust the call deadline before
+  // native dispatch and lose the scheduling continuation. Historical project
+  // aliases still take the shared discovery path below.
+  "get_task_review_context", "create_task_control", "update_task_control",
   "create_registry", "update_registry_definition", "set_registry_workspaces", "set_registry_tasks",
   "create_knowledge_base_page", "update_knowledge_base_page", "archive_knowledge_base_page", "upload_knowledge_base_attachment",
   "create_or_update_regular_work", "complete_regular_check", "create_regular_check_comment",

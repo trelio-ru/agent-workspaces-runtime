@@ -1629,7 +1629,8 @@ publication tooling также остаются вне этого публичн
   final generation, включая пустую страницу. [Domain inventories/exact reads](docs/agent-workspace-runtime.md#списки-и-точечные-чтения-структурированного-контекста)
   не открывают чужие домены/Workspace-файлы; legacy negotiation, scope ACL,
   bounded retry и native preview/matching сохраняются.
-  Reviewed canonical actions и single/bundle proposal targets не требуют mirror;
+  Reviewed canonical actions (включая review задачи и создание/перенос контроля)
+  и single/bundle proposal targets не требуют mirror;
   historical/nested aliases, domain evidence и unknown methods сохраняют discovery.
   Completed Workspace prefixes share that SAME encrypted scratchpad/quota and
   exact origin/company/scope/epoch/device/head binding. Persist only after every
