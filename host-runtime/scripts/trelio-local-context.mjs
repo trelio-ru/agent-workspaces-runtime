@@ -1,4 +1,3 @@
-import { processDiagnosticEvidence } from "./trelio-process-diagnostics.mjs";
 import { readUtf16TextChunk, sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
 import { MCP_UNFILED_CONTEXT_RESPONSE_TOOLS } from "./trelio-unfiled-response-policy.mjs";
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
@@ -16,7 +15,7 @@ import { buildLocalTaskReadToolResult, buildMcpTaskBatchContinuation, buildMcpWo
 import { parseHostRuntimeRecoveryError } from "./trelio-host-runtime-recovery.mjs";
 import diagnosticContract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
 import { rememberDiagnosticDetail, readDiagnosticDetail, diagnosticValueType, parseBrowserFailureEvidence } from "./trelio-diagnostic-observation.mjs";
-import { isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError, skillOutputFailureCode,
+import { failedSkillFrame, SKILL_REFUSAL_MAX_BYTES, processDiagnosticEvidence, isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError, skillOutputFailureCode,
   TELEGRAM_EXACT_READ_MESSAGE } from "./trelio-process-diagnostics.mjs";
 import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnosticCode } from "./trelio-bridge-http-diagnostics.mjs";
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
@@ -11817,6 +11816,56 @@ const truncateWorkspaceActionOutput = (value) => {
     : `${sliceUtf16CodePoints(output, 0, 64 * 1024)}\n[output truncated]`;
 };
 
+// The public providers below use complete JSON refusals. Check the exact
+// vocabulary first. A prefix only narrows that list to the invoked provider,
+// never admits a new code. Host observation markers cannot be supplied by
+// the provider. No provider identity or text leaves this function.
+const searchProviders = new Set(["bing-search", "consultant-plus", "deepseek-search", "duckduckgo-search",
+  "gigachat", "perplexity-search", "yandex-search"]);
+const providerFamilies = new Map([
+  ["google-editors-web", "EDITORS_"], ["yandex-editors-web", "YAE_"], ["google-calendar-web", "CALENDAR_"],
+  ["email-imap-smtp", "EMAIL_"], ["max-web", "MAX_"], ["audio-transcription", "AUDIO_"],
+]);
+const reviewedSkillCode = (skillId, code) => {
+  if (!diagnosticContract.detailEvidence.skillReasons.includes(code)) return false;
+  if (code === "VISUAL_PROFILE_TOO_LARGE") return true;
+  if (code.startsWith("TELEGRAM_")) {
+    const web = code.startsWith("TELEGRAM_ASSIST_") || ["TELEGRAM_INVALID_IDENTITY", "TELEGRAM_WEB_SESSION_UNVERIFIED"].includes(code);
+    return skillId === (web ? "telegram-web" : "telegram-mtproto");
+  }
+  const family = searchProviders.has(skillId) ? "MANAGED_SEARCH_" : providerFamilies.get(skillId);
+  return family !== undefined && code.startsWith(family);
+};
+
+// Called only after parsing the bridge's final process frame. The remaining
+// stderr must itself be one complete refusal, just like stdout. Do not scan
+// logs for a JSON substring or join pipes. Two failures are ambiguous.
+const refusalReason = (error, invocation) => {
+  if (error.code !== 1 || error.killed || error.signal) return "REFUSAL_INCOMPLETE";
+  if (invocation.operation !== "skill_run") return "REFUSAL_PROTECTED";
+  const { skillId, arguments: args } = invocation.parameters;
+  if (isTelegramExactRead(skillId, args)) return "REFUSAL_PROTECTED";
+  const last = error.stderr.trimEnd().lastIndexOf("\n");
+  const stderr = last < 0 ? "" : error.stderr.slice(0, last);
+  const pipes = [error.stdout, stderr].filter(pipe => typeof pipe === "string" && pipe.trim());
+  if (!pipes.length) return "REFUSAL_EMPTY";
+  if (pipes.some(pipe => Buffer.byteLength(pipe) > SKILL_REFUSAL_MAX_BYTES)) return "REFUSAL_OVERSIZED";
+  const frames = pipes.map(failedSkillFrame).filter(Boolean);
+  if (!frames.length) return "REFUSAL_INVALID_FRAME";
+  if (frames.length > 1) return "REFUSAL_AMBIGUOUS";
+  const { code } = frames[0];
+  if (typeof code !== "string" || !code) return "REFUSAL_CODE_MISSING";
+  return reviewedSkillCode(skillId, code) ? code : "REFUSAL_CODE_UNREVIEWED";
+};
+
+export const workspaceProcessEvidence = (details, error, invocation) => {
+  const evidence = processDiagnosticEvidence(details);
+  // Prefer the trusted exit decoder (in particular protected Telegram). The
+  // fallback is telemetry only. It never authorizes recovery or a replay.
+  if (evidence.reason !== "unknown" || !details.failureCode.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")) return evidence;
+  return { kind: "skill", stage: "skill_run", reason: refusalReason(error, invocation) };
+};
+
 const workspaceActionProcessDiagnostic = (error, operation) => parseProcessDiagnostic(error?.stderr, {
   // The bridge's final error handler exits with 1. A killed process, a
   // cancelled call or a maxBuffer error cannot certify a complete long pipe.
@@ -12698,7 +12747,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     actionError.diagnosticCode = profileMessage
       ? processDiagnostic?.failureCode ?? "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED" : failureCode;
     if (httpDiagnostic?.diagnosticEvidence) rememberDiagnosticDetail(actionError, httpDiagnostic.diagnosticEvidence);
-    if (processDiagnostic) rememberDiagnosticDetail(actionError, processDiagnosticEvidence(processDiagnostic));
+    if (processDiagnostic) rememberDiagnosticDetail(actionError, workspaceProcessEvidence(processDiagnostic, error, invocation));
     if (invocation.operation === "secret_browser_fill") rememberDiagnosticDetail(actionError, parseBrowserFailureEvidence(error?.stderr));
     throw actionError;
   } finally {

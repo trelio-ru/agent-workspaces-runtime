@@ -1856,9 +1856,10 @@ test("native Codex calls record one outcome through the real reporter, including
   const untrustedMeta = { ...textOnly, _meta: { "trelio/diagnosticCode": "PRIVATE_UNREVIEWED_CODE" } };
   const invalidRoute = { ...local, structuredContent: { ...local.structuredContent,
     providerSelection: { ...local.structuredContent.providerSelection, nativeTool: "another_tool" } } };
-  const names = ["get_task", "search", "get_task_review_context", "get_task_instruction_page", "get_agent_instructions", "get_agent_skill"];
+  const names = ["get_task", "search", "get_task_review_context", "get_task_instruction_page", "get_agent_instructions", "get_agent_skill", "get_project_meta"];
   const nativeResponses = { get_task: local, search: native, get_task_instruction_page: textOnly,
-    get_agent_instructions: untrustedMeta, get_agent_skill: invalidRoute };
+    get_agent_instructions: untrustedMeta, get_agent_skill: invalidRoute,
+    get_project_meta: { isError: true, content: [], structuredContent: { code: "MCP_PROJECT_METADATA_ACCESS_REQUIRED" } } };
   const handler = createCodexMcpHandler({ connect: () => ({
     listTools: async () => names.map(name => ({ name })),
     call: async name => { dispatched.push(name); return nativeResponses[name]; },
@@ -1878,7 +1879,7 @@ test("native Codex calls record one outcome through the real reporter, including
     assert.deepEqual(dispatched.sort(), Object.keys(nativeResponses).sort());
     await reporter.flush();
     assert.deepEqual(batches.map(sample => [sample.tool, sample.outcomes[0].code, sample.outcomes[0].count]).sort(), [
-      ["get_agent_instructions", "MCP_TOOL_ERROR", 1], ["get_agent_skill", "OK", 1],
+      ["get_agent_instructions", "MCP_TOOL_ERROR", 1], ["get_agent_skill", "OK", 1], ["get_project_meta", "ACCESS_DENIED", 1],
       ["get_task", "ROUTED", 1], ["get_task_instruction_page", "INVALID_INPUT", 1],
       ["get_task_review_context", "ACCESS_DENIED", 1], ["search", "ACCESS_DENIED", 1],
     ]);
@@ -1887,7 +1888,7 @@ test("native Codex calls record one outcome through the real reporter, including
     assert.equal((await handler(frame("tools/call", { name: "search", arguments: {} }), {
       clientInfo, recordDiagnostic: () => { throw Error("collector down"); },
     })).result, native);
-    assert.equal(dispatched.length, 6);
+    assert.equal(dispatched.length, names.length);
   } finally { reporter.close(); }
 });
 

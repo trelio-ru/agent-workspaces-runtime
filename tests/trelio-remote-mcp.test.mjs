@@ -7851,3 +7851,21 @@ test("large candidate reviews page losslessly under the final envelope bound and
   assert.ok(list.drafts.length < 50);
   assert.equal(list.pagination.nextOffset, list.drafts.length);
 });
+
+test("native action refusals preserve the Fippo code while provider results stay opaque", async () => {
+  for (const [name, route, expected] of [
+    ["continue_trelio_local_action", "action", "INVALID_INPUT"],
+    ["call_remote_agent_skill_tool", "action", "REMOTE_MCP_PROVIDER_ERROR"],
+    ["continue_trelio_local_action", "context", "REMOTE_MCP_PROVIDER_ERROR"],
+  ]) {
+    const seen = [];
+    const response = await handleLocalMcpMessageProduction({ jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name, arguments: { schemaVersion: 1, route, parameters: { nativeTool: "get_agent_skill" } } },
+    }, {
+      callTool: async () => ({ isError: true, content: [], structuredContent: { code: "INVALID_INPUT", message: "PRIVATE" } }),
+      recordDiagnostic: (_name, _args, code) => seen.push(code),
+    });
+    assert.equal(response.result.isError, true);
+    assert.deepEqual(seen, [expected]);
+  }
+});

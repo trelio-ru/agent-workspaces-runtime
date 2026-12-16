@@ -5,7 +5,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import {randomUUID} from 'node:crypto';
 import { buildAgentDiagnosticEvent, createAgentDiagnosticReporter, sendAgentDiagnosticBatch } from "../host-runtime/scripts/trelio-agent-diagnostics.mjs";
 import { handleLocalMcpMessage } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { TrelioLocalContextError, buildStableCompanyMirror, buildTrelioWorkspaceActionInvocation } from "../host-runtime/scripts/trelio-local-context.mjs";
+import { workspaceProcessEvidence, TrelioLocalContextError, buildStableCompanyMirror, buildTrelioWorkspaceActionInvocation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { ProcessDiagnosticError, processDiagnosticEvidence, PROCESS_DIAGNOSTIC_CODES, parseProcessDiagnostic, skillRuntimeExitError, skillSetupExitError } from "../host-runtime/scripts/trelio-process-diagnostics.mjs";
 import { formatBridgeCommandError, runMaterializedAgentSkill, withBrowserFailureStage, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { formatRuntimeHookFailure } from "../host-runtime/scripts/trelio-runtime-session.mjs";
@@ -100,6 +100,17 @@ test("ordinary exact Telegram read forwards a complete closed refusal and drops 
       return true;
     });
   }
+  // A refusal before message lookup has no lookup diagnostic of its own.
+  await write(JSON.stringify({ok: false, code: "TELEGRAM_SESSION_UNAVAILABLE", error: "PRIVATE"}));
+  await assert.rejects(run(["read", "--link=https://example.test"]), error => {
+    const frame = formatBridgeCommandError(error);
+    assert.doesNotMatch(frame, /PRIVATE/u);
+    assert.deepEqual(parseProcessDiagnostic("Ошибка: " + frame), {
+      failureCode: "TRELIO_SKILL_RUNTIME_EXIT_2", operation: "skill_run", exitCode: 2,
+      providerCode: "TELEGRAM_SESSION_UNAVAILABLE",
+    });
+    return true;
+  });
   for (const stderr of [JSON.stringify({ ...payload, ok: true }),
     JSON.stringify(payload).slice(0, -1), "x".repeat(65537),
     JSON.stringify({ ...payload, details: { diagnostic: { category: "reference_mismatch", stage: "message_lookup" } } })]) {
@@ -1060,4 +1071,46 @@ test("native review completion refuses invalid and stale plans without losing th
     const result = { isError: true, structuredContent: { code, retryable: false } };
     assert.equal(buildDiagnosticObservation(tool, {}, nativeMcpDiagnosticCode(result, tool)).outcomes[0].code, code);
   }
+});
+
+test("skill refusals distinguish missing, unreviewed and private evidence without copying output", async () => {
+  const exit = skillRuntimeExitError(1);
+  const frame = "\nОшибка: " + JSON.stringify(exit) + "\n";
+  const invocation = { operation: "skill_run", parameters: { skillId: "google-editors-web" } };
+  const failed = JSON.stringify({ schemaVersion: 1, state: "error", code: "EDITORS_RANGE_INVALID", error: "PRIVATE" });
+  for (const [stdout, stderr, reason] of [
+    [failed, "", "EDITORS_RANGE_INVALID"], ["", failed, "EDITORS_RANGE_INVALID"],
+    [failed, failed, "REFUSAL_AMBIGUOUS"], ["", "", "REFUSAL_EMPTY"],
+    [failed + "PRIVATE", "", "REFUSAL_INVALID_FRAME"], ["", "я".repeat(33000), "REFUSAL_OVERSIZED"],
+    ['{"ok":false}', "", "REFUSAL_CODE_MISSING"], ['{"ok":true,"code":"EDITORS_RANGE_INVALID"}', "", "REFUSAL_INVALID_FRAME"],
+    ['{"ok":false,"code":"EDITORS_PRIVATE"}', "", "REFUSAL_CODE_UNREVIEWED"],
+    ['{"ok":false,"code":"REFUSAL_EMPTY"}', "", "REFUSAL_CODE_UNREVIEWED"],
+  ]) {
+    const error = { code: 1, stderr: stderr + frame, stdout };
+    assert.deepEqual(workspaceProcessEvidence(exit.details, error, invocation), {kind: "skill", stage: "skill_run", reason});
+    assert.equal(workspaceProcessEvidence(exit.details, {...error, killed: true}, invocation).reason, "REFUSAL_INCOMPLETE");
+    assert.equal(workspaceProcessEvidence(exit.details, error, { operation: "secret_exec" }).reason, "REFUSAL_PROTECTED");
+  }
+  const sample = buildDiagnosticObservation("continue_trelio_workspace_action", invocation, exit.diagnosticCode);
+  const evidence = {kind: "skill", stage: "skill_run", reason: "EDITORS_RANGE_INVALID", count: 1};
+  sample.outcomes[0].details = [evidence];
+  assert.equal(isDiagnosticObservation(sample), true);
+  const original = JSON.stringify(sample);
+  for (const kinds of [[], ["process"], ["process", "skill"]]) {
+    let delivered;
+    const send = createObservationTransport({readToken: async () => "synthetic", fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("capabilities")) return Response.json({schemaVersion: 2, errorCodes: contract.errorCodes,
+        detailEvidenceVersion: 1, detailEvidenceKinds: kinds});
+      delivered = JSON.parse(options.body).samples[0];
+      return new Response(null, {status: 204});
+    }});
+    await send("https://fixture.invalid", [sample]);
+    assert.equal(delivered.id, sample.id);
+    assert.equal(delivered.outcomes[0].count, 1);
+    assert.deepEqual(delivered.outcomes[0].details, kinds.includes("skill") ? [evidence] :
+      kinds.includes("process") ? [{...evidence, kind: "process", reason: "unknown"}] : undefined);
+    assert.equal(JSON.stringify(sample), original);
+  }
+  sample.outcomes[0].code = "OK";
+  assert.equal(isDiagnosticObservation(sample), false);
 });

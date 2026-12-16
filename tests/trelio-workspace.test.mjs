@@ -10665,6 +10665,9 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     writeFileSync(${JSON.stringify(providerMarker)}, "provider started");
     if (process.argv[2] === "__trelio_accounts_import") {
       console.log(JSON.stringify({schemaVersion: 1, accounts: []}));
+    } else if (process.argv[2] === "no-newline") {
+      process.stderr.write("provider output without LF");
+      process.exitCode = 2;
     } else {
       process.stderr.write(${JSON.stringify(refusal)});
       process.exitCode = ${ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT};
@@ -10765,6 +10768,14 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     assert.deepEqual(current.accountSelection, { state: "bound", accountId: saved.id });
     assert.equal(current.accounts[0].bound, true);
   }
+  const { parseProcessDiagnostic } = await import("../host-runtime/scripts/trelio-process-diagnostics.mjs");
+  await assert.rejects(runSkill(companyId, "no-newline"), error => {
+    assert.equal(error.code, 1);
+    assert.deepEqual(parseProcessDiagnostic(error.stderr), {
+      failureCode: "TRELIO_SKILL_RUNTIME_EXIT_2", operation: "skill_run", exitCode: 2,
+    });
+    return true;
+  });
   await assert.rejects(runSkill(companyId, "write"), (error) => {
     assert.equal(error.code, 1);
     assert.match(error.stderr, /^Ошибка: ACCOUNT_SETUP_REQUIRED\n/u);

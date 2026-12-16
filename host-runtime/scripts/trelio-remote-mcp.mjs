@@ -8448,9 +8448,15 @@ export const handleLocalMcpMessage = async (
       }
       // Provider errors remain opaque. The private marker only carries the
       // admitted response's protocol flag from before the receipt was built.
+      // Only this continuation forwards a native CallToolResult. A remote
+      // provider can spell the same fields, but has no authority to report
+      // a Fippo error. Inspect the original envelope before text projection.
+      const nativeRefusal = localAction && message.params.arguments?.schemaVersion === 1
+        && message.params.arguments.route === "action" && value?.isError === true;
       const providerRefused = result?.isError === true || remoteMcpRefusalResults.has(value);
       try { recordDiagnostic?.(message.params?.name, nativeTool === TRELIO_BROWSER_TOOL.name ? undefined : message.params?.arguments,
         secretAdmission ? LEGACY_RUNTIME_ADMISSION_CODE
+          : nativeRefusal ? nativeMcpDiagnosticCode(value, nativeTool)
           : providerRefused ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK"); }
       catch { /* Keep original result. */ }
       return {

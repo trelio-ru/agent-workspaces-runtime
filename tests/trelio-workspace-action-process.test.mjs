@@ -105,7 +105,7 @@ if (process.env.TRELIO_TEST_LAYOUT_FAILURE === "1") {
   process.stdout.write(JSON.stringify({ ok: false,
     code: process.env.TRELIO_TEST_PROVIDER_FAILURE,
     message: "PRIVATE_CANARY", details: { secret: "PRIVATE_CANARY" } }));
-  if (process.env.TRELIO_TEST_PROVIDER_FAILURE === 'VISUAL_PROFILE_TOO_LARGE') {
+  if (['VISUAL_PROFILE_TOO_LARGE', 'MANAGED_SEARCH_INVALID_INPUT'].includes(process.env.TRELIO_TEST_PROVIDER_FAILURE)) {
     process.stderr.write('Ошибка: ' + JSON.stringify({
       code: 'TRELIO_SKILL_RUNTIME_EXIT_2', message: 'PRIVATE_CANARY',
       details: { failureCode: 'TRELIO_SKILL_RUNTIME_EXIT_2', operation: 'skill_run', exitCode: 2 },
@@ -151,6 +151,9 @@ const entrypoint = path.join(options.pluginDirectory, "scripts", "trelio-workspa
 const { handleTrelioWorkspaceActionOperation } = await import(pathToFileURL(
   path.join(options.pluginDirectory, "scripts", "trelio-local-context.mjs"),
 ));
+const { readDiagnosticDetail } = await import(pathToFileURL(
+  path.join(options.pluginDirectory, "scripts", "trelio-diagnostic-observation.mjs"),
+));
 await fs.writeFile(entrypoint, ${JSON.stringify(bridgeProbe)});
 
 // A separate host process lets POSIX remove its actual cwd inode without ever
@@ -189,7 +192,7 @@ try {
   });
   outcome = { result, child: JSON.parse(result.stdout) };
 } catch (error) {
-  outcome = { error: { name: error.name, code: error.code, diagnosticCode: error.diagnosticCode, message: error.message, details: error.details } };
+  outcome = { evidence: readDiagnosticDetail(error), error: { name: error.name, code: error.code, diagnosticCode: error.diagnosticCode, message: error.message, details: error.details } };
 }
 const finalCwd = await fs.stat(".");
 outcome.parentCwdUnchanged = initialCwd.dev === finalCwd.dev && initialCwd.ino === finalCwd.ino;
@@ -629,5 +632,16 @@ test("runtime projection keeps unknown evidence unknown and cannot change Run/Se
       reason, expiredCause: "runtime_session_expired", proofAgeMs: 20,
     }), { reason });
     assert.equal(runtimeAdmissionRecovery({ reason }, "skill_run").requiredAction, "diagnose_runtime_admission");
+  }
+});
+
+test("complete failed output is attributed to its provider and never replayed", async t => {
+  for (const [skillId, reason] of [["yandex-search", "MANAGED_SEARCH_INVALID_INPUT"], ["example-skill", "REFUSAL_CODE_UNREVIEWED"]]) {
+    const fixture = await createFixture(t);
+    const action = { ...skillAction, parameters: { ...skillAction.parameters, skillId } };
+    const outcome = await fixture.run({ action, providerFailure: "MANAGED_SEARCH_INVALID_INPUT" });
+    assert.equal(outcome.error.diagnosticCode, "TRELIO_SKILL_RUNTIME_EXIT_2");
+    assert.deepEqual(outcome.evidence, { kind: "skill", stage: "skill_run", reason, count: 1 });
+    assert.equal(outcome.executions, "started\n");
   }
 });

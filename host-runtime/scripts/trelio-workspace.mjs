@@ -24262,6 +24262,10 @@ if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "automatic-
     .catch((error) => {
       const command = process.argv[2];
       const accountSelectionFailed = command === "skill" && error instanceof SkillAccountSelectionError;
+      // The child owns its final stderr byte and may omit LF. Start our
+      // process frame on its own line so a partial provider line cannot eat
+      // the inner exit code. Account-selection refusals keep their exact ABI.
+      if (error instanceof ProcessDiagnosticError && error.details.operation === "skill_run") process.stderr.write("\n");
       fail(formatBridgeCommandError(error, command), accountSelectionFailed ? ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT : 1);
     })
     .then(async () => {

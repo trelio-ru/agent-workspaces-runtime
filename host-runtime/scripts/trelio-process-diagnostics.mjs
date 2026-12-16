@@ -161,18 +161,23 @@ const parseSkillRefusal = stderr => {
 // the same browser refusal. Inspect one complete failed stdout only. The
 // caller compares the code with its allowlist and never trusts child prose.
 // Protected setup and exact reads keep their stricter stderr-only protocol.
+export const failedSkillFrame = pipe => {
+  const raw = parseSkillFrame(pipe);
+  return raw?.ok === false || raw?.ok === undefined && raw?.schemaVersion === 1 && raw.state === "error" ? raw : null;
+};
 export const skillOutputFailureCode = stdout => {
-  const raw = parseSkillFrame(stdout);
-  if (raw?.ok === false || raw?.ok === undefined && raw?.schemaVersion === 1 && raw.state === "error") {
-    return typeof raw.code === "string" ? raw.code : undefined;
-  }
+  const code = failedSkillFrame(stdout)?.code;
+  return typeof code === "string" ? code : undefined;
 };
 
 export const skillExactReadExitError = (exitCode, stderr) => {
   const fallback = skillRuntimeExitError(exitCode);
   if (exitCode !== 2) return fallback;
   const raw = parseSkillRefusal(stderr);
-  if (raw?.code !== TELEGRAM_EXACT_READ_CODE) return fallback;
+  // The session can fail before lookup. Preserve the same reviewed
+  // operational refusal as other Telegram commands without manufacturing
+  // a lookup stage or adopting an untrusted diagnostic from the child.
+  if (raw?.code !== TELEGRAM_EXACT_READ_CODE) return telegramOperationalFailure(fallback, raw);
   const details = telegramExactReadDetails(raw.details?.diagnostic);
   if (!details.diagnostic) return fallback;
   return new ProcessDiagnosticError(fallback.diagnosticCode, TELEGRAM_EXACT_READ_MESSAGE,
@@ -186,8 +191,12 @@ export const skillExactReadExitError = (exitCode, stderr) => {
 export const skillSetupExitError = (exitCode, { skillId, stderr } = {}) => {
   const fallback = skillRuntimeExitError(exitCode);
   if (skillId !== 'telegram-mtproto' || !Number.isSafeInteger(exitCode) || exitCode < 1) return fallback;
-  const raw = parseSkillRefusal(stderr);
+  return telegramOperationalFailure(fallback, parseSkillRefusal(stderr));
+};
+
+const telegramOperationalFailure = (fallback, raw) => {
   if (!raw || !Object.hasOwn(telegramSetupMessages, raw.code)) return fallback;
+  const { exitCode } = fallback.details;
   return new ProcessDiagnosticError(fallback.diagnosticCode, telegramSetupMessages[raw.code], {
     operation: 'skill_run', exitCode, providerCode: raw.code,
     retryAfterSeconds: raw.details?.diagnostic?.retryAfterSeconds,

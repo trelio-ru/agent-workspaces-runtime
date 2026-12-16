@@ -9,6 +9,7 @@ const detailKeys = {
   account: ["kind", "stage", "reason", "count"],
   http: ["kind", "stage", "reason", "count"],
   process: ["kind", "stage", "reason", "count"],
+  skill: ["kind", "stage", "reason", "count"],
   browser: ["kind", "stage", "reason", "count"],
   timeout: ["kind", "stage", "reason", "count"],
   generation: ["kind", "stage", "reason", "count"],
@@ -81,6 +82,7 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
       : detail.kind === "generation" ? code === "LOCAL_CONTEXT_GENERATION_CHANGED"
       : detail.kind === "http" ? code === "TRELIO_BACKEND_HTTP_400"
       : detail.kind === "process" ? vocabulary.processCodes.includes(code)
+      : detail.kind === "skill" ? code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")
       : detail.kind === "browser" ? vocabulary.browserCodes.includes(code)
       : detail.kind === "timeout" ? code === "REMOTE_MCP_TRELIO_TIMEOUT"
         && (detail.reason === "call_deadline" || ["http_headers", "http_body"].includes(detail.stage))

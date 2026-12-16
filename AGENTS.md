@@ -2571,6 +2571,9 @@ namespace команд и URI карточек доступны старым к�
   replace the first manifest or its frozen reuse set.
 - Additive diagnostic kinds are negotiated independently from detailEvidenceVersion;
   preserve frozen UUID/counters and never derive retry authority from evidence.
+  Separate the final bridge process frame with LF. Attribute only reviewed
+  skill codes from complete refusals. Keep missing causes explicit and
+  native action errors distinct from opaque provider refusals.
   Codex wizard capability diagnostics come from its typed local guard.
   Native MCP counts successful local continuations as ROUTED and reads the
   closed diagnostic marker from authenticated text-only backend refusals.

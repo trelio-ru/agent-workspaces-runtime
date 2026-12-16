@@ -125,10 +125,15 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           const target = prior ?? { code, field, count: 0 };
           target.count += row.count;
           if (!prior) outcomes.set(key, target);
-          if (selected.details && code === row.code) for (const detail of row.details ?? [])
-            if (selected.detailKinds.has(detail.kind)) addDiagnosticDetail(target, detail, {
+          if (selected.details && code === row.code) for (const detail of row.details ?? []) {
+            // A process-only server still understands the observed stage.
+            // Keep counts and the original journal unchanged across upgrades.
+            const accepted = detail.kind === "skill" && !selected.detailKinds.has("skill")
+              ? { ...detail, kind: "process", reason: "unknown" } : detail;
+            if (selected.detailKinds.has(accepted.kind)) addDiagnosticDetail(target, accepted, {
               boundary: sample.boundary, tool, operation: sample.operation, outcomes: [...outcomes.values()], losses: [],
             });
+          }
         }
         const losses = new Map();
         for (const row of sample.losses) {

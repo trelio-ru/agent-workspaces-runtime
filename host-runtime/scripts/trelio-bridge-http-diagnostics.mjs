@@ -36,6 +36,9 @@ export const nativeMcpDiagnosticCode = (result, nativeTool) => {
     return "ROUTED";
   }
   if (result?.isError !== true) return "OK";
+  // The native project guard keeps its actionable public response. Its
+  // diagnostic category matches the backend even on older deployments.
+  if (nativeTool === "get_project_meta" && code === "MCP_PROJECT_METADATA_ACCESS_REQUIRED") return "ACCESS_DENIED";
   const metadataCode = result._meta?.["trelio/diagnosticCode"];
   // Older servers omit this field. Never guess from prose or forward an
   // arbitrary metadata value. Structured codes keep their normal negotiation.
