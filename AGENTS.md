@@ -2330,12 +2330,14 @@ namespace команд и URI карточек доступны старым к�
   маршруты текущего чата. [Контракт](docs/agent-workspace-runtime.md#readiness-diagnostics).
 - OAuth Claude, Cursor и Antigravity использует закрытый signed launcher profile
   по [контракту](docs/agent-workspace-runtime.md#oauth-в-claude-cursor-и-antigravity).
-  Claude сохраняет проверку hook proof на exact remote tool. Cursor и Antigravity
+  Claude Local подписывает exact remote tool внутри MCP. Legacy Claude сохраняет hook proof. Cursor и Antigravity
   сохраняют свои company policies. Form relay живёт только на исходном MCP
   tool stream и не принимает URL/credential elicitation.
 - [Claude Code через MCP](docs/agent-workspace-runtime.md#claude-standalone-mcp)
-  использует два stdio-сервера и пользовательские hooks. Переход с плагина
-  меняет только его точные флаги в выбранном профиле. OAuth, разрешения
+  использует два stdio-сервера в Desktop Local и CLI. Cowork и Code Cloud
+  отклоняются. Модель и effort читаются из записи exact текущего tool use,
+  без хуков. Миграция отключает только известный плагин по решению человека
+  и удаляет только точные predecessor hook groups. OAuth, разрешения
   и допуск модели сохраняют свои проверки. [Облачный bridge Duet](docs/agent-workspace-runtime.md#cloud-bridge)
   работает на компьютере агента. Сохраняй изоляцию по OAuth-подключению
   и проверяй полный цикл в обычной и зашифрованной компании.

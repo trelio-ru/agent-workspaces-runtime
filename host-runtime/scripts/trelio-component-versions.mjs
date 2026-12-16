@@ -91,6 +91,11 @@ const desktopOAuthProfiles = Object.freeze({
 
 export const getDesktopOAuthProfile = client => Object.hasOwn(desktopOAuthProfiles, client)
   ? desktopOAuthProfiles[client] : null;
+// Claude Local has two fixed stdio lanes. Neither can fall through to an
+// OAuth-only or generic MCP host when its runtime evidence is unavailable.
+export const isClaudeLocalMcpInvocation = args =>
+  args.length === 2 && args[0] === "--claude-local" && ["remote", "local"].includes(args[1]);
+
 export const isDesktopOAuthInvocation = args =>
   args.length === 2 && args[0] === "--desktop-oauth" && Boolean(getDesktopOAuthProfile(args[1])?.id);
 

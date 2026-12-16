@@ -23326,13 +23326,15 @@ const readClaudeProfile = async (home, environment) => {
   return { profile, settings };
 };
 
-// Claude's exec form starts the same Node executable for hooks and stdio
-// on every OS. Pass each path as a single argument, including spaces or
-// apostrophes, without a shell, PATH lookup or plugin placeholder.
-const claudeServers = (command, loader) => ({
-  fippo: { type: "stdio", command, args: [loader, "mcp", "--desktop-oauth", "claude-code"] },
-  "fippo-remote-skills": { type: "stdio", command, args: [loader, "mcp"] },
+// Both Local clients read the user-scoped stdio configuration. Keep each
+// launcher path in its own argument, including spaces and apostrophes.
+const claudeServers = (command, loader, legacy = false) => ({
+  fippo: { type: "stdio", command, args: [loader, "mcp", ...(legacy
+    ? ["--desktop-oauth", "claude-code"] : ["--claude-local", "remote"])] },
+  "fippo-remote-skills": { type: "stdio", command,
+    args: [loader, "mcp", ...(legacy ? [] : ["--claude-local", "local"])] },
 });
+// Retained only to recognize the exact groups installed by the predecessor.
 const claudeHooks = (node, loader) => Object.entries(EXPECTED_RUNTIME_HOOK_CONTRACT).map(([event, contract]) => [
   event, {
     matcher: event === "PreToolUse" ? CLAUDE_DIRECT_MATCHER : contract.matcher,
@@ -23354,31 +23356,34 @@ const planClaudeProfile = ({ profile, settings }, { configDirectory, nodePath, l
   const managed = typeof oldLoader === "string" && typeof previous.command === "string"
     && isClaudeShell(path.dirname(path.dirname(oldLoader)), configDirectory)
     && oldLoader === path.join(path.dirname(path.dirname(oldLoader)), "scripts", "fippo.mjs");
-  const oldServers = managed ? claudeServers(previous.command, oldLoader) : {};
+  const oldServers = managed
+    ? [claudeServers(previous.command, oldLoader), claudeServers(previous.command, oldLoader, true)]
+    : [];
   const desired = claudeServers(nodePath, loaderPath);
   let serversChanged = false;
   for (const [name, spec] of Object.entries(desired)) {
     if (isDeepStrictEqual(servers[name], spec)) continue;
-    if (Object.hasOwn(servers, name) && !isDeepStrictEqual(servers[name], oldServers[name])) {
+    if (Object.hasOwn(servers, name) && !oldServers.some(specs => isDeepStrictEqual(servers[name], specs[name]))) {
       throw claudeConfigError("FIPPO_CLAUDE_SERVER_CONFLICT");
     }
     servers[name] = spec;
     serversChanged = true;
   }
 
-  const hooks = settings.data.hooks ??= {};
-  const oldHooks = managed ? Object.fromEntries(claudeHooks(previous.command, oldLoader)) : {};
+  const hooks = settings.data.hooks;
   let hooksChanged = false;
-  for (const [event, group] of claudeHooks(nodePath, loaderPath)) {
-    if (hooks[event] === undefined) hooks[event] = [];
+  // Remove our old groups on upgrades. A fresh install leaves settings.json
+  // alone and even a migration preserves other tools' hooks and permissions.
+  if (hooks && managed) for (const [event, group] of claudeHooks(previous.command, oldLoader)) {
     const groups = hooks[event];
-    if (!Array.isArray(groups)) throw claudeConfigError("FIPPO_CLAUDE_CONFIG_INVALID");
-    if (groups.some(item => isDeepStrictEqual(item, group))) continue;
-    const index = groups.findIndex(item => isDeepStrictEqual(item, oldHooks[event]));
-    if (index === -1) groups.push(group);
-    else groups[index] = group;
+    if (!Array.isArray(groups)) continue;
+    const retained = groups.filter(item => !isDeepStrictEqual(item, group));
+    if (retained.length === groups.length) continue;
+    if (retained.length) hooks[event] = retained;
+    else delete hooks[event];
     hooksChanged = true;
   }
+  if (hooksChanged && Object.keys(hooks).length === 0) delete settings.data.hooks;
   return { serversChanged, hooksChanged, migratedPlugin: active.length > 0 };
 };
 
@@ -23431,15 +23436,13 @@ export const inspectClaudeStandaloneMcp = async ({
     const plan = planClaudeProfile(files, { configDirectory, nodePath: process.execPath,
       loaderPath: path.join(pluginDirectory, "scripts", "fippo.mjs") });
     if (plan.serversChanged) issues.push("FIPPO_CLAUDE_MCP_REGISTRATION_REQUIRED");
-    if (plan.hooksChanged) issues.push("FIPPO_CLAUDE_HOOKS_REQUIRED");
-    if (files.settings.data.disableAllHooks === true) issues.push("FIPPO_CLAUDE_HOOKS_DISABLED");
+    if (plan.hooksChanged && !plan.serversChanged) issues.push("FIPPO_CLAUDE_MCP_REGISTRATION_REQUIRED");
   } catch (error) {
     issues.push(error.code || "FIPPO_CLAUDE_CONFIG_UNREADABLE");
   }
   const status = issues.length ? "action_required" : "ready";
   return { status, installation: "claude_mcp", loadedVersion: null, issues,
-    hooks: { status, approvalStatus: "client_managed_unknown",
-      toolRouting: inspectTrelioHookToolRouting(CLAUDE_DIRECT_MATCHER) } };
+    hooks: { status: "not_applicable", runtimeAdmission: "claude_mcp" } };
 };
 
 /** MultiTool uses a local stdio command in its MCP configuration.

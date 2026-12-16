@@ -5,7 +5,9 @@
  * общем hook payload. Codex context ищется назад блоками: большой результат
  * инструмента не должен вытеснять единственную запись effort текущего хода.
  */
+import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -135,22 +137,24 @@ export const resolveRuntimeClientSessionId = (hookInput, environment = process.e
     : null;
 };
 
-const readFileTail = async (filePath) => {
-  const handle = await fs.open(filePath, "r");
+const readFileTail = async (filePath, regularFileOnly) => {
+  const handle = await fs.open(filePath, regularFileOnly
+    ? fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0) : "r");
   try {
     const stat = await handle.stat();
+    if (regularFileOnly && !stat.isFile()) return "";
     const start = Math.max(0, stat.size - MAX_TRANSCRIPT_TAIL_BYTES);
     const buffer = Buffer.alloc(stat.size - start);
-    await handle.read(buffer, 0, buffer.length, start);
-    return buffer.toString("utf8");
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+    return buffer.toString("utf8", 0, bytesRead);
   } finally {
     await handle.close();
   }
 };
 
-const parseJsonLinesFromTail = async (filePath) => {
+const parseJsonLinesFromTail = async (filePath, regularFileOnly = false) => {
   try {
-    const lines = (await readFileTail(filePath)).split(/\r?\n/u).filter(Boolean);
+    const lines = (await readFileTail(filePath, regularFileOnly)).split(/\r?\n/u).filter(Boolean);
     const rows = [];
     for (let index = lines.length - 1; index >= 0; index -= 1) {
       try {
@@ -163,6 +167,63 @@ const parseJsonLinesFromTail = async (filePath) => {
   } catch {
     return [];
   }
+};
+
+const CLAUDE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const CLAUDE_LOCAL_ENTRYPOINTS = new Set(["cli", "sdk-cli", "claude-desktop"]);
+
+/** The stdio child inherits these values from Claude Code. An initialize
+ * name alone also appears on hosted Code and cannot select the Local route. */
+export const isClaudeCodeLocalMcpClient = (clientInfo, environment = process.env) =>
+  clientInfo?.name === "claude-code"
+  && environment.CLAUDECODE === "1"
+  && CLAUDE_LOCAL_ENTRYPOINTS.has(environment.CLAUDE_CODE_ENTRYPOINT)
+  && !["1", "true"].includes(environment.CLAUDE_CODE_REMOTE?.toLowerCase())
+  && !environment.CLAUDE_CODE_REMOTE_SESSION_ID
+  && (environment.CLAUDE_CODE_ENTRYPOINT !== "claude-desktop"
+    || (environment.CLAUDE_CODE_HOST_SESSION_ID?.startsWith("local_")
+      && CLAUDE_SESSION_UUID.test(environment.CLAUDE_CODE_HOST_SESSION_ID.slice(6))));
+
+/** Claude writes the assistant row with the tool use while the stdio child
+ * receives its request. Give that exact record time to reach disk. Neither
+ * Claude settings, environment defaults nor another call in this transcript
+ * can supply missing model/effort. Only the observation leaves this reader. */
+export const observeClaudeLocalMcpCall = async ({
+  metadata, environment = process.env, home = os.homedir(), signal, timeoutMs = 1_500,
+}) => {
+  const sessionId = environment.CLAUDE_CODE_SESSION_ID;
+  const cwd = environment.CLAUDE_PROJECT_DIR;
+  const toolUseId = metadata?.["claudecode/toolUseId"];
+  if (!CLAUDE_SESSION_UUID.test(sessionId || "") || !cwd || !path.isAbsolute(cwd)
+    || typeof toolUseId !== "string" || !/^toolu_[A-Za-z0-9_-]{1,240}$/u.test(toolUseId)) return null;
+
+  const root = path.join(environment.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "projects");
+  const project = directory => path.join(root, directory.replace(/[^A-Za-z0-9]/gu, "-"), sessionId + ".jsonl");
+  const realCwd = await fs.realpath(cwd).catch(() => cwd);
+  const files = new Set([project(cwd), project(realCwd)]);
+  const deadline = performance.now() + timeoutMs;
+  do {
+    signal?.throwIfAborted();
+    for (const file of files) {
+      const rows = await parseJsonLinesFromTail(file, true);
+      const row = rows.find(item => item?.type === "assistant" && item.sessionId === sessionId
+        && Array.isArray(item.message?.content)
+        && item.message.content.some(block => block?.type === "tool_use" && block.id === toolUseId));
+      if (!row) continue;
+      const modelId = row.message.model;
+      const effortLevel = row.effort;
+      if (typeof modelId !== "string" || !/^[A-Za-z0-9._:+/-]{1,255}$/u.test(modelId)
+        || !AGENT_RUNTIME_EFFORT_LEVELS.includes(effortLevel)) return null;
+      return { sessionId, cwd, observation: {
+        schemaVersion: 1, clientFamily: "claude-code", source: "claude_mcp", evidenceLevel: "local_observed",
+        modelId, effortLevel, observedAt: new Date().toISOString(),
+      } };
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return null;
+    await delay(Math.min(75, remaining), undefined, { signal });
+  } while (performance.now() < deadline);
+  return null;
 };
 
 // A normal MCP frame supplies the thread UUID but no rollout path. Search only

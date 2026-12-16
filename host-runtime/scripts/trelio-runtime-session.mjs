@@ -52,6 +52,7 @@ import {
   AGENT_RUNTIME_EFFORT_LEVELS,
   detectAgentRuntimeAttestation,
   findRecentCodexRolloutPath,
+  observeClaudeLocalMcpCall,
   resolveRuntimeClientSessionId,
 } from "./trelio-runtime-attestation.mjs";
 import {
@@ -613,7 +614,7 @@ const createRuntimeState = async ({
   const registration = await register({ clientSessionId, observation, publicKeySpki,
     claudeDesktopSessionId, previousRuntimeSessionId: previousState?.runtimeSessionId }, { boundKey: Boolean(retained) });
   if (!registration) return null;
-  if ((previousState || observation.source === "codex_mcp") && (!registration.runtimeRefreshSupported
+  if ((previousState || ["codex_mcp", "claude_mcp"].includes(observation.source)) && (!registration.runtimeRefreshSupported
     || (previousState && Date.parse(registration.expiresAt) > Date.parse(previousState.expiresAt))
     || !sameRuntimeConfiguration(registration.observation, observation))) {
     throw Object.assign(new Error("сервер не подтвердил неизменяемый снимок новой конфигурации runtime"), { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
@@ -637,9 +638,9 @@ const createRuntimeState = async ({
 const selectRuntimeState = async ({ hookInput, state, filePath, origin, clientSessionId, claudeDesktopSessionId }) => {
   const registration = await createRuntimeRegistration(origin);
   const observed = await observeRuntimeForHook(hookInput);
-  const codexMcp = observed.source === "codex_mcp";
+  const nativeMcp = ["codex_mcp", "claude_mcp"].includes(observed.source);
   const requireRefreshSupport = () => {
-    if (codexMcp) throw Object.assign(new Error("Сервер не подтвердил обновление наблюдения Codex MCP."),
+    if (nativeMcp) throw Object.assign(new Error("Сервер не подтвердил обновление наблюдения MCP."),
       { code: "TRELIO_RUNTIME_REFRESH_INVALID" });
   };
   const observedNow = Boolean(observed.modelId && observed.evidenceLevel === "local_observed");
@@ -751,7 +752,7 @@ const selectRuntimeState = async ({ hookInput, state, filePath, origin, clientSe
     requireObservation();
     // Legacy hooks can temporarily miss the effort of the same model.
     // Preserve the observed value only within the SAME admitted binding.
-    if (observed.source !== "deepseek_native" && !codexMcp && observed.modelId === current.observation?.modelId
+    if (observed.source !== "deepseek_native" && !nativeMcp && observed.modelId === current.observation?.modelId
       && observed.effortLevel === null && current.observation.effortLevel !== null) return current;
     if (sameRuntimeConfiguration(current.observation, observed) && !needsLocator(current)) {
       if (current.pendingRefresh || current.pendingRegistration) {
@@ -893,8 +894,9 @@ const runPreToolUse = async (hookInput, emit = emitHookOutput, { shareBridgeSess
   const clientSessionId = resolveRuntimeClientSessionId(hookInput);
   if (!clientSessionId) throw Object.assign(new Error("клиент не передал session_id"), { code: "TRELIO_RUNTIME_SESSION_ID_REQUIRED" });
   // A previously loaded companion can still run during a rolling update.
-  // Its lifecycle owns a different local file, even for the same Codex chat.
-  const namespace = nativeRuntimeObservation.getStore()?.source === "codex_mcp" ? "codex-mcp:" : "";
+  // Its lifecycle owns a different local file, even for the same chat.
+  const source = nativeRuntimeObservation.getStore()?.source;
+  const namespace = source === "codex_mcp" ? "codex-mcp:" : source === "claude_mcp" ? "claude-mcp:" : "";
   const filePath = await statePathFor(clientSessionId, origin, namespace);
   const storedState = await readRuntimeState(filePath);
   const hostLocator = claudeHostLocator(process.env, process.platform);
@@ -1020,13 +1022,37 @@ export const prepareCodexMcpToolArguments = ({ metadata, clientInfo, toolName, i
     codexCallId: metadata.callId, codexVersion: metadata["x-codex-turn-metadata"].codex_version });
 };
 
+export class ClaudeLocalMcpObservationError extends Error {
+  code = "TRELIO_RUNTIME_OBSERVATION_REQUIRED";
+
+  constructor() {
+    super("Claude Code Local пока не записал модель и effort для этого вызова. Повторите вызов в локальной сессии.");
+  }
+}
+
+export const requireClaudeLocalMcpObservation = async (options) => {
+  const evidence = await observeClaudeLocalMcpCall(options);
+  if (!evidence) throw new ClaudeLocalMcpObservationError();
+  return evidence;
+};
+
+export const prepareClaudeLocalMcpToolArguments = async ({ metadata, toolName, input, signal, evidence }) => {
+  const cleaned = cleanNativeRuntimeToolArguments(input);
+  const identity = resolveTrelioHookToolIdentity({ tool_name: toolName, tool_input: cleaned });
+  if (identity.status === "invalid") throw new TrelioHookToolIdentityError(identity.reason);
+  if (!isProtectedTrelioToolName(identity.toolName)) return cleaned;
+  return prepareObservedRuntimeToolArguments({
+    ...(evidence ?? await requireClaudeLocalMcpObservation({ metadata, signal })), toolName, input: cleaned, signal,
+  });
+};
+
 const prepareObservedRuntimeToolArguments = async ({
-  sessionId, observation, toolName, input, signal, codexCallId, codexVersion, shareBridgeSession,
+  sessionId, cwd, observation, toolName, input, signal, codexCallId, codexVersion, shareBridgeSession,
 }) => {
   // Shared preparation keeps proposal files, private continuation recovery,
   // registration, refresh and proof renewal behind the same existing boundary.
   const hookInput = { hook_event_name: "PreToolUse", session_id: sessionId,
-    tool_name: toolName, tool_input: cleanNativeRuntimeToolArguments(input) };
+    tool_name: toolName, tool_input: cleanNativeRuntimeToolArguments(input), ...(cwd && { cwd }) };
   let updated = hookInput.tool_input;
   // Some encrypted continuations carry a reference to arguments left in the
   // originating chat. Recover only that exact recorded tool call, as before.

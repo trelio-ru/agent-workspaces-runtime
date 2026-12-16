@@ -20,7 +20,11 @@ import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTIO
 import crypto from "node:crypto";
 import { boundMcpReadResult, MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 import { isDeepStrictEqual } from "node:util";
-import { cleanNativeRuntimeToolArguments, prepareCodexMcpToolArguments, prepareNativeRuntimeToolArguments } from "./trelio-runtime-session.mjs";
+import { isClaudeCodeLocalMcpClient } from "./trelio-runtime-attestation.mjs";
+import {
+  ClaudeLocalMcpObservationError, cleanNativeRuntimeToolArguments, prepareClaudeLocalMcpToolArguments,
+  prepareCodexMcpToolArguments, prepareNativeRuntimeToolArguments, requireClaudeLocalMcpObservation,
+} from "./trelio-runtime-session.mjs";
 import { recoverSelectedContinuation, validateLocalContinuationArguments } from "./trelio-local-continuation.mjs";
 import { withPrivateProcessSession, TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, withTrelioCallBudget,
   readTrelioTimeoutEvidence, isTransientConnectionCode, isTransientGatewayStatus,
@@ -70,6 +74,7 @@ import {
   HOST_RUNTIME_VERSION,
   getDesktopOAuthProfile,
   getHostRuntimeVersion,
+  isClaudeLocalMcpInvocation,
   isDesktopOAuthInvocation,
   getTextDesktopProfile,
   resolveTextDesktopClient,
@@ -8043,6 +8048,7 @@ const safeErrorPayload = (error) => {
   if (gitBlocker) return gitBlocker;
   return {
     code: error instanceof RemoteMcpHostError
+      || error instanceof ClaudeLocalMcpObservationError
       || error instanceof AgentSkillInstructionBudgetError
       || error instanceof RemoteMcpOAuthError
       || error instanceof TrelioLocalContextError
@@ -8133,6 +8139,7 @@ export const handleLocalMcpMessage = async (
     clientCapabilities = null,
     clientInfo = null,
     prepareCodexBrowserArguments = prepareCodexMcpToolArguments,
+    claudeLocalMcp = false,
     codexMcpRuntime = false,
     codexMcpUnified = false,
     codexMcpAppCompatibility = false,
@@ -8308,6 +8315,11 @@ export const handleLocalMcpMessage = async (
           const standaloneBrowserOwner = nativeCodex || codexMcpRuntime
             ? nativeThreadId && { kind: "codex", id: nativeThreadId }
             : browserSessionOwnerId && { kind: "stdio", id: browserSessionOwnerId };
+          // The continuation carries server-authorized scope and arguments.
+          // Observe the current frame before local effects, even on routes
+          // such as the browser that do not themselves send a proof to Fippo.
+          const evidence = claudeLocalMcp && name !== TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
+            ? await requireClaudeLocalMcpObservation({ metadata: message.params?._meta, signal: callSignal }) : null;
           if (name === TRELIO_BROWSER_TOOL.name) {
             const owner = standaloneBrowserOwner;
             if (!owner || currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw new RemoteMcpHostError("TRELIO_BROWSER_SESSION_REQUIRED",
@@ -8316,7 +8328,12 @@ export const handleLocalMcpMessage = async (
             return runStandaloneVisualBrowser({ origin, owner, input: message.params?.arguments, signal: callSignal,
               directory: browserProfileDirectory, run: runBrowser });
           }
-          const args = codexMcpRuntime && name === TRELIO_LOCAL_ACTION_TOOL.name
+          const args = claudeLocalMcp && name === TRELIO_LOCAL_ACTION_TOOL.name
+            ? await prepareClaudeLocalMcpToolArguments({
+              toolName: "mcp__trelio_remote_skills__continue_trelio_local_action", input: message.params?.arguments,
+              signal: callSignal, evidence,
+            })
+            : codexMcpRuntime && name === TRELIO_LOCAL_ACTION_TOOL.name
             ? await prepareCodexMcpToolArguments({ metadata: message.params?._meta, clientInfo,
               toolName: "mcp__trelio_remote_skills__continue_trelio_local_action", input: message.params?.arguments, signal: callSignal })
             : message.params?.arguments;
@@ -10644,7 +10661,8 @@ export const createCodexMcpHandler = (options = {}) => createDesktopOAuthMcpHand
 export const createDesktopOAuthMcpHandler = (nativeClient, {
   connect = (clientCapabilities, { standaloneReadRecovery }) =>
     createHarnessConnection({ nativeClient, clientCapabilities, standaloneReadRecovery }),
-  prepare = prepareCodexMcpToolArguments,
+  claudeLocal = false,
+  prepare = claudeLocal ? prepareClaudeLocalMcpToolArguments : prepareCodexMcpToolArguments,
   unified = false,
 } = {}) => {
   const isCodex = nativeClient === "codex";
@@ -10665,6 +10683,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
     const remoteInstructions = [upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, ""),
       CAPTCHA_CONTINUATION_INSTRUCTIONS].filter(Boolean).join("\n\n");
     const login = "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. ";
+    if (claudeLocal) return login
+      + "Claude Code Local supplies the model and effort for each protected call through its local MCP runtime. "
+      + "Use the exact returned local MCP continuation. Approve a returned device pairing request with approve_agent_workspace_bridge_pairing, then retry the original call. "
+      + WORKSPACE_CONTEXT_REVIEW + " "
+      + remoteInstructions.replaceAll("trelio-workspace-worker/references/workspace-context-review.md",
+        "the context review in these instructions");
     if (!isGeneric) return login + remoteInstructions;
     return login + "This client uses ordinary company policy without a verified model. "
       + "Never supply runtimeSessionProof. Execute exact bridge actions on trelio-remote-skills. "
@@ -10712,9 +10736,9 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             // The backend contract is shared with old clients. Keep its App
             // metadata and schemas while replacing the legacy dispatch reminder.
             const { description, ...definition } = tool;
-            return isCodex ? { ...definition, description: description?.replace(
+            return isCodex || claudeLocal ? { ...definition, description: description?.replace(
               "Approved PreToolUse hook injects one-use runtimeSessionProof; never supply it.",
-              "The Codex runtime supplies proof automatically; never supply it.") } : tool;
+              "The local MCP runtime supplies proof automatically; never supply it.") } : tool;
           }), ...stableTools];
         } });
       return { tools, catalogTiming: timing() };
@@ -10964,11 +10988,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // Only Claude's existing hook supplies its signed proof. Its audience
         // remains the same remote tool under the same namespace, and backend
         // admission still verifies signature, exact payload, identity and replay.
-        if (isClaude && raw.runtimeSessionProof !== undefined) {
+        if (isClaude && !claudeLocal && raw.runtimeSessionProof !== undefined) {
           args = { ...args, runtimeSessionProof: raw.runtimeSessionProof };
         }
         let pairingRequired;
-        if (isCodex && !appOnly) {
+        if ((isCodex || claudeLocal) && !appOnly) {
           try {
             args = await prepare({
               metadata, clientInfo, toolName: `mcp__trelio__${name}`, input: args, signal: callSignal,
@@ -10980,7 +11004,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             // signed loader handoff and preserve the original frame.
             if (runtimeUpgradeRecovery && isHostRuntimeUpgradeRequiredError(error)
               && await runtimeUpgradeRecovery(error, message, callSignal)) return null;
-            if (error?.code !== "TRELIO_BRIDGE_PAIRING_REQUIRED") throw error;
+            if (claudeLocal || error?.code !== "TRELIO_BRIDGE_PAIRING_REQUIRED") throw error;
             // Policy-disabled companies already allow ordinary direct calls
             // without proof. The backend owns that decision. With no device
             // yet, it can still enforce policy, OAuth and ACL on this one call.
@@ -11063,6 +11087,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           ? "Подключите Fippo через trelio_connect и продолжите исходный запрос."
           : "Повторно подтвердите доступ через trelio_connect с reauthorize=true и продолжите исходный запрос.")
         : error instanceof RemoteMcpHostError || error instanceof RemoteMcpOAuthError
+          || error instanceof ClaudeLocalMcpObservationError
           || (error instanceof TrelioCallTimeoutError && error.timeoutMs === TRELIO_NATIVE_SEARCH_CALL_BUDGET_MS) ? error.message
         : "Fippo не смог подготовить или завершить вызов. Для записи сначала проверьте состояние.";
       const details = { code, message: reason,
@@ -11386,6 +11411,39 @@ const runDesktopOAuthStdioHost = nativeClient => runStdioHost({
   runtimeArguments: ["--desktop-oauth", nativeClient],
 });
 
+export const createClaudeLocalMcpHandler = ({
+  lane,
+  environment = process.env,
+  remote = createDesktopOAuthMcpHandler("claude-code", { claudeLocal: true }),
+  local = handleLocalMcpMessage,
+}) => {
+  const dispatch = lane === "remote" ? remote
+    : (message, context) => local(message, { ...context, claudeLocalMcp: true });
+  const handle = (message, context) => {
+    // Block both lanes before OAuth, a catalogue lookup or local actions.
+    // Cloud Code can start stdio but declares a remote session. Cowork
+    // cannot present a supported Local Code launcher and per-call transcript.
+    const clientInfo = message?.method === "initialize" ? message.params?.clientInfo : context?.clientInfo;
+    if (!isClaudeCodeLocalMcpClient(clientInfo, environment)) {
+      if (message?.id === undefined || message.id === null) return null;
+      return { jsonrpc: "2.0", id: message.id, error: { code: -32000,
+        message: "FIPPO_CLAUDE_CODE_LOCAL_REQUIRED",
+        data: { message: "Use Claude Code Local in Desktop or CLI. Cowork and Code Cloud are unavailable on this connection." } } };
+    }
+    return dispatch(message, context);
+  };
+  handle.close = dispatch.close;
+  handle.hasPendingOAuth = dispatch.hasPendingOAuth;
+  return handle;
+};
+
+const runClaudeLocalMcpStdioHost = lane => runStdioHost({
+  origin: DEFAULT_ORIGIN,
+  handleMessage: desktopPresentation(createClaudeLocalMcpHandler({ lane })),
+  migrateClientConfiguration: async () => null, preservePlugin: () => null,
+  runtimeArguments: ["--claude-local", lane],
+});
+
 const runGenericMcpStdioHost = lane => {
   if (workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE !== "generic") {
     throw new Error("TRELIO_GENERIC_PROFILE_REQUIRED");
@@ -11433,9 +11491,10 @@ export const runMcpProfile = args => {
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost
       : desktopClient ? () => runTextDesktopStdioHost(desktopClient, { lane: args[1] })
         : isGenericMcpInvocation(args) ? () => runGenericMcpStdioHost(args[1])
-          : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
-            : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost
-              : async () => { throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED"); };
+          : isClaudeLocalMcpInvocation(args) ? () => runClaudeLocalMcpStdioHost(args[1])
+            : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
+              : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost
+                : async () => { throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED"); };
   return start();
 };
 

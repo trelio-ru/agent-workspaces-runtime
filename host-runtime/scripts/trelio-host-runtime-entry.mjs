@@ -16,7 +16,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getTextDesktopProfile, isDesktopOAuthInvocation, isGenericMcpInvocation,
+import { getTextDesktopProfile, isClaudeLocalMcpInvocation, isDesktopOAuthInvocation, isGenericMcpInvocation,
   requireTrelioComponentVersions, resolveTextDesktopClient } from "./trelio-component-versions.mjs";
 import { isDirectModuleInvocation } from "./trelio-local-path.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
@@ -51,7 +51,7 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
     && argumentsAfterMode[0] === "--multitool";
   const genericProfile = mode === "mcp" && isGenericMcpInvocation(argumentsAfterMode);
   if (mode === "mcp" && argumentsAfterMode.length && !kimiProfile && !desktopClient && !multiToolProfile && !codexProfile
-    && !genericProfile && !isDesktopOAuthInvocation(argumentsAfterMode)) {
+    && !genericProfile && !isClaudeLocalMcpInvocation(argumentsAfterMode) && !isDesktopOAuthInvocation(argumentsAfterMode)) {
     throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED");
   }
 

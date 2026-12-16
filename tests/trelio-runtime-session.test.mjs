@@ -535,6 +535,83 @@ test("native Codex reuses the chat after the paired credential changes across pr
   ]);
 });
 
+test("Claude Local MCP signs its current model and effort through runtime registration and refresh", async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), "fippo-claude-proof-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const origin = "https://trelio.ru", threadId = crypto.randomUUID();
+  const config = path.join(home, ".claude");
+  const projectDirectory = path.join(config, "projects", home.replace(/[^A-Za-z0-9]/gu, "-"));
+  await mkdir(projectDirectory, { recursive: true });
+  const settings = [["claude-sonnet-5", "low"], ["claude-opus-5", "high"], ["claude-opus-5", "low"]];
+  const toolIds = settings.map((_, index) => "toolu_fixture_" + index);
+  await writeFile(path.join(projectDirectory, threadId + ".jsonl"), settings.map(([model, effort], index) =>
+    JSON.stringify({ type: "assistant", sessionId: threadId, effort,
+      message: { model, content: [{ type: "tool_use", id: toolIds[index] }] } })).join("\n") + "\n");
+  const environment = { ...process.env, HOME: home, USERPROFILE: home,
+    LOCALAPPDATA: path.join(home, "AppData", "Local"),
+    CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_SESSION_ID: threadId, CLAUDE_PROJECT_DIR: home,
+    CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_EFFORT: "max", TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1",
+    TRELIO_PLUGIN_VERSION: TEST_PLUGIN_VERSION, TRELIO_HOST_RUNTIME_VERSION: TEST_HOST_RUNTIME_VERSION };
+  const directory = resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: home });
+  await writePrivateJsonFile(path.join(directory, "credentials.json"),
+    { [origin]: { bridgeSessionToken: "twb_fixture_claude_mcp" } });
+
+  const registrations = [];
+  const expiresAt = new Date(Date.now() + 120_000).toISOString();
+  const server = createServer(async (request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/agent-workspaces/bridge-compatibility") {
+      response.end(JSON.stringify(buildTestBridgeCompatibility(request, "3.0.0")));
+    } else if (request.url?.startsWith("/api/agent-workspaces/runtime-policy/sessions")) {
+      const body = await readRequestBody(request);
+      const session = { schemaVersion: 1, runtimeSessionId: crypto.randomUUID(), expiresAt,
+        observation: body.observation, runtimeRefreshSupported: true };
+      registrations.push({ url: request.url, body, session });
+      response.end(JSON.stringify(session));
+    } else {
+      response.writeHead(500).end(JSON.stringify({ message: "Unexpected fixture request" }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  const source = `
+    const fetchToFixture = globalThis.fetch;
+    globalThis.fetch = (input, options) => {
+      const url = new URL(input);
+      if (url.origin !== ${JSON.stringify(origin)}) throw new Error("Unexpected origin");
+      return fetchToFixture(new URL(url.pathname + url.search,
+        ${JSON.stringify("http://127.0.0.1:" + server.address().port)}), options);
+    };
+    const { prepareClaudeLocalMcpToolArguments } = await import(${JSON.stringify(new URL("../host-runtime/scripts/trelio-runtime-session.mjs", import.meta.url).href)});
+    for (const id of ${JSON.stringify([...toolIds, toolIds.at(-1)])}) {
+      const args = await prepareClaudeLocalMcpToolArguments({
+        toolName: "mcp__trelio__get_agent_instructions", input: { companySlug: "fixture" },
+        metadata: { "claudecode/toolUseId": id },
+      });
+      console.log(JSON.stringify(args.runtimeSessionProof));
+    }`;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], {
+    env: environment, timeout: 25_000,
+  });
+  const proofs = stdout.trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(proofs.length, 4);
+  assert.equal(registrations.length, 3);
+  assert.deepEqual(registrations.map(({ body }) => [body.observation.modelId, body.observation.effortLevel]), settings);
+  for (const [index, proof] of proofs.entries()) {
+    const { body, session, url } = registrations[Math.min(index, 2)];
+    assert.equal(body.observation.source, "claude_mcp");
+    assert.equal(body.clientSessionId, threadId);
+    assert.equal(proof.runtimeSessionId, session.runtimeSessionId);
+    if (index === 1 || index === 2) assert.ok(url.endsWith("/" + registrations[index - 1].session.runtimeSessionId + "/refresh"));
+    assert.equal(crypto.verify(null, Buffer.from(["trelio-runtime-proof-v1", proof.runtimeSessionId,
+      "get_agent_instructions", proof.issuedAt, proof.nonce].join("\n")),
+    crypto.createPublicKey({ key: Buffer.from(body.publicKeySpki, "base64url"), type: "spki", format: "der" }),
+    Buffer.from(proof.signature, "base64url")), true);
+  }
+  assert.notEqual(proofs[2].nonce, proofs[3].nonce);
+});
+
 test("Codex never borrows effort from a different model or turn", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "trelio-runtime-observation-"));
   const transcript = path.join(home, "rollout.jsonl");

@@ -269,7 +269,7 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
           remoteServerName: claudeMcp ? "fippo" : CLAUDE_TRELIO_MCP_SERVER,
           localServerName: claudeMcp ? "fippo-remote-skills" : "plugin:trelio-agent-workspaces:trelio-remote-skills",
           proves: ["remote_mcp_registration", "local_mcp_registration"],
-          doesNotProve: ["oauth_bearer_usable", "hook_approved", "runtime_proof"],
+          doesNotProve: ["oauth_bearer_usable", ...(claudeMcp ? [] : ["hook_approved"]), "runtime_proof"],
         },
       }
 );
@@ -295,7 +295,7 @@ const buildPluginAction = (local) => local.plugin?.installation === "claude_mcp"
   reasonCode: local.plugin.issues[0],
   issues: local.plugin.issues,
   authority: "claude_user_settings",
-  nextStep: "Проверь регистрацию MCP и hooks в профиле Claude Code. Сохрани настройки других серверов и решение пользователя о доверии. Для восстановления отсутствующей регистрации используй bridge claude install.",
+  nextStep: "Проверь прямую регистрацию MCP для Claude Code Local. Для восстановления или миграции регистрации используй bridge claude install и открой новую локальную сессию.",
 } : ({
   code: "REPAIR_LOADED_PLUGIN_SHELL",
   reasonCode: "TRELIO_LOADED_PLUGIN_INCONSISTENT",
@@ -689,7 +689,7 @@ export const buildTrelioInstallationDiagnostic = ({
         successProves: "oauth_bearer_usable_for_current_client_process",
         ...(clientKind === "claude-code" ? { recovery: buildClaudeOAuthRecovery(local.plugin?.installation === "claude_mcp") } : {}),
       },
-      hook: codexMcpRuntime || ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? { state: "not_applicable", nextTools: [] } : {
+      hook: codexMcpRuntime || local.plugin?.hooks?.runtimeAdmission === "claude_mcp" || ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? { state: "not_applicable", nextTools: [] } : {
         state: startupBlocked ? "blocked_by_local_startup" : "client_managed_unknown",
         nextTools: startupBlocked ? [] : ["get_agent_instructions", "get_task"],
         successProves: "approved_hook_added_valid_one_use_runtime_proof",
