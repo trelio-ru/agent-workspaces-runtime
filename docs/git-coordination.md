@@ -214,22 +214,29 @@ Waiting/running/verified states do not invoke a model. Terminal outcomes and
 observation failures produce bounded structural callbacks, without raw logs,
 credentials, inherited app pipes, tool proofs or model/account environment.
 
-Delivery uses the installed native `codex queue --thread UUID --message TEXT`.
-This has been exercised with a busy and an idle original Desktop chat. A command
-exit code is not agent completion; `--resume` is not required for the observed
-running-Desktop queue consumer and can warn when no separate daemon exists.
-Application restart delivery is a required durable/native-queue property, but
-has not been established by the live Mac acceptance test. Do not claim offline
-or unloaded-Desktop delivery from those two successful cases alone.
+The service opens the installed Codex App Server over private stdio and uses
+the local queue through `thread/queue/add`. It sends the exact original thread ID
+and one text input. It does not start a turn, resume a thread or require a daemon.
+A matching client message ID, native submission UUID and exact input confirm
+queue acceptance. Desktop consumption and the final agent acknowledgement
+are separate. Queue read-back alone cannot prove delivery after a Desktop restart.
 
-Before its single native write, the service durably creates an exclusive attempt
-marker. Concurrent drains, process restart and lost replies never repeat it.
-Ambiguous writes remain `uncertain`; only positive evidence from the public
-App Server queue/history reader can reconcile them as accepted. Bounded absence
-is never permission to send again. The reader never resumes the thread or starts
-a turn: a separate reader can report an active GUI turn as interrupted, so that
-status must not be used as ownership or completion evidence. A damaged individual
-registration produces a local diagnostic without starving other repositories.
+Initialization has a separate 30-second budget. A startup failure before the
+write leaves the event pending for the next launchd pass. See `--inspect EVENT`
+for its last startup diagnostic. After initialization, the sender acquires
+the same exclusive attempt as cancellation and persists the exact callback
+before issuing the single add. Allow the thread store up to two minutes
+for its response. Persist an exact receipt before waiting for process shutdown.
+On a missing or mismatched reply retain the attempt, mark delivery uncertain
+and record a closed reason in `deliveryIssue`. Never journal native output.
+
+Fresh submissions go first. Each pass checks at most one earlier ambiguous
+attempt, rotating across events with a private cursor. Only the exact input
+in the public App Server queue or a matching user message in history confirms
+acceptance. Keep the original callback text for earlier versions. A bounded
+absence, failed probe or interrupted GUI turn cannot authorize a second add
+or a takeover. A damaged registration produces a local diagnostic without
+blocking other repositories.
 
 A callback is clearly labelled automatic data about previously authorized work,
 not a new human request or release authority. Read canonical AGENTS.md, inspect

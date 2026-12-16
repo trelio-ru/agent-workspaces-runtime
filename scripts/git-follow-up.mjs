@@ -10,7 +10,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const VERSION = 2;
+const VERSION = 3;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX = /^[a-f0-9]{64}$/u;
 const TICKET = /^\d{12}$/u;
@@ -270,14 +270,77 @@ export function callbackText(row) {
     + `После проверки отметь получение через ${JSON.stringify([row.node, row.serviceScript, '--ack', row.id])}. Это подтверждение получения, не доказательство успешной интеграции. Затем доведи разрешённую работу до результата или сообщи конкретный блокер. Другие результаты в этом чате относятся к своим clone и тикетам.`;
 }
 
-function queueNative(row) {
-  const result = spawnSync(row.cli, ['queue', '--thread', row.threadId, '--message', callbackText(row)], {
-    cwd: row.canonical, env: nativeEnvironment(row), encoding: 'utf8', timeout: 30_000, maxBuffer: 64 * 1024});
-  const match = /^Queued message ([a-f0-9-]+) for thread ([a-f0-9-]+)\.\s*$/u.exec(result.stdout ?? '');
-  if (!result.error && result.status === 0 && !result.stderr && match?.[2] === row.threadId && UUID.test(match[1])) return {queuedId: match[1]};
-  // Any started write with an unknown result retains its one-use attempt.
-  // Restart/timeout/nonzero cannot authorize a blind second queue write.
-  return {uncertain: true};
+// Use the same local queue as "codex queue", but distinguish startup from
+// the single mutating frame. A slow startup or lost initialize reply has sent
+// nothing. Conversely a queue receipt is final even if shutdown hangs or the
+// CLI writes diagnostics. No daemon, thread/resume or turn/start is involved.
+class NativeError extends Error {}
+async function openNative(row, timeout = 5000) {
+  const child = spawn(row.cli, ['app-server', '--listen', 'stdio://'], {
+    cwd: row.canonical, env: nativeEnvironment(row), stdio: ['pipe', 'pipe', 'ignore']});
+  let sequence = 0, buffer = '', pending, failed;
+  const fail = code => {
+    failed ??= new NativeError(code);
+    pending?.reject(failed);
+  };
+  const closed = new Promise(resolve => child.once('close', () => { fail('closed'); resolve(); }));
+  child.on('error', () => fail('process_error'));
+  child.stdin.on('error', () => fail('input_closed'));
+  child.stdout.on('error', () => fail('output_closed'));
+  // Frames can split a UTF-8 character in the Russian callback. Decoding
+  // chunks separately would turn a valid acknowledgement into a mismatch.
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    if (failed) return;
+    buffer += chunk;
+    if (buffer.length > 2 * 1024 * 1024) return fail('frame_limit');
+    while (buffer.includes('\n')) {
+      const index = buffer.indexOf('\n'), line = buffer.slice(0, index); buffer = buffer.slice(index + 1);
+      let value; try { value = JSON.parse(line); } catch { return fail('invalid_frame'); }
+      if (pending && value?.id === pending.id) {
+        if (value.error) return fail('refused');
+        pending.resolve(value.result);
+      }
+    }
+  });
+  const request = async (method, params, budget = timeout) => {
+    if (failed) throw failed;
+    const id = ++sequence, timer = setTimeout(() => fail('timeout'), budget);
+    try {
+      return await new Promise((resolve, reject) => {
+        pending = {id, resolve, reject};
+        child.stdin.write(JSON.stringify({id, method, params}) + '\n');
+      });
+    } finally { clearTimeout(timer); pending = undefined; }
+  };
+  const close = async () => {
+    child.stdin.end();
+    // This is our own private stdio child. Bound teardown independently of
+    // the receipt so one wedged process cannot block future launchd passes.
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+    await closed; clearTimeout(timer);
+  };
+  try {
+    await request('initialize', {clientInfo: {name: 'trelio_git_follow_up', version: '1'}, capabilities: {experimentalApi: true}});
+    child.stdin.write(JSON.stringify({method: 'initialized', params: {}}) + '\n');
+    return {request, close};
+  } catch (error) { await close(); throw error; }
+}
+
+const exactInput = (input, expected) => Array.isArray(input) && input.length === 1
+  && input[0]?.type === 'text' && input[0].text === expected;
+
+async function queueNative(row, request) {
+  const clientUserMessageId = randomUUID(), text = callbackText(row);
+  // Correlate the native reply with this one write. The UUID is NOT a retry
+  // key. Leave time for the local thread store under load, independently of
+  // the startup budget that used to consume the entire CLI timeout.
+  const {queuedSubmission: item} = await request('thread/queue/add', {
+    threadId: row.threadId, clientUserMessageId, input: [{type: 'text', text}],
+  }, 120_000) ?? {};
+  if (item?.clientUserMessageId !== clientUserMessageId || !UUID.test(item.id)
+      || !exactInput(item.input, text)) throw new NativeError('receipt_mismatch');
+  return {queuedId: item.id};
 }
 
 /** Reconcile only positive native evidence. A separate App Server reader may
@@ -285,51 +348,74 @@ function queueNative(row) {
  * a bounded page is used as permission to send again or acquire its writer.
  */
 export async function nativeContains(row) {
-  const child = spawn(row.cli, ['app-server', '--listen', 'stdio://'], {
-    cwd: row.canonical, env: nativeEnvironment(row), stdio: ['pipe', 'pipe', 'ignore']});
-  let sequence = 0, buffer = '', pending;
-  const closed = new Promise(resolve => child.once('close', resolve));
-  child.on('error', () => pending?.reject(Error('Native read failed')));
-  child.stdin.on('error', () => pending?.reject(Error('Native input closed')));
-  child.stdout.on('data', chunk => {
-    buffer += chunk;
-    if (buffer.length > 2 * 1024 * 1024) { pending?.reject(Error('Native read bound')); return; }
-    while (buffer.includes('\n')) {
-      const index = buffer.indexOf('\n'), line = buffer.slice(0, index); buffer = buffer.slice(index + 1);
-      let value; try { value = JSON.parse(line); } catch { pending?.reject(Error('Invalid native frame')); continue; }
-      if (pending && value.id === pending.id) value.error ? pending.reject(Error('Native read refused')) : pending.resolve(value.result);
-    }
-  });
-  const request = (method, params) => new Promise((resolve, reject) => {
-    const id = ++sequence, timer = setTimeout(() => reject(Error('Native read timeout')), 5000);
-    pending = {id, resolve: value => { clearTimeout(timer); resolve(value); }, reject: error => { clearTimeout(timer); reject(error); }};
-    child.stdin.write(JSON.stringify({id, method, params}) + '\n');
-  });
+  const {request, close} = await openNative(row);
   try {
-    await request('initialize', {clientInfo: {name: 'trelio_git_follow_up', version: '1'}, capabilities: {experimentalApi: true}});
-    child.stdin.write(JSON.stringify({method: 'initialized', params: {}}) + '\n');
     const expected = callbackText(row);
-    const exactInput = input => Array.isArray(input) && input.length === 1
-      && input[0].type === 'text' && input[0].text === expected;
-    for (const method of ['thread/queue/list', 'thread/turns/list']) {
-      const result = await request(method, {threadId: row.threadId, limit: 50});
-      // A quoted marker in an agent message, tool log or an unrelated human
-      // prompt is not evidence of this exact native queued submission.
-      if (method === 'thread/queue/list' && result.data?.some(item => exactInput(item.input))) return true;
-      if (method === 'thread/turns/list' && result.data?.some(turn => turn.items?.some(item =>
-        item.type === 'userMessage' && exactInput(item.content)))) return true;
-    }
-    return false;
-  } finally {
-    child.stdin.end();
-    const timer = setTimeout(() => child.kill('SIGTERM'), 5000);
-    await closed; clearTimeout(timer);
-  }
+    const params = {threadId: row.threadId, limit: 50};
+    const queue = await request('thread/queue/list', params);
+    if (queue.data?.some(item => exactInput(item.input, expected))) return true;
+    // Quoted markers, tool logs and assistant messages aren't user input.
+    const history = await request('thread/turns/list', {...params, deferImages: true});
+    return history.data?.some(turn => turn.items?.some(item =>
+      item.type === 'userMessage' && exactInput(item.content, expected))) ?? false;
+  } finally { await close(); }
 }
 
-export async function drain({root = stateRoot(), observe = observation, send = queueNative, contains = nativeContains} = {}) {
+// Only fixed categories enter the journal, never native error text, thread
+// content or stderr. In particular, distinguish a retryable startup from a
+// lost response after the send fence.
+const reason = error => error instanceof NativeError ? error.message : 'unknown';
+async function deliver(root, row, send) {
+  const file = recordPath(root, row.id), attempt = path.join(root, 'events', row.id + '.attempt');
+  let native;
+  if (!send) {
+    try { native = await openNative(row, 30_000); }
+    catch (error) {
+      // A concurrent cancellation or successful sender owns the registration.
+      // Keep startup diagnostics separate so they cannot roll its state back.
+      directory(path.join(root, 'diagnostics'));
+      save(path.join(root, 'diagnostics', row.id + '.json'),
+        {code: 'startup_' + reason(error), at: new Date().toISOString()});
+      return;
+    }
+  }
+  try {
+    // Cancellation, concurrent senders and restarts share this durable fence.
+    // Acquire it only after initialization, immediately before the only add.
+    try { once(attempt, {at: new Date().toISOString()}); }
+    catch (error) { if (error.code === 'EEXIST') return; throw error; }
+    save(file, row);
+    let receipt;
+    try { receipt = await (send ? send(row) : queueNative(row, native.request)); }
+    catch (error) { receipt = {issue: reason(error)}; }
+    const latest = inspectEvent(root, row.id);
+    if (latest.delivery === 'handled' || latest.delivery === 'queued') return;
+    const outcome = receipt?.queuedId ? {delivery: 'queued', queuedId: receipt.queuedId}
+      : {delivery: 'uncertain', deliveryIssue: 'queue_' + (receipt?.issue ?? 'unknown')};
+    save(file, {...latest, ...outcome});
+  } finally { await native?.close(); }
+}
+
+// Rechecking every old ambiguous write in filename order used to start a
+// separate Codex process per event BEFORE some new notifications. A single
+// round-robin read after fresh work bounds that cost across launchd ticks.
+// The cursor is only a scheduling hint. It never authorizes a write.
+async function reconcile(root, ids, contains) {
+  if (!ids.length) return;
+  const cursor = path.join(root, 'reconciliation.json');
+  const after = fs.existsSync(cursor) ? load(cursor).after : '';
+  const id = ids.find(candidate => candidate > after) ?? ids[0];
+  save(cursor, {after: id});
+  const row = inspectEvent(root, id);
+  if (row.delivery !== 'uncertain' || !await contains(row).catch(() => false)) return;
+  const latest = inspectEvent(root, id);
+  if (latest.delivery === 'uncertain') save(recordPath(root, id), {...latest, delivery: 'queued', reconciledAt: new Date().toISOString()});
+}
+
+export async function drain({root = stateRoot(), observe = observation, send, contains = nativeContains} = {}) {
   if (!fs.existsSync(path.join(root, 'events'))) return;
   check(root, true); check(path.join(root, 'events'), true);
+  const uncertain = [];
   for (const name of fs.readdirSync(path.join(root, 'events')).sort()) {
     if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue;
     const file = path.join(root, 'events', name);
@@ -347,28 +433,16 @@ export async function drain({root = stateRoot(), observe = observation, send = q
     if (fs.existsSync(attempt)) {
       check(attempt);
       if (row.delivery === 'pending' || row.delivery === 'sending') save(file, {...row, delivery: 'uncertain'});
-      if (await contains(row).catch(() => false)) {
-        const latest = inspectEvent(root, row.id);
-        if (latest.delivery !== 'handled') save(file, {...latest, delivery: 'queued', reconciledAt: new Date().toISOString()});
-      }
+      uncertain.push(row.id);
       continue;
     }
     let result;
     try { result = observe(row); }
     catch { result = {id: row.ticketId, state: 'observation_error'}; }
     if (!result || ACTIVE.has(result.state)) continue;
-    // O_EXCL is the persistent one-use send fence. Concurrent drains, equal
-    // ticket IDs across repositories, process death and missing ACKs cannot
-    // create a second native message for this event. Never remove this marker.
-    try { once(attempt, {at: new Date().toISOString()}); }
-    catch (error) { if (error.code === 'EEXIST') continue; throw error; }
-    const sending = {...row, ticketId: result.id, observedState: result.state, delivery: 'sending'};
-    save(file, sending);
-    let receipt; try { receipt = send(sending); } catch { receipt = {uncertain: true}; }
-    const latest = inspectEvent(root, row.id);
-    if (latest.delivery !== 'handled') save(file, {...latest,
-      delivery: receipt.queuedId ? 'queued' : 'uncertain', ...(receipt.queuedId ? {queuedId: receipt.queuedId} : {})});
+    await deliver(root, {...row, ticketId: result.id, observedState: result.state, delivery: 'sending'}, send);
   }
+  await reconcile(root, uncertain, contains);
 }
 
 export function acknowledgeEvent(root, id) {
@@ -398,7 +472,12 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === filename) {
   const [operation, id] = process.argv.slice(2);
   try {
     if (operation === '--drain' && !id) await drain();
-    else if (operation === '--inspect' && id) console.log(JSON.stringify(inspectEvent(stateRoot(), id)));
+    else if (operation === '--inspect' && id) {
+      const row = inspectEvent(stateRoot(), id);
+      const diagnostic = path.join(stateRoot(), 'diagnostics', id + '.json');
+      if (row.delivery === 'pending' && fs.existsSync(diagnostic)) row.lastDiagnostic = load(diagnostic);
+      console.log(JSON.stringify(row));
+    }
     else if (operation === '--ack' && id) console.log(JSON.stringify(acknowledgeEvent(stateRoot(), id)));
     else throw Error('Use --drain, --inspect EVENT or --ack EVENT');
   } catch (error) { console.error(error.message); process.exitCode = 1; }

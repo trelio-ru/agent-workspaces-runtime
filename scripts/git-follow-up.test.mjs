@@ -180,6 +180,100 @@ test('service does not inherit tool proof, app pipe or model/account environment
   assert.throws(() => nativeContext({CODEX_THREAD_ID: 'bad', CODEX_APP_RUNTIME_CLI_PATH: '/bin/codex'}), /Invalid/);
 });
 
+// Exercise the real stdio boundary. The child knows only a disposable chat,
+// checks the persisted fence at write time and never sends data to a model.
+function nativeFixture(f, registration) {
+  const mode = path.join(f.root, 'mode'), log = path.join(f.root, 'requests');
+  const marker = path.join(f.store, 'events', registration.eventId + '.attempt');
+  fs.writeFileSync(path.join(f.root, 'package.json'), '{"type":"module"}');
+  fs.writeFileSync(f.context.cli, `#!${process.execPath}
+import fs from 'node:fs';
+import readline from 'node:readline';
+const mode = fs.readFileSync(${JSON.stringify(mode)}, 'utf8');
+const marker = ${JSON.stringify(marker)};
+const reply = value => process.stdout.write(JSON.stringify(value) + '\\n');
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const {method, id, params} = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(log)}, method + '\\n');
+  if (method === 'initialize') {
+    if (mode === 'offline') return reply({id, error:{message:'PRIVATE NATIVE ERROR'}});
+    return reply({id, result:{}});
+  }
+  if (method === 'initialized') return;
+  if (method !== 'thread/queue/add') return reply({id, result:{data:[]}});
+  if (!fs.existsSync(marker) || params.threadId !== ${JSON.stringify(f.context.threadId)}
+      || !params.input[0].text.includes(${JSON.stringify('GIT_FOLLOW_UP:' + registration.eventId)})) process.exit(2);
+  if (mode === 'lost') process.exit(3);
+  if (mode === 'refused') return reply({id, error:{message:'PRIVATE NATIVE ERROR'}});
+  const queuedSubmission = {id:'22222222-2222-3333-4444-555555555555',
+    clientUserMessageId:params.clientUserMessageId, input:params.input};
+  if (mode === 'foreign') queuedSubmission.clientUserMessageId = 'other';
+  if (mode === 'wrong_text') queuedSubmission.input[0].text = 'other';
+  // An exact reply before teardown remains authoritative even if the child
+  // later fails. Force the UTF-8 boundary inside a Cyrillic character.
+  process.stderr.write('PRIVATE NATIVE WARNING');
+  const bytes = Buffer.from(JSON.stringify({id, result:{queuedSubmission}}) + '\\n');
+  const split = bytes.indexOf('А') + 1;
+  process.stdout.write(bytes.subarray(0, split));
+  setTimeout(() => process.stdout.write(bytes.subarray(split)), 10);
+  process.exitCode = 4;
+});
+`, {mode: 0o700});
+  return {marker, setMode: value => fs.writeFileSync(mode, value),
+    requests: () => fs.readFileSync(log, 'utf8').trim().split('\n')};
+}
+
+test('failed Codex startup leaves add available, concurrent recovery accepts one exact reply despite stderr and late exit', async t => {
+  const f = fixture(t), reg = f.register(), cli = nativeFixture(f, reg);
+  const pass = () => drain({root: f.store, observe: f.observe});
+  cli.setMode('offline');
+  await pass();
+  assert.deepEqual(cli.requests(), ['initialize']);
+  assert.equal(fs.existsSync(cli.marker), false);
+  assert.equal(inspectEvent(f.store, reg.eventId).delivery, 'pending');
+  const diagnostic = fs.readFileSync(path.join(f.store, 'diagnostics', reg.eventId + '.json'), 'utf8');
+  assert.equal(JSON.parse(diagnostic).code, 'startup_refused');
+  assert.doesNotMatch(diagnostic, /PRIVATE/);
+  cli.setMode('ready');
+  await Promise.all([pass(), pass()]);
+  await pass();
+  const row = inspectEvent(f.store, reg.eventId);
+  assert.equal(row.delivery, 'queued');
+  assert.equal(row.queuedId, '22222222-2222-3333-4444-555555555555');
+  assert.equal(cli.requests().filter(method => method === 'thread/queue/add').length, 1);
+  assert.doesNotMatch(JSON.stringify(row), /PRIVATE/);
+});
+
+test('lost, refused and mismatched native replies keep the attempt and only allow read-back', async t => {
+  for (const [mode, issue] of Object.entries({lost: 'closed', refused: 'refused', foreign: 'receipt_mismatch', wrong_text: 'receipt_mismatch'})) {
+    const f = fixture(t), reg = f.register(), cli = nativeFixture(f, reg);
+    cli.setMode(mode);
+    await drain({root: f.store, observe: f.observe});
+    const row = inspectEvent(f.store, reg.eventId);
+    assert.equal(row.delivery, 'uncertain');
+    assert.equal(row.deliveryIssue, 'queue_' + issue);
+    assert.doesNotMatch(JSON.stringify(row), /PRIVATE/);
+    cli.setMode('ready');
+    await drain({root: f.store, observe: f.observe});
+    assert.deepEqual(cli.requests(), ['initialize', 'initialized', 'thread/queue/add',
+      'initialize', 'initialized', 'thread/queue/list', 'thread/turns/list']);
+  }
+});
+
+test('fresh callbacks precede a rotating single historical read even after restart', async t => {
+  const f = fixture(t);
+  const ids = ['a', 'b', 'c', 'd'].map(key => f.register(key).eventId).sort();
+  const fresh = ids.pop(), events = [];
+  for (const id of ids) fs.writeFileSync(path.join(f.store, 'events', id + '.attempt'), '{}', {mode: 0o600});
+  const pass = () => drain({root: f.store, observe: f.observe,
+    send: row => { events.push('send ' + row.id); return {queuedId: f.context.threadId}; },
+    contains: async row => { events.push('read ' + row.id); throw Error('temporary failure'); }});
+  await pass();
+  assert.deepEqual(events, ['send ' + fresh, 'read ' + ids[0]]);
+  await pass(); await pass(); await pass();
+  assert.deepEqual(events.slice(2), [ids[1], ids[2], ids[0]].map(id => 'read ' + id));
+});
+
 test('real native metadata child reconciles a marker without resume, turn start or model invocation', async t => {
   const f = fixture(t), registration = f.register(), row = inspectEvent(f.store, registration.eventId);
   const cli = f.context.cli, requests = path.join(f.root, 'requests');
