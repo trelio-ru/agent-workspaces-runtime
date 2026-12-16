@@ -79,12 +79,12 @@ const mockMultiToolLauncher = async () => {
   return { loader, dependencies: { multiToolLauncher: { pluginRoot } } };
 };
 
-for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"]) {
+for (const clientKind of ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"]) {
   test(`${clientKind} binds and refreshes the folder without replacing personal instructions`, async () => {
     const root = await makeRoot();
     const personal = "# Personal\n\nKeep my formatting.\n";
     await fs.writeFile(path.join(root, "AGENTS.md"), personal);
-    const native = ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(clientKind);
+    const native = ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind);
     const { dependencies } = clientKind === "multitool" ? await mockMultiToolLauncher() : {};
     await assert.rejects(handleToolCall("https://trelio.example", "diagnose_trelio_installation", {
       clientKind, intent: "folder_onboarding",

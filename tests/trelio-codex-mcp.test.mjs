@@ -2123,7 +2123,7 @@ test("desktop and unified MCP publish clean Fippo catalogs without mutating save
       ({ name, title: "Trelio", description: "Use continue_trelio_local_action.", inputSchema: { type: "object" } })) });
   const handlers = [createCodexUnifiedMcpHandler({ connect }), createKimiLocalMcpHandler(),
     createKimiMcpHandler({ connection: connect() }), createKimiMcpHandler({ connection: connect(), multiTool: true })];
-  for (const nativeClient of ["mimo-desktop", "minimax-code"]) {
+  for (const nativeClient of ["mimo-desktop", "minimax-code", "opencode-desktop"]) {
     handlers.push(createKimiLocalMcpHandler({ nativeClient }), createKimiMcpHandler({ nativeClient, connection: connect() }));
   }
   for (const original of handlers) {

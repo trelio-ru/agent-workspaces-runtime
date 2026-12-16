@@ -94,5 +94,22 @@ export const getDesktopOAuthProfile = client => Object.hasOwn(desktopOAuthProfil
 export const isDesktopOAuthInvocation = args =>
   args.length === 2 && args[0] === "--desktop-oauth" && Boolean(getDesktopOAuthProfile(args[1])?.id);
 
+// Both executable boundaries use this same closed list. A desktop selector
+// chooses a private namespace and a pair of stdio lanes. It cannot activate
+// the hook-based host or a different client's OAuth grant.
+const textDesktopProfiles = new Map([
+  ["mimo-desktop", { label: "Xiaomi MiMo Desktop", errorPrefix: "TRELIO_MIMO" }],
+  ["minimax-code", { label: "MiniMax Code", errorPrefix: "TRELIO_MINIMAX_CODE" }],
+  ["opencode-desktop", { label: "OpenCode Desktop", errorPrefix: "FIPPO_OPENCODE" }],
+]);
+export const getTextDesktopProfile = client => textDesktopProfiles.get(client);
+export const resolveTextDesktopClient = args => {
+  if (args.length !== 2 || !["remote", "local"].includes(args[1])) return null;
+  for (const client of textDesktopProfiles.keys()) {
+    if (args[0] === "--" + client) return client;
+  }
+  return null;
+};
+
 export const isGenericMcpInvocation = args =>
   args.length === 2 && args[0] === "--generic" && ["remote", "local"].includes(args[1]);

@@ -12,7 +12,7 @@ export const ACCOUNT_CAPABILITY = 'local-accounts-v1';
 export const ACCOUNT_LIMIT = 64;
 // Same desktop profile values that isolate the client's OAuth and bridge
 // grants. These names also address the pre-sharing provider vaults on disk.
-export const NATIVE_SKILL_ACCOUNT_PROFILES = Object.freeze(['kimi-work', 'multitool', 'mimo-desktop', 'minimax-code', 'generic']);
+export const NATIVE_SKILL_ACCOUNT_PROFILES = Object.freeze(['kimi-work', 'multitool', 'mimo-desktop', 'minimax-code', 'opencode-desktop', 'generic']);
 export const LEGACY_SKILL_ACCOUNT_PROFILES = Object.freeze(['base', ...NATIVE_SKILL_ACCOUNT_PROFILES]);
 export const ACCOUNT_MINIMUM_HOST_VERSION = '3.7.0';
 export const ACCOUNT_SETUP_REQUIRED = 'ACCOUNT_SETUP_REQUIRED';

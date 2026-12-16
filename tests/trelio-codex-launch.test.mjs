@@ -20,6 +20,7 @@ test("desktop onboarding opens browser confirmation on the working site and fini
   const cases = [
     { clientKind: "minimax-code", apiOrigin: "https://trelio.ru", browserOrigin: "https://fippo.to" },
     { clientKind: "mimo-desktop", apiOrigin: "https://fippo.ru", browserOrigin: "https://fippo.to" },
+    { clientKind: "opencode-desktop", apiOrigin: "https://fippo.to", browserOrigin: "https://fippo.to" },
     { clientKind: "minimax-code", apiOrigin: "https://fippo.to", browserOrigin: "https://fippo.to" },
     { clientKind: "minimax-code", apiOrigin: "https://trelio.example", browserOrigin: "https://trelio.example" },
   ];

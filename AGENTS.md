@@ -3073,6 +3073,9 @@ recovery; Kimi's short aliases belong to Kimi only.
 [MiniMax Code](docs/agent-workspace-runtime.md#minimax-code) shares these two
 stdio lanes with standard MCP JSON, its own OAuth/bridge namespace, and the
 common native folder planner.
+[OpenCode Desktop](docs/agent-workspace-runtime.md#opencode-desktop) uses both
+lanes via v2 `mcp.servers` on Windows and macOS. Keep its Fippo-only OAuth
+registration and shared local profile independent of Codex hooks.
 [MultiTool](docs/agent-workspace-runtime.md#мультитул) uses the same signed loader
 and an independent OAuth/bridge namespace. The Windows/macOS installer
 returns one config entry. MiMo returns two entries on the same platforms.

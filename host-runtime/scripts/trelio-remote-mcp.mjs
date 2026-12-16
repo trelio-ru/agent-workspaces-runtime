@@ -71,6 +71,8 @@ import {
   getDesktopOAuthProfile,
   getHostRuntimeVersion,
   isDesktopOAuthInvocation,
+  getTextDesktopProfile,
+  resolveTextDesktopClient,
   isGenericMcpInvocation,
 } from "./trelio-component-versions.mjs";
 
@@ -5049,7 +5051,7 @@ const LOCAL_TOOLS = [
       properties: {
         clientKind: {
           type: "string",
-          enum: ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"],
+          enum: ["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"],
           description: "Точный текущий клиент; не выводите его только из CLAUDE_PLUGIN_ROOT.",
         },
         intent: {
@@ -7188,7 +7190,8 @@ const handleToolCallWithoutSkillHints = async (
     if (rawArguments?.intent === "onboarding" && rawArguments?.folderOnboarding?.confirmBrowser === true) {
       const { clientKind, folderOnboarding } = rawArguments;
       const providers = { codex: "codex", "claude-code": "claude", cursor: "cursor-grok", antigravity: "antigravity",
-        "deepseek-harness": "deepseek", "kimi-work": "kimi-work", multitool: "multitool", "mimo-desktop": "mimo-desktop", "minimax-code": "minimax-code" };
+        "deepseek-harness": "deepseek", "kimi-work": "kimi-work", multitool: "multitool", "mimo-desktop": "mimo-desktop", "minimax-code": "minimax-code",
+        "opencode-desktop": "opencode-desktop" };
       const registerFolder = Object.hasOwn(folderOnboarding, "folderPath");
       const registerMultiToolFolder = registerFolder && clientKind === "multitool"
         && workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE === "multitool";
@@ -7270,7 +7273,7 @@ const handleToolCallWithoutSkillHints = async (
       || typeof rawArguments !== "object"
       || Array.isArray(rawArguments)
       || Object.keys(rawArguments).some((key) => !["clientKind", "intent", "folderOnboarding", "readTarget"].includes(key))
-      || !["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(rawArguments.clientKind)
+      || !["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(rawArguments.clientKind)
       || !["diagnostics", "onboarding", "folder_onboarding"].includes(rawArguments.intent)
       || (folderOnboardingIntent && !rawArguments.folderOnboarding)
       || (rawArguments.intent === "onboarding" && rawArguments.folderOnboarding !== undefined)
@@ -7299,7 +7302,7 @@ const handleToolCallWithoutSkillHints = async (
       clientKind: rawArguments.clientKind,
       includeHookStartup: diagnostics
         && !codexMcpRuntime
-        && !["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(rawArguments.clientKind),
+        && !["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(rawArguments.clientKind),
       signal: stageSignal,
     });
     const inspectLegacyCodex = async (stageSignal) => {
@@ -8913,13 +8916,6 @@ export const runStdioHost = async ({
  * it performs no OAuth, filesystem or tool registration until apply is called.
  * The generated Cordis wrapper exports only deepseekHarnessPlugin.
  */
-// These clients use the same two stdio lanes and the actual native tool names.
-// A separate profile binds OAuth consent and private bridge state to each client.
-const textDesktopMcpProfiles = new Map([
-  ["mimo-desktop", { label: "Xiaomi MiMo Desktop", errorPrefix: "TRELIO_MIMO" }],
-  ["minimax-code", { label: "MiniMax Code", errorPrefix: "TRELIO_MINIMAX_CODE" }],
-]);
-
 export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
   createHarnessContinuations, createHarnessConnection, applyHarnessAdapter, deepseekHarnessPlugin } = (() => {
   const name = "trelio-deepseek-harness";
@@ -9141,7 +9137,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     observeAccounts = observeSkillAccount, standaloneReadRecovery = false,
   } = {}) => {
     const desktopProfile = getDesktopOAuthProfile(nativeClient);
-    const textDesktopProfile = textDesktopMcpProfiles.get(nativeClient);
+    const textDesktopProfile = getTextDesktopProfile(nativeClient);
     if (!desktopProfile && !textDesktopProfile && !["deepseek-harness", "kimi-work", "multitool", "codex"].includes(nativeClient)) {
       throw fail("TRELIO_NATIVE_CLIENT_INVALID", "Неизвестный native OAuth client.");
     }
@@ -9165,7 +9161,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       namespace: `native-trelio-${nativeClient}-v1${isLegacy ? "" : "-fippo"}`, credentialFile:
         path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient,
           ...(isLegacy ? [] : ["fippo"]), "credential.json") });
-    const legacyVault = nativeVault(true);
+    // Profiles introduced after the rename have no historical grant. Use
+    // the Fippo discovery document and its private cell on the first read
+    // as well as on reconnect. Never import a generic Desktop connection.
+    const fippoOnly = publicProfile?.id?.startsWith("fippo_");
+    const legacyVault = fippoOnly ? null : nativeVault(true);
     const fippoVault = nativeVault(false);
     const readScopes = async (signal, issuer = ORIGIN) => {
       if (scopes) return scopes;
@@ -9197,11 +9197,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
       if (!isCodex && !scopes) {
         onStage?.("oauth_metadata");
-        await readScopes(signal);
+        await readScopes(signal, fippoOnly ? "https://fippo.to" : ORIGIN);
       }
       throwIfAborted(signal);
       onStage?.("credential_store");
-      const legacy = await legacyVault.read(ORIGIN, lookupIdentity(TRELIO_LEGACY_MCP_RESOURCE), { signal, onStage });
+      const legacy = await legacyVault?.read(ORIGIN, lookupIdentity(TRELIO_LEGACY_MCP_RESOURCE), { signal, onStage });
       throwIfAborted(signal);
       // A retained grant, even one that needs renewed consent, stays on its
       // original audience. A fresh profile gets a separate OS credential cell.
@@ -9768,7 +9768,7 @@ export const createKimiMcpHandler = ({
   nativeClient = "kimi-work", multiTool = false,
   connection = createHarnessConnection({ nativeClient }),
 } = {}) => {
-  const textDesktopProfile = textDesktopMcpProfiles.get(nativeClient);
+  const textDesktopProfile = getTextDesktopProfile(nativeClient);
   const clientLabel = multiTool ? "Мультитул" : textDesktopProfile?.label ?? "Kimi Work";
   const errorPrefix = multiTool ? "TRELIO_MULTITOOL" : textDesktopProfile?.errorPrefix ?? "TRELIO_KIMI";
   const authRequired = errorPrefix + "_AUTH_REQUIRED";
@@ -9965,7 +9965,7 @@ export const runKimiStdioHost = (options = {}) => {
 export const createKimiLocalMcpHandler = ({
   localMessage = handleLocalMcpMessage, nativeClient = "kimi-work", kimiRoutes = nativeClient === "kimi-work",
 } = {}) => async (message, options) => {
-  const textDesktopProfile = textDesktopMcpProfiles.get(nativeClient);
+  const textDesktopProfile = getTextDesktopProfile(nativeClient);
   const clientLabel = textDesktopProfile?.label ?? "Kimi Work";
   const unsupportedCode = `${textDesktopProfile?.errorPrefix ?? "TRELIO_KIMI"}_UNSUPPORTED_OPERATION`;
   if (!message || message.jsonrpc !== "2.0") return null;
@@ -10020,7 +10020,7 @@ export const runKimiLocalStdioHost = (options = {}) => {
 };
 
 const runTextDesktopStdioHost = (nativeClient, { lane, ...options }) => {
-  const profile = textDesktopMcpProfiles.get(nativeClient);
+  const profile = getTextDesktopProfile(nativeClient);
   if (!["remote", "local"].includes(lane)
     || workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE !== nativeClient) {
     throw new Error(`${profile.errorPrefix}_PROFILE_REQUIRED`);
@@ -11321,12 +11321,12 @@ if (isDirectModuleInvocation(import.meta.url)) {
   // This guard follows the native function declarations so neither carrier
   // can observe a partially initialized module during direct Node startup.
   const args = process.argv.slice(2);
+  const desktopClient = resolveTextDesktopClient(args);
   const start = args.length === 0 ? () => runStdioHost({ handleMessage: desktopPresentation(handleLocalMcpMessage) })
     : args.length === 2 && args[0] === "--codex" && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE, "app-compat"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "remote" ? runKimiStdioHost
       : args.length === 2 && args[0] === "--kimi-work" && args[1] === "local" ? runKimiLocalStdioHost
-      : args.length === 2 && args[0] === "--mimo-desktop" && ["remote", "local"].includes(args[1]) ? () => runMimoDesktopStdioHost({ lane: args[1] })
-      : args.length === 2 && args[0] === "--minimax-code" && ["remote", "local"].includes(args[1]) ? () => runTextDesktopStdioHost("minimax-code", { lane: args[1] })
+      : desktopClient ? () => runTextDesktopStdioHost(desktopClient, { lane: args[1] })
         : isGenericMcpInvocation(args) ? () => runGenericMcpStdioHost(args[1])
           : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
             : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost

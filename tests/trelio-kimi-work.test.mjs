@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
-import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallation, prepareMiniMaxCodeInstallation, prepareMultiToolInstallation, workspaceBridgeCredentialAccount } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { buildKimiWorkBundle, installKimiWorkBundle, prepareMimoDesktopInstallation, prepareMiniMaxCodeInstallation, prepareOpenCodeDesktopInstallation, prepareMultiToolInstallation, workspaceBridgeCredentialAccount } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createHarnessConnection, createDesktopOAuthMcpHandler, createKimiMcpHandler, createKimiLocalMcpHandler, remoteMcpHttpRequest, runKimiStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { connectRemoteMcpOAuth } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
 import { remoteMcpOAuthSessionAccount } from "../host-runtime/scripts/trelio-remote-mcp-oauth-vault.mjs";
@@ -25,9 +25,14 @@ const output = value => ({ content: [{ type: "text", text: "routing summary" }],
   _meta: { privateAppGrant: "must-never-be-serialized" } });
 
 test("all fixed native profiles negotiate gzip only for catalog reads", async () => {
-  for (const nativeClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "deepseek-harness"]) {
+  for (const nativeClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop", "deepseek-harness"]) {
     const methods = [];
-    const connection = createHarnessConnection({ nativeClient, httpJson: async () => ({ body: metadata }),
+    const connection = createHarnessConnection({ nativeClient, httpJson: async url => {
+      // No legacy metadata probe or legacy grant exists for OpenCode.
+      const issuer = nativeClient === "opencode-desktop" ? "https://fippo.to" : origin;
+      assert.equal(url, issuer + "/.well-known/oauth-authorization-server");
+      return { body: { ...metadata, issuer } };
+    },
       vault: { read: async () => ({ accessToken: "synthetic", expiresAt: Date.now() + 120_000 }) },
       httpRequest: async ({ payload }, options) => {
         methods.push([payload.method, options.acceptCatalogGzip === true]);
@@ -188,6 +193,7 @@ for (const { nativeClient, clientId } of [
   { nativeClient: "kimi-work", clientId: "fippo_kimi_work_agent_workspaces_v1" },
   { nativeClient: "multitool", clientId: "fippo_multitool_agent_workspaces_v1" },
   { nativeClient: "mimo-desktop", clientId: "fippo_mimo_desktop_agent_workspaces_v1" },
+  { nativeClient: "opencode-desktop", clientId: "fippo_opencode_desktop_agent_workspaces_v1" },
   { nativeClient: "minimax-code", clientId: "fippo_minimax_code_agent_workspaces_v1" },
   { nativeClient: "claude-code", clientId: "fippo_agent_workspaces_v1" },
   { nativeClient: "cursor", clientId: "fippo_cursor_local_agent_workspaces_v1" },
@@ -268,7 +274,7 @@ for (const { nativeClient, clientId } of [
     assert.equal(writes, 1, "valid existing authorization is reused");
     const resolved = { remoteMcp: { configFingerprint: "synthetic" } };
     const account = remoteMcpOAuthSessionAccount(origin, resolved, "native", nativeClient);
-    for (const otherClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "deepseek-harness",
+    for (const otherClient of ["codex", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop", "deepseek-harness",
       "claude-code", "cursor", "antigravity", "generic"].filter(client => client !== nativeClient)) {
       assert.notEqual(account, remoteMcpOAuthSessionAccount(origin, resolved, "native", otherClient));
     }
@@ -344,62 +350,79 @@ test("MiMo installer generates both JSONC entries and starts each through the si
   await assert.rejects(fs.stat(env.CODEX_HOME), { code: "ENOENT" });
 });
 
-test("MiniMax Code produces two standard stdio entries and starts both in its own namespace", async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-minimax-entry-"));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const root = await writeLocalRuntimeLoaderFixture(directory);
-  const options = { pluginRoot: root, configDirectory: path.join(directory, "bridge"),
-    platform: process.platform === "linux" ? "darwin" : process.platform };
-  const result = await prepareMiniMaxCodeInstallation(options);
-  assert.deepEqual(await prepareMiniMaxCodeInstallation(options), result);
-  assert.equal(result.installedInMiniMaxCode, false);
-  assert.deepEqual(Object.keys(result.mcpServers), ["fippo", "fippo-remote-skills"]);
-  const env = { ...process.env, HOME: directory, USERPROFILE: directory, LOCALAPPDATA: path.join(directory, "local"),
-    XDG_CACHE_HOME: path.join(directory, "cache"), CODEX_HOME: path.join(directory, "foreign-codex"),
-    TRELIO_PLUGIN_VERSION: "3.3.2", TRELIO_HOST_RUNTIME_VERSION: "3.36.0" };
-  if (process.platform !== "linux") {
-    // Use the ordinary bridge command on platforms where MiniMax Desktop is
-    // available. The private config lives under this test's home directory.
-    const entry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
-    const install = spawnSync(process.execPath, [entry, "bridge", "minimax", "install"], {
-      env: { ...env, TRELIO_PLUGIN_ROOT: root },
-      encoding: "utf8", timeout: 20_000,
-    });
-    assert.equal(install.status, 0, install.stderr);
-    const cliResult = JSON.parse(install.stdout);
-    assert.equal(cliResult.mcpServers.fippo.type, "stdio");
-    assert.equal(cliResult.mcpServers["fippo-remote-skills"].args[1], "local");
-  }
-  const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
-    params: { protocolVersion: "2025-03-26" } }) + "\n";
-  for (const [serverName, lane] of [["fippo", "remote"], ["fippo-remote-skills", "local"]]) {
-    const { type, command, args, enabled } = result.mcpServers[serverName];
-    assert.equal(type, "stdio");
-    assert.equal(enabled, true);
-    assert.equal(command, process.execPath);
-    assert.deepEqual(args, [path.join(result.bundleDirectory, "bootstrap.mjs"), lane]);
-    const child = spawnSync(command, args, { env, input, encoding: "utf8", timeout: 20_000 });
-    assert.equal(child.status, 0, child.stderr);
-    const initialize = JSON.parse(child.stdout).result;
-    assert.equal(initialize.serverInfo.name, "Fippo");
-    if (lane === "remote") assert.match(initialize.instructions, /clientKind=minimax-code/u);
-  }
-  for (const script of ["trelio-host-runtime-entry.mjs", "trelio-remote-mcp.mjs"]) {
-    const executable = fileURLToPath(new URL("../host-runtime/scripts/" + script, import.meta.url));
-    const flags = script.includes("entry") ? ["mcp"] : [];
-    const child = spawnSync(process.execPath, [executable, ...flags, "--minimax-code", "local"], {
-      env: { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }, input, encoding: "utf8", timeout: 20_000,
-    });
-    assert.notEqual(child.status, 0);
-    assert.equal(child.stdout, "");
-    assert.match(child.stderr, /TRELIO_MINIMAX_CODE_PROFILE_REQUIRED/u);
-  }
-  assert.notEqual(workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "minimax-code" }),
-    workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }));
-  await assert.rejects(fs.stat(env.CODEX_HOME), { code: "ENOENT" });
-});
+for (const { client, commandName, installBundle, installationFlag, entries, commandOf, errorPrefix } of [
+  {
+    client: "minimax-code", commandName: "minimax", installBundle: prepareMiniMaxCodeInstallation,
+    installationFlag: "installedInMiniMaxCode", errorPrefix: "TRELIO_MINIMAX_CODE",
+    entries: result => result.mcpServers, commandOf: server => [server.command, ...server.args],
+  },
+  {
+    client: "opencode-desktop", commandName: "opencode", installBundle: prepareOpenCodeDesktopInstallation,
+    installationFlag: "installedInOpenCodeDesktop", errorPrefix: "FIPPO_OPENCODE",
+    entries: result => result.mcp.servers, commandOf: server => server.command,
+  },
+]) {
+  test(client + " produces two native MCP entries and starts both in its own namespace", async t => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "Fippo " + client + " "));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const root = await writeLocalRuntimeLoaderFixture(directory);
+    const options = { pluginRoot: root, configDirectory: path.join(directory, "bridge"),
+      platform: process.platform === "linux" ? "darwin" : process.platform };
+    const result = await installBundle(options);
+    assert.deepEqual(await installBundle(options), result);
+    assert.equal(result[installationFlag], false);
+    const servers = entries(result);
+    assert.deepEqual(Object.keys(servers), ["fippo", "fippo-remote-skills"]);
+    const env = { ...process.env, HOME: directory, USERPROFILE: directory, LOCALAPPDATA: path.join(directory, "local"),
+      XDG_CACHE_HOME: path.join(directory, "cache"), CODEX_HOME: path.join(directory, "foreign-codex"),
+      TRELIO_PLUGIN_VERSION: "3.3.2", TRELIO_HOST_RUNTIME_VERSION: "3.36.0" };
+    if (process.platform !== "linux") {
+      // Use the ordinary bridge command on platforms where the desktop app is
+      // available. The private config lives under this test's home directory.
+      const entry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
+      const install = spawnSync(process.execPath, [entry, "bridge", commandName, "install"], {
+        env: { ...env, TRELIO_PLUGIN_ROOT: root },
+        encoding: "utf8", timeout: 20_000,
+      });
+      assert.equal(install.status, 0, install.stderr);
+      const cliServers = entries(JSON.parse(install.stdout));
+      assert.deepEqual(Object.keys(cliServers), ["fippo", "fippo-remote-skills"]);
+      assert.equal(commandOf(cliServers["fippo-remote-skills"])[2], "local");
+    }
+    const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-03-26" } }) + "\n";
+    for (const [serverName, lane] of [["fippo", "remote"], ["fippo-remote-skills", "local"]]) {
+      const server = servers[serverName];
+      const argv = [process.execPath, path.join(result.bundleDirectory, "bootstrap.mjs"), lane];
+      // OpenCode consumes a single argv array. A split command/args pair is
+      // valid in MiniMax, but would fail when the project is loaded in OpenCode.
+      assert.deepEqual(server, client === "opencode-desktop"
+        ? { type: "local", protocol: "legacy", command: argv }
+        : { type: "stdio", command: process.execPath, args: argv.slice(1), enabled: true, timeout: 360_000 });
+      const [command, ...args] = commandOf(server);
+      const child = spawnSync(command, args, { env, input, encoding: "utf8", timeout: 20_000 });
+      assert.equal(child.status, 0, child.stderr);
+      const initialize = JSON.parse(child.stdout).result;
+      assert.equal(initialize.serverInfo.name, "Fippo");
+      if (lane === "remote") assert.ok(initialize.instructions.includes("clientKind=" + client));
+    }
+    for (const script of ["trelio-host-runtime-entry.mjs", "trelio-remote-mcp.mjs"]) {
+      const executable = fileURLToPath(new URL("../host-runtime/scripts/" + script, import.meta.url));
+      const flags = script.includes("entry") ? ["mcp"] : [];
+      const child = spawnSync(process.execPath, [executable, ...flags, "--" + client, "local"], {
+        env: { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }, input, encoding: "utf8", timeout: 20_000,
+      });
+      assert.notEqual(child.status, 0);
+      assert.equal(child.stdout, "");
+      assert.ok(child.stderr.includes(errorPrefix + "_PROFILE_REQUIRED"));
+    }
+    assert.notEqual(workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: client }),
+      workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }));
+    await assert.rejects(fs.stat(env.CODEX_HOME), { code: "ENOENT" });
+  });
+}
 
-for (const [nativeClient, errorPrefix] of [["mimo-desktop", "TRELIO_MIMO"], ["minimax-code", "TRELIO_MINIMAX_CODE"]]) {
+for (const [nativeClient, errorPrefix] of [["mimo-desktop", "TRELIO_MIMO"], ["minimax-code", "TRELIO_MINIMAX_CODE"], ["opencode-desktop", "FIPPO_OPENCODE"]]) {
   test(`${nativeClient} projects exact remote authority and routes in MCP text while keeping the Kimi guards`, async () => {
     const tools = [{ name: "get_task", inputSchema: { properties: { runtimeSessionProof: {} } } },
       { name: "prepare_agent_secret_browser_fill" },

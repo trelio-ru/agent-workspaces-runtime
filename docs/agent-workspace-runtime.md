@@ -1946,7 +1946,7 @@ primary project. Registry/contact/meeting связи semantic и сами дос
 получает правило сохранения контекста в инструкциях MCP.
 См. запись `fippo-mcp-original-clients` в реестре совместимости основного проекта.
 
-Новые загрузчики Kimi Work, MiMo и MiniMax Code используют `fippo` и
+Новые загрузчики Kimi Work, MiMo, MiniMax Code и OpenCode Desktop используют `fippo` и
 `fippo-remote-skills`. Мультитул использует `fippo`. В DeepSeek Harness
 новый загрузчик выбирает `applyFippo`. Установленные загрузчики и публичный
 плагин сохраняют свой словарь. Рантайм переводит имена на границе клиента
@@ -5482,6 +5482,27 @@ preserves the host's App and browser-fill restrictions. Use `clientKind=minimax-
 for the native folder planner, protected-read diagnostics and browser binding.
 The folder plan updates the managed `AGENTS.md` range. MiniMax Code reads task
 and folder materials through the existing bridge.
+
+## OpenCode Desktop
+
+На Windows и macOS команда `node fippo.mjs bridge opencode install` готовит
+приватный bootstrap. Повтор с тем же загрузчиком возвращает те же команды.
+В [конфигурацию проекта OpenCode 2](https://opencode.ai/docs/mcp-servers/#local)
+переносят только две записи из `mcp.servers`. У каждой записи `type: "local"`
+и массив `command` с полными путями к Node.js, bootstrap и именем канала.
+`protocol: "legacy"` сразу начинает согласование MCP через `initialize`.
+Установщик не меняет настройки приложения.
+
+Загрузчик проверяет подпись рантайма и вызывает `mcp --opencode-desktop remote`
+для `fippo` или `mcp --opencode-desktop local` для `fippo-remote-skills`.
+Оба процесса используют профиль `opencode-desktop`. Первый получает разрешение
+`fippo_opencode_desktop_agent_workspaces_v1` для `https://fippo.to/mcp` через
+браузер с PKCE S256. У профиля нет старой регистрации на trelio.ru.
+Второй выполняет локальные действия, диагностику и привязку папки с тем же
+`clientKind`. Используется общий механизм подготовки `AGENTS.md`.
+Текстовые ответы содержат полные правила и аргументы локального действия.
+Модель и уровень рассуждений не подтверждаются. Интерактивные MCP Apps
+и заполнение паролей через браузер недоступны.
 
 ## Мультитул
 

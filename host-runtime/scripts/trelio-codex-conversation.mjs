@@ -566,7 +566,7 @@ const desktopBrowserStep = async (stage, operation, token) => {
 // The verifier and bridge credential stay in the local process.
 export const confirmDesktopBrowser = async (origin, { companySlug, provider, runtimeSessionId, reuseBrowser = false }, dependencies = {}) => {
   if (!/^[a-z0-9][a-z0-9_-]{0,119}$/u.test(companySlug)
-    || !["codex", "claude", "deepseek", "cursor-grok", "antigravity", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(provider)
+    || !["codex", "claude", "deepseek", "cursor-grok", "antigravity", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(provider)
     || (runtimeSessionId !== undefined && !UUID.test(runtimeSessionId))) {
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
   }

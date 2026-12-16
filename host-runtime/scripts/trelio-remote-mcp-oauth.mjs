@@ -35,6 +35,8 @@ export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
   "kimi-work": "trelio_kimi_work_agent_workspaces_v1",
   "mimo-desktop": "trelio_mimo_desktop_agent_workspaces_v1",
   "minimax-code": "trelio_minimax_code_agent_workspaces_v1",
+  // OpenCode first shipped on Fippo. It has no legacy issuer or client ID.
+  "opencode-desktop": "fippo_opencode_desktop_agent_workspaces_v1",
   cursor: getDesktopOAuthProfile("cursor").id,
   antigravity: getDesktopOAuthProfile("antigravity").id,
   multitool: "trelio_multitool_agent_workspaces_v1",
@@ -43,7 +45,9 @@ export const TRELIO_NATIVE_OAUTH_CLIENT_IDS = Object.freeze({
 // Only reviewed native IDs get a second spelling. Dynamic registrations and
 // third-party Remote MCP providers always keep the exact supplied client.
 export const fippoClientId = original => original.replace(/^trelio_/u, "fippo_");
-const fippoClients = new Set(Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).map(fippoClientId));
+const nativeClientIds = Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS);
+const legacyClients = new Set(nativeClientIds.filter(id => id.startsWith("trelio_")));
+const fippoClients = new Set(nativeClientIds.map(fippoClientId));
 export const TRELIO_LEGACY_MCP_RESOURCE = "https://trelio.ru/mcp";
 export const FIPPO_MCP_RESOURCE = "https://fippo.to/mcp";
 export const FIPPO_MCP_METADATA_URL = "https://fippo.to/.well-known/oauth-protected-resource/mcp";
@@ -667,7 +671,7 @@ export const connectRemoteMcpOAuth = async (
   // The native Trelio shortcut remains a separate host-owned profile. The
   // external preregistered client ID comes from the validated provider release.
   if (publicClientId !== null && (usesStaticClient
-    || (!Object.values(TRELIO_NATIVE_OAUTH_CLIENT_IDS).includes(publicClientId)
+    || (!legacyClients.has(publicClientId)
       && !(resource === FIPPO_MCP_RESOURCE && config.authentication.clientIssuer === "https://fippo.to"
         && fippoClients.has(publicClientId)))
     || config.endpoint !== resource

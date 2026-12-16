@@ -58,7 +58,7 @@ const buildClaudeOAuthRecovery = standalone => standalone ? {
   ].join(" "),
 });
 
-const CLIENT_KINDS = new Set(["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"]);
+const CLIENT_KINDS = new Set(["codex", "claude-code", "cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"]);
 const INTENTS = new Set(["diagnostics", "onboarding"]);
 
 export class TrelioInstallationDiagnosticError extends Error {
@@ -249,9 +249,10 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
           proves: ["local_mcp_registration"],
           doesNotProve: ["oauth_bearer_usable", "safe_protected_read", "saving"],
         },
-      } : ["mimo-desktop", "minimax-code"].includes(clientKind) ? {
+      } : ["mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? {
         mcpInventory: {
-          surface: clientKind === "minimax-code" ? "MiniMax Code → Plugins · Skills → Manage → MCP"
+          surface: clientKind === "opencode-desktop" ? "OpenCode Desktop → MCP (mcp.servers)"
+            : clientKind === "minimax-code" ? "MiniMax Code → Plugins · Skills → Manage → MCP"
             : "Xiaomi MiMo Desktop → Plugins → Configure MCP Servers",
           proves: ["remote_mcp_registration", "local_mcp_registration"],
           doesNotProve: ["oauth_bearer_usable", "safe_protected_read", "saving"],
@@ -405,7 +406,7 @@ const buildLocalSummary = (local, clientKind) => ({
       ...(clientKind === "cursor" ? { cursorVersion: local.plugin?.manifests?.cursorVersion ?? null } : {}),
       ...(clientKind === "antigravity" ? { antigravityVersion: local.plugin?.manifests?.antigravityVersion ?? null } : {}),
     },
-    hooks: ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(clientKind) ? { status: "not_applicable" } : {
+    hooks: ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? { status: "not_applicable" } : {
       status: local.plugin?.hooks?.status ?? "unknown",
       preToolUseScope: local.plugin?.hooks?.preToolUseScope ?? null,
       toolRouting: local.plugin?.hooks?.toolRouting ?? { status: "unknown" },
@@ -688,7 +689,7 @@ export const buildTrelioInstallationDiagnostic = ({
         successProves: "oauth_bearer_usable_for_current_client_process",
         ...(clientKind === "claude-code" ? { recovery: buildClaudeOAuthRecovery(local.plugin?.installation === "claude_mcp") } : {}),
       },
-      hook: codexMcpRuntime || ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(clientKind) ? { state: "not_applicable", nextTools: [] } : {
+      hook: codexMcpRuntime || ["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? { state: "not_applicable", nextTools: [] } : {
         state: startupBlocked ? "blocked_by_local_startup" : "client_managed_unknown",
         nextTools: startupBlocked ? [] : ["get_agent_instructions", "get_task"],
         successProves: "approved_hook_added_valid_one_use_runtime_proof",

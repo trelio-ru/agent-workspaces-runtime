@@ -1528,7 +1528,7 @@ export const diagnoseLocalPrerequisites = async (options = {}) => {
   const [git, plugin, runtimeSessions, connection] = await withPrivateProcessSession(() => Promise.all([
     verifyGitRuntime(gitOptions),
     inspectBundledPlugin({ pluginDirectory, loadedPluginVersion, clientKind }),
-    ["cursor", "antigravity", "kimi-work", "multitool", "mimo-desktop", "minimax-code"].includes(clientKind) ? { status: "not_applicable" }
+    ["cursor", "antigravity", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? { status: "not_applicable" }
       : skipPrivateInspection ? skippedPrivateState : inspectLocalRuntimeSessions({ configDirectory, nowMilliseconds }),
     skipPrivateInspection ? skippedPrivateState : inspectLocalBridgeConnection({ origin, configDirectory, nowMilliseconds }),
   ]), signal);
@@ -23539,6 +23539,25 @@ export const prepareMiniMaxCodeInstallation = async (options = {}) => {
   };
 };
 
+/**
+ * OpenCode Desktop 2 reads the two commands under mcp.servers in the
+ * selected project's opencode.json(c). Return a mergeable fragment only.
+ * The host owns JSONC precedence, comments and the user's other servers.
+ * Both commands speak initialize (MCP 2025). Selecting that handshake skips
+ * a throwaway server/discover process and a second signed-loader startup.
+ */
+export const prepareOpenCodeDesktopInstallation = async (options = {}) => {
+  const { bundleDirectory, bootstrap, nodePath } = await prepareDesktopStdioBundle({
+    ...options, profile: "opencode-desktop", errorPrefix: "FIPPO_OPENCODE",
+  });
+  const server = lane => ({ type: "local", command: [nodePath, bootstrap, lane], protocol: "legacy" });
+  return {
+    bundleDirectory,
+    mcp: { servers: { fippo: server("remote"), "fippo-remote-skills": server("local") } },
+    installedInOpenCodeDesktop: false,
+  };
+};
+
 const printHelp = () => {
   process.stdout.write(
     `Fippo Agent Workspace Runtime ${HOST_RUNTIME_VERSION} (plugin ${PLUGIN_VERSION})\n\n`,
@@ -23552,6 +23571,7 @@ const printHelp = () => {
   process.stdout.write("  trelio-workspace kimi install\n");
   process.stdout.write("  trelio-workspace mimo install\n");
   process.stdout.write("  trelio-workspace minimax install\n");
+  process.stdout.write("  node fippo.mjs bridge opencode install\n");
   process.stdout.write("  trelio-workspace login [--origin https://trelio.ru]\n");
   process.stdout.write("  trelio-workspace encryption setup --company SLUG [--json] [--origin https://trelio.ru]\n");
   process.stdout.write("  trelio-workspace inspect --workspace UUID [--origin https://trelio.ru]\n");
@@ -23997,6 +24017,11 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
       throw new Error("Команда mimo поддерживает только install без параметров.");
     }
     process.stdout.write(`${JSON.stringify(await prepareMimoDesktopInstallation(), null, 2)}\n`);
+  } else if (command === "opencode") {
+    if (positional.length !== 1 || positional[0] !== "install" || Object.keys(options).length) {
+      throw new Error("Команда opencode поддерживает только install без параметров.");
+    }
+    process.stdout.write(JSON.stringify(await prepareOpenCodeDesktopInstallation(), null, 2) + "\n");
   } else if (command === "minimax") {
     if (positional.length !== 1 || positional[0] !== "install" || Object.keys(options).length) {
       throw new Error("Команда minimax поддерживает только install без параметров.");

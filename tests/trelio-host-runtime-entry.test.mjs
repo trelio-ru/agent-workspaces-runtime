@@ -116,6 +116,18 @@ test("host runtime keeps one stable three-mode entrypoint", () => {
   assert.throws(() => resolveHostRuntimeInvocation(["unknown"]), /bridge, hook/u);
 });
 
+test("desktop stdio selectors keep the two local commands in the same private profile", () => {
+  for (const client of ["mimo-desktop", "minimax-code", "opencode-desktop"]) {
+    const flag = "--" + client;
+    for (const lane of ["remote", "local"]) {
+      assert.equal(resolveHostRuntimeInvocation(["mcp", flag, lane]).profile, client);
+    }
+    for (const args of [[flag], [flag, "unified"], [flag, "local", "remote"], ["--desktop-oauth", client]]) {
+      assert.throws(() => resolveHostRuntimeInvocation(["mcp", ...args]), /TRELIO_MCP_ARGUMENTS_UNSUPPORTED/u);
+    }
+  }
+});
+
 test("desktop OAuth startup accepts only the three assigned native selectors", () => {
   for (const client of ["claude-code", "cursor", "antigravity"]) {
     assert.deepEqual(resolveHostRuntimeInvocation(["mcp", "--desktop-oauth", client]).arguments, ["--desktop-oauth", client]);
