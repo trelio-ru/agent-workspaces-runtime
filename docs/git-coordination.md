@@ -193,7 +193,9 @@ maintainer code and owner-only event journal live outside task worktrees, under
 provider package or production service. Registration verifies the installed
 service before starting a worker. Failed setup does not silently enqueue work
 without its promised follow-up. A newer compatible service is not downgraded by
-an older repository dependency.
+an older repository dependency. During upgrade, wait for the specific label
+to unload with `launchctl bootout --wait` before registering the replacement.
+The final bootstrap must succeed before admitting work.
 
 Each registration binds the real clone queue directory, persisted unique log
 nonce, original source SHA, branch, task/canonical paths and original chat UUID.

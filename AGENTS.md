@@ -2601,6 +2601,7 @@ after the browser closes. Keep browser operations and assertions single-run.
   В macOS Codex launcher до worker сохраняет сопровождение исходного чата через
   общий maintainer LaunchAgent. После durable admission и chatFollowUp укажи
   тикет и заверши ход; terminal result автоматически поступит в native-очередь.
+  При обновлении дождись выгрузки своего LaunchAgent до повторной регистрации.
   Сначала доставляй новые результаты. Сбой запуска App Server до записи
   оставляет событие на следующий проход. После начала thread/queue/add
   допустима только сверка очереди и истории по контракту координации.

@@ -10,7 +10,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const VERSION = 3;
+const VERSION = 4;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX = /^[a-f0-9]{64}$/u;
 const TICKET = /^\d{12}$/u;
@@ -149,7 +149,14 @@ export function installService(root = stateRoot()) {
     fs.writeFileSync(plist, content, {mode: 0o600});
     const valid = spawnSync('/usr/bin/plutil', ['-lint', plist], {stdio: 'ignore'});
     if (valid.status !== 0) throw Error('Invalid Git follow-up LaunchAgent');
-    if (fs.existsSync(configPath)) spawnSync('/bin/launchctl', ['bootout', `gui/${process.getuid()}/${LABEL}`], {stdio: 'ignore'});
+    // Plain bootout returns while launchd can still own this label, making
+    // immediate bootstrap fail. Wait for our single service only. launchctl
+    // documents an unbounded wait, so cap the client. An already unloaded
+    // label is fine: bootstrap below is the authoritative registration.
+    if (fs.existsSync(configPath)) {
+      spawnSync('/bin/launchctl', ['bootout', '--wait', `gui/${process.getuid()}/${LABEL}`],
+        {stdio: 'ignore', timeout: 30_000});
+    }
     const start = spawnSync('/bin/launchctl', ['bootstrap', `gui/${process.getuid()}`, plist], {stdio: 'ignore'});
     if (start.status !== 0) throw Error('Cannot register Git follow-up LaunchAgent');
     const config = {schemaVersion: 1, apiVersion: 1, version: VERSION, digest: hash, script, plist, node: process.execPath};

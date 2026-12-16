@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
-import {registerFollowUp, drain, inspectEvent, acknowledgeEvent, cancelUnusedFollowUp, noteFollowUpProcess, serviceEnvironment, nativeContext, callbackText, nativeContains, installStatusReader} from './git-follow-up.mjs';
+import childProcess, {spawnSync} from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+import {registerFollowUp, drain, inspectEvent, acknowledgeEvent, cancelUnusedFollowUp, noteFollowUpProcess, serviceEnvironment, nativeContext, callbackText, nativeContains, installStatusReader, installService} from './git-follow-up.mjs';
 import {attachChatFollowUp} from './git-background.mjs';
 
 function fixture(t) {
@@ -293,6 +294,36 @@ test('a quoted event marker in agent history is not native delivery evidence', a
 readline.createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id)console.log(JSON.stringify({id:m.id,result:{data:[{items:[{type:'agentMessage',text:${JSON.stringify(callbackText(row))}}]}]}}));});\n`, {mode: 0o700});
   assert.equal(await nativeContains(row), false);
 });
+
+test('macOS upgrade waits for its old label before bootstrap and reuses the new service',
+  {skip: process.platform !== 'darwin'}, t => {
+    const f = fixture(t), commands = [];
+    // Exercise the installer in a disposable home. Never touch the developer's
+    // actual launchd job or run a second drain from a test process.
+    t.mock.method(os, 'homedir', () => f.root);
+    const mock = t.mock.method(childProcess, 'spawnSync', (program, args, options) => {
+      if (program === '/usr/bin/plutil') return {status: 0};
+      assert.equal(program, '/bin/launchctl');
+      commands.push(args[0]);
+      if (args[0] === 'bootout') {
+        assert.deepEqual(args, ['bootout', '--wait', `gui/${process.getuid()}/ru.trelio.maintainer-git-follow-up`]);
+        assert.ok(options.timeout > 0);
+      }
+      return {status: 0};
+    });
+    syncBuiltinESMExports();
+    t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+    const first = installService(f.store);
+    const config = path.join(f.store, 'service.json');
+    // Simulate the coherent digest and older version from a prior installation.
+    const script = path.join(f.store, 'service', 'older.mjs');
+    fs.writeFileSync(script, '', {mode: 0o600});
+    fs.writeFileSync(config, JSON.stringify({...first, script, version: first.version - 1,
+      digest: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'}));
+    assert.deepEqual(installService(f.store), first);
+    assert.deepEqual(installService(f.store), first);
+    assert.deepEqual(commands, ['bootstrap', 'bootout', 'bootstrap', 'print']);
+  });
 
 test('installed service is absent from signed host runtime package inputs', () => {
   const packageJson = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
