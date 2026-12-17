@@ -1710,6 +1710,9 @@ publication tooling также остаются вне этого публичн
   container types/known keys and collector/journal phases under the SAME paired
   counters. Old servers strip details only; preserve UUIDs, bounds and retries.
   The canonical vocabulary is backend-owned; see the same diagnostics contract.
+  Preserve account_selection only for the reserved pre-dispatch skill_run
+  refusal. Keep the child count, omit account data and never replay a call.
+  Retain typed invalid and stale task review codes through native MCP.
   At most one collector retry waits for a bounded 429 Retry-After per frozen
   batch, within the original retry count. Shutdown journals the known refusal.
   Native Codex tools/call records one settlement, including preparation/login;

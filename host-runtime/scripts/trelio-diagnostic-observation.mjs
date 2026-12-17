@@ -6,6 +6,7 @@ const known = (list, value, fallback = "unknown") => list.includes(value) ? valu
 const version = value => typeof value === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/u.test(value) ? value : "0.0.0";
 const vocabulary = contract.detailEvidence;
 const detailKeys = {
+  account: ["kind", "stage", "reason", "count"],
   http: ["kind", "stage", "reason", "count"],
   process: ["kind", "stage", "reason", "count"],
   browser: ["kind", "stage", "reason", "count"],
@@ -76,7 +77,8 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
     || details.reduce((sum, detail) => sum + detail.count, 0) > row.count
     || new Set(details.map(detailKey)).size !== details.length) return false;
   return details.every(detail => code !== undefined
-    ? detail.kind === "generation" ? code === "LOCAL_CONTEXT_GENERATION_CHANGED"
+    ? detail.kind === "account" ? code === "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED"
+      : detail.kind === "generation" ? code === "LOCAL_CONTEXT_GENERATION_CHANGED"
       : detail.kind === "http" ? code === "TRELIO_BACKEND_HTTP_400"
       : detail.kind === "process" ? vocabulary.processCodes.includes(code)
       : detail.kind === "browser" ? vocabulary.browserCodes.includes(code)
@@ -86,12 +88,19 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
     : detail.kind === "delivery" ? ["delivery_timeout", "delivery_transport", "delivery_rejected", "credential_unavailable"].includes(loss)
       : detail.kind === "journal" && ["journal_full", "journal_invalid", "journal_expired"].includes(loss));
 };
-const timeoutEvidenceMatchesRoute = sample => sample.boundary === "mcp"
-  && sample.tool === "continue_trelio_local_action" && sample.operation === "action";
+// Live collection, journal replay and capability downgrade must agree.
+// A shared child code alone cannot identify the skill account guard.
+const matchesDetailRoute = (sample, detail) => {
+  if (detail.kind === "account") return sample.boundary === "mcp"
+    && sample.tool === "continue_trelio_workspace_action" && sample.operation === "skill_run";
+  if (detail.kind === "timeout") return sample.boundary === "mcp"
+    && sample.tool === "continue_trelio_local_action" && sample.operation === "action";
+  return true;
+};
 export const addDiagnosticDetail = (row, raw, sample) => {
   const detail = projectDiagnosticDetail(raw);
   if (!detail || !diagnosticDetailsMatch({ count: detail.count, details: [detail] }, row.code, row.reason)) return;
-  if (detail.kind === "timeout" && !timeoutEvidenceMatchesRoute(sample)) return;
+  if (!matchesDetailRoute(sample, detail)) return;
   detail.count = Math.min(detail.count, row.count - (row.details ?? []).reduce((sum, item) => sum + item.count, 0));
   if (detail.count <= 0) return;
   const previous = row.details?.find(item => detailKey(item) === detailKey(detail));
@@ -136,7 +145,7 @@ export const isDiagnosticObservation = sample => {
     if (!row || Object.keys(row).some(key => !["code", "field", "count", "details"].includes(key)) || !Object.hasOwn(row, "code") || !Object.hasOwn(row, "field")
       || observationCode(row.code) !== row.code || !contract.validationFields.includes(row.field)
       || !Number.isInteger(row.count) || row.count < 1 || row.count > 1000 || !diagnosticDetailsMatch(row, row.code)
-      || row.details?.some(detail => detail.kind === "timeout" && !timeoutEvidenceMatchesRoute(sample))) return false;
+      || row.details?.some(detail => !matchesDetailRoute(sample, detail))) return false;
     const key = row.code + ":" + row.field;
     if (pairs.has(key)) return false;
     pairs.add(key);

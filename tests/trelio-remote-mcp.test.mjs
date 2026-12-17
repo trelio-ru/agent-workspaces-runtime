@@ -853,11 +853,13 @@ test("local MCP offers account discovery only for the bridge's own setup refusal
   const nextArgs = { ...envelope, parameters: { ...parameters, arguments: ["account", "list"] } };
   const refusal = "Ошибка: ACCOUNT_SETUP_REQUIRED\n";
   const invocations = [];
+  const observations = [];
   let bridgeExit = ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT;
   let stderr = refusal;
   const call = (args) => handleLocalMcpMessage({
     jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: args },
   }, {
+    recordDiagnostic: (_tool, _args, code, details) => observations.push({ code, evidence: details?.evidence }),
     callTool: (origin, name, input, options) => handleToolCall(origin, name, input, {
       ...options,
       workspaceActionOperation: (actionOrigin, actionArgs, actionOptions) =>
@@ -878,6 +880,11 @@ test("local MCP offers account discovery only for the bridge's own setup refusal
   assert.equal(result.isError, true);
   const error = JSON.parse(result.content[0].text);
   assert.equal(error.code, "ACCOUNT_SETUP_REQUIRED");
+  const accountObservation = reason => ({
+    code: "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED",
+    evidence: { kind: "account", stage: "account_selection", reason, count: 1 },
+  });
+  assert.deepEqual(observations, [accountObservation(error.code)]);
   assert.match(error.message, /До выбора другого источника выполните nextCall/u);
   assert.match(error.message, /предложите привязать её или продолжить без навыка/u);
   assert.deepEqual(error.details, {
@@ -895,6 +902,7 @@ test("local MCP offers account discovery only for the bridge's own setup refusal
     const next = JSON.parse(result.content[0].text);
     assert.equal(next.code, code);
     assert.deepEqual(next.details.nextCall, { server: "trelio-remote-skills", tool, arguments: nextArgs });
+    assert.deepEqual(observations.at(-1), accountObservation(code));
   }
 
   // Neither provider output under the normal wrapper exit nor another failure
@@ -907,7 +915,10 @@ test("local MCP offers account discovery only for the bridge's own setup refusal
     const payload = JSON.parse(unrelated.content[0].text);
     assert.equal(payload.code, "TRELIO_WORKSPACE_ACTION_FAILED");
     assert.equal(payload.details.nextCall, undefined);
+    assert.notEqual(observations.at(-1).evidence?.kind, "account");
   }
+  assert.equal(observations.length, invocations.length);
+  assert.doesNotMatch(JSON.stringify(observations), /CANARY|PRIVATE|fixture-browser/u);
 });
 
 test("local Codex displays an admission refusal once and preserves its safe reason", async () => {

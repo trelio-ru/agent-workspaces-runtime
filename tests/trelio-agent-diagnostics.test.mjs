@@ -1,4 +1,4 @@
-import { parseBridgeHttpDiagnostic } from "../host-runtime/scripts/trelio-bridge-http-diagnostics.mjs";
+import { nativeMcpDiagnosticCode, parseBridgeHttpDiagnostic } from "../host-runtime/scripts/trelio-bridge-http-diagnostics.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -1028,4 +1028,36 @@ test('an ambiguous consume HTTP failure keeps its origin stage without claiming 
   assert.equal(parsed.failureCode,'TRELIO_BACKEND_HTTP_5XX');
   assert.deepEqual(parsed.diagnosticEvidence,{kind:'browser',stage:'consume',reason:'unknown',count:1});
   assert.doesNotMatch(frame,/grantConsumedByAttempt|secretRequested/);
+});
+
+test("account selection detail survives negotiation only for a supported skill call", async () => {
+  const sample = buildDiagnosticObservation("continue_trelio_workspace_action", { operation: "skill_run" },
+    "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED");
+  sample.outcomes[0].details = [{ kind: "account", stage: "account_selection", reason: "ACCOUNT_NOT_BOUND", count: 1 }];
+  const original = structuredClone(sample);
+  assert.equal(isDiagnosticObservation(sample), true);
+  assert.equal(isDiagnosticObservation({ ...sample, operation: "secret_exec" }), false);
+  assert.equal(isDiagnosticObservation({ ...sample, outcomes: [{ ...sample.outcomes[0], code: "TRELIO_SKILL_RUNTIME_EXIT_1" }] }), false);
+  for (const supported of [false, true]) {
+    let posted;
+    const transport = createObservationTransport({ readToken: async () => "synthetic", fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("capabilities")) return Response.json({ schemaVersion: 2, errorCodes: contract.errorCodes,
+        tools: [...contract.localTools, "unknown"], detailEvidenceVersion: 1, detailEvidenceKinds: supported ? ["account"] : ["process"] });
+      posted = JSON.parse(options.body).samples[0];
+      return new Response(null, { status: 204 });
+    } });
+    await transport("https://fixture.invalid", [sample]);
+    const expected = structuredClone(original);
+    if (!supported) delete expected.outcomes[0].details;
+    assert.deepEqual(posted, expected);
+    assert.deepEqual(sample, original);
+  }
+});
+
+test("native review completion refuses invalid and stale plans without losing the code", () => {
+  for (const code of ["TASK_REVIEW_COMPLETION_INVALID", "TASK_REVIEW_COMPLETION_STALE"]) {
+    const tool = "render_task_proposals";
+    const result = { isError: true, structuredContent: { code, retryable: false } };
+    assert.equal(buildDiagnosticObservation(tool, {}, nativeMcpDiagnosticCode(result, tool)).outcomes[0].code, code);
+  }
 });

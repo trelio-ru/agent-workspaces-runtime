@@ -4537,6 +4537,18 @@ skill/release и runtime session. Выполни этот вызов до пре
 аргументов исходной операции, приватных данных каталога или вывода провайдера.
 Одноимённая ошибка provider и managed task/source отказы сохраняют прежний маршрут.
 
+Для `continue_trelio_workspace_action / skill_run` только зарезервированный
+выход bridge с точным отказом до запуска провайдера добавляет к
+`TRELIO_WORKSPACE_CHILD_PROCESS_FAILED` деталь `account / account_selection`.
+Передаются только `ACCOUNT_SETUP_REQUIRED`, `ACCOUNT_SELECTION_REQUIRED` или
+`ACCOUNT_NOT_BOUND` и количество. Данные учётной записи, параметры и
+`nextCall` в диагностику не попадают. Сервер без поддержки `account`
+получает тот же UUID и счётчик без этой детали. Повтора действия нет.
+
+Словарь native MCP сохраняет `TASK_REVIEW_COMPLETION_INVALID` и
+`TASK_REVIEW_COMPLETION_STALE` при обработке плана итоговых предложений.
+Совместимость кодов согласуется с сервером отдельно от типов деталей.
+
 `account remove --id UUID --expected-revision N --confirm` удаляет локальное
 подключение целиком. Чужая company/member binding требует явного
 `--all-companies`; имена других компаний не раскрываются. Это human-only операция:

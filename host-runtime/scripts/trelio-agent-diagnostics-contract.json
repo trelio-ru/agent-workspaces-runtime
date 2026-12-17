@@ -360,6 +360,8 @@
     "TASK_MESSENGER_BLOCK_TOO_LONG",
     "TASK_MESSENGER_WORKER_UNLOCK_FAILED",
     "TASK_OUTCOME_REQUIRED",
+    "TASK_REVIEW_COMPLETION_INVALID",
+    "TASK_REVIEW_COMPLETION_STALE",
     "TASK_STATUS_CHANGED",
     "TELEGRAM_NOT_CONFIRMED",
     "TOO_MANY_DERIVED_MANIFESTS",
@@ -972,6 +974,8 @@
     "TASK_MESSENGER_BLOCK_TOO_LONG": "unknown",
     "TASK_MESSENGER_WORKER_UNLOCK_FAILED": "execution",
     "TASK_OUTCOME_REQUIRED": "recovery",
+    "TASK_REVIEW_COMPLETION_INVALID": "validation",
+    "TASK_REVIEW_COMPLETION_STALE": "recovery",
     "TASK_STATUS_CHANGED": "recovery",
     "TELEGRAM_NOT_CONFIRMED": "unknown",
     "TOO_MANY_DERIVED_MANIFESTS": "unknown",
@@ -1230,8 +1234,17 @@
       "fencingToken",
       "workingDirectory"
     ],
+    "accountStages": [
+      "account_selection"
+    ],
+    "accountReasons": [
+      "ACCOUNT_SETUP_REQUIRED",
+      "ACCOUNT_SELECTION_REQUIRED",
+      "ACCOUNT_NOT_BOUND"
+    ],
     "kinds": [
       "generation",
+      "account",
       "input",
       "delivery",
       "journal",

@@ -12159,6 +12159,12 @@ export const executeTrelioWorkspaceActionOperation = async (
         },
       );
       accountError.diagnosticCode = "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED";
+      // The reserved bridge exit and exact refusal above establish that the
+      // provider never ran. Preserve the original counter for older servers.
+      // Neither the account, original arguments nor nextCall enter telemetry.
+      rememberDiagnosticDetail(accountError, {
+        kind: "account", stage: "account_selection", reason: accountSelectionFailure,
+      });
       throw accountError;
     }
     const mergeError = ["finish", "submit", "merge"].includes(invocation.operation)
