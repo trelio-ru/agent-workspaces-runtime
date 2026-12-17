@@ -4990,11 +4990,11 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Fippo browser",
-  description: "Reuse profileId. Read text or screenshot for frameId. Select options by index and label. Upload absolute paths. Navigate is headless. For authorized manual sign-in, call setup before asking for input. Recover or continue independent work.",
+  description: "Reuse profileId. Create/launch normal, protected on request or site access failure. For authorized manual sign-in, call setup before asking for input. Recover or continue independent work.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
-      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "click", "select-option", "follow-link", "scroll",
+      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "read-dom", "click", "select-option", "follow-link", "scroll",
         "type-text", "key", "download-attachment", "download-audio", "upload-files", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
       profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
       // The standalone dispatcher validates the fields and bounds for each
@@ -5003,6 +5003,7 @@ const TRELIO_BROWSER_TOOL = {
         type: "object", additionalProperties: false,
         properties: {
           name: { type: "string" }, url: { type: "string" }, frameId: { type: "string" },
+          mode: { type: "string", enum: ["normal", "protected"] }, selector: { type: "string" },
           x: { type: "integer" }, y: { type: "integer" },
           deltaY: { type: "integer" }, deltaX: { type: "integer" },
           text: { type: "string" }, key: { type: "string" },

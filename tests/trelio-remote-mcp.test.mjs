@@ -462,9 +462,11 @@ test("each standalone browser command refuses malformed input before any profile
   const frameId = "55555555-5555-4555-8555-555555555555";
   const point = { frameId, x: 10, y: 20 };
   const invalid = {
-    navigate: [{}, { url: 3 }], wait: [{ url: "https://example.test/" }], status: [{ x: 10 }],
+    navigate: [{}, { url: 3 }, { url: "https://example.test/", mode: "other" }], wait: [{ url: "https://example.test/" }], status: [{ x: 10 }, { mode: "normal" }],
     screenshot: [{ frameId }],
-    "read-text": [{ includeControls: "yes" }, { controlOffset: -1 }, { checks: [] }],
+    "read-text": [{ includeControls: "yes" }, { controlOffset: -1 }, { checks: [] }, { domSelector: "*" }],
+    "read-dom": [{ selector: "" }, { selector: "[value]" }, { selector: "a:visited" }, { offset: -1 },
+      { mode: "normal" }, { selector: "main *", script: "document" }],
     click: [{ x: 10, y: 20 }, { ...point, y: -1 }],
     "select-option": [{ ...point, optionIndex: -1, optionLabel: "Option" }, { ...point, optionIndex: 0 }],
     "follow-link": [{ ...point, url: "https://example.test/" }],
@@ -475,7 +477,7 @@ test("each standalone browser command refuses malformed input before any profile
     "download-audio": [{ ...point, url: "https://example.test/audio" }],
     "upload-files": [{ ...point, files: [] }, { ...point, files: ["relative.pdf"] }],
     setup: [{}, { url: "" }], "show-login": [{ frameId }], ready: [{ frameId }], close: [{ frameId }],
-    "list-profiles": [{ name: "Unknown" }], "create-profile": [{}, { name: " " }],
+    "list-profiles": [{ name: "Unknown" }], "create-profile": [{}, { name: " " }, { name: "Test", mode: null }],
   };
   let workerCalls = 0;
   const context = { origin: "https://trelio.test", codexMcpRuntime: true, clientInfo: { name: "codex-mcp-client" },
@@ -538,6 +540,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
   assert.match(tool.description, /recover or continue independent work/iu);
+  assert.match(tool.description, /create\/launch normal, protected on request or site access failure/iu);
   assert.match(tool.description, /for authorized manual sign-in, call setup before asking for input/iu);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
@@ -573,6 +576,27 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.deepEqual(calls[3].args, download.args);
   assert.deepEqual(calls[1].args, click.args);
   const sessionId = "66666666-6666-4666-8666-666666666666";
+  // Recovery is an instruction to the agent. The tool must never retry or
+  // switch accounts after an access failure, especially on a submitted form.
+  for (const [mode, input, fallback] of [
+    ["normal", { operation: "navigate", args: { url: "https://site.test/work" } }, true],
+    ["normal", { operation: "wait" }, true],
+    ["protected", { operation: "read-text" }, false],
+    ["normal", click, false],
+  ]) {
+    let attempts = 0;
+    const response = await dispatch(threadId, input, { runBrowser: async options => {
+      attempts++;
+      options.standaloneAccess.observe(mode);
+      return { kind: "trelio.visual-browser/v1", state: "error", reason: "http_document_failure",
+        origin: "https://site.test", httpStatus: 403, sessionId };
+    } });
+    const result = JSON.parse(response.result.content[0].text);
+    assert.equal(attempts, 1);
+    assert.equal(result.mode, mode);
+    assert.equal(result.instruction.includes("args.mode=protected"), fallback);
+    if (fallback) assert.match(result.instruction, /same profile.*never replay writes/u);
+  }
   for (const [operation, reason, state] of [
     ["read-text", "credential_form_visible", "error"],
     ["read-text", "manual_control_active", "error"],
@@ -696,6 +720,8 @@ test("standalone MCP lists reusable profiles and selects one per call across cha
   const { properties } = catalogue.result.tools.find(tool => tool.name === "use_trelio_browser").inputSchema;
   assert.ok(properties.operation.enum.includes("list-profiles"));
   assert.ok(properties.operation.enum.includes("create-profile"));
+  assert.ok(properties.operation.enum.includes("read-dom"));
+  assert.deepEqual(properties.args.properties.mode.enum, ["normal", "protected"]);
   assert.deepEqual(properties.profileId.anyOf, [{ type: "string", format: "uuid" }, { const: "chat" }]);
   assert.equal(properties.args.properties.name.type, "string");
   const dispatch = async (input, threadId = firstChat, override = {}) => {
@@ -708,10 +734,17 @@ test("standalone MCP lists reusable profiles and selects one per call across cha
   const create = name => ({ operation: "create-profile", args: { name } });
   assert.deepEqual((await dispatch(list)).profiles, []);
   const [personal, work, retry] = await Promise.all([
-    dispatch(create("Яндекс — личный")), dispatch(create("Яндекс — рабочий"), secondChat),
+    dispatch(create("Яндекс — личный")), dispatch({ operation: "create-profile", args: { name: "Яндекс — рабочий", mode: "protected" } }, secondChat),
     dispatch(create("Яндекс — личный"), secondChat),
   ]);
   assert.deepEqual(retry.profile, personal.profile);
+  assert.equal(personal.profile.mode, "normal");
+  assert.equal(work.profile.mode, "protected");
+  assert.deepEqual((await dispatch(create("Яндекс — рабочий"))).profile, work.profile);
+  const conflict = await dispatch({ operation: "create-profile", args: { name: "ЯНДЕКС — рабочий", mode: "normal" } });
+  assert.equal(conflict.reason, "profile_mode_conflict");
+  assert.deepEqual(conflict.profile, work.profile);
+  assert.equal((await dispatch({ operation: "read-dom", profileId: work.profile.id })).reason, "protected_mode");
   assert.notEqual(work.profile.id, personal.profile.id);
   assert.deepEqual(new Set((await dispatch(list, secondChat)).profiles.map(profile => profile.id)),
     new Set([personal.profile.id, work.profile.id]));
@@ -746,6 +779,11 @@ test("standalone MCP lists reusable profiles and selects one per call across cha
   const [defaultFirst, personalFirst, workFirst, personalAgain, personalSecond, defaultAgain] = calls;
   assert.equal(defaultAgain.standaloneScope, defaultFirst.standaloneScope);
   assert.equal(defaultFirst.standaloneOwnerScope, undefined);
+  assert.equal(workFirst.standaloneAccess.profileMode, "protected");
+  assert.equal(personalSecond.standaloneAccess.profileMode, "normal");
+  await dispatch({ operation: "setup", args: { url: origin, mode: "protected" }, profileId: "chat" });
+  assert.equal(calls.at(-1).standaloneAccess.requestedMode, "protected");
+  assert.deepEqual(calls.at(-1).args, { url: origin });
   assert.notEqual(defaultFirst.standaloneScope, personalFirst.standaloneScope);
   assert.notEqual(personalFirst.standaloneScope, workFirst.standaloneScope);
   assert.equal(personalFirst.standaloneScope, personalAgain.standaloneScope);

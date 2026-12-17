@@ -6,7 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
-import { runVisualSession, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
+import { runVisualSession, runStandaloneVisualBrowser, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, retireVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
   VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
@@ -26,6 +26,7 @@ test('exact text capture validates a canonical signed-origin HTTPS address befor
   const url = 'https://example.test/public/item';
   const env = new Proxy({}, { get() { throw Error('unexpected identity or storage access'); } });
   for (const [operation, args, observationMode] of [
+    ['read-dom', {}, 'text'],
     ['navigate', { url, expectedDocumentUrl: url + '/other' }, 'text'],
     ['read-text', { expectedDocumentUrl: 'https://elsewhere.test/public/item' }, 'text'],
     ['read-text', { expectedDocumentUrl: url + '?token=synthetic' }, 'text'],
@@ -764,6 +765,57 @@ test('all signing and version discovery shares one non-sliding deadline', () => 
   assert.equal(probes, 1);
 });
 
+test('legacy named profiles, chat snapshots and live owners retain protected access without migration', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-legacy-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const origin = 'http://127.0.0.1:31337', owner = { kind: 'codex', id: randomUUID() };
+  const call = async input => JSON.parse((await runStandaloneVisualBrowser({
+    origin, owner, directory, input, run: options => runVisualSession({ ...options, fixture: { directory } }),
+  })).content[0].text);
+
+  // Use the actual catalogue path assigned by the host, then model the
+  // pre-upgrade v1 file by dropping just the new field in this fixture.
+  const create = { operation: 'create-profile', args: { name: 'Previous' } };
+  const { id, name } = (await call(create)).profile;
+  const root = path.join(directory, 'visual-browser-profile-catalogues');
+  const [namespace] = await fs.readdir(root);
+  const file = path.join(root, namespace, 'profiles.json');
+  const old = { schemaVersion: 1, profiles: [{ id, name }] };
+  await writePrivateJsonFile(file, old);
+  const expected = { id, name, mode: 'protected' };
+  assert.deepEqual((await call({ operation: 'list-profiles' })).profiles, [expected]);
+  assert.deepEqual((await call(create)).profile, expected);
+  assert.equal((await call({ ...create, args: { name, mode: 'normal' } })).reason, 'profile_mode_conflict');
+  assert.equal((await call({ profileId: id, operation: 'read-dom' })).reason, 'protected_mode');
+  const launch = { operation: 'navigate', args: { url: origin, mode: 'normal' } };
+  assert.equal((await call({ ...launch, profileId: id })).reason, 'protected_mode');
+  assert.deepEqual(await readPrivateJsonFile(file), old);
+
+  // A legacy anonymous snapshot has no catalogue record. Just its presence
+  // is sufficient, and the mode check must not decrypt or overwrite it.
+  const scope = visualStandaloneStorageScope({ origin, ...owner });
+  const account = path.join(directory, 'visual-browser', scope);
+  await fs.mkdir(account, { recursive: true, mode: 0o700 });
+  const snapshot = path.join(account, 'state.enc');
+  await writePrivateJsonFile(snapshot, { fixture: true });
+  for (const input of [launch, { ...launch, operation: 'setup', profileId: 'chat' }]) {
+    const result = await call(input);
+    assert.equal(result.mode, 'protected');
+    assert.equal(result.reason, 'protected_mode');
+  }
+  assert.deepEqual(await readPrivateJsonFile(snapshot), { fixture: true });
+  await assert.rejects(fs.stat(path.join(account, 'chat-modes.json')), { code: 'ENOENT' });
+
+  const active = path.join(account, 'active');
+  await fs.mkdir(active, { mode: 0o700 });
+  const bindingHash = createHash('sha256').update(JSON.stringify(['standalone-browser/v1', scope])).digest('hex');
+  await writePrivateJsonFile(path.join(active, 'owner.json'), {
+    schemaVersion: 1, scope, bindingHash, token: 'a'.repeat(64), deadlineAt: Date.now() + 60_000, pid: process.pid,
+  });
+  assert.equal((await call({ operation: 'read-dom' })).reason, 'protected_mode');
+  assert.equal((await call(launch)).reason, 'observation_mode_mismatch');
+});
+
 test('standalone browser exercises every MCP operation against real pages and checks native effects', {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 320_000,
 }, async t => {
@@ -830,10 +882,11 @@ test('standalone browser exercises every MCP operation against real pages and ch
     if (req.url === '/fixture-edit') {
       res.end(`<!doctype html><main style="height:3200px">
         <p>Отправляется только после нажатия кнопки</p>
-        <form action="/fixture-saved">
+        <div hidden>HIDDEN_CONTENT</div><div contenteditable>PRIVATE_EDITOR</div>
+        <form id="editor" action="/fixture-saved">
           <label>Тема <input name="subject" value="Черновик"></label>
           <label>Раздел <select name="section"><option value="first">Первый</option><option value="second">Второй</option></select></label>
-          <button>Записать</button>
+          <button class="save">Записать</button>
         </form>
         <p style="margin-top:1100px">Нижний раздел</p>
       </main>`);
@@ -842,6 +895,10 @@ test('standalone browser exercises every MCP operation against real pages and ch
     if (req.url.startsWith('/fixture-saved?')) {
       formSubmissions.push(Object.fromEntries(new URL(req.url, 'http://127.0.0.1').searchParams));
       res.end('<!doctype html><p>Запись сохранена</p>');
+      return;
+    }
+    if (req.url === '/fixture-dom-login') {
+      res.end('<!doctype html><p>Sign in</p><input type="password" value="PRIVATE_PASSWORD">');
       return;
     }
     if (req.url === '/fixture-audio') {
@@ -927,18 +984,22 @@ test('standalone browser exercises every MCP operation against real pages and ch
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
 
-  const createProfile = async name => {
-    const { profile } = await call('create-profile', { name });
+  const createProfile = async (name, mode) => {
+    const { profile } = await call('create-profile', { name, ...(mode && { mode }) });
     const scope = visualNamedProfileStorageScope({ origin, profileId: profile.id });
     const claim = { active: path.join(directory, 'visual-browser', scope, 'active'), owner, profileId: profile.id };
     claims.push(claim);
     return { profile, claim };
   };
   const started = await call('navigate', { url: origin });
+  assert.equal(started.mode, 'normal');
   assert.equal(started.state, 'preparing', JSON.stringify({ reason: started.reason, diagnostic: started.diagnostic }));
   const ready = await call('wait');
   assert.equal(ready.state, 'ready', JSON.stringify({ reason: ready.reason, diagnostic: ready.diagnostic }));
   assert.equal((await readVisualOwner(path.join(active, 'owner.json'))).presentation, 'hidden');
+  // A live mode mismatch cannot initiate a second navigation or invalidate
+  // the existing account. A fresh launch below can choose protected instead.
+  assert.equal((await call('navigate', { url: origin + '/proof', mode: 'protected' })).reason, 'observation_mode_mismatch');
   const noHandoff = await call('show-login');
   assert.equal(noHandoff.reason, 'manual_window_not_open');
   assert.equal(noHandoff.manualWindowPresentation, undefined);
@@ -954,6 +1015,12 @@ test('standalone browser exercises every MCP operation against real pages and ch
   // Exercise generic form input through MCP and check the isolated server,
   // including an actual control update, a Unicode edit and a single submit.
   assert.equal((await call('navigate', { url: origin + '/fixture-edit' })).state, 'ready');
+  const tree = await call('read-dom');
+  assert.equal(tree.mode, 'normal');
+  assert.doesNotMatch(JSON.stringify(tree), /HIDDEN_CONTENT|PRIVATE_EDITOR|Черновик|fixture-saved/u);
+  const parent = tree.dom.find(item => item.tag === 'form');
+  assert.equal(tree.dom.find(item => item.tag === 'button').parent, parent.index);
+  assert.equal(tree.dom.find(item => item.tag === 'input').text, '');
   const observe = (label) => call('read-text', { controlQuery: label });
   const point = (observation, label) => {
     const control = observation.controls.find(item => item.label === label);
@@ -971,10 +1038,17 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.equal(typed.state, 'ready');
   assert.deepEqual(formSubmissions, []);
   assert.equal((await call('key', { frameId: selectionFrame.frameId, key: 'Enter' })).reason, 'stale_frame');
-  const submit = await observe('Записать');
-  assert.equal((await call('click', point(submit, 'Записать'))).state, 'ready');
+  const submit = await call('read-dom', { selector: 'main #editor > button.save' });
+  assert.deepEqual(submit.dom.map(node => node.text), ['Записать']);
+  const { x, y } = submit.dom[0];
+  assert.equal((await call('click', { frameId: submit.frameId, x, y })).state, 'ready');
   assert.match((await call('read-text')).text, /Запись сохранена/u);
   assert.deepEqual(formSubmissions, [{ subject: 'Текст 🧪', section: 'second' }]);
+  await call('navigate', { url: origin + '/fixture-dom-login' });
+  const loginDom = await call('read-dom');
+  assert.equal(loginDom.reason, 'credential_form_visible');
+  assert.doesNotMatch(JSON.stringify(loginDom), /PRIVATE_PASSWORD/u);
+  assert.equal((await call('read-text')).credentialContentOmitted, true);
   const tallPage = await call('navigate', { url: origin + '/fixture-edit' });
   const centered = { frameId: tallPage.frameId, x: Math.floor(tallPage.width / 2), y: Math.floor(tallPage.height / 2) };
   const scrolled = await call('scroll', { ...centered, deltaY: 1200 });
@@ -983,6 +1057,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.equal((await call('scroll', { ...centered, deltaY: -1200 })).reason, 'stale_frame');
 
   const { profile, claim: personal } = await createProfile('Personal');
+  assert.equal(profile.mode, 'normal');
   assert.deepEqual((await call('list-profiles')).profiles, [profile]);
   const siblingStart = await call('navigate', { url: origin + '/account-check' }, sibling);
   assert.equal(siblingStart.state, 'profile_selection_required');
@@ -1005,6 +1080,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   const manual = await call('screenshot');
   assert.equal(manual.reason, 'manual_control_active');
   assert.equal(manual.image, undefined);
+  assert.equal((await call('read-dom')).reason, 'manual_control_active');
   assert.equal((await call('ready')).state, 'saved_unverified');
   const restored = await call('navigate', { url: origin + '/restored' });
   assert.equal(restored.state, 'ready', restored.reason);
@@ -1039,14 +1115,17 @@ test('standalone browser exercises every MCP operation against real pages and ch
 
   // After the worker closes, an established unnamed chat profile can still be
   // restored without choosing from the named catalogue again.
-  const resumedChat = await call('navigate', { url: origin + '/restored' });
+  const resumedChat = await call('navigate', { url: origin + '/restored', mode: 'protected' });
+  assert.equal(resumedChat.mode, 'protected');
   assert.equal(resumedChat.state, 'preparing', JSON.stringify(resumedChat));
   assert.equal((await call('wait')).state, 'ready');
   assert.equal(restoredCookie, 'browser_fixture=kept');
+  assert.equal((await call('read-dom')).reason, 'protected_mode');
+  assert.match((await call('read-text')).text, /Download original/u);
   assert.equal((await call('close')).state, 'closed');
   await waitForRelease(active);
 
-  const { claim: team } = await createProfile('Team');
+  const { claim: team } = await createProfile('Team', 'protected');
   const inProfile = (claim, operation, args) => call(operation, args, claim.owner, t.signal, claim.profileId);
   const login = async (claim, endpoint) => {
     assert.equal((await inProfile(claim, 'setup', { url: origin + endpoint })).state, 'preparing');
@@ -1080,10 +1159,14 @@ test('standalone browser exercises every MCP operation against real pages and ch
   // normal close a second chat can restore the same personal snapshot.
   await checkAccount(personal);
   await checkAccount(team);
+  assert.ok((await inProfile(personal, 'read-dom')).dom.some(node => node.tag === 'a'));
+  assert.equal((await inProfile(team, 'read-dom')).reason, 'protected_mode');
+  assert.equal((await inProfile(team, 'navigate', { url: origin, mode: 'normal' })).reason, 'protected_mode');
   assert.equal((await inProfile(personal, 'close')).state, 'closed');
   await waitForRelease(personal.active);
   personal.owner = sibling;
   await checkAccount(personal);
+  assert.equal((await inProfile(personal, 'status')).mode, 'normal');
   assert.deepEqual(accountChecks, ['browser_fixture=kept', 'browser_fixture=team', 'browser_fixture=kept']);
 
   const uploadPath = path.join(directory, 'fixture.skillpkg');
@@ -1114,6 +1197,18 @@ test('standalone browser exercises every MCP operation against real pages and ch
     cookie: 'browser_fixture=kept', name: 'fixture.skillpkg', bytes: uploadOriginal,
   })));
   assert.deepEqual(await fs.readFile(uploadPath), uploadOriginal);
+  // Recovery can narrow a normal profile for a single launch. Reuse its
+  // saved account, leave the catalogue intact and never retry the upload.
+  assert.equal((await inProfile(personal, 'close')).state, 'closed');
+  await waitForRelease(personal.active);
+  const recovery = await inProfile(personal, 'navigate', { url: origin + '/account-check', mode: 'protected' });
+  assert.equal(recovery.mode, 'protected');
+  assert.equal((await inProfile(personal, 'wait')).state, 'ready');
+  assert.equal((await inProfile(personal, 'read-dom')).reason, 'protected_mode');
+  assert.match((await inProfile(personal, 'read-text')).text, /Fixture link/u);
+  assert.equal(accountChecks.at(-1), 'browser_fixture=kept');
+  assert.equal(uploads.length, 2);
+  assert.deepEqual((await call('list-profiles')).profiles.find(item => item.id === profile.id), profile);
   // A new public operation cannot silently land without a native scenario.
   assert.deepEqual([...completedOperations].sort(), [...tool.inputSchema.properties.operation.enum].sort());
 });

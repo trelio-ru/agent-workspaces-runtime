@@ -302,16 +302,64 @@ export function visualOptionLabel(option) {
     .slice(0, 120).join('');
 }
 
+// Match structural CSS only. Attribute tests and pseudo-classes could turn
+// matches into an oracle for password values, hidden inputs or link history.
+// Bound the cost of matching ancestor chains at each node of the scan.
+export function validDomSelector(selector) {
+  if (typeof selector !== 'string' || selector.length > 256) return false;
+  const parts = selector.trim().split(/\s*>\s*|\s+/u);
+  return parts.length <= 8 && parts.every(part =>
+    /^(?:\*|[a-zA-Z][a-zA-Z0-9_-]*|(?=[.#]))(?:[.#][a-zA-Z_][a-zA-Z0-9_-]*)*$/u.test(part));
+}
+
+// Inject this function only in normal standalone sessions. Keep DOM objects
+// within Chromium. Page-relative indices describe ancestry across pages of
+// results. A CSS match narrows the output but cannot read attribute values.
+function readStandaloneDom(selector, offset, hidden, privateText, visibleControlText) {
+  const dom = [], indices = new WeakMap();
+  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_ELEMENT);
+  let visited = 0, index = 0, matches = 0, nextOffset = null, scanLimited = false;
+  // Include the body itself. Small documents often place their entire
+  // visible message in a single text node directly under it.
+  for (let node = walker.currentNode; node; node = walker.nextNode()) {
+    if (++visited > 20_000) { scanLimited = true; break; }
+    // A visible field may be located for ordinary input, but its contents
+    // and all descendants of editable regions stay outside the projection.
+    const field = node.matches('input,textarea,select');
+    if (hidden(node) || (field ? privateText(node.parentElement) : privateText(node))) continue;
+    const current = index++;
+    indices.set(node, current);
+    if (!node.matches(selector) || matches++ < offset) continue;
+    if (dom.length === 40) { nextOffset = offset + dom.length; break; }
+    const tag = node.localName;
+    const item = { index: current, parent: indices.get(node.parentElement) ?? null,
+      tag: /^[a-z][a-z0-9-]{0,63}$/u.test(tag) ? tag : 'element',
+      text: field ? '' : visibleControlText(node, selector === '*') };
+    // A node can exist below the fold or under a dialog. Only offer input
+    // coordinates where the viewport hit test lands on it or a descendant.
+    const rect = node.getBoundingClientRect();
+    const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+    const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+    const x = Math.floor((left + right) / 2), y = Math.floor((top + bottom) / 2);
+    if (right > left && bottom > top && node.contains(document.elementFromPoint(x, y))) {
+      item.x = x;
+      item.y = y;
+    }
+    dom.push(item);
+  }
+  return { title: '', text: '', controls: [], dom, nextOffset, scanLimited };
+}
+
 /** Fixed isolated-world reader for a signed host opt-in, never page JS.
  * It reads rendered text and viewport control labels. Field values stay local
  * to credential redaction and separately signed business-field comparisons.
  * It reads no attribute inventories, HTML, storage or network responses.
- * Requests contain a literal text filter and offset, never a selector/script.
+ * Only a normal standalone browser can request the structural CSS view.
  */
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
   standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null, controlMatchValid = validVisualControlMatch,
-  errorOnly = false) {
+  errorOnly = false, readDom = null) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   // Keep the live iframe document and controls in the isolated renderer.
   // A replaced node can have the same label and coordinates but must not
@@ -363,11 +411,12 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     return text;
   };
-  const visibleControlText = element => {
+  const visibleControlText = (element, directOnly = false) => {
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     let text = '', visited = 0;
     for (let node; (node = walker.nextNode()) && ++visited <= 128 && text.length < 160;) {
       const parent = node.parentElement;
+      if (directOnly && parent !== element) continue;
       if (!parent || privateText(parent) || hidden(parent)) continue;
       text += ' ' + node.textContent;
     }
@@ -712,6 +761,13 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (value) privateValues.add(value);
     }
     const omittedValues = [...privateValues];
+    if (message.domSelector !== undefined) {
+      if (!readDom) return respond({ error: 'invalid_input' });
+      // Refuse before matching anything on a credential page. An ordinary
+      // redacted read-text remains available in the same tab.
+      if (protectedContent || omittedValues.length) return respond({ error: 'credential_form_visible' });
+      return respond(readDom(message.domSelector, offset, hidden, privateText, visibleControlText));
+    }
     const containsPrivateValue = value => omittedValues.some(secret => compact(value).includes(secret));
     if ((controlMatch || includeUnlabelledTextboxes) && protectedContent) return respond({ error: 'credential_form_visible' });
     const selection = controlMatch?.requiredSelection;
@@ -1306,25 +1362,18 @@ export function validExpectedPageUrl(value) {
 const fail = () => { throw new Error('VISUAL_RESULT_INVALID'); };
 const exact = (v, keys) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 const string = (v, max) => typeof v === 'string' && v.length <= max && v.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(v);
-export function validateTextResult(v, referenceRoutes) {
-  if (!exact(v, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'title', 'text', 'controls', 'nextOffset', 'scanLimited',
-    ...(Object.hasOwn(v || {}, 'nextControlsOffset') ? ['nextControlsOffset'] : []),
-    ...(Object.hasOwn(v || {}, 'controlStats') ? ['controlStats'] : []),
-    ...(Object.hasOwn(v || {}, 'rowViewport') ? ['rowViewport'] : []),
-    ...(Object.hasOwn(v || {}, 'rowDetails') ? ['rowDetails'] : []),
-    ...(Object.hasOwn(v || {}, 'listViewport') ? ['listViewport'] : []),
-    ...(Object.hasOwn(v || {}, 'listFields') ? ['listFields'] : []),
-    ...(Object.hasOwn(v || {}, 'orderedItems') ? ['orderedItems'] : []),
-    ...(Object.hasOwn(v || {}, 'embeddedTextPath') ? ['embeddedTextPath'] : []),
-    ...(Object.hasOwn(v || {}, 'embeddedControlPath') ? ['embeddedControlPath'] : []),
-    ...(Object.hasOwn(v || {}, 'fieldChecks') ? ['fieldChecks'] : []),
-    ...(Object.hasOwn(v || {}, 'credentialContentOmitted') ? ['credentialContentOmitted'] : []),
-    ...(Object.hasOwn(v || {}, 'linkTargetsLimited') ? ['linkTargetsLimited'] : []),
-    ...(Object.hasOwn(v || {}, 'linkedItems') ? ['linkedItems'] : []),
-    ...(Object.hasOwn(v || {}, 'documentReference') ? ['documentReference'] : []),
-    ...(Object.hasOwn(v || {}, 'pageUrl') ? ['pageUrl'] : []),
-    ...(Object.hasOwn(v || {}, 'pageVerified') ? ['pageVerified'] : []),
-    ...(Object.hasOwn(v || {}, 'verifiedDocumentUrl') ? ['verifiedDocumentUrl'] : [])]) || v.kind !== TEXT_KIND || v.state !== 'ready' || v.reason !== 'none') fail();
+export function validateTextResult(v, referenceRoutes, allowDom = false) {
+  // Keep the frame and size checks common. DOM reads have their own
+  // closed set of optional fields, with no provider-specific metadata.
+  const dom = allowDom && Object.hasOwn(v || {}, 'dom');
+  const optional = dom ? ['dom', 'pageUrl'] : [
+    'nextControlsOffset', 'controlStats', 'rowViewport', 'rowDetails', 'listViewport', 'listFields', 'orderedItems',
+    'embeddedTextPath', 'embeddedControlPath', 'fieldChecks', 'credentialContentOmitted', 'linkTargetsLimited',
+    'linkedItems', 'documentReference', 'pageUrl', 'pageVerified', 'verifiedDocumentUrl',
+  ];
+  if (!exact(v, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'title', 'text',
+    'controls', 'nextOffset', 'scanLimited', ...optional.filter(key => Object.hasOwn(v || {}, key))])
+    || v.kind !== TEXT_KIND || v.state !== 'ready' || v.reason !== 'none') fail();
   if (Object.hasOwn(v, 'verifiedDocumentUrl') && !validExpectedDocumentUrl(v.verifiedDocumentUrl)) fail();
   if (Object.hasOwn(v, 'pageUrl') && (typeof v.pageUrl !== 'string' || readablePageUrl(v.pageUrl) !== v.pageUrl
     || v.credentialContentOmitted || v.embeddedTextPath || v.embeddedControlPath || v.pageVerified || v.verifiedDocumentUrl)) fail();
@@ -1369,6 +1418,20 @@ export function validateTextResult(v, referenceRoutes) {
   if (!exact(v.scroll, ['up', 'down', 'left', 'right']) || Object.values(v.scroll).some(x => typeof x !== 'boolean')) fail();
   if (!string(v.title, 240) || !string(v.text, 6000) || typeof v.scanLimited !== 'boolean' || (v.nextOffset !== null && (!Number.isInteger(v.nextOffset) || v.nextOffset < 1 || v.nextOffset > 106_000))) fail();
   if (!Array.isArray(v.controls) || v.controls.length > 40) fail();
+  if (dom) {
+    if (v.title || v.text || v.controls.length || !Array.isArray(v.dom) || v.dom.length > 40
+      || v.nextOffset !== null && (v.dom.length !== 40 || v.nextOffset >= 20_000)) fail();
+    for (const [i, node] of v.dom.entries()) {
+      const point = Object.hasOwn(node ?? {}, 'x');
+      if (!exact(node, ['index', 'parent', 'tag', 'text', ...(point ? ['x', 'y'] : [])])
+        || !Number.isInteger(node.index) || node.index < 0 || node.index >= 20_000
+        || (i && node.index <= v.dom[i - 1].index)
+        || node.parent !== null && (!Number.isInteger(node.parent) || node.parent < 0 || node.parent >= node.index)
+        || typeof node.tag !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/u.test(node.tag)
+        || !string(node.text, 120) || (['input', 'select', 'textarea'].includes(node.tag) && node.text)
+        || point && (!geometry(node.x) || node.x >= v.width || !geometry(node.y) || node.y >= v.height)) fail();
+    }
+  }
   if (Object.hasOwn(v, 'orderedItems')) {
     const map = v.orderedItems;
     if (!semantic || !v.documentReference || v.text !== '' || v.title !== '' || v.controls.length || v.nextControlsOffset !== null
@@ -1469,5 +1532,5 @@ export function validateTextResult(v, referenceRoutes) {
  * script. No page code, selector, caller source or text content is evaluated.
  */
 export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
-  redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null, errorOnly = false) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true});`;
+  redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null, errorOnly = false, domAccess = false) =>
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true},${standaloneBrowser && domAccess && !errorOnly ? readStandaloneDom.toString() : "null"});`;

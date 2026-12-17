@@ -1,4 +1,4 @@
-import { validateTextResult, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, validExpectedPageUrl, validVisualControlMatch } from './trelio-browser-text.mjs';
+import { validateTextResult, validDomSelector, readableLinkUrl, TEXT_KIND, validEmbeddedTextPath, validExpectedPageUrl, validVisualControlMatch } from './trelio-browser-text.mjs';
 import { randomUUID } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import path from 'node:path';
@@ -40,6 +40,7 @@ const reasons = new Set(['none', 'manual_control_active', 'stale_frame', 'panel_
 // origin, selector or any claim that a failed navigation executed a click.
 for (const reason of ['navigation_download_link', 'navigation_frame_unavailable', 'navigation_link_missing', 'navigation_origin_mismatch']) reasons.add(reason);
 reasons.add('select_option_unavailable');
+reasons.add('protected_mode');
 for (const reason of ['captcha_visible', 'manual_window_not_open', 'keychain_read_pending']) reasons.add(reason);
 for (const reason of ['upload_file_invalid', 'upload_file_changed', 'upload_too_large', 'upload_limit_reached', 'upload_control_required', 'upload_timed_out']) reasons.add(reason);
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
@@ -68,6 +69,8 @@ for (const reason of siteDialogInstructions.keys()) reasons.add(reason);
 // The ordinary headless browser can stop observing one site while the chat
 // keeps working. Keep these instructions separate from signed skill handling.
 const standaloneRecoveryInstructions = new Map([
+  ['protected_mode', 'This profile or launch is protected. Omit mode when opening it. Use read-text or screenshot.'],
+  ['observation_mode_mismatch', 'Do not switch a live browser. Check the previous outcome and unsaved input. When safe, close and reopen the same profile with the intended mode. Never replay a write.'],
   ['credential_form_visible', 'Keep the current page open. Use the authorized sign-in route if access is needed. For authorized manual sign-in, call setup with the known sign-in URL and the same profileId before asking the user to enter anything. If manual sign-in needs consent, offer to open the login window. Verify any previous submission before repeating it.'],
   ['stale_frame', 'Read the current page or take a fresh screenshot before the next action. Check the result of any previous submission first. Continue independent work if this step remains blocked.'],
   ['manual_control_active', 'Browser input or observation is blocked. Continue independent work. If the user already took control, leave that window with them. Otherwise leave this site pending and verify any previous submission before repeating it.'],
@@ -347,6 +350,7 @@ function validateResult(value, discardBrowserColorProfile) {
 // The authenticated worker and its requesting skill may exchange the original
 // CSV in memory. The public MCP validator never accepts this private envelope.
 export function validateVisualCommandResult(value, operation, args) {
+  if (operation === 'read-dom' && value?.kind === TEXT_KIND) return validateTextResult(value, undefined, true);
   if (value?.authenticationDiagnostic !== undefined
     && value.authenticationDiagnostic !== 'credential_form_visible' && operation !== 'screenshot') fail();
   if (value?.kind === COPIED_REFERENCE_KIND) {
@@ -431,9 +435,12 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
   return validateVisualResult({ kind: VISUAL_RESULT_KIND, state: 'ready', reason: 'none', sessionId, frameId: randomUUID(), width, height, scroll, image: { mimeType: 'image/png', data: Buffer.from(png).toString('base64') } });
 }
 
-export function visualMcpResult(value, { standaloneOperation } = {}) {
-  validateVisualResult(value);
+export function visualMcpResult(value, { standaloneOperation, standaloneMode } = {}) {
+  if (standaloneOperation === 'read-dom' && standaloneMode === 'normal')
+    validateVisualCommandResult(value, standaloneOperation);
+  else validateVisualResult(value);
   const { image, kind, ...metadata } = value;
+  if (standaloneMode) metadata.mode = standaloneMode;
   if (value.reason === 'profile_too_large') metadata.message = BROWSER_PROFILE_LIMIT_MESSAGE;
   if (metadata.credentialContentOmitted === true) {
     metadata.instruction = 'This observation includes the form and its controls. Protected field values are omitted. Use the visible controls and the authorized sign-in flow.';
@@ -456,6 +463,14 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
   let standaloneInstruction;
   if (standaloneOperation) {
     standaloneInstruction = standaloneRecoveryInstructions.get(metadata.reason);
+    // Deliver mode-specific help on launch, where the model learns which
+    // operations are available, instead of repeating it on every tool list.
+    if (standaloneOperation === 'navigate' && metadata.state === 'preparing' && standaloneMode) {
+      standaloneInstruction = 'Call wait with the same profileId. Navigate is headless. Read text or screenshot for frameId. Select options by index and label. Upload absolute paths.'
+        + (standaloneMode === 'normal'
+          ? ' read-dom accepts an optional CSS selector (tag, #id, .class, descendant or >) and offset. For site access problems, safely close and reopen this profile with args.mode=protected. Never replay writes.'
+          : ' This launch is visual only.');
+    }
     // The headless browser did not hand its window to anyone. Its legacy
     // worker dialog state is an action refusal at the ordinary MCP boundary.
     if (siteDialogInstructions.has(value.reason)) metadata.state = 'error';
@@ -492,6 +507,12 @@ export function visualMcpResult(value, { standaloneOperation } = {}) {
     // prose outside the worker ABI and avoid guessing why Chromium retired it.
     metadata.message = 'Chromium ended the intercepted request before Fippo could finish blocking it. The frame could not be identified, so the current document is unavailable.';
     retirementInstruction = 'For an unfinished read, try one fresh navigation to the intended page with the same account. Verify any previous submission before repeating an action. If still blocked, include the browser explanation and document_blocked in the user-facing update.';
+  }
+  // A failed document read can justify narrowing the next launch. Never
+  // turn an HTTP error into an automatic retry, login or profile change.
+  if (standaloneMode === 'normal' && ['navigate', 'wait', 'read-dom', 'read-text'].includes(standaloneOperation)
+    && ['http_document_failure', 'document_blocked'].includes(metadata.reason) && !retirementInstruction) {
+    standaloneInstruction = 'For a site access problem, check pending actions and unsaved input. When safe, close and reopen the same profile with args.mode=protected. Respect site restrictions and never replay writes.';
   }
   const standaloneFallback = standaloneOperation && ['error', 'manual_input_required'].includes(value.state)
     ? 'Use any available authorized recovery for this step. Continue independent work and leave unresolved results pending. Verify any previous submission before repeating it.'
@@ -539,6 +560,7 @@ export function parseVisualSkillOutput(stdout) {
 // Reject unknown fields BEFORE private owner state or worker creation.
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
 fields['read-error-text'] = ['offset'];
+fields['read-dom'] = ['selector', 'offset'];
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
 fields['upload-files-with-receipt'] = fields['upload-files'];
 fields['read-text'].push('embeddedTextPath', 'embeddedControlPath', 'expectedPageUrl', 'readLinkedItems', 'embeddedItemAction');
@@ -564,6 +586,8 @@ fields['read-text'].push('includeUnlabelledTextboxes');
 fields['download-attachment'].push('temporaryMimeType');
 fields['download-attachment'].push('pngThumbnail', 'svgThumbnail');
 export const validVisualArguments = (operation, args) => Object.hasOwn(fields, operation) && args && typeof args === 'object' && !Array.isArray(args) && Object.keys(args).every(key => fields[operation].includes(key)) && Buffer.byteLength(JSON.stringify(args)) <= (operation === 'paste-table' ? MAX_VISUAL_PASTE_COMMAND_BYTES : 32_768)
+  && (operation !== 'read-dom' || (args.selector === undefined || validDomSelector(args.selector))
+    && (args.offset === undefined || Number.isInteger(args.offset) && args.offset >= 0 && args.offset < 20_000))
   && (operation !== 'read-error-text' || args.offset === undefined
     || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000)
   && (operation !== 'resume-browser' || uuid.test(args.sessionId ?? ''))

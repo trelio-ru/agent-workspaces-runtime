@@ -523,7 +523,7 @@ export class ExtensionVisualBrowser {
   #uploadBytes = 0; #uploadFiles = 0;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     // The host may restore an assistant's private authentication snapshot
     // under a narrower navigation policy. The navigation guard remains active.
@@ -551,6 +551,9 @@ export class ExtensionVisualBrowser {
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins, policy);
     Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
+    // Only the standalone host can opt into structural reads. Neither a
+    // provider's text mode nor a previous-generation owner implies DOM access.
+    this.domAccess = standaloneBrowser && standaloneMode === 'normal' && observationMode === 'text';
     this.authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
     this.manualCompletion = normalizeVisualManualCompletion(manualCompletion, { origins, fixtureOnly: policy.fixtureOnly });
     // Merely observing fixture stages must not enable Chromium file logging.
@@ -951,7 +954,7 @@ export class ExtensionVisualBrowser {
     // privacy filter, while their ordinary documents stay in image mode.
     await fs.writeFile(path.join(extension, textObserver ? 'text-observer.js' : 'error-text-observer.js'),
       textObserver ? buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy,
-        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy)
+        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy, false, this.domAccess && !manual)
         : buildTextObserverScript(false, false, null, false, false, null, true), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
@@ -1332,6 +1335,7 @@ export class ExtensionVisualBrowser {
     // The browser API stays closed even when called by another signed provider
     // or an authenticated local client. Private transport commands are never
     // public aliases for model-selected debugger methods.
+    if (operation === 'read-dom' && !this.domAccess) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (args?.readLinkedItems && !this.linkedItemPolicy) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (args?.readOrderedItems && (this.standaloneBrowser || !this.semanticControls
       || !this.referenceRoutes.some(route => route.orderedItems))) return Promise.resolve(visualStatus('error', 'invalid_input'));
@@ -1553,7 +1557,11 @@ export class ExtensionVisualBrowser {
         return this.#presentManualWindow();
       }
       if (operation === 'setup' || operation === 'navigate') this.policy.navigate(args.url);
-      if (operation === 'setup' && this.#child && (this.#headless && !this.testHeadless
+      // A fixture may render even the manual window headlessly. Preserve
+      // the work-to-login transition there too, so setup opens its own URL
+      // with a fresh observer that cannot inspect the DOM during sign-in.
+      const needsManualLaunch = this.testHeadless ? visualBrowserHeadless(this.presentation, this.#manual) : this.#headless;
+      if (operation === 'setup' && this.#child && (needsManualLaunch
         || !this.#manual && this.#publicSearchParameter(args.url))) {
         // Explicit human setup is a navigation to the reviewed setup URL, not
         // recovery of a business submission. Persist the stopped auth profile
@@ -1610,6 +1618,14 @@ export class ExtensionVisualBrowser {
       if (Object.hasOwn(args, 'temporaryMimeType')) wireOperation = 'read-temporary-attachment';
       if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const { pngThumbnail, svgThumbnail, ...wireArgs } = args;
+      // Use the same frame, navigation and form guards as read-text.
+      // domSelector is private to this wire hop. It is not a read-text
+      // argument that a protected profile or a provider could supply.
+      if (operation === 'read-dom') {
+        wireOperation = 'read-text';
+        wireArgs.domSelector = args.selector ?? '*';
+        delete wireArgs.selector;
+      }
       // The signed route identifies a GET that can be recovered by the host.
       // Ordinary navigation cannot spend its recovery.
       if ((operation === 'navigate' || operation === 'submit' && args.action === 'navigate')
@@ -1717,7 +1733,7 @@ export class ExtensionVisualBrowser {
           sessionId: this.sessionId, files: uploadFingerprints }, operation, args);
       }
       const response = { kind: value.kind || VISUAL_RESULT_KIND, sessionId: this.sessionId, reason: 'none', ...value };
-      return value.kind === TEXT_KIND ? validateTextResult(response, this.referenceRoutes) : normalizeBrowserVisualResult(response);
+      return value.kind === TEXT_KIND ? validateTextResult(response, this.referenceRoutes, operation === 'read-dom') : normalizeBrowserVisualResult(response);
     });
     this.#tail = result.catch(() => {});
     return result.catch(error => {

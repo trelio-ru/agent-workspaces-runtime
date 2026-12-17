@@ -2421,6 +2421,15 @@ namespace команд и URI карточек доступны старым к�
   and Trelio origin. Keep the current window bound to its native owner and
   pass the selected named profile on each call. Catalogue metadata stays local
   to the browser tool and never imports or shares skill/assistant state.
+  Choose `args.mode` at `create-profile` or chat launch (`navigate`/`setup`).
+  Default to `normal` for new profiles and launches. Choose `protected` on
+  request, for visual-only work or after site access trouble. Preserve legacy
+  profiles, snapshots and active workers as protected. A normal profile can
+  narrow access for one launch. Never switch a live worker or replay a write.
+  Only normal standalone sessions can use `read-dom`. Keep the structural CSS
+  subset, rendered nodes, frame checks and field exclusions. No DOM reader in
+  protected sessions, manual sign-in or signed skills. Test both modes, legacy
+  restoration, credential redaction and fallback with the same account.
   Ordinary work is headless. Visible setup uses the same profile and
   stops before `ready` saves it. File downloads consume one fresh coordinate
   frame and reuse the private receipt, without accepting a URL, destination

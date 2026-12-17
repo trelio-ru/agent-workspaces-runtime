@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveWorkspaceBridgeConfigDirectory, resolveSkillVisualStorageDirectory, workspaceBridgeClientProfile, readPrivateJsonFile, writePrivateJsonFile, assertPrivatePathKind, renderLocalFormPage, parseAgentSecretTotpValue, deriveAgentSecretTotp } from './trelio-workspace.mjs';
 import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyEnvironment, loadVisualDependencies } from './trelio-visual-bootstrap.mjs';
-import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue,
+import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue, standaloneChatProfileMode,
   normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore, assertVisualAccountPresent, visualCloseFailureFile } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
@@ -47,7 +47,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   schedule = setTimeout, cancel = clearTimeout } = {}) {
   if (typeof onIdle !== 'function') throw new Error('VISUAL_IDENTITY_INVALID');
   let timer, stopped = false, pending = 0, lastActivity = now();
-  const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text', 'read-error-text',
+  const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text', 'read-dom', 'read-error-text',
     'click', 'select-option', 'follow-link', 'type-text', 'paste-table', 'key', 'scroll', 'submit', 'request-ready', 'resume-browser', 'show-login',
     'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
@@ -576,9 +576,9 @@ const standaloneInputCommands = new Set(['click', 'select-option', 'follow-link'
   'download-attachment', 'download-audio', 'upload-files']);
 
 function validStandaloneVisualCommand(operation, args) {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
   if (standaloneEmptyCommands.has(operation)) return Object.keys(args).length === 0;
   if (!validVisualArguments(operation, args)) return false;
+  if (operation === 'read-dom') return true;
   if (operation === 'navigate' || operation === 'setup') {
     return Object.keys(args).length === 1 && typeof args.url === 'string'
       && args.url.length > 0 && args.url.length <= 4096;
@@ -611,10 +611,10 @@ function validStandaloneVisualCommand(operation, args) {
 
 const STANDALONE_CHAT_PROFILE = 'chat';
 
-async function readStandaloneProfiles({ origin, directory, name, signal }) {
+async function readStandaloneProfiles({ origin, directory, name, mode, signal }) {
   try {
     const catalogue = await standaloneProfileCatalogue({
-      origin, directory: directory ?? resolveWorkspaceBridgeConfigDirectory(), name, signal,
+      origin, directory: directory ?? resolveWorkspaceBridgeConfigDirectory(), name, mode, signal,
     });
     return { catalogue };
   } catch (error) {
@@ -637,7 +637,7 @@ const standaloneProfileResult = metadata => ({
  * identifies only reusable local state, never another chat's active browser.
  */
 export async function runStandaloneVisualBrowser({ origin, owner, input, signal, directory, run = runVisualSession }) {
-  const { operation, args = {}, profileId } = input ?? {};
+  const { operation, args: supplied = {}, profileId } = input ?? {};
   const chatProfile = profileId === STANDALONE_CHAT_PROFILE;
   if (!exact(input, ['operation', 'args', 'profileId']) || typeof operation !== 'string'
       || (profileId !== undefined && !chatProfile && (typeof profileId !== 'string' || !uuid.test(profileId)))) {
@@ -645,7 +645,15 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   }
   const listing = operation === 'list-profiles';
   const creating = operation === 'create-profile';
-  const name = creating ? normalizeVisualProfileName(args?.name) : undefined;
+  // Mode belongs to the launch or profile, never to a page command. Strip
+  // it before validating the existing navigation and worker protocols.
+  if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied))
+    return visualMcpResult(visualStatus('error', 'invalid_input'));
+  const { mode, ...args } = supplied;
+  if (mode !== undefined && (!['normal', 'protected'].includes(mode)
+    || !creating && operation !== 'navigate' && operation !== 'setup'))
+    return visualMcpResult(visualStatus('error', 'invalid_input'));
+  const name = creating ? normalizeVisualProfileName(args.name) : undefined;
   const validCommand = listing || creating
     ? profileId === undefined && exact(args, creating ? ['name'] : []) && (!creating || name !== null)
     : validStandaloneVisualCommand(operation, args);
@@ -654,13 +662,23 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   signal?.throwIfAborted();
   const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
   let scope = ownerScope;
+  let profileMode, activeMode;
   if (listing || creating || (profileId !== undefined && !chatProfile)) {
-    const { catalogue, reason } = await readStandaloneProfiles({ origin, directory, name, signal });
+    const { catalogue, reason } = await readStandaloneProfiles({ origin, directory, name, mode, signal });
     if (reason) return standaloneProfileResult({ state: 'error', reason });
     if (listing) return standaloneProfileResult({ state: 'ready', profiles: catalogue });
-    if (creating) return standaloneProfileResult({ state: 'ready', profile: catalogue });
+    if (creating) {
+      if (mode && catalogue.mode !== mode) return standaloneProfileResult({
+        state: 'error', reason: 'profile_mode_conflict', profile: catalogue,
+        instruction: 'This name already has a saved mode. Reuse it as saved or choose a different name.',
+      });
+      return standaloneProfileResult({ state: 'ready', profile: catalogue });
+    }
     const selected = catalogue.find(profile => profile.id === profileId.toLowerCase());
     if (!selected) return standaloneProfileResult({ state: 'error', reason: 'profile_not_found' });
+    profileMode = selected.mode;
+    if (profileMode === 'protected' && (mode === 'normal' || operation === 'read-dom'))
+      return visualMcpResult(visualStatus('error', 'protected_mode'), { standaloneOperation: operation, standaloneMode: profileMode });
     scope = visualNamedProfileStorageScope({ origin, profileId: selected.id });
   }
   // Use the ordinary renderer and its native file controls. An empty set of
@@ -671,6 +689,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     presentation: 'hidden', observationMode: 'text', semanticControls: true,
     attachmentDownloads: true, attachmentFilePolicy: { origins: [] }, audioDownloads: true,
     fileUploads: true, standaloneScope: scope,
+    standaloneAccess: { profileMode, requestedMode: mode, observe: value => { activeMode = value; } },
     ...(scope === ownerScope ? {} : { standaloneOwnerScope: ownerScope }),
     discoverStandaloneProfiles, operation, args, signal });
   signal?.throwIfAborted();
@@ -679,9 +698,9 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   if (result.state === 'profile_selection_required') return standaloneProfileResult({
     ...result,
     chatProfileId: STANDALONE_CHAT_PROFILE,
-    instruction: 'Repeat the same operation with the intended saved profile id, or profileId="chat" for the chat profile. Keep the chosen profileId on subsequent calls.',
+    instruction: 'Repeat the same operation with the intended saved profile id, or profileId="chat" for the chat profile. Keep the chosen profileId on subsequent calls. Use the saved mode by default. A protected profile cannot use normal mode.',
   });
-  return visualMcpResult(result, { standaloneOperation: operation });
+  return visualMcpResult(result, { standaloneOperation: operation, standaloneMode: activeMode });
 }
 
 /**
@@ -689,7 +708,8 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, discoverStandaloneProfiles = false, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, standaloneAccess, discoverStandaloneProfiles = false, signal }) {
+  if (operation === 'read-dom' && !standaloneScope) return visualStatus('error', 'invalid_input');
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
   // policy from an older signed caller remains a choice for that caller.
@@ -854,6 +874,16 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     }
     if (owner && Object.keys(owner).length) {
       if (owner.bindingHash !== binding.bindingHash) return busy();
+      if (standaloneScope) {
+        // Older live owners predate DOM access. Omission resumes the live
+        // choice even on subsequent navigate/setup commands. Never restart a
+        // browser in the middle of a form to satisfy a different request.
+        const live = owner.standaloneMode === 'normal' ? 'normal' : 'protected';
+        standaloneAccess?.observe(live);
+        if (operation === 'read-dom' && live !== 'normal') return visualStatus('error', 'protected_mode');
+        if (standaloneAccess?.requestedMode && standaloneAccess.requestedMode !== live)
+          return visualStatus('error', 'observation_mode_mismatch');
+      }
       // Upgrading a provider may reuse its saved auth but must not silently
       // reuse an older live worker with a different content-disclosure mode.
       // Cleanup/status remain available so the exact owner can finish it safely.
@@ -948,6 +978,14 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     const claimed = await withBrowserAccountState(accountDirectory, async () => {
       signal?.throwIfAborted();
       if (binding.accountId) await assertVisualAccountPresent(accountDirectory);
+      let standaloneMode;
+      if (standaloneScope) {
+        // A named profile can temporarily narrow access after a site access
+        // failure. This never edits its catalogue entry or moves its login.
+        const allowed = standaloneOwnerScope ? standaloneAccess?.profileMode : await standaloneChatProfileMode(accountDirectory);
+        standaloneMode = allowed === 'normal' ? standaloneAccess?.requestedMode ?? 'normal' : 'protected';
+        if (standaloneAccess?.requestedMode === 'normal' && standaloneMode !== 'normal') return 'protected_mode';
+      }
       try { await fs.mkdir(active, { mode: 0o700 }); }
       catch (error) { if (error.code === 'EEXIST') return false; throw error; }
       await prepareVisualPrivateDirectory(active);
@@ -957,7 +995,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
         origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, authentication, authenticationFingerprint, manualCompletion,
         ...(sharedMacVaultRead ? { sharedMacVaultRead: true } : {}),
-        ...(standaloneScope ? { standaloneBrowser: true } : {
+        ...(standaloneScope ? { standaloneBrowser: true, standaloneMode } : {
           mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },
         }),
         ...(assistantBrowserSecrets === true ? { assistantBrowserSecrets: true } : {}),
@@ -967,7 +1005,14 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       await withVisualOwnerFileLock(file, () => writePrivateJsonFile(file, owner));
       return true;
     });
+    if (claimed === 'protected_mode') {
+      standaloneAccess.observe('protected');
+      return visualStatus('error', claimed);
+    }
     if (!claimed) return busy();
+    // A concurrent claim can win between discovery and reservation. Report
+    // a launch mode only after this caller has actually acquired the worker.
+    if (standaloneScope) standaloneAccess?.observe(owner.standaloneMode);
     startupStage = 'worker_spawn';
     const child = spawn(workerExecutable, [fileURLToPath(new URL('./trelio-visual-worker.mjs', import.meta.url)), file], {
       detached: true, shell: false, windowsHide: true, stdio: 'ignore',

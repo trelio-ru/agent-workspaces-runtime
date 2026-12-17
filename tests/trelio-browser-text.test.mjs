@@ -1569,6 +1569,68 @@ test('visible link handoff is generic, canonical and excludes credential/callbac
   assert.throws(() => validateTextResult({ ...sample(), controls: Array.from({ length: 10 }, (_, i) => ({ ...link,
     url: 'https://documents.example/' + i + 'x'.repeat(1000) })) }), /VISUAL_RESULT_INVALID/);
 });
+test('only normal standalone observations expose paged DOM structure, never hidden form data', () => {
+  const nodes = Array.from({ length: 41 }, (_, i) => ({
+    localName: i ? 'button' : 'body', getAttribute: () => null, closest: () => null,
+    matches(selector) { return selector === '*' || selector === this.localName; },
+    getClientRects: () => [{}], getBoundingClientRect: () => ({ left: 0, right: 30, top: 0, bottom: 20 }),
+    contains(node) { return this === node; },
+  }));
+  for (const node of nodes.slice(1)) node.parentElement = nodes[0];
+  let handler, visits = 0;
+  const context = vm.createContext({
+    NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 }, innerWidth: 1440, innerHeight: 1000,
+    chrome: { runtime: { id: 'fixture', onMessage: { addListener(value) { handler = value; } } } },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    document: { body: nodes[0], querySelectorAll: () => [], elementFromPoint: () => nodes[1],
+      createTreeWalker(root, filter) {
+        visits++;
+        const iterable = filter === 1 ? nodes.slice(1) : [{ textContent: 'Visible', parentElement: root }];
+        let i = 0;
+        return { currentNode: root, nextNode: () => iterable[i++] };
+      } },
+  });
+  const read = (args = {}) => {
+    let result;
+    handler({ kind: 'read_rendered_text', domSelector: '*', ...args }, { id: 'fixture' },
+      value => { result = structuredClone(value); });
+    return result;
+  };
+  for (const [standalone, normal] of [[true, false], [false, true], [true, true]]) {
+    vm.runInContext(buildTextObserverScript(true, true, null, true, standalone, null, false, normal), context);
+    if (!standalone || !normal) assert.equal(read().error, 'invalid_input');
+  }
+  assert.equal(read({ privateDocument: true }).error, 'credential_form_visible');
+  assert.equal(read({ privateValues: ['synthetic'] }).error, 'credential_form_visible');
+  assert.equal(visits, 0);
+  const first = read();
+  assert.equal(first.nextOffset, 40);
+  assert.equal(first.dom.length, 40);
+  assert.deepEqual(first.dom[0], { index: 0, parent: null, tag: 'body', text: 'Visible' });
+  assert.deepEqual(first.dom[1], { index: 1, parent: 0, tag: 'button', text: 'Visible', x: 15, y: 10 });
+  const last = read({ offset: first.nextOffset });
+  assert.deepEqual(last.dom, [{ index: 40, parent: 0, tag: 'button', text: 'Visible' }]);
+  assert.equal(last.nextOffset, null);
+  assert.equal(read({ domSelector: 'button' }).dom.length, 40);
+  const result = { ...sample(), ...first };
+  assert.equal(validateVisualCommandResult(result, 'read-dom', {}), result);
+  assert.throws(() => validateTextResult(result), /VISUAL_RESULT_INVALID/);
+  for (const change of [{ value: 'private' }, { tag: 'input' }, { parent: 40 }, { x: 1440, y: 1 }, { x: 0 }]) {
+    const malformed = { ...sample(), ...last, dom: [{ ...last.dom[0], ...change }] };
+    assert.throws(() => validateVisualCommandResult(malformed, 'read-dom', {}), /VISUAL_RESULT_INVALID/);
+  }
+});
+
+test('DOM filters accept structural CSS only and reject value, history or code queries', () => {
+  for (const selector of ['*', 'div#main', 'article .byline > a.author', '#editor>button.save.primary']) {
+    assert.equal(validVisualArguments('read-dom', { selector, offset: 40 }), true);
+  }
+  for (const selector of [' ', 'a:visited', 'input[value]', 'button,script', 'a >', 'main + a', 'a '.repeat(9), 'p'.repeat(257)]) {
+    assert.equal(validVisualArguments('read-dom', { selector }), false);
+  }
+  assert.equal(validVisualArguments('read-dom', { offset: 20_000 }), false);
+});
+
 test('the actual fixed observer does not read href without signed external-navigation opt-in', () => {
   let handler, result, hrefReads = 0;
   const anchor = { tagName: 'A', parentElement: null,

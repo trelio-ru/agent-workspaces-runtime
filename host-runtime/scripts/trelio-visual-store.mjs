@@ -99,6 +99,26 @@ export function visualStandaloneStorageScope({ origin, kind, id }) {
   return visualScopeKey(origin, 'standalone-browser', ['local-mcp/v1', kind, id.toLowerCase()]);
 }
 
+/** The caller holds the account lock for worker reservation. Unlike named
+ * profiles, a chat has no catalogue entry. A pre-upgrade snapshot must stay
+ * protected on every restore. Record the new format only when initializing
+ * an empty chat, before its first encrypted snapshot can be saved. The
+ * marker allows a choice on each launch and never persists that choice.
+ */
+export async function standaloneChatProfileMode(directory) {
+  const marker = path.join(directory, 'chat-modes.json');
+  const settings = await readPrivateJsonFile(marker, { maximumBytes: 128 });
+  if (settings.schemaVersion === 1) return 'normal';
+  try {
+    await assertPrivatePathKind(path.join(directory, 'state.enc'), 'file');
+    return 'protected';
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  await writePrivateJsonFile(marker, { schemaVersion: 1 });
+  return 'normal';
+}
+
 export function visualNamedProfileStorageScope({ origin, profileId }) {
   if (!visualUuid.test(profileId)) throw invalid('VISUAL_IDENTITY_INVALID');
   // The name is a label. A separate UUID namespace gives named profiles their
@@ -118,10 +138,13 @@ const profileNameKey = name => name.toLowerCase().normalize('NFC');
 const MAX_PROFILE_CATALOGUE_BYTES = 16_384;
 
 /** Shares metadata across ordinary chats of this OS user and Trelio origin.
- * The catalogue holds only labels and selectors. Chromium state and keys stay
- * in the existing protected store, which profile selection does not open.
+ * The catalogue holds only labels, selectors and the maximum access mode.
+ * Keep v1 readable by older clients, which only support protected browsing.
+ * Missing mode always means a pre-DOM profile, including on a create retry.
+ * Chromium state and keys stay in the existing protected store, which
+ * profile selection does not open.
  */
-export async function standaloneProfileCatalogue({ directory, origin, name, signal }) {
+export async function standaloneProfileCatalogue({ directory, origin, name, mode = 'normal', signal }) {
   const namespace = visualScopeKey(origin, 'standalone-browser', ['named-profile-catalogue/v1']);
   const root = path.join(directory, 'visual-browser-profile-catalogues', namespace);
   const file = path.join(root, 'profiles.json');
@@ -133,17 +156,19 @@ export async function standaloneProfileCatalogue({ directory, origin, name, sign
     const profiles = missing ? [] : state?.profiles;
     if (!missing && (state?.schemaVersion !== 1 || !Array.isArray(profiles)
         || profiles.some(profile => typeof profile?.id !== 'string' || !visualUuid.test(profile.id)
-          || typeof profile.name !== 'string' || normalizeVisualProfileName(profile.name) !== profile.name))) {
+          || typeof profile.name !== 'string' || normalizeVisualProfileName(profile.name) !== profile.name
+          || (profile.mode !== undefined && !['normal', 'protected'].includes(profile.mode))))) {
       throw invalid('VISUAL_STORAGE_CORRUPT');
     }
-    if (name === undefined) return profiles.map(({ id, name }) => ({ id, name }));
+    const describe = ({ id, name, mode = 'protected' }) => ({ id, name, mode });
+    if (name === undefined) return profiles.map(describe);
 
     // A repeat of the same name (including a retry after lost delivery)
     // returns the same saved profile without creating another login slot.
     const key = profileNameKey(name);
     const existing = profiles.find(profile => profileNameKey(profile.name) === key);
-    if (existing) return { id: existing.id, name: existing.name };
-    const profile = { id: crypto.randomUUID(), name };
+    if (existing) return describe(existing);
+    const profile = { id: crypto.randomUUID(), name, mode };
     const next = { schemaVersion: 1, profiles: [...profiles, profile] };
     if (Buffer.byteLength(JSON.stringify(next, null, 2)) + 1 > MAX_PROFILE_CATALOGUE_BYTES) {
       throw invalid('VISUAL_PROFILE_CATALOGUE_FULL');
