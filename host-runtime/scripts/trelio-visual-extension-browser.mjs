@@ -573,7 +573,9 @@ export class ExtensionVisualBrowser {
   }
   #status(reason = 'none') {
     if (this.#mailAttempt && !this.#terminal && !this.#closed) return validateVisualResult(this.#mailAttempt.publicStatus());
-    const statusReason = this.#terminal || this.#setupReason || reason;
+    // A denied command reports the active gate without consuming the reason
+    // kept for status/wait. Terminal failures still override both receipts.
+    const statusReason = this.#terminal || (reason === 'manual_control_active' ? reason : this.#setupReason || reason);
     return visualStatus(this.#state, statusReason, { sessionId: this.sessionId, hasStoredSession: this.#saved,
       ...(this.#state === 'manual_input_required' && statusReason === 'none' && this.#manualWindowPresentation
         ? { manualWindowPresentation: this.#manualWindowPresentation } : {}),
@@ -1248,7 +1250,7 @@ export class ExtensionVisualBrowser {
     if (this.#state !== 'manual_input_required') this.#watchManualCompletion();
     this.#manualWindowPresentation = reply.manualWindowPresentation;
     this.#state = 'manual_input_required';
-    if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
+    this.#setupReason = undefined;
     return this.#status();
   }
   async #inspectManualSearch() {
@@ -1323,7 +1325,7 @@ export class ExtensionVisualBrowser {
     this.#starting = true;
     try {
       await this.#stopBrowser(); await this.#saveStopped(); this.#manual = false; this.#state = 'saved_unverified';
-      if (this.#setupReason === 'operation_failed') this.#setupReason = undefined;
+      this.#setupReason = undefined;
       return this.#status();
     } catch (error) {
       this.testDiagnostics?.({ stage: 'manual_finish_failed', ...visualLifecycleFailureEvidence(error) });
@@ -1419,7 +1421,10 @@ export class ExtensionVisualBrowser {
           .finally(() => { this.#credentialSetup = undefined; });
         return this.#status();
       }
-      this.#setupReason = undefined;
+      // While a manual handoff is pending, a screenshot, a rejected input or
+      // a missing window cannot resolve the last sign-in attempt. Keep its
+      // cause until a new setup, an explicit reset or a successful handoff.
+      if (!this.#manual || operation === 'setup' || operation === 'credentials-forget') this.#setupReason = undefined;
       if (operation === 'credentials-status') {
         // A stopped-state auth probe can fail before any browser exists. Give
         // that first protected read the same startup evidence as setup, while

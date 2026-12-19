@@ -1103,6 +1103,9 @@ publication tooling также остаются вне этого публичн
   Visible macOS retains windowless start.
   Protected automatic sign-in uses signed recipes and host-owned encrypted
   credentials, never model values; see [authentication](docs/visual-browser.md#protected-authentication).
+  Preserve the pending sign-in reason for status/wait across denied commands.
+  A blocked screenshot reports manual_control_active for that command only.
+  A successful manual handoff clears the old reason without retrying input.
   Signed protected form login binds the exact document and optional distinct
   native POST path in the secret-delivery fingerprint. Force the same-document
   HTML fallback to POST before either field. Distinct actions must already be

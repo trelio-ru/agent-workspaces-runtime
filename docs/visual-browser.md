@@ -2037,6 +2037,14 @@ authentication: {
 подтверждён, host возвращает
 `authentication_timeout` и сохраняет запрет повтора исходного ввода.
 
+Если автовход остановился на `manual_input_required`, команды `status` и
+`wait` сохраняют причину остановки. Например, заблокированный снимок экрана
+возвращает `manual_control_active` без изображения. После него `status`
+по-прежнему отличает `authentication_required` до ввода от
+`authentication_unknown` при неопределённом результате. Успешный показ окна
+ручного входа или завершение ручного режима сбрасывает прежнюю причину.
+Повторного ввода данных при этом нет.
+
 Переход между формами требует дополнительный export
 `VISUAL_AUTHENTICATION_TRANSITIONS_API === 'trelio.protected-browser-auth-transitions/v1'`.
 Provider проверяет его до использования `action: 'follow'`; исходный v1 API

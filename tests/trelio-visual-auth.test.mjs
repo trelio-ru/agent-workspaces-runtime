@@ -905,7 +905,21 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     };
     browser = open();
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}/test/authform.html` })));
-    assert.equal((await authenticate()).reason, 'authentication_required');
+    const refused = await authenticate();
+    assert.equal(refused.reason, 'authentication_required');
+    // A blocked observation describes that command alone. Polling the same
+    // worker must still explain why sign-in stopped before the first input.
+    const blocked = await browser.call('screenshot');
+    assert.equal(blocked.reason, 'manual_control_active');
+    assert.equal(Object.hasOwn(blocked, 'image'), false);
+    assert.equal((await browser.call('status')).reason, refused.reason);
+    assert.equal((await browser.call('show-login')).reason, 'manual_window_not_open');
+    assert.equal((await browser.call('status')).reason, refused.reason);
+    // Completing the handoff retires the diagnostic. Saving the profile
+    // alone does not establish that the site accepted a login.
+    const finished = await browser.call('ready');
+    assert.equal(finished.state, 'saved_unverified');
+    assert.equal((await browser.call('status')).reason, 'none');
     assert.equal(submissions, 0);
     assert.equal(store.saved.attempt, null, 'a neighboring publication cannot spend the credential attempt');
     for (const invalid of ['method', 'target']) {
@@ -943,7 +957,13 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
     assert.equal((await browser.call('screenshot')).state, 'ready');
     await browser.close(); browser = open();
     assert.ok(nativeAuthenticationNavigationAllowed(await browser.call('navigate', { url: `${origin}${authPath}?stayDisabled` })));
-    assert.equal((await authenticate()).reason, 'authentication_unknown');
+    const uncertain = await authenticate();
+    assert.equal(uncertain.reason, 'authentication_unknown');
+    // Even when input already happened, no blocked command may discard the
+    // original uncertainty or grant a new attempt.
+    assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
+    assert.equal((await browser.call('authenticate')).reason, 'manual_control_active');
+    assert.equal((await browser.call('status')).reason, uncertain.reason);
     assert.equal(submissions, 2, 'the host cannot force a disabled site button');
     assert.equal(store.saved.attempt.state, 'pending', 'input events keep the existing one-attempt fence');
     await browser.close(); browser = open();
