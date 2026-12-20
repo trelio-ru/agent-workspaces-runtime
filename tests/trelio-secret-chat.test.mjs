@@ -322,3 +322,121 @@ test("the generic facade intercepts secrets before provider lookup and preserves
     assert.doesNotMatch(error.message, new RegExp(canary, "u"));
   }
 });
+
+const updatedAt = "2026-12-20T10:00:00.000Z";
+const editInput = () => ({
+  secretId, runId, clientRequestId: "append-http", expectedCurrentVersion: 1,
+  userExplicitlyRequestedPersistentStorage: true,
+  edit: { expectedUpdatedAt: updatedAt, fields: [
+    { key: "http_password", type: "password", label: "HTTP " + canary, required: true },
+  ] },
+  values: { http_password: canary },
+});
+
+test("partial edits send only the plain delta and reject a changed revision before checkout", async () => {
+  const context = { ...contextFor(false), currentVersion: 1, updatedAt };
+  const input = normalizeKnownAgentSecretChatInput(editInput());
+  const make = input => buildKnownAgentSecretChatWrite({ input, context, token: "synthetic", companyEncryption: null });
+  const write = await make(input);
+  assert.deepEqual(write.localWrite.values, input.values);
+  assert.deepEqual(write.localWrite.edit, input.edit);
+  assert.deepEqual(write.localWrite.fieldKeys, ["http_password"]);
+  const rename = await make(normalizeKnownAgentSecretChatInput({
+    ...input, values: undefined, edit: { expectedUpdatedAt: updatedAt, metadataOnly: true,
+      fields: [{ key: "optional", label: "Updated", type: "text" }] },
+  }));
+  assert.equal(rename.localWrite.edit.fields[0].required, false);
+  await assert.rejects(make({ ...input, expectedCurrentVersion: 0 }), { code: "AGENT_SECRET_EDIT_CONFLICT" });
+  await assert.rejects(make({ ...input, edit: { ...input.edit, expectedUpdatedAt: "2026-01-01T00:00:00Z" } }),
+    { code: "AGENT_SECRET_EDIT_CONFLICT" });
+  await assert.rejects(make({ ...input, edit: { ...input.edit, fields: [{ ...fields[0], type: "token" }] } }));
+  for (const invalid of [
+    { ...input, edit: { ...input.edit, metadataOnly: true } },
+    { ...input, edit: { ...input.edit, scopeType: "company" } },
+    { ...input, values: { password: null } },
+    { ...input, values: { password: "" } },
+    { ...input, newSecret: createInput().newSecret },
+  ]) assert.throws(() => normalizeKnownAgentSecretChatInput(invalid));
+});
+
+test("metadata only preserves version zero in both modes without grant or chat opt-in", async () => {
+  for (const encrypted of [false, true]) {
+    const encryption = encrypted ? await encryptionFixture() : null;
+    const { values: _values, ...input } = editInput();
+    input.expectedCurrentVersion = 0;
+    input.edit = { ...input.edit, metadataOnly: true, publicDescription: "new-" + canary };
+    const context = { ...contextFor(encrypted), updatedAt, allowAgentSaveChatSecrets: false };
+    const requests = [];
+    const result = await handleKnownAgentSecretChatSave("https://example.test", { companySlug, arguments: input }, {
+      getToken: async () => "synthetic", checkCompatibility: async () => {}, getEncryptionContext: async () => encryption,
+      sendRequest: async (_origin, _token, path, options) => {
+        requests.push(path);
+        if (path.includes("chat-save-context")) return { json: () => context };
+        const { localWrite } = JSON.parse(options.body).arguments;
+        assert.deepEqual(localWrite.fieldKeys, []);
+        assert.deepEqual(localWrite.values, {});
+        assert.equal(localWrite.edit.name, undefined);
+        if (encrypted) {
+          assert.equal(localWrite.encryptedPayloads.length, 1);
+          assert.ok(!options.body.includes(canary));
+        }
+        return { json: () => ({ structuredContent: { ok: true,
+          secret: { id: secretId, storageMode: context.storageMode, hasValue: false, currentVersion: 0 } } }) };
+      },
+    });
+    assert.equal(result.structuredContent.ok, true, JSON.stringify(result));
+    assert.equal(result.structuredContent.secret.hasValue, false);
+    assert.equal(requests.length, 2);
+    assert.match(requests[0], /metadataOnly=true/u);
+  }
+});
+
+test("encrypted append reseals optional fields and the original TOTP seed with one bound grant", async () => {
+  const encryption = await encryptionFixture();
+  const context = { ...contextFor(true), currentVersion: 1, updatedAt,
+    fields: [...fields, { key: "otp", type: "totp", required: true, label: "TOTP" }] };
+  const previous = { ...createInput().values, optional: canary, otp: "JBSWY3DPEHPK3PXP" };
+  const prior = await buildKnownAgentSecretChatWrite({
+    input: { ...editInput(), edit: undefined, values: previous, expectedCurrentVersion: 0 },
+    context: { ...context, currentVersion: 0 }, companyEncryption: encryption,
+  });
+  const grantId = randomUUID();
+  const input = editInput();
+  input.edit.grantId = grantId;
+  const payload = { grantId, runId, secretId, companyId, companyMemberId, storageMode: "company_e2ee",
+    secretVersion: 1, fieldKeys: prior.localWrite.fieldKeys, fields: context.fields, executable: "fippo:secret-edit",
+    deliveryMode: "file", values: prior.localWrite.values, encryptedPayload: prior.localWrite.encryptedPayloads[0] };
+  let attempts = 0, write;
+  const call = () => handleKnownAgentSecretChatSave("https://example.test", { companySlug, arguments: input }, {
+    getToken: async () => "synthetic", checkCompatibility: async () => {}, getEncryptionContext: async () => encryption,
+    sendRequest: async (_origin, _token, path, options) => {
+      if (path.includes("chat-save-context")) return { json: () => context };
+      if (path.endsWith("/consume")) {
+        attempts++;
+        assert.equal(path, "/api/agent-secrets/checkout-grants/" + grantId + "/consume");
+        assert.deepEqual(JSON.parse(options.body), { runId, editSecretId: secretId });
+        return { json: () => payload };
+      }
+      write = JSON.parse(options.body).arguments.localWrite;
+      return { json: () => ({ structuredContent: { ok: true,
+        secret: { id: secretId, storageMode: context.storageMode, hasValue: true, currentVersion: 2 } } }) };
+    },
+  });
+  const result = await call();
+  assert.equal(result.structuredContent.ok, true, JSON.stringify(result));
+  assert.equal(attempts, 1);
+  assert.equal(write.edit.grantId, undefined);
+  assert.ok(!JSON.stringify([result, write]).includes(canary));
+  const open = encryptedPayload => decryptCompanyPayload({ encryptedPayload,
+    scopePrivateKey: encryption.scopePrivateEncryptionKey.privateKey,
+    scopePrivateJwk: encryption.scopePrivateEncryptionKey.privateJwk });
+  assert.equal((await open(write.encryptedPayloads[0])).values.field_label_0, input.edit.fields[0].label);
+  assert.deepEqual({ ...(await open(write.encryptedPayloads[1])).values.values_json }, { ...previous, ...input.values });
+  write = undefined;
+  payload.secretId = randomUUID();
+  assert.equal((await call()).isError, true);
+  assert.equal(write, undefined);
+  context.currentVersion = 2;
+  assert.equal((await call()).structuredContent.code, "AGENT_SECRET_EDIT_CONFLICT");
+  assert.equal(attempts, 2);
+});

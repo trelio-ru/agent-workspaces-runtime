@@ -3198,3 +3198,5 @@ same runtime contract. Cover actual skill/import/bootstrap child processes.
 Agent Secrets используют приватный каталог для файлов. Для stdin проверяй
 полную запись и ранний выход реального процесса через одноразовый checkout.
 [Контракт выдачи](docs/agent-skills-and-secrets.md#agent-secrets).
+При [правке карточки](docs/agent-skills-and-secrets.md#secret-edit) сохраняй
+пропущенные поля и исходные ключи TOTP. Для метаданных checkout не нужен.

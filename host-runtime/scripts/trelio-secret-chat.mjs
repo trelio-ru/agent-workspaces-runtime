@@ -16,6 +16,8 @@ import {
   buildAgentEncryptedPayloadSignatureRecord,
   buildCompanyE2eeAgentSecretWrite,
   buildCompleteAgentSecretValues,
+  resealCompanyAgentSecretEdit,
+  resolveCompanyEncryptionRequestOrigin,
   ensureBridgeCompatibility,
   ensureCompanyEncryptionContext,
   request,
@@ -44,7 +46,7 @@ const SAFE_NATIVE_FAILURES = new Map([
 ]);
 const INPUT_KEYS = new Set([
   "secretId", "runId", "expectedCurrentVersion", "clientRequestId",
-  "value", "values", "newSecret", "userExplicitlyRequestedPersistentStorage",
+  "value", "values", "newSecret", "edit", "userExplicitlyRequestedPersistentStorage",
 ]);
 
 export class AgentSecretChatSaveError extends Error {
@@ -70,6 +72,36 @@ const canonicalJson = (value) => JSON.stringify(
   },
 );
 
+const normalizeFields = (items, editing = false) => {
+  if (!Array.isArray(items) || items.length < 1 || items.length > 50) invalid();
+  const keys = new Set();
+  return items.map((field) => {
+    if (
+      !isRecord(field) || Object.keys(field).some((key) => !["key", "label", "type", "required"].includes(key))
+      || !FIELD_KEY.test(field.key || "") || keys.has(field.key)
+      || typeof field.label !== "string" || !boundedString(field.label.trim(), 120)
+      || (!FIELD_TYPES.has(field.type) && !(editing && field.type === "file"))
+      || (field.required !== undefined && typeof field.required !== "boolean")
+    ) invalid();
+    keys.add(field.key);
+    return { key: field.key, label: field.label.trim(), type: field.type,
+      ...(!editing || field.required !== undefined ? { required: field.required !== false } : {}) };
+  });
+};
+
+const normalizeEdit = (edit) => {
+  if (!isRecord(edit) || Object.keys(edit).some(key => ![
+    "expectedUpdatedAt", "metadataOnly", "grantId", "fields", "name", "publicDescription",
+  ].includes(key)) || typeof edit.expectedUpdatedAt !== "string" || !Number.isFinite(Date.parse(edit.expectedUpdatedAt))
+    || (edit.grantId !== undefined && (!UUID.test(edit.grantId) || edit.metadataOnly))
+    || (edit.name !== undefined && (typeof edit.name !== "string" || !boundedString(edit.name.trim(), 255)))
+    || (edit.publicDescription !== undefined && !boundedString(edit.publicDescription, 5000, true))
+    || (edit.metadataOnly !== undefined && (edit.metadataOnly !== true
+      || (edit.name === undefined && edit.publicDescription === undefined && edit.fields === undefined)))
+  ) invalid();
+  return { ...edit, ...(edit.fields !== undefined ? { fields: normalizeFields(edit.fields, true) } : {}) };
+};
+
 export const normalizeAgentSecretNewCard = (card, expectedCurrentVersion) => {
   if (!isRecord(card)) invalid();
   if (Object.keys(card).some((key) => !NEW_SECRET_KEYS.has(key))) {
@@ -91,20 +123,9 @@ export const normalizeAgentSecretNewCard = (card, expectedCurrentVersion) => {
     || !boundedString(card.name?.trim(), 255)
     || (card.publicDescription !== undefined && !boundedString(card.publicDescription, 5000, true))
     || (card.templateType !== undefined && !TEMPLATES.has(card.templateType))
-    || !Array.isArray(card.fields) || card.fields.length < 1 || card.fields.length > 50
     || expectedCurrentVersion !== 0
   ) invalid();
-  const keys = new Set();
-  const fields = card.fields.map((field) => {
-    if (
-      !isRecord(field) || Object.keys(field).some((key) => !["key", "label", "type", "required"].includes(key))
-      || !FIELD_KEY.test(field.key || "") || keys.has(field.key)
-      || !boundedString(field.label?.trim(), 120) || !FIELD_TYPES.has(field.type)
-      || (field.required !== undefined && typeof field.required !== "boolean")
-    ) invalid();
-    keys.add(field.key);
-    return { key: field.key, label: field.label.trim(), type: field.type, required: field.required !== false };
-  });
+  const fields = normalizeFields(card.fields);
   return {
     scopeType: card.scopeType, scopeId: card.scopeId, name: card.name.trim(),
     publicDescription: card.publicDescription?.trim() ?? "",
@@ -120,10 +141,13 @@ export const normalizeKnownAgentSecretChatInput = (input) => {
     || !UUID.test(input.runId || "")
     || !Number.isSafeInteger(input.expectedCurrentVersion) || input.expectedCurrentVersion < 0
     || !boundedString(input.clientRequestId, 255) || input.clientRequestId !== input.clientRequestId.trim()
-    || (input.value === undefined) === (input.values === undefined)
+    || (input.edit !== undefined
+      ? (!input.secretId || input.value !== undefined || (input.edit?.metadataOnly === true) !== (input.values === undefined))
+      : (input.value === undefined) === (input.values === undefined))
     || Boolean(input.secretId) === Boolean(input.newSecret)
   ) invalid();
   if (input.secretId && !UUID.test(input.secretId)) invalid();
+  const edit = input.edit !== undefined ? normalizeEdit(input.edit) : null;
   const newSecret = input.newSecret
     ? normalizeAgentSecretNewCard(input.newSecret, input.expectedCurrentVersion)
     : undefined;
@@ -131,18 +155,19 @@ export const normalizeKnownAgentSecretChatInput = (input) => {
   if (input.values !== undefined && (
     !isRecord(input.values) || Object.keys(input.values).length < 1 || Object.keys(input.values).length > 50
     || Object.entries(input.values).some(([key, value]) => (
-      !FIELD_KEY.test(key) || (value !== null && !boundedString(value, 65536, true))
+      !FIELD_KEY.test(key) || (edit ? !boundedString(value, 65536) : value !== null && !boundedString(value, 65536, true))
     ))
   )) invalid();
   if (Buffer.byteLength(JSON.stringify({ value: input.value, values: input.values }), "utf8") > 65536) invalid();
-  return { ...input, ...(newSecret ? { newSecret } : {}) };
+  return { ...input, ...(edit ? { edit } : {}), ...(newSecret ? { newSecret } : {}) };
 };
 
 export const protectNewSecretMetadata = async (card, context, companyEncryption) => {
   const entityId = crypto.randomUUID();
-  const metadata = { name: card.name };
+  const metadata = {};
+  if (card.name !== undefined) metadata.name = card.name;
   if (card.publicDescription !== undefined) metadata.public_description = card.publicDescription;
-  const fields = card.fields.map((field, index) => {
+  const fields = card.fields?.map((field, index) => {
     const key = "field_label_" + index;
     metadata[key] = field.label;
     return { ...field, label: buildCompanyEncryptedTextMarker(entityId, key) };
@@ -171,7 +196,8 @@ export const protectNewSecretMetadata = async (card, context, companyEncryption)
   );
   return {
     card: {
-      ...card, fields, name: buildCompanyEncryptedTextMarker(entityId, "name"),
+      ...card, ...(fields ? { fields } : {}),
+      ...(card.name !== undefined ? { name: buildCompanyEncryptedTextMarker(entityId, "name") } : {}),
       ...(card.publicDescription !== undefined
         ? { publicDescription: buildCompanyEncryptedTextMarker(entityId, "public_description") } : {}),
     },
@@ -196,12 +222,14 @@ export const buildLocalAgentSecretWrite = async ({
   values,
   source,
   fingerprintKey,
+  consumeEditGrant,
 }) => {
   const encrypted = context.storageMode === "company_e2ee";
   if (
     !["trelio", "company_e2ee"].includes(context.storageMode)
     || context.encryptionState !== (encrypted ? "encrypted" : "plain")
-    || (source === "chat" && context.allowAgentSaveChatSecrets !== true)
+    || (source === "chat" && !input.edit?.metadataOnly && context.allowAgentSaveChatSecrets !== true)
+    || (input.edit && source !== "chat")
     || (source === "generated" && context.generatedSecretStorageSupported !== true)
     || (source === "protected_input" && context.protectedInputStorageSupported !== true)
     || (source === "protected_input" && !encrypted && !Buffer.isBuffer(fingerprintKey))
@@ -211,15 +239,39 @@ export const buildLocalAgentSecretWrite = async ({
     || (input.secretId && input.secretId !== context.secretId)
     || encrypted !== Boolean(companyEncryption)
   ) invalid();
-  const fields = input.newSecret?.fields ?? context.fields;
+  // The grant authorizes one read, not a different logical request on retry.
+  // Do not persist it or include it in the deterministic write fingerprint.
+  const { grantId, ...edit } = input.edit ?? {};
+  let fields = input.newSecret?.fields ?? context.fields;
+  const mergeEncrypted = encrypted && input.edit && !edit.metadataOnly && context.currentVersion > 0;
+  if (input.edit) {
+    if (context.updatedAt !== edit.expectedUpdatedAt || context.currentVersion !== input.expectedCurrentVersion) {
+      throw new AgentSecretChatSaveError("AGENT_SECRET_EDIT_CONFLICT",
+        "Карточка изменилась. Проверьте результат через list_agent_secrets перед новой правкой.");
+    }
+    if (Boolean(grantId) !== Boolean(mergeEncrypted)) invalid();
+    const byKey = new Map(fields.map(field => [field.key, field]));
+    // Renaming an optional field must not implicitly make it mandatory.
+    if (edit.fields) edit.fields = edit.fields.map(field => {
+      const old = byKey.get(field.key);
+      if (old && old.type !== field.type) invalid();
+      const current = { ...field, required: field.required ?? old?.required ?? true };
+      byKey.set(field.key, current);
+      return current;
+    });
+    fields = [...byKey.values()];
+    // Files already in the protected bundle survive a merge. Chat may
+    // change their labels, but cannot supply or replace file bytes.
+    if (Object.keys(values).some(key => !FIELD_TYPES.has(byKey.get(key)?.type))) invalid();
+  }
   if (
     !Array.isArray(fields) || fields.length < 1 || fields.length > 50
-    || fields.some((field) => !FIELD_KEY.test(field.key || "") || !FIELD_TYPES.has(field.type) || typeof field.required !== "boolean")
+    || fields.some((field) => !FIELD_KEY.test(field.key || "") || (!FIELD_TYPES.has(field.type) && !(input.edit && field.type === "file")) || typeof field.required !== "boolean")
     || new Set(fields.map((field) => field.key)).size !== fields.length
   ) invalid();
   const writeContext = { ...context, fields, currentVersion: input.expectedCurrentVersion };
   if (
-    !isRecord(values) || Object.keys(values).length < 1 || Object.keys(values).length > 50
+    !isRecord(values) || (edit.metadataOnly ? Object.keys(values).length !== 0 : Object.keys(values).length < 1) || Object.keys(values).length > 50
     || Object.entries(values).some(([key, value]) => !FIELD_KEY.test(key)
       || !(source === "protected_input" && value === null) && !boundedString(value, 65536))
   ) invalid();
@@ -243,16 +295,28 @@ export const buildLocalAgentSecretWrite = async ({
       companyId: context.companyId, memberId: context.companyMemberId,
       requestId: input.clientRequestId, secretId: context.secretId,
       runId: input.runId, expectedCurrentVersion: input.expectedCurrentVersion,
-      newSecret: input.newSecret ?? null, values,
+      newSecret: input.newSecret ?? null, ...(input.edit ? { edit } : {}), values,
     } });
   } finally {
     key.fill(0);
   }
-  const protectedValue = encrypted
-    ? await buildCompanyE2eeAgentSecretWrite({ context: writeContext, valuePayload: { values }, companyEncryption })
-    : { contentProtection: "server_keyring_v1", fieldKeys: Object.keys(values), values: { ...values } };
-  const metadata = input.newSecret && encrypted
-    ? await protectNewSecretMetadata(input.newSecret, context, companyEncryption)
+  // The server can merge a keyring patch. An encrypted edit spends its
+  // single grant only after validating the target, input and device.
+  let protectedValue;
+  if (!encrypted) {
+    protectedValue = { contentProtection: "server_keyring_v1", fieldKeys: Object.keys(values), values: { ...values } };
+  } else if (edit.metadataOnly) {
+    protectedValue = { contentProtection: "company_e2ee_v1", fieldKeys: [], values: {} };
+  } else if (mergeEncrypted) {
+    protectedValue = await resealCompanyAgentSecretEdit({
+      payload: await consumeEditGrant(), context: writeContext, companyEncryption, input,
+    });
+  } else {
+    protectedValue = await buildCompanyE2eeAgentSecretWrite({ context: writeContext, valuePayload: { values }, companyEncryption });
+  }
+  const metadataInput = input.newSecret ?? (edit.name !== undefined || edit.fields || edit.publicDescription !== undefined ? edit : null);
+  const metadata = metadataInput && encrypted
+    ? await protectNewSecretMetadata(metadataInput, context, companyEncryption)
     : null;
   const { expectedCurrentVersion: _expected, ...valueWrite } = protectedValue;
   return {
@@ -263,12 +327,16 @@ export const buildLocalAgentSecretWrite = async ({
     localWrite: {
       ...valueWrite, companySlug: context.companySlug, requestFingerprint: fingerprint,
       ...(input.newSecret ? { newSecret: metadata?.card ?? input.newSecret } : {}),
-      ...(metadata ? { encryptedPayloads: [metadata.payload, ...protectedValue.encryptedPayloads] } : {}),
+      ...(input.edit ? { edit: metadata?.card ?? edit } : {}),
+      ...(metadata ? { encryptedPayloads: [metadata.payload, ...(protectedValue.encryptedPayloads ?? [])] } : {}),
     },
   };
 };
 
-export const buildKnownAgentSecretChatWrite = async ({ input, context, companyEncryption, token }) => {
+export const buildKnownAgentSecretChatWrite = async ({ input, context, companyEncryption, token, consumeEditGrant }) => {
+  if (input.edit) return buildLocalAgentSecretWrite({
+    input, context, companyEncryption, token, consumeEditGrant, values: input.values ?? {}, source: "chat",
+  });
   const fields = input.newSecret?.fields ?? context.fields;
   const writeContext = { ...context, fields, currentVersion: input.expectedCurrentVersion };
   let values;
@@ -302,6 +370,7 @@ export const handleKnownAgentSecretChatSave = async (
     await checkCompatibility(origin, token, { signal });
     const query = new URLSearchParams({
       companySlug, runId: input.runId, clientRequestId: input.clientRequestId,
+      ...(input.edit?.metadataOnly ? { metadataOnly: "true" } : {}),
       ...(input.newSecret
         ? { scopeType: input.newSecret.scopeType, scopeId: input.newSecret.scopeId }
         : { secretId: input.secretId }),
@@ -316,7 +385,19 @@ export const handleKnownAgentSecretChatSave = async (
         throw new AgentSecretChatSaveError("AGENT_SECRET_DEVICE_NOT_READY", "Локальное устройство не готово к шифрованию. Проверьте его доступ в настройках шифрования компании, затем повторите сохранение с тем же clientRequestId.");
       }
     }
-    const transport = await buildKnownAgentSecretChatWrite({ input, context, companyEncryption, token });
+    const transport = await buildKnownAgentSecretChatWrite({
+      input, context, companyEncryption, token,
+      consumeEditGrant: async () => (await sendRequest(
+        resolveCompanyEncryptionRequestOrigin(origin, companyEncryption), token,
+        "/api/agent-secrets/checkout-grants/" + input.edit.grantId + "/consume",
+        {
+          method: "POST", signal,
+          headers: { "content-type": "application/json", "x-trelio-agent-secret-file": "v1",
+            "x-trelio-agent-secret-company-e2ee": "v1" },
+          body: JSON.stringify({ runId: input.runId, editSecretId: input.secretId }),
+        },
+      )).json(),
+    });
     signal?.throwIfAborted();
     const proof = proofForSubmission();
     const result = await (await sendRequest(
@@ -340,10 +421,11 @@ export const handleKnownAgentSecretChatSave = async (
       // response text or attach another connection's challenge to this host.
       throw new AgentSecretChatSaveError(outcome.code, SAFE_NATIVE_FAILURES.get(outcome.code));
     }
+    const committedVersion = input.expectedCurrentVersion + (input.edit?.metadataOnly ? 0 : 1);
     if (
       result.isError || outcome?.ok !== true || outcome.secret?.id !== context.secretId
-      || outcome.secret?.storageMode !== context.storageMode || outcome.secret?.hasValue !== true
-      || outcome.secret?.currentVersion !== input.expectedCurrentVersion + 1
+      || outcome.secret?.storageMode !== context.storageMode || outcome.secret?.hasValue !== (committedVersion > 0)
+      || outcome.secret?.currentVersion !== committedVersion
     ) {
       throw new AgentSecretChatSaveError("AGENT_SECRET_CHAT_SAVE_REJECTED", "Сохранение не подтверждено. Проверьте разрешения, активный запуск и текущую версию карточки; повтор использует тот же clientRequestId.");
     }
@@ -353,12 +435,12 @@ export const handleKnownAgentSecretChatSave = async (
       ok: true,
       secret: {
         id: context.secretId, storageMode: context.storageMode,
-        currentVersion: outcome.secret.currentVersion, hasValue: true,
+        currentVersion: outcome.secret.currentVersion, hasValue: committedVersion > 0,
       },
       replayed: outcome.replayed === true,
       setupUrl: new URL("/" + encodeURIComponent(companySlug) + "/agent-secrets/" + context.secretId + "/setup/", origin).href,
     };
-    return { structuredContent: safe, content: [{ type: "text", text: "Доступы сохранены." }] };
+    return { structuredContent: safe, content: [{ type: "text", text: input.edit ? "Карточка обновлена." : "Доступы сохранены." }] };
   } catch (error) {
     // Preserve approved local host routing for one-time pairing and upgrades.
     // These typed errors contain no value-bearing request or server response.

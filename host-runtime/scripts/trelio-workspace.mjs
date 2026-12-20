@@ -21433,11 +21433,11 @@ export const deriveAgentSecretTotp = (value, nowMs = Date.now()) => {
  * bound to the consumed grant. The full plaintext bundle exists only in this
  * process and is never written to the bridge config or Workspace.
  */
-export const openCompanyE2eeAgentSecretCheckout = async ({
+const openCompanySecretBundle = async ({
   payload,
   companyEncryption,
   nowMs = Date.now(),
-}) => {
+}, forEdit) => {
   const encryptedPayload = payload?.encryptedPayload;
   const scope = companyEncryption?.runtime?.scope;
   const marker = payload?.values?.$trelioE2ee;
@@ -21536,17 +21536,40 @@ export const openCompanyE2eeAgentSecretCheckout = async ({
     throw new Error("Расшифрованный Agent Secret не соответствует payload contract.");
   }
 
+  // The editor reseals the entire source. A partial grant must never
+  // produce a new version with silently dropped fields or derived OTPs.
+  if (forEdit && Object.keys(rawValues).length !== fieldKeys.length) {
+    throw new Error("Нужна полная версия для правки Agent Secret.");
+  }
   const values = Object.create(null);
   for (const fieldKey of fieldKeys) {
     const value = rawValues[fieldKey];
     if (typeof value !== "string") {
       throw new Error("Agent Secret ciphertext не содержит поле consumed grant.");
     }
-    values[fieldKey] = fieldByKey.get(fieldKey).type === "totp"
+    values[fieldKey] = !forEdit && fieldByKey.get(fieldKey).type === "totp"
       ? deriveAgentSecretTotp(value, nowMs)
       : value;
   }
   return values;
+};
+
+export const openCompanyE2eeAgentSecretCheckout = options => openCompanySecretBundle(options, false);
+
+// Only the reserved editor grant can carry a previous version into a
+// replacement. Keep the original bundle inside this module: callers only
+// get the new authenticated ciphertext, never plaintext or a file.
+export const resealCompanyAgentSecretEdit = async ({ payload, companyEncryption, context, input }) => {
+  if (!payload || payload.executable !== "fippo:secret-edit" || payload.deliveryMode !== "file"
+    || payload.grantId !== input.edit.grantId || payload.runId !== input.runId
+    || payload.secretId !== context.secretId || payload.secretVersion !== context.currentVersion
+    || payload.companyId !== context.companyId || payload.companyMemberId !== context.companyMemberId) {
+    throw new Error("Разрешение не соответствует редактируемой карточке.");
+  }
+  const previous = await openCompanySecretBundle({ payload, companyEncryption }, true);
+  return buildCompanyE2eeAgentSecretWrite({
+    context, companyEncryption, valuePayload: { values: { ...previous, ...input.values } },
+  });
 };
 
 const resolveCheckoutSecretValues = async (payload, companyEncryption) => {

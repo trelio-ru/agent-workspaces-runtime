@@ -829,8 +829,7 @@ shell/logger/`env`/`cat` либо сохранять plaintext в локальн
 только обычной компании; вне local chat-save в encrypted-компании карточку создаёт пользователь в
 защищённом browser UI, где локально шифруются также name, description и labels.
 
-`allowAgentSaveChatSecrets` по умолчанию выключен и не является общим
-разрешением. Когда он равен `true`, пользователь уже прислал точное значение в
+Используй фактический флаг компании `allowAgentSaveChatSecrets`. Когда он равен `true`, пользователь уже прислал точное значение в
 текущем диалоге и прямо попросил сохранить именно его, агент использует локальный
 `continue_trelio_local_action` с `nativeTool=save_known_agent_secret` в обоих
 типах компаний. Нужны `manage` существующей карточки либо право создания в exact
@@ -845,8 +844,8 @@ scope, active Run, exact `expectedCurrentVersion`, стабильный `clientR
 Новая карточка имеет CAS 0.
 Plugin выполняет value-free preflight; для E2EE шифрует и подписывает metadata
 и values в памяти. Карточка, ciphertext, версия, audit и replay-result
-сохраняются атомарно. В обоих режимах передаётся полный bundle; пропущенные
-optional fields удаляются. Повтор с тем же request ID не создаёт дубль.
+сохраняются атомарно. Без `edit` отправляется полный набор значений.
+Пропущенные необязательные поля очищаются. Повтор с тем же request ID не создаёт дубль.
 Plaintext остаётся в исходном чате и может остаться в tool history, но не
 возвращается в response/audit и не копируется в shell, файл или mirror.
 Прямой remote `save_known_agent_secret` не принимает plaintext: запись проходит
@@ -855,6 +854,30 @@ Plaintext остаётся в исходном чате и может остат
 `unsupported_new_secret_field` означает только лишнее свойство `newSecret`:
 убери его по объявленной схеме и повтори с прежними template, fields, values и
 `clientRequestId`, не переделывая всю карточку.
+
+<a id="secret-edit"></a>
+**Редактирование существующей карточки.** В полном ответе `list_agent_secrets`
+есть `updatedAt` и `currentVersion`. Вызови `prepare_agent_secret_edit` с
+`secretId`, `runId`, `expectedUpdatedAt`, `expectedCurrentVersion` и
+`clientRequestId`. Для изменений без значений добавь `metadataOnly=true`.
+В локальном продолжении заполни `arguments.edit` только изменениями
+`name`, `publicDescription`, `fields` с ключом, типом, подписью и
+обязательностью. Для запрошенного сохранения передай
+`arguments.userExplicitlyRequestedPersistentStorage=true`.
+Существующий ключ сохраняет тип и позицию. Пропущенные поля остаются.
+Для удаления пустой карточки служит `delete_empty_agent_secret`
+с `secretId` и `expectedUpdatedAt`. Сервер проверяет версию 0 и право manage.
+
+Режим `metadataOnly` не открывает значения и оставляет версию прежней.
+Для уже присланных данных применяй правила записи из чата выше. Передай
+только изменённые непустые строки в `arguments.values`. В обычной компании
+объединение выполняет сервер. В зашифрованной компании для заполненной
+карточки bridge расходует одноразовый grant `fippo:secret-edit` с точным
+`editSecretId` и `runId`, проверяет принадлежность ответа и подписывает
+полный набор в памяти. Сохраняются и файлы, и исходные ключи TOTP.
+Файл на диске не создаётся. Ввод файлов через чат не поддерживается.
+Если карточка изменилась, сначала сверь результат в полном списке.
+При необходимости подготовь новое разрешение для актуальной версии.
 
 Когда пользователь прямо просит сгенерировать и сохранить password, агент
 использует тот же local facade с `nativeTool=generate_agent_secret`, но не
