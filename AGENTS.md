@@ -2299,6 +2299,8 @@ namespace команд и URI карточек доступны старым к�
   отдельно. Одинаковый MCP manifest не определяет, какой сценарий описан.
   Общие ошибки файлов загрузчика и рантайма сохраняют recovery ABI и описывают
   отказ для действующего подключения.
+- Подписанный entry обслуживает обычный MCP без второго Node-процесса.
+  Профиль хранилища выбирается до импорта bridge. [Контракт](docs/agent-workspace-runtime.md#codex-standalone-mcp).
 - Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
   metadata. Для nested local continuation передавай полные исходные аргументы:
   direct transcript recovery не распознаёт exec. Direct assistant MCP shares

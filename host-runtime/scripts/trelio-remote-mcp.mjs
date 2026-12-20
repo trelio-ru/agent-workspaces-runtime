@@ -11316,12 +11316,11 @@ export const runMultiToolStdioHost = (options = {}) => {
   });
 };
 
-if (isDirectModuleInvocation(import.meta.url)) {
+export const runMcpProfile = args => {
   // Repeat the signed entry's closed selector before any host bootstrap.
   // An unknown/retired selector must never fall through to ordinary local MCP.
   // This guard follows the native function declarations so neither carrier
   // can observe a partially initialized module during direct Node startup.
-  const args = process.argv.slice(2);
   const desktopClient = resolveTextDesktopClient(args);
   const start = args.length === 0 ? () => runStdioHost({ handleMessage: desktopPresentation(handleLocalMcpMessage) })
     : args.length === 2 && args[0] === "--codex" && ["remote", "local", CODEX_RUNTIME_UNIFIED_PROFILE, FIPPO_RUNTIME_PROFILE, "app-compat"].includes(args[1]) ? () => runCodexMcpStdioHost({ profile: args[1] })
@@ -11332,7 +11331,11 @@ if (isDirectModuleInvocation(import.meta.url)) {
           : isDesktopOAuthInvocation(args) ? () => runDesktopOAuthStdioHost(args[1])
             : args.length === 1 && args[0] === "--multitool" ? runMultiToolStdioHost
               : async () => { throw new Error("TRELIO_MCP_ARGUMENTS_UNSUPPORTED"); };
-  Promise.resolve().then(() => start()).catch((error) => {
+  return start();
+};
+
+if (isDirectModuleInvocation(import.meta.url)) {
+  Promise.resolve().then(() => runMcpProfile(process.argv.slice(2))).catch((error) => {
     process.stderr.write(`Remote MCP host failed: ${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
   });

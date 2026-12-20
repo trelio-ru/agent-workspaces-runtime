@@ -145,12 +145,9 @@ test("generic remote and local MCP use one isolated namespace at the signed entr
     await runHostRuntime({ rawArguments, environment: {
       TRELIO_PLUGIN_VERSION: "3.3.2", TRELIO_HOST_RUNTIME_VERSION: "3.31.4",
       TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work",
-    }, spawnProcess: (_command, args, { env }) => {
-      assert.deepEqual(args.slice(1), ["--generic", lane]);
+    }, runMcp: (args, { env }) => {
+      assert.deepEqual(args, ["--generic", lane]);
       assert.equal(env.TRELIO_WORKSPACE_CLIENT_PROFILE, "generic");
-      const child = new EventEmitter();
-      queueMicrotask(() => child.emit("exit", 0));
-      return child;
     } });
   }
   for (const args of [["--generic"], ["--generic", "codex"], ["--generic", "remote", "other"],
@@ -272,31 +269,23 @@ test("host runtime rejects a production launch without exact component versions"
   assert.equal(spawned, false);
 });
 
-test("host runtime passes exact plugin and runtime versions to every child mode", async () => {
-  const environment = {
-    TRELIO_PLUGIN_VERSION: "2.4.0",
-    TRELIO_HOST_RUNTIME_VERSION: "2.4.1",
-  };
-  let observed = null;
-  const phases = [];
-
-  const exitCode = await runHostRuntime({
-    rawArguments: ["mcp"],
-    environment,
-    startupTrace: (stage) => phases.push(stage),
-    spawnProcess: (command, argumentsList, options) => {
-      observed = { command, argumentsList, options };
-      const child = new EventEmitter();
-      queueMicrotask(() => child.emit("exit", 0, null));
-      return child;
-    },
-  });
-
-  assert.equal(exitCode, 0);
-  assert.equal(observed.command, process.execPath);
-  assert.equal(path.basename(observed.argumentsList[0]), "trelio-remote-mcp.mjs");
-  assert.deepEqual(observed.options.env, environment);
-  assert.deepEqual(phases, ["runtime_entry", "mcp_spawn"]);
+test("signed MCP keeps both Codex lanes in the entry process through EOF", async () => {
+  const environment = { TRELIO_PLUGIN_VERSION: "3.3.4", TRELIO_HOST_RUNTIME_VERSION: "3.42.1" };
+  for (const args of [[], ["--codex", "local"], ["--codex", "remote"]]) {
+    const phases = [];
+    const code = await runHostRuntime({
+      rawArguments: ["mcp", ...args], environment, startupTrace: stage => phases.push(stage),
+      spawnProcess: () => assert.fail("no waiting parent"),
+      runMcp: async (actual, options) => {
+        assert.deepEqual(actual, args);
+        assert.deepEqual(options.env, environment);
+        await new Promise(setImmediate);
+        phases.push("EOF");
+      },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(phases, ["runtime_entry", "EOF"]);
+  }
 });
 
 test("MCP startup trace is opt-in, closed and content-free even on stderr failure", () => {
@@ -322,6 +311,7 @@ test("only an exact hook upgrade retains its earlier startup clock", async () =>
         environment: { TRELIO_PLUGIN_VERSION: "3.2.3", TRELIO_HOST_RUNTIME_VERSION: "3.8.12",
           [RUNTIME_HOOK_START_TIME_ENV]: "1000",
           ...(recovery ? { TRELIO_HOST_RUNTIME_UPDATE_REEXEC: "1" } : {}) },
+        runMcp: (_args, options) => { childEnvironment = options.env; },
         spawnProcess: (_command, _args, options) => {
           childEnvironment = options.env;
           const child = new EventEmitter();
@@ -349,6 +339,7 @@ test("bridge runtime recovery preserves the Run cwd once without affecting MCP o
       rawArguments: [mode, ...(mode === "bridge" ? ["status"] : [])],
       environment: { TRELIO_PLUGIN_VERSION: "3.2.3", TRELIO_HOST_RUNTIME_VERSION: "3.8.12",
         TRELIO_HOST_RUNTIME_UPDATE_REEXEC: "1", TRELIO_HOST_RUNTIME_BRIDGE_CWD: directory },
+      runMcp: (_args, input) => { options = input; },
       spawnProcess: (_command, _args, input) => {
         options = input;
         const child = new EventEmitter();

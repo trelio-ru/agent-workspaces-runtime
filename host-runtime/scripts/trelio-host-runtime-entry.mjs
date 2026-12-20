@@ -8,7 +8,6 @@
  * plugin manifest и без удаления Codex plugin cache, откуда уже работают
  * открытые задачи.
  */
-import { startMirrorCacheMaintenance } from "./trelio-mirror-retention.mjs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -108,9 +107,23 @@ const assertHostRuntimeNamespace = (invocation, environment) => {
   }
 };
 
+// The launcher has already verified this immutable tree. Serve the transport
+// here instead of retaining another Node process just to await its exit.
+// Set the storage namespace before importing anything that derives paths at
+// module evaluation time. Hook clocks and bridge cwd belong to other modes.
+const serveMcp = async (args, { env, cwd }) => {
+  delete process.env.TRELIO_HOST_RUNTIME_BRIDGE_CWD;
+  delete process.env[RUNTIME_HOOK_START_TIME_ENV];
+  if (env.TRELIO_WORKSPACE_CLIENT_PROFILE) process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = env.TRELIO_WORKSPACE_CLIENT_PROFILE;
+  process.chdir(cwd);
+  const { runMcpProfile } = await import("./trelio-remote-mcp.mjs");
+  await runMcpProfile(args);
+};
+
 export const runHostRuntime = async ({
   rawArguments = process.argv.slice(2),
   spawnProcess = spawn,
+  runMcp = serveMcp,
   environment = process.env,
   startupTrace = createMcpStartupTrace({ environment }),
 } = {}) => {
@@ -160,6 +173,12 @@ export const runHostRuntime = async ({
     delete childEnvironment[RUNTIME_HOOK_START_TIME_ENV];
   }
 
+  const cwd = bridgeHandoff ? handoffDirectory : path.resolve(SCRIPT_DIRECTORY, "..");
+  if (invocation.mode === "mcp") {
+    await runMcp(invocation.arguments, { env: childEnvironment, cwd });
+    return 0;
+  }
+
   return await new Promise((resolve, reject) => {
     // Запускаем exact Node, которым stable shell уже был запущен. Это не
     // зависит от PATH и не допускает смены runtime между loader и payload.
@@ -167,7 +186,7 @@ export const runHostRuntime = async ({
       process.execPath,
       [invocation.entrypointPath, ...invocation.arguments],
       {
-        cwd: bridgeHandoff ? handoffDirectory : path.resolve(SCRIPT_DIRECTORY, ".."),
+        cwd,
         env: childEnvironment,
         shell: false,
         stdio: "inherit",
@@ -189,7 +208,7 @@ export const runHostRuntime = async ({
 };
 
 if (isDirectModuleInvocation(import.meta.url)) {
-  Promise.resolve().then(() => {
+  Promise.resolve().then(async () => {
     // Reject invalid modes/versions before even optional cache maintenance.
     const invocation = resolveHostRuntimeInvocation(process.argv.slice(2));
     assertHostRuntimeNamespace(invocation, process.env);
@@ -197,7 +216,11 @@ if (isDirectModuleInvocation(import.meta.url)) {
     // Сборщик кэша запускается до основного процесса и наследует профиль.
     // На облачной машине у него должен быть тот же каталог, что и у bridge.
     if (invocation.profile === "cloud") process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = "cloud-" + invocation.arguments[1];
-    if (invocation.profile !== "assistant") startMirrorCacheMaintenance();
+    if (invocation.profile === "generic") process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = "generic";
+    if (invocation.profile !== "assistant") {
+      const { startMirrorCacheMaintenance } = await import("./trelio-mirror-retention.mjs");
+      startMirrorCacheMaintenance();
+    }
     return runHostRuntime();
   })
     .then((exitCode) => {
