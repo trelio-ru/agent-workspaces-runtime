@@ -1,5 +1,6 @@
 /** Optional Codex navigation and Run metadata. No model turn or chat inventory. */
 import { spawn } from "node:child_process";
+import { connectionResource } from "./trelio-runtime-chat-binding.mjs";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -659,11 +660,11 @@ export const confirmDesktopBrowser = async (origin, { companySlug, provider, run
     if (server.listening) await new Promise(resolve => server.close(resolve));
   }
 };
-const wizardCapabilities = new Map();
-const wizardBusy = new Set();
+const wizardCapabilities = connectionResource(() => new Map());
+const wizardBusy = connectionResource(() => new Set());
 const WIZARD_LIFETIME_MS = 30 * 60 * 1000;
-export const hasLiveCodexConnectionWizard = () => wizardBusy.size > 0
-  || [...wizardCapabilities.values()].some(capability => capability.expiresAt > Date.now());
+export const hasLiveCodexConnectionWizard = () => wizardBusy().size > 0
+  || [...wizardCapabilities().values()].some(capability => capability.expiresAt > Date.now());
 const WIZARD_PRESENTATION_WAIT_MS = 8_000;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const safeFolderPath = value => typeof value === "string" && value.length <= 4096
@@ -965,8 +966,8 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
   const { context, token, bridge } = await liveWizardContext(origin, connection, dependencies, dependencies.signal);
   assertOriginalBrowserDevice(token, previousChallengeError);
   const busyKey = wizardBindingKey(origin, token, context);
-  if (wizardBusy.has(busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
-  wizardBusy.add(busyKey);
+  if (wizardBusy().has(busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
+  wizardBusy().add(busyKey);
   try {
     const { filesystem } = await wizardDependencies(dependencies);
     const resolvedPath = path.resolve(folderPath);
@@ -1035,7 +1036,7 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
       return { connected: false, folderRegistered: true, code: error.code };
     }
   } finally {
-    wizardBusy.delete(busyKey);
+    wizardBusy().delete(busyKey);
   }
 };
 
@@ -1107,7 +1108,7 @@ export const checkCodexConnectionPresentation = async (origin, checkId, {
   codexThreadId, signal, waitMs = WIZARD_PRESENTATION_WAIT_MS,
 } = {}) => {
   const threadId = normalizeCodexNavigationThreadId(codexThreadId);
-  const candidates = threadId ? [...wizardCapabilities.values()].filter(candidate =>
+  const candidates = threadId ? [...wizardCapabilities().values()].filter(candidate =>
     candidate.origin === origin && candidate.expiresAt > Date.now()
     && candidate.presentation?.threadId === threadId) : [];
   // The trusted thread identifies a single active card across turns. An
@@ -1203,15 +1204,15 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
     ...(supportsCodexChromeRecovery(dependencies.platform) ? { chromeRecoveryAvailable: true } : {}) };
   if (threadId) state.selection = project ? "current" : null;
   const now = Date.now();
-  for (const [key, value] of wizardCapabilities) if (value.expiresAt <= now) wizardCapabilities.delete(key);
-  if (wizardCapabilities.size >= 32) throw wizardError("CODEX_CONNECTION_LIMIT");
+  for (const [key, value] of wizardCapabilities()) if (value.expiresAt <= now) wizardCapabilities().delete(key);
+  if (wizardCapabilities().size >= 32) throw wizardError("CODEX_CONNECTION_LIMIT");
   const capabilityToken = crypto.randomBytes(32).toString("base64url");
   const capability = { origin, parameters: raw.parameters, company: context.company, memberId: context.memberId, stateFile, state, threadId,
     project: project ? { ...project, threadId } : null, busyKey: key, expiresAt: now + WIZARD_LIFETIME_MS,
     ...(dependencies.trackPresentation ? {
       presentation: { id: crypto.randomUUID(), threadId, state: "pending", settled: new AbortController() },
     } : {}) };
-  wizardCapabilities.set(capabilityToken, capability);
+  wizardCapabilities().set(capabilityToken, capability);
   return wizardResult(capabilityToken, capability, state, true);
 };
 
@@ -1338,7 +1339,7 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
     || !["state", "pick", "save", "connect", "confirm_browser", "presented", "list_projects", "select_project", "chrome"].includes(input.action)) {
     throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
   }
-  const cap = wizardCapabilities.get(input.capabilityToken);
+  const cap = wizardCapabilities().get(input.capabilityToken);
   if (!cap || cap.origin !== origin || cap.expiresAt <= Date.now()) throw new CodexConnectionExpiredError();
   if (input.action === "presented") {
     // This is only evidence that the host reached the App. User actions
@@ -1350,8 +1351,8 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
   if (cap.presentation && cap.presentation.state !== "presented") {
     throw wizardError("CODEX_CONNECTION_CONTINUE_IN_CHAT");
   }
-  if (wizardBusy.has(cap.busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
-  wizardBusy.add(cap.busyKey);
+  if (wizardBusy().has(cap.busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
+  wizardBusy().add(cap.busyKey);
   let preserveVerifiedFolder = false;
   try {
     // Expiry, membership, bridge grant and client availability are independent
@@ -1565,7 +1566,7 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
           ? { reason: error?.reason ?? error?.payload?.reason } : {}) },
       _meta: { "trelio/codexConnection": { capabilityToken: input.capabilityToken, companyName: cap.company.name,
         ...cap.state, errorCode: code, ...(gitBlocker ? { gitBlockerMessage: gitBlocker.message } : {}) } } };
-  } finally { wizardBusy.delete(cap.busyKey); }
+  } finally { wizardBusy().delete(cap.busyKey); }
 };
 
 /** Offline MCP App: all private values arrive through host-only tool metadata.

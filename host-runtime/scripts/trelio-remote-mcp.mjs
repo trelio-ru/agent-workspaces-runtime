@@ -3,7 +3,7 @@ import { sliceUtf16CodePoints, readUtf16TextChunk } from "./trelio-context-searc
 import { AGENT_SKILL_GUIDES_MINIMUM_HOST, normalizeAgentSkillInstructions, normalizeAgentSkillRoutingSummary, AgentSkillInstructionBudgetError, readAgentSkillSourceMetadata } from "./trelio-agent-skill-budget.mjs";
 import { SKILL_FIRST_ROUTING } from "./trelio-agent-guidance-search.mjs";
 import { buildLocalTaskReadToolResult, fitsMcpTaskReadResult } from "./trelio-task-read-budget.mjs";
-import { withNativeCodexBridge } from "./trelio-runtime-chat-binding.mjs";
+import { withNativeCodexBridge, connectionResource, withMcpConnection } from "./trelio-runtime-chat-binding.mjs";
 import { localSearchSelections, selectedSearchLocator } from "./trelio-search-selection.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
 import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-session.mjs";
@@ -188,10 +188,10 @@ import {
 
 // One stdio server belongs to one client session. Remote declarations stay in
 // memory only and disappear when that client restarts; PAT bytes are excluded.
-const remoteAdmissionSessionId = crypto.randomUUID();
-const remoteAdmissions = new Map();
-const oauthRefreshes = new Map();
-const remoteOAuthStepUps = new Map();
+const remoteAdmissionSessionId = connectionResource(() => crypto.randomUUID());
+const remoteAdmissions = connectionResource(() => new Map());
+const oauthRefreshes = connectionResource(() => new Map());
+const remoteOAuthStepUps = connectionResource(() => new Map());
 
 const DEFAULT_ORIGIN = "https://trelio.ru";
 const REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION = 1;
@@ -212,7 +212,7 @@ const REMOTE_MCP_CREDENTIAL_SCHEMA_VERSION = 1;
 const MAX_REMOTE_RESPONSE_BYTES = 4 * 1024 * 1024;
 // Local cursor revisions are opaque per-process commitments. Never send a
 // digest of decrypted content to the backend or put it into persisted state.
-const localMcpReadPageKey = crypto.randomBytes(32);
+const localMcpReadPageKey = connectionResource(() => crypto.randomBytes(32));
 const MAX_REMOTE_TOOL_COUNT = 64;
 const MAX_CREDENTIAL_BYTES = 16 * 1024;
 const REMOTE_MCP_CONTEXT_OPERATIONS = {
@@ -316,13 +316,13 @@ const LOCAL_PROPOSAL_APP_TOOL_ROUTE = new Map([
   ["apply_task_checklist_proposal", { kind: "checklist", operation: "action", action: "apply" }],
   ["dismiss_task_checklist_proposal", { kind: "checklist", operation: "action", action: "dismiss" }],
 ]);
-const localProposalRouteById = new Map();
+const localProposalRouteById = connectionResource(() => new Map());
 // Pre-v13 cards used one process-local token for both read and write. Keep the
 // map only for their bounded compatibility window; new cards use signed review
 // tokens plus independent one-use action grants.
-const localProposalAppCapabilityByToken = new Map();
-const localProposalAppActionCapabilityByToken = new Map();
-const localProposalAppSigningKeyPromiseByPath = new Map();
+const localProposalAppCapabilityByToken = connectionResource(() => new Map());
+const localProposalAppActionCapabilityByToken = connectionResource(() => new Map());
+const localProposalAppSigningKeyPromiseByPath = connectionResource(() => new Map());
 const LOCAL_PROPOSAL_RESOURCE_PREFIX = "ui://trelio/task-proposals/local/";
 const CODEX_LOCAL_PROPOSAL_RESOURCE_URI = LOCAL_PROPOSAL_RESOURCE_PREFIX + "unified-v1.html";
 const CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX = "trelio_local_";
@@ -1240,13 +1240,13 @@ export const resolveRemoteMcpDeclaration = async (
       // forceRefresh alone is insufficient: HMAC-ing that handle fails before
       // declaration resolution and would mix independent admission profiles.
       admissionKey = executionProfile?.kind === "digital_assistant" ? null : skillAdmissionKey({ origin, token,
-        sessionId: remoteAdmissionSessionId, kind: "remote_mcp",
+        sessionId: remoteAdmissionSessionId(), kind: "remote_mcp",
         ...input, hostVersion: HOST_RUNTIME_VERSION });
       // A write approval can remain open for minutes. Its final authorization
       // must be checked against Trelio now, not against a sealed admission from
       // before the human saw the action.
       const cached = forceRefresh ? null : openSkillAdmission({ key: admissionKey, token,
-        entry: remoteAdmissions.get(admissionKey) });
+        entry: remoteAdmissions().get(admissionKey) });
       const cachedConfig = cached?.remoteMcp.config;
       // An unreviewed effect must resolve live. The server catalog has no
       // immutable read list, so check live admission for any unreviewed call
@@ -1260,7 +1260,7 @@ export const resolveRemoteMcpDeclaration = async (
         admissionHit = true;
         return validateResolvedRemoteMcp(cached);
       }
-      remoteAdmissions.delete(admissionKey);
+      remoteAdmissions().delete(admissionKey);
       const response = await request(
         origin,
         token,
@@ -1354,10 +1354,10 @@ export const resolveRemoteMcpDeclaration = async (
     const entry = sealSkillAdmission({ key: admissionKey, token: admissionToken,
       resolution: resolved, now: admissionCheckedAt });
     if (entry) {
-      while (remoteAdmissions.size >= SKILL_ADMISSION_MAX_ENTRIES) {
-        remoteAdmissions.delete(remoteAdmissions.keys().next().value);
+      while (remoteAdmissions().size >= SKILL_ADMISSION_MAX_ENTRIES) {
+        remoteAdmissions().delete(remoteAdmissions().keys().next().value);
       }
-      remoteAdmissions.set(admissionKey, entry);
+      remoteAdmissions().set(admissionKey, entry);
     }
   }
   return resolved;
@@ -1540,11 +1540,11 @@ const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, cre
     const account = remoteOAuthStepUpAccount(origin, resolved);
     // Keep at most one continuation per exact skill and never expose access
     // tokens to the caller. A new consent cannot replace an unrelated grant.
-    remoteOAuthStepUps.delete(account);
-    while (remoteOAuthStepUps.size >= SKILL_ADMISSION_MAX_ENTRIES) {
-      remoteOAuthStepUps.delete(remoteOAuthStepUps.keys().next().value);
+    remoteOAuthStepUps().delete(account);
+    while (remoteOAuthStepUps().size >= SKILL_ADMISSION_MAX_ENTRIES) {
+      remoteOAuthStepUps().delete(remoteOAuthStepUps().keys().next().value);
     }
-    remoteOAuthStepUps.set(account, {
+    remoteOAuthStepUps().set(account, {
       id: oauthStepUpId, expiresAt: Date.now() + 10 * 60_000, grant: oauthGrantObservation(session),
       additionalScopes: [...new Set([...prior, ...missing])].filter(scope => !authentication.scopes.includes(scope)),
       resourceMetadataUrl: challenge.resource_metadata,
@@ -1609,7 +1609,7 @@ export const loadPersonalCredential = async (origin, resolved, {
     };
     const session = await useOAuthVault(() => vault.read(origin, resolved));
     throwIfAborted(signal);
-    const pending = oauthRefreshes.get(key);
+    const pending = oauthRefreshes().get(key);
     // A persisted marker without a live SAME-cell promise remains uncertain.
     // With that promise it is our normal rotation, so another doctor/call waits
     // for its result instead of incorrectly starting an interactive reconnect.
@@ -1650,12 +1650,12 @@ export const loadPersonalCredential = async (origin, resolved, {
         }));
         return next.accessToken;
       }, { signal, withCredentialState });
-      oauthRefreshes.set(key, refresh);
+      oauthRefreshes().set(key, refresh);
       refresh.finally(() => {
-        if (oauthRefreshes.get(key) === refresh) oauthRefreshes.delete(key);
+        if (oauthRefreshes().get(key) === refresh) oauthRefreshes().delete(key);
       }).catch(() => undefined);
     }
-    const credential = await (pending ?? oauthRefreshes.get(key));
+    const credential = await (pending ?? oauthRefreshes().get(key));
     // A joiner has its own invocation cancellation. It never inherits the
     // first caller's permission to keep using the eventual token after abort.
     throwIfAborted(signal);
@@ -5392,7 +5392,7 @@ export const attachLocalContextNextCall = (providerResult, rawArguments, origin 
   const selectedResults = (targetTool) => Array.isArray(providerResult.results)
     ? providerResult.results.map(result => {
       const args = selectedSearchLocator(result, targetTool);
-      return args ? { ...result, selectionRef: localSearchSelections.add({
+      return args ? { ...result, selectionRef: localSearchSelections().add({
         origin, companySlug: rawArguments.companySlug, nativeTool: targetTool, arguments: args,
       }) } : result;
     }) : providerResult.results;
@@ -5451,10 +5451,10 @@ const rememberLocalProposalRoute = (key, route) => {
   // content.  Keep only a small process-local LRU-like insertion window so an
   // App button can recover the exact company/kind after its mandatory fresh
   // context read without adding either field to the human action itself.
-  localProposalRouteById.delete(key);
-  localProposalRouteById.set(key, route);
-  while (localProposalRouteById.size > LOCAL_PROPOSAL_ROUTE_CACHE_MAX_ENTRIES) {
-    localProposalRouteById.delete(localProposalRouteById.keys().next().value);
+  localProposalRouteById().delete(key);
+  localProposalRouteById().set(key, route);
+  while (localProposalRouteById().size > LOCAL_PROPOSAL_ROUTE_CACHE_MAX_ENTRIES) {
+    localProposalRouteById().delete(localProposalRouteById().keys().next().value);
   }
 };
 
@@ -5517,20 +5517,20 @@ const localizeProposalPayload = (value, companySlug, kind) => {
 
 const pruneLocalProposalAppCapabilities = () => {
   const now = Date.now();
-  for (const [token, capability] of localProposalAppCapabilityByToken) {
-    if (capability.expiresAtMs <= now) localProposalAppCapabilityByToken.delete(token);
+  for (const [token, capability] of localProposalAppCapabilityByToken()) {
+    if (capability.expiresAtMs <= now) localProposalAppCapabilityByToken().delete(token);
   }
-  for (const [token, capability] of localProposalAppActionCapabilityByToken) {
-    if (capability.expiresAtMs <= now) localProposalAppActionCapabilityByToken.delete(token);
+  for (const [token, capability] of localProposalAppActionCapabilityByToken()) {
+    if (capability.expiresAtMs <= now) localProposalAppActionCapabilityByToken().delete(token);
   }
-  while (localProposalAppCapabilityByToken.size >= LOCAL_PROPOSAL_ROUTE_CACHE_MAX_ENTRIES) {
-    localProposalAppCapabilityByToken.delete(
-      localProposalAppCapabilityByToken.keys().next().value,
+  while (localProposalAppCapabilityByToken().size >= LOCAL_PROPOSAL_ROUTE_CACHE_MAX_ENTRIES) {
+    localProposalAppCapabilityByToken().delete(
+      localProposalAppCapabilityByToken().keys().next().value,
     );
   }
-  while (localProposalAppActionCapabilityByToken.size >= LOCAL_PROPOSAL_ROUTE_CACHE_MAX_ENTRIES) {
-    localProposalAppActionCapabilityByToken.delete(
-      localProposalAppActionCapabilityByToken.keys().next().value,
+  while (localProposalAppActionCapabilityByToken().size >= LOCAL_PROPOSAL_ROUTE_CACHE_MAX_ENTRIES) {
+    localProposalAppActionCapabilityByToken().delete(
+      localProposalAppActionCapabilityByToken().keys().next().value,
     );
   }
 };
@@ -5560,7 +5560,7 @@ const loadLocalProposalAppSigningKey = async (
   configDirectory = resolveWorkspaceBridgeConfigDirectory(),
 ) => {
   const keyPath = path.join(configDirectory, LOCAL_PROPOSAL_APP_SIGNING_KEY_FILE);
-  const cached = localProposalAppSigningKeyPromiseByPath.get(keyPath);
+  const cached = localProposalAppSigningKeyPromiseByPath().get(keyPath);
   if (cached) return cached;
 
   const pending = (async () => {
@@ -5592,11 +5592,11 @@ const loadLocalProposalAppSigningKey = async (
       );
     }
   })();
-  localProposalAppSigningKeyPromiseByPath.set(keyPath, pending);
+  localProposalAppSigningKeyPromiseByPath().set(keyPath, pending);
   try {
     return await pending;
   } catch (error) {
-    localProposalAppSigningKeyPromiseByPath.delete(keyPath);
+    localProposalAppSigningKeyPromiseByPath().delete(keyPath);
     throw error;
   }
 };
@@ -5626,7 +5626,7 @@ const createLocalProposalAppCapability = async (
       ? draft.proposalId.toLowerCase()
       : "";
     const route = UUID_PATTERN.test(proposalId)
-      ? localProposalRouteById.get(`proposal:${proposalId}`)
+      ? localProposalRouteById().get(`proposal:${proposalId}`)
       : null;
     if (
       !route
@@ -5736,9 +5736,9 @@ const readLocalProposalAppCapabilityTarget = async (
 
   // Compatibility for cards rendered by the previous process-local v9
   // protocol. New renders never enter this map.
-  const capability = localProposalAppCapabilityByToken.get(token);
+  const capability = localProposalAppCapabilityByToken().get(token);
   if (!capability || capability.expiresAtMs <= Date.now()) {
-    if (capability) localProposalAppCapabilityByToken.delete(token);
+    if (capability) localProposalAppCapabilityByToken().delete(token);
     throw new TrelioLocalContextError(
       "LOCAL_CONTEXT_PROPOSAL_CAPABILITY_INVALID",
       "Карточка устарела. Обновите предложение.",
@@ -6405,7 +6405,7 @@ const resolveLocalProposalContextCompany = (kind, rawArguments) => {
     ? rawArguments.runId.toLowerCase()
     : "";
   const route = UUID_PATTERN.test(runId)
-    ? localProposalRouteById.get(`run:${kind}:${runId}`)
+    ? localProposalRouteById().get(`run:${kind}:${runId}`)
     : null;
   if (route?.companySlug) return route.companySlug;
 
@@ -6544,7 +6544,7 @@ const handleGenericLocalProposalAppToolCall = async (
         pruneLocalProposalAppCapabilities();
         const actionCapabilityToken = crypto.randomBytes(32).toString("base64url");
         const expiresAtMs = Date.now() + LOCAL_PROPOSAL_APP_ACTION_CAPABILITY_TTL_MS;
-        localProposalAppActionCapabilityByToken.set(actionCapabilityToken, {
+        localProposalAppActionCapabilityByToken().set(actionCapabilityToken, {
           origin,
           expiresAtMs,
           target: structuredClone(target),
@@ -6567,7 +6567,7 @@ const handleGenericLocalProposalAppToolCall = async (
   let actionCapability = null;
   if (typeof actionCapabilityToken === "string" && actionCapabilityToken) {
     pruneLocalProposalAppCapabilities();
-    actionCapability = localProposalAppActionCapabilityByToken.get(actionCapabilityToken);
+    actionCapability = localProposalAppActionCapabilityByToken().get(actionCapabilityToken);
     if (
       !actionCapability
       || actionCapability.expiresAtMs <= Date.now()
@@ -6700,7 +6700,7 @@ const handleLocalProposalAppToolCall = async (
     ? rawArguments.proposalId.toLowerCase()
     : "";
   const proposalRoute = UUID_PATTERN.test(proposalId)
-    ? localProposalRouteById.get(`proposal:${proposalId}`)
+    ? localProposalRouteById().get(`proposal:${proposalId}`)
     : null;
   if (!proposalRoute || proposalRoute.kind !== route.kind) {
     throw new TrelioLocalContextError(
@@ -6887,7 +6887,7 @@ const handleToolCallWithoutSkillHints = async (
       textCompatibility,
     );
     const delivered = deliverLocalMcpResult(compact, textCompatibility, nativeTool);
-    return boundMcpReadResult(nativeTool, delivered, responsePage, { localKey: localMcpReadPageKey });
+    return boundMcpReadResult(nativeTool, delivered, responsePage, { localKey: localMcpReadPageKey() });
   };
   const runLocalNativeActionRoute = async (routeArguments, responsePage) => {
     // Unlike the read/search helpers this continuation must preserve the
@@ -6915,7 +6915,7 @@ const handleToolCallWithoutSkillHints = async (
     // can return a continuation, never an action receipt or proposal App.
     return MCP_RESULT_PAGE_TOOLS.has(routeArguments?.nativeTool)
       ? boundMcpReadResult(routeArguments.nativeTool,
-        deliverLocalMcpResult(result, textCompatibility, routeArguments.nativeTool), responsePage, { localKey: localMcpReadPageKey })
+        deliverLocalMcpResult(result, textCompatibility, routeArguments.nativeTool), responsePage, { localKey: localMcpReadPageKey() })
       : result;
   };
   const runLocalProposalContextRoute = async (routeArguments) => {
@@ -6958,7 +6958,7 @@ const handleToolCallWithoutSkillHints = async (
         "The local route requires schemaVersion=1 and an object parameters payload.",
       );
     }
-    rawArguments = localSearchSelections.resolve(origin, rawArguments);
+    rawArguments = localSearchSelections().resolve(origin, rawArguments);
     // Check completeness before provider sync, credential IO or native action
     // preparation. Clients without hooks may use the explicit original input.
     const { validateLocalContinuationArguments } = await import("./trelio-local-continuation.mjs");
@@ -7496,11 +7496,11 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
       if (setupDecision === "retry") await writeRemoteOAuthSetupPreference(origin, resolved, "allow", signal);
       if (stepUpId !== undefined) {
         const account = remoteOAuthStepUpAccount(origin, resolved);
-        stepUp = remoteOAuthStepUps.get(account);
+        stepUp = remoteOAuthStepUps().get(account);
         if (stepUp?.id !== stepUpId || stepUp.expiresAt <= Date.now()) {
           throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Продолжение входа устарело. Повторно проверьте доступ к операции.");
         }
-        remoteOAuthStepUps.delete(account);
+        remoteOAuthStepUps().delete(account);
         previousSession = await useOAuthVault(() => vault.read(origin, resolved));
         if (!previousSession || previousSession.refreshInProgress || oauthGrantObservation(previousSession) !== stepUp.grant) {
           throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Подключение изменилось. Повторно проверьте доступ к операции.");
@@ -8061,13 +8061,13 @@ const transferActionTools = new Set([
   "upload_import_package", "upload_public_product_feedback_image",
 ]);
 
-const bridgeTransfers = createWorkspaceFinishOperations({
+const bridgeTransfers = connectionResource(() => createWorkspaceFinishOperations({
   operation: "transfer", operationIdField: "transferOperationId",
   errorPrefix: "TRELIO_BRIDGE_TRANSFER", allowCancellation: true, reuseCompleted: false,
   waitMs: 10_000, retentionMs: 5 * 60_000,
   instruction: "Операция продолжается. Вызовите nextCall для этой же передачи и дождитесь её результата.",
   errorFactory: (code, message, details) => new TrelioLocalContextError(code, message, details),
-});
+}), transfers => transfers.closeTransfers(() => true));
 
 const hasSkillExecution = sections => Array.isArray(sections) && sections.includes("execution");
 const transferCall = (name, args) => name === TRELIO_BROWSER_TOOL.name
@@ -8087,7 +8087,7 @@ const observeBridgeTransfer = async (scope, args, signal) => {
     || Object.keys(args).length !== 3 || Object.keys(args.parameters).length !== 1) {
     throw new TrelioLocalContextError("TRELIO_BRIDGE_TRANSFER_UNKNOWN", "Передайте действие для этой передачи без изменений.");
   }
-  return bridgeTransfers.observeTransfer(scope, operationId, signal, { cancel: args.operation === "transfer_cancel" });
+  return bridgeTransfers().observeTransfer(scope, operationId, signal, { cancel: args.operation === "transfer_cancel" });
 };
 
 const projectBridgeTransfer = value => value.state === "completed" ? value.result
@@ -8098,7 +8098,7 @@ const startBridgeTransfer = async (scope, name, args, signal, execute) => {
   // all other original arguments still identify a distinct operation.
   const { runtimeSessionProof: _oneUseProof, ...identity } = args;
   const fingerprint = crypto.createHash("sha256").update(JSON.stringify([name, identity])).digest("hex");
-  return projectBridgeTransfer(await bridgeTransfers.start({
+  return projectBridgeTransfer(await bridgeTransfers().start({
     key: JSON.stringify([scope, fingerprint]), scope, fingerprint, signal,
     pollAction: { schemaVersion: 1, operation: "transfer_status" }, initialWaitMs: 2000,
     execute: async (onProgress, transferSignal) => ({
@@ -8508,13 +8508,13 @@ const readInstalledRuntimeVersion = async (environment) => {
   return SHA256_PATTERN.test(pointer?.packageSha256) ? pointer.runtimeVersion : null;
 };
 
-const hasLocalMcpContinuations = (connectionId) => bridgeTransfers.hasRetainedOperations(transferOnConnection(connectionId))
+const hasLocalMcpContinuations = (connectionId) => bridgeTransfers().hasRetainedOperations(transferOnConnection(connectionId))
   || hasLocalWorkspaceContinuations()
   || hasLiveCodexConnectionWizard()
-  || localSearchSelections.hasRetainedSelections()
+  || localSearchSelections().hasRetainedSelections()
   // Older proposal cards can still use the transport's private route table.
   // Preserve their existing validity without copying or guessing routes.
-  || localProposalRouteById.size > 0;
+  || localProposalRouteById().size > 0;
 
 export const runStdioHost = async ({
   inputStream = process.stdin,
@@ -8885,7 +8885,7 @@ export const runStdioHost = async ({
   transportClosed = true;
   clearInterval(runtimeRefreshTimer);
   const closingSearches = closeHumanCompanySearches();
-  const closingTransfers = bridgeTransfers.closeTransfers(transferOnConnection(browserConnectionId));
+  const closingTransfers = bridgeTransfers().closeTransfers(transferOnConnection(browserConnectionId));
   const closingPluginPreservation = pluginPreservation?.close();
   for (const controller of activeToolCalls.values()) {
     controller.abort(createCancellationError());
@@ -9636,7 +9636,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     }));
     ctx.effect(() => () => {
       disposed = true;
-      void bridgeTransfers.closeTransfers(transferOnConnection(transferConnectionId));
+      void bridgeTransfers().closeTransfers(transferOnConnection(transferConnectionId));
       void connection.close?.();
       for (const dispose of disposers) dispose();
       disposers = [];
@@ -10272,7 +10272,7 @@ export const createMultiToolConnection = ({
       return invoke(name, args, signal);
     },
     async close() {
-      await bridgeTransfers.closeTransfers(transferOnConnection(transferConnectionId));
+      await bridgeTransfers().closeTransfers(transferOnConnection(transferConnectionId));
       await native.close?.();
     },
   };
@@ -11260,7 +11260,7 @@ export const withFippoMcpNames = handler => {
   return exposed;
 };
 
-export const runCodexMcpStdioHost = ({ profile, ...options }) => runStdioHost({
+export const runCodexMcpStdioHost = ({ profile, ...options }) => withMcpConnection(() => runStdioHost({
   ...options, origin: DEFAULT_ORIGIN, codexMcpRuntime: true, runtimeArguments: ["--codex", profile],
   // This namespace does not own the legacy configuration. An old loaded
   // client may still depend on those registrations during the transition.
@@ -11271,7 +11271,7 @@ export const runCodexMcpStdioHost = ({ profile, ...options }) => runStdioHost({
       : profile === "app-compat" ? {
         handleMessage: (message, context) => handleLocalMcpMessage(message, { ...context, codexMcpAppCompatibility: true }),
       } : {}),
-});
+}));
 
 const runDesktopOAuthStdioHost = nativeClient => runStdioHost({
   origin: DEFAULT_ORIGIN, handleMessage: desktopPresentation(createDesktopOAuthMcpHandler(nativeClient)),

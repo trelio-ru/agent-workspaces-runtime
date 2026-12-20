@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { connectionResource } from "./trelio-runtime-chat-binding.mjs";
 import { isDeepStrictEqual } from "node:util";
 
 // Selection is semantic; transferring its already returned locator is not.
@@ -47,10 +48,10 @@ export const createLocalSearchSelections = ({ now = Date.now, maximumEntries = 2
     const { selectedResultRef: _ref, ...parameters } = p;
     return { ...input, parameters: { ...parameters, arguments: { ...entry.arguments, ...extras } } };
   };
-  return { add, resolve, hasRetainedSelections: () => { prune(); return entries.size > 0; } };
+  return { add, resolve, close: () => { for (const key of entries.keys()) remove(key); }, hasRetainedSelections: () => { prune(); return entries.size > 0; } };
 };
 
-export const localSearchSelections = createLocalSearchSelections();
+export const localSearchSelections = connectionResource(createLocalSearchSelections, selections => selections.close());
 
 // Один UTF-16 code unit в пути занимает до трёх UTF-8 bytes или девяти
 // символов в encodeURIComponent. Поиск передаёт ещё префикс, UUID и Git head.

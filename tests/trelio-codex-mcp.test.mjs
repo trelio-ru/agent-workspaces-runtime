@@ -18,7 +18,8 @@ import {
 } from "../host-runtime/scripts/trelio-runtime-session.mjs";
 
 import path from "node:path";
-import { loadNativeCodexBridgeToken, nativeCodexBridge, nativeCodexBridgeChildEnvironment,
+import { localSearchSelections } from "../host-runtime/scripts/trelio-search-selection.mjs";
+import { connectionResource, withMcpConnection, loadNativeCodexBridgeToken, nativeCodexBridge, nativeCodexBridgeChildEnvironment,
   saveNativeCodexBridge, withNativeCodexBridgeChild } from "../host-runtime/scripts/trelio-runtime-chat-binding.mjs";
 
 const clientInfo = { name: "codex-mcp-client" };
@@ -28,6 +29,36 @@ const meta = (model, effort, windowId = "window-1") => ({
 });
 const frame = (method, params = {}) => ({ jsonrpc: "2.0", id: 1, method, params });
 const readResult = response => response.result.structuredContent ?? JSON.parse(response.result.content[0].text);
+
+test("shared runtime isolates search locators and resources across overlapping Codex sessions", async () => {
+  const released = [];
+  const state = connectionResource(() => new Set(), value => released.push([...value]));
+  const origin = "https://synthetic.invalid";
+  let enter, leave;
+  const ready = new Promise(resolve => { enter = resolve; });
+  const resume = new Promise(resolve => { leave = resolve; });
+  const first = withMcpConnection(async () => {
+    state().add("first");
+    const ref = localSearchSelections().add({ origin, companySlug: "acme", nativeTool: "fetch", arguments: { id: "task:one" } });
+    const request = { route: "context", parameters: { companySlug: "acme", operation: "native_read",
+      nativeTool: "fetch", selectedResultRef: ref, arguments: {} } };
+    enter(request);
+    await resume;
+    assert.deepEqual([...state()], ["first"]);
+    assert.equal(localSearchSelections().resolve(origin, request).parameters.arguments.id, "task:one");
+  });
+  const request = await ready;
+  await withMcpConnection(async () => {
+    await new Promise(setImmediate);
+    assert.equal(state().size, 0);
+    state().add("second");
+    assert.throws(() => localSearchSelections().resolve(origin, request), { code: "LOCAL_CONTEXT_SELECTION_STALE" });
+  });
+  assert.deepEqual(released, [["second"]]);
+  leave();
+  await first;
+  assert.deepEqual(released, [["second"], ["first"]]);
+});
 
 test("Codex initialize puts unnamed skill discovery before web lookup once with either backend", async () => {
   for (const upstream of ["Backend rules.", SKILL_FIRST_ROUTING + "Backend rules."]) {

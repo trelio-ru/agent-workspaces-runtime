@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
-import { execFile, spawnSync } from "node:child_process";
+import { createInterface } from "node:readline";
+import { execFile, fork, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -39,6 +40,7 @@ import { RUNTIME_HOOK_START_TIME_ENV } from "../host-runtime/scripts/trelio-runt
 import {
   resolveHostRuntimeInvocation,
   runHostRuntime,
+  codexPoolDirectory,
 } from "../host-runtime/scripts/trelio-host-runtime-entry.mjs";
 
 test("cloud bridge uses a separate public grant profile before loading credentials", async () => {
@@ -267,6 +269,96 @@ test("host runtime rejects a production launch without exact component versions"
     /TRELIO_PLUGIN_VERSION and TRELIO_HOST_RUNTIME_VERSION/u,
   );
   assert.equal(spawned, false);
+});
+
+const sharedEntry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
+const sharedClients = async (t, lane) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-shared-stdio-"));
+  const env = { HOME: root, USERPROFILE: root, LOCALAPPDATA: root, CODEX_HOME: root, TRELIO_CONFIG_HOME: root,
+    TRELIO_CACHE_HOME: root, PATH: "/usr/bin:/bin", TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1",
+    TRELIO_PLUGIN_VERSION: "3.3.4", TRELIO_HOST_RUNTIME_VERSION: "3.42.1" };
+  if (process.env.__CF_USER_TEXT_ENCODING) env.__CF_USER_TEXT_ENCODING = process.env.__CF_USER_TEXT_ENCODING;
+  const directory = await codexPoolDirectory(lane, env);
+  const clients = [];
+  t.after(async () => {
+    for (const { child } of clients) if (child.exitCode === null && !child.signalCode) child.kill();
+    await Promise.allSettled(clients.map(c => c.closed));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const start = () => {
+    const child = spawn(process.execPath, [sharedEntry, "mcp", "--codex", lane], { env });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const client = { child, closed: once(child, "close"), async call(method, protocolVersion) {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { protocolVersion } }) + "\n");
+      return JSON.parse((await lines.next()).value);
+    } };
+    clients.push(client);
+    return client;
+  };
+  return { env, directory, start, claim: path.join(directory, "owner") };
+};
+
+test("shared Codex host elects one private PID, handles overlapping IDs and retires on last EOF", {
+  skip: process.platform === "win32", timeout: 30_000,
+}, async t => {
+  const { directory, start, claim } = await sharedClients(t, "local");
+  const pair = [start(), start()];
+  const answers = await Promise.all(pair.map((client, index) => client.call("initialize", "session-" + index)));
+  assert.deepEqual(answers.map(row => row.result.protocolVersion), ["session-0", "session-1"]);
+  const [owner] = await fs.readdir(claim);
+  assert.match(owner, /^[0-9]+$/u);
+  assert.equal((await fs.stat(directory)).mode & 0o777, 0o700);
+  assert.equal((await fs.stat(path.join(directory, owner + ".sock"))).mode & 0o777, 0o600);
+  const next = start();
+  assert.deepEqual((await next.call("ping")).result, {});
+  for (const item of pair) {
+    item.child.stdin.end();
+    assert.deepEqual(await item.closed, [0, null]);
+    assert.deepEqual(await fs.readdir(claim), [owner]);
+    assert.deepEqual((await next.call("ping")).result, {});
+  }
+  next.child.stdin.end();
+  assert.deepEqual(await next.closed, [0, null]);
+  for (let tries = 0; tries < 100; tries++) {
+    try { process.kill(Number(owner), 0); }
+    catch (error) {
+      if (error.code !== "ESRCH") throw error;
+      await assert.rejects(fs.lstat(claim), { code: "ENOENT" });
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.fail("Shared broker did not stop after final EOF");
+});
+
+test("lost remote host closes its pipe without reconnect and a new client recovers the stale claim", {
+  skip: process.platform === "win32", timeout: 30_000,
+}, async t => {
+  const { env, directory, start, claim } = await sharedClients(t, "remote");
+  // Own the test process directly. Never signal a PID learned from a file.
+  const fixture = fork(sharedEntry, ["mcp", "--codex", "remote"], {
+    env: { ...env, TRELIO_INTERNAL_MCP_BROKER: "1" }, execArgv: [],
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  const stopped = once(fixture, "exit");
+  t.after(() => { if (fixture.exitCode === null && !fixture.signalCode) fixture.kill(); });
+  const [status] = await once(fixture, "message");
+  assert.equal(status, "ready");
+  fixture.disconnect();
+  const client = start();
+  assert.deepEqual((await client.call("ping")).result, {});
+  assert.deepEqual(await fs.readdir(claim), [String(fixture.pid)]);
+  fixture.kill("SIGKILL");
+  await stopped;
+  assert.deepEqual(await client.closed, [1, null]);
+  assert.deepEqual(await fs.readdir(claim), [String(fixture.pid)]);
+  const replacement = start();
+  assert.deepEqual((await replacement.call("ping")).result, {});
+  const [newOwner] = await fs.readdir(claim);
+  assert.notEqual(newOwner, String(fixture.pid));
+  await assert.rejects(fs.lstat(path.join(directory, fixture.pid + ".sock")), { code: "ENOENT" });
+  replacement.child.stdin.end();
+  assert.deepEqual(await replacement.closed, [0, null]);
 });
 
 test("signed MCP keeps both Codex lanes in the entry process through EOF", async () => {

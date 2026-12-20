@@ -3,6 +3,34 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
+// One shared JS module graph, one private resource table per accepted pipe.
+// Only the transport can allocate a table. Neither RPC ids, chat ids nor a
+// claimed company can select or join another connection's state. Async scope
+// follows overlapping dispatches and their timers through the original EOF.
+const connections = new AsyncLocalStorage();
+const standalone = new Map();
+export const connectionResource = (create, release) => {
+  const key = Symbol();
+  return () => {
+    const resources = connections.getStore() ?? standalone;
+    if (!resources.has(key)) resources.set(key, { value: create(), release });
+    return resources.get(key).value;
+  };
+};
+
+export const withMcpConnection = operation => connections.run(new Map(), async () => {
+  const resources = connections.getStore();
+  try {
+    return await operation();
+  } finally {
+    // EOF must release references even when a shared HTTP pool or deferred
+    // callback keeps this async context alive. Drain committed work first.
+    try {
+      await Promise.allSettled([...resources.values()].map(async ({ value, release }) => release?.(value)));
+    } finally { resources.clear(); }
+  }
+});
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const MAX_BYTES = 1024;
 export const normalizeRuntimeChatId = value => UUID.test(String(value)) ? value.toLowerCase() : null;

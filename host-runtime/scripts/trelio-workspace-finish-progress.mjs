@@ -123,6 +123,10 @@ export const createWorkspaceFinishOperations = ({ waitMs = 10_000, retentionMs =
       if (entry && entry.id === id && entry.scope === scope) await entry.done;
     },
     has(key, id) { return entries.get(key)?.id === id; },
+    async drain() {
+      await Promise.allSettled([...entries.values()].map(entry => entry.done));
+      entries.clear();
+    },
     hasRetainedOperations(ownsScope = () => true) {
       prune();
       return [...entries.values()].some(entry => ownsScope(entry.scope));

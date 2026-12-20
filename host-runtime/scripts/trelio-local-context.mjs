@@ -3,7 +3,7 @@ import { readUtf16TextChunk, sliceUtf16CodePoints } from "./trelio-context-searc
 import { MCP_UNFILED_CONTEXT_RESPONSE_TOOLS } from "./trelio-unfiled-response-policy.mjs";
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
 import { createWorkspaceFinishOperations, createCompanySearchOperations, runWorkspaceFinishProcess } from "./trelio-workspace-finish-progress.mjs";
-import { nativeCodexBridge, nativeCodexBridgeChildEnvironment, withNativeCodexBridgeChild } from "./trelio-runtime-chat-binding.mjs";
+import { nativeCodexBridge, nativeCodexBridgeChildEnvironment, withNativeCodexBridgeChild, connectionResource } from "./trelio-runtime-chat-binding.mjs";
 import { trelioCallSignal, parseTrelioCallTimeout, withPrivateProcessSession, withTrelioCallPhase } from "./trelio-hook-private-session.mjs";
 import {
   MIRROR_SCHEMA_VERSION, pruneMirrorSchema, withCompanyMirrorRetentionLock as withMirrorRetentionLock,
@@ -322,7 +322,7 @@ const LOCAL_ACTION_READ_ONLY_TOOL_PREFIXES = [
   "render_",
 ];
 const LOCAL_ACTION_READ_ONLY_TOOL_NAMES = new Set(["fetch"]);
-const localCompanyProviderCache = new Map();
+const localCompanyProviderCache = connectionResource(() => new Map());
 // Decrypted company content must never become a persistent cache.  Keeping one
 // immutable generation in the MCP process avoids decrypting and parsing the
 // complete snapshot for every tool call while preserving encrypted-at-rest
@@ -349,20 +349,20 @@ export const createDecryptedMirrorCache = ({ schedule = setTimeout, cancel = cle
     entries.set(key, { mirror, timer, expiresAt: Date.now() + LOCAL_MIRROR_MEMORY_TTL_MS });
     return mirror;
   };
-  return { get: key => entries.get(key), delete: remove, remember };
+  return { get: key => entries.get(key), delete: remove, remember, close: () => { for (const key of entries.keys()) remove(key); } };
 };
-const localCompanyMirrorSessionCache = createDecryptedMirrorCache();
-const cacheDecryptedMirror = localCompanyMirrorSessionCache.remember;
+const localCompanyMirrorSessionCache = connectionResource(createDecryptedMirrorCache, cache => cache.close());
+const cacheDecryptedMirror = (...args) => localCompanyMirrorSessionCache().remember(...args);
 const companyContextSessionKey = (origin, companySlug) => `${resolveCompanyContextMirrorDirectory()}\n${origin}\n${companySlug}`;
 // Startup freshness and plaintext residency are deliberately separate.  A
 // mirror that ages out of RAM can be decrypted again from the already fresh
 // encrypted generation without another network sync in the same MCP process.
-const localCompanyMirrorStartupSynced = new Set();
+const localCompanyMirrorStartupSynced = connectionResource(() => new Set());
 // Every local mutation publishes a content-free random token beside the
 // encrypted mirror.  MCP hosts compare it before using their RAM generation,
 // which gives parallel chats read-after-write coherence without polling Trelio
 // or placing task content, queries or keys in a cross-process channel.
-const localCompanyMirrorObservedMutation = new Map();
+const localCompanyMirrorObservedMutation = connectionResource(() => new Map());
 // Normalizing every document body is materially more expensive than AES-GCM
 // decryption for repeated searches.  The weak cache is tied to the immutable
 // in-memory mirror, cannot outlive it, and is never serialized to disk.
@@ -501,8 +501,8 @@ const invalidateLocalCompanyMirrorSession = async ({
     // read must also perform the same bounded sync instead of trusting RAM.
     await signalLocalCompanyMirrorMutation(paths);
   } finally {
-    localCompanyMirrorSessionCache.delete(sessionKey);
-    localCompanyMirrorStartupSynced.delete(sessionKey);
+    localCompanyMirrorSessionCache().delete(sessionKey);
+    localCompanyMirrorStartupSynced().delete(sessionKey);
   }
 };
 
@@ -3658,8 +3658,8 @@ const resolveLocalCompanyProvider = async ({
   // A provider retained by company alone may carry a different bridge. Both
   // managed and bound Codex invocations keep their credentials invocation-local.
   const cacheable = !nativeCodexBridge() && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant";
-  if (cacheable && allowCached && !requirePlain && localCompanyProviderCache.has(cacheKey)) {
-    return localCompanyProviderCache.get(cacheKey);
+  if (cacheable && allowCached && !requirePlain && localCompanyProviderCache().has(cacheKey)) {
+    return localCompanyProviderCache().get(cacheKey);
   }
   // Detached read preparation cannot initiate pairing or migrate credentials.
   // Missing/replaced local identity is a refusal, never a second setup flow.
@@ -3704,7 +3704,7 @@ const resolveLocalCompanyProvider = async ({
     // A managed profile/opaque token dies with ONE invocation. Persist only
     // the SAME encrypted generation, never its decrypted RAM/token/key object
     // in the interactive human's long-lived provider/session cache.
-    if (cacheable) localCompanyProviderCache.set(cacheKey, provider);
+    if (cacheable) localCompanyProviderCache().set(cacheKey, provider);
     return provider;
   }
   return {
@@ -8919,11 +8919,11 @@ const getReadyMirror = async ({ origin, companySlug, forceSync = false, signal, 
   // cross-process mirror lock and obtains one current immutable generation.
   const mutationToken = await readLocalCompanyMirrorMutationToken(paths);
   if (
-    localCompanyMirrorObservedMutation.has(sessionKey)
-    && localCompanyMirrorObservedMutation.get(sessionKey) !== mutationToken
+    localCompanyMirrorObservedMutation().has(sessionKey)
+    && localCompanyMirrorObservedMutation().get(sessionKey) !== mutationToken
   ) {
-    localCompanyMirrorSessionCache.delete(sessionKey);
-    localCompanyMirrorStartupSynced.delete(sessionKey);
+    localCompanyMirrorSessionCache().delete(sessionKey);
+    localCompanyMirrorStartupSynced().delete(sessionKey);
   }
 
   if (forceSync) {
@@ -8931,21 +8931,21 @@ const getReadyMirror = async ({ origin, companySlug, forceSync = false, signal, 
     // startup marker. Drop only plaintext/session freshness and rebuild from
     // the encrypted generation; the disk mirror itself remains protected and
     // available to the cross-process writer.
-    localCompanyMirrorSessionCache.delete(sessionKey);
-    localCompanyMirrorStartupSynced.delete(sessionKey);
+    localCompanyMirrorSessionCache().delete(sessionKey);
+    localCompanyMirrorStartupSynced().delete(sessionKey);
   }
 
-  const cachedEntry = localCompanyMirrorSessionCache.get(sessionKey);
+  const cachedEntry = localCompanyMirrorSessionCache().get(sessionKey);
   if (!forceSync && cachedEntry && cachedEntry.expiresAt > Date.now()) {
-    localCompanyMirrorObservedMutation.set(sessionKey, mutationToken);
+    localCompanyMirrorObservedMutation().set(sessionKey, mutationToken);
     return { mirror: cachedEntry.mirror, token, companyEncryption, requestOrigin };
   }
-  if (cachedEntry) localCompanyMirrorSessionCache.delete(sessionKey);
+  if (cachedEntry) localCompanyMirrorSessionCache().delete(sessionKey);
 
-  if (!forceSync && localCompanyMirrorStartupSynced.has(sessionKey)) {
+  if (!forceSync && localCompanyMirrorStartupSynced().has(sessionKey)) {
     const current = await readMirrorGeneration({ paths, companyEncryption }, signal);
     if (current) {
-      localCompanyMirrorObservedMutation.set(sessionKey, mutationToken);
+      localCompanyMirrorObservedMutation().set(sessionKey, mutationToken);
       return {
         mirror: cacheDecryptedMirror(sessionKey, current),
         token,
@@ -8972,7 +8972,7 @@ const getReadyMirror = async ({ origin, companySlug, forceSync = false, signal, 
     // fences and may use the ordinary bounded RAM cache. It never establishes
     // durable startup freshness; eviction/child close forces a fresh sync again.
     if (synced.readOnlySnapshot) cacheDecryptedMirror(sessionKey, synced.mirror);
-    localCompanyMirrorObservedMutation.set(sessionKey, mutationToken);
+    localCompanyMirrorObservedMutation().set(sessionKey, mutationToken);
     return { ...synced, token, companyEncryption, requestOrigin };
   }
   // This process has now completed (or joined) its one startup refresh. Later
@@ -8982,11 +8982,11 @@ const getReadyMirror = async ({ origin, companySlug, forceSync = false, signal, 
   // startup-freshness marker survives so the next read can reopen encrypted
   // local bytes without an unnecessary remote sync. A new MCP host starts with
   // both caches empty and refreshes again.
-  localCompanyMirrorStartupSynced.add(sessionKey);
+  localCompanyMirrorStartupSynced().add(sessionKey);
   // Record the token captured *before* sync. If another mutation races the
   // snapshot request, its newer marker remains visible and forces one more
   // refresh on the next read instead of being accidentally acknowledged.
-  localCompanyMirrorObservedMutation.set(sessionKey, mutationToken);
+  localCompanyMirrorObservedMutation().set(sessionKey, mutationToken);
   cacheDecryptedMirror(sessionKey, synced.mirror);
   return { ...synced, token, companyEncryption, requestOrigin };
 };
@@ -9196,7 +9196,7 @@ export const readIsolatedProjection = async ({ origin, provider, companySlug, se
   return answer;
 };
 
-let humanCompanySearches;
+const searchState = connectionResource(() => ({ current: null }), state => state.current?.close());
 const createHumanCompanySearches = () => {
   const humanSearchReader = createHumanCompanySearchReader();
   return createCompanySearchOperations({
@@ -9211,10 +9211,10 @@ const createHumanCompanySearches = () => {
     errorFactory: (code, message, details) => new TrelioLocalContextError(code, message, details),
   });
 };
-export const completeHumanCompanySearch = (...args) => (humanCompanySearches ??= createHumanCompanySearches()).read(...args);
+export const completeHumanCompanySearch = (...args) => (searchState().current ??= createHumanCompanySearches()).read(...args);
 export const closeHumanCompanySearches = async () => {
-  const previous = humanCompanySearches;
-  humanCompanySearches = null;
+  const previous = searchState().current;
+  searchState().current = null;
   await previous?.close();
 };
 
@@ -12104,26 +12104,38 @@ export const createWorkspaceRunHeartbeatManager = ({
       const entry = entries.get(entryKey(workspaceDirectory));
       if (entry) stopEntry(entry);
     },
+    // A live sibling connection must not keep renewing this pipe's leases.
+    close: async () => {
+      const pending = [...entries.values()];
+      for (const entry of pending) stopEntry(entry);
+      await Promise.allSettled(pending.map(entry => entry.renewalPromise));
+    },
     inspect: (workspaceDirectory) => entries.get(entryKey(workspaceDirectory)) ?? null,
     hasManagedRuns: () => entries.size > 0,
   };
 };
 
-const workspaceRunHeartbeatManager = createWorkspaceRunHeartbeatManager({
-  runBridge: runWorkspaceBridge,
-  resolveOpenedDirectory: (stdout) => resolveOpenedWorkspaceDirectory(stdout),
-});
-
-const workspaceFinishOperations = createWorkspaceFinishOperations({
-  errorFactory: (code, message, details) => new TrelioLocalContextError(code, message, details),
+const workspaceSession = connectionResource(() => ({
+  heartbeat: createWorkspaceRunHeartbeatManager({
+    runBridge: runWorkspaceBridge,
+    resolveOpenedDirectory: (stdout) => resolveOpenedWorkspaceDirectory(stdout),
+  }),
+  finish: createWorkspaceFinishOperations({
+    errorFactory: (code, message, details) => new TrelioLocalContextError(code, message, details),
+  }),
+}), async ({ finish, heartbeat }) => {
+  // A submitted save may still be completing after the poll was cancelled.
+  // Keep its original lease until it settles, never repeat or abandon a POST.
+  await finish.drain();
+  await heartbeat.close();
 });
 
 // These handles and heartbeat owners belong to this process, even after an
 // MCP response. A new runtime must not steal a poll or abandon an open writer.
 export const hasLocalWorkspaceContinuations = () => Boolean(
-  humanCompanySearches?.hasRetainedOperation()
-  || workspaceFinishOperations.hasRetainedOperations()
-  || workspaceRunHeartbeatManager.hasManagedRuns()
+  searchState().current?.hasRetainedOperation()
+  || workspaceSession().finish.hasRetainedOperations()
+  || workspaceSession().heartbeat.hasManagedRuns()
 );
 
 export const handleTrelioWorkspaceActionOperation = async (origin, rawInput, options = {}) => {
@@ -12145,7 +12157,7 @@ export const handleTrelioWorkspaceActionOperation = async (origin, rawInput, opt
     return executeTrelioWorkspaceActionOperation(origin, rawInput, options);
   }
   const key = `${origin}:${canonicalDirectory}`;
-  const manager = options.finishOperations ?? workspaceFinishOperations;
+  const manager = options.finishOperations ?? workspaceSession().finish;
   let scope;
   if (invocation.operation === "finish" || invocation.parameters.finishOperationId) {
     const identity = await (options.resolveFinishRunIdentity ?? readOpenedWorkspaceRunIdentity)(directory, origin);
@@ -12207,7 +12219,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     ? normalizeWorkspaceActionUuid(invocation.parameters.runId, "parameters.runId")
     : null;
   const heartbeatManager = runHeartbeatManager
-    ?? (runBridge === runWorkspaceBridge ? workspaceRunHeartbeatManager : null);
+    ?? (runBridge === runWorkspaceBridge ? workspaceSession().heartbeat : null);
   let activeHeartbeatEntry = null;
   let skillConnections;
   let workingDirectory = invocation.workingDirectory;
