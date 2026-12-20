@@ -9453,13 +9453,16 @@ const readExactTaskContextAttempt = async ({ origin, companySlug, nativeTool, in
   // schema-v3 budget check could overflow a borderline instruction page.
   const localInput=contextRead?.endsWith('_company')?{...input,projectSlug:undefined}
     :contextRead==='task_create_meta'&&input.targetProjectSlug?{...input,projectSlug:input.targetProjectSlug}:input;
-  return handleNativeLocalContextRead(unfiledQueue ? { ...mirror, unfiledQueue } : mirror, nativeTool, localInput);
+  const result = handleNativeLocalContextRead(unfiledQueue ? { ...mirror, unfiledQueue } : mirror, nativeTool, localInput);
+  // Legacy fetch builds its envelope from task.payload and drops extra mirror
+  // properties. Preserve the live queue just like the full-mirror read.
+  return unfiledQueue && nativeTool === "fetch" ? { ...result, unfiledQueue } : result;
 };
 
 // Use the canonical server corpus and the same local matching, while keeping
 // narrow reads out of the writer, file pipeline and decrypted mirror cache.
 export const readNarrowCompanyContext = async ({
-  origin, companySlug, nativeTool, input, provider, signal, onSearchSnapshot, unfiledQueue,
+  origin, companySlug, nativeTool, input, provider, signal, onSearchSnapshot, unfiledQueue, receiptProjects,
 }) => {
   const withLiveContext = result => unfiledQueue ? { ...result, unfiledQueue } : result;
   const projection = contextReadProjection(nativeTool, input);
@@ -9544,6 +9547,14 @@ export const readNarrowCompanyContext = async ({
       }
       const mirror = projection === "task_inventory" || CONTEXT_LIST_TOOLS.has(nativeTool) || locator
         ? await hydrateMirrorForNativeRead({ ready, nativeTool, input, signal }) : ready.mirror;
+      // Task receipts need display names, including archived projects and
+      // a move destination. Do not page a public list or hydrate task bodies.
+      if (projection === "projects" && receiptProjects) return {
+        company: buildLocalCompanySummary(mirror.company),
+        projects: mirror.projects.filter(p => receiptProjects.has(p.slug) || receiptProjects.has(p.id))
+          .map(buildLocalProjectSummary),
+        tasks: [],
+      };
       const result = handleNativeLocalContextRead(mirror, nativeTool, input);
       // Selected task details only fence those rows: a new matching task or a
       // member rename can change the page/total without touching their tokens.
@@ -9614,10 +9625,11 @@ export const handleTrelioLocalContextOperation = async (
     // Search already supplied exact coordinates. Current task MVCC and
     // document revision/ACL readers do not require another company manifest.
     // This path also works through an old long-lived facade with no v3 hint.
-    const source=profile?.kind==="digital_assistant"&&nativeTool==="fetch"?exactCompanyFetchLocator(input?.id):null;
-    if(source?.type==="task"){
-      if(source.companySlug!==companySlug)throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH","Exact source belongs to another company.");
-      return readFreshExactTaskContext({origin,companySlug,nativeTool,input:{...input,...source},provider,signal});
+    const source = nativeTool === "fetch" ? exactCompanyFetchLocator(input?.id) : null;
+    if (source?.type === "task") {
+      if (source.companySlug !== companySlug) throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Exact source belongs to another company.");
+      return readFreshExactTaskContext({ origin, companySlug, nativeTool, input: { ...input, ...source }, provider, signal,
+        unfiledQueue: await readInventoryLiveContext() });
     }
     const documentSelection = exactContextDocumentReadLocator(nativeTool, input);
     if (documentSelection && provider.companyContextCapabilities?.exactDocumentReadVersion === 1) {
@@ -9627,7 +9639,7 @@ export const handleTrelioLocalContextOperation = async (
       return readFreshExactContextDocument({ companySlug, nativeTool, input,
         selection: documentSelection, provider, signal, unfiledQueue });
     }
-    if(source?.type==="context")return readFreshManagedContextDocument({origin,companySlug,selection:source,provider,profile,signal});
+    if(profile?.kind==="digital_assistant" && source?.type==="context")return readFreshManagedContextDocument({origin,companySlug,selection:source,provider,profile,signal});
     // Historical aliases and older servers need discovery of this domain only.
     // A failed capable exact read never reaches this compatibility branch.
     if (contextReadProjection(nativeTool, input))
@@ -9708,6 +9720,19 @@ export const handleTrelioLocalContextOperation = async (
         throw new TrelioLocalContextError("LOCAL_WORKSPACE_COMPANY_MISMATCH", "Workspace history belongs to another company.");
       return hydrateAgentCompanyEncryptedJson({ value: raw, origin, token: provider.token,
         companyEncryption: provider.companyEncryption, signal });
+    }
+  }
+
+  // Compatibility operations carry the same canonical coordinates outside
+  // the native arguments envelope. Preserve their live queue and exact ACL.
+  if (operation === "get_task" || operation === "fetch") {
+    const target = operation === "get_task" ? rawInput : exactCompanyFetchLocator(rawInput.resultId);
+    if (usesFreshExactTaskRead("get_task", target)) {
+      if (target.companySlug !== companySlug) throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Exact source belongs to another company.");
+      return readFreshExactTaskContext({ origin, companySlug, nativeTool: operation, provider, signal,
+        input: { ...target, id: rawInput.resultId, knownInstructionLayerKeys: rawInput.knownInstructionLayerKeys },
+        unfiledQueue: await readUnfiledResponseContext(origin, companySlug,
+          { signal, ...(readUnfiledQueue ? { readQueue: readUnfiledQueue } : {}) }) });
     }
   }
 
@@ -10396,11 +10421,29 @@ const MIRROR_INDEPENDENT_LOCAL_ACTIONS = new Set([
   // native dispatch and lose the scheduling continuation. Historical project
   // aliases still take the shared discovery path below.
   "get_task_review_context", "create_task_control", "update_task_control",
+  "get_task_changes", "get_task_activity", "get_task_move_options", "list_task_connections",
+  "create_comment", "update_comment", "upload_inline_image", "download_attachment",
   "create_registry", "update_registry_definition", "set_registry_workspaces", "set_registry_tasks",
   "create_knowledge_base_page", "update_knowledge_base_page", "archive_knowledge_base_page", "upload_knowledge_base_attachment",
   "create_or_update_regular_work", "complete_regular_check", "create_regular_check_comment",
   "plan_agent_procedure_change", "apply_agent_procedure_change", "plan_agent_procedure_publication", "publish_agent_procedure",
 ]);
+
+// These methods can return a derived task document whose title includes
+// the protected project name. The projects projection supplies that label
+// without building a company mirror. Custom field types are a separate read.
+const TASK_RECEIPT_ACTIONS = new Set([
+  "create_task", "create_subtask", "move_task_to_project", "clear_task_control",
+  "archive_task", "restore_task", "update_task_title", "update_task_description",
+  "update_task_due_date", "update_task_status", "update_task_assignee", "set_task_participants",
+  "update_task_urgency", "create_checklist", "add_checklist_items", "update_checklist",
+  "complete_checklist_item", "delete_checklist", "convert_checklist_item_to_subtask",
+  "upload_attachment", "delete_attachment", ...LOCAL_ACTION_CUSTOM_FIELD_VALUE_TOOLS,
+]);
+
+const taskActionTargets = (tool, input) => tool === "batch_update_tasks" ? input.operations : [input];
+const needsFieldTypes = (tool, item) => tool === "update_task_custom_field"
+  || (LOCAL_ACTION_CUSTOM_FIELD_VALUE_TOOLS.has(tool) && item.customFieldValues?.length > 0);
 
 const hasHistoricalLocalRoute = value => {
   if (!value || typeof value !== "object") return false;
@@ -10418,6 +10461,14 @@ export const localReadActionNeedsMirror = (nativeTool, input) => {
   // protected project/page/registry alias clear merely because its root has no
   // projectSlug. New content `slug` fields remain protected by the normal codec.
   if (hasHistoricalLocalRoute(input)) return true;
+  if (TASK_RECEIPT_ACTIONS.has(nativeTool)) {
+    if (nativeTool === "create_task") return !CANONICAL_LOCAL_ROUTE_PATTERN.test(input.projectSlug);
+    const targets = taskActionTargets(nativeTool, input);
+    if (!Array.isArray(targets) || !targets.length || !targets.every(t => usesFreshExactTaskRead("get_task", t))) return true;
+    // A typed multi-task batch still needs one consistent generation. Never
+    // assemble its evidence from independent section snapshots.
+    return targets.length > 1 && targets.some(t => needsFieldTypes(nativeTool, t));
+  }
   return !MIRROR_INDEPENDENT_LOCAL_ACTIONS.has(nativeTool)
     && !["get_agent_instructions", "get_task_create_meta", "get_project_meta", "list_my_tasks", "list_projects"].includes(nativeTool);
 };
@@ -10427,11 +10478,30 @@ export const localReadActionNeedsMirror = (nativeTool, input) => {
  * handlers still protect content and dispatch through their unchanged native
  * gates. Keeping discovery lazy makes a cold/full/busy mirror irrelevant to
  * UUID-only actions without teaching the model to retry writes. */
-export const prepareLocalActionContext = async ({ origin, company, nativeTool, input, signal, readMirror, refreshReady }) => {
+export const prepareLocalActionContext = async ({ origin, company, nativeTool, input, signal, readMirror, refreshReady,
+  provider, companySlug = company.slug, readProjects = readNarrowCompanyContext, readSections = getTaskSectionsFromProvider }) => {
   signal?.throwIfAborted();
-  const ready = localReadActionNeedsMirror(nativeTool, input)
-    ? await readMirror()
-    : { mirror: { company, projects: [], tasks: [] } };
+  if (!localReadActionNeedsMirror(nativeTool, input)) {
+    if (!TASK_RECEIPT_ACTIONS.has(nativeTool)) return { mirror: { company, projects: [], tasks: [] } };
+    const targets = taskActionTargets(nativeTool, input);
+    const receiptProjects = new Set(targets.flatMap(t => [t.projectSlug, t.targetProjectId]).filter(Boolean));
+    const mirror = await readProjects({ origin, companySlug, nativeTool: "list_projects",
+      input: {}, provider, signal, receiptProjects });
+    const target = targets.find(t => needsFieldTypes(nativeTool, t));
+    if (!target) return { mirror };
+    // One live native ACL lookup. No model-supplied type can determine if a
+    // value is text. Missing evidence still fails in the same protector.
+    signal?.throwIfAborted();
+    const result = await readSections({ origin: provider.requestOrigin, token: provider.token,
+      companyEncryption: provider.companyEncryption, mirror, signal, fresh: true,
+      rawInput: { projectSlug: target.projectSlug, taskNumber: Number(target.taskNumber), sections: ["custom_fields"] } });
+    const fields = result.sections?.custom_fields?.customFields?.fields ?? [];
+    const project = resolveMirrorProjectBySlug(mirror, target.projectSlug);
+    return { mirror: { ...mirror, tasks: [{ number: Number(target.taskNumber), projectSlug: target.projectSlug,
+      projectId: project?.id, payload: { task: { customFields: { fields: fields.map(({ id, fieldType }) => ({ id, fieldType })) } } },
+    }] } };
+  }
+  const ready = await readMirror();
   if (ready.nativeProvider) return ready;
   return { ...ready, mirror: await hydrateLocalActionMirror({
     origin, ready, nativeTool, input, signal, refreshReady,
@@ -10670,7 +10740,7 @@ const executeTrelioLocalActionOperation = async (
     ? await readIsolatedProjection({ origin, companySlug, provider, signal,
         selection: selectActionEvidence(nativeTool, rawInput.arguments) })
     : await prepareLocalActionContext({
-        origin, company: provider.companyEncryption.runtime.company, nativeTool,
+        origin, companySlug, company: provider.companyEncryption.runtime.company, nativeTool, provider,
         input: rawInput.arguments, signal, readMirror: () => getReadyMirror({ origin, companySlug, signal }),
       });
   if (ready.nativeProvider) return {

@@ -1611,6 +1611,9 @@ publication tooling также остаются вне этого публичн
   current sync may seed completed files from schema 9 or 8 under their own
   no-wait reader lock, with current scope/epoch, fresh ACL-filtered exact heads
   and final generation checks. See [mirror retention](docs/agent-workspace-runtime.md#mirror-retention).
+- Для canonical task используй точное чтение, для квитанции — названия
+  проектов, для типа поля — секцию custom_fields. Отказ ACL не открывает
+  запасной путь через зеркало. Смешанный typed batch требует общего снимка.
 - Полные снимки human MCP для чтения и подготовки записи открывай в отдельном
   PID. В основной процесс передавай только результат чтения или выбранные поля.
   Загружать ciphertext и отправлять изменение может только исходный обработчик.

@@ -4963,6 +4963,53 @@ test("action worker returns only selected evidence and releases its PID before d
   }
 });
 
+test("canonical comments skip discovery and task mutations open only project labels and requested field types", async t => {
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  const origin = "https://synthetic.invalid";
+  const project = { ...mirror.projects[0], slug: "e-" + mirror.projects[0].id, slugAliases: undefined };
+  const target = { companySlug: mirror.company.slug, projectSlug: project.slug, taskNumber: 17 };
+  const provider = { requestOrigin: origin, token: "synthetic", companyEncryption: { runtime: { company: mirror.company, device: { id: actionSecretId } } } };
+  const requests = [];
+  let denied = false;
+  globalThis.fetch = async (url, options) => {
+    const { pathname, search } = new URL(url);
+    if (pathname.endsWith("/manifest")) {
+      assert.equal(search, "?projection=projects");
+      requests.push("projects");
+      return new Response(JSON.stringify({ ...mirror, projects: [project], schemaVersion: 2,
+        generation: "a".repeat(64), projection: "projects", provider: "local_company_context", searchDocuments: [] }));
+    }
+    assert.ok(pathname.endsWith("/tasks/" + project.slug + "/17/sections/read"));
+    assert.deepEqual(JSON.parse(options.body), { sections: ["custom_fields"] });
+    requests.push("fields");
+    if (denied) return new Response("{}", { status: 403 });
+    return new Response(JSON.stringify({ sections: { custom_fields: { customFields: {
+      fields: [{ id: "field", fieldType: "text", value: "PRIVATE_OLD_VALUE" }],
+    } } } }));
+  };
+  const prepare = (nativeTool, patch = {}) => prepareLocalActionContext({ origin, provider, company: mirror.company,
+    nativeTool, input: { ...target, ...patch }, readMirror: () => assert.fail("unexpected full company snapshot") });
+  for (const name of ["create_comment", "update_comment", "get_task_activity", "get_task_changes"]) {
+    assert.deepEqual((await prepare(name)).mirror.tasks, []);
+    assert.equal(localReadActionNeedsMirror(name, { ...target, projectSlug: "mobile-legacy" }), true);
+  }
+  assert.deepEqual(requests, []);
+  const label = await prepare("apply_task_patch", { title: "new" });
+  assert.deepEqual(requests.splice(0), ["projects"]);
+  assert.equal(label.mirror.projects[0].name, project.name);
+  assert.deepEqual(label.mirror.tasks, []);
+  const update = { customFieldValues: [{ fieldId: "field", value: "PRIVATE_NEW_VALUE" }] };
+  const result = await prepare("apply_task_patch", update);
+  assert.deepEqual(requests.splice(0), ["projects", "fields"]);
+  assert.deepEqual(result.mirror.tasks[0].payload.task.customFields.fields, [{ id: "field", fieldType: "text" }]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/u);
+  assert.equal(localReadActionNeedsMirror("batch_update_tasks", { operations: [target, { ...target, ...update }] }), true);
+  denied = true;
+  await assert.rejects(prepare("update_task_custom_field", { fieldId: "field" }), { statusCode: 403 });
+  assert.deepEqual(requests, ["projects", "fields"], "ACL refusal must not trigger a full read");
+});
+
 test("typed task action preparation refreshes stale metadata without changing write CAS", async t => {
   const originalFetch = globalThis.fetch; t.after(() => { globalThis.fetch = originalFetch; });
   const device = await createAgentEncryptionDevice();
@@ -6015,6 +6062,9 @@ test("fresh task core and instruction pages never depend on a company search gen
   const core = await read("get_task", target);
   assert.equal(requests, 3);
   assert.equal(core.tasks[0].task.title, fixture.tasks[0].payload.task.title);
+  const fetched = await read("fetch", { ...target, id: "task:acme/" + projectSlug + "/17" });
+  assert.equal(fetched.task.title, core.tasks[0].task.title);
+  assert.equal(fetched.unfiledQueue.count, 1);
   assert.equal(core.effectiveInstructions.status, "incomplete");
   assert.equal(core.unfiledQueue.count, 1);
   assert.ok(fitsMcpTaskReadResult(buildLocalTaskReadToolResult(core)));
