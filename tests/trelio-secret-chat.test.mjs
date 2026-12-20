@@ -411,6 +411,7 @@ test("encrypted append reseals optional fields and the original TOTP seed with o
     getToken: async () => "synthetic", checkCompatibility: async () => {}, getEncryptionContext: async () => encryption,
     sendRequest: async (_origin, _token, path, options) => {
       if (path.includes("chat-save-context")) return { json: () => context };
+      assert.equal(options.headers["x-trelio-e2ee"], "trelio-e2ee-v1");
       if (path.endsWith("/consume")) {
         attempts++;
         assert.equal(path, "/api/agent-secrets/checkout-grants/" + grantId + "/consume");

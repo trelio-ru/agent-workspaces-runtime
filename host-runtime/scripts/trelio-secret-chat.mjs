@@ -27,6 +27,7 @@ import {
   COMPANY_ENCRYPTION_SUITE,
   buildCompanyEncryptedTextMarker,
   encryptCompanyPayload,
+  requireCompanyEncryptionSuite,
   signCompanyEncryptionRecord,
 } from "./trelio-company-encryption.mjs";
 
@@ -385,6 +386,10 @@ export const handleKnownAgentSecretChatSave = async (
         throw new AgentSecretChatSaveError("AGENT_SECRET_DEVICE_NOT_READY", "Локальное устройство не готово к шифрованию. Проверьте его доступ в настройках шифрования компании, затем повторите сохранение с тем же clientRequestId.");
       }
     }
+    // Use the same suite as the opened company for both legs of the edit.
+    // The shared request helper defaults to v1 on an unspecified profile.
+    const protectedHeaders = companyEncryption
+      ? { "x-trelio-e2ee": requireCompanyEncryptionSuite(companyEncryption.runtime.suite) } : {};
     const transport = await buildKnownAgentSecretChatWrite({
       input, context, companyEncryption, token,
       consumeEditGrant: async () => (await sendRequest(
@@ -392,8 +397,7 @@ export const handleKnownAgentSecretChatSave = async (
         "/api/agent-secrets/checkout-grants/" + input.edit.grantId + "/consume",
         {
           method: "POST", signal,
-          headers: { "content-type": "application/json", "x-trelio-agent-secret-file": "v1",
-            "x-trelio-agent-secret-company-e2ee": "v1" },
+          headers: { "content-type": "application/json", "x-trelio-agent-secret-file": "v1", ...protectedHeaders },
           body: JSON.stringify({ runId: input.runId, editSecretId: input.secretId }),
         },
       )).json(),
@@ -404,7 +408,7 @@ export const handleKnownAgentSecretChatSave = async (
       origin, token,
       "/api/agent-workspaces/company-context/" + encodeURIComponent(companySlug) + "/actions/execute",
       {
-        method: "POST", headers: { "content-type": "application/json" }, signal,
+        method: "POST", headers: { "content-type": "application/json", ...protectedHeaders }, signal,
         body: JSON.stringify({
           nativeTool: "save_known_agent_secret", arguments: transport,
           ...(proof ? { runtimeSessionProof: proof } : {}),
