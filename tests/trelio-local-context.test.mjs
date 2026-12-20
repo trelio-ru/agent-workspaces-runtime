@@ -35,6 +35,7 @@ import {
   buildEncryptedRestoreHandoffArguments,
   buildLocalCancelledRunReceipt,
   buildLocalTaskAttachmentStreamRequest,
+  openMessengerFileResponse,
   buildLocalMeetingTranscriptArguments,
   buildLocalMarkdownDocument,
   buildLocalProposalPublicationDocument,
@@ -2488,7 +2489,22 @@ test("universal import uploads only declared local snapshots and hides internal 
   assert.equal(await uploadLocalImportFiles({ ...args, rawResult: denied }), denied);
 });
 
-for (const nativeTool of ["upload_attachment", "upload_knowledge_base_attachment", "upload_import_package"]) {
+const fileIntent = { chatId: crypto.randomUUID(), clientRequestId: crypto.randomUUID(), userExplicitlyRequestedImmediateSend: true };
+const messengerResponse = (bytes, fileId, encrypted) => new Response(bytes, { headers: {
+  "content-length": String(bytes.length), "x-trelio-messenger-file-id": fileId,
+  "x-trelio-encrypted": encrypted ? "1" : "0",
+  ...(!encrypted && { "x-trelio-file-name": encodeURIComponent("Планы этажей.pdf") }),
+} });
+
+test("messenger binary delivery refuses a different file, wrong mode and an error response", async () => {
+  const fileId = crypto.randomUUID();
+  for (const response of [messengerResponse("test",crypto.randomUUID(),false),
+    messengerResponse("test",fileId,true),new Response("{}")]) {
+    await assert.rejects(openMessengerFileResponse({ response, fileId }), { code:"LOCAL_ACTION_INVALID_DOWNLOAD" });
+  }
+});
+
+for (const nativeTool of ["upload_attachment", "upload_knowledge_base_attachment", "upload_import_package", "upload_messenger_file"]) {
   test(`${nativeTool} staging keeps the path local and builds plain stream metadata`, async () => {
     const sourceDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-local-upload-test-"));
     const sourcePath = path.join(sourceDirectory, "Планы этажей.pdf");
@@ -2511,11 +2527,25 @@ for (const nativeTool of ["upload_attachment", "upload_knowledge_base_attachment
           projectSlug: "mobile",
           taskNumber: 17,
           clientRequestId: "stream-plain-pdf",
+          ...(nativeTool === "upload_messenger_file" && fileIntent),
           dataBase64: "must-not-cross-the-boundary",
           localFilePath: "/must/not/cross/the-boundary.pdf",
         },
         staging,
       });
+      if (nativeTool === "upload_messenger_file") {
+        assert.equal(prepared.value.chatId, fileIntent.chatId);
+        assert.equal(prepared.value.taskNumber, undefined);
+        await assert.rejects(buildLocalTaskAttachmentStreamRequest({ nativeTool, staging, rawArguments: {
+          companySlug:"acme", ...fileIntent, userExplicitlyRequestedImmediateSend:false,
+        }}), { code:"LOCAL_CONTEXT_INVALID_INPUT" });
+        const fileId = crypto.randomUUID();
+        const saved = await openMessengerFileResponse({ response: messengerResponse(sourceBytes, fileId, false), fileId,
+          materialize: async ({bytes}) => { assert.deepEqual(bytes,sourceBytes); return {localFilePath:"private"}; } });
+        assert.equal(saved.structuredContent.originalName, prepared.value.fileName);
+        assert.equal(saved.structuredContent.delivery, "local-file");
+        assert.doesNotMatch(JSON.stringify(saved), /dataBase64|streaming attachment test/u);
+      }
       assert.equal(prepared.value.fileName, "Планы этажей.pdf");
       if (nativeTool === "upload_import_package") {
         assert.equal(Object.hasOwn(prepared.value, "contentType"), false);
@@ -2581,6 +2611,7 @@ for (const nativeTool of ["upload_attachment", "upload_knowledge_base_attachment
           fileName: "secret.pdf",
           contentType: "application/pdf",
           clientRequestId: "stream-encrypted-pdf",
+          ...(nativeTool === "upload_messenger_file" && fileIntent),
         },
         staging,
         companyEncryption,
@@ -2602,7 +2633,15 @@ for (const nativeTool of ["upload_attachment", "upload_knowledge_base_attachment
       const ciphertext = await fs.readFile(prepared.uploadFilePath);
       const header = JSON.parse(ciphertext.subarray(12, 12 + ciphertext.readUInt32BE(8)).toString("utf8"));
       assert.equal(header.aad.entityType, nativeTool === "upload_knowledge_base_attachment"
-        ? "file.company_page_attachments" : "file.task_attachments");
+        ? "file.company_page_attachments" : nativeTool === "upload_messenger_file" ? "file.messenger_files" : "file.task_attachments");
+      if (nativeTool === "upload_messenger_file") {
+        const fileId = crypto.randomUUID();
+        const saved = await openMessengerFileResponse({ response: messengerResponse(ciphertext, fileId, true), fileId,
+          companyEncryption, materialize: async ({ bytes }) => { assert.deepEqual(bytes, sourceBytes); return {localFilePath:"private"}; } });
+        assert.equal(saved.structuredContent.originalName, "secret.pdf");
+        assert.doesNotMatch(JSON.stringify(saved), /dataBase64|confidential floor plan/u);
+        assert.ok(!JSON.stringify(prepared.value).includes("secret.pdf"));
+      }
       opened = await decryptFileFromCompanyContainerBytes({
         bytes: ciphertext,
         scopePrivateKey: device.privateKeys.encryptionPrivateKey,

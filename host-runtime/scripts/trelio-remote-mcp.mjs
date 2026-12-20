@@ -8058,6 +8058,7 @@ const transferWorkspaceOperations = new Set([
 ]);
 const transferActionTools = new Set([
   "download_attachment", "upload_attachment", "upload_knowledge_base_attachment",
+  "download_messenger_file", "upload_messenger_file",
   "upload_import_package", "upload_public_product_feedback_image",
 ]);
 

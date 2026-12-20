@@ -2920,13 +2920,36 @@ const protectLocalActionUpload = async ({
   }
 };
 
+// File messages have no caption. Keep free text, caller paths and untrusted
+// author/channel fields out of both the native request and the E2EE manifest.
+function messengerDestination(input) {
+  const result = { clientRequestId: normalizeUuid(input.clientRequestId, "clientRequestId") };
+  if (input.userExplicitlyRequestedImmediateSend !== true
+    || (input.chatId != null ? input.kind != null || input.targetId != null
+      : !["direct", "group", "task"].includes(input.kind))) {
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Sending requires one messenger destination and an explicit immediate send.");
+  }
+  if (input.chatId != null) result.chatId = normalizeUuid(input.chatId, "chatId");
+  else {
+    result.kind = input.kind;
+    result.targetId = normalizeUuid(input.targetId, "targetId");
+  }
+  if (input.replyTo !== undefined) result.replyTo = normalizeUuid(input.replyTo, "replyTo");
+  for (const key of ["taskIds", "mentionedMemberIds", "mentionedGroupIds"]) {
+    if (input[key] === undefined) continue;
+    if (!Array.isArray(input[key])) throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", `${key} requires UUIDs.`);
+    result[key] = input[key].map(id => normalizeUuid(id, key));
+  }
+  return { ...result, userExplicitlyRequestedImmediateSend: true };
+}
+
 export const buildLocalTaskAttachmentStreamRequest = async ({
   rawArguments,
   nativeTool = "upload_attachment",
   staging,
   companyEncryption = null,
 }) => {
-  if (!["upload_attachment", "upload_knowledge_base_attachment", "upload_import_package", "upload_public_product_feedback_image"].includes(nativeTool)) {
+  if (!["upload_attachment", "upload_knowledge_base_attachment", "upload_messenger_file", "upload_import_package", "upload_public_product_feedback_image"].includes(nativeTool)) {
     throw new TrelioLocalContextError("LOCAL_ACTION_INVALID_UPLOAD_TARGET", "Unsupported attachment owner.");
   }
   const isPublicImage = nativeTool === "upload_public_product_feedback_image";
@@ -2940,6 +2963,7 @@ export const buildLocalTaskAttachmentStreamRequest = async ({
   if (isImport && (companyEncryption || staging.sizeBytes > 16 * 1024 * 1024)) {
     throw new TrelioLocalContextError("IMPORT_ENCRYPTION_OR_SIZE_UNSUPPORTED", "Import v1 requires a plain company and a package of at most 16 MiB.");
   }
+  const isMessenger = nativeTool === "upload_messenger_file";
   const isKnowledgeBase = nativeTool === "upload_knowledge_base_attachment";
   if (rawArguments?.asInlineImage) {
     throw new TrelioLocalContextError(
@@ -2969,10 +2993,10 @@ export const buildLocalTaskAttachmentStreamRequest = async ({
   // that a misplaced path, base64 body or future local-only field never leaks.
   const baseArguments = {
     companySlug: argumentCompanySlug,
-    ...(isImport || isPublicImage ? {} : isKnowledgeBase
+    ...(isMessenger ? messengerDestination(rawArguments) : isImport || isPublicImage ? {} : isKnowledgeBase
       ? { pageSlug: normalizeBoundedString(rawArguments?.pageSlug, "pageSlug", 120) }
       : { projectSlug: rawArguments?.projectSlug, taskNumber: rawArguments?.taskNumber }),
-    clientRequestId: stableRequestId,
+    ...(isMessenger ? {} : { clientRequestId: stableRequestId }),
     ...(isPublicImage ? { publicContentSafetyConfirmed: true } : {}),
   };
 
@@ -3022,7 +3046,7 @@ export const buildLocalTaskAttachmentStreamRequest = async ({
   // family and unlinkable across otherwise identical uploads.
   const encryptedSourceFingerprint = crypto
     .createHmac("sha256", Buffer.from(privateScalar, "base64url"))
-    .update(isKnowledgeBase ? "trelio:encrypted-knowledge-attachment-source:v1\0" : "trelio:encrypted-task-attachment-source:v1\0")
+    .update(isMessenger ? "trelio:encrypted-messenger-file-source:v1\0" : isKnowledgeBase ? "trelio:encrypted-knowledge-attachment-source:v1\0" : "trelio:encrypted-task-attachment-source:v1\0")
     .update(stableRequestId)
     .update("\0")
     .update(originalName)
@@ -3043,7 +3067,7 @@ export const buildLocalTaskAttachmentStreamRequest = async ({
       companyId: companyEncryption.runtime.company.id,
       scopeId: companyEncryption.runtime.scope.id,
       scopeEpoch: companyEncryption.runtime.scope.epoch,
-      entityType: isKnowledgeBase ? "file.company_page_attachments" : "file.task_attachments",
+      entityType: isMessenger ? "file.messenger_files" : isKnowledgeBase ? "file.company_page_attachments" : "file.task_attachments",
       entityId,
       entityRevision: 1,
     },
@@ -3216,7 +3240,7 @@ export const resolveLocalTaskAttachmentUploadSession = async ({
     "clientRequestId",
     255,
   );
-  if (!["upload_attachment", "upload_knowledge_base_attachment", "upload_import_package", "upload_public_product_feedback_image"].includes(nativeTool)) {
+  if (!["upload_attachment", "upload_knowledge_base_attachment", "upload_messenger_file", "upload_import_package", "upload_public_product_feedback_image"].includes(nativeTool)) {
     throw new TrelioLocalContextError("LOCAL_ACTION_INVALID_UPLOAD_TARGET", "Unsupported attachment owner.");
   }
   const query = new URLSearchParams({ clientRequestId: normalizedRequestId });
@@ -3563,6 +3587,47 @@ const readBoundedLocalActionDownload = async (url, signal) => {
   }
   return readBoundedResponseBuffer(response, LOCAL_ACTION_MAX_RESPONSE_BYTES, "Encrypted attachment", () =>
     new TrelioLocalContextError("LOCAL_ACTION_DOWNLOAD_TOO_LARGE", "Encrypted attachment exceeds the local MCP download limit."));
+};
+
+// The admitted action returns the selected file over the authenticated
+// connection itself. Neither an ambient URL nor a JSON error body is a file.
+// Check the server's mode before writing anything to the private directory.
+export const openMessengerFileResponse = async ({
+  response, fileId, companyEncryption, signal, materialize = materializeLocalAttachment,
+}) => {
+  const header = name => response.headers.get(name);
+  const size = Number(header("content-length"));
+  const invalid = () => new TrelioLocalContextError("LOCAL_ACTION_INVALID_DOWNLOAD", "Invalid or unavailable messenger file.");
+  if (!response.ok || header("x-trelio-messenger-file-id") !== fileId
+    || header("x-trelio-encrypted") !== (companyEncryption ? "1" : "0")
+    || !Number.isSafeInteger(size) || size <= 0 || size > LOCAL_ACTION_MAX_STREAM_UPLOAD_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    throw invalid();
+  }
+  const bytes = await readBoundedResponseBuffer(response, size, "Messenger attachment", invalid);
+  let opened;
+  try {
+    if (bytes.length !== size) throw invalid();
+    if (companyEncryption) {
+      opened = await decryptFileFromCompanyContainerBytes({
+        bytes, scopePrivateKey: companyEncryption.scopePrivateEncryptionKey.privateKey,
+        scopePrivateJwk: companyEncryption.scopePrivateEncryptionKey.privateJwk,
+        maximumPlaintextBytes: LOCAL_ACTION_MAX_STREAM_UPLOAD_BYTES,
+        validateHeader: ({ aad }) => {
+          if (aad.companyId !== companyEncryption.runtime.company.id || aad.scopeId !== companyEncryption.runtime.scope.id) throw invalid();
+        },
+      });
+    } else {
+      if (!header("x-trelio-file-name")) throw invalid();
+      opened = { bytes, originalName: decodeURIComponent(header("x-trelio-file-name")),
+        mimeType: decodeURIComponent(header("x-trelio-file-type") || "application/octet-stream") };
+    }
+    const file = await materialize({ bytes: opened.bytes, originalName: opened.originalName, signal });
+    return buildLocalAttachmentFileResult({ result: { structuredContent: { fileId } }, opened, file });
+  } finally {
+    bytes.fill(0);
+    opened?.bytes.fill(0);
+  }
 };
 
 export const openLocalActionAttachmentResult = async ({
@@ -10423,6 +10488,7 @@ const MIRROR_INDEPENDENT_LOCAL_ACTIONS = new Set([
   "get_task_review_context", "create_task_control", "update_task_control",
   "get_task_changes", "get_task_activity", "get_task_move_options", "list_task_connections",
   "create_comment", "update_comment", "upload_inline_image", "download_attachment",
+  "upload_messenger_file", "download_messenger_file",
   "create_registry", "update_registry_definition", "set_registry_workspaces", "set_registry_tasks",
   "create_knowledge_base_page", "update_knowledge_base_page", "archive_knowledge_base_page", "upload_knowledge_base_attachment",
   "create_or_update_regular_work", "complete_regular_check", "create_regular_check_comment",
@@ -10695,17 +10761,33 @@ const executeTrelioLocalActionOperation = async (
     ? "native_trelio"
     : "local_company_context");
   const hasLocalFilePath = rawInput.localFilePath !== undefined;
-  if (hasLocalFilePath && !["upload_attachment", "upload_knowledge_base_attachment", "upload_import_package", "upload_public_product_feedback_image", "add_meeting_source", "create_meeting"].includes(nativeTool)) {
+  if (hasLocalFilePath && !["upload_attachment", "upload_knowledge_base_attachment", "upload_messenger_file", "upload_import_package", "upload_public_product_feedback_image", "add_meeting_source", "create_meeting"].includes(nativeTool)) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_INVALID_UPLOAD_PATH",
       "localFilePath supports attachments, public feedback screenshots, import packages and meeting transcripts only.",
     );
   }
-  if (["upload_attachment", "upload_import_package", "upload_public_product_feedback_image"].includes(nativeTool) && !hasLocalFilePath) {
+  if (["upload_attachment", "upload_messenger_file", "upload_import_package", "upload_public_product_feedback_image"].includes(nativeTool) && !hasLocalFilePath) {
     throw new TrelioLocalContextError(
       "LOCAL_ACTION_UPLOAD_PATH_REQUIRED",
-      "Task attachment uploads require localFilePath and the streaming transport.",
+      "File uploads require localFilePath and the streaming transport.",
     );
+  }
+  if (nativeTool === "download_messenger_file") {
+    if (normalizeCompanySlug(rawInput.arguments?.companySlug) !== companySlug) {
+      throw new TrelioLocalContextError("LOCAL_ACTION_COMPANY_MISMATCH", "The file belongs to another company.");
+    }
+    const fileId = normalizeUuid(rawInput.arguments?.fileId, "fileId");
+    const response = await submitPreparedRuntimeProof({
+      preparation: proofPreparation,
+      submit: proof => request(provider.requestOrigin, provider.token,
+        `/api/agent-workspaces/company-context/${encodeURIComponent(companySlug)}/actions/execute`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ nativeTool, arguments: { companySlug, fileId },
+            ...(proof ? { runtimeSessionProof: proof } : {}) }), signal,
+        }),
+    });
+    return openMessengerFileResponse({ response, fileId, companyEncryption: provider.companyEncryption, signal });
   }
   if (provider.nativeProvider && !hasLocalFilePath) return {
     content: [{ type: "text", text: JSON.stringify(provider.result) }],

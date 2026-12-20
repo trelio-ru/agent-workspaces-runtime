@@ -1,5 +1,20 @@
 # Agent Workspace Runtime
 
+<a id="messenger-files"></a>
+## Файлы мессенджера
+
+В `continue_trelio_local_action`, route=action, `upload_messenger_file` требует
+`localFilePath` и arguments с companySlug, clientRequestId (UUID), chatId либо
+kind + targetId, userExplicitlyRequestedImmediateSend=true. В ответе — квитанция
+одной реплики. При потере ответа восстанавливается та же сессия по nativeTool.
+Для E2EE клиент передаёт контейнер, маркеры имени и типа, отпечаток повтора.
+`download_messenger_file` с companySlug и fileId получает бинарный ответ на тот же
+защищённый POST. Host проверяет файл и режим компании, локально открывает
+контейнер и возвращает временный owner-private файл с обычной квитанцией
+`delivery=local-file`. Лимит транспорта в обе стороны 64 МиБ с контейнером.
+Права определяет сервер по текущему составу чата. Оба действия выполняются
+от имени подключённого сотрудника, без расширения прав цифровых ассистентов.
+
 ## Универсальный импорт данных
 
 `upload_import_package` использует обычный `continue_trelio_local_action` с

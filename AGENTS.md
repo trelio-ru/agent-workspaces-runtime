@@ -1,5 +1,9 @@
 # AGENTS.md
 
+Messenger files use the [local binary action](docs/agent-workspace-runtime.md#messenger-files).
+Keep the local path and bytes out of native arguments. Preserve the selected
+company, user, chat and retry identity through reservation, PUT and recovery.
+
 Remote MCP diagnostics preserve the provider's outer `isError` before wrapping
 the result for text delivery. Count it once as the fixed provider code. Keep
 the original receipt and omit provider data from telemetry.
