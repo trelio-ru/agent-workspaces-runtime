@@ -327,7 +327,31 @@ const localCompanyProviderCache = new Map();
 // complete snapshot for every tool call while preserving encrypted-at-rest
 // storage.  A new MCP process has an empty map and performs its own bounded
 // refresh/decrypt cycle.
-const localCompanyMirrorSessionCache = new Map();
+export const createDecryptedMirrorCache = ({ schedule = setTimeout, cancel = clearTimeout } = {}) => {
+  const entries = new Map();
+  const remove = key => {
+    const entry = entries.get(key);
+    if (!entry) return;
+    // unref() only lets Node exit. A live stdio host would otherwise keep
+    // every invalidated generation and its weakly keyed indexes for ten minutes.
+    cancel(entry.timer);
+    entries.delete(key);
+  };
+  const remember = (key, mirror) => {
+    remove(key);
+    // Match the timer itself so a late callback cannot evict a replacement.
+    // The callback needs only the key and handle, never the decrypted object.
+    const timer = schedule(() => {
+      if (entries.get(key)?.timer === timer) entries.delete(key);
+    }, LOCAL_MIRROR_MEMORY_TTL_MS);
+    timer.unref?.();
+    entries.set(key, { mirror, timer, expiresAt: Date.now() + LOCAL_MIRROR_MEMORY_TTL_MS });
+    return mirror;
+  };
+  return { get: key => entries.get(key), delete: remove, remember };
+};
+const localCompanyMirrorSessionCache = createDecryptedMirrorCache();
+const cacheDecryptedMirror = localCompanyMirrorSessionCache.remember;
 const companyContextSessionKey = (origin, companySlug) => `${resolveCompanyContextMirrorDirectory()}\n${origin}\n${companySlug}`;
 // Startup freshness and plaintext residency are deliberately separate.  A
 // mirror that ages out of RAM can be decrypted again from the already fresh
@@ -350,25 +374,6 @@ const mirrorDetailCache = new WeakMap();
 const execFileAsync = promisify(execFile);
 const WORKSPACE_BRIDGE_ENTRYPOINT = fileURLToPath(new URL("./trelio-workspace.mjs", import.meta.url));
 const WORKSPACE_BRIDGE_RUNTIME_DIRECTORY = path.dirname(path.dirname(WORKSPACE_BRIDGE_ENTRYPOINT));
-
-const cacheDecryptedMirror = (sessionKey, mirror) => {
-  const entry = {
-    mirror,
-    expiresAt: Date.now() + LOCAL_MIRROR_MEMORY_TTL_MS,
-  };
-  localCompanyMirrorSessionCache.set(sessionKey, entry);
-  const expiryTimer = setTimeout(() => {
-    // A later access may have installed a different generation/TTL.  Never let
-    // an older timer evict that newer entry.
-    if (localCompanyMirrorSessionCache.get(sessionKey) === entry) {
-      localCompanyMirrorSessionCache.delete(sessionKey);
-    }
-  }, LOCAL_MIRROR_MEMORY_TTL_MS);
-  // The privacy/performance timer must not keep an otherwise idle MCP host
-  // alive solely to perform cache cleanup.
-  expiryTimer.unref?.();
-  return mirror;
-};
 
 export class TrelioLocalContextError extends Error {
   constructor(code, message, details = null) {

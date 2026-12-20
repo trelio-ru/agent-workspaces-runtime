@@ -18,7 +18,7 @@ import {
   exactWorkspaceReadId, exactCompanyFetchLocator, readFreshExactWorkspaceContext,
   exactContextDocumentReadLocator, readFreshExactContextDocument,
   buildStableCompanyMirror, readFullCompanyContextGeneration, readNarrowCompanyContext,
-  createHumanCompanySearchReader,
+  createHumanCompanySearchReader, createDecryptedMirrorCache,
   isHumanCompanySearch,
   createEncryptedSearchFileCache,
   assertLocalAgentInstructionPublicationWithinLimit,
@@ -4694,6 +4694,33 @@ test("all local encrypted review surfaces prepare the same canonical comment and
     upload: async () => assert.fail("A stale review must never upload a comment"),
     invalidate: async () => assert.fail("No mutation was dispatched"),
   }), (error) => error === stale);
+});
+
+test("mirror invalidation cancels retention immediately, including replacement and racing expiry", () => {
+  const pending = new Set();
+  const cache = createDecryptedMirrorCache({
+    schedule(callback, ms) {
+      assert.equal(ms, 600_000);
+      const timer = { callback };
+      pending.add(timer);
+      return timer;
+    },
+    cancel: timer => assert.ok(pending.delete(timer)),
+  });
+  cache.remember("other", {});
+  for (let i = 0; i < 8; i++) {
+    cache.remember("session", { i });
+    const stale = cache.get("session").timer;
+    const current = cache.remember("session", { i: i + 1 });
+    assert.equal(pending.size, 2);
+    stale.callback();
+    assert.equal(cache.get("session").mirror, current);
+    cache.delete("session");
+    assert.equal(pending.size, 1);
+    assert.equal(cache.get("session"), undefined);
+  }
+  cache.get("other").timer.callback();
+  assert.equal(cache.get("other"), undefined);
 });
 
 test("decrypted mirror residency has the exact ten-minute hard TTL", () => {
