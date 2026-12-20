@@ -281,6 +281,12 @@ async function requestVisualSecret(owner, body, signal) {
   return JSON.parse(result);
 }
 
+function assertVisualSecretOrigin(origin) {
+  if (typeof origin !== 'string' || origin.length > 512) throw Error('VISUAL_IDENTITY_INVALID');
+  const url = new URL(origin);
+  if (url.protocol !== 'https:' || url.origin !== origin) throw Error('VISUAL_IDENTITY_INVALID');
+}
+
 /** Resolve a value-free locator without interpreting a redirected URL as
  * consent. The browser's storage origin and the intended form origin can
  * differ. Neither may carry a path, credentials, query or fragment. */
@@ -288,11 +294,8 @@ export function normalizeAssistantManagedVisualObservation(value, { originOnly =
   if (!value || Object.getPrototypeOf(value) !== Object.prototype
     || Object.keys(value).sort().join(',') !== (originOnly ? 'frameId,sessionId,siteOrigin' : 'frameId,sessionId,siteOrigin,targetOrigin')
     || !uuid.test(value.sessionId ?? '') || !uuid.test(value.frameId ?? '')) throw Error('VISUAL_IDENTITY_INVALID');
-  for (const origin of originOnly ? [value.siteOrigin] : [value.siteOrigin, value.targetOrigin]) {
-    if (typeof origin !== 'string' || origin.length > 512) throw Error('VISUAL_IDENTITY_INVALID');
-    const url = new URL(origin);
-    if (url.protocol !== 'https:' || url.origin !== origin) throw Error('VISUAL_IDENTITY_INVALID');
-  }
+  assertVisualSecretOrigin(value.siteOrigin);
+  if (!originOnly) assertVisualSecretOrigin(value.targetOrigin);
   return { sessionId: value.sessionId, frameId: value.frameId, siteOrigin: value.siteOrigin,
     ...(originOnly ? {} : { targetOrigin: value.targetOrigin }) };
 }
@@ -352,13 +355,20 @@ async function selectAssistantManagedVisualSecretOwner({ identity, runtimeSessio
  * operation performs no Secret read, grant preparation, or user input. */
 export async function observeAssistantManagedVisualTarget({ identity, runtimeSessionId, observation, signal,
   directory = resolveWorkspaceBridgeConfigDirectory(), originOnly = false }) {
-  const { SecretBrowserFillError, isSecretBrowserFillReason } = await import('./trelio-secret-browser.mjs');
+  const { SecretBrowserFillError } = await import('./trelio-secret-browser.mjs');
   const selected = normalizeAssistantManagedVisualObservation(observation, { originOnly });
   const unavailable = () => new SecretBrowserFillError('Не удалось подтвердить текущую managed-вкладку.', 'browser_unavailable');
   const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
   const owner = await selectAssistantManagedVisualSecretOwner({ identity, runtimeSessionId, siteOrigin: selected.siteOrigin,
     deadline, directory, unavailable });
   if (!owner) throw unavailable();
+  return observeVisualTarget({ owner, selected, originOnly, deadline, unavailable });
+}
+
+// The two entry points authenticate different owners. Only after that check
+// can they share the worker protocol and its value-free response schema.
+async function observeVisualTarget({ owner, selected, originOnly, deadline, unavailable }) {
+  const { SecretBrowserFillError, isSecretBrowserFillReason } = await import('./trelio-secret-browser.mjs');
   const result = await requestVisualSecret(owner, { operation: 'observe', sessionId: selected.sessionId,
     frameId: selected.frameId, expectedOrigin: originOnly ? null : selected.targetOrigin }, deadline).catch(() => { throw unavailable(); });
   if (originOnly && result?.state === 'located' && Object.keys(result).sort().join(',') === 'state,targetOrigin') {
@@ -380,8 +390,7 @@ export async function observeAssistantManagedVisualTarget({ identity, runtimeSes
  * Grant and values remain private to memory and authenticated local pipes. */
 export async function prepareAssistantManagedVisualSecret({ identity, runtimeSessionId, context, targetUrl,
   observation, signal, directory = resolveWorkspaceBridgeConfigDirectory() }) {
-  const { SecretBrowserFillError, isSecretBrowserFillReason } = await import('./trelio-secret-browser.mjs');
-  const { browserFillBinding } = await import('./trelio-secret-browser-native.mjs');
+  const { SecretBrowserFillError } = await import('./trelio-secret-browser.mjs');
   const unavailable = () => new SecretBrowserFillError('Не удалось подтвердить исходную managed-вкладку.', 'browser_unavailable');
   const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(40_000)]) : AbortSignal.timeout(40_000);
   const observed = observation === undefined ? null : normalizeAssistantManagedVisualObservation(observation);
@@ -390,6 +399,12 @@ export async function prepareAssistantManagedVisualSecret({ identity, runtimeSes
     deadline, directory, unavailable });
   if (!selected && observed) throw unavailable();
   if (!selected) return null;
+  return prepareVisualSecret({ selected, context, observed, targetUrl, deadline, unavailable });
+}
+
+async function prepareVisualSecret({ selected, context, observed, targetUrl, deadline, unavailable }) {
+  const { SecretBrowserFillError, isSecretBrowserFillReason } = await import('./trelio-secret-browser.mjs');
+  const { browserFillBinding } = await import('./trelio-secret-browser-native.mjs');
   const binding = browserFillBinding(context);
   if (observed && binding.targetOrigin !== observed.targetOrigin)
     throw new SecretBrowserFillError('Наблюдаемый origin не совпадает с grant.', 'target_origin_changed');
@@ -633,6 +648,41 @@ const standaloneProfileResult = metadata => ({
   content: [{ type: 'text', text: JSON.stringify(metadata) }],
 });
 
+// Launch, observation and delivery must agree on the same live owner. A
+// named profile survives a chat, but its open window belongs to just one.
+function standaloneBinding(scope, ownerScope = scope) {
+  return { scope, bindingHash: scope === ownerScope ? hash(['standalone-browser/v1', scope])
+    : hash(['standalone-named-browser/v1', scope, ownerScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS };
+}
+
+async function standaloneSecretWorker({ origin, owner, profileId, directory = resolveSkillVisualStorageDirectory() }) {
+  const ownerScope = visualStandaloneStorageScope({ origin, kind: owner.kind, id: owner.id });
+  const scope = profileId ? visualNamedProfileStorageScope({ origin, profileId: profileId.toLowerCase() }) : ownerScope;
+  const binding = standaloneBinding(scope, ownerScope);
+  // Never launch, restore, scan profiles or navigate during a checkout.
+  // The host supplies the thread/connection independently on each call.
+  const active = path.join(directory, 'visual-browser', scope, 'active');
+  await assertPrivatePathKind(active, 'directory');
+  const worker = await readVisualOwner(path.join(active, 'owner.json'));
+  if (!validOwner(worker, binding) || worker.standaloneBrowser !== true || worker.bindingHash !== binding.bindingHash
+    || worker.deadlineAt <= Date.now() || !Number.isInteger(worker.port) || worker.port < 1 || worker.port > 65535)
+    throw Error('VISUAL_WORKER_UNAVAILABLE');
+  return worker;
+}
+
+export async function prepareStandaloneVisualSecret({ origin, owner, observation, context, directory }) {
+  const { SecretBrowserFillError } = await import('./trelio-secret-browser.mjs');
+  const unavailable = () => new SecretBrowserFillError('Не удалось подтвердить исходную вкладку Fippo.', 'browser_unavailable');
+  if (!observation?.observedFrameSha256 || observation.observedFrameSha256 !== context.browserSteps?.[0]?.observedFrameSha256)
+    throw unavailable();
+  const selected = await standaloneSecretWorker({ origin, owner, profileId: observation.profileId, directory })
+    .catch(() => { throw unavailable(); });
+  // The worker recomputes the digest using its own session, the exact
+  // observation and the server binding before it reserves the form.
+  return prepareVisualSecret({ selected, context, observed: { ...observation, targetOrigin: context.targetOrigin },
+    deadline: AbortSignal.timeout(40_000), unavailable });
+}
+
 /** Native MCP still owns the live browser identity. A named profile selector
  * identifies only reusable local state, never another chat's active browser.
  */
@@ -649,6 +699,29 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
   // it before validating the existing navigation and worker protocols.
   if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied))
     return visualMcpResult(visualStatus('error', 'invalid_input'));
+  // An explicit origin records where the user intends to sign in. A redirect
+  // must not implicitly choose a destination for a saved credential. This
+  // read uses the original frame, including a masked password continuation.
+  if (operation === 'secret-target') {
+    if (!exact(supplied, ['sessionId', 'frameId', 'url'])) return visualMcpResult(visualStatus('error', 'invalid_input'));
+    const { sessionId, frameId, url: targetOrigin } = supplied;
+    if (!uuid.test(sessionId ?? '') || !uuid.test(frameId ?? '')) return visualMcpResult(visualStatus('error', 'invalid_input'));
+    try { assertVisualSecretOrigin(targetOrigin); }
+    catch { return visualMcpResult(visualStatus('error', 'invalid_input')); }
+    const named = !chatProfile && profileId ? { profileId } : {};
+    const deadline = AbortSignal.timeout(5000);
+    try {
+      const worker = await standaloneSecretWorker({ origin, owner, directory, ...named });
+      const target = await observeVisualTarget({ owner: worker, selected: { sessionId, frameId, targetOrigin }, originOnly: false,
+        deadline: signal ? AbortSignal.any([signal, deadline]) : deadline, unavailable: () => Error('VISUAL_WORKER_UNAVAILABLE') });
+      return standaloneProfileResult({ state: 'ready', fippoTarget: { ...target, sessionId, frameId, ...named },
+        instruction: 'Use prepare_agent_secret_browser_fill with one step containing this exact fippoTarget and fields. Run bridge.action unchanged. Use the original frameId for the following click and verify sign-in.' });
+    } catch (error) {
+      signal?.throwIfAborted();
+      return standaloneProfileResult({ state: 'error', reason: error.reasonCode ?? 'browser_unavailable',
+        instruction: 'Check the intended HTTPS origin and get a fresh frame in the original Fippo browser. No secret was requested.' });
+    }
+  }
   const { mode, ...args } = supplied;
   if (mode !== undefined && (!['normal', 'protected'].includes(mode)
     || !creating && operation !== 'navigate' && operation !== 'setup'))
@@ -792,9 +865,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   // to that worker. After it closes the next chat can restore the snapshot.
   // Keep the existing binding for already-running unnamed chat profiles.
   const binding = standaloneScope
-    ? { scope: standaloneScope, bindingHash: standaloneOwnerScope === undefined
-      ? hash(['standalone-browser/v1', standaloneScope])
-      : hash(['standalone-named-browser/v1', standaloneScope, standaloneOwnerScope]), deadlineAt: Date.now() + DEFAULT_LEASE_MS }
+    ? standaloneBinding(standaloneScope, standaloneOwnerScope)
     : visualSessionBinding(env);
   // The first-party assistant uses a separate profile for this device, company
   // and site. A read-only recovery can narrow navigation while restoring the

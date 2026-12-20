@@ -2511,6 +2511,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const observed = frame;
       const currentObservation = () => observed && !observed.panel && frame === observed && observedFrameId === observed.frameId
         && observed.tabId === tab.id && observed.generation === navigationGeneration(tab.id)
+        // A history change can preserve both the loader and the tab.
+        && (!observed.documentUrl || observed.documentUrl === documentUrl)
         && Date.now() - observed.at <= 60_000
         && (observed.passwordPredecessor ? Date.now() < observed.passwordPredecessor.expiresAt
           : !isSecretDocumentMasked(tab.id, main.loaderId))

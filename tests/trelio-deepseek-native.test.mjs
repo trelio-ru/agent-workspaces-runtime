@@ -86,11 +86,12 @@ test("real native pipeline preserves structured authority and hides dispatch-onl
   assert.equal(calls.length, 1); assert.equal(calls[0].args.runtimeSessionProof.test, "private-dispatch");
   assert.equal(observed[0].observation.modelId, "deepseek/v4");
   assert.equal(Object.hasOwn(args, "runtimeSessionProof"), false);
-  const unsupported = await ctx.tools.execute({ name: harnessToolName("trelio", "prepare_agent_secret_browser_fill"),
+  const prepared = await ctx.tools.execute({ name: harnessToolName("trelio", "prepare_agent_secret_browser_fill"),
     callId: "browser-1", arguments: {}, agent: a, signal: signal() });
-  assert.equal(unsupported.isError, true);
-  assert.ok(JSON.stringify(unsupported.content).includes("TRELIO_HARNESS_UNSUPPORTED_OPERATION"));
-  assert.equal(calls.length, 1, "Unsupported browser fill must stop before granting or dispatching");
+  assert.equal(prepared.isError, false);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].method, "prepare_agent_secret_browser_fill");
+  assert.equal(calls[1].args.runtimeSessionProof.test, "private-dispatch");
 
   // Real request-header replacement supplies the new model/effort. No old
   // high effort may be borrowed after the user disables reasoning.
@@ -107,6 +108,34 @@ test("native observation refuses missing request header; binary and hidden metad
   assert.ok(!JSON.stringify(projected).includes("private-binary"));
   assert.ok(!JSON.stringify(projected).includes("hidden-test"));
   assert.equal(harnessToolName("trelio", "x".repeat(100)).length, 64);
+});
+
+test("Harness keeps browser reads and fills on the same session without splitting transfers", async t => {
+  const ctx = new Context(); new Prompt(ctx, {}); new Tools(ctx);
+  t.after(() => ctx.fiber.dispose());
+  const ids = [], connections = [];
+  const localTools = ["use_trelio_browser", "continue_trelio_workspace_action"].map(name =>
+    tool(name, { inputSchema: { type: "object", properties: { operation: { type: "string" } } } }));
+  await applyHarnessAdapter(ctx, {
+    connection: { listTools: async () => [], instructions: () => "" },
+    localMessage: async (message, options) => {
+      if (message.method === "tools/list") return { result: { tools: localTools } };
+      ids.push(options.browserSessionOwnerId);
+      connections.push(options.browserConnectionId);
+      return { result };
+    },
+  });
+  const a = agent(), b = agent("second");
+  for (const [session, index, operation] of [[a, 0, "secret-target"], [a, 1, "secret_browser_fill"],
+    [b, 0, "secret-target"], [a, 1, "transfer_status"]]) {
+    const executed = await ctx.tools.execute({ name: harnessToolName("trelio_remote_skills", localTools[index].name),
+      callId: "browser-" + ids.length, arguments: { operation }, agent: session, signal: signal() });
+    assert.equal(executed.isError, false);
+  }
+  assert.ok(ids[0] && ids[2] && connections[0]);
+  assert.equal(ids[0], ids[1]);
+  assert.notEqual(ids[0], ids[2]);
+  assert.equal(new Set(connections).size, 1);
 });
 
 test("Harness browser confirmation selects the current native session through the local tool", async t => {

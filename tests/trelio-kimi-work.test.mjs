@@ -430,17 +430,20 @@ for (const [nativeClient, errorPrefix] of [["mimo-desktop", "TRELIO_MIMO"], ["mi
     const authority = { effectiveInstructions: { markdown: "Exact task authority" },
       bridge: { action: { server: "trelio-remote-skills", tool: "continue_trelio_workspace_action" } } };
     const connection = { instructions: () => "", listTools: async () => tools,
-      call: async (name, args) => { assert.equal(name, "get_task"); assert.deepEqual(args, { taskNumber: 1 }); return output(authority); } };
+      call: async (name, args) => {
+        if (name === "prepare_agent_secret_browser_fill") return output({ prepared: true });
+        assert.equal(name, "get_task"); assert.deepEqual(args, { taskNumber: 1 }); return output(authority);
+      } };
     const remote = createKimiMcpHandler({ nativeClient, connection });
     const result = await remote(call("trelio_call_tool", { name: "get_task", arguments: { taskNumber: 1, runtimeSessionProof: {} } }));
     assert.ok(result.result.content.some(block => block.text.includes("Exact task authority")));
     assert.deepEqual(result.result.structuredContent.bridge.action, authority.bridge.action,
       "The desktop host needs the canonical local action");
     assert.doesNotMatch(JSON.stringify(result), /privateAppGrant/u);
-    for (const name of ["prepare_agent_secret_browser_fill", "app_only"]) {
-      const denied = await remote(call(name));
-      assert.equal(denied.result.structuredContent.code, `${errorPrefix}_TOOL_UNAVAILABLE`);
-    }
+    const prepared = await remote(call("prepare_agent_secret_browser_fill"));
+    assert.equal(prepared.result.structuredContent.prepared, true);
+    const denied = await remote(call("app_only"));
+    assert.equal(denied.result.structuredContent.code, errorPrefix + "_TOOL_UNAVAILABLE");
     const local = createKimiLocalMcpHandler({ nativeClient, localMessage: async (message, options) => {
       assert.equal(options.textCompatibility, true);
       assert.equal(options.runtimeUpgradeRecovery, null);
@@ -448,14 +451,18 @@ for (const [nativeClient, errorPrefix] of [["mimo-desktop", "TRELIO_MIMO"], ["mi
         { name: "continue_trelio_workspace_action" },
         { name: "app_only", _meta: { ui: { visibility: ["app"] } } },
       ] } };
+      if (message.params.name === "continue_trelio_workspace_action") {
+        assert.equal(message.params.arguments.operation, "secret_browser_fill");
+        return { result: output({ filled: true }) };
+      }
       assert.equal(message.params.name, "continue_trelio_local_action");
       return { result: output(authority) };
     } });
     const listed = await local({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.deepEqual(listed.result.tools.map(tool => tool.name), ["continue_trelio_workspace_action"]);
     await local(call("continue_trelio_local_action", { route: "context" }));
-    const denied = await local(call("continue_trelio_workspace_action", { operation: "secret_browser_fill" }));
-    assert.match(denied.result.content[0].text, new RegExp(`${errorPrefix}_UNSUPPORTED_OPERATION`, "u"));
+    const filled = await local(call("continue_trelio_workspace_action", { operation: "secret_browser_fill" }));
+    assert.equal(filled.result.structuredContent.filled, true);
   });
 
   test(`${nativeClient} returns its canonical local tool when a request is sent to the remote server`, async () => {
@@ -563,7 +570,9 @@ test("Kimi reads tasks in the first and later chats using a cached startup catal
       companySlug: "synthetic-company", dueState: "overdue", runtimeSessionProof: { forged: true }, knownInstructionRevisionKey: "forged" } });
     assert.deepEqual(result.result.structuredContent.tasks, [{ title: "Overdue task" }]);
     assert.equal(JSON.stringify(result).includes("must-never-be-serialized"), false);
-    for (const name of ["prepare_agent_secret_browser_fill", "app_only", "trelio_connect", "trelio_call_tool"]) {
+    const fill = await initialCall("trelio_find_tools", { query: "prepare_agent_secret_browser_fill" });
+    assert.equal(fill.result.structuredContent.tool.name, "prepare_agent_secret_browser_fill");
+    for (const name of ["app_only", "trelio_connect", "trelio_call_tool"]) {
       const refused = await initialCall("trelio_call_tool", { name, arguments: {} });
       assert.equal(refused.result.structuredContent.code, "TRELIO_KIMI_TOOL_UNAVAILABLE");
     }
@@ -593,7 +602,7 @@ test("Kimi reads tasks in the first and later chats using a cached startup catal
     assert.equal(connects, 1);
     // Clients that refresh can still call the same exact native definition.
     const catalogue = (await request("tools/list")).result.tools;
-    assert.deepEqual(catalogue.map(tool => tool.name), [...initial, "get_agent_instructions", "search_trelio_tools", "list_my_tasks"]);
+    assert.deepEqual(catalogue.map(tool => tool.name), [...initial, "get_agent_instructions", "search_trelio_tools", "list_my_tasks", "prepare_agent_secret_browser_fill"]);
     const direct = await request("tools/call", { name: "get_agent_instructions", arguments: {
       companySlug: "synthetic-company", runtimeSessionProof: { forged: true }, knownInstructionRevisionKey: "forged" } });
     assert.equal(direct.result.structuredContent.effectiveInstructions.markdown, "FULL AUTHORITY");
@@ -733,24 +742,19 @@ test("Kimi never replays an ambiguous mutation and exposes only a closed failure
   }
 });
 
-test("Kimi local dispatcher refuses nested browser fill before private I/O and cannot hand off to a foreign profile", async () => {
+test("Kimi forwards browser fill to the common dispatcher without a model-provided proof or profile switch", async () => {
   let calls = 0;
   const handler = createKimiLocalMcpHandler({ localMessage: async (message, options) => {
     calls++; assert.equal(message.params.arguments.runtimeSessionProof, undefined);
     assert.equal(options.runtimeUpgradeRecovery, null);
     return { jsonrpc: "2.0", id: message.id, result: output({ saved: true }) };
   } });
-  for (const name of ["continue_trelio_local_action", "local", "ws"]) {
-    for (const args of [{ parameters: { nativeTool: "prepare_agent_secret_browser_fill" } },
-      { operation: "secret_browser_fill" }, { parameters: { operation: "secret_browser_prepare" } }]) {
-      const refused = await handler(call(name, args));
-      assert.equal(refused.result.isError, true);
-    }
-  }
-  assert.equal(calls, 0);
+  const filled = await handler(call("ws", { operation: "secret_browser_fill", runtimeSessionProof: { forged: true } }));
+  assert.equal(filled.result.structuredContent.saved, true);
+  assert.equal(calls, 1);
   await handler(call("continue_trelio_workspace_action", { operation: "status", runtimeSessionProof: { forged: true } }),
     { runtimeUpgradeRecovery() { throw new Error("must not switch to ordinary MCP"); } });
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 });
 
 test("Kimi exposes stable local tools and redirects a misrouted browser-binding request without running it", async () => {
@@ -948,6 +952,23 @@ test("Kimi bridge state never adopts a common Codex/Claude device or legacy OAut
     child.once("error", reject); child.once("close", code => resolve({ code, stdout, stderr }));
   });
   assert.equal(result.code, 0, result.stderr); assert.equal(result.stdout, "isolated");
+});
+
+test("MultiTool uses one local connection for the Fippo browser and the returned fill", async () => {
+  const { createMultiToolConnection } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  const owners = [];
+  const connection = createMultiToolConnection({
+    native: { listTools: async () => [] },
+    local: async ({ params }, options) => {
+      owners.push(options.browserConnectionId);
+      return { result: { content: [{ type: "text", text: params.name }] } };
+    },
+  });
+  assert.ok((await connection.listTools()).some(tool => tool.name === "use_trelio_browser"));
+  await connection.call("use_trelio_browser", { operation: "secret-target" });
+  await connection.call("continue_trelio_workspace_action", { operation: "secret_browser_fill" });
+  assert.ok(owners[0]);
+  assert.deepEqual(owners, [owners[0], owners[0]]);
 });
 
 test("MultiTool enforces the final skill budget for remote and local reads", async () => {

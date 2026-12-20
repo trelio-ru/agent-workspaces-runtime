@@ -631,6 +631,9 @@ export class ExtensionVisualBrowser {
       }
       const observedPlan = keys === 'context,observation,operation';
       if (message.operation === 'prepare' && (keys === 'context,operation,targetUrl' || observedPlan)) {
+        // Standalone browser grants are always tied to an observed frame.
+        // The assistant's older URL-only plan is not a standalone target.
+        if (this.standaloneBrowser && !observedPlan) return { state: 'refused', reasonCode: 'target_url_changed' };
         if (reservation?.expiry <= Date.now()) await this.#releaseSecretReservation(reservation, false);
         if (this.#secretReservation) return { state: 'refused', reasonCode: 'browser_unavailable' };
         const observation = message.observation;

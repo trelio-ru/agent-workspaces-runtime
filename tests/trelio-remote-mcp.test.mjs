@@ -465,6 +465,9 @@ test("each standalone browser command refuses malformed input before any profile
     navigate: [{}, { url: 3 }, { url: "https://example.test/", mode: "other" }], wait: [{ url: "https://example.test/" }], status: [{ x: 10 }, { mode: "normal" }],
     screenshot: [{ frameId }],
     "read-text": [{ includeControls: "yes" }, { controlOffset: -1 }, { checks: [] }, { domSelector: "*" }],
+    "secret-target": [{}, { frameId, sessionId: frameId, url: "https://example.test/private" },
+      { frameId, sessionId: frameId, url: "http://example.test" },
+      { frameId, sessionId: frameId, url: "https://example.test", owner: "injected" }],
     "read-dom": [{ selector: "" }, { selector: "[value]" }, { selector: "a:visited" }, { offset: -1 },
       { mode: "normal" }, { selector: "main *", script: "document" }],
     click: [{ x: 10, y: 20 }, { ...point, y: -1 }],
@@ -539,9 +542,9 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   };
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
-  assert.match(tool.description, /recover or continue independent work/iu);
-  assert.match(tool.description, /create\/launch normal, protected on request or site access failure/iu);
-  assert.match(tool.description, /for authorized manual sign-in, call setup before asking for input/iu);
+  assert.match(tool.description, /continue other work/iu);
+  assert.match(tool.description, /protected on request or access failure/iu);
+  assert.match(tool.description, /setup before asking for authorized manual login/iu);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));

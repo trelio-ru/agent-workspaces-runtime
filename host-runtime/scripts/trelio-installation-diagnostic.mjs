@@ -242,7 +242,7 @@ const buildClientInspection = (clientKind, intent, requiredActions, codexMcpRunt
         nativeAdapter: { state: "not_checked", qualifiedVersion: DEEPSEEK_HARNESS_QUALIFIED_VERSION,
           supportedVersionRange: DEEPSEEK_HARNESS_VERSION_RANGE,
           checks: ["native_bundle_loaded", "current_request_provider_model", "safe_protected_read"],
-          instructions: "Проверь native bundle в фактическом профиле Harness и текущие tools. OAuth выполняется trelio_connect, reauthorize=true только для замены отозванного/недостаточного grant. Не устанавливай Codex/Claude hooks. Успех CLI не доказывает protected read или сохранение. MCP Apps и browser-fill не поддержаны." },
+          instructions: "Проверь native bundle в фактическом профиле Harness и текущие tools. OAuth выполняется trelio_connect, reauthorize=true только для замены отозванного/недостаточного grant. Не устанавливай Codex/Claude hooks. Успех CLI не доказывает protected read или сохранение. MCP Apps не поддержаны. Для защищённого ввода используй браузер Fippo." },
       } : clientKind === "multitool" ? {
         mcpInventory: {
           surface: "Мультитул · local MCP",

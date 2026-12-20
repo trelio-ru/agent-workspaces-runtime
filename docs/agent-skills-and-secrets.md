@@ -670,7 +670,14 @@ ordered `steps` с HTTPS origin/hash полного URL и `fieldKey -> CSS sele
 перехода между native steps он обязателен. Activation/field/submit selectors и
 path/query не сохраняются в audit.
 
-Model-visible MCP не принимает выбор `browser`. Агент может изучить пустую форму
+Для [браузера Fippo](visual-browser.md#secret-target) один шаг с `fippoTarget`
+привязан к текущей странице. Хост передаёт владельца через закрытый stdin.
+На чтении контекста и выдаче одноразового разрешения сверяется
+`x-trelio-agent-secret-observed-frame-sha256`. Адрес хранения профиля определяется
+по основному origin даже при отдельном E2EE data plane. При отказе перехода
+в другой браузер нет.
+
+Для плана с URL MCP не принимает выбор `browser`. Агент может изучить пустую форму
 через разрешённый browser tool только для exact URL/selectors, но эта обычная
 вкладка не считается подготовленной для секрета. Trusted runtime сам выбирает
 transport: value-free проверяет уже открытую exact embedded-вкладку либо сам

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, generateKeyPairSync, sign, webcrypto } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign, webcrypto } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   chmod,
@@ -8244,7 +8244,10 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
   const userId = "12121212-1212-4212-8212-121212121212";
   const secretId = "77777777-7777-4777-8777-777777777772";
   const grantId = "66666666-6666-4666-8666-666666666662";
+  const owner = { kind: "stdio", id: randomUUID() };
+  const observation = { sessionId: randomUUID(), frameId: randomUUID(), observedFrameSha256: "d".repeat(64) };
   const browserGrants = [
+    { id: "66666666-6666-4666-8666-666666666666", selector: "#password", outcome: "succeeded", observed: true },
     { id: "66666666-6666-4666-8666-666666666663", selector: "#password", outcome: "succeeded" },
     { id: "66666666-6666-4666-8666-666666666664", selector: "#missing", outcome: "failed" },
     { id: "66666666-6666-4666-8666-666666666665", selector: "#throws", outcome: "failed" },
@@ -8300,6 +8303,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
     browserSteps: [{
       targetOrigin: new URL(targetUrl).origin,
       targetUrlSha256: createHash("sha256").update(targetUrl).digest("hex"),
+      ...(grant.observed && { observedFrameSha256: observation.observedFrameSha256 }),
       fields: [{ fieldKey: "username", selector: "#username" }, { fieldKey: "password", selector: grant.selector }],
     }],
   });
@@ -8399,6 +8403,8 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
       ));
       if (request.method === "GET" && contextGrant) {
         assert.equal(consumedGrantIds.has(contextGrant.id), false, "native selection precedes consume");
+        assert.equal(request.headers["x-trelio-agent-secret-observed-frame-sha256"],
+          contextGrant?.observed ? observation.observedFrameSha256 : undefined);
         contextGrantIds.add(contextGrant.id);
         response.end(JSON.stringify(browserBinding(contextGrant)));
         return;
@@ -8415,6 +8421,8 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
           JSON.parse((await readRequestBody(request)).toString("utf8")),
           { runId },
         );
+        assert.equal(request.headers["x-trelio-agent-secret-observed-frame-sha256"],
+          browserGrant?.observed ? observation.observedFrameSha256 : undefined);
         const consumedGrantId = browserGrant?.id ?? grantId;
         assert.equal(consumedGrantIds.has(consumedGrantId), false, "checkout must remain one-use");
         consumedGrantIds.add(consumedGrantId);
@@ -8535,6 +8543,19 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
         };
       }
     `;
+    // Only the browser boundary is synthetic. Exercise the actual CLI stdin,
+    // control origin selection, observed header on both requests and E2EE.
+    const visualModuleUrl = pathToFileURL(path.join(path.dirname(bridgePath), "trelio-visual-session.mjs")).href;
+    const visualFixtureSource = `
+      import assert from "node:assert/strict";
+      import { prepareSecretBrowserFill } from ${JSON.stringify(browserModuleUrl)};
+      export async function prepareStandaloneVisualSecret(input) {
+        assert.equal(input.origin, ${JSON.stringify(origin)});
+        assert.deepEqual(input.owner, ${JSON.stringify(owner)});
+        assert.deepEqual(input.observation, ${JSON.stringify(observation)});
+        return { ...await prepareSecretBrowserFill(input.context), surface: "managed" };
+      }
+    `;
     await writeFile(preloadPath, `
       import { registerHooks } from "node:module";
       const destinations = new Map(${JSON.stringify([
@@ -8549,6 +8570,8 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
         return originalFetch(new URL(requested.pathname + requested.search, destination), options);
       };
       registerHooks({ load(url, context, nextLoad) {
+        if (url === ${JSON.stringify(visualModuleUrl)})
+          return { format: "module", source: ${JSON.stringify(visualFixtureSource)}, shortCircuit: true };
         return url === ${JSON.stringify(browserModuleUrl)}
           ? { format: "module", source: ${JSON.stringify(browserFixtureSource)}, shortCircuit: true }
           : nextLoad(url, context);
@@ -8666,15 +8689,18 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
       const fill = execFileAsync(process.execPath, [
         ...nodeArguments,
         bridgePath,
-        "secret", "browser-fill", "--grant", grant.id, "--target", targetUrl,
+        "secret", "browser-fill", "--grant", grant.id,
+        ...(grant.observed ? ["--standalone-observation-input"] : ["--target", targetUrl]),
       ], {
         cwd: workspaceDirectory,
         encoding: "utf8",
         timeout: 10_000,
         env: childEnvironment,
       });
+      if (grant.observed) fill.child.stdin.end(JSON.stringify({ owner, observation }));
       if (grant.outcome === "succeeded") {
         const result = await fill;
+        if (grant.observed) assert.match(result.stdout, /browser=managed/u);
         assert.match(result.stdout, /Секрет автоматически вставлен/u);
         assert.equal(result.stderr, "");
         assert.doesNotMatch(result.stdout, /synthetic-roundtrip-login|synthetic-roundtrip-password/u);
@@ -8687,10 +8713,10 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
         });
       }
     }
-    assert.equal(consumeCount, 4);
-    assert.equal(contextGrantIds.size, 3);
-    assert.equal(outcomes.length, 3);
-    assert.deepEqual([...outcomeAttempts.values()].map(attempts => attempts.length).sort(), [1, 1, 3]);
+    assert.equal(consumeCount, 5);
+    assert.equal(contextGrantIds.size, 4);
+    assert.equal(outcomes.length, 4);
+    assert.deepEqual([...outcomeAttempts.values()].map(attempts => attempts.length).sort(), [1, 1, 3, 3]);
     assert.ok(encryptionRequestPlanes.length >= 10, "each operation must still open its company scope");
     assert.ifError(serverError);
   } finally {

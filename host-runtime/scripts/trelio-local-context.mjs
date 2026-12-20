@@ -11687,15 +11687,27 @@ export const buildTrelioWorkspaceActionInvocation = (rawInput, { managedBrowserF
       }),
     ];
   } else if (operation === "secret_browser_fill") {
-    assertWorkspaceActionKeys(parameters, new Set(managedBrowserFill ? ["grantId"] : ["grantId", "targetUrl", "browser"]));
-    // Only a native-only action can omit the raw address. The bridge still
-    // checks the live grant's private-target marker before any browser scan.
-    const omitTarget = managedBrowserFill || parameters.targetUrl === undefined && parameters.browser === "embedded";
+    const observed = !managedBrowserFill && parameters.observation !== undefined;
+    assertWorkspaceActionKeys(parameters, new Set(managedBrowserFill ? ["grantId"]
+      : observed ? ["grantId", "observation"] : ["grantId", "targetUrl", "browser"]));
+    // The browser owner is transport metadata, never an action argument.
+    // An observed target is exclusive with any raw address or transport.
+    if (observed) {
+      const locator = normalizeWorkspaceActionParameters(parameters.observation);
+      assertWorkspaceActionKeys(locator, new Set(["sessionId", "frameId", "profileId", "observedFrameSha256"]));
+      normalizeWorkspaceActionUuid(locator.sessionId, "observation.sessionId");
+      normalizeWorkspaceActionUuid(locator.frameId, "observation.frameId");
+      if (locator.profileId !== undefined) normalizeWorkspaceActionUuid(locator.profileId, "observation.profileId");
+      if (typeof locator.observedFrameSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(locator.observedFrameSha256))
+        throw new TrelioLocalContextError("TRELIO_WORKSPACE_ACTION_INVALID_INPUT", "Invalid browser observation digest.");
+    }
+    const omitTarget = managedBrowserFill || observed || parameters.targetUrl === undefined && parameters.browser === "embedded";
     argumentsList = [
       "secret",
       "browser-fill",
       "--grant",
       normalizeWorkspaceActionUuid(parameters.grantId, "parameters.grantId"),
+      ...(observed ? ["--standalone-observation-input"] : []),
       ...(omitTarget ? [] : ["--target", normalizeWorkspaceActionHttpsUrl(parameters.targetUrl, "parameters.targetUrl")]),
     ];
     if (parameters.browser !== undefined) {
@@ -12284,10 +12296,14 @@ export const executeTrelioWorkspaceActionOperation = async (
     selectOpenRecovery,
     codexThreadId = null,
     multiToolSkillOwner = null,
+    standaloneBrowserOwner = null,
     managedBrowserFill = false,
   } = {},
 ) => {
   const invocation = buildTrelioWorkspaceActionInvocation(rawInput, { managedBrowserFill });
+  const observation = invocation.operation === "secret_browser_fill" && invocation.parameters.observation;
+  if (observation && !standaloneBrowserOwner)
+    throw new TrelioLocalContextError("TRELIO_BROWSER_SESSION_REQUIRED", "Use the original Fippo browser connection.");
   if (invocation.operation === TRELIO_FOLDER_ONBOARDING_OPERATION) {
     return folderOnboardingApply(invocation.parameters);
   }
@@ -12332,7 +12348,9 @@ export const executeTrelioWorkspaceActionOperation = async (
     const bridgeArguments = openInput
       ? [...invocation.argumentsList, "--codex-navigation-input"]
       : invocation.argumentsList;
-    const input = invocation.browserText ?? invocation.encodedSkillInput ?? (invocation.parameters.nativeInput
+    // Keep the native owner private on the existing bridge input pipe.
+    const input = observation ? JSON.stringify({ owner: standaloneBrowserOwner, observation })
+      : invocation.browserText ?? invocation.encodedSkillInput ?? (invocation.parameters.nativeInput
       ? JSON.stringify(invocation.parameters.nativeInput) : openInput);
     const result = await runBridge(origin, bridgeArguments, {
       ...(workingDirectory ? { cwd: workingDirectory } : {}),

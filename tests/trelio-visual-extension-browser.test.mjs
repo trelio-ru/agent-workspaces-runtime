@@ -12,7 +12,9 @@ import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import { ExtensionVisualBrowser, visualLifecycleFailureEvidence, visualExtensionBootstrapPage, createVisualStartupFixtureTrace } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
-import { createVisualControlServer } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { createVisualControlServer, prepareStandaloneVisualSecret, runStandaloneVisualBrowser } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { visualNamedProfileStorageScope, visualStandaloneStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
+import { writePrivateJsonFile } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { normalizeAssistantPrivateBrowserArguments } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
@@ -361,10 +363,13 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
       const server = https.createServer({ key, cert }, (request, response) => {
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
-        if (request.url === '/known-account' && request.method === 'GET') {
+        if (['/known-account', '/one-password'].includes(request.url) && request.method === 'GET') {
           // Model a same-document form update on protected input. Its own
           // mirrored value and title must stay private while the button moves.
-          response.end(passwordForm.replace(`<p>${value}</p>`, '<p id="echo"></p>') + `<script>
+          // One generic password selector requires exactly one candidate.
+          // Keep the duplicate on the accessible-name test route.
+          const form = request.url === '/one-password' ? passwordForm.replace('type="password" name="hidden-copy"', 'type="hidden" name="hidden-copy"') : passwordForm;
+          response.end(form.replace(`<p>${value}</p>`, '<p id="echo"></p>') + `<script>
             document.querySelector('[name=password]').addEventListener('input', event => {
               document.querySelector('#echo').textContent = event.currentTarget.value;
               document.title = event.currentTarget.value;
@@ -442,7 +447,7 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text',
         lease: { deadlineAt: Date.now() + 100_000 } });
       browser.enableAssistantBrowserSecrets();
-      const token = randomUUID();
+      const token = createHash('sha256').update(randomUUID()).digest('hex');
       const control = createVisualControlServer({ token, dispatch: (...args) => browser.call(...args),
         secretDispatch: message => browser.secretBrowserCall(message) });
       controlListener = ownFixtureHttpServer(control, t.signal); await controlListener.listen();
@@ -644,6 +649,51 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
         assert.equal(verified.image.mimeType, 'image/png');
         assert.equal((await browser.call('click', click)).reason, 'stale_frame');
         assert.deepEqual(received, [true, true, true], 'direct password flow adds exactly one submit');
+
+        // Exercise both first-party profiles through the public browser read
+        // and the private bridge path. All values belong to this TLS fixture.
+        for (const mode of ['normal', 'protected']) {
+          await browser.close();
+          browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text', standaloneBrowser: true,
+            standaloneMode: mode, semanticControls: true, lease: { deadlineAt: Date.now() + 45_000 } });
+          browser.enableAssistantBrowserSecrets();
+          const owner = { kind: mode === 'normal' ? 'stdio' : 'codex', id: randomUUID() };
+          const profileId = mode === 'normal' ? randomUUID() : undefined;
+          const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
+          const scope = profileId ? visualNamedProfileStorageScope({ origin, profileId }) : ownerScope;
+          const bindingHash = createHash('sha256').update(JSON.stringify(profileId
+            ? ['standalone-named-browser/v1', scope, ownerScope] : ['standalone-browser/v1', scope])).digest('hex');
+          const active = path.join(directory, 'visual-browser', scope, 'active');
+          await fs.mkdir(active, { recursive: true, mode: 0o700 });
+          await writePrivateJsonFile(path.join(active, 'owner.json'), { schemaVersion: 1, token, pid: process.pid, scope,
+            bindingHash, standaloneBrowser: true, deadlineAt: Date.now() + 45_000, port: control.address().port });
+          const page = await browser.call('navigate', { url: origin + '/one-password' });
+          assert.equal(page.credentialContentOmitted, true, page.reason);
+          const args = { sessionId: page.sessionId, frameId: page.frameId, url: origin };
+          const lookup = async args => JSON.parse((await runStandaloneVisualBrowser({ origin, owner, directory,
+            input: { operation: 'secret-target', profileId, args } })).content[0].text);
+          assert.equal((await lookup({ ...args, url: siteOrigin })).reason, 'target_origin_changed');
+          const result = await lookup(args);
+          assert.equal(result.state, 'ready', result.reason);
+          assert.doesNotMatch(JSON.stringify(result), /known-account|fixture-password/u);
+          const { targetOrigin, targetUrlSha256, ...observation } = result.fippoTarget;
+          const step = { targetOrigin, targetUrlSha256, observedFrameSha256: observation.observedFrameSha256,
+            fields: [{ fieldKey: 'password', selector: 'input[type="password"]' }] };
+          const context = { ...passwordContext, targetOrigin, targetUrlSha256, browserSteps: [step] };
+          const settings = { origin, owner, observation, context, directory };
+          await assert.rejects(prepareStandaloneVisualSecret({ ...settings, owner: { ...owner, id: randomUUID() } }),
+            { reasonCode: 'browser_unavailable' });
+          assert.equal((await request(planFor(knownAccount)).then(r => r.json())).state, 'refused');
+          const session = await prepareStandaloneVisualSecret(settings);
+          assert.deepEqual(await session.fill({ secretValues: { password: passwordValue } }), { outcome: 'succeeded' });
+          await assert.rejects(session.fill({ secretValues: { password: passwordValue } }));
+          await session.close();
+          const masked = await browser.call('screenshot');
+          assert.equal(masked.credentialContentOmitted, true);
+          assert.equal(masked.image, undefined);
+          assert.doesNotMatch(JSON.stringify(masked), /fixture-password/u);
+          if (mode === 'normal') assert.doesNotMatch(JSON.stringify(await browser.call('read-dom', {})), /fixture-password/u);
+        }
       }
     } finally {
       await controlListener?.stop(); await redirectListener?.stop(); await listener?.stop(); await browser?.close().catch(() => browser.abort());

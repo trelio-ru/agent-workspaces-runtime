@@ -21761,6 +21761,7 @@ const privateBrowserTargetHeaders = { "x-trelio-agent-secret-private-browser-tar
 
 const prepareSecretBrowserFillAction = async (options, positional, onPreflightPhase, {
   metadata,
+  origin,
   workspaceOrigin,
   token,
   companyEncryption,
@@ -21779,12 +21780,28 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
 
   const profile=currentWorkspaceExecutionProfile();
   if(profile && typeof profile.resolveSecretBrowserStorage!=='function')denyWorkspaceExecutionProfile();
-  const browserStorage=profile ? await profile.resolveSecretBrowserStorage({configDirectory:CONFIG_DIRECTORY,grantId,runId:metadata.runId})
+  // A standalone fill is bound to the initiating local connection and a
+  // fresh Fippo browser observation. No native window search is permitted.
+  const standalone = !profile && options["standalone-observation-input"] === true
+    ? await readSkillInput(process.stdin) : null;
+  const browserStorage = standalone ? {
+    observed: true,
+    prepareManaged: async ({ context }) => {
+      const { prepareStandaloneVisualSecret } = await import("./trelio-visual-session.mjs");
+      // The encrypted data plane can have a separate request origin.
+      // Browser storage always belongs to the local MCP control origin.
+      return prepareStandaloneVisualSecret({ origin, owner: standalone.owner,
+        observation: standalone.observation, context });
+    },
+  } : profile ? await profile.resolveSecretBrowserStorage({configDirectory:CONFIG_DIRECTORY,grantId,runId:metadata.runId})
     : {directory:path.join(SECRET_BROWSER_DIRECTORY,'native'),profileDirectory:SECRET_BROWSER_PROFILE_DIRECTORY};
   const browserMode = normalizeSecretBrowserMode(options.browser);
-  // The owned managed browser has a separate signed frame binding. Ordinary
-  // bridge calls without a URL are accepted solely for native private targets.
-  const privateTarget = !profile && browserMode === "embedded" && targetUrl === undefined;
+  const privateTarget = !profile && !standalone && browserMode === "embedded" && targetUrl === undefined;
+  // Both the value-free context and the one-use claim must match the
+  // observed grant. An older URL-only client cannot consume this plan.
+  const browserHeaders = standalone
+    ? { "x-trelio-agent-secret-observed-frame-sha256": standalone.observation.observedFrameSha256 }
+    : privateTarget ? privateBrowserTargetHeaders : undefined;
   if (browserStorage.observed ? targetUrl !== undefined || options.browser !== undefined : !privateTarget && targetUrl === undefined) {
     throw new Error("Browser-fill target does not match the protected browser profile.");
   }
@@ -21797,7 +21814,7 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
     try {
       const contextResponse = await withBrowserFailureStage("context", () => request(workspaceOrigin, token,
         `/api/agent-secrets/checkout-grants/${grantId}/browser-fill-context?runId=${metadata.runId}`,
-        privateTarget ? { headers: privateBrowserTargetHeaders } : undefined));
+        browserHeaders ? { headers: browserHeaders } : undefined));
       browserContext = await withBrowserFailureStage("context", () => contextResponse.json());
       if (browserContext.grantId !== grantId || browserContext.runId !== metadata.runId) {
         throw rememberDiagnosticDetail(new SecretBrowserFillError("Browser context принадлежит другому grant или Run."),
@@ -21822,13 +21839,13 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
   // The native grant context attests an own personal card independently of
   // Workspace encryption. Company cards keep the fail-closed E2EE decoder.
   const ownKeyringCard = profile?.kind === 'digital_assistant' && browserContext.holder === 'assistant';
-  return { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId: metadata.runId, ownKeyringCard, privateTarget };
+  return { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId: metadata.runId, ownKeyringCard, browserHeaders };
 };
 
 const executeSecretBrowserFill = async (options, positional) => {
   // The inner deadline is exclusively value-free. Await its successful
   // completion before there is any path to atomically spend the grant.
-  const { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId, ownKeyringCard, privateTarget } =
+  const { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId, ownKeyringCard, browserHeaders } =
     await withSecretBrowserPreflight((onPreflightPhase) => withRun((context) =>
       prepareSecretBrowserFillAction(options, positional, onPreflightPhase, context)));
   try {
@@ -21836,7 +21853,7 @@ const executeSecretBrowserFill = async (options, positional) => {
     // URL не доверяется: helper повторно сравнит его с закреплённым origin.
     const response = await withBrowserFailureStage("consume", () => request(workspaceOrigin, token, `/api/agent-secrets/checkout-grants/${grantId}/consume`, {
       method: "POST",
-      headers: { "content-type": "application/json", ...(privateTarget ? privateBrowserTargetHeaders : {}) },
+      headers: { "content-type": "application/json", ...browserHeaders },
       body: JSON.stringify({ runId }),
     }));
     const payload = await withBrowserFailureStage("consume", () => response.json());
@@ -23100,7 +23117,7 @@ export const buildKimiWorkBundle = ({ pluginRoot, nodePath = process.execPath })
         displayName: "Fippo Agent Workspaces", iconUrl: "https://fippo.to/favicon-v2.png",
       },
       mcpServers: { fippo: server("remote"), "fippo-remote-skills": server("local") },
-      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${brandedInstall() ? "get_agent_instructions for the exact scope and the pinned instructions on Run open" : path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps and secret browser-fill are unavailable. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
+      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${brandedInstall() ? "get_agent_instructions for the exact scope and the pinned instructions on Run open" : path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps are unavailable. For protected secret entry use the Fippo browser. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
     "bootstrap.mjs": `// Generated bootstrap; the official loader owns update, verification and startup.\nimport { runHostRuntimeLoader } from ${JSON.stringify(loader)};\nconst profile = process.argv[2];\nif (process.argv.length !== 3 || !['remote','local'].includes(profile)) throw new Error('TRELIO_KIMI_PROFILE_INVALID');\nif (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');\nprocess.env.TRELIO_WORKSPACE_CLIENT_PROFILE = 'kimi-work';\nprocess.env.FIPPO_MCP_NAMES = '1';\nprocess.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--kimi-work',profile] });\n`,
   };
 };

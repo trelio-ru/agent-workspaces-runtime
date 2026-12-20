@@ -4990,11 +4990,11 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Fippo browser",
-  description: "Reuse profileId. Create/launch normal, protected on request or site access failure. For authorized manual sign-in, call setup before asking for input. Recover or continue independent work.",
+  description: "Reuse profileId. Protected on request or access failure. Run setup before asking for authorized manual login. Continue other work.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
-      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "read-dom", "click", "select-option", "follow-link", "scroll",
+      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "read-dom", "secret-target", "click", "select-option", "follow-link", "scroll",
         "type-text", "key", "download-attachment", "download-audio", "upload-files", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
       profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
       // The standalone dispatcher validates the fields and bounds for each
@@ -5003,6 +5003,7 @@ const TRELIO_BROWSER_TOOL = {
         type: "object", additionalProperties: false,
         properties: {
           name: { type: "string" }, url: { type: "string" }, frameId: { type: "string" },
+          sessionId: { type: "string" },
           mode: { type: "string", enum: ["normal", "protected"] }, selector: { type: "string" },
           x: { type: "integer" }, y: { type: "integer" },
           deltaY: { type: "integer" }, deltaX: { type: "integer" },
@@ -6829,6 +6830,7 @@ const handleToolCallWithoutSkillHints = async (
     workspaceActionOperation = handleTrelioWorkspaceActionOperation,
     onTransferProgress,
     multiToolSkillOwner = null,
+    standaloneBrowserOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
     confirmDesktopBrowserOperation = confirmDesktopBrowser,
@@ -7182,7 +7184,8 @@ const handleToolCallWithoutSkillHints = async (
     return buildWorkspaceActionResult(await workspaceActionOperation(
       origin,
       rawArguments,
-      { signal, onProgress: onTransferProgress, ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}) },
+      { signal, onProgress: onTransferProgress, ...(standaloneBrowserOwner && { standaloneBrowserOwner }),
+        ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}) },
     ));
   }
   if (name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME) {
@@ -8125,6 +8128,9 @@ export const handleLocalMcpMessage = async (
     codexMcpUnified = false,
     codexMcpAppCompatibility = false,
     browserConnectionId = null,
+    // A native host can multiplex several agents on one transfer connection.
+    // Keep transfer cancellation scoped to that connection while isolating tabs.
+    browserSessionOwnerId = browserConnectionId,
     localTransferOwner = null,
     ownedTransferProgress,
     runBrowser,
@@ -8288,13 +8294,13 @@ export const handleLocalMcpMessage = async (
       const execute = async (callSignal, onTransferProgress) => {
         try {
           const name = String(message.params?.name || "");
+          // Resolve the very same owner for the browser read and the bridge
+          // action. Neither the model nor the remote grant selects a chat.
+          const standaloneBrowserOwner = nativeCodex || codexMcpRuntime
+            ? nativeThreadId && { kind: "codex", id: nativeThreadId }
+            : browserSessionOwnerId && { kind: "stdio", id: browserSessionOwnerId };
           if (name === TRELIO_BROWSER_TOOL.name) {
-            // A shared Codex process must use per-call native metadata. Other
-            // stdio clients use a host-owned connection ID. Never fall back from
-            // missing Codex metadata to a profile shared by unrelated chats.
-            const owner = nativeCodex || codexMcpRuntime
-              ? nativeThreadId && { kind: "codex", id: nativeThreadId }
-              : browserConnectionId && { kind: "stdio", id: browserConnectionId };
+            const owner = standaloneBrowserOwner;
             if (!owner || currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw new RemoteMcpHostError("TRELIO_BROWSER_SESSION_REQUIRED",
               "The client did not establish a local browser session. Reconnect the local Fippo MCP server.");
             const { runStandaloneVisualBrowser } = await import("./trelio-visual-session.mjs");
@@ -8320,6 +8326,8 @@ export const handleLocalMcpMessage = async (
             { signal: callSignal, proposalProviderSelectionRecorder, proposalCapabilityConfigDirectory, clientCapabilities, textCompatibility, codexMcpRuntime,
               codexMcpUnified, requestClient, codexLegacyMcpMigration, confirmHarnessBrowser, onTransferProgress, ...(codexThreadId ? { codexThreadId } : {}),
               prepareCodexBrowserSession,
+              ...(name === TRELIO_WORKSPACE_ACTION_TOOL.name && args?.operation === "secret_browser_fill"
+                && args?.parameters?.observation && { standaloneBrowserOwner }),
               ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
               ...(nativeCodex && (name === "open_codex_connection_wizard" || name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)
                 ? { codexFolderSetupClient: true } : {}) });
@@ -9155,10 +9163,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       : isKimi
         ? { id: TRELIO_NATIVE_OAUTH_CLIENT_IDS["kimi-work"], name: "Fippo – Kimi Work", authRequired: "TRELIO_KIMI_AUTH_REQUIRED" }
         : null);
-    // MultiTool's onboarding verifies task reads and Workspace lifecycle.
-    // Consent for these capabilities never requests unrelated domain writes.
+    // Keep the existing MultiTool vault identity so earlier grants remain
+    // usable for Workspaces. Only a browser consent can extend their scopes.
     const multiToolScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
-    let scopes, activeRoute, session, initializing, sequence = 0;
+    let scopes, multiToolSecretScopes, activeRoute, session, initializing, sequence = 0;
     const nativeVault = (isLegacy) => vault ?? createRemoteMcpOAuthVault({ nativeClient,
       namespace: `native-trelio-${nativeClient}-v1${isLegacy ? "" : "-fippo"}`, credentialFile:
         path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient,
@@ -9181,6 +9189,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       }
       if (isMultiTool && !multiToolScopes.every(scope => supported.includes(scope))) {
         throw fail("TRELIO_MULTITOOL_SCOPES_UNAVAILABLE", "Fippo не предоставил разрешения для папки.");
+      }
+      if (isMultiTool) {
+        // Request only the additional permissions for locating a Secret and
+        // preparing its protected grant. Do not request Secret management.
+        multiToolSecretScopes = ["mcp:secrets:read", "mcp:secrets:checkout"].filter(scope => supported.includes(scope));
       }
       return scopes = isMultiTool ? multiToolScopes : [...new Set(supported)].sort();
     };
@@ -9215,7 +9228,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     };
     const config = (issuer = ORIGIN) => ({ schemaVersion: 3, endpoint: activeRoute.resource, protocolVersion: PROTOCOL,
       headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: {
-        type: "oauth2_pkce", scopes: scopes ?? [],
+        type: "oauth2_pkce", scopes: isMultiTool ? [...multiToolScopes, ...multiToolSecretScopes] : scopes ?? [],
         ...(activeRoute.resource === FIPPO_MCP_RESOURCE ? { clientIssuer: issuer } : {}),
       } });
     const credential = async (signal, onStage) => {
@@ -9523,6 +9536,14 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       throw fail("TRELIO_HARNESS_API_INCOMPATIBLE", "Harness не предоставил совместимый native API плагина Fippo.");
     }
     const transferConnectionId = crypto.randomUUID();
+    // Harness multiplexes several agents through one native plugin. Give
+    // each live session its own browser without changing transfer ownership.
+    const browserOwners = new WeakMap();
+    const browserOwner = execution => {
+      const session = execution.agent.session;
+      if (!browserOwners.has(session)) browserOwners.set(session, crypto.randomUUID());
+      return browserOwners.get(session);
+    };
     let disposed = false;
     let disposers = [];
     const continuations = createHarnessContinuations();
@@ -9556,14 +9577,6 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         try {
           if (disposed) throw fail("TRELIO_HARNESS_DISPOSED", "Плагин Fippo остановлен.");
           let input = cleanInput(raw);
-          // Browser fill requires a trusted client browser delivery surface. This
-          // native transport has none and must not issue a grant.
-          if (tool.name === "prepare_agent_secret_browser_fill"
-            || input.parameters?.nativeTool === "prepare_agent_secret_browser_fill"
-            || ["secret_browser_prepare", "secret_browser_fill"].includes(input.operation)
-            || ["secret_browser_prepare", "secret_browser_fill"].includes(input.parameters?.operation)) {
-            throw fail("TRELIO_HARNESS_UNSUPPORTED_OPERATION", "Browser-fill не поддержан native адаптером Harness.");
-          }
           if (server === "trelio_remote_skills" && tool.name === "continue_trelio_local_action") {
             input = continuations.recover(execution.agent, input);
             validateLocalContinuationArguments(input);
@@ -9588,7 +9601,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     });
     const refresh = signal => withPrivateProcessSession(async () => {
       const remote = await connection.listTools(signal);
-      const local = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: ORIGIN, signal });
+      const local = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: ORIGIN, signal, browserConnectionId: transferConnectionId });
       if (!Array.isArray(local?.result?.tools)) throw fail("TRELIO_HARNESS_CATALOG_INVALID", "Локальный каталог Fippo недоступен.");
       if (disposed) return;
       const definitions = [
@@ -9601,8 +9614,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
             && ["transfer_status", "transfer_cancel"].includes(input.operation);
           const reply = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/call",
             params: { name: tool.name, arguments: input } }, { origin: ORIGIN, signal: callSignal,
-            ...(tracksTransfer && { browserConnectionId: transferConnectionId,
-              localTransferOwner: observeHarnessRuntime(execution).sessionId }),
+            browserConnectionId: transferConnectionId,
+            ...((tool.name === TRELIO_BROWSER_TOOL.name || input.operation === "secret_browser_fill")
+              && { browserSessionOwnerId: browserOwner(execution) }),
+            ...(tracksTransfer && { localTransferOwner: observeHarnessRuntime(execution).sessionId }),
             confirmHarnessBrowser,
             textCompatibility: tool.name === "continue_trelio_local_action" && input.parameters?.nativeTool === "get_agent_skill" });
           if (!reply?.result) throw fail("TRELIO_HARNESS_LOCAL_FAILED", "Локальный компонент Fippo отклонил вызов.");
@@ -9796,8 +9811,7 @@ export const createKimiMcpHandler = ({
   const isArgumentObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
   const invalidInput = () => Object.assign(new Error(), { code: errorPrefix + "_INPUT_INVALID" });
   const unavailable = () => Object.assign(new Error(), { code: errorPrefix + "_TOOL_UNAVAILABLE" });
-  const denied = tool => tool?.name === "prepare_agent_secret_browser_fill"
-    || stableNames.has(tool?.name)
+  const denied = tool => stableNames.has(tool?.name)
     || (tool?._meta?.ui?.visibility?.length > 0 && tool._meta.ui.visibility.every(value => value === "app"));
   const publicTool = tool => {
     const result = structuredClone(tool);
@@ -9858,10 +9872,10 @@ export const createKimiMcpHandler = ({
     return textResult(multiTool || textDesktopProfile ? JSON.stringify(value) : "Use an exact result name with trelio_find_tools to read its schema.", value);
   };
   const instructions = multiTool
-    ? "This is the MultiTool OAuth channel for Fippo. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. For missing tools use trelio_find_tools and trelio_call_tool. MCP Apps and browser-fill are unavailable. "
+    ? "This is the MultiTool OAuth channel for Fippo. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. For missing tools use trelio_find_tools and trelio_call_tool. MCP Apps are unavailable. Use the Fippo browser for protected secret entry. "
     : textDesktopProfile
-    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. MCP Apps and secret browser-fill are unavailable. `
-    : "This is the Kimi Work OAuth channel. Use clientKind=kimi-work for local diagnostics and folder onboarding. Company client policy applies without model/effort verification or hooks. Never author runtimeSessionProof. OAUTH_CLIENT_DENIED needs an administrator decision. Call trelio_connect before using Fippo when disconnected. After connecting, continue the original request in the same chat. For missing remote tools use trelio_find_tools and trelio_call_tool. MCP Apps and secret browser-fill are unavailable; ordinary exact text decisions use their native guarded tools. " + KIMI_LOCAL_INSTRUCTIONS;
+    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. Use the Fippo browser for protected secret entry. MCP Apps are unavailable. `
+    : "This is the Kimi Work OAuth channel. Use clientKind=kimi-work for local diagnostics and folder onboarding. Company client policy applies without model/effort verification or hooks. Never author runtimeSessionProof. OAUTH_CLIENT_DENIED needs an administrator decision. Call trelio_connect before using Fippo when disconnected. After connecting, continue the original request in the same chat. For missing remote tools use trelio_find_tools and trelio_call_tool. Use the Fippo browser for protected secret entry. MCP Apps are unavailable; ordinary exact text decisions use their native guarded tools. " + KIMI_LOCAL_INSTRUCTIONS;
   const handler = async (message, { signal, notifyClient } = {}) => {
     if (message?.jsonrpc !== "2.0" || message.id === undefined || message.id === null) return null;
     const reply = result => ({ jsonrpc: "2.0", id: message.id, result });
@@ -9970,18 +9984,8 @@ export const createKimiLocalMcpHandler = ({
 } = {}) => async (message, options) => {
   const textDesktopProfile = getTextDesktopProfile(nativeClient);
   const clientLabel = textDesktopProfile?.label ?? "Kimi Work";
-  const unsupportedCode = `${textDesktopProfile?.errorPrefix ?? "TRELIO_KIMI"}_UNSUPPORTED_OPERATION`;
   if (!message || message.jsonrpc !== "2.0") return null;
   const input = message.params?.arguments;
-  // The shared dispatcher must not accidentally grant a browser fill through
-  // a nested native action after the remote catalogue hid the direct tool.
-  // Kimi has no trusted browser delivery surface or MCP App action channel.
-  if (message.method === "tools/call" && (message.params?.name === "prepare_agent_secret_browser_fill"
-    || input?.parameters?.nativeTool === "prepare_agent_secret_browser_fill"
-    || [input?.operation, input?.parameters?.operation].some(value => ["secret_browser_prepare", "secret_browser_fill"].includes(value)))) {
-    return { jsonrpc: "2.0", id: message.id, result: { isError: true,
-      content: [{ type: "text", text: unsupportedCode + ": browser-fill недоступен в " + clientLabel + "." }] } };
-  }
   if (message.method === "resources/list") return { jsonrpc: "2.0", id: message.id, result: { resources: [] } };
   if (message.method === "resources/read") return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "MCP Apps are unavailable in " + clientLabel } };
   const sanitized = structuredClone(message);
@@ -10198,7 +10202,7 @@ export const createMultiToolConnection = ({
 } = {}) => {
   const transferConnectionId = crypto.randomUUID();
   const transferScope = JSON.stringify([origin, transferConnectionId, transferConnectionId]);
-  const localTools = [workspaceTool, TRELIO_LOCAL_ACTION_TOOL,
+  const localTools = [workspaceTool, TRELIO_LOCAL_ACTION_TOOL, TRELIO_BROWSER_TOOL,
     LOCAL_TOOLS.find(tool => tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)];
   const localNames = new Set(localTools.map(tool => tool.name));
   const operationTools = Object.values(multiToolRoutes).map(({ name, fields, description }) => ({
@@ -10209,7 +10213,7 @@ export const createMultiToolConnection = ({
 
   const execute = async (name, args, signal, multiToolSkillOwner = null, ownedTransferProgress) => {
     const response = await local({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name, arguments: args } }, { origin, signal, multiToolSkillOwner, ownedTransferProgress,
+      params: { name, arguments: args } }, { origin, signal, browserConnectionId: transferConnectionId, multiToolSkillOwner, ownedTransferProgress,
       textCompatibility: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.parameters?.nativeTool === "get_agent_skill" });
     if (!response?.result) throw multiToolUnavailable();
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });

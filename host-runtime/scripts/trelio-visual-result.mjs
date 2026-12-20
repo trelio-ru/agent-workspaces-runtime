@@ -528,6 +528,11 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
       ? ' To read the rest, use read-text with errorPage.nextOffset as offset in the same tab and session. The signed image-mode adapter can use read-error-text with that offset.'
       : errorPage.scanLimited ? ' The browser reached its document scan limit.' : ''));
   if (instruction || errorPageInstruction) metadata.instruction = [errorPageInstruction, instruction].filter(Boolean).join(' ');
+  if (standaloneOperation && (metadata.credentialContentOmitted || metadata.reason === 'protected_password_ready')) {
+    metadata.instruction = 'For authorized Agent Secret entry use secret-target in the same profile with args.sessionId and args.frameId from this result and args.url set to the intended HTTPS origin only. '
+      + (metadata.passwordFields ? 'Use passwordFields unchanged as fields. ' : 'Protected field values are omitted. ')
+      + 'Never send a secret through type-text.';
+  }
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [
     { type: 'text', text: JSON.stringify(metadata) },
     ...(image ? [{ type: 'image', mimeType: image.mimeType, data: image.data }] : []),

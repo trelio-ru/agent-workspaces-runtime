@@ -227,6 +227,29 @@ test("only the original native browser action can omit a private address from ar
   }
 });
 
+test("observed browser action keeps the native owner on the bridge input pipe and cannot change surfaces", async () => {
+  const owner = { kind: "stdio", id: actionWorkspaceId };
+  const observation = { sessionId: actionRunId, frameId: actionReleaseId, observedFrameSha256: "a".repeat(64) };
+  const input = { schemaVersion: 1, operation: "secret_browser_fill", workingDirectory: actionWorkingDirectory,
+    parameters: { grantId: actionGrantId, observation } };
+  for (const extra of [{ targetUrl: "https://example.test" }, { browser: "chrome" },
+    { observation: { ...observation, owner } }, { observation: { ...observation, observedFrameSha256: "" } }]) {
+    assert.throws(() => buildTrelioWorkspaceActionInvocation({ ...input, parameters: { ...input.parameters, ...extra } }));
+  }
+  let calls = 0;
+  const runBridge = async (_origin, argv, options) => {
+    calls++;
+    assert.deepEqual(argv, ["secret", "browser-fill", "--grant", actionGrantId, "--standalone-observation-input"]);
+    assert.deepEqual(JSON.parse(options.input), { owner, observation });
+    return { stdout: "ok", stderr: "" };
+  };
+  await assert.rejects(handleTrelioWorkspaceActionOperation("https://trelio.example", input, { runBridge }),
+    { code: "TRELIO_BROWSER_SESSION_REQUIRED" });
+  const result = await handleTrelioWorkspaceActionOperation("https://trelio.example", input, { runBridge, standaloneBrowserOwner: owner });
+  assert.equal(calls, 1);
+  assert.equal(JSON.stringify(result).includes(owner.id), false);
+});
+
 test("typed Workspace dispatcher covers every public bridge operation without shell input", () => {
   const actions = [
     ["doctor", { json: true }],

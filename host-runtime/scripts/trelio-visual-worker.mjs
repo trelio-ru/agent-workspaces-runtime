@@ -185,8 +185,11 @@ try {
     return idle.run(operation, args, () => engine.call(operation, args, signal));
   }
   startupPhase = 'control_server';
+  // Only first-party browser workers expose the private checkout channel.
+  // Skills cannot opt in via a public visual command or a page argument.
+  const secretDelivery = owner.standaloneBrowser === true || owner.assistantBrowserSecrets === true;
   server = createVisualControlServer({ token: owner.token, dispatch,
-    ...(owner.assistantBrowserSecrets === true ? { secretDispatch: message => {
+    ...(secretDelivery ? { secretDispatch: message => {
       if (!engine || startupFailed || stopping) return { state: 'refused', reasonCode: 'browser_unavailable' };
       return engine.secretBrowserCall(message);
     } } : {}),
@@ -217,7 +220,7 @@ try {
     : undefined;
   engine = new ExtensionVisualBrowser({ workerOwnsDeadline: true, dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true,
     standaloneMode: owner.standaloneMode, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, linkedItemPolicy: owner.linkedItemPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, tablePaste: owner.tablePaste === true, captureCopyLink: owner.captureCopyLink === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
-  if (owner.assistantBrowserSecrets === true) engine.enableAssistantBrowserSecrets();
+  if (secretDelivery) engine.enableAssistantBrowserSecrets();
   current = await idle.run(owner.operation, owner.args, () => engine.call(owner.operation, owner.args));
   initialRead.finish(current);
 } catch (error) {
