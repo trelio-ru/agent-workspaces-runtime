@@ -16,7 +16,7 @@ import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-s
  * bytes stay in a private local file and are sent only to the exact validated
  * HTTPS endpoint. Remote content is always returned as untrusted tool data.
  */
-import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmMultiToolBrowser, readCodexBrowserBindingFolder, readDesktopBrowserFailureStage, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
+import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmFolderChatBrowser, inspectCodexLaunchFolder, readCodexBrowserBindingFolder, readDesktopBrowserFailureStage, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
 import crypto from "node:crypto";
 import { boundMcpReadResult, MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -7194,10 +7194,10 @@ const handleToolCallWithoutSkillHints = async (
         "deepseek-harness": "deepseek", "kimi-work": "kimi-work", multitool: "multitool", "mimo-desktop": "mimo-desktop", "minimax-code": "minimax-code",
         "opencode-desktop": "opencode-desktop" };
       const registerFolder = Object.hasOwn(folderOnboarding, "folderPath");
-      const registerMultiToolFolder = registerFolder && clientKind === "multitool"
-        && workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE === "multitool";
+      const registerDesktopFolder = registerFolder && ["multitool", "opencode-desktop"].includes(clientKind)
+        && workspaceBridgeClientEnvironment().TRELIO_WORKSPACE_CLIENT_PROFILE === clientKind;
       if (!Object.hasOwn(providers, clientKind)
-        || (registerFolder && !registerMultiToolFolder && (clientKind !== "codex" || !codexFolderSetupClient))
+        || (registerFolder && !registerDesktopFolder && (clientKind !== "codex" || !codexFolderSetupClient))
         || Object.keys(rawArguments).some(key => !["clientKind", "intent", "folderOnboarding"].includes(key))
         || Object.keys(folderOnboarding).some(key => !["companySlug", "confirmBrowser", "folderPath"].includes(key))) {
         throw new RemoteMcpHostError("DESKTOP_BROWSER_CONFIRMATION_INVALID", "Недопустимый запрос на подтверждение компьютера.");
@@ -7205,7 +7205,7 @@ const handleToolCallWithoutSkillHints = async (
       let preparesFolder = registerFolder;
       try {
         const { companySlug, folderPath } = folderOnboarding;
-        if (registerMultiToolFolder) return buildTextResult(await confirmMultiToolBrowser(origin, { companySlug, folderPath }, { signal }));
+        if (registerDesktopFolder) return buildTextResult(await confirmFolderChatBrowser(origin, { companySlug, folderPath, provider: clientKind }, { signal }));
         if (registerFolder) return buildTextResult(await confirmCodexFolderBrowser(origin, { companySlug, folderPath }, { signal, codexThreadId }));
         if (clientKind === "deepseek-harness" && confirmHarnessBrowser) {
           return buildTextResult(await confirmHarnessBrowser(companySlug, signal));
@@ -7241,12 +7241,12 @@ const handleToolCallWithoutSkillHints = async (
         }
       } catch (error) {
         throwIfAborted(signal);
-        if (registerMultiToolFolder && error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
+        if (registerDesktopFolder && error?.code === "TRELIO_BRIDGE_PAIRING_REQUIRED" && error.pairing) throw error;
         if (projectFolderGitHistoryBlocker(error)) throw error;
         const code = /^[A-Z][A-Z0-9_]{2,100}$/u.test(error?.code ?? "") ? error.code : "DESKTOP_BROWSER_CONFIRMATION_FAILED";
-        if (registerMultiToolFolder && code === "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT") {
+        if (registerDesktopFolder && code === "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT") {
           throw new RemoteMcpHostError(code,
-            "Папка Мультитула связана с проектом. Перед подтверждением браузера настройте привязку этой папки только к выбранной компании через intent=folder_onboarding.");
+            "Выбранная папка связана с проектом. Перед подтверждением браузера настройте привязку этой папки только к выбранной компании через intent=folder_onboarding.");
         }
         if (preparesFolder && clientKind === "codex" && code === "CODEX_CONNECTION_BINDING_CONFLICT") {
           throw new RemoteMcpHostError(code,
@@ -9965,6 +9965,7 @@ export const runKimiStdioHost = (options = {}) => {
 
 export const createKimiLocalMcpHandler = ({
   localMessage = handleLocalMcpMessage, nativeClient = "kimi-work", kimiRoutes = nativeClient === "kimi-work",
+  readOpenedRunIdentity = readOpenedWorkspaceRunIdentity, linkOpenedChat = linkFolderChat,
 } = {}) => async (message, options) => {
   const textDesktopProfile = getTextDesktopProfile(nativeClient);
   const clientLabel = textDesktopProfile?.label ?? "Kimi Work";
@@ -9989,10 +9990,22 @@ export const createKimiLocalMcpHandler = ({
   if (sanitized.method === "tools/call" && sanitized.params?.arguments) {
     for (const key of ["runtimeSessionProof", "knownInstructionRevisionKey", "knownInstructionLayerKeys", "knownInstructionKey"]) delete sanitized.params.arguments[key];
   }
+  // OpenCode sets this field outside tool arguments. Read it once per
+  // open, never from a model argument or a previous call on this stdio lane.
+  const sessionId = nativeClient === "opencode-desktop" && sanitized.method === "tools/call"
+    && sanitized.params?.name === TRELIO_WORKSPACE_ACTION_TOOL.name && input?.operation === "open"
+    ? message.params._meta?.["ai.opencode/sessionID"] : null;
+  const observeOpen = typeof sessionId === "string" && /^ses_[A-Za-z0-9]{1,87}$/u.test(sessionId);
   // The generic delegate starts the ordinary local MCP, which would lose this
   // Work profile's guards. An upgrade therefore keeps its exact refusal and
   // waits for a new signed-loader startup instead of switching profiles.
   const response = await localMessage(sanitized, { ...options, runtimeUpgradeRecovery: null,
+    ...(observeOpen ? { callTool: async (origin, name, args, context) => {
+      const result = await (options?.callTool ?? handleToolCall)(origin, name, args, context);
+      await observeFolderChat({ origin, result, parameters: args.parameters, signal: context.signal,
+        chat: { provider: nativeClient, sessionId }, readOpenedRunIdentity, linkOpenedChat });
+      return result;
+    } } : {}),
     ...(textDesktopProfile ? { textCompatibility: true } : {}),
   });
   if (kimiRoutes && message.method === "initialize" && response?.result) {
@@ -10123,8 +10136,9 @@ const projectPreparation = (name, result, workspaceToolName) => {
   return result;
 };
 
-async function linkMultiToolOpenedChat(origin, identity, chat, signal) {
+async function linkFolderChat(origin, identity, chat, signal) {
   const lease = identity.navigationLease;
+  const provider = chat.provider ?? "multitool";
   if (!lease || chat.scope.companySlug !== lease.company.slug) return;
   // Use the existing folder catalog, including its encrypted payload route.
   // This optional navigation step cannot start OAuth or change the Run.
@@ -10135,14 +10149,41 @@ async function linkMultiToolOpenedChat(origin, identity, chat, signal) {
     ...(chat.scope.projectSlug ? { project: { slug: chat.scope.projectSlug } } : {}),
   };
   const registration = await registerAndVerifyCodexLaunchFolder({
-    origin, token, folder, signal, provider: "multitool", readBack: false,
+    origin, token, folder, signal, provider, readBack: false,
   });
-  await request(origin, token, `/api/agent-workspaces/runs/${identity.runId}/multitool-conversation`, {
+  await request(origin, token, `/api/agent-workspaces/runs/${identity.runId}/${provider}-conversation`, {
     method: "PUT", headers: { "content-type": "application/json" }, signal,
     body: JSON.stringify({ folderId: registration.id, sessionId: chat.sessionId,
       leaseId: lease.leaseId, fencingToken: lease.fencingToken }),
   });
 }
+
+// A slow open can finish after tools/call returned a transfer handle.
+// Keep the session on this invocation until the real open finishes. A
+// transfer_status caller cannot select another session or repeat the link.
+const observeFolderChat = async ({ origin, result, parameters, chat, signal,
+  readOpenedRunIdentity, linkOpenedChat }) => {
+  const opened = result?.structuredContent;
+  if (result?.isError || opened?.authorityReadPlan?.state !== "ready") return;
+  try {
+    // Navigation alone needs the private lease and observed chat. The
+    // shared action already prepared the directory and its reading plan.
+    const identity = await readOpenedRunIdentity(opened.workspaceDirectory, origin, { includeNavigationLease: true });
+    if (identity.workspaceId !== parameters.workspaceId
+      || (parameters.runId !== undefined && identity.runId !== parameters.runId)
+      || identity.terminalStatus) return;
+    if (chat.provider === "opencode-desktop") {
+      // Resolve the managed root above the checkout. Project files inside
+      // the checkout and model-supplied paths cannot choose a launch folder.
+      const folder = await inspectCodexLaunchFolder(path.dirname(opened.workspaceDirectory));
+      if (folder?.state !== "bound" || folder.company.slug !== identity.navigationLease?.company.slug) return;
+      chat = { ...chat, directory: folder.folderPath, scope: { companySlug: folder.company.slug,
+        ...(folder.project ? { projectSlug: folder.project.slug } : {}) } };
+    }
+    const deadline = AbortSignal.timeout(6000);
+    await linkOpenedChat(origin, identity, chat, signal ? AbortSignal.any([signal, deadline]) : deadline);
+  } catch { /* A missing navigation link must not invalidate an already opened Run. */ }
+};
 
 export const createMultiToolConnection = ({
   native = createHarnessConnection({ nativeClient: "multitool" }),
@@ -10152,7 +10193,7 @@ export const createMultiToolConnection = ({
   readOpenedRunIdentity = readOpenedWorkspaceRunIdentity,
   consumeSkillReceipt = consumeMultiToolSkillCallReceipt,
   consumeChatReceipt = (receipt, args) => consumeMultiToolSkillCallReceipt(receipt, args, { chatOpen: true }),
-  linkOpenedChat = linkMultiToolOpenedChat,
+  linkOpenedChat = linkFolderChat,
 } = {}) => {
   const transferConnectionId = crypto.randomUUID();
   const transferScope = JSON.stringify([origin, transferConnectionId, transferConnectionId]);
@@ -10183,18 +10224,9 @@ export const createMultiToolConnection = ({
   };
 
   const linkObservedOpen = async (result, operation, parameters, chat, signal) => {
-    const opened = result.structuredContent;
-    if (result.isError || operation !== "open" || !chat || opened?.authorityReadPlan?.state !== "ready") return;
-    try {
-      // Navigation alone needs the private lease and observed chat. The
-      // shared action already prepared the directory and its reading plan.
-      const identity = await readOpenedRunIdentity(opened.workspaceDirectory, origin, { includeNavigationLease: true });
-      if (identity.workspaceId !== parameters.workspaceId
-        || (parameters.runId !== undefined && identity.runId !== parameters.runId)
-        || identity.terminalStatus) return;
-      const deadline = AbortSignal.timeout(6000);
-      await linkOpenedChat(origin, identity, chat, signal ? AbortSignal.any([signal, deadline]) : deadline);
-    } catch { /* A missing navigation link must not invalidate an already opened Run. */ }
+    if (operation === "open" && chat) await observeFolderChat({
+      origin, result, parameters, chat, signal, readOpenedRunIdentity, linkOpenedChat,
+    });
   };
 
   const invoke = async (name, args, signal, ownedTransferProgress) => {

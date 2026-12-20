@@ -25,7 +25,7 @@ import {
 import { handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createKimiLocalMcpHandler, createKimiMcpHandler, createMultiToolConnection,
   handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt, ensurePrivateDirectory,
+import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt, ensurePrivateDirectory, writePrivateJsonFile,
   withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { browserExecutionDirectory } from "../host-runtime/scripts/trelio-browser-session.mjs";
 
@@ -480,6 +480,60 @@ const configuredRoot = async (instructionTarget = "AGENTS.md", project = null) =
   }
   return root;
 };
+
+test("OpenCode Desktop links only the native session of a successful open in the bound company folder", async () => {
+  const root = await fs.realpath(await configuredRoot());
+  const checkout = path.join(root, "workspaces", "fixture");
+  const workspaceDirectory = path.join(checkout, "workspace");
+  await ensurePrivateDirectory(checkout);
+  await fs.mkdir(workspaceDirectory);
+  await fs.mkdir(path.join(checkout, "context"));
+  for (const file of ["agent-instructions.md", "user-profile.md"]) {
+    await fs.writeFile(path.join(checkout, "context", file), "Pinned authority\n");
+  }
+  const origin = "https://fippo.to";
+  const parameters = { workspaceId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", runId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+  const navigationLease = { company: binding.company, leaseId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", fencingToken: 4 };
+  const metadata = { schemaVersion: 3, origin, workspaceDirectory, ...parameters, ...navigationLease };
+  const writeMetadata = overrides => writePrivateJsonFile(path.join(checkout, ".trelio-run.json"),
+    { ...metadata, ...overrides });
+  await writeMetadata({});
+  const links = [];
+  const handler = nativeClient => createKimiLocalMcpHandler({ nativeClient,
+    linkOpenedChat: async (service, identity, chat) => {
+      links.push({ service, identity, chat });
+      throw new Error("Navigation unavailable");
+    },
+  });
+  const local = handler("opencode-desktop");
+  const open = async (sessionId, client = local) => {
+    const response = await client({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+      name: "continue_trelio_workspace_action", _meta: { "ai.opencode/sessionID": sessionId },
+      arguments: { operation: "open", schemaVersion: 1, parameters },
+    } }, { origin, callTool: (service, name, args, options) => {
+      assert.deepEqual(args, { operation: "open", schemaVersion: 1, parameters });
+      return handleToolCall(service, name, args, { ...options,
+        workspaceActionOperation: (service, input) => handleTrelioWorkspaceActionOperation(service, input, {
+          runBridge: async () => ({ stdout: workspaceDirectory + "\n" }),
+        }),
+      });
+    } });
+    assert.equal(response.result.structuredContent?.authorityReadPlan?.state, "ready", JSON.stringify(response));
+    assert.ok(!JSON.stringify(response).includes("ses_"));
+  };
+  await open("ses_NativeChat");
+  assert.deepEqual(links, [{ service: origin, identity: { ...parameters, navigationLease }, chat: {
+    provider: "opencode-desktop", sessionId: "ses_NativeChat", directory: root, scope: { companySlug: binding.company.slug },
+  } }]);
+  await open(undefined);
+  await open("ses_Invalid?query");
+  await open("ses_Other", handler("mimo-desktop"));
+  await writeMetadata({ company: { slug: "other" } });
+  await open("ses_Foreign");
+  await writeMetadata({ terminalStatus: "accepted" });
+  await open("ses_Terminal");
+  assert.equal(links.length, 1);
+});
 
 const makeTemplateOutdated = async (root, instructionTarget = "AGENTS.md") => {
   const filePath = path.join(root, instructionTarget);

@@ -19,7 +19,7 @@ import { synchronizeRunCodexTitle, retainLoadedCodexPluginInstallation, migrateH
   updateCodexPluginMarketplace, readAssistantPluginLatestVersion } from "../host-runtime/scripts/trelio-workspace.mjs";
 import {runProductionAssistantBackgroundRecovery} from '../host-runtime/scripts/trelio-assistant-entry.mjs';
 import {readCodexAssistantMarketplaceSource} from '../host-runtime/scripts/trelio-codex-routing.mjs';
-import { confirmMultiToolBrowser } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
+import { confirmFolderChatBrowser } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import {maintainAssistantPlugin} from '../host-runtime/scripts/trelio-assistant-setup.mjs';
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
@@ -30,48 +30,52 @@ import {ASSISTANT_WORKSPACE_DRAFT_TOOLS} from '../host-runtime/scripts/trelio-as
 const id = "11111111-1111-4111-8111-111111111111";
 const snapshot = { conversationId: id, title: "Старое название", expectedStateHash: "a".repeat(64) };
 
-test("MultiTool registers the company folder before the browser step and retains it after expiry", async t => {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "multitool-first-setup-")));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  await fs.mkdir(path.join(root, ".gigatool", "plugins"), { recursive: true });
-  await fs.writeFile(path.join(root, ".gigatool", "plugins", "trelio.js"), "");
-  const company = { slug: "company" };
-  const folder = { state: "bound", folderPath: root, company };
-  const args = { companySlug: company.slug, folderPath: root };
-  const events = [];
-  let cancel = true;
-  const dependencies = {
-    bridge: { requireToken: async () => { events.push("pairing"); return "fixture"; } },
-    inspect: async directory => { assert.equal(directory, root); return folder; },
-    register: async value => {
-      assert.equal(value.provider, "multitool");
-      assert.equal(value.folder, folder);
-      events.push("folder");
-      return { verified: true };
-    },
-    confirmBrowser: async (origin, target, { bridge, prepareFolder }) => {
-      assert.deepEqual(target, { companySlug: company.slug, provider: "multitool" });
-      await prepareFolder({ token: await bridge.loadToken(origin, {}) });
-      events.push("browser");
-      if (cancel) throw Object.assign(new Error(), { code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
-      return { connected: true };
-    },
-  };
-  const origin = "https://trelio.ru";
-  const foreignPath = process.platform === "win32" ? "/same-drive/relative" : "C:\\Work\\Project";
-  await assert.rejects(confirmMultiToolBrowser(origin, { ...args, folderPath: foreignPath }, dependencies),
-    { code: "DESKTOP_BROWSER_CONFIRMATION_INVALID" });
-  await assert.rejects(confirmMultiToolBrowser(origin, args, {
-    ...dependencies,
-    inspect: async () => ({ ...folder, project: { slug: "legacy-project" } }),
-  }), { code: "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT" });
-  assert.deepEqual(events, []);
-  assert.deepEqual(await confirmMultiToolBrowser(origin, args, dependencies),
-    { connected: false, folderRegistered: true, code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
-  cancel = false;
-  assert.deepEqual(await confirmMultiToolBrowser(origin, args, dependencies), { connected: true, folderRegistered: true });
-  assert.deepEqual(events, ["pairing", "folder", "browser", "pairing", "folder", "browser"]);
-});
+for (const provider of ["multitool", "opencode-desktop"]) {
+  test(`${provider} registers the company folder before the browser step and retains it after expiry`, async t => {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "desktop-first-setup-")));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    if (provider === "multitool") {
+      await fs.mkdir(path.join(root, ".gigatool", "plugins"), { recursive: true });
+      await fs.writeFile(path.join(root, ".gigatool", "plugins", "trelio.js"), "");
+    }
+    const company = { slug: "company" };
+    const folder = { state: "bound", folderPath: root, company };
+    const args = { provider, companySlug: company.slug, folderPath: root };
+    const events = [];
+    let cancel = true;
+    const dependencies = {
+      bridge: { requireToken: async () => { events.push("pairing"); return "fixture"; } },
+      inspect: async directory => { assert.equal(directory, root); return folder; },
+      register: async value => {
+        assert.equal(value.provider, provider);
+        assert.equal(value.folder, folder);
+        events.push("folder");
+        return { verified: true };
+      },
+      confirmBrowser: async (origin, target, { bridge, prepareFolder }) => {
+        assert.deepEqual(target, { companySlug: company.slug, provider });
+        await prepareFolder({ token: await bridge.loadToken(origin, {}) });
+        events.push("browser");
+        if (cancel) throw Object.assign(new Error(), { code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
+        return { connected: true };
+      },
+    };
+    const origin = "https://trelio.ru";
+    const foreignPath = process.platform === "win32" ? "/same-drive/relative" : "C:\\Work\\Project";
+    await assert.rejects(confirmFolderChatBrowser(origin, { ...args, folderPath: foreignPath }, dependencies),
+      { code: "DESKTOP_BROWSER_CONFIRMATION_INVALID" });
+    await assert.rejects(confirmFolderChatBrowser(origin, args, {
+      ...dependencies,
+      inspect: async () => ({ ...folder, project: { slug: "legacy-project" } }),
+    }), { code: "DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT" });
+    assert.deepEqual(events, []);
+    assert.deepEqual(await confirmFolderChatBrowser(origin, args, dependencies),
+      { connected: false, folderRegistered: true, code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
+    cancel = false;
+    assert.deepEqual(await confirmFolderChatBrowser(origin, args, dependencies), { connected: true, folderRegistered: true });
+    assert.deepEqual(events, ["pairing", "folder", "browser", "pairing", "folder", "browser"]);
+  });
+}
 
 async function createNativeCodexFixtureDirectory(executable, prefix, maxRetries) {
  // On hosted Windows the pinned CLI carrier owns every native fixture root.

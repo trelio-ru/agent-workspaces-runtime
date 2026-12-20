@@ -3112,6 +3112,8 @@ common native folder planner.
 [OpenCode Desktop](docs/agent-workspace-runtime.md#opencode-desktop) uses both
 lanes via v2 `mcp.servers` on Windows and macOS. Keep its Fippo-only OAuth
 registration and shared local profile independent of Codex hooks.
+Register the company folder on setup. Only the native tools/call metadata
+`ai.opencode/sessionID` of a successful local open can bind a chat to its Run.
 [MultiTool](docs/agent-workspace-runtime.md#мультитул) uses the same signed loader
 and an independent OAuth/bridge namespace. The Windows/macOS installer
 returns one config entry. MiMo returns two entries on the same platforms.

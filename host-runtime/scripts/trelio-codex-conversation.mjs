@@ -1040,10 +1040,10 @@ export const confirmManualCodexBrowser = async (origin, { companySlug, folderPat
   }
 };
 
-/** The selected MultiTool folder has already gone through the company-level
+/** The selected desktop folder has already gone through the company-level
  * folder plan. Register it before opening the browser so cancellation never
  * sends the user back through the folder picker. No Run is required. */
-export const confirmMultiToolBrowser = async (origin, { companySlug, folderPath }, dependencies = {}) => {
+export const confirmFolderChatBrowser = async (origin, { companySlug, folderPath, provider }, dependencies = {}) => {
   if (!safeDesktopProjectPath(folderPath)) {
     throw wizardError("DESKTOP_BROWSER_CONFIRMATION_INVALID");
   }
@@ -1057,22 +1057,26 @@ export const confirmMultiToolBrowser = async (origin, { companySlug, folderPath 
   // A legacy project-bound folder stays usable for existing chats. Register
   // company setup only after the local managed binding matches that scope.
   if (folder.project) throw wizardError("DESKTOP_BROWSER_FOLDER_BINDING_CONFLICT");
-  const { MULTITOOL_FOLDER_LOADER, FIPPO_MULTITOOL_FOLDER_LOADER } = await import("./trelio-folder-onboarding.mjs");
-  const loader = await filesystem.lstat(path.join(selected, MULTITOOL_FOLDER_LOADER)).catch(error =>
-    error.code === "ENOENT" ? filesystem.lstat(path.join(selected, FIPPO_MULTITOOL_FOLDER_LOADER)).catch(() => null) : null);
-  if (!loader?.isFile() || loader.isSymbolicLink()) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
+  // Only MultiTool needs a local extension. OpenCode supplies its own
+  // session ID on the native MCP call, including in a freshly bound folder.
+  if (provider === "multitool") {
+    const { MULTITOOL_FOLDER_LOADER, FIPPO_MULTITOOL_FOLDER_LOADER } = await import("./trelio-folder-onboarding.mjs");
+    const loader = await filesystem.lstat(path.join(selected, MULTITOOL_FOLDER_LOADER)).catch(error =>
+      error.code === "ENOENT" ? filesystem.lstat(path.join(selected, FIPPO_MULTITOOL_FOLDER_LOADER)).catch(() => null) : null);
+    if (!loader?.isFile() || loader.isSymbolicLink()) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
+  }
 
   let folderRegistered = false;
   const confirm = dependencies.confirmBrowser ?? confirmDesktopBrowser;
   try {
-    const result = await confirm(origin, { companySlug, provider: "multitool" }, {
+    const result = await confirm(origin, { companySlug, provider }, {
       ...dependencies,
       // A first-time setup may already have OAuth and still need ordinary
       // device pairing. Use its existing approval flow, never a second OAuth.
       bridge: { ...bridge, loadToken: (service, options) => bridge.requireToken(service, { ...options, onStatus: () => {} }) },
       prepareFolder: async ({ token, signal }) => {
         const receipt = await (dependencies.register ?? registerAndVerifyCodexLaunchFolder)({
-          origin, token, folder, provider: "multitool", signal,
+          origin, token, folder, provider, signal,
         }, { ...dependencies, bridge });
         if (receipt?.verified !== true) throw wizardError("DESKTOP_BROWSER_FOLDER_UNAVAILABLE");
         folderRegistered = true;
