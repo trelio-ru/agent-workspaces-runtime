@@ -11,7 +11,8 @@
 import { fork, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
-import { createHash } from "node:crypto";
+import os from "node:os";
+import { createHash, randomBytes } from "node:crypto";
 import { PassThrough } from "node:stream";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -112,32 +113,117 @@ const assertHostRuntimeNamespace = (invocation, environment) => {
 };
 
 // The public shell only knows stdio. Multiplex by accepting a separate
-// owner-private Unix stream per signed entry, never by routing on a JSON-RPC
-// field. Windows needs its own named-pipe ACL contract and stays dedicated.
+// authenticated local stream per signed entry. No JSON-RPC field selects
+// a transport, server or a sibling connection's session.
 // Pool identity includes the verified package directory, exact executable,
 // registration lane and inherited environment. No environment is serialized
 // to the filesystem or exchanged over the socket.
 const brokerMarker = "TRELIO_INTERNAL_MCP_BROKER";
-const privateDirectory = async directory => {
+// Windows has a machine-wide pipe namespace. A pipe name, its PID and a
+// successful connect are not evidence of identity. Only the owner can open
+// the ACL-checked CurrentUser record. A fresh key per election authenticates
+// both peers before the first MCP byte, including after a PID is recycled.
+const windows = process.platform === "win32";
+const withPoolWorker = async operation => {
+  if (!windows) return operation(null);
+  // Import only the small signed worker transport. Loading the Workspace
+  // module graph here would put a second runtime back in every relay.
+  const { createPrivateAclWorker, windowsPrivateWorkerOptions } = await import("./trelio-hook-private-session.mjs");
+  const worker = createPrivateAclWorker(windowsPrivateWorkerOptions());
+  try { return await operation(worker); }
+  finally { await worker.close(); }
+};
+
+const privateDirectory = async (directory, worker) => {
   try { await fs.mkdir(directory, { mode: 0o700 }); }
   catch (error) { if (error.code !== "EEXIST") throw error; }
+  if (worker) return worker.harden(path.toNamespacedPath(directory), "directory");
   const stat = await fs.lstat(directory);
   if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error("MCP directory unavailable");
 };
 
-export const codexPoolDirectory = async (profile, environment = process.env) => {
-  // macOS tmpdir can already exceed sockaddr_un. The per-UID root under
-  // sticky /tmp must be a real private directory before any lookup below it.
-  const root = "/tmp/fippo-mcp-" + process.getuid();
-  await privateDirectory(root);
+const poolDirectory = async (profile, environment, worker) => {
+  // The Windows record must stay on the local profile volume. On macOS a
+  // regular tmpdir can exceed sockaddr_un, so use a verified per-UID root.
+  let root;
+  if (worker) {
+    const base = environment.LOCALAPPDATA || path.join(environment.USERPROFILE || os.homedir(), "AppData", "Local");
+    if (!/^[A-Za-z]:[\\/]/u.test(base)) throw new Error("MCP local profile unavailable");
+    root = path.join(base, "Fippo-MCP");
+  } else root = "/tmp/fippo-mcp-" + process.getuid();
+  await privateDirectory(root, worker);
   const digest = createHash("sha256").update(JSON.stringify([import.meta.url, process.execPath, profile,
     Object.keys(environment).sort().map(key => [key, environment[key]])])).digest("hex");
   const directory = path.join(root, digest.slice(0, 40));
-  await privateDirectory(directory);
+  await privateDirectory(directory, worker);
   return directory;
 };
 
+export const codexPoolDirectory = (profile, environment = process.env) =>
+  withPoolWorker(worker => poolDirectory(profile, environment, worker));
+
 const endpoint = (directory, owner) => path.join(directory, owner + ".sock");
+const pipeIdentity = "fippo-mcp-v1";
+const pipeHandshakeMs = 5000;
+const pipeOptions = { minVersion: "TLSv1.3", ciphers: "TLS_AES_128_GCM_SHA256" };
+
+// The named pipe carries TLS records only. No certificate, system CA or
+// unauthenticated connection may act as a substitute for the broker's PSK.
+// Keep these functions portable so every platform can run the real handshake.
+export const privatePipeServer = async (key, accept) => {
+  const tls = await import("node:tls");
+  return tls.createServer({
+    ...pipeOptions, allowHalfOpen: true, handshakeTimeout: pipeHandshakeMs,
+    pskCallback: (_socket, identity) => identity === pipeIdentity ? key : null,
+  }, accept);
+};
+
+export const connectPrivatePipe = async (address, key) => {
+  try {
+    const tls = await import("node:tls");
+    return await new Promise((resolve, reject) => {
+      const socket = tls.connect({
+        ...pipeOptions, path: address, rejectUnauthorized: true,
+        pskCallback: () => ({ identity: pipeIdentity, psk: key }),
+      });
+      // A stale or substituted endpoint must not stall initialize forever.
+      // Never apply this timer to a connected session or a human decision.
+      const timer = setTimeout(() => socket.destroy(new Error("MCP handshake timed out")), pipeHandshakeMs);
+      socket.once("error", reject);
+      socket.once("close", () => {
+        clearTimeout(timer);
+        reject(new Error("MCP handshake closed"));
+      });
+      socket.once("secureConnect", () => {
+        clearTimeout(timer);
+        if (!socket.authorized || socket.getPeerX509Certificate()) {
+          socket.destroy(new Error("Unexpected MCP peer"));
+          return;
+        }
+        resolve(socket);
+      });
+    });
+  } finally { key.fill(0); }
+};
+
+// The ciphertext is the only marker payload. Bind its DPAPI entropy to
+// this registration and owner. Hash ciphertext for a public, fresh pipe
+// name so the channel cannot be pre-created from a predictable PID.
+export const windowsPipeRecord = async (worker, directory, owner, stored) => {
+  const entropy = createHash("sha256").update(JSON.stringify([pipeIdentity, directory, owner])).digest();
+  const created = stored ? null : randomBytes(32);
+  let key;
+  try {
+    const marker = stored ?? await worker.dpapi("protect", entropy, created);
+    key = await worker.dpapi("unprotect", entropy, marker);
+    if (key.length !== 32 || (created && !key.equals(created))) throw new Error("MCP key verification failed");
+    const address = "\\\\.\\pipe\\fippo-mcp-" + createHash("sha256").update(marker).digest("hex");
+    return { address, marker, key };
+  } catch (error) {
+    key?.fill(0);
+    throw error;
+  } finally { created?.fill(0); }
+};
 const removeOwner = async (directory, owner) => {
   // The directory is nonempty until this one exact PID marker is removed.
   // Never unlink a successor's socket or clear a live claim by elapsed time.
@@ -146,13 +232,27 @@ const removeOwner = async (directory, owner) => {
   await fs.rmdir(claim).catch(() => {});
 };
 
-const currentEndpoint = async directory => {
+const currentEndpoint = async (directory, worker) => {
   const claim = path.join(directory, "owner");
-  const owners = await fs.readdir(claim).catch(error => {
-    if (error.code === "ENOENT") return [];
+  let owners;
+  try {
+    if (worker) {
+      // A missing claim allows election. An ACL failure on an existing
+      // claim does not. Confirm the directory before the native check.
+      await fs.lstat(claim);
+      await worker.harden(path.toNamespacedPath(claim), "directory");
+    }
+    owners = await fs.readdir(claim);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
     throw error;
-  });
-  if (!owners.length) return null;
+  }
+  if (!owners.length) {
+    // Windows cannot publish over an empty directory left by an interrupted
+    // retirement. rmdir cannot remove a new owner's nonempty claim.
+    if (worker) await fs.rmdir(claim).catch(() => {});
+    return null;
+  }
   const [owner] = owners;
   if (owners.length !== 1 || !/^[1-9][0-9]{0,9}$/u.test(owner)) throw new Error("Invalid MCP owner");
   const address = endpoint(directory, owner);
@@ -160,12 +260,26 @@ const currentEndpoint = async directory => {
   catch (error) {
     if (error.code !== "ESRCH") throw error;
     await removeOwner(directory, owner).catch(() => {});
-    await fs.unlink(address).catch(() => {});
+    if (!worker) await fs.unlink(address).catch(() => {});
     return null;
+  }
+  if (worker) {
+    const file = path.join(claim, owner);
+    await worker.harden(path.toNamespacedPath(file), "file");
+    // The worker's private input protocol is bounded to 1 MiB. Never
+    // buffer an arbitrary file in a relay before applying that bound.
+    const handle = await fs.open(file, "r");
+    try {
+      const { size } = await handle.stat();
+      if (!size || size > 1024 * 1024) throw new Error("Invalid MCP marker");
+      const marker = Buffer.alloc(size);
+      if ((await handle.read(marker)).bytesRead !== size) throw new Error("Incomplete MCP marker");
+      return await windowsPipeRecord(worker, directory, owner, marker);
+    } finally { await handle.close(); }
   }
   const stat = await fs.lstat(address);
   if (!stat.isSocket() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error("Invalid MCP socket");
-  return address;
+  return { address };
 };
 
 const startBroker = args => new Promise((resolve, reject) => {
@@ -173,7 +287,7 @@ const startBroker = args => new Promise((resolve, reject) => {
   // an already listening endpoint before importing the expensive host graph.
   // They have no inherited stdio and cannot consume even one caller frame.
   const child = fork(fileURLToPath(import.meta.url), ["mcp", ...args], {
-    detached: true, execPath: process.execPath, execArgv: [],
+    detached: true, windowsHide: true, execPath: process.execPath, execArgv: [],
     env: { ...process.env, [brokerMarker]: "1" }, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
   child.once("error", reject);
@@ -191,9 +305,11 @@ const announceBroker = status => {
   if (process.connected) process.send(status, () => {});
 };
 
-const serveSharedCodex = async (directory, profile) => {
+const serveSharedCodex = async (profile, worker) => {
+  const directory = await poolDirectory(profile, process.env, worker);
   const owner = String(process.pid);
-  const address = endpoint(directory, owner);
+  const { address, marker, key } = worker ? await windowsPipeRecord(worker, directory, owner)
+    : { address: endpoint(directory, owner), marker: "" };
   const candidate = path.join(directory, owner);
   let sessions = 0, idleTimer, preservation;
   const retire = () => {
@@ -204,10 +320,13 @@ const serveSharedCodex = async (directory, profile) => {
     void preservation?.close().catch(() => {});
     void removeOwner(directory, owner).then(() => fs.rmdir(directory)).catch(() => {});
   };
-  const server = net.createServer({ allowHalfOpen: true }, socket => {
+  const accept = socket => {
+    // A TLS handshake can finish while the last session is draining.
+    // Once the owner releases the name, no late pipe can revive that host.
+    if (!server.listening) return socket.destroy();
     clearTimeout(idleTimer);
     sessions++;
-    // Normalize a disconnected Unix peer to the same EOF as a disappearing
+    // Normalize a disconnected peer to the same EOF as a disappearing
     // stdin. This aborts its pending tool requests, closes its OAuth listener
     // and drains only its own saves. No connection receives a sibling's data.
     const inputStream = new PassThrough();
@@ -227,25 +346,38 @@ const serveSharedCodex = async (directory, profile) => {
         socket.end();
         if (--sessions === 0) retire();
       });
-  });
+  };
+  const server = worker ? await privatePipeServer(key, accept)
+    : net.createServer({ allowHalfOpen: true }, accept);
+  if (key) server.once("close", () => key.fill(0));
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(address, resolve);
   });
   try {
-    await fs.chmod(address, 0o600);
+    if (!worker) await fs.chmod(address, 0o600);
+    // Publish a complete private record only after listen. A Windows
+    // directory collision may also be reported as EPERM or EACCES. The
+    // launcher independently verifies the winner before opening its pipe.
     await fs.mkdir(candidate, { mode: 0o700 });
-    await fs.writeFile(path.join(candidate, owner), "", { mode: 0o600, flag: "wx" });
-    // POSIX rename cannot replace another NONEMPTY directory. Unlike a PID
-    // written after lock acquisition this has no partially initialized state.
-    try { await fs.rename(candidate, path.join(directory, "owner")); }
-    catch (error) {
-      if (!["EEXIST", "ENOTEMPTY"].includes(error.code)) throw error;
-      server.close();
-      await fs.unlink(path.join(candidate, owner));
-      await fs.rmdir(candidate);
-      announceBroker("peer");
-      return;
+    const file = path.join(candidate, owner);
+    try {
+      if (worker) await worker.harden(path.toNamespacedPath(candidate), "directory");
+      await fs.writeFile(file, marker, { mode: 0o600, flag: "wx" });
+      if (worker) await worker.harden(path.toNamespacedPath(file), "file");
+      try { await fs.rename(candidate, path.join(directory, "owner")); }
+      catch (error) {
+        if (!["EEXIST", "ENOTEMPTY"].includes(error.code)
+          && !(worker && ["EPERM", "EACCES"].includes(error.code))) throw error;
+        server.close();
+        announceBroker("peer");
+        return;
+      }
+    } finally {
+      // Only the losing or unpublished candidate is ours to clean up.
+      // A successful rename moved both paths to the live owner.
+      await fs.unlink(file).catch(() => {});
+      await fs.rmdir(candidate).catch(() => {});
     }
     // If the initiating entry died before connecting, nobody owns this host.
     if (!sessions) idleTimer = setTimeout(retire, 5000);
@@ -259,13 +391,16 @@ const serveSharedCodex = async (directory, profile) => {
 };
 
 const connectSharedCodex = async args => {
-  const directory = await codexPoolDirectory(args[1]);
-  let address = await currentEndpoint(directory);
-  if (!address) {
+  const target = await withPoolWorker(async worker => {
+    const directory = await poolDirectory(args[1], process.env, worker);
+    const current = await currentEndpoint(directory, worker);
+    if (current) return current;
     await startBroker(args);
-    address = await currentEndpoint(directory);
-  }
-  if (!address) throw new Error("MCP unavailable");
+    return currentEndpoint(directory, worker);
+  });
+  if (!target) throw new Error("MCP unavailable");
+  const { address, key } = target;
+  if (key) return connectPrivatePipe(address, key);
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(address);
     socket.once("error", reject);
@@ -302,9 +437,9 @@ const serveMcp = async (args, { env, cwd }) => {
   if (broker && !process.connected) return 1;
   // Explicit startup tracing measures the dedicated bootstrap with its own
   // stderr and PID. A detached server must not redirect another chat's trace.
-  if (process.platform !== "win32" && args[0] === "--codex"
+  if (args[0] === "--codex"
     && !env.TRELIO_WORKSPACE_CLIENT_PROFILE && env.TRELIO_MCP_STARTUP_TRACE !== "1") {
-    if (broker) return serveSharedCodex(await codexPoolDirectory(args[1]), args[1]);
+    if (broker) return withPoolWorker(worker => serveSharedCodex(args[1], worker));
     // Only connection establishment is optional. No failed MCP call, ACL
     // refusal or unknown mutation result can ever select the dedicated path.
     const socket = await connectSharedCodex(args).catch(() => null);

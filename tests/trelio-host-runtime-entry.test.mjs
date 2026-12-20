@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import path from "node:path";
 import fs from "node:fs/promises";
@@ -40,7 +41,7 @@ import { RUNTIME_HOOK_START_TIME_ENV } from "../host-runtime/scripts/trelio-runt
 import {
   resolveHostRuntimeInvocation,
   runHostRuntime,
-  codexPoolDirectory,
+  codexPoolDirectory, connectPrivatePipe, privatePipeServer, windowsPipeRecord,
 } from "../host-runtime/scripts/trelio-host-runtime-entry.mjs";
 
 test("cloud bridge uses a separate public grant profile before loading credentials", async () => {
@@ -271,6 +272,67 @@ test("host runtime rejects a production launch without exact component versions"
   assert.equal(spawned, false);
 });
 
+test("shared Windows transport rejects a different key before dispatch and drains the response on EOF", {
+  timeout: 15_000,
+}, async t => {
+  // The exact same TLS code runs over a temporary Unix socket on developer
+  // Macs and over a real Windows named pipe in native CI.
+  const address = process.platform === "win32" ? "\\\\.\\pipe\\fippo-test-" + randomUUID()
+    : "/tmp/fippo-test-" + randomUUID() + ".sock";
+  const key = randomBytes(32);
+  let accepted = 0;
+  const server = await privatePipeServer(key, socket => {
+    accepted++;
+    socket.once("end", () => socket.end("finished"));
+    socket.resume();
+  });
+  t.after(() => { server.close(); key.fill(0); });
+  server.listen(address);
+  await once(server, "listening");
+  const mismatch = randomBytes(32);
+  await assert.rejects(connectPrivatePipe(address, mismatch));
+  assert.equal(mismatch.every(byte => byte === 0), true);
+  assert.equal(accepted, 0);
+  const clientKey = Buffer.from(key);
+  const client = await connectPrivatePipe(address, clientKey);
+  t.after(() => client.destroy());
+  assert.equal(clientKey.every(byte => byte === 0), true);
+  const response = once(client, "data");
+  client.end("request");
+  assert.equal((await response)[0].toString(), "finished");
+  assert.equal(accepted, 1);
+});
+
+test("shared Windows broker record binds the caller to one profile and one process generation", async () => {
+  // A portable, opaque lookup double tests entropy selection and readback.
+  // Only the Windows process tests below use real CurrentUser DPAPI.
+  const slots = new Map();
+  const worker = { async dpapi(mode, entropy, input) {
+    const name = entropy.toString("hex");
+    if (mode === "protect") {
+      const marker = randomBytes(48);
+      slots.set(name, { marker, value: Buffer.from(input) });
+      return marker;
+    }
+    const slot = slots.get(name);
+    if (!slot || !input.equals(slot.marker)) throw new Error("unavailable");
+    return Buffer.from(slot.value);
+  } };
+  const record = await windowsPipeRecord(worker, "local", "101");
+  const read = await windowsPipeRecord(worker, "local", "101", record.marker);
+  assert.equal(read.key.equals(record.key), true);
+  assert.equal(read.address, record.address);
+  assert.match(read.address, /^\\\\\.\\pipe\\fippo-mcp-[\da-f]{64}$/u);
+  assert.equal(record.marker.includes(record.key), false);
+  await assert.rejects(windowsPipeRecord(worker, "remote", "101", record.marker));
+  await assert.rejects(windowsPipeRecord(worker, "local", "102", record.marker));
+  const replacement = await windowsPipeRecord(worker, "local", "101");
+  assert.notEqual(replacement.address, record.address);
+  assert.equal(replacement.key.equals(record.key), false);
+  await assert.rejects(windowsPipeRecord({ dpapi: async () => randomBytes(32) }, "local", "101"),
+    /verification failed/u);
+});
+
 const sharedEntry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
 const sharedClients = async (t, lane) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-shared-stdio-"));
@@ -278,7 +340,19 @@ const sharedClients = async (t, lane) => {
     TRELIO_CACHE_HOME: root, PATH: "/usr/bin:/bin", TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1",
     TRELIO_PLUGIN_VERSION: "3.3.4", TRELIO_HOST_RUNTIME_VERSION: "3.42.1" };
   if (process.env.__CF_USER_TEXT_ENCODING) env.__CF_USER_TEXT_ENCODING = process.env.__CF_USER_TEXT_ENCODING;
-  const directory = await codexPoolDirectory(lane, env);
+  if (process.platform === "win32") Object.assign(env, {
+    SystemRoot: process.env.SystemRoot, PATH: path.join(process.env.SystemRoot, "System32"), TEMP: root, TMP: root,
+  });
+  // The Windows process launcher adds mandatory OS variables. Read the
+  // resulting directory from this unique fixture profile, never invent its
+  // environment hash in the parent.
+  const pool = async () => {
+    if (process.platform !== "win32") return codexPoolDirectory(lane, env);
+    const parent = path.join(root, "Fippo-MCP");
+    const names = await fs.readdir(parent);
+    assert.equal(names.length, 1);
+    return path.join(parent, names[0]);
+  };
   const clients = [];
   t.after(async () => {
     for (const { child } of clients) if (child.exitCode === null && !child.signalCode) child.kill();
@@ -295,20 +369,24 @@ const sharedClients = async (t, lane) => {
     clients.push(client);
     return client;
   };
-  return { env, directory, start, claim: path.join(directory, "owner") };
+  return { env, start, pool };
 };
 
 test("shared Codex host elects one private PID, handles overlapping IDs and retires on last EOF", {
-  skip: process.platform === "win32", timeout: 30_000,
+  timeout: 30_000,
 }, async t => {
-  const { directory, start, claim } = await sharedClients(t, "local");
+  const { start, pool } = await sharedClients(t, "local");
   const pair = [start(), start()];
   const answers = await Promise.all(pair.map((client, index) => client.call("initialize", "session-" + index)));
   assert.deepEqual(answers.map(row => row.result.protocolVersion), ["session-0", "session-1"]);
+  const directory = await pool();
+  const claim = path.join(directory, "owner");
   const [owner] = await fs.readdir(claim);
   assert.match(owner, /^[0-9]+$/u);
-  assert.equal((await fs.stat(directory)).mode & 0o777, 0o700);
-  assert.equal((await fs.stat(path.join(directory, owner + ".sock"))).mode & 0o777, 0o600);
+  if (process.platform !== "win32") {
+    assert.equal((await fs.stat(directory)).mode & 0o777, 0o700);
+    assert.equal((await fs.stat(path.join(directory, owner + ".sock"))).mode & 0o777, 0o600);
+  }
   const next = start();
   assert.deepEqual((await next.call("ping")).result, {});
   for (const item of pair) {
@@ -332,9 +410,9 @@ test("shared Codex host elects one private PID, handles overlapping IDs and reti
 });
 
 test("lost remote host closes its pipe without reconnect and a new client recovers the stale claim", {
-  skip: process.platform === "win32", timeout: 30_000,
+  timeout: 30_000,
 }, async t => {
-  const { env, directory, start, claim } = await sharedClients(t, "remote");
+  const { env, pool, start } = await sharedClients(t, "remote");
   // Own the test process directly. Never signal a PID learned from a file.
   const fixture = fork(sharedEntry, ["mcp", "--codex", "remote"], {
     env: { ...env, TRELIO_INTERNAL_MCP_BROKER: "1" }, execArgv: [],
@@ -345,6 +423,8 @@ test("lost remote host closes its pipe without reconnect and a new client recove
   const [status] = await once(fixture, "message");
   assert.equal(status, "ready");
   fixture.disconnect();
+  const directory = await pool();
+  const claim = path.join(directory, "owner");
   const client = start();
   assert.deepEqual((await client.call("ping")).result, {});
   assert.deepEqual(await fs.readdir(claim), [String(fixture.pid)]);
@@ -356,7 +436,9 @@ test("lost remote host closes its pipe without reconnect and a new client recove
   assert.deepEqual((await replacement.call("ping")).result, {});
   const [newOwner] = await fs.readdir(claim);
   assert.notEqual(newOwner, String(fixture.pid));
-  await assert.rejects(fs.lstat(path.join(directory, fixture.pid + ".sock")), { code: "ENOENT" });
+  if (process.platform !== "win32") {
+    await assert.rejects(fs.lstat(path.join(directory, fixture.pid + ".sock")), { code: "ENOENT" });
+  }
   replacement.child.stdin.end();
   assert.deepEqual(await replacement.closed, [0, null]);
 });

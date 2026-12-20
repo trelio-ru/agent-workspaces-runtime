@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { windowsPipeRecord, connectPrivatePipe } from '../host-runtime/scripts/trelio-host-runtime-entry.mjs';
 import { mkdtemp, mkdir, writeFile, rm, symlink, readFile, copyFile, readdir as fsReaddir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -234,6 +237,80 @@ for (const arch of process.arch === 'x64' ? ['x64','ia32'] : [process.arch]) {
   });
 }
 
+const checkFileDescriptor = async file => {
+  // Independent .NET read-back checks what the native handle APIs persisted.
+  // This runs only in CI on synthetic paths, outside the production helper.
+  const script=`$ErrorActionPreference='Stop';$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:TRELIO_TEST_PATH));
+$a=[IO.FileInfo]::new($p).GetAccessControl(); $s=[Security.Principal.WindowsIdentity]::GetCurrent().User;
+$r=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]);
+if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s.Value -or !$a.AreAccessRulesProtected -or $r.Count -ne 1 -or $r[0].IdentityReference.Value -ne $s.Value -or $r[0].IsInherited -or $r[0].AccessControlType -ne 'Allow' -or $r[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl){exit 2}`;
+  const checked=await run(resolveWindowsPowerShellExecutable(),['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')], '',
+    {...process.env,TRELIO_TEST_PATH:Buffer.from(file).toString('base64')});
+  assert.equal(checked.code,0,checked.stderr);
+};
+
+test('shared Windows MCP verifies the elected marker and authenticates a second client under the same account', {
+  ...windows, timeout: 45_000,
+}, async () => {
+  // Both the standard-account and ARM64 jobs have the real signed worker.
+  // A private standalone fallback could answer ping, so check the live
+  // owner record independently and open the exact pipe published by it.
+  const root = await mkdtemp(path.join(os.tmpdir(), 'trelio-mcp-private-'));
+  const entry = fileURLToPath(new URL('../host-runtime/scripts/trelio-host-runtime-entry.mjs', import.meta.url));
+  const env = { HOME: root, LOCALAPPDATA: root, USERPROFILE: root, CODEX_HOME: root, TMP: root, TEMP: root,
+    SystemRoot: process.env.SystemRoot, PATH: path.join(process.env.SystemRoot, 'System32'),
+    TRELIO_WORKSPACE_DISABLE_KEYCHAIN: '1', TRELIO_PLUGIN_VERSION: '3.3.4', TRELIO_HOST_RUNTIME_VERSION: '3.42.1' };
+  const relay = spawn(process.execPath, [entry, 'mcp', '--codex', 'local'], {
+    env, timeout: 40_000, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const done = once(relay, 'close');
+  const worker = createPrivateAclWorker(windowsPrivateWorkerOptions());
+  const ping = async (input, output) => {
+    const reader = createInterface({input: output});
+    input.write(JSON.stringify({jsonrpc:'2.0',method:'ping',id:1}) + '\n');
+    try {
+      for await (const line of reader) {
+        assert.deepEqual(JSON.parse(line).result, {});
+        return;
+      }
+      assert.fail('Shared MCP closed before ping');
+    } finally { reader.close(); }
+  };
+  try {
+    await ping(relay.stdin, relay.stdout);
+    const parent = path.join(root, 'Fippo-MCP');
+    const [pool] = await fsReaddir(parent);
+    const directory = path.join(parent, pool);
+    const claim = path.join(directory, 'owner');
+    const [owner] = await fsReaddir(claim);
+    const file = path.join(claim, owner);
+    await checkFileDescriptor(file);
+    const marker = await readFile(file);
+    const record = await windowsPipeRecord(worker, directory, owner, marker);
+    assert.equal(marker.includes(record.key), false);
+    const pipe = await connectPrivatePipe(record.address, record.key);
+    try { await ping(pipe, pipe); }
+    finally {
+      // The line reader pauses its input when closed. Drain close_notify
+      // before deleting this fixture's owner record and private directory.
+      const closed = once(pipe, 'close');
+      pipe.resume();
+      pipe.end();
+      await closed;
+    }
+    await assert.rejects(windowsPipeRecord(worker, directory, owner + "0", marker), {
+      diagnosticCode: "TRELIO_WINDOWS_PRIVATE_DPAPI_FAILED",
+    });
+    relay.stdin.end();
+    assert.deepEqual(await done, [0, null]);
+  } finally {
+    await worker.close();
+    relay.stdin.end();
+    await done;
+    await rm(root, {recursive:true, force:true, maxRetries:3});
+  }
+});
+
 test('native hook performs real owner-only ACL and legacy-compatible DPAPI with no shell startup', windows, async () => {
   const root=await mkdtemp(path.join(os.tmpdir(),'trelio-native-private-'));
   const directory=path.join(root,"unicode Ж ' $() [directory]");
@@ -260,15 +337,7 @@ test('native hook performs real owner-only ACL and legacy-compatible DPAPI with 
       assert.equal(starts,1);
     });
     assert.equal(await legacy(origin,'unprotect',ciphertext),value);
-    // Independent .NET read-back checks what the native handle APIs persisted.
-    // This runs only in CI on synthetic paths, outside the production helper.
-    const script=`$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:TRELIO_TEST_PATH));
-$a=[IO.FileInfo]::new($p).GetAccessControl(); $s=[Security.Principal.WindowsIdentity]::GetCurrent().User;
-$r=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]);
-if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $s.Value -or !$a.AreAccessRulesProtected -or $r.Count -ne 1 -or $r[0].IdentityReference.Value -ne $s.Value -or $r[0].IsInherited -or $r[0].AccessControlType -ne 'Allow' -or $r[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl){exit 2}`;
-    const checked=await run(resolveWindowsPowerShellExecutable(),['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')], '',
-      {...process.env,TRELIO_TEST_PATH:Buffer.from(file).toString('base64')});
-    assert.equal(checked.code,0,checked.stderr);
+    await checkFileDescriptor(file);
   } finally { await rm(root,{recursive:true,force:true}); }
 });
 
