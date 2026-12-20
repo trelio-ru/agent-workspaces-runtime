@@ -314,7 +314,7 @@ test("MultiTool takes the exact native session and directory through a private, 
     await import("data:text/javascript;base64," + Buffer.from(source).toString("base64"));
   const scope = { companySlug: "fixture", projectSlug: "project" };
   const sessionID = "ses_NativeFixture";
-  let session = { id: sessionID, directory };
+  let session = { id: sessionID, directory, title: "Private session title" };
   const hook = factory({ client: { session: { get: async ({ path }) => {
     assert.equal(path.id, sessionID);
     return { data: session };
@@ -346,7 +346,8 @@ test("MultiTool takes the exact native session and directory through a private, 
   assert.notEqual(observedArgs[MULTITOOL_CHAT_RECEIPT_FIELD], "model guess");
   const opened = await connection.call("trelio_workspace_open", observedArgs);
   assert.equal(opened.structuredContent.authorityReadPlan.state, "ready");
-  assert.deepEqual(navigation, [{ opened: openArgs, chat: { sessionId: sessionID, directory, scope } }]);
+  assert.deepEqual(navigation, [{ opened: openArgs, chat: { sessionId: sessionID, directory, scope, title: session.title } }]);
+  assert.ok(!JSON.stringify([opened, observedArgs]).includes(session.title));
   assert.ok(!JSON.stringify(opened).includes(sessionID));
 
   await connection.call("trelio_workspace_open", observedArgs);

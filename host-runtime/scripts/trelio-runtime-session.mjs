@@ -116,16 +116,11 @@ const claudeHostLocator = (environment, platform) => {
   return CLAUDE_LOCAL_SESSION_ID.test(id || "") ? id : null;
 };
 
-/** Desktop owns the native tab id. Independently check its exact private Code
- * record, so a CLI/remote/Cowork session never becomes a Desktop launch target.
- * Neither record content nor title, cwd or account identifiers leave this read. */
-export const observeClaudeDesktopLocalSession = async (clientSessionId, {
-  environment = process.env, platform = process.platform, home = os.homedir(), read,
-} = {}) => {
-  const locator = claudeHostLocator(environment, platform);
-  const account = environment.CLAUDE_CODE_ACCOUNT_UUID;
-  const organization = environment.CLAUDE_CODE_ORGANIZATION_UUID;
-  if (!locator || !UUID_PATTERN.test(clientSessionId || "")
+// Check the same exact private Desktop record for initial navigation and
+// title refresh. The latter uses the short-lived, verified hook binding.
+const readClaudeDesktopRecord = async ({ clientSessionId, claudeDesktopSessionId: locator, account, organization },
+  { environment = process.env, platform = process.platform, home = os.homedir(), read }) => {
+  if (!CLAUDE_LOCAL_SESSION_ID.test(locator) || !UUID_PATTERN.test(clientSessionId || "")
     || !UUID_PATTERN.test(account || "") || !UUID_PATTERN.test(organization || "")) return null;
   const userData = platform === "darwin" ? path.join(home, "Library", "Application Support")
     : environment.APPDATA;
@@ -136,12 +131,25 @@ export const observeClaudeDesktopLocalSession = async (clientSessionId, {
     const record = await readRecord(recordPath, { maximumBytes: 1024 * 1024 });
     return record?.sessionId === locator && record.cliSessionId === clientSessionId
       && !record.isArchived && !record.remoteTarget && !record.backend?.remoteTarget
-      && typeof record.cwd === "string" && path.isAbsolute(record.cwd) ? locator : null;
+      && typeof record.cwd === "string" && path.isAbsolute(record.cwd) ? record : null;
   } catch {
     // Native app variants can have a different storage location. Optional
     // navigation evidence must never change the original hook admission.
     return null;
   }
+};
+
+export const observeClaudeDesktopLocalSession = async (clientSessionId, options = {}) => {
+  const { environment = process.env, platform = process.platform } = options;
+  const record = await readClaudeDesktopRecord({ clientSessionId,
+    claudeDesktopSessionId: claudeHostLocator(environment, platform),
+    account: environment.CLAUDE_CODE_ACCOUNT_UUID, organization: environment.CLAUDE_CODE_ORGANIZATION_UUID }, options);
+  return record?.sessionId ?? null;
+};
+
+export const readClaudeDesktopTitle = async (binding, options = {}) => {
+  const record = await readClaudeDesktopRecord(binding, options);
+  return typeof record?.title === "string" ? record.title : null;
 };
 
 const HOOK_REQUIRED_CODE = "TRELIO_RUNTIME_HOOK_REQUIRED";
@@ -900,6 +908,9 @@ const runPreToolUse = async (hookInput, emit = emitHookOutput, { shareBridgeSess
   const bridge = await loadWorkspaceBridgeModule();
   await saveRuntimeChatBinding({ configDirectory: bridge.resolveWorkspaceBridgeConfigDirectory(),
     origin, runtimeSessionId: state.runtimeSessionId, clientSessionId,
+    ...(claudeDesktopSessionId && state.claudeDesktopSessionId === claudeDesktopSessionId && {
+      claudeDesktopSessionId, account: process.env.CLAUDE_CODE_ACCOUNT_UUID,
+      organization: process.env.CLAUDE_CODE_ORGANIZATION_UUID }),
     clientFamily: state.observation?.clientFamily, expiresAt: state.expiresAt,
     readPrivateJsonFile: bridge.readPrivateJsonFile, writePrivateJsonFile: bridge.writePrivateJsonFile });
   if (process.platform === "win32" && shareBridgeSession) {

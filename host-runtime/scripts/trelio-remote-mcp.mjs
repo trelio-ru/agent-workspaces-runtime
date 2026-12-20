@@ -91,6 +91,7 @@ import {
   MacosKeychainHelperError,
   TrelioApiError,
   consumeMultiToolSkillCallReceipt,
+  synchronizeObservedRunTitle,
   diagnoseLocalPrerequisites,
   ensureBridgeCompatibility,
   ensureCompanyEncryptionContext,
@@ -6068,6 +6069,15 @@ const supportsFormElicitation = (clientCapabilities) => {
     );
 };
 
+// Forward only capabilities we can relay on this connection. UI metadata
+// stays outside TextContent and form answers travel on the original request.
+const desktopReviewCapabilities = (capabilities, requestClient) => ({
+  ...(capabilities?.extensions?.[MCP_APP_CLIENT_EXTENSION]
+    ? { extensions: { [MCP_APP_CLIENT_EXTENSION]: capabilities.extensions[MCP_APP_CLIENT_EXTENSION] } } : {}),
+  ...(typeof requestClient === "function" && supportsFormElicitation(capabilities)
+    ? { elicitation: { form: {} } } : {}),
+});
+
 const useProposalForm = (clientCapabilities, requestClient) =>
   !clientCapabilities?.extensions?.[MCP_APP_CLIENT_EXTENSION]
   && supportsFormElicitation(clientCapabilities)
@@ -9165,8 +9175,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         : null);
     // Keep the existing MultiTool vault identity so earlier grants remain
     // usable for Workspaces. Only a browser consent can extend their scopes.
-    const multiToolScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
-    let scopes, multiToolSecretScopes, activeRoute, session, initializing, sequence = 0;
+    const multiToolVaultScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
+    let scopes, activeRoute, session, initializing, sequence = 0;
     const nativeVault = (isLegacy) => vault ?? createRemoteMcpOAuthVault({ nativeClient,
       namespace: `native-trelio-${nativeClient}-v1${isLegacy ? "" : "-fippo"}`, credentialFile:
         path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient,
@@ -9187,18 +9197,11 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           || supported.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) {
         throw fail("TRELIO_HARNESS_OAUTH_METADATA_INVALID", "Fippo не предоставил актуальный каталог OAuth scopes.");
       }
-      if (isMultiTool && !multiToolScopes.every(scope => supported.includes(scope))) {
-        throw fail("TRELIO_MULTITOOL_SCOPES_UNAVAILABLE", "Fippo не предоставил разрешения для папки.");
-      }
-      if (isMultiTool) {
-        // Request only the additional permissions for locating a Secret and
-        // preparing its protected grant. Do not request Secret management.
-        multiToolSecretScopes = ["mcp:secrets:read", "mcp:secrets:checkout"].filter(scope => supported.includes(scope));
-      }
-      return scopes = isMultiTool ? multiToolScopes : [...new Set(supported)].sort();
+      return scopes = [...new Set(supported)].sort();
     };
     const grantIdentity = (resource) => ({ remoteMcp: { configFingerprint: crypto.createHash("sha256")
-      .update(JSON.stringify({ endpoint: resource, protocolVersion: PROTOCOL, scopes,
+      .update(JSON.stringify({ endpoint: resource, protocolVersion: PROTOCOL,
+        scopes: isMultiTool ? multiToolVaultScopes : scopes,
         ...(publicProfile ? { nativeClient } : {}) })).digest("hex") } });
     const lookupIdentity = (resource) => isCodex
       ? { fixedCodexGrant: { clientId: publicProfile.id, resource,
@@ -9228,7 +9231,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     };
     const config = (issuer = ORIGIN) => ({ schemaVersion: 3, endpoint: activeRoute.resource, protocolVersion: PROTOCOL,
       headers: Object.fromEntries(buildBridgeRequestHeaders(null)), authentication: {
-        type: "oauth2_pkce", scopes: isMultiTool ? [...multiToolScopes, ...multiToolSecretScopes] : scopes ?? [],
+        type: "oauth2_pkce", scopes: scopes ?? [],
         ...(activeRoute.resource === FIPPO_MCP_RESOURCE ? { clientIssuer: issuer } : {}),
       } });
     const credential = async (signal, onStage) => {
@@ -9263,7 +9266,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       const accessToken = token ?? await credential(signal, onStage);
       if (method === "tools/list") onStage?.("catalog_headers");
       const canRelayForm = method === "tools/call" && DESKTOP_REVIEW_FORM_TOOLS.has(params?.name)
-        && desktopProfile && requestClient && supportsFormElicitation(clientCapabilities);
+        && requestClient && supportsFormElicitation(clientCapabilities);
       const formLifetime = canRelayForm ? new AbortController() : null;
       const formSignal = formLifetime && (signal ? AbortSignal.any([signal, formLifetime.signal]) : formLifetime.signal);
       let handledServerRequest = false;
@@ -9751,7 +9754,7 @@ const projectDesktopLocalResult = (result, client, { workspaceToolName = TRELIO_
       return alias && alias !== name ? { ...action, [nameField]: alias } : action;
     }
     return client === "multitool" && action.server === DESKTOP_LOCAL_SERVER
-      && [workspaceToolName, TRELIO_LOCAL_ACTION_TOOL.name].includes(name) ? { ...action, server: "trelio" } : action;
+      && (name === workspaceToolName || CODEX_LOCAL_TOOL_NAMES.has(name)) ? { ...action, server: "trelio" } : action;
   };
   const payload = projectActionFields(source, project, client === "kimi-work");
   if (payload === source) return result;
@@ -9783,8 +9786,11 @@ const projectDesktopLocalResult = (result, client, { workspaceToolName = TRELIO_
  */
 export const createKimiMcpHandler = ({
   nativeClient = "kimi-work", multiTool = false,
-  connection = createHarnessConnection({ nativeClient }),
+  connection: injected, connect = clientCapabilities => multiTool
+    ? createMultiToolConnection({ clientCapabilities }) : createHarnessConnection({ nativeClient, clientCapabilities }),
 } = {}) => {
+  let connection = injected;
+  let apps = false;
   const textDesktopProfile = getTextDesktopProfile(nativeClient);
   const clientLabel = multiTool ? "Мультитул" : textDesktopProfile?.label ?? "Kimi Work";
   const errorPrefix = multiTool ? "TRELIO_MULTITOOL" : textDesktopProfile?.errorPrefix ?? "TRELIO_KIMI";
@@ -9811,9 +9817,7 @@ export const createKimiMcpHandler = ({
   const isArgumentObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
   const invalidInput = () => Object.assign(new Error(), { code: errorPrefix + "_INPUT_INVALID" });
   const unavailable = () => Object.assign(new Error(), { code: errorPrefix + "_TOOL_UNAVAILABLE" });
-  const denied = tool => stableNames.has(tool?.name)
-    || (tool?._meta?.ui?.visibility?.length > 0 && tool._meta.ui.visibility.every(value => value === "app"));
-  const publicTool = tool => {
+  const publicTool = (tool, direct = false) => {
     const result = structuredClone(tool);
     // These runtime-owned fields cannot be authored through this OAuth profile.
     // Keep native input/output schemas and annotations otherwise unchanged.
@@ -9821,28 +9825,30 @@ export const createKimiMcpHandler = ({
       if (result.inputSchema?.properties) delete result.inputSchema.properties[key];
       if (result.inputSchema?.required) result.inputSchema.required = result.inputSchema.required.filter(value => value !== key);
     }
-    delete result._meta;
+    if (!direct || !apps) delete result._meta;
     return result;
   };
   const isToolName = name => typeof name === "string" && /^[a-z][a-z0-9_]{0,119}$/u.test(name);
   const searchName = "search_trelio_tools";
-  const nativeCatalogue = async (signal, toolNames) => (await connection.listTools(signal, { toolNames }))
-    .filter(tool => !denied(tool) && (!toolNames || toolNames.includes(tool.name)));
+  const nativeCatalogue = async (signal, toolNames, direct = false) => (await connection.listTools(signal, { toolNames }))
+    .filter(tool => !stableNames.has(tool.name) && (direct && apps || !isAppOnlyCatalogTool(tool))
+      && (!toolNames || toolNames.includes(tool.name)));
   const textResult = (text, structuredContent) => ({ content: [{ type: "text", text }], structuredContent });
   // Direct and stable invocation share this exact catalogue gate and the
   // existing authenticated transport. The outer Kimi tool grants no access
   // to hidden tools and cannot synthesize proof, confirmation, or a retry.
-  const invokeNative = async (tools, name, input, signal) => {
+  const invokeNative = async (tools, name, input, signal, direct = false, requestClient) => {
     if (!tools.some(tool => tool.name === name)) throw unavailable();
     const args = structuredClone(input);
     for (const key of privateArgumentKeys) delete args[key];
-    const nativeResult = await connection.call(name, args, signal);
+    const nativeResult = await connection.call(name, args, signal, requestClient);
     // Short local tool names belong to Kimi. The other desktop clients
     // register the canonical names returned by Trelio.
     const result = multiTool || textDesktopProfile ? nativeResult : projectDesktopLocalResult(nativeResult, "kimi-work");
-    // Keep native structured results and media, but never pass App metadata
-    // through either invocation route.
+    // The generic recovery tools are model-facing. Only a negotiated
+    // native UI call may return hidden App metadata to the actual host.
     const publicResult = { content: result.content,
+      ...(direct && apps && result._meta ? { _meta: result._meta } : {}),
       ...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
       ...(result.isError === true ? { isError: true } : {}) };
     // Mirror complete authority and routing for text-only consumption without
@@ -9872,21 +9878,37 @@ export const createKimiMcpHandler = ({
     return textResult(multiTool || textDesktopProfile ? JSON.stringify(value) : "Use an exact result name with trelio_find_tools to read its schema.", value);
   };
   const instructions = multiTool
-    ? "This is the MultiTool OAuth channel for Fippo. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. For missing tools use trelio_find_tools and trelio_call_tool. MCP Apps are unavailable. Use the Fippo browser for protected secret entry. "
+    ? "This is the MultiTool OAuth channel for Fippo. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. For missing tools use trelio_find_tools and trelio_call_tool. Use the Fippo browser for protected secret entry. "
     : textDesktopProfile
-    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. Use the Fippo browser for protected secret entry. MCP Apps are unavailable. `
-    : "This is the Kimi Work OAuth channel. Use clientKind=kimi-work for local diagnostics and folder onboarding. Company client policy applies without model/effort verification or hooks. Never author runtimeSessionProof. OAUTH_CLIENT_DENIED needs an administrator decision. Call trelio_connect before using Fippo when disconnected. After connecting, continue the original request in the same chat. For missing remote tools use trelio_find_tools and trelio_call_tool. Use the Fippo browser for protected secret entry. MCP Apps are unavailable; ordinary exact text decisions use their native guarded tools. " + KIMI_LOCAL_INSTRUCTIONS;
-  const handler = async (message, { signal, notifyClient } = {}) => {
+    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. Use the Fippo browser for protected secret entry. `
+    : "This is the Kimi Work OAuth channel. Use clientKind=kimi-work for local diagnostics and folder onboarding. Company client policy applies without model/effort verification or hooks. Never author runtimeSessionProof. OAUTH_CLIENT_DENIED needs an administrator decision. Call trelio_connect before using Fippo when disconnected. After connecting, continue the original request in the same chat. For missing remote tools use trelio_find_tools and trelio_call_tool. Use the Fippo browser for protected secret entry. Use native guarded tools for text decisions. " + KIMI_LOCAL_INSTRUCTIONS;
+  const handler = async (message, { signal, notifyClient, clientCapabilities, requestClient } = {}) => {
     if (message?.jsonrpc !== "2.0" || message.id === undefined || message.id === null) return null;
     const reply = result => ({ jsonrpc: "2.0", id: message.id, result });
     try {
-      if (message.method === "initialize") return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
-        serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
-        capabilities: { tools: { listChanged: true } },
-        instructions: [instructions + connection.instructions(), CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n") });
+      if (message.method === "initialize") {
+        const capabilities = desktopReviewCapabilities(clientCapabilities ?? message.params?.capabilities, requestClient);
+        apps = Boolean(capabilities.extensions);
+        if (!injected) {
+          await connection?.close?.();
+          connection = connect(capabilities);
+        }
+        return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
+          serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
+          capabilities: { tools: { listChanged: true }, ...(apps ? { resources: {} } : {}) },
+          instructions: [instructions + connection.instructions(), CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n") });
+      }
       if (message.method === "ping") return reply({});
+      if (apps && message.method === "resources/list") {
+        try { return reply(await connection.listResources(signal)); }
+        catch (error) {
+          if (authCodes.has(error.code)) return reply({ resources: [] });
+          throw error;
+        }
+      }
+      if (apps && message.method === "resources/read") return reply(await connection.readResource(message.params.uri, signal));
       if (message.method === "tools/list") {
-        try { return reply({ tools: [...stableTools, ...(await nativeCatalogue(signal)).map(publicTool)] }); }
+        try { return reply({ tools: [...stableTools, ...(await nativeCatalogue(signal, undefined, true)).map(tool => publicTool(tool, true))] }); }
         catch (error) {
           if (authCodes.has(error.code)) return reply({ tools: stableTools });
           throw error;
@@ -9936,7 +9958,8 @@ export const createKimiMcpHandler = ({
       const result = await withTrelioCallBudget(callSignal => withPrivateProcessSession(async () => {
         if (isFind) return findNative(query, callSignal);
         if (!isToolName(name)) throw unavailable();
-        return invokeNative(await nativeCatalogue(callSignal, [name]), name, args, callSignal);
+        const direct = method !== callTool.name;
+        return invokeNative(await nativeCatalogue(callSignal, [name], direct), name, args, callSignal, direct, requestClient);
       }, callSignal), { signal, ...nativeTrelioToolBudget(isFind ? undefined : name) });
       return reply(result);
     } catch (error) {
@@ -9956,7 +9979,7 @@ export const createKimiMcpHandler = ({
       return reply({ ...textResult(`${code}: ${reason}${recovery.nextAction ? ` ${recovery.nextAction}` : ""}`, details), isError: true });
     }
   };
-  handler.close = () => connection.close?.();
+  handler.close = () => connection?.close?.();
   return handler;
 };
 
@@ -9983,11 +10006,14 @@ export const createKimiLocalMcpHandler = ({
   readOpenedRunIdentity = readOpenedWorkspaceRunIdentity, linkOpenedChat = linkFolderChat,
 } = {}) => async (message, options) => {
   const textDesktopProfile = getTextDesktopProfile(nativeClient);
-  const clientLabel = textDesktopProfile?.label ?? "Kimi Work";
   if (!message || message.jsonrpc !== "2.0") return null;
   const input = message.params?.arguments;
-  if (message.method === "resources/list") return { jsonrpc: "2.0", id: message.id, result: { resources: [] } };
-  if (message.method === "resources/read") return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "MCP Apps are unavailable in " + clientLabel } };
+  const apps = Boolean(options?.clientCapabilities?.extensions?.[MCP_APP_CLIENT_EXTENSION]);
+  if (!apps && message.method === "resources/list") return { jsonrpc: "2.0", id: message.id, result: { resources: [] } };
+  if (!apps && (message.method === "resources/read" || (message.method === "tools/call"
+      && LOCAL_TOOLS.some(tool => tool.name === message.params?.name && isAppOnlyCatalogTool(tool))))) {
+    return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "MCP UI extension not negotiated" } };
+  }
   const sanitized = structuredClone(message);
   if (kimiRoutes && sanitized.method === "tools/call" && Object.hasOwn(KIMI_CANONICAL_LOCAL_NAMES, sanitized.params?.name)) {
     sanitized.params.name = KIMI_CANONICAL_LOCAL_NAMES[sanitized.params.name];
@@ -10017,12 +10043,22 @@ export const createKimiLocalMcpHandler = ({
     response.result.instructions = KIMI_LOCAL_INSTRUCTIONS + (response.result.instructions ?? "");
   }
   if (message.method === "tools/list" && response?.result?.tools) {
-    const native = response.result.tools.filter(tool =>
-      !(tool._meta?.ui?.visibility?.length > 0 && tool._meta.ui.visibility.every(value => value === "app")));
+    // Never alter the shared catalogue when a text-only connection
+    // initializes alongside an Apps-capable one in the same host process.
+    const native = apps ? response.result.tools : response.result.tools
+      .filter(tool => !isAppOnlyCatalogTool(tool)).map(({ _meta, ...tool }) => tool);
     const aliases = kimiRoutes ? native.filter(tool => Object.hasOwn(KIMI_LOCAL_NAMES, tool.name)).map(tool => ({
       ...tool, name: KIMI_LOCAL_NAMES[tool.name], description: `${tool.name}: ${tool.description ?? ""}`,
     })) : [];
     response.result.tools = [...aliases, ...native];
+  }
+  if (!apps && message.method === "initialize" && response?.result?.capabilities) {
+    delete response.result.capabilities.resources;
+  }
+  if (!apps && message.method === "tools/call" && response?.result?._meta) {
+    // App grants are host metadata and never part of text fallback.
+    const { _meta, ...result } = response.result;
+    response.result = result;
   }
   if (kimiRoutes && message.method === "tools/call" && response?.result) {
     response.result = projectDesktopLocalResult(response.result, "kimi-work", { localTool: sanitized.params?.name });
@@ -10161,6 +10197,8 @@ async function linkFolderChat(origin, identity, chat, signal) {
     body: JSON.stringify({ folderId: registration.id, sessionId: chat.sessionId,
       leaseId: lease.leaseId, fencingToken: lease.fencingToken }),
   });
+  if (chat.title) await synchronizeObservedRunTitle({ origin, token, identity, signal,
+    observedChat: { provider, conversationId: registration.id + ":" + chat.sessionId, title: chat.title } });
 }
 
 // A slow open can finish after tools/call returned a transfer handle.
@@ -10191,7 +10229,10 @@ const observeFolderChat = async ({ origin, result, parameters, chat, signal,
 };
 
 export const createMultiToolConnection = ({
-  native = createHarnessConnection({ nativeClient: "multitool" }),
+  clientCapabilities = {},
+  native = createHarnessConnection({ nativeClient: "multitool", clientCapabilities }),
+  loadCatalogPermissions = loadLocalMcpCatalogPermissions,
+  readResource = readLocalProposalAppResource,
   local = createKimiLocalMcpHandler({ kimiRoutes: false }),
   origin = DEFAULT_ORIGIN,
   workspaceTool = TRELIO_WORKSPACE_ACTION_TOOL,
@@ -10202,18 +10243,29 @@ export const createMultiToolConnection = ({
 } = {}) => {
   const transferConnectionId = crypto.randomUUID();
   const transferScope = JSON.stringify([origin, transferConnectionId, transferConnectionId]);
-  const localTools = [workspaceTool, TRELIO_LOCAL_ACTION_TOOL, TRELIO_BROWSER_TOOL,
-    LOCAL_TOOLS.find(tool => tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)];
-  const localNames = new Set(localTools.map(tool => tool.name));
+  // MultiTool registers a single server. Reuse the common local catalogue,
+  // including its live management ACL and isolated encrypted App namespace.
+  // A hidden local operation must never fall through to the remote server.
+  const localOptions = { origin, browserConnectionId: transferConnectionId, codexMcpUnified: true,
+    clientCapabilities, loadCatalogPermissions, readResource };
+  const codexSetup = new Set(["open_codex_connection_wizard", CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_ACTION,
+    "plan_codex_trelio_hook_routing", "apply_codex_trelio_hook_routing"]);
+  const ownsLocal = name => name === workspaceTool.name || CODEX_LOCAL_TOOL_NAMES.has(name)
+    || name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX);
+  const localInventory = async (method, signal, params) => {
+    const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method, params }, { ...localOptions, signal });
+    if (!response?.result) throw multiToolUnavailable();
+    return response.result;
+  };
   const operationTools = Object.values(multiToolRoutes).map(({ name, fields, description }) => ({
     name, description,
     inputSchema: { type: "object", additionalProperties: false, required: fields,
       properties: Object.fromEntries(fields.map(field => [field, { type: "string", format: "uuid" }])) },
   }));
 
-  const execute = async (name, args, signal, multiToolSkillOwner = null, ownedTransferProgress) => {
+  const execute = async (name, args, signal, multiToolSkillOwner = null, ownedTransferProgress, requestClient) => {
     const response = await local({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name, arguments: args } }, { origin, signal, browserConnectionId: transferConnectionId, multiToolSkillOwner, ownedTransferProgress,
+      params: { name, arguments: args } }, { ...localOptions, signal, requestClient, multiToolSkillOwner, ownedTransferProgress,
       textCompatibility: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.parameters?.nativeTool === "get_agent_skill" });
     if (!response?.result) throw multiToolUnavailable();
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
@@ -10234,7 +10286,7 @@ export const createMultiToolConnection = ({
     });
   };
 
-  const invoke = async (name, args, signal, ownedTransferProgress) => {
+  const invoke = async (name, args, signal, ownedTransferProgress, requestClient) => {
     if (name === MULTITOOL_SCOPE_TOOL_NAME) {
       // This alias exposes only an exact read. It does not accept editing,
       // revision reuse or a caller-selected local continuation.
@@ -10270,8 +10322,15 @@ export const createMultiToolConnection = ({
       await linkObservedOpen(result, operation, args, chat, signal);
       return projectText(result);
     }
-    if (localNames.has(name)) {
-      const result = await execute(name, args, signal, multiToolSkillOwner, ownedTransferProgress);
+    if (ownsLocal(name)) {
+      if (codexSetup.has(name)) throw multiToolUnavailable();
+      if (name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX)) {
+        name = name.slice(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX.length);
+        if (!CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(name) || !clientCapabilities.extensions?.[MCP_APP_CLIENT_EXTENSION]) {
+          throw multiToolUnavailable();
+        }
+      }
+      const result = await execute(name, args, signal, multiToolSkillOwner, ownedTransferProgress, requestClient);
       // Some recoveries carry an explicit directory in a server-issued
       // envelope. Preserve that exact action and the shared response.
       if (name === workspaceTool.name) await linkObservedOpen(result, args.operation, args.parameters, chat, signal);
@@ -10283,7 +10342,7 @@ export const createMultiToolConnection = ({
     const result = name === "get_agent_instructions" && typeof args?.companySlug === "string"
       && !args.forEditing && !args.includeHistory
       ? await readScope(input, signal)
-      : projectDesktopLocalResult(await native.call(name, input, signal), "multitool", { workspaceToolName: workspaceTool.name });
+      : projectDesktopLocalResult(await native.call(name, input, signal, requestClient), "multitool", { workspaceToolName: workspaceTool.name });
     return projectText(projectPreparation(name, result, workspaceTool.name), name);
   };
 
@@ -10292,10 +10351,25 @@ export const createMultiToolConnection = ({
     async listTools(signal, { toolNames } = {}) {
       // Even for local names, keep the existing live OAuth/session gate.
       const remote = await native.listTools(signal, { toolNames });
-      return [multiToolScopeTool, ...operationTools, ...localTools, ...remote.filter(tool => !localNames.has(tool.name))]
+      const localTools = toolNames && !toolNames.some(ownsLocal) ? []
+        : (await localInventory("tools/list", signal)).tools
+          .filter(tool => !codexSetup.has(tool.name))
+          .map(tool => tool.name === TRELIO_WORKSPACE_ACTION_TOOL.name ? workspaceTool : tool);
+      return [multiToolScopeTool, ...operationTools, ...localTools, ...remote.filter(tool => !ownsLocal(tool.name))]
         .filter(tool => !toolNames || toolNames.includes(tool.name));
     },
-    async call(name, args, signal) {
+    async listResources(signal) {
+      const remote = await native.listResources(signal);
+      const local = await localInventory("resources/list", signal);
+      return { ...remote, resources: [...remote.resources.filter(item => !isCodexLocalResource(item.uri)),
+        ...local.resources.filter(item => item.uri.startsWith(LOCAL_PROPOSAL_RESOURCE_PREFIX))] };
+    },
+    async readResource(uri, signal) {
+      if (uri === CODEX_CONNECTION_RESOURCE) throw multiToolUnavailable();
+      return isCodexLocalResource(uri)
+        ? localInventory("resources/read", signal, { uri }) : native.readResource(uri, signal);
+    },
+    async call(name, args, signal, requestClient) {
       if (name === workspaceTool.name && ["transfer_status", "transfer_cancel"].includes(args?.operation)) {
         const result = projectBridgeTransfer(await observeBridgeTransfer(transferScope, args, signal));
         return projectText(projectDesktopLocalResult(result, "multitool", { workspaceToolName: workspaceTool.name }));
@@ -10306,7 +10380,7 @@ export const createMultiToolConnection = ({
           (workerSignal, onProgress) => invoke(name, args, workerSignal, onProgress));
         return projectText(projectDesktopLocalResult(result, "multitool", { workspaceToolName: workspaceTool.name }));
       }
-      return invoke(name, args, signal);
+      return invoke(name, args, signal, undefined, requestClient);
     },
     async close() {
       await bridgeTransfers().closeTransfers(transferOnConnection(transferConnectionId));
@@ -10702,12 +10776,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         catalogGeneration++;
         catalogListed = false;
         await connection?.close?.();
-        connection = connect({
-          ...(clientCapabilities?.extensions?.[MCP_APP_CLIENT_EXTENSION]
-            ? { extensions: { [MCP_APP_CLIENT_EXTENSION]: clientCapabilities.extensions[MCP_APP_CLIENT_EXTENSION] } } : {}),
-          ...(!isCodex && typeof requestClient === "function" && supportsFormElicitation(clientCapabilities)
-            ? { elicitation: { form: {} } } : {}),
-        }, { standaloneReadRecovery });
+        connection = connect(desktopReviewCapabilities(clientCapabilities, requestClient), { standaloneReadRecovery });
         // Leave most of the startup window to the signed loader and catalog.
         // An unavailable instruction bootstrap cannot hide the login tool.
         const bootstrapSignal = AbortSignal.any([AbortSignal.timeout(3_000), ...(signal ? [signal] : [])]);
@@ -10919,7 +10988,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             pairingRequired = error;
           }
         }
-        const result = await connection.call(name, args, callSignal, isCodex ? undefined : requestClient);
+        const result = await connection.call(name, args, callSignal, requestClient);
         // Observe the native envelope before client adaptation. This records
         // handoffs without dispatching them and retains reviewed text-only
         // codes without interpreting the tool's visible content.
@@ -11348,7 +11417,7 @@ export const runMultiToolStdioHost = (options = {}) => {
     throw new Error("TRELIO_MULTITOOL_PROFILE_REQUIRED");
   }
   return runStdioHost({ ...options, origin: DEFAULT_ORIGIN,
-    handleMessage: desktopPresentation(createKimiMcpHandler({ connection: options.connection ?? createMultiToolConnection(), multiTool: true })),
+    handleMessage: desktopPresentation(createKimiMcpHandler({ connection: options.connection, multiTool: true })),
     migrateClientConfiguration: async () => null, preservePlugin: () => null,
   });
 };

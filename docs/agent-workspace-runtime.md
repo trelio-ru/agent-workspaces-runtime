@@ -5154,7 +5154,11 @@ existing route presentation.
 Protected read and saving remain
 `not_checked` until their independent evidence. Complete structuredContent and
 native media remain native MCP values; hidden App grants are never flattened
-into text. App-only methods are unavailable. Exact textual human decisions keep their normal
+into text. Desktop stdio hosts negotiate MCP Apps using the UI extension
+from initialize. Only native UI calls carry App-only actions and private
+metadata. Model-facing discovery and generic invocation cannot access either.
+With form elicitation, forward a review on the same authenticated session.
+Exact textual human decisions keep their normal
 backend guards. Diagnosis/folder setup use `clientKind=kimi-work`, AGENTS.md and
 the SAME planner/apply/CAS without foreign configuration migration.
 The shared managed block reminds Kimi to use real MCP calls, its stable remote
@@ -5548,7 +5552,7 @@ TextContent через общий single-copy projector. Локальный ка
 полные имена инструментов из native маршрута. Поиск или вызов точного
 локального имени на удалённом сервере возвращает
 `TRELIO_MIMO_LOCAL_TOOL_REQUIRED` и канонический инструмент
-`trelio-remote-skills` до удалённого вызова. App-only инструменты недоступны. Диагностика и планы
+`trelio-remote-skills` до удалённого вызова. Карточки зависят от поддержки MCP Apps клиентом. Диагностика и планы
 привязки папки проверяют `clientKind=mimo-desktop` и существующий `AGENTS.md`.
 Изоляция процессов и защищённый доступ проверяются раздельно.
 
@@ -5570,7 +5574,7 @@ separately from MiMo and the other clients.
 
 The two lanes keep canonical tool names, native scope/ACL and complete authority
 and continuation payloads in the shared TextContent projection. The local lane
-preserves the host's App restrictions. Use `clientKind=minimax-code`
+negotiates MCP Apps through the same UI extension. Use `clientKind=minimax-code`
 for the native folder planner, protected-read diagnostics and browser binding.
 The folder plan updates the managed `AGENTS.md` range. MiniMax Code reads task
 and folder materials through the existing bridge.
@@ -5593,7 +5597,7 @@ and folder materials through the existing bridge.
 Второй выполняет локальные действия, диагностику и привязку папки с тем же
 `clientKind`. Используется общий механизм подготовки `AGENTS.md`.
 Текстовые ответы содержат полные правила и аргументы локального действия.
-Модель и уровень рассуждений не подтверждаются. Интерактивные MCP Apps недоступны.
+Модель и уровень рассуждений не подтверждаются. MCP Apps зависят от возможностей клиента.
 
 При подтверждении браузера с `folderPath` хост регистрирует выбранную папку
 компании и сверяет её с сервером. Для уже привязанных компьютеров папка
@@ -5623,13 +5627,23 @@ OpenCode передаёт `params._meta["ai.opencode/sessionID"]` с вызов�
 У пилотных подключений к этому же ресурсу сохраняется прежний
 issuer `https://trelio.ru` и discovery по пути с суффиксом `/mcp`. Хост хранит
 разрешения разных ресурсов в отдельных ячейках ОС.
-Начальный grant
-запрашивает `mcp:read`, `mcp:workspaces:read` и `mcp:workspaces:write`.
-Для поиска и защищённой подстановки секретов в запрос согласия входят также
-доступные `mcp:secrets:read` и `mcp:secrets:checkout`. Для ранее выданных
-прав сохраняется ключ хранилища. Расширение требует нового согласия OAuth.
+Запрос OAuth использует полный каталог разрешений Fippo. Старый ключ ячейки
+сохраняется. Расширение прав требует нового согласия пользователя.
 Keychain, pairing, реестр Run и encrypted device имеют собственную namespace.
-Компания применяет независимый opt-in в строгом режиме. Hooks Codex/Claude и MCP Apps в этом клиенте не используются.
+В строгом режиме действует общее разрешение по умолчанию. Хост объединяет
+удалённый и локальный каталоги с проверкой прав участника. Для зашифрованных
+карточек используются отдельные локальные URI и имена действий.
+При открытии Run расширение берёт название из SDK той же корневой сессии
+в одноразовую приватную квитанцию. Только после привязки на том же устройстве
+bridge сверяет идентификатор беседы и сохраняет название с проверкой версии
+через GET/PUT runs/:runId/client-conversation. В зашифрованной компании на
+сервер уходит только ссылка на защищённое поле. Ошибка не блокирует открытие.
+
+Claude Desktop использует этот же маршрут. Подтверждённый hook сохраняет
+в приватной записи до истечения сессии только идентификаторы для поиска
+точной вкладки. После сверки провайдера и вкладки с сервером bridge читает
+название из записи приложения, повторно сверяя CLI-сессию и локальный
+режим. В индексе нет названия или переписки.
 
 Явный план привязки выбранной папки MultiTool включает
 `.gigatool/plugins/trelio.js` в тот же CAS/apply. Пишется только маленький

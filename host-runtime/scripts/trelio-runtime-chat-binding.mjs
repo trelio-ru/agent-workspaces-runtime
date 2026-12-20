@@ -43,36 +43,55 @@ export const runtimeChatBindingPath = ({ configDirectory, runtimeSessionId }) =>
 };
 
 // The optional UI label below cannot authorize admission, credentials or tasks.
-const matchesBinding = (value, { origin, runtimeSessionId, now = Date.now() }) => (
+const matchesSession = (value, { origin, runtimeSessionId, now = Date.now() }) => (
   value?.schemaVersion === 1
   && value.origin === new URL(origin).origin
   && value.runtimeSessionId === runtimeSessionId?.toLowerCase()
-  && UUID.test(String(value.codexThreadId))
   && Number.isFinite(Date.parse(value.expiresAt))
   && Date.parse(value.expiresAt) > now
   && Date.parse(value.expiresAt) <= now + 24 * 60 * 60 * 1000
 );
 
+const matchesBinding = (value, options) => matchesSession(value, options) && UUID.test(String(value.codexThreadId));
+
+// Claude Desktop uses a separate host tab and CLI engine. Only its verified
+// hook can supply this locator. Keep UUIDs in the same expiring owner-only
+// index so an open in a persistent MCP process never scans local accounts.
+const claudeTab = /^local_[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const matchesClaude = (value, options) => matchesSession(value, options)
+  && typeof value.claudeDesktopSessionId === "string" && claudeTab.test(value.claudeDesktopSessionId) && !value.codexThreadId
+  && [value.clientSessionId, value.account, value.organization].every(id => typeof id === "string" && UUID.test(id));
+
+export const readClaudeChatBinding = async options => {
+  try {
+    const file = runtimeChatBindingPath(options);
+    if (!file) return null;
+    const value = await options.readPrivateJsonFile(file, { maximumBytes: MAX_BYTES });
+    return matchesClaude(value, options) ? value : null;
+  } catch { return null; }
+};
+
 /**
  * The current hook event, not the long-lived MCP environment, selects the chat.
- * Keep only its UUID and the original registered expiry in a private exact-ID
+ * Keep only its UUID locators and original registered expiry in a private
  * record. Never copy titles, transcripts, signing keys or proofs into this index.
  * A hook can hydrate an already registered pre-upgrade session without rotating
  * its key/model/expiry. Different model snapshots keep their own runtime IDs.
  */
 export const saveRuntimeChatBinding = async (options) => {
   const { clientSessionId, clientFamily, expiresAt, readPrivateJsonFile, writePrivateJsonFile } = options;
-  if (clientFamily !== "codex" || !UUID.test(String(clientSessionId))) return false;
+  const claude = clientFamily === "claude-code" && options.claudeDesktopSessionId;
+  if ((!claude && clientFamily !== "codex") || !UUID.test(String(clientSessionId))) return false;
   try {
     const file = runtimeChatBindingPath(options);
     if (!file) return false;
     const value = { schemaVersion: 1, origin: new URL(options.origin).origin,
       runtimeSessionId: options.runtimeSessionId.toLowerCase(),
-      codexThreadId: clientSessionId.toLowerCase(), expiresAt };
-    if (!matchesBinding(value, options)) return false;
+      ...(claude ? { claudeDesktopSessionId: claude, clientSessionId, account: options.account, organization: options.organization }
+        : { codexThreadId: clientSessionId.toLowerCase() }), expiresAt };
+    if (!(claude ? matchesClaude : matchesBinding)(value, options)) return false;
     const existing = await readPrivateJsonFile(file, { maximumBytes: MAX_BYTES });
-    if (Object.keys(existing).length) return matchesBinding(existing, options)
-      && existing.codexThreadId === value.codexThreadId && existing.expiresAt === expiresAt;
+    if (Object.keys(existing).length) return Object.keys(value).every(key => value[key] === existing[key]);
     await writePrivateJsonFile(file, value);
     return true;
   } catch {

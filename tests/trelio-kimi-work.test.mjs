@@ -1233,3 +1233,85 @@ test("a fresh public Kimi manifest uses Fippo throughout", async t => {
     else process.env.FIPPO_MCP_NAMES = previous;
   }
 });
+
+test("desktop UI is negotiated per connection and never exposed through a discovery wrapper", async () => {
+  const extension = { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } };
+  const requestClient = async () => ({ action: "cancel" });
+  const rpc = (method, params) => ({ jsonrpc: "2.0", id: 1, method, params });
+  for (const nativeClient of ["kimi-work", "mimo-desktop", "minimax-code", "opencode-desktop", "multitool"]) {
+    let negotiated;
+    const handler = createKimiMcpHandler({ nativeClient, multiTool: nativeClient === "multitool", connect: capabilities => {
+      negotiated = capabilities;
+      return { instructions: () => "", listTools: async () => [
+        { name: "render_task_proposals", _meta: { ui: { resourceUri: "ui://test" } } },
+        { name: "apply_proposal", _meta: { ui: { visibility: ["app"] } } },
+      ], listResources: async () => ({ resources: [{ uri: "ui://test" }] }),
+      readResource: async uri => ({ contents: [{ uri }] }),
+      call: async (name, input, signal, relay) => {
+        assert.equal(relay, requestClient);
+        return { ...output({ saved: true }), _meta: { privateAppGrant: true } };
+      } };
+    } });
+    const context = { requestClient, clientCapabilities: { extensions: extension, elicitation: { form: {} }, unrelated: {} } };
+    const initialized = await handler(rpc("initialize"), context);
+    assert.deepEqual(negotiated, { extensions: extension, elicitation: { form: {} } });
+    assert.deepEqual(initialized.result.capabilities.resources, {});
+    assert.equal((await handler(rpc("resources/list"))).result.resources[0].uri, "ui://test");
+    assert.equal((await handler(rpc("resources/read", { uri: "ui://test" }))).result.contents[0].uri, "ui://test");
+    assert.equal((await handler(rpc("tools/list"))).result.tools.at(-1).name, "apply_proposal");
+    const result = (await handler(call("render_task_proposals"), context)).result;
+    assert.ok(result._meta.privateAppGrant);
+    assert.doesNotMatch(JSON.stringify(result.content), /privateAppGrant/u);
+    const wrapped = name => handler(call("trelio_call_tool", { name, arguments: {} }), context);
+    assert.equal((await wrapped("render_task_proposals")).result._meta, undefined);
+    assert.equal((await wrapped("apply_proposal")).result.isError, true);
+    await handler(rpc("initialize"), { clientCapabilities: { elicitation: {} }, requestClient });
+    assert.deepEqual(negotiated, { elicitation: { form: {} } });
+    assert.equal((await handler(call("apply_proposal"), context)).result.isError, true);
+    assert.equal((await handler(call("render_task_proposals"), context)).result._meta, undefined);
+    await handler.close();
+  }
+});
+
+test("MultiTool shares the live local skill ACL and routes encrypted cards exclusively to the local host", async () => {
+  const { createMultiToolConnection } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  let privileged = true;
+  const connection = createMultiToolConnection({
+    clientCapabilities: { extensions: { "io.modelcontextprotocol/ui": {} } },
+    readResource: async (_origin, uri) => ({ uri }),
+    loadCatalogPermissions: async () => ({ companySkillManagement: privileged, companySkillAuthoring: privileged }),
+    native: { listTools: async () => [], listResources: async () => ({ resources: [] }),
+      readResource: () => assert.fail("encrypted resource went upstream"),
+      call: () => assert.fail("local action went upstream") },
+    local: async message => ({ result: output({ name: message.params.name }) }),
+  });
+  const names = (await connection.listTools()).map(tool => tool.name);
+  assert.ok(names.includes("use_private_agent_skill_drafts") && names.includes("create_company_private_agent_skill"));
+  assert.ok(names.includes("call_remote_agent_skill_tool") && names.includes("render_trelio_local_proposal"));
+  assert.ok(!names.includes("open_codex_connection_wizard"));
+  const action = names.find(name => name.startsWith("trelio_local_"));
+  assert.equal((await connection.call(action, {})).structuredContent.name, action.slice("trelio_local_".length));
+  const { resources } = await connection.listResources();
+  assert.equal(resources.length, 1);
+  assert.match(resources[0].uri, /local\/unified/u);
+  assert.equal((await connection.readResource(resources[0].uri)).contents[0].uri, resources[0].uri);
+  privileged = false;
+  assert.equal((await connection.listTools()).some(tool => tool.name === "create_company_private_agent_skill"), false);
+  await connection.close();
+});
+
+test("a text-only local connection neither advertises resources nor receives hidden card grants", async () => {
+  const defs = [{ name: "render_trelio_local_proposal", _meta: { ui: { resourceUri: "ui://test" } } },
+    { name: "only_in_app", _meta: { ui: { visibility: ["app"] } } }];
+  const handle = createKimiLocalMcpHandler({ nativeClient: "opencode-desktop",
+    localMessage: async ({ method }) => ({ result: method === "initialize" ? { capabilities: { resources: {} } }
+      : method === "tools/list" ? { tools: defs } : output({ saved: true }) }) });
+  const request = (method, options) => handle({ jsonrpc: "2.0", id: 1, method }, options);
+  assert.deepEqual((await request("initialize")).result.capabilities, {});
+  assert.deepEqual((await request("tools/list")).result.tools, [{ name: defs[0].name }]);
+  assert.equal((await handle(call(defs[0].name))).result._meta, undefined);
+  const ui = { clientCapabilities: { extensions: { "io.modelcontextprotocol/ui": {} } } };
+  assert.ok((await request("initialize", ui)).result.capabilities.resources);
+  assert.equal((await request("tools/list", ui)).result.tools[0]._meta.ui.resourceUri, "ui://test");
+  assert.ok((await handle(call(defs[0].name), ui)).result._meta);
+});

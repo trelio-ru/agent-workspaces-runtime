@@ -344,11 +344,11 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       if (url === "https://fippo.to/.well-known/oauth-protected-resource") {
         return { body: { resource: "https://fippo.to/mcp", authorization_servers: ["https://fippo.to"] } };
       }
-      if (url.startsWith("https://trelio.ru/")) return { body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write", "mcp:secrets:read", "mcp:secrets:checkout", "mcp:secrets:write"] } };
+      if (url.startsWith("https://trelio.ru/")) return { body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write", "mcp:secrets:read", "mcp:secrets:checkout", "mcp:secrets:write", "mcp:tasks:create", "mcp:comments:create"] } };
       if (url.includes(".well-known")) return { body: { issuer: "https://fippo.to",
         authorization_endpoint: "https://fippo.to/oauth/authorize", token_endpoint: "https://fippo.to/oauth/token",
         registration_endpoint: "https://fippo.to/oauth/register", code_challenge_methods_supported: ["S256"],
-        scopes_supported: ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write", "mcp:secrets:read", "mcp:secrets:checkout", "mcp:secrets:write"] } };
+        scopes_supported: ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write", "mcp:secrets:read", "mcp:secrets:checkout", "mcp:secrets:write", "mcp:tasks:create", "mcp:comments:create"] } };
       if (url.endsWith("/register")) return { body: { client_id: "synthetic-native", token_endpoint_auth_method: "none",
         redirect_uris: JSON.parse(request.body).redirect_uris } };
       assert.equal(url, "https://fippo.to/oauth/token");
@@ -385,7 +385,8 @@ for (const nativeClient of ["codex", "kimi-work", "multitool", "deepseek-harness
       assert.equal(authorization.searchParams.get("resource"), "https://fippo.to/mcp");
       if (nativeClient === "multitool") {
         assert.deepEqual(authorization.searchParams.get("scope").split(" ").sort(),
-          ["mcp:read", "mcp:secrets:checkout", "mcp:secrets:read", "mcp:workspaces:read", "mcp:workspaces:write"]);
+          ["mcp:comments:create", "mcp:read", "mcp:secrets:checkout", "mcp:secrets:read", "mcp:secrets:write",
+            "mcp:tasks:create", "mcp:workspaces:read", "mcp:workspaces:write"]);
       }
       assert.equal(pending.browser.nativeCode, 5);
       assert.ok(Date.parse(pending.expiresAt) > Date.now() + 590_000);

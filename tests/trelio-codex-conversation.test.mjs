@@ -1560,6 +1560,37 @@ test("timeout, malformed and oversized responses close the optional child", asyn
   assert.equal(server.killed, true);
 });
 
+test("observed client titles require an exact provider and conversation before encryption", async () => {
+  const observedChat = { provider: "multitool", conversationId: id + ":ses_Native", title: "Название" };
+  const conversation = { ...snapshot, provider: observedChat.provider, conversationId: observedChat.conversationId };
+  for (const other of [{ provider: "opencode-desktop" }, { conversationId: id }]) {
+    assert.equal(await syncRunCodexConversationTitle({ observedChat, readConversation: async () => ({ ...conversation, ...other }),
+      readTitle: assert.fail, protectTitle: assert.fail, writeTitle: assert.fail }), false);
+  }
+  let written;
+  assert.equal(await syncRunCodexConversationTitle({ observedChat, readConversation: async () => conversation,
+    readTitle: assert.fail, protectTitle: async title => title === observedChat.title ? "protected" : assert.fail(),
+    writeTitle: async body => { written = body; } }), true);
+  assert.deepEqual(written, { conversationId: observedChat.conversationId,
+    expectedStateHash: snapshot.expectedStateHash, title: "protected" });
+});
+
+test("Claude reads its private title only after the bridge confirms the exact local tab", async () => {
+  const observedChat = { provider: "claude", conversationId: "local_" + id, readTitle: async () => "Local title" };
+  const conversation = { ...snapshot, provider: observedChat.provider, conversationId: observedChat.conversationId };
+  let reads = 0, written;
+  const sync = current => syncRunCodexConversationTitle({
+    observedChat: { ...observedChat, readTitle: () => { reads++; return observedChat.readTitle(); } },
+    readConversation: async () => current, readTitle: assert.fail,
+    protectTitle: async title => title, writeTitle: async body => { written = body; },
+  });
+  assert.equal(await sync({ ...conversation, conversationId: id }), false);
+  assert.equal(reads, 0);
+  assert.equal(await sync(conversation), true);
+  assert.equal(reads, 1);
+  assert.equal(written.title, "Local title");
+});
+
 test("missing verified locator never starts title discovery", async () => {
   let reads = 0;
   for (const conversation of [null, { ...snapshot, conversationId: "unsupported" }, { ...snapshot, expectedStateHash: null }]) {

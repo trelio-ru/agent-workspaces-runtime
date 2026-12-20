@@ -31,7 +31,7 @@ import {
   cleanupStaleRuntimeSessions,
   formatRuntimeHookFailure,
   isProtectedTrelioToolName,
-  observeClaudeDesktopLocalSession,
+  observeClaudeDesktopLocalSession, readClaudeDesktopTitle,
   recoverHookHostRuntimeUpgrade,
   resolveTrelioMcpToolName,
 } from "../host-runtime/scripts/trelio-runtime-session.mjs";
@@ -52,7 +52,7 @@ import {
 import { readDiagnosticJournal } from "../host-runtime/scripts/trelio-diagnostic-journal.mjs";
 import { pluginDirectory } from "./test-layout.mjs";
 import { TRELIO_COMPACTION_RECOVERY_CONTEXT } from "../host-runtime/scripts/trelio-context-recovery.mjs";
-import { readRuntimeChatBinding, saveRuntimeChatBinding, runtimeChatBindingPath } from "../host-runtime/scripts/trelio-runtime-chat-binding.mjs";
+import { readRuntimeChatBinding, readClaudeChatBinding, saveRuntimeChatBinding, runtimeChatBindingPath } from "../host-runtime/scripts/trelio-runtime-chat-binding.mjs";
 import { readPrivateJsonFile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { prepareRuntimeProofSubmission, runtimeProofBindingPath } from "../host-runtime/scripts/trelio-runtime-proof-preparation.mjs";
 
@@ -184,6 +184,20 @@ test("only an exact private Claude Desktop Code Local record supplies a continua
   const home = path.resolve("fixture-home");
   const record = { sessionId: native, cliSessionId: engine, cwd: path.resolve("project") };
   const opts = { platform: "darwin", environment, home };
+  let saved;
+  const bindingOptions = { configDirectory: home, origin: "https://binding.invalid", runtimeSessionId: crypto.randomUUID(),
+    clientSessionId: engine, clientFamily: "claude-code", claudeDesktopSessionId: native,
+    account: environment.CLAUDE_CODE_ACCOUNT_UUID, organization: environment.CLAUDE_CODE_ORGANIZATION_UUID,
+    expiresAt: new Date(Date.now() + 60000).toISOString(),
+    readPrivateJsonFile: async () => saved ?? {}, writePrivateJsonFile: async (_, value) => { saved = value; } };
+  assert.ok(await saveRuntimeChatBinding(bindingOptions));
+  const binding = await readClaudeChatBinding(bindingOptions);
+  assert.equal(await readRuntimeChatBinding(bindingOptions), null);
+  assert.equal(await readClaudeChatBinding({ ...bindingOptions, now: Date.parse(bindingOptions.expiresAt) }), null);
+  assert.equal(await readClaudeDesktopTitle(binding, { ...opts, read: async () => ({ ...record, title: "Local title" }) }), "Local title");
+  assert.equal(await readClaudeDesktopTitle(binding, { ...opts, read: async () => ({ ...record,
+    cliSessionId: crypto.randomUUID(), title: "Unrelated" }) }), null);
+  assert.ok(!JSON.stringify(saved).includes("Local title"));
   assert.equal(await observeClaudeDesktopLocalSession(engine, { ...opts, read: async (file, options) => {
     assert.equal(file, path.join(home, "Library", "Application Support", "Claude", "claude-code-sessions",
       environment.CLAUDE_CODE_ACCOUNT_UUID, environment.CLAUDE_CODE_ORGANIZATION_UUID, native + ".json"));

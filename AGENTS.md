@@ -3089,6 +3089,13 @@ replay after display failure. Test real registry/storage reopening and refusals.
 Folder planner и apply dispatcher используют общий exact client predicate;
 проверяй returned action целиком для setup и refresh, а не только file writer.
 Public plugin shell для этого клиента не меняется.
+Negotiate MCP Apps and review forms by initialize capabilities across desktop
+clients. Keep App-only tools out of model wrappers. MultiTool shares the same
+scopes and local skill ACL, with separate encrypted App routes in its single
+server. Its exact private open receipt can synchronize the observed title
+after the server confirms the same Run, provider, bridge and conversation.
+Claude Desktop uses the same title route with a verified local tab and CLI
+session. Keep only its expiring UUID locators in the private hook index.
 Kimi Work uses its own default-allow OAuth profile and the SAME bridge/data
 plane, without foreign hooks. The installer generates a fresh private import
 from signed code so Plugin Builder can update metadata without blocking later

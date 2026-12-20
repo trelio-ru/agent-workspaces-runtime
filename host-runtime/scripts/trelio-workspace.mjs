@@ -43,7 +43,7 @@ import {
   readCodexPluginEnablement, readCodexAssistantMarketplaceSource,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
-import { readRuntimeChatBinding, normalizeRuntimeChatId, loadNativeCodexBridgeToken,
+import { readRuntimeChatBinding, readClaudeChatBinding, normalizeRuntimeChatId, loadNativeCodexBridgeToken,
   nativeCodexBridge, nativeCodexBridgeChildEnvironment, withNativeCodexBridgeChild } from "./trelio-runtime-chat-binding.mjs";
 import {
   WorkspaceActiveRunRequiredError,
@@ -15423,6 +15423,14 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
   // Exact open-команду строит уже допущенный MCP-вызов. Модельная политика
   // использует только server-side runtime session, созданную trusted hook.
   const runtimeSessionId = parseRuntimeSessionOption(options);
+  const syncOpenTitle = async (metadata, companyEncryption) => {
+    const binding = runtimeSessionId && await readClaudeChatBinding({
+      configDirectory: resolveWorkspaceBridgeConfigDirectory(), origin, runtimeSessionId, readPrivateJsonFile,
+    });
+    const observedChat = binding ? { provider: "claude", conversationId: binding.claudeDesktopSessionId,
+      readTitle: async () => (await import("./trelio-runtime-session.mjs")).readClaudeDesktopTitle(binding) } : undefined;
+    await synchronizeRunCodexTitle({ metadata, workspaceOrigin, token, companyEncryption, observedChat });
+  };
   // Read the private pipe only after compatibility/routing: if the initial
   // preflight hands off to an updated bridge, its child still owns this input.
   // Older servers ignore the optional navigation header.
@@ -16089,7 +16097,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     });
     await writeWorkspaceFilesInventory(metadataPath, workspaceFiles);
     await registerOpenedRoot();
-    await synchronizeRunCodexTitle({ metadata: refreshedMetadata, workspaceOrigin, token, companyEncryption });
+    await syncOpenTitle(refreshedMetadata, companyEncryption);
     process.stdout.write(`${workspaceDirectory}\n`);
     return;
   }
@@ -16237,7 +16245,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     await writeWorkspaceFilesInventory(metadataPath, metadata);
     openFailure = "TRELIO_WORKSPACE_REGISTRY_FAILED";
     await registerOpenedRoot();
-    await synchronizeRunCodexTitle({ metadata, workspaceOrigin, token, companyEncryption });
+    await syncOpenTitle(metadata, companyEncryption);
     process.stdout.write(`${workspaceDirectory}\n`);
   } catch (error) {
     if (error instanceof Error && Object.isExtensible(error)) error.workspaceOpenFailure = openFailure;
@@ -17212,16 +17220,34 @@ const withRun = async (handler, { validateMetadata } = {}) => {
   });
 };
 
-export const synchronizeRunCodexTitle = async ({ metadata, workspaceOrigin, token, companyEncryption, readTitle }) => {
+// A title follows the same data plane as the verified Run. This optional
+// step cannot enroll a device, request a key or send plaintext on failure.
+export const synchronizeObservedRunTitle = async ({ origin, token, identity, observedChat, signal }) => {
+  const { navigationLease, workspaceId, runId } = identity;
+  if (!navigationLease || !observedChat?.title) return;
+  const routing = await resolveBridgeDataPlaneRouting({ origin, token, workspaceId, signal });
+  if (routing.company.id !== navigationLease.company.id || !["plain", "encrypted"].includes(routing.encryptionState)) return;
+  const companyEncryption = routing.encryptionState === "encrypted"
+    ? await ensureCompanyEncryptionContext({ origin, requestOrigin: routing.requestOrigin, token,
+      company: routing.company, existingOnly: true, signal }) : null;
+  if (routing.encryptionState === "encrypted" && !companyEncryption) return;
+  await synchronizeRunCodexTitle({ metadata: { ...navigationLease, runId }, workspaceOrigin: routing.requestOrigin,
+    token, companyEncryption, observedChat, signal });
+};
+
+export const synchronizeRunCodexTitle = async ({ metadata, workspaceOrigin, token, companyEncryption, readTitle,
+  observedChat, signal: parentSignal }) => {
   // The private Run endpoint owns eligibility for every Workspace scope,
   // including project/company and unfiled Workspaces. A task-only local guard
   // would silently skip their already verified personal conversation links.
   // No locator is inferred here: absent/denied server metadata still stops
   // discovery before App Server access, encryption or a title mutation.
-  const endpoint = `/api/agent-workspaces/runs/${metadata.runId}/codex-conversation`;
+  const endpoint = `/api/agent-workspaces/runs/${metadata.runId}/${observedChat ? "client" : "codex"}-conversation`;
+  const deadline = signal => parentSignal ? AbortSignal.any([parentSignal, signal]) : signal;
   await syncRunCodexConversationTitle({
-    readTitle,
+    readTitle, observedChat,
     readConversation: async (signal) => {
+      signal = deadline(signal);
       let snapshot;
       for (const delayMs of [0, 100, 200, 400]) {
         if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -17243,6 +17269,7 @@ export const synchronizeRunCodexTitle = async ({ metadata, workspaceOrigin, toke
       })).conversation;
     },
     protectTitle: async (title, signal) => {
+      signal = deadline(signal);
       if (!companyEncryption) return title;
       // Reuse the existing field-bound api.browser_mutation title payload.
       // Neither a title nor its plaintext hash is written to Run files/logs.
@@ -17255,7 +17282,7 @@ export const synchronizeRunCodexTitle = async ({ metadata, workspaceOrigin, toke
       return protectedValues.value.title;
     },
     writeTitle: async (body, signal) => readJsonResponse(await request(workspaceOrigin, token, endpoint, {
-      method: "PUT", headers: { "content-type": "application/json" }, signal,
+      method: "PUT", headers: { "content-type": "application/json" }, signal: deadline(signal),
       body: JSON.stringify({ ...body, leaseId: metadata.leaseId, fencingToken: metadata.fencingToken }),
     })),
   });
@@ -23117,7 +23144,7 @@ export const buildKimiWorkBundle = ({ pluginRoot, nodePath = process.execPath })
         displayName: "Fippo Agent Workspaces", iconUrl: "https://fippo.to/favicon-v2.png",
       },
       mcpServers: { fippo: server("remote"), "fippo-remote-skills": server("local") },
-      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${brandedInstall() ? "get_agent_instructions for the exact scope and the pinned instructions on Run open" : path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. MCP Apps are unavailable. For protected secret entry use the Fippo browser. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
+      systemPrompt: `Use Fippo in Kimi Work with clientKind=kimi-work. Connect via fippo_connect. Never use Codex/Claude hooks or author runtimeSessionProof. Read the applicable Fippo workflow from ${brandedInstall() ? "get_agent_instructions for the exact scope and the pinned instructions on Run open" : path.join(pluginRoot, "skills", "trelio-workspace-worker", "SKILL.md")} before Workspace work. For protected secret entry use the Fippo browser. OAuth, protected read, bridge and saved Workspace are separate checks; report only verified results.` }, null, 2)}\n`,
     "bootstrap.mjs": `// Generated bootstrap; the official loader owns update, verification and startup.\nimport { runHostRuntimeLoader } from ${JSON.stringify(loader)};\nconst profile = process.argv[2];\nif (process.argv.length !== 3 || !['remote','local'].includes(profile)) throw new Error('TRELIO_KIMI_PROFILE_INVALID');\nif (Number(process.versions.node.split('.')[0]) < 22) throw new Error('TRELIO_NODE_22_REQUIRED');\nprocess.env.TRELIO_WORKSPACE_CLIENT_PROFILE = 'kimi-work';\nprocess.env.FIPPO_MCP_NAMES = '1';\nprocess.exitCode = await runHostRuntimeLoader({ rawArguments: ['mcp','--kimi-work',profile] });\n`,
   };
 };

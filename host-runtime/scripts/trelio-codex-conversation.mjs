@@ -346,16 +346,22 @@ const readCodexProjectById = (projectId, options) => readCodexConversationMetada
  */
 export const syncRunCodexConversationTitle = async ({
   readConversation, readTitle = readCodexConversationTitle, protectTitle, writeTitle,
-  timeoutMs = 6000,
+  timeoutMs = 6000, observedChat,
 }) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const { signal } = controller;
   try {
     const conversation = await readConversation(signal);
-    if (!conversation || !UUID.test(String(conversation.conversationId))
-      || !/^[0-9a-f]{64}$/u.test(String(conversation.expectedStateHash))) return false;
-    const title = await readTitle(conversation.conversationId, { signal });
+    if (!conversation || !/^[0-9a-f]{64}$/u.test(String(conversation.expectedStateHash))) return false;
+    // A native adapter already saw the client title. Compare both parts of
+    // the identity with the private bridge before encryption or mutation.
+    // The fallback reader speaks only the Codex thread protocol.
+    if (observedChat ? observedChat.provider !== conversation.provider
+        || observedChat.conversationId !== conversation.conversationId
+      : !UUID.test(String(conversation.conversationId))) return false;
+    const title = observedChat ? observedChat.title ?? await observedChat.readTitle?.()
+      : await readTitle(conversation.conversationId, { signal });
     if (signal.aborted || typeof title !== "string" || !title.trim() || title.trim().length > 500
       || title.trim() === conversation.title) return false;
     const protectedTitle = await protectTitle(title.trim(), signal);

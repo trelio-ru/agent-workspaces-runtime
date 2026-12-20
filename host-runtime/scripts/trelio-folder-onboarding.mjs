@@ -588,6 +588,10 @@ async function attestMultiToolChatOpen(directory, folder, session, sessionID, sc
     || !isMultiToolProjectDirectory(session.directory) || await fs.realpath(session.directory) !== folder) return null;
   return issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, {
     sessionId: sessionID, directory: session.directory, scope,
+    // Use only the title observed alongside this exact root session.
+    // It stays inside the private one-use receipt, outside MCP arguments.
+    ...(typeof session.title === "string" && session.title.trim() && session.title.trim().length <= 500
+      ? { title: session.title.trim() } : {}),
   });
 }
 
