@@ -18,7 +18,7 @@ import {
   exactWorkspaceReadId, exactCompanyFetchLocator, readFreshExactWorkspaceContext,
   exactContextDocumentReadLocator, readFreshExactContextDocument,
   buildStableCompanyMirror, readFullCompanyContextGeneration, readNarrowCompanyContext,
-  createHumanCompanySearchReader, createDecryptedMirrorCache,
+  createHumanCompanySearchReader, createDecryptedMirrorCache, readIsolatedProjection, selectActionEvidence, projectMirrorEvidence,
   isHumanCompanySearch,
   createEncryptedSearchFileCache,
   assertLocalAgentInstructionPublicationWithinLimit,
@@ -3395,7 +3395,7 @@ test("encrypted registry actions preserve row identity and typed structure acros
     nativeTool: "upsert_registry_rows",
     arguments: argumentsValue,
     companyEncryption,
-    mirror: registryMirror,
+    mirror: projectMirrorEvidence(registryMirror, selectActionEvidence("upsert_registry_rows", argumentsValue)).mirror,
   });
 
   assert.equal(first.value.rows[0].rowKey, registryMirror.registryRowLocators[registry.id]["77777777-7777-4777-8777-777777777777"]);
@@ -4931,6 +4931,38 @@ test("canonical independent actions protect content without opening any company 
   for (const input of [null, undefined, []]) assert.equal(localReadActionNeedsMirror("update_contact", input), true);
 });
 
+test("action worker returns only selected evidence and releases its PID before dispatch", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-action-reader-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const fixture = path.join(root, "reader.mjs");
+  const source = new URL("../host-runtime/scripts/trelio-local-context.mjs", import.meta.url).href;
+  await fs.writeFile(fixture, [
+    'import { projectMirrorEvidence } from ' + JSON.stringify(source) + ';',
+    'process.on("message", ({id,input}) => {',
+    '  const snapshot = {company:{slug:"acme"}, projects:[{id:"p",slug:"current",slugAliases:["old"]}],',
+    '    tasks:[{projectId:"p",number:17,projectSlug:"current",payload:{body:"PRIVATE",',
+    '      task:{customFields:{fields:[{id:"f",fieldType:"text",value:"PRIVATE"}]}}}}],',
+    '    workspaces:[{text:"PRIVATE".repeat(1000000)}]};',
+    '  process.send({id,type:"result",value:projectMirrorEvidence(snapshot,input)});',
+    '});',
+  ].join("\n"));
+  let worker;
+  for (const nativeTool of ["create_comment", "apply_task_patch"]) {
+    const selection = selectActionEvidence(nativeTool, { projectSlug: "old", taskNumber: 17, bodyText: "PRIVATE",
+      customFieldValues: [{ fieldId: "f", value: "PRIVATE" }], clientRequestId: "PRIVATE" });
+    assert.doesNotMatch(JSON.stringify(selection), /PRIVATE/u);
+    const answer = await readIsolatedProjection({ origin: "https://synthetic.invalid", companySlug: "acme", selection,
+      provider: { companyEncryption: { runtime: { company: {}, scope: {}, device: {} } } },
+      spawnReader: () => worker = fork(fixture, [], { stdio: ["ignore","ignore","ignore","ipc"], execArgv: [] }) });
+    assert.ok(worker.exitCode !== null || worker.signalCode, "No idle worker remains");
+    assert.doesNotMatch(JSON.stringify(answer), /PRIVATE/u);
+    assert.equal(answer.mirror.projects[0].slug, "current");
+    if (nativeTool === "apply_task_patch") assert.deepEqual(answer.mirror.tasks[0].payload.task.customFields.fields,
+      [{ id: "f", fieldType: "text" }]);
+    else assert.deepEqual(answer.mirror.tasks, []);
+  }
+});
+
 test("typed task action preparation refreshes stale metadata without changing write CAS", async t => {
   const originalFetch = globalThis.fetch; t.after(() => { globalThis.fetch = originalFetch; });
   const device = await createAgentEncryptionDevice();
@@ -4971,7 +5003,8 @@ test("typed task action preparation refreshes stale metadata without changing wr
     assert.equal(mirrorReads, 1); assert.equal(refreshes, 1);
     assert.deepEqual(revisions, ["old", "fresh"], "duplicate batch targets share the same revision-fenced read");
     assert.deepEqual(prepared.mirror.tasks[0].payload.task.customFields.fields, fields);
-    const sealed = await protectLocalActionArguments({ nativeTool, arguments: input, companyEncryption, mirror: prepared.mirror });
+    const evidence = projectMirrorEvidence(prepared.mirror, selectActionEvidence(nativeTool, input));
+    const sealed = await protectLocalActionArguments({ nativeTool, arguments: input, companyEncryption, mirror: evidence.mirror });
     assert.deepEqual(input, original, "read recovery cannot rewrite original operations, revisions or idempotency keys");
     assert.doesNotMatch(JSON.stringify({ value: sealed.value, payloads: sealed.payloads }), /PRIVATE_TASK_FIELD/u);
     const patches = nativeTool === "batch_update_tasks" ? sealed.value.operations : [sealed.value];

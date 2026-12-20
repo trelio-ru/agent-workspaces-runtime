@@ -3,7 +3,7 @@ import { readUtf16TextChunk, sliceUtf16CodePoints } from "./trelio-context-searc
 import { MCP_UNFILED_CONTEXT_RESPONSE_TOOLS } from "./trelio-unfiled-response-policy.mjs";
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
 import { createWorkspaceFinishOperations, createCompanySearchOperations, runWorkspaceFinishProcess } from "./trelio-workspace-finish-progress.mjs";
-import { nativeCodexBridge, nativeCodexBridgeChildEnvironment } from "./trelio-runtime-chat-binding.mjs";
+import { nativeCodexBridge, nativeCodexBridgeChildEnvironment, withNativeCodexBridgeChild } from "./trelio-runtime-chat-binding.mjs";
 import { trelioCallSignal, parseTrelioCallTimeout, withPrivateProcessSession, withTrelioCallPhase } from "./trelio-hook-private-session.mjs";
 import {
   MIRROR_SCHEMA_VERSION, pruneMirrorSchema, withCompanyMirrorRetentionLock as withMirrorRetentionLock,
@@ -147,8 +147,9 @@ import {
   isTrelioFolderOnboardingClient,
 } from "./trelio-folder-onboarding.mjs";
 
-const IS_HUMAN_SEARCH_READER = isDirectModuleInvocation(import.meta.url)
-  && process.argv[2] === "--company-search-reader" && typeof process.send === "function";
+const IS_READER = isDirectModuleInvocation(import.meta.url) && typeof process.send === "function";
+const IS_HUMAN_SEARCH_READER = IS_READER && process.argv[2] === "--company-search-reader";
+const IS_PROJECTION_READER = IS_READER && process.argv[2] === "--company-projection-reader";
 // A genuinely cold reader may join another process assembling the same corpus.
 // The caller's original signal can end its wait earlier.
 const MIRROR_FIRST_SYNC_WAIT_MS = 10 * 60 * 1000 + 30 * 1000;
@@ -3651,7 +3652,7 @@ const resolveLocalCompanyProvider = async ({
   onProposalPresentation,
   allowCached = false,
   requirePlain = false,
-  existingOnly = IS_HUMAN_SEARCH_READER,
+  existingOnly = IS_HUMAN_SEARCH_READER || IS_PROJECTION_READER,
 }) => {
   const cacheKey = companyContextSessionKey(origin, companySlug);
   // A provider retained by company alone may carry a different bridge. Both
@@ -8224,7 +8225,7 @@ export const prepareLocalProposalBundle = async ({
     proposalOrdinal += 1;
     const itemId = `proposal-${proposalOrdinal}`;
     try {
-      const target = await canonicalizeTarget(block.target);
+      const target = await canonicalizeTarget(block.target, blocks);
       const targetKey = target.runId
         ? `${block.kind}:run:${target.runId}`
         : `${block.kind}:task:${companySlug}/${target.projectSlug}/${target.taskNumber}`;
@@ -9074,7 +9075,9 @@ export const readHumanCompanySearchAdmission = async (origin, input, { signal } 
  * mirror lock recovery can prove the writer dead. A thread shares the live MCP
  * PID and would strand that lock. Only bounded query/result IPC crosses here;
  * mirrors, company keys, tokens, paths and proof material never do. */
-export const createHumanCompanySearchReader = ({ spawnReader, idleMs = 600_000, stopGraceMs = 5000 } = {}) => {
+export const createHumanCompanySearchReader = options => createMirrorReader(options, false);
+
+const createMirrorReader = ({ spawnReader, idleMs = 600_000, stopGraceMs = 5000 } = {}, oneShot) => {
   let child = null, active = null, idleTimer, scope = null, closing = null;
   const error = (code, message) => new TrelioLocalContextError(code, message);
   const close = () => {
@@ -9099,9 +9102,10 @@ export const createHumanCompanySearchReader = ({ spawnReader, idleMs = 600_000, 
     let environment = sanitizeAgentSkillInheritedEnvironment();
     for (const key of ["TRELIO_PLUGIN_ROOT", "TRELIO_PLUGIN_VERSION", "TRELIO_HOST_RUNTIME_VERSION", "TRELIO_HOST_RUNTIME_DIRECTORY", "TRELIO_WORKSPACE_CLIENT_PROFILE"])
       if (process.env[key] !== undefined) environment[key] = process.env[key];
-    child = spawnReader ? spawnReader() : fork(fileURLToPath(import.meta.url), ["--company-search-reader"], {
+    const mode = oneShot ? "--company-projection-reader" : "--company-search-reader";
+    child = spawnReader ? spawnReader() : fork(fileURLToPath(import.meta.url), [mode], {
       execPath: process.execPath, execArgv: ["--max-old-space-size=2048"],
-      env: nodeChildEnvironment(environment), windowsHide: true,
+      env: nodeChildEnvironment(oneShot ? nativeCodexBridgeChildEnvironment(environment) : environment), windowsHide: true,
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
     const owned = child;
@@ -9120,10 +9124,11 @@ export const createHumanCompanySearchReader = ({ spawnReader, idleMs = 600_000, 
       else if (message.type === "progress" && message.stage === "hydration_progress" && pending.stage === "hydrating") {
         pending.onProgress(message.stage);
       }
-      else if (message.type === "result" && Buffer.byteLength(JSON.stringify(message)) <= 512 * 1024) pending.resolve(message.value);
+      else if (message.type === "result" && Buffer.byteLength(JSON.stringify(message)) <= (oneShot ? LOCAL_ACTION_MAX_RESPONSE_BYTES : 512 * 1024)) pending.resolve(message.value);
       else if (message.type === "failure") {
         const code = diagnosticContract.errorCodes.includes(message.code) ? message.code : "LOCAL_CONTEXT_SEARCH_FAILED";
-        const failure = error(code, "Локальный поиск остановлен на этапе " + pending.stage + ". Автоматического повтора нет.");
+        const failure = error(code, oneShot ? "Не удалось подготовить данные из локального снимка."
+          : "Локальный поиск остановлен на этапе " + pending.stage + ". Автоматического повтора нет.");
         if (["LOCAL_CONTEXT_GENERATION_CHANGED", "TRELIO_BACKEND_HTTP_400"].includes(code)) rememberDiagnosticDetail(failure, message.diagnosticEvidence);
         pending.reject(failure);
       } else pending.reject(error("LOCAL_CONTEXT_SEARCH_FAILED", "Некорректный ответ процесса поиска."));
@@ -9170,10 +9175,25 @@ export const createHumanCompanySearchReader = ({ spawnReader, idleMs = 600_000, 
       active = null;
       // Bound plaintext residency and process count independently of company
       // bytes. A larger corpus never purchases an unbounded heap or more readers.
-      idleTimer = setTimeout(() => { void close(); }, idleMs);
-      idleTimer.unref?.();
+      if (oneShot) await close();
+      else {
+        idleTimer = setTimeout(() => { void close(); }, idleMs);
+        idleTimer.unref?.();
+      }
     }
   } };
+};
+
+// Human MCP only. The assistant has its own short-lived process and scoped
+// credentials. Neither its identity nor a human grant can cross that boundary.
+const isolateMirror = () => !IS_HUMAN_SEARCH_READER && !IS_PROJECTION_READER && !currentWorkspaceExecutionProfile();
+
+export const readIsolatedProjection = async ({ origin, provider, companySlug, selection, signal, spawnReader }) => {
+  const reader = createMirrorReader({ spawnReader }, true);
+  const answer = await reader.execute(origin, { companySlug, ...selection },
+    { binding: humanSearchBinding(origin, provider) }, { signal });
+  signal?.throwIfAborted();
+  return answer;
 };
 
 let humanCompanySearches;
@@ -9691,12 +9711,21 @@ export const handleTrelioLocalContextOperation = async (
     }
   }
 
-  const ready = await getReadyMirror({
-    origin,
-    companySlug,
-    signal,
-    onProgress: onSearchProgress,
-  });
+  // Exact reads above never pay for a second process. Only the legacy/full
+  // path can open the whole mirror. Keep the large object graph in the PID
+  // which holds its disk lock and return only the selected response.
+  if (isolateMirror() && !readUnfiledQueue) {
+    const answer = await readIsolatedProjection({ origin, companySlug, provider, signal,
+      selection: { kind: "read", rawInput } });
+    if (answer.generation) onSearchSnapshot?.(answer.generation);
+    return answer.result;
+  }
+  return readMirrorResult({ origin, companySlug, signal, rawInput, readUnfiledQueue, onSearchProgress, onSearchSnapshot });
+};
+
+const readMirrorResult = async ({ origin, companySlug, signal, initial, rawInput, readUnfiledQueue, onSearchProgress, onSearchSnapshot }) => {
+  const operation = String(rawInput?.operation || "").trim();
+  const ready = initial ?? await getReadyMirror({ origin, companySlug, signal, onProgress: onSearchProgress });
   if (ready.nativeProvider) return ready.result;
 
   // Trusted in-process completion observer only: raw MCP arguments cannot
@@ -9859,6 +9888,12 @@ export const handleTrelioLocalProposalOperation = async (
   });
   if (provider.nativeProvider) return provider.result;
 
+  const readTargets = targets => isolateMirror()
+    ? readIsolatedProjection({ origin, provider, companySlug, signal,
+        selection: { kind: "targets", targets: targets.filter(t => t?.projectSlug).map(
+          ({ projectSlug, taskNumber }) => ({ projectSlug, taskNumber })) } })
+    : getReadyMirror({ origin, companySlug, signal });
+
   if (kind === "bundle") {
     if (operation !== "save") {
       throw new TrelioLocalContextError(
@@ -9894,9 +9929,9 @@ export const handleTrelioLocalProposalOperation = async (
       rawBlocks,
       automaticStarts,
       staleCards,
-      canonicalizeTarget: target => canonicalizeLocalProposalTarget(target, async () => {
-        // Only actual historical aliases share one mirror in this bundle.
-        ready ??= await getReadyMirror({ origin, companySlug, signal });
+      canonicalizeTarget: (target, blocks) => canonicalizeLocalProposalTarget(target, async () => {
+        // Only actual historical aliases share one projection in this bundle.
+        ready ??= await readTargets(blocks.map(block => block.target));
         if (ready.nativeProvider) throw new TrelioLocalContextError(
           "LOCAL_CONTEXT_COMPANY_MISMATCH", "Company encryption changed during proposal preparation.");
         return ready.mirror;
@@ -9928,7 +9963,7 @@ export const handleTrelioLocalProposalOperation = async (
   let proposalTarget = null;
   if (operation === "context" || operation === "save") {
     proposalTarget = await canonicalizeLocalProposalTarget(rawPayload.target, async () => {
-      const ready = await getReadyMirror({ origin, companySlug, signal });
+      const ready = await readTargets([rawPayload.target]);
       if (ready.nativeProvider) throw new TrelioLocalContextError(
         "LOCAL_CONTEXT_COMPANY_MISMATCH", "Company encryption changed during proposal preparation.");
       return ready.mirror;
@@ -10403,6 +10438,87 @@ export const prepareLocalActionContext = async ({ origin, company, nativeTool, i
   }) };
 };
 
+// A preparation worker is a read-only selector, never a second dispatcher.
+// In particular, no bodies, filenames, approval flags or signer are needed to
+// look up a project alias, field type, row locator or deletion tombstone.
+export const selectActionEvidence = (nativeTool, input) => {
+  const projects = new Set();
+  const collect = value => {
+    if (!value || typeof value !== "object") return;
+    for (const [key, item] of Object.entries(value)) {
+      if (key === "projectSlug" && typeof item === "string") projects.add(item.trim());
+      else collect(item);
+    }
+  };
+  collect(input);
+  const locator = item => ({ projectSlug: item?.projectSlug, taskNumber: item?.taskNumber });
+  return { kind: "action", nativeTool, projects: [...projects], input: {
+    ...locator(input),
+    ...(nativeTool === "batch_update_tasks" ? { operations: input.operations?.map(locator) } : {}),
+    ...(nativeTool === "delete_workspace" ? { workspaceId: input.workspaceId } : {}),
+    ...(["upsert_registry_rows", "archive_registry_rows"].includes(nativeTool) ? {
+      registrySlug: input.registrySlug ?? input.slug, rows: input.rows?.map(row => ({ rowKey: row.rowKey })),
+    } : {}),
+  } };
+};
+
+export const projectMirrorEvidence = (mirror, selection) => {
+  const { nativeTool, input, targets } = selection;
+  const slugs = new Set(selection.projects ?? targets.map(target => target.projectSlug.trim()));
+  const projects = mirror.projects.filter(p => slugs.has(p.slug) || p.slugAliases?.some(s => slugs.has(s)))
+    .map(({ id, slug, name, slugAliases }) => ({ id, slug, name, slugAliases: slugAliases?.filter(s => slugs.has(s)) }));
+  const result = { company: buildLocalCompanySummary(mirror.company), projects, tasks: [] };
+  // Keep immutable IDs and routing together so the normal alias consistency
+  // and duplicate checks still run, even for multiple cards or a batch.
+  if (targets || LOCAL_ACTION_CUSTOM_FIELD_VALUE_TOOLS.has(nativeTool)) {
+    for (const target of targets ?? input.operations ?? [input]) {
+      const matches = buildMirrorProjectScopeMatcher(mirror, target.projectSlug?.trim());
+      const task = mirror.tasks.find(t => t.number === Number(target.taskNumber) && matches(t));
+      if (!task) continue;
+      const { projectId, projectSlug, number } = task;
+      const fields = task.payload?.task?.customFields?.fields;
+      result.tasks.push({ projectId, projectSlug, number, ...(!targets && Array.isArray(fields)
+        ? { payload: { task: { customFields: { fields: fields.map(({ id, fieldType }) => ({ id, fieldType })) } } } } : {}) });
+    }
+  }
+  if (nativeTool === "delete_workspace") {
+    result.workspaceEntries = mirror.workspaceEntries.filter(w => w.id === input.workspaceId)
+      .map(({ id, title, updatedAt, placement }) => ({ id, title, updatedAt, placement }));
+  }
+  if (["upsert_registry_rows", "archive_registry_rows"].includes(nativeTool)) {
+    const doc = resolveLocalActionRegistryDocument(mirror, input);
+    if (doc) {
+      const keys = new Set(input.rows.map(row => String(row.rowKey).trim()));
+      const rows = doc.payload.rows.filter(row => keys.has(String(row.rowKey))).map(({ id, rowKey }) => ({ id, rowKey }));
+      const { id, type, projectId, projectSlug } = doc;
+      const { slug, slugAliases, columns } = doc.payload.registry;
+      result.contextDocuments = [{ id, type, projectId, projectSlug, payload: { registry: { slug, slugAliases, columns }, rows } }];
+      result.registryRowLocators = { [id]: Object.fromEntries(rows.map(row => [row.id, mirror.registryRowLocators?.[id]?.[row.id]])) };
+    }
+  }
+  return { mirror: result };
+};
+
+const runProjectionReader = async (origin, selection, binding, signal) => {
+  const companySlug = normalizeCompanySlug(selection.companySlug);
+  const provider = await resolveLocalCompanyProvider({ origin, companySlug, signal, existingOnly: true });
+  if (provider.nativeProvider || humanSearchBinding(origin, provider) !== binding)
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Mirror recipient changed.");
+  const ready = await getReadyMirror({ origin, companySlug, signal });
+  if (ready.nativeProvider || humanSearchBinding(origin, ready) !== binding)
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Mirror recipient changed.");
+  if (selection.kind === "read") {
+    let generation;
+    const result = await readMirrorResult({ origin, companySlug, signal, initial: ready, rawInput: selection.rawInput,
+      onSearchSnapshot: value => { generation = value; } });
+    return { result, generation };
+  }
+  const mirror = selection.kind === "targets" ? ready.mirror : await hydrateLocalActionMirror({
+    origin, ready, nativeTool: selection.nativeTool, input: selection.input, signal,
+  });
+  return projectMirrorEvidence(mirror, selection);
+};
+
 export const handleTrelioLocalActionOperation = async (
   origin,
   rawInput,
@@ -10550,10 +10666,13 @@ const executeTrelioLocalActionOperation = async (
 
   // Historical/pre-encryption project links remain valid. Canonicalization is
   // local because the clear alias itself must not be sent back to Trelio.
-  const ready = await prepareLocalActionContext({
-    origin, company: provider.companyEncryption.runtime.company, nativeTool,
-    input: rawInput.arguments, signal, readMirror: () => getReadyMirror({ origin, companySlug, signal }),
-  });
+  const ready = isolateMirror() && localReadActionNeedsMirror(nativeTool, rawInput.arguments)
+    ? await readIsolatedProjection({ origin, companySlug, provider, signal,
+        selection: selectActionEvidence(nativeTool, rawInput.arguments) })
+    : await prepareLocalActionContext({
+        origin, company: provider.companyEncryption.runtime.company, nativeTool,
+        input: rawInput.arguments, signal, readMirror: () => getReadyMirror({ origin, companySlug, signal }),
+      });
   if (ready.nativeProvider) return {
     content: [{ type: "text", text: JSON.stringify(ready.result) }],
   };
@@ -13907,7 +14026,7 @@ export const TRELIO_LOCAL_ACTION_TOOL = {
 
 // Fixed signed entry, no model-selected module/executable or source injection.
 // The child reads credentials privately; request input travels only via IPC.
-if (IS_HUMAN_SEARCH_READER) {
+if (IS_HUMAN_SEARCH_READER || IS_PROJECTION_READER) {
   let running = null;
   process.on("disconnect", () => process.exit(0));
   process.on("message", async message => {
@@ -13916,14 +14035,16 @@ if (IS_HUMAN_SEARCH_READER) {
       return;
     }
     if (running || !message || !UUID_PATTERN.test(message.id ?? "")
-      || typeof message.origin !== "string" || !isHumanCompanySearch(message.input)
-      || Buffer.byteLength(JSON.stringify(message)) > 70 * 1024) return;
+      || typeof message.origin !== "string" || (IS_PROJECTION_READER
+        ? !["read", "action", "targets"].includes(message.input?.kind)
+        : !isHumanCompanySearch(message.input) || Buffer.byteLength(JSON.stringify(message)) > 70 * 1024)) return;
     const controller = new AbortController();
     running = { id: message.id, controller };
     let generation, failed = false;
     try {
       process.send?.({ id: message.id, type: "progress", stage: "access" });
-      const value = await withPrivateProcessSession(async () => {
+      const value = await withPrivateProcessSession(() => withNativeCodexBridgeChild(async () => {
+        if (IS_PROJECTION_READER) return runProjectionReader(message.origin, message.input, message.binding, controller.signal);
         const admission = await readHumanSearchSource(
           () => readHumanCompanySearchAdmission(message.origin, message.input, { signal: controller.signal }),
           controller.signal);
@@ -13933,11 +14054,13 @@ if (IS_HUMAN_SEARCH_READER) {
           onSearchSnapshot: value => { generation = value; },
           onSearchProgress: stage => process.send?.({ id: message.id, type: "progress", stage }),
         });
-      }, controller.signal);
+      }, { readPrivateJsonFile }), controller.signal);
       controller.signal.throwIfAborted();
-      const result = { id: message.id, type: "result", value: { generation, result: value } };
-      if (Buffer.byteLength(JSON.stringify(result)) > 512 * 1024) throw new Error();
-      process.send?.(result);
+      const result = { id: message.id, type: "result", value: IS_PROJECTION_READER ? value : { generation, result: value } };
+      if (Buffer.byteLength(JSON.stringify(result)) > (IS_PROJECTION_READER ? LOCAL_ACTION_MAX_RESPONSE_BYTES : 512 * 1024))
+        throw new TrelioLocalContextError("LOCAL_CONTEXT_RESULT_TOO_LARGE", "Local reader response exceeds its IPC budget.");
+      if (IS_PROJECTION_READER) await new Promise(resolve => process.send(result, resolve));
+      else process.send?.(result);
     } catch (error) {
       failed = true;
       const code = (error instanceof TrelioLocalContextError || error instanceof ProcessDiagnosticError)
@@ -13950,7 +14073,7 @@ if (IS_HUMAN_SEARCH_READER) {
         ...(readDiagnosticDetail(error) ? { diagnosticEvidence: readDiagnosticDetail(error) } : {}) }, () => resolve()));
     } finally {
       running = null;
-      if (failed || controller.signal.aborted) process.exit(0);
+      if (IS_PROJECTION_READER || failed || controller.signal.aborted) process.exit(0);
     }
   });
 }

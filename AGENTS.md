@@ -1611,6 +1611,9 @@ publication tooling также остаются вне этого публичн
   current sync may seed completed files from schema 9 or 8 under their own
   no-wait reader lock, with current scope/epoch, fresh ACL-filtered exact heads
   and final generation checks. See [mirror retention](docs/agent-workspace-runtime.md#mirror-retention).
+- Полные снимки human MCP для чтения и подготовки записи открывай в отдельном
+  PID. В основной процесс передавай только результат чтения или выбранные поля.
+  Загружать ciphertext и отправлять изменение может только исходный обработчик.
 - Сброс и замена RAM-копии зеркала отменяют её таймер без продления TTL.
   Проверяй число активных таймеров при серии изменений и поздний callback.
 - Незавершённый encrypted mirror не публикуется. Resume-кэш файлов остаётся
