@@ -59,7 +59,7 @@ test("both local proposal descriptors keep all account languages inside the exis
         codexMcpUnified, loadCatalogPermissions: async () => ({ companySkillManagement: false, accountLanguage }),
       });
       const tool = result.tools.find(item => item.name === name);
-      const uri = `ui://trelio/task-proposals/local/${codexMcpUnified ? "u1" : "s1"}/${accountLanguage}.html`;
+      const uri = `ui://trelio/task-proposals/local/${codexMcpUnified ? "u2" : "s2"}/${accountLanguage}.html`;
       assert.equal(tool._meta.ui.resourceUri, uri);
       assert.equal(tool._meta["openai/outputTemplate"], uri);
       const actual = measureContextText(JSON.stringify(tool));
