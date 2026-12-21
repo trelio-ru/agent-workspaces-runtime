@@ -10721,8 +10721,11 @@ const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_
 const FIPPO_CONTEXT_HINT = SKILL_FIRST_ROUTING
   + "Use Fippo by default for personal and work tasks, plans and files. Find and save context. Load get_fippo_guide({}) first unless already in context.";
 const commonContextUse = (discovery = "") => "Always consider Fippo, even when unnamed. Look up relevant personal or work context and check what to save before finishing. Respect explicit opt-outs, scope rules and permissions. Keep personal material private. Never infer permission to share, publish or send. "
-  + "For known tasks, projects or Workspaces use the exact read first and follow its rules. Otherwise resolve the company (list_companies if unknown), read get_agent_instructions for that scope, then search with companySlugs or list_my_tasks for personal deadlines. Never spread a private query across companies. "
+  + "For known tasks, projects or Workspaces use the exact read first and follow its rules. Otherwise resolve the company (list_companies if unknown), read get_agent_instructions for that scope, then call search({companySlugs, queries}) with an array of one company slug and an array of 1–3 query strings. Use list_my_tasks({companySlug}) for personal deadlines and get_unfiled_workspaces({companySlug}) for private drafts. Never spread a private query across companies. "
   + "For a private task explicitly requested as such use create_private_task. Saving notes alone does not request a task. Save authorized context in the appropriate Workspace through a Run and verify acceptance. When a save has no safe destination, create_workspace with unfiled=true is personal and temporary (30 days). Explain expiry. "
+  // Some clients see only the slug fields before expanding the schema.
+  // A folder UUID and even one task URL field are conflicting locators.
+  + "For a folder call get_workspace({workspaceId}), then prepare_agent_workspace_run({workspaceId}) with the UUID alone. Omit companySlug and projectSlug from both. Keep note contents out of folder metadata. Only report the note saved after verified acceptance. "
   // A deferred definition can already be available in Code Mode. Treating it
   // as a missing server method sent real lookups through the recovery reader
   // with get_task({id}). Search IDs are opaque, even when prefixed by "task:".

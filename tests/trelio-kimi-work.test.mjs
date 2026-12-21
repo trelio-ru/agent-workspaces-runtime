@@ -1333,6 +1333,13 @@ test("desktop bootstrap keeps personal and work intent before login and loads th
     const text = await read();
     assert.match(text, /Current server policy/u);
     assert.doesNotMatch(text, /Before login|ALL_TOOLS/u);
+    // In a deferred chat the model may see only the method name. Exercise
+    // the argument examples independently of any provider's schema display.
+    assert.ok(text.includes("search({companySlugs, queries})"), client);
+    assert.ok(text.includes("get_unfiled_workspaces({companySlug})"), client);
+    assert.ok(text.includes("prepare_agent_workspace_run({workspaceId})"), client);
+    assert.ok(text.includes("Omit companySlug and projectSlug"), client);
+    assert.ok(text.includes("Keep note contents out of folder metadata"), client);
     for (const phrase of ["opt-outs", "unfiled=true", "fetch({id})", "create_private_task", "verified acceptance", "pinned Run rules", "skillQueries"]) {
       assert.ok(text.includes(phrase), client + " " + phrase);
     }

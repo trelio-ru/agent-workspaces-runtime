@@ -105,6 +105,8 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
       assert.match(text, /personal material private.*get_agent_instructions.*companySlugs.*private task.*create_private_task.*unfiled=true.*30 days/u);
       assert.match(text, /Code Mode.*ALL_TOOLS.*fetch\(\{id\}\) for supported results.*opaque.*get_task only with companySlug, projectSlug and taskNumber/u);
       assert.match(text, /compaction.*pinned Run rules and profile/u);
+      assert.ok(text.includes("search({companySlugs, queries})"));
+      assert.ok(text.includes("prepare_agent_workspace_run({workspaceId})"));
       assert.match(text, /compare new facts, decisions and deliverables with accepted context/iu);
       assert.match(text, /Named services: skillQueries before external calls/u);
       assert.match(text, /Never supply runtimeSessionProof/u);
