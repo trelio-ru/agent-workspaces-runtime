@@ -83,7 +83,7 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
     const { result } = await handler(frame("initialize"), ctx);
     // Check the whole entry point inside the actual client's preview budget.
     const hint = result.instructions.slice(0, 247);
-    assert.match(hint, /resolve skills.*before web.*personal and work.*Find and save context.*get_fippo_guide/u);
+    assert.match(hint, /resolve skills.*before web.*personal and work.*Find and save context.*get_fippo_guide\(\{\}\)/u);
     const guide = (await handler(frame("tools/list"), ctx)).result.tools.find(tool => tool.name === "get_fippo_guide");
     assert.deepEqual(guide.inputSchema, { type: "object", properties: {}, additionalProperties: false });
     assert.deepEqual(guide.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
@@ -103,6 +103,7 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
       assert.doesNotMatch(text, /legacy shell scripts|direct (?:Fippo|Trelio) outside|workspace-context-review\.md/u);
       assert.equal(text.split(SKILL_FIRST_ROUTING.trimEnd()).length, 2);
       assert.match(text, /personal material private.*get_agent_instructions.*companySlugs.*private task.*create_private_task.*unfiled=true.*30 days/u);
+      assert.match(text, /Code Mode.*ALL_TOOLS.*fetch\(\{id\}\) for supported results.*opaque.*get_task only with companySlug, projectSlug and taskNumber/u);
       assert.match(text, /compaction.*pinned Run rules and profile/u);
       assert.match(text, /compare new facts, decisions and deliverables with accepted context/iu);
       assert.match(text, /Named services: skillQueries before external calls/u);

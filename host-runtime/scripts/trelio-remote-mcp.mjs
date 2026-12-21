@@ -10656,11 +10656,16 @@ const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_
 // the shared skill rule exactly once across backend generations. Clients
 // without deferred tools still receive the complete instructions inline.
 const CODEX_CONTEXT_HINT = SKILL_FIRST_ROUTING
-  + "Use Fippo by default for personal and work tasks, plans and files. Find and save context. Load get_fippo_guide first unless already in context.";
+  + "Use Fippo by default for personal and work tasks, plans and files. Find and save context. Load get_fippo_guide({}) first unless already in context.";
 const CODEX_CONTEXT_USE = "Always consider Fippo, even when unnamed. Look up relevant personal or work context and check what to save before finishing. Respect explicit opt-outs, scope rules and permissions. Keep personal material private. Never infer permission to share, publish or send. "
   + "For known tasks, projects or Workspaces use the exact read first and follow its rules. Otherwise resolve the company (list_companies if unknown), read get_agent_instructions for that scope, then search with companySlugs or list_my_tasks for personal deadlines. Never spread a private query across companies. "
   + "For a private task explicitly requested as such use create_private_task. Saving notes alone does not request a task. Save authorized context in the appropriate Workspace through a Run and verify acceptance. When a save has no safe destination, create_workspace with unfiled=true is personal and temporary (30 days). Explain expiry. "
-  + "Discover only the needed tool definitions. After compaction reload lost guidance and fully reread pinned Run rules and profile or exact scope instructions before continuing.";
+  // A deferred definition can already be available in Code Mode. Treating it
+  // as a missing server method sent real lookups through the recovery reader
+  // with get_task({id}). Search IDs are opaque, even when prefixed by "task:".
+  + "In Code Mode look up the needed deferred definitions by exact name in ALL_TOOLS, then call them directly. "
+  + "Verify the selected search result before answering. Use fetch({id}) for supported results, otherwise use the domain's exact read. A result ID is opaque. Never guess task coordinates. Use get_task only with companySlug, projectSlug and taskNumber. "
+  + "After compaction reload lost guidance and fully reread pinned Run rules and profile or exact scope instructions before continuing.";
 
 const codexInstructions = (upstream, unified, guide = false) => {
   const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
