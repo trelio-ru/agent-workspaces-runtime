@@ -8210,7 +8210,7 @@ export const handleLocalMcpMessage = async (
         // local host: this makes skill-first routing visible before Codex
         // decides that a browser or another currently exposed tool is easier.
         ...(!codexMcpAppCompatibility && {
-          instructions: buildAgentSkillRoutingInstructions(codexLegacyMcpMigration, codexMcpRuntime),
+          instructions: claudeLocalMcp ? pairedLocalHint : buildAgentSkillRoutingInstructions(codexLegacyMcpMigration, codexMcpRuntime),
         }),
       },
     };
@@ -9626,6 +9626,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       name: fippo ? harnessToolName(server.replace("trelio", "fippo"), fippoName(tool.name)) : harnessToolName(server, tool.name),
       description: (fippo ? fippoCopy(tool.description) : tool.description) ?? "",
       parameters: publicSchema(fippo ? fippoDefinition(tool) : tool),
+      // The Harness provider controls native deferred loading. Keep all
+      // registrations so models without support retain the same exact tool
+      // and per-call permission check, without a generic dispatch alias.
+      ...(server === "trelio" && !frequentRemoteTools.has(tool.name) ? { deferLoading: true } : {}),
       output: { schema: { type: "object", properties: {}, additionalProperties: true },
         render: (_args, result) => result.content },
       async execute(raw, execution) {
@@ -9699,11 +9703,24 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         } catch (error) { throw nativeError(error); }
       },
     });
+    // Keep the guide outside refresh() like the login tool. Both survive
+    // an empty protected catalogue and neither can perform business actions.
+    const present = text => fippo ? fippoCopy(text) : text;
+    ctx.tools.register({ name: FIPPO_GUIDE_TOOL.name, description: FIPPO_GUIDE_TOOL.description,
+      parameters: FIPPO_GUIDE_TOOL.inputSchema,
+      output: { schema: { type: "object", required: ["instructions"], properties: { instructions: { type: "string" } } },
+        render: (_args, value) => [{ type: "text", text: value.instructions }] },
+      async execute() {
+        return { instructions: present(desktopGuide(
+          "Use trelio_connect if disconnected. Use mcp__trelio__ for remote tools and mcp__trelio_remote_skills__ for local actions.",
+          connection.instructions?.() ?? "")) };
+      },
+    });
     ctx.inject(["systemPrompt"], inner => inner.systemPrompt.section({
       name: fippo ? "mcp:fippo" : "mcp:trelio", order: inner.systemPrompt.getSectionOrder("MCP_SERVERS"), interpolate: false,
       // Preserve both ordinary MCP prefixes: local skill/Secret routing must
       // remain available just as it is with the two-server stdio setup.
-      text: () => [connection.instructions(), AGENT_SKILL_ROUTING_INSTRUCTIONS].filter(Boolean).map(text => fippo ? fippoCopy(text) : text).join("\n\n"),
+      text: () => present(desktopHint("deepseek-harness")),
     }));
     ctx.effect(() => () => {
       disposed = true;
@@ -9862,8 +9879,13 @@ export const createKimiMcpHandler = ({
     "Call one exact native Fippo tool from trelio_find_tools when its direct definition is unavailable in this chat. Use the native schema, scope, and approval requirements. This can change data if the selected native tool does. Use returned local bridge actions as declared.",
     inputSchema: { type: "object", properties: { name: { type: "string", minLength: 1, maxLength: 120 },
       arguments: { type: "object", additionalProperties: true } }, required: ["name", "arguments"], additionalProperties: false } };
-  const stableTools = [connectTool, findTool, callTool];
+  const stableTools = [connectTool, findTool, callTool, FIPPO_GUIDE_TOOL];
   const stableNames = new Set(stableTools.map(tool => tool.name));
+  // Recognize local names at the merging boundary. The remote subset
+  // must never hide a native MultiTool alias or a local App action.
+  const localAliases = new Set([MULTITOOL_SCOPE_TOOL_NAME, ...Object.values(multiToolRoutes).map(tool => tool.name)]);
+  const isMultiToolLocal = name => localAliases.has(name) || CODEX_LOCAL_TOOL_NAMES.has(name)
+    || name.startsWith(CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX);
   const privateArgumentKeys = ["runtimeSessionProof", "knownInstructionRevisionKey", "knownInstructionLayerKeys", "knownInstructionKey"];
   const authCodes = new Set([authRequired, "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"]);
   const isArgumentObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -9948,7 +9970,7 @@ export const createKimiMcpHandler = ({
         return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
           serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
           capabilities: { tools: { listChanged: true }, ...(apps ? { resources: {} } : {}) },
-          instructions: [instructions + connection.instructions(), CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n") });
+          instructions: desktopHint(multiTool ? "multitool" : nativeClient) + " For missing remote tools use trelio_find_tools then trelio_call_tool." });
       }
       if (message.method === "ping") return reply({});
       if (apps && message.method === "resources/list") {
@@ -9960,7 +9982,15 @@ export const createKimiMcpHandler = ({
       }
       if (apps && message.method === "resources/read") return reply(await connection.readResource(message.params.uri, signal));
       if (message.method === "tools/list") {
-        try { return reply({ tools: [...stableTools, ...(await nativeCatalogue(signal, undefined, true)).map(tool => publicTool(tool, true))] }); }
+        try {
+          const tools = await nativeCatalogue(signal, undefined, true);
+          // Kimi has its own select_tools. Without server-side discovery
+          // an older deployment needs direct names to stay discoverable.
+          const compact = (textDesktopProfile || multiTool) && tools.some(tool => tool.name === searchName);
+          const listed = compact ? tools.filter(tool => frequentRemoteTools.has(tool.name)
+            || (apps && tool._meta?.ui) || (multiTool && isMultiToolLocal(tool.name))) : tools;
+          return reply({ tools: [...stableTools, ...listed.map(tool => publicTool(tool, true))] });
+        }
         catch (error) {
           if (authCodes.has(error.code)) return reply({ tools: stableTools });
           throw error;
@@ -9969,6 +9999,10 @@ export const createKimiMcpHandler = ({
       if (message.method !== "tools/call") return { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } };
       const method = message.params?.name, input = message.params?.arguments ?? {};
       if (!isArgumentObject(input) || Buffer.byteLength(JSON.stringify(input)) > 512 * 1024) throw invalidInput();
+      if (method === FIPPO_GUIDE_TOOL.name) {
+        if (Object.keys(input).length) throw invalidInput();
+        return reply({ content: [{ type: "text", text: desktopGuide(instructions, connection.instructions?.() ?? "") }] });
+      }
       if (method === connectTool.name) {
         if (Object.keys(input).some(key => key !== "reauthorize") || (input.reauthorize !== undefined && typeof input.reauthorize !== "boolean")) {
           throw invalidInput();
@@ -10091,8 +10125,10 @@ export const createKimiLocalMcpHandler = ({
     } } : {}),
     ...(textDesktopProfile ? { textCompatibility: true } : {}),
   });
-  if (kimiRoutes && message.method === "initialize" && response?.result) {
-    response.result.instructions = KIMI_LOCAL_INSTRUCTIONS + (response.result.instructions ?? "");
+  if (message.method === "initialize" && response?.result && (kimiRoutes || textDesktopProfile)) {
+    // These installers always pair both lanes. Keep Kimi aliases visible
+    // even when the remote guide has not yet been loaded in this chat.
+    response.result.instructions = (kimiRoutes ? KIMI_LOCAL_INSTRUCTIONS : "") + pairedLocalHint;
   }
   if (message.method === "tools/list" && response?.result?.tools) {
     // Never alter the shared catalogue when a text-only connection
@@ -10487,7 +10523,7 @@ const CODEX_RETRY_CATALOG_TOOL = {
 };
 // This host-only read is available even when OAuth or tools/list needs
 // recovery. It never proxies an operation or takes a target from the model.
-const CODEX_GUIDE_TOOL = {
+const FIPPO_GUIDE_TOOL = {
   name: "get_fippo_guide",
   description: "Load full Fippo routing, permissions and context rules before personal or work requests. Reuse until lost. Read exact scope rules separately.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -10653,19 +10689,54 @@ const WORKSPACE_CONTEXT_REVIEW = "Before final after substantive Fippo work, inc
 const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_connection and follow its presentationCheck. After the user's update in a presented wizard, call check_codex_connection_presentation({}) for the card's result. If unconfirmed, use diagnose_trelio_installation with intent=folder_onboarding and the exact selected persistent folder; review and execute the plan, then intent=onboarding for registration and browser confirmation. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
 
 // The beginning must stand on its own in the short namespace hint. Keep
-// the shared skill rule exactly once across backend generations. Clients
-// without deferred tools still receive the complete instructions inline.
-const CODEX_CONTEXT_HINT = SKILL_FIRST_ROUTING
+// the shared skill rule exactly once across backend generations. A host
+// may truncate initialize or omit it entirely. The guide also advertises
+// its purpose independently in tools/list, including before sign-in.
+const FIPPO_CONTEXT_HINT = SKILL_FIRST_ROUTING
   + "Use Fippo by default for personal and work tasks, plans and files. Find and save context. Load get_fippo_guide({}) first unless already in context.";
-const CODEX_CONTEXT_USE = "Always consider Fippo, even when unnamed. Look up relevant personal or work context and check what to save before finishing. Respect explicit opt-outs, scope rules and permissions. Keep personal material private. Never infer permission to share, publish or send. "
+const commonContextUse = (discovery = "") => "Always consider Fippo, even when unnamed. Look up relevant personal or work context and check what to save before finishing. Respect explicit opt-outs, scope rules and permissions. Keep personal material private. Never infer permission to share, publish or send. "
   + "For known tasks, projects or Workspaces use the exact read first and follow its rules. Otherwise resolve the company (list_companies if unknown), read get_agent_instructions for that scope, then search with companySlugs or list_my_tasks for personal deadlines. Never spread a private query across companies. "
   + "For a private task explicitly requested as such use create_private_task. Saving notes alone does not request a task. Save authorized context in the appropriate Workspace through a Run and verify acceptance. When a save has no safe destination, create_workspace with unfiled=true is personal and temporary (30 days). Explain expiry. "
   // A deferred definition can already be available in Code Mode. Treating it
   // as a missing server method sent real lookups through the recovery reader
   // with get_task({id}). Search IDs are opaque, even when prefixed by "task:".
-  + "In Code Mode look up the needed deferred definitions by exact name in ALL_TOOLS, then call them directly. "
+  + discovery
   + "Verify the selected search result before answering. Use fetch({id}) for supported results, otherwise use the domain's exact read. A result ID is opaque. Never guess task coordinates. Use get_task only with companySlug, projectSlug and taskNumber. "
   + "After compaction reload lost guidance and fully reread pinned Run rules and profile or exact scope instructions before continuing.";
+
+const CODEX_CONTEXT_USE = commonContextUse("In Code Mode look up the needed deferred definitions by exact name in ALL_TOOLS, then call them directly. ");
+
+// Only the signed host knows how a client dispatches local actions. Keep
+// recovery, the privacy boundary and the entry point in the initial prompt.
+// Build the rest at read time: OAuth may have replaced the upstream session.
+const desktopHint = client => FIPPO_CONTEXT_HINT + " Keep personal data private. Respect opt-outs. "
+  + "Use trelio_connect if disconnected and reload the guide after consent. Never supply runtimeSessionProof. "
+  + (client === "generic" ? "Use the returned local actions." : "For diagnostics use clientKind=" + client + ".");
+const pairedLocalHint = SKILL_FIRST_ROUTING + "Fippo local actions, files, skills and browser. Read get_fippo_guide on the main server before use. Preserve the exact route and keep private data private.";
+const desktopGuide = (routing, upstream) => [
+  SKILL_FIRST_ROUTING.trimEnd(), commonContextUse(), routing,
+  // A legacy server may still include a Codex-only dispatch instruction.
+  // Its namespace and Code Mode are unavailable in other clients.
+  upstream.replace(/^Codex: direct (?:Trelio|Fippo) outside functions\.exec:.*?before reporting a blocker\. /u, "")
+    .replace(SKILL_FIRST_ROUTING, "").replaceAll("trelio-workspace-worker/references/workspace-context-review.md",
+      "the context review in these instructions"),
+  WORKSPACE_CONTEXT_REVIEW,
+  AGENT_SKILL_ROUTING_INSTRUCTIONS.replace(SKILL_FIRST_ROUTING.trimEnd() + "\n\n", "")
+    .replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
+    .replaceAll("trelio-workspace-worker/references/workspace-context-review.md", "the context review in these instructions"),
+].filter(Boolean).join("\n\n");
+
+// Text clients have an existing exact-name lookup and invocation channel.
+// Select definitions only for the initial listing. App actions and local
+// continuations need their original names, schemas and metadata. The live
+// catalogue still authorizes *each* lookup and invocation, including a
+// direct call from a client with a pre-upgrade catalogue.
+const frequentRemoteTools = new Set([
+  "list_companies", "get_agent_instructions", "search", "fetch", "list_my_tasks", "get_task", "get_tasks",
+  "get_project_meta", "get_workspace", "list_workspaces", "get_unfiled_workspaces", "create_private_task",
+  "create_workspace", "prepare_agent_workspace_read", "prepare_agent_workspace_run", "search_fippo_docs",
+  "search_trelio_tools", "get_trelio_tool_contract", "get_agent_skill", "approve_agent_workspace_bridge_pairing",
+]);
 
 const codexInstructions = (upstream, unified, guide = false) => {
   const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
@@ -10676,7 +10747,7 @@ const codexInstructions = (upstream, unified, guide = false) => {
     + upstream.replace(SKILL_FIRST_ROUTING, "").replace(/^Codex: direct (?:Trelio|Fippo) outside functions\.exec:.*?before reporting a blocker\. /u, "")
       .replace(/(?:Trelio|Fippo) runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
       .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "");
-  if (!unified && !guide) return [CODEX_CONTEXT_HINT, CODEX_CONTEXT_USE, instructions, CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n");
+  if (!unified && !guide) return [FIPPO_CONTEXT_HINT, CODEX_CONTEXT_USE, instructions, CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n");
 
   // Backend versions already in production may still point to the bundled
   // reference. Substitute its current workflow on this transport only.
@@ -10694,7 +10765,7 @@ const codexInstructions = (upstream, unified, guide = false) => {
     .replace(" See the selected skill and external-services.md.", " Follow the selected skill's exact signed instructions and declared route.");
   // A split client needs the local rules too when both namespaces are
   // deferred. Reuse the unified composition but keep its own wire names.
-  return [CODEX_CONTEXT_HINT, CODEX_CONTEXT_USE, remoteInstructions, WORKSPACE_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
+  return [FIPPO_CONTEXT_HINT, CODEX_CONTEXT_USE, remoteInstructions, WORKSPACE_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
 };
 
 const readNativeRuntimeAdmissionError = result => {
@@ -10731,7 +10802,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
     loadKey: () => loadLocalProposalAppSigningKey(previewOptions.configDirectory) };
   const isCodex = nativeClient === "codex";
   const standaloneReadRecovery = isCodex && unified;
-  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL, CODEX_RECOVERY_CALL_TOOL, CODEX_GUIDE_TOOL] : [CODEX_CONNECT_TOOL];
+  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL, CODEX_RECOVERY_CALL_TOOL, FIPPO_GUIDE_TOOL] : [CODEX_CONNECT_TOOL, FIPPO_GUIDE_TOOL];
   const nativeSetupTools = isCodex ? new Map([CODEX_PAIRING_APPROVAL_TOOL, CODEX_PREPARE_CONNECTION_TOOL]
     .map(tool => [tool.name, tool])) : new Map();
   const bootstrapTools = [...stableTools, ...nativeSetupTools.values()];
@@ -10742,25 +10813,19 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const isGeneric = nativeClient === "generic";
   const authRequired = desktopProfile?.authRequired ?? "TRELIO_CODEX_AUTH_REQUIRED";
   const authFailure = error => [authRequired, "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(error?.code);
-  const instructions = upstream => {
-    if (isCodex) return codexInstructions(upstream, unified);
-    const remoteInstructions = [upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, ""),
-      CAPTCHA_CONTINUATION_INSTRUCTIONS].filter(Boolean).join("\n\n");
+  const instructions = (upstream, guide = false) => {
+    if (isCodex) return codexInstructions(upstream, unified, guide);
+    if (!guide) return desktopHint(nativeClient);
     const login = "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. ";
-    if (claudeLocal) return login
-      + "Claude Code Local supplies the model and effort for each protected call through its local MCP runtime. "
-      + "Use the exact returned local MCP continuation. Approve a returned device pairing request with approve_agent_workspace_bridge_pairing, then retry the original call. "
-      + WORKSPACE_CONTEXT_REVIEW + " "
-      + remoteInstructions.replaceAll("trelio-workspace-worker/references/workspace-context-review.md",
-        "the context review in these instructions");
-    if (!isGeneric) return login + remoteInstructions;
-    return login + "This client uses ordinary company policy without a verified model. "
-      + "Never supply runtimeSessionProof. Execute exact bridge actions on trelio-remote-skills. "
-      + "When pairing is required, approve the exact request with approve_agent_workspace_bridge_pairing and retry the original local action. "
-      + "Read every file in authorityReadPlan in order through EOF before opening Workspace files. "
-      + WORKSPACE_CONTEXT_REVIEW + " "
-      + remoteInstructions.replaceAll("trelio-workspace-worker/references/workspace-context-review.md",
-        "the context review in these instructions");
+    const routing = claudeLocal
+      ? "Claude Code Local supplies the model and effort for each protected call through its local MCP runtime. "
+        + "Use the exact returned local MCP continuation. Approve a returned device pairing request with approve_agent_workspace_bridge_pairing, then retry the original call."
+      : isGeneric ? "This client uses ordinary company policy without a verified model. "
+        + "Never supply runtimeSessionProof. Execute exact bridge actions on trelio-remote-skills. "
+        + "When pairing is required, approve the exact request with approve_agent_workspace_bridge_pairing and retry the original local action. "
+        + "Read every file in authorityReadPlan in order through EOF before opening Workspace files."
+      : "";
+    return desktopGuide(login + routing, upstream);
   };
   let connection;
   let toolsByName = null;
@@ -10926,12 +10991,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       if (typeof name !== "string" || !/^[a-z][a-z0-9_]{0,127}$/u.test(name) || !raw || typeof raw !== "object" || Array.isArray(raw)) {
         throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректный вызов Fippo.");
       }
-      if (isCodex && name === CODEX_GUIDE_TOOL.name) {
+      if (name === FIPPO_GUIDE_TOOL.name) {
         if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Инструкция Fippo не принимает параметры.");
         // Read the current connection after tools/list or OAuth. A cached
         // initialize snapshot can predate authentication. Guidance alone
         // never grants access or substitutes for live or pinned scope rules.
-        return reply({ content: [{ type: "text", text: codexInstructions(connection.instructions?.() ?? "", unified, true) }] });
+        return reply({ content: [{ type: "text", text: instructions(connection.instructions?.() ?? "", true) }] });
       }
       if (name === CODEX_RETRY_CATALOG_TOOL.name) {
         if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Повтор чтения каталога не принимает параметры.");
@@ -11421,7 +11486,7 @@ const fippoResult = (result, name) => {
       const next = fippoPayload(payload, name);
       if (next !== payload) return { ...part, text: JSON.stringify(next) };
     }
-    if ((name === CODEX_GUIDE_TOOL.name || name === "get_trelio_tool_contract" || name === "trelio_find_tools" || result.isError) && !part.text.startsWith("{")) {
+    if ((name === FIPPO_GUIDE_TOOL.name || name === "get_trelio_tool_contract" || name === "trelio_find_tools" || result.isError) && !part.text.startsWith("{")) {
       return { ...part, text: fippoCopy(part.text) };
     }
     return part;

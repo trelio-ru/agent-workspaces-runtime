@@ -406,7 +406,10 @@ test("local and desktop MCP routes share the approved CAPTCHA budget and same-ta
   ];
   for (const [name, handle] of routes) {
     const { result } = await handle(frame("initialize"), { clientInfo });
-    const instructions = result.instructions;
+    // Split desktop clients keep detailed continuation rules in the same
+    // guide as the client-specific dispatch instructions.
+    const instructions = name === "local" || name.startsWith("Codex") ? result.instructions
+      : (await handle(frame("tools/call", { name: "get_fippo_guide" }), { clientInfo })).result.content[0].text;
     assert.equal(instructions.match(/Approved CAPTCHA:/gu)?.length, 1, name);
     assert.match(instructions, /≤5 submissions in-tab/u, name);
     assert.match(instructions, /Reread, screenshot, verify original result/u, name);

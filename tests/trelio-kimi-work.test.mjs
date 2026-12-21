@@ -250,7 +250,7 @@ for (const { nativeClient, clientId } of [
       const initialize = await handler({ jsonrpc: "2.0", id: 1, method: "initialize" });
       assert.match(initialize.result.instructions, /trelio_connect/);
       const listed = await handler({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-      assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_connect"]);
+      assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_connect", "get_fippo_guide"]);
     }
     const notifications = [];
     const connected = await handler(call("trelio_connect"), {
@@ -546,7 +546,7 @@ test("Kimi reads tasks in the first and later chats using a cached startup catal
   try {
     assert.equal((await request("initialize", { protocolVersion: "2025-03-26" })).result.capabilities.tools.listChanged, true);
     const initial = (await request("tools/list")).result.tools.map(tool => tool.name);
-    assert.deepEqual(initial, ["trelio_connect", "trelio_find_tools", "trelio_call_tool"]);
+    assert.deepEqual(initial, ["trelio_connect", "trelio_find_tools", "trelio_call_tool", "get_fippo_guide"]);
     // Work had loaded only the initial catalogue in the affected chat. Simulate
     // that client on the real line protocol, without a second tools/list call.
     const initialCall = (name, args) => {
@@ -1314,4 +1314,62 @@ test("a text-only local connection neither advertises resources nor receives hid
   assert.ok((await request("initialize", ui)).result.capabilities.resources);
   assert.equal((await request("tools/list", ui)).result.tools[0]._meta.ui.resourceUri, "ui://test");
   assert.ok((await handle(call(defs[0].name), ui)).result._meta);
+});
+
+test("desktop bootstrap keeps personal and work intent before login and loads the current guide on request", async () => {
+  for (const client of ["claude-code", "cursor", "antigravity", "generic", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"]) {
+    let upstream = "Before login";
+    const connection = { instructions: () => upstream, listTools: async () => [] };
+    const handle = ["claude-code", "cursor", "antigravity", "generic"].includes(client)
+      ? createDesktopOAuthMcpHandler(client, { connect: () => connection, claudeLocal: client === "claude-code" })
+      : createKimiMcpHandler({ connection, nativeClient: client, multiTool: client === "multitool" });
+    const init = (await handle({ jsonrpc: "2.0", id: 1, method: "initialize" })).result;
+    assert.match(init.instructions.slice(0, 247), /skills by intent.*personal and work.*Find and save.*get_fippo_guide/u, client);
+    assert.doesNotMatch(init.instructions, /Before login/u);
+    const read = async () => (await handle(call("get_fippo_guide"))).result.content[0].text;
+    assert.match(await read(), /Before login/u);
+    upstream = "Current server policy";
+    const text = await read();
+    assert.match(text, /Current server policy/u);
+    assert.doesNotMatch(text, /Before login|ALL_TOOLS/u);
+    for (const phrase of ["opt-outs", "unfiled=true", "fetch({id})", "create_private_task", "verified acceptance", "pinned Run rules", "skillQueries"]) {
+      assert.ok(text.includes(phrase), client + " " + phrase);
+    }
+    assert.ok((await handle(call("get_fippo_guide", { companySlug: "demo" }))).result.isError);
+  }
+});
+
+test("compact desktop catalogue defers only remote tools with live discovery, preserving direct and App dispatch", async () => {
+  for (const client of ["multitool", "mimo-desktop", "minimax-code", "opencode-desktop"]) {
+    const calls = [];
+    const tool = name => ({ name, inputSchema: { type: "object", properties: { id: { type: "string" } } } });
+    const rare = tool("get_registry");
+    const app = { ...tool("render_work_review"), _meta: { ui: { resourceUri: "ui://trelio/review" } } };
+    const tools = [tool("search"), tool("fetch"), tool("create_private_task"), rare, app, tool("continue_trelio_workspace_action")];
+    const connection = { instructions: () => "", listTools: async () => tools,
+      call: async (name, args) => { calls.push({ name, args }); return { content: [] }; } };
+    const handle = createKimiMcpHandler({ nativeClient: client, multiTool: client === "multitool", connection });
+    const list = async () => (await handle({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result.tools;
+    await handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: {
+      capabilities: { extensions: { "io.modelcontextprotocol/ui": {} } },
+    } });
+    assert.ok((await list()).some(item => item.name === rare.name));
+    tools.push(tool("search_trelio_tools"));
+    const listed = await list();
+    assert.ok(!listed.some(item => item.name === rare.name));
+    for (const name of ["search", "fetch", "create_private_task", "get_fippo_guide", "trelio_find_tools", "trelio_call_tool"]) {
+      assert.ok(listed.some(item => item.name === name), name);
+    }
+    if (client === "multitool") assert.ok(listed.some(item => item.name === "continue_trelio_workspace_action"));
+    assert.deepEqual(listed.find(item => item.name === app.name)?._meta, app._meta);
+    const lookup = await handle(call("trelio_find_tools", { query: rare.name }));
+    assert.deepEqual(lookup.result.structuredContent.tool.inputSchema, rare.inputSchema);
+    const args = { id: "fixture" };
+    const invoke = () => handle(call("trelio_call_tool", { name: rare.name, arguments: args }));
+    await invoke();
+    await handle(call(rare.name, args));
+    tools.splice(tools.indexOf(rare), 1);
+    assert.ok((await invoke()).result.isError);
+    assert.deepEqual(calls, [{ name: rare.name, args }, { name: rare.name, args }]);
+  }
 });

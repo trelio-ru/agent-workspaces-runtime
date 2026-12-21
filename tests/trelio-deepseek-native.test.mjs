@@ -13,7 +13,7 @@ import path from "node:path";
 import { crc32, deflateSync } from "node:zlib";
 import { DEEPSEEK_HARNESS_VERSION_RANGE, DEEPSEEK_HARNESS_QUALIFIED_VERSION } from "../host-runtime/scripts/trelio-component-versions.mjs";
 import { applyHarnessAdapter, createHarnessConnection, createHarnessContinuations, handleLocalMcpMessage,
-  harnessToolName, observeHarnessRuntime, projectHarnessMcpResult, AGENT_SKILL_ROUTING_INSTRUCTIONS,
+  harnessToolName, observeHarnessRuntime, projectHarnessMcpResult,
   remoteMcpHttpRequest, RemoteMcpHostError } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 
 const require = createRequire(new URL("./fixtures/deepseek-native/package.json", import.meta.url));
@@ -70,9 +70,16 @@ test("real native pipeline preserves structured authority and hides dispatch-onl
   });
   const assembly = await ctx.systemPrompt.assemble({});
   const prefix = assembly.sections.map(section => section.text).join("\n");
-  assert.ok(prefix.includes("server instructions"));
-  assert.ok(prefix.includes(AGENT_SKILL_ROUTING_INSTRUCTIONS));
+  assert.match(prefix.slice(prefix.indexOf("Fippo:"), prefix.indexOf("Fippo:") + 247), /personal and work.*Find and save.*get_fippo_guide/u);
+  assert.doesNotMatch(prefix, /server instructions/u);
   const a = agent(), name = harnessToolName("trelio", "get_task");
+  const guide = await ctx.tools.execute({ name: "get_fippo_guide", callId: "guide", arguments: {}, agent: a, signal: signal() });
+  assert.equal(guide.isError, false);
+  assert.match(guide.value.instructions, /server instructions/u);
+  assert.match(guide.value.instructions, /skillQueries/u);
+  assert.match(guide.value.instructions, /mcp__trelio_remote_skills__/u);
+  assert.equal(ctx.tools.get(name).deferLoading, undefined);
+  assert.equal(ctx.tools.get(harnessToolName("trelio", "prepare_agent_secret_browser_fill")).deferLoading, true);
   assert.equal(ctx.tools.get(harnessToolName("trelio", "hidden")), undefined);
   assert.equal(ctx.tools.get(name).parameters.properties.runtimeSessionProof, undefined);
   const args = Object.freeze({ companySlug: "synthetic-company" });
