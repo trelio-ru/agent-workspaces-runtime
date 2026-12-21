@@ -1028,21 +1028,26 @@ const standaloneCodexServers = ({ nodePath, loaderPath }) => {
     startup_timeout_sec: 60,
   });
   return new Map([
-    [FIPPO_RUNTIME_SERVER, server(FIPPO_RUNTIME_PROFILE, ["deferred"])],
-    [CODEX_RUNTIME_REMOTE_SERVER, server(CODEX_RUNTIME_UNIFIED_PROFILE, ["deferred"])],
+    [FIPPO_RUNTIME_SERVER, server(FIPPO_RUNTIME_PROFILE, [])],
+    [CODEX_RUNTIME_REMOTE_SERVER, server(CODEX_RUNTIME_UNIFIED_PROFILE, [])],
     // A saved App addresses its original registration. Omit all three model
     // surfaces, while retaining native App resource/read and action dispatch.
     [CODEX_RUNTIME_LOCAL_SERVER, server("app-compat", ["direct", "deferred", "code_mode"])],
   ]);
 };
 
-const matchesStandaloneSetting = (statement, equalsIndex, expected) => {
+const matchesStandaloneSetting = (statement, equalsIndex, expected, onEagerSetting) => {
   if (Array.isArray(expected)) {
     // Native Codex can reformat arrays when saving other settings. Compare
     // parsed strings, preserving the user's original bytes on a no-op.
     try {
-      const { values } = parseStringArray(statement, equalsIndex);
-      return keyPathEquals(values.map(({ comparable }) => comparable), expected);
+      const parsed = parseStringArray(statement, equalsIndex);
+      const current = parsed.values.map(({ comparable }) => comparable);
+      if (onEagerSetting && keyPathEquals(current, ["deferred"])) {
+        onEagerSetting(parsed);
+        return true;
+      }
+      return keyPathEquals(current, expected);
     } catch (error) {
       if (!(error instanceof CodexRoutingConfigError)) throw error;
       return false;
@@ -1057,6 +1062,10 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
     ? new Map([[CODEX_ASSISTANT_MCP_SERVER,standaloneAssistantCodexServer({nodePath,loaderPath})]])
     : standaloneCodexServers({ nodePath, loaderPath });
   const seen = new Map();
+  // Only an explicit install upgrades the previous eager registration.
+  // Remember the value span, preserving comments, quoting and neighbouring
+  // settings. Do not prepare a change for app-compat or another product.
+  const eagerSettings = [];
   const statements = scanTomlStatements(source);
   const pluginIds = assistant ? CODEX_ASSISTANT_PLUGIN_IDS : [CODEX_WORKSPACES_PLUGIN_ID];
   const pluginAssignments = new Map();
@@ -1073,11 +1082,17 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
     if (keyPathStartsWith(key, ["mcp_servers"]) && servers.has(key[1])) {
       const [, name, field] = key;
       const expected = servers.get(name);
+      // Only the visible Fippo server has an empty exclusion list.
+      // Validate the complete table before applying any collected edit.
+      const upgrade = !assistant && field === "omit_tools_from" && expected.omit_tools_from.length === 0
+        ? ({ valueStart, closingIndex }) => eagerSettings.push({
+          offset: statement.start + valueStart, end: statement.start + closingIndex + 1, text: "[]",
+        }) : null;
       if (isTable && !arrayTable && key.length === 2 && !seen.has(name)) {
         seen.set(name, new Set());
       } else if (!isTable && key.length === 3 && tablePath.length === 2 && seen.has(name)
         && Object.hasOwn(expected, field) && !seen.get(name).has(field)
-        && matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field])) {
+        && matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field], upgrade)) {
         seen.get(name).add(field);
       } else {
         // Only names and fields from the expected settings may enter diagnostics.
@@ -1123,7 +1138,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
       servers.delete(CODEX_RUNTIME_LOCAL_SERVER);
     }
   }
-  return { servers, seen, pluginAssignments };
+  return { servers, seen, pluginAssignments, eagerSettings };
 };
 
 const CODEX_PLUGIN_MIGRATION_MESSAGE =
@@ -1174,7 +1189,7 @@ export const readCodexAssistantStandaloneLoader = async ({
 };
 
 export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, assistant = false }) => {
-  const { servers, seen, pluginAssignments } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, assistant });
+  const { servers, seen, pluginAssignments, eagerSettings } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, assistant });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
   if (enabledPlugins.length && !migratePlugin) {
@@ -1186,8 +1201,9 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
   // the other TOML offsets valid. Existing trust and other settings stay put.
   const migratedPlugin = enabledPlugins.length>0;
   let nextSource = source;
-  for (const {offset} of enabledPlugins.sort((a,b)=>b.offset-a.offset)) {
-    nextSource = nextSource.slice(0,offset)+"false"+nextSource.slice(offset+4);
+  const edits = [...eagerSettings, ...enabledPlugins.map(({ offset }) => ({ offset, end: offset + 4, text: "false" }))];
+  for (const { offset, end, text } of edits.sort((a, b) => b.offset - a.offset)) {
+    nextSource = nextSource.slice(0, offset) + text + nextSource.slice(end);
   }
   for (const [name, settings] of servers) {
     if (seen.has(name)) continue;

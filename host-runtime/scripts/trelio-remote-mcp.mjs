@@ -481,7 +481,10 @@ const CODEX_LEGACY_MCP_RESTART_INSTRUCTION = "Runtime автоматически
 const CODEX_LEGACY_MCP_BLOCKED_INSTRUCTION = "Runtime обнаружил проблему автоматического удаления legacy MCP server trelio-mcp. Не используй mcp__trelio_mcp__*. Запусти diagnose_trelio_installation и выполни возвращённое exact recovery; не объявляй установку готовой до устранения этого действия.";
 
 export const buildAgentSkillRoutingInstructions = (legacyMcpMigration = null, codexMcpRuntime = false) => {
-  if (codexMcpRuntime) return CODEX_RUNTIME_ROUTING_INSTRUCTIONS
+  // Codex only shows the start of a deferred namespace. Point both halves
+  // of the split registration to the same guide, even after a reconnect.
+  if (codexMcpRuntime) return "Fippo local actions, files, skills, browser and encrypted context. First read get_fippo_guide on mcp__trelio_runtime if missing. Preserve server routes. Never put personal data in a shared destination without permission. "
+    + CODEX_RUNTIME_ROUTING_INSTRUCTIONS
     + AGENT_SKILL_ROUTING_INSTRUCTIONS.replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS, "");
   if (legacyMcpMigration?.status === "removed") {
     return `${CODEX_LEGACY_MCP_RESTART_INSTRUCTION}\n\n${AGENT_SKILL_ROUTING_INSTRUCTIONS}`;
@@ -10482,6 +10485,14 @@ const CODEX_RETRY_CATALOG_TOOL = {
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
 };
+// This host-only read is available even when OAuth or tools/list needs
+// recovery. It never proxies an operation or takes a target from the model.
+const CODEX_GUIDE_TOOL = {
+  name: "get_fippo_guide",
+  description: "Load full Fippo routing, permissions and context rules before personal or work requests. Reuse until lost. Read exact scope rules separately.",
+  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+};
 const CODEX_CATALOG_DIAGNOSTIC_READ_TOOLS = [
   "list_companies", "get_agent_instructions", "get_task", "list_my_tasks", "list_project_tasks",
 ];
@@ -10641,23 +10652,33 @@ const CODEX_RUNTIME_POLICY_INSTRUCTIONS = "Fippo checks the model and reasoning 
 const WORKSPACE_CONTEXT_REVIEW = "Before final after substantive Fippo work, including external research without a Run, use exact effective or pinned rules. Compare new facts, decisions and deliverables with accepted context under its own ACL. Respect manual/capture/maintain. If there is authorized new context, choose the exact readable destination and finish its Run through verified acceptance; inspect the accepted result before claiming it saved. Report a real blocker if the destination or authorization cannot be established. No empty Runs or audit files. Pure setup and maintainer work do not require a business Run.";
 const CODEX_SETUP_GUIDANCE = "For Codex setup open the wizard via prepare_codex_connection and follow its presentationCheck. After the user's update in a presented wizard, call check_codex_connection_presentation({}) for the card's result. If unconfirmed, use diagnose_trelio_installation with intent=folder_onboarding and the exact selected persistent folder; review and execute the plan, then intent=onboarding for registration and browser confirmation. Never create a test task or Run. For project access use plan_project_access_change and its exact apply guard. For a private skill load get_company_private_agent_skill_authoring_contract first and keep draft review and exact release confirmation separate.";
 
-const codexInstructions = (upstream, unified) => {
+// The beginning must stand on its own in the short namespace hint. Keep
+// the shared skill rule exactly once across backend generations. Clients
+// without deferred tools still receive the complete instructions inline.
+const CODEX_CONTEXT_HINT = SKILL_FIRST_ROUTING
+  + "Use Fippo by default for personal and work tasks, plans and files. Find and save context. Load get_fippo_guide first unless already in context.";
+const CODEX_CONTEXT_USE = "Always consider Fippo, even when unnamed. Look up relevant personal or work context and check what to save before finishing. Respect explicit opt-outs, scope rules and permissions. Keep personal material private. Never infer permission to share, publish or send. "
+  + "For known tasks, projects or Workspaces use the exact read first and follow its rules. Otherwise resolve the company (list_companies if unknown), read get_agent_instructions for that scope, then search with companySlugs or list_my_tasks for personal deadlines. Never spread a private query across companies. "
+  + "For a private task explicitly requested as such use create_private_task. Saving notes alone does not request a task. Save authorized context in the appropriate Workspace through a Run and verify acceptance. When a save has no safe destination, create_workspace with unfiled=true is personal and temporary (30 days). Explain expiry. "
+  + "Discover only the needed tool definitions. After compaction reload lost guidance and fully reread pinned Run rules and profile or exact scope instructions before continuing.";
+
+const codexInstructions = (upstream, unified, guide = false) => {
   const instructions = (unified ? CODEX_RUNTIME_UNIFIED_ROUTING_INSTRUCTIONS : CODEX_RUNTIME_ROUTING_INSTRUCTIONS)
     + CODEX_RUNTIME_POLICY_INSTRUCTIONS
     + "If the first catalogue lacks a native tool, continue in this turn. Use trelio_read for reads or exact tool discovery; use trelio_call_tool for an authorized ordinary native call with that exact schema. Preserve native App actions and verify an uncertain write before retry. "
-    + upstream.replace(/^Codex: direct Trelio outside functions\.exec:.*?before reporting a blocker\. /u, "")
-      .replace(/Trelio runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
+    // Both spellings occur on the wire. The obsolete hook instructions
+    // contradict current-turn admission and refer to unavailable tools.
+    + upstream.replace(SKILL_FIRST_ROUTING, "").replace(/^Codex: direct (?:Trelio|Fippo) outside functions\.exec:.*?before reporting a blocker\. /u, "")
+      .replace(/(?:Trelio|Fippo) runtime policy is enforced by the approved Agent Workspaces client hook,.*?shell scripts\. /su, "")
       .replace(/MCP_REAUTHORIZATION_REQUIRED\/insufficient_scope:.*?reopen only for old clients\. /su, "");
-  if (!unified) return [instructions, CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n");
+  if (!unified && !guide) return [CODEX_CONTEXT_HINT, CODEX_CONTEXT_USE, instructions, CAPTCHA_CONTINUATION_INSTRUCTIONS].join("\n\n");
 
   // Backend versions already in production may still point to the bundled
   // reference. Substitute its current workflow on this transport only.
   const reviewReference = "trelio-workspace-worker/references/workspace-context-review.md";
   const remoteInstructions = instructions
-    // Either version of the backend is valid during rollout. The unified
-    // host publishes this same sentence once, before the rest of the guidance.
-    .replace(SKILL_FIRST_ROUTING, "")
     .replace(`Before final Trelio reply, including research without Run, follow ${reviewReference} under exact rules. `, "")
+    .replace(`Before final Fippo reply, including research without Run, follow ${reviewReference} under exact rules. `, "")
     .replace(/Before the final response after Trelio work, including external search without a Run, follow trelio-workspace-worker\/references\/workspace-context-review\.md:[^.]+\. /u, "")
     .replaceAll(reviewReference, "the context review in these MCP instructions")
     .replaceAll("trelio-diagnostics", "diagnose_trelio_installation");
@@ -10666,7 +10687,9 @@ const codexInstructions = (upstream, unified) => {
     .replace(CODEX_TRELIO_DIRECT_TOOL_INSTRUCTIONS + "\n\n", "")
     .replace(`Перед итогом работы/внешнего поиска без Run выполни ${reviewReference} по effective rules.\n\n`, "")
     .replace(" See the selected skill and external-services.md.", " Follow the selected skill's exact signed instructions and declared route.");
-  return [SKILL_FIRST_ROUTING.trimEnd(), remoteInstructions, WORKSPACE_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
+  // A split client needs the local rules too when both namespaces are
+  // deferred. Reuse the unified composition but keep its own wire names.
+  return [CODEX_CONTEXT_HINT, CODEX_CONTEXT_USE, remoteInstructions, WORKSPACE_CONTEXT_REVIEW, CODEX_SETUP_GUIDANCE, localInstructions].join("\n\n");
 };
 
 const readNativeRuntimeAdmissionError = result => {
@@ -10703,7 +10726,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
     loadKey: () => loadLocalProposalAppSigningKey(previewOptions.configDirectory) };
   const isCodex = nativeClient === "codex";
   const standaloneReadRecovery = isCodex && unified;
-  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL, CODEX_RECOVERY_CALL_TOOL] : [CODEX_CONNECT_TOOL];
+  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL, CODEX_RECOVERY_CALL_TOOL, CODEX_GUIDE_TOOL] : [CODEX_CONNECT_TOOL];
   const nativeSetupTools = isCodex ? new Map([CODEX_PAIRING_APPROVAL_TOOL, CODEX_PREPARE_CONNECTION_TOOL]
     .map(tool => [tool.name, tool])) : new Map();
   const bootstrapTools = [...stableTools, ...nativeSetupTools.values()];
@@ -10897,6 +10920,13 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       let { name, arguments: raw = {}, _meta: metadata } = message.params ?? {};
       if (typeof name !== "string" || !/^[a-z][a-z0-9_]{0,127}$/u.test(name) || !raw || typeof raw !== "object" || Array.isArray(raw)) {
         throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Некорректный вызов Fippo.");
+      }
+      if (isCodex && name === CODEX_GUIDE_TOOL.name) {
+        if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Инструкция Fippo не принимает параметры.");
+        // Read the current connection after tools/list or OAuth. A cached
+        // initialize snapshot can predate authentication. Guidance alone
+        // never grants access or substitutes for live or pinned scope rules.
+        return reply({ content: [{ type: "text", text: codexInstructions(connection.instructions?.() ?? "", unified, true) }] });
       }
       if (name === CODEX_RETRY_CATALOG_TOOL.name) {
         if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Повтор чтения каталога не принимает параметры.");
@@ -11386,7 +11416,7 @@ const fippoResult = (result, name) => {
       const next = fippoPayload(payload, name);
       if (next !== payload) return { ...part, text: JSON.stringify(next) };
     }
-    if ((name === "get_trelio_tool_contract" || name === "trelio_find_tools" || result.isError) && !part.text.startsWith("{")) {
+    if ((name === CODEX_GUIDE_TOOL.name || name === "get_trelio_tool_contract" || name === "trelio_find_tools" || result.isError) && !part.text.startsWith("{")) {
       return { ...part, text: fippoCopy(part.text) };
     }
     return part;

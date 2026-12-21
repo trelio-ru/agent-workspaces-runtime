@@ -6218,7 +6218,8 @@ test("plugin manifests stay internally synchronized without coupling runtime rel
   }
   // The runtime is released before its companion shell. Check the exact
   // registration and routing for the installed generation. The 3.3.0 tag
-  // declares the Code Mode exception, while main removes it before its bump.
+  // declares the Code Mode exception. Older shells pin eager exposure,
+  // while the hybrid shell leaves discovery to the client for both routes.
   const servers = codexManifest.mcpServers;
   const localMcp = {
     command: "./scripts/launch-trelio-node",
@@ -6245,7 +6246,7 @@ test("plugin manifests stay internally synchronized without coupling runtime rel
     const legacyException = codexManifest.version === "3.3.0" && omitToolsFrom?.includes("code_mode");
     const codexMcp = {
       ...localMcp,
-      omit_tools_from: legacyException ? localMcp.omit_tools_from : ["deferred"],
+      omit_tools_from: legacyException ? localMcp.omit_tools_from : omitToolsFrom?.length === 0 ? [] : ["deferred"],
     };
     assert.deepEqual(servers["trelio-runtime"], {
       ...codexMcp, args: [...codexMcp.args, "--codex", "remote"], startup_timeout_sec: 60,

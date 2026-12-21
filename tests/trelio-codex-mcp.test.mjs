@@ -72,6 +72,55 @@ test("Codex initialize puts unnamed skill discovery before web lookup once with 
   }
 });
 
+test("deferred Codex exposes a short personal and work entry point and reloads the complete current guide", async () => {
+  // Both the legacy names and the new Fippo names reach this handler. Model
+  // discovery must work without a local plugin checkout or signed-in actor.
+  for (const [profile, create] of [["split", createCodexMcpHandler], ["unified", createCodexUnifiedMcpHandler],
+    ["fippo", options => withFippoMcpNames(createCodexUnifiedMcpHandler(options))]]) {
+    let upstream = "";
+    const ctx = { clientInfo, loadCatalogPermissions: async () => ({ companySkillManagement: false }) };
+    const handler = create({ connect: () => ({ instructions: () => upstream, listTools: async () => [] }) });
+    const { result } = await handler(frame("initialize"), ctx);
+    // Check the whole entry point inside the actual client's preview budget.
+    const hint = result.instructions.slice(0, 247);
+    assert.match(hint, /resolve skills.*before web.*personal and work.*Find and save context.*get_fippo_guide/u);
+    const guide = (await handler(frame("tools/list"), ctx)).result.tools.find(tool => tool.name === "get_fippo_guide");
+    assert.deepEqual(guide.inputSchema, { type: "object", properties: {}, additionalProperties: false });
+    assert.deepEqual(guide.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
+    const load = args => handler(frame("tools/call", { name: guide.name, arguments: args }), ctx);
+    assert.equal(readResult(await load({ companySlug: "untrusted" })).code, "TRELIO_CODEX_INPUT_INVALID");
+    for (const brand of ["Trelio", "Fippo"]) {
+      // The connection can obtain new instructions during discovery or
+      // sign-in. Old hook guidance would send current Codex to a dead route.
+      upstream = `Codex: direct ${brand} outside functions.exec: legacy before reporting a blocker. `
+        + `${brand} runtime policy is enforced by the approved Agent Workspaces client hook, legacy shell scripts. `
+        + SKILL_FIRST_ROUTING + `Wire rules ${brand}. Unknown tool: search_trelio_tools.`;
+      const { result: { content } } = await load({});
+      assert.equal(content.length, 1);
+      const text = content[0].text;
+      assert.ok(text.startsWith(hint));
+      assert.ok(text.includes("Wire rules " + (profile === "fippo" ? "Fippo" : brand)));
+      assert.doesNotMatch(text, /legacy shell scripts|direct (?:Fippo|Trelio) outside|workspace-context-review\.md/u);
+      assert.equal(text.split(SKILL_FIRST_ROUTING.trimEnd()).length, 2);
+      assert.match(text, /personal material private.*get_agent_instructions.*companySlugs.*private task.*create_private_task.*unfiled=true.*30 days/u);
+      assert.match(text, /compaction.*pinned Run rules and profile/u);
+      assert.match(text, /compare new facts, decisions and deliverables with accepted context/iu);
+      assert.match(text, /Named services: skillQueries before external calls/u);
+      assert.match(text, /Never supply runtimeSessionProof/u);
+      assert.equal(text.match(/Approved CAPTCHA:/gu)?.length, 1);
+      if (profile === "fippo") {
+        assert.match(text, /mcp__fippo_runtime.*search_fippo_tools/su);
+        assert.doesNotMatch(text, /mcp__trelio|trelio_read/u);
+      } else {
+        assert.match(text, /mcp__trelio_runtime.*search_trelio_tools/su);
+        if (profile === "split") assert.match(text, /trelio-remote-skills means mcp__trelio_runtime_local/u);
+      }
+    }
+  }
+  const local = await handleLocalMcpMessage(frame("initialize"), { clientInfo, codexMcpRuntime: true });
+  assert.match(local.result.instructions.slice(0, 247), /get_fippo_guide on mcp__trelio_runtime.*personal data/u);
+});
+
 const retryFixtureTask = {
   name: "get_task", inputSchema: { type: "object" },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
@@ -509,7 +558,7 @@ test("catalogue transport failures preserve visible recovery and only closed rea
     await handler(frame("initialize"), { clientInfo });
     const listed = await handler(frame("tools/list"));
     assert.equal(listed.error, undefined);
-    assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read", "trelio_call_tool",
+    assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide",
       "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     assert.equal(listed.result._meta["trelio/catalogReason"], error.code);
     assert.ok(listed.result.tools[0].description.includes(error.code), "reason reaches model without hidden metadata");
@@ -539,7 +588,7 @@ test("catalogue auth, integrity, vault and cancellation failures are not network
     await handler(frame("initialize"), { clientInfo });
     const response = await handler(frame("tools/list"));
     if (["TRELIO_CODEX_AUTH_REQUIRED", "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(code)) {
-      assert.deepEqual(response.result.tools.map(tool => tool.name), ["trelio_connect", "trelio_read", "trelio_call_tool",
+      assert.deepEqual(response.result.tools.map(tool => tool.name), ["trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide",
         "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     } else {
       const expectedCode = code === "PRIVATE_VAULT_FAILED" ? "TRELIO_CODEX_MCP_FAILED" : code;
@@ -549,7 +598,7 @@ test("catalogue auth, integrity, vault and cancellation failures are not network
     }
     assert.doesNotMatch(JSON.stringify(response), /private error prose/u);
   }
-  for (const reserved of ["trelio_connect", "trelio_retry_catalog", "trelio_read", "trelio_call_tool"]) {
+  for (const reserved of ["trelio_connect", "trelio_retry_catalog", "trelio_read", "trelio_call_tool", "get_fippo_guide"]) {
     const handler = createCodexMcpHandler({ connect: () => ({ listTools: async () => [{ name: reserved }] }) });
     await handler(frame("initialize"), { clientInfo });
     assert.equal((await handler(frame("tools/list"))).error.message,
@@ -619,7 +668,7 @@ test("Keychain preparation timeouts keep Codex recovery available without openin
     const handler = createCodexMcpHandler({ connect: () => connection });
     assert.ok((await handler(frame("initialize"), { clientInfo })).result);
     const listing = await handler(frame("tools/list"));
-    assert.deepEqual(listing.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read", "trelio_call_tool",
+    assert.deepEqual(listing.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide",
       "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     assert.match(listing.result.tools[0].description, new RegExp(reason, "u"));
     assert.equal(listing.result._meta["trelio/catalogReason"], reason);
@@ -1029,7 +1078,7 @@ test("explicit catalogue recovery and its subsequent live list both have time be
   t.mock.timers.tick(30_000);
   assert.equal(observedSignal.aborted, false);
   phases[1].resolve([{ name: "list_companies" }]);
-  assert.deepEqual((await relist).result.tools.map(tool => tool.name), ["list_companies", "trelio_connect", "trelio_read", "trelio_call_tool"]);
+  assert.deepEqual((await relist).result.tools.map(tool => tool.name), ["list_companies", "trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide"]);
   assert.equal(reads, 3, "the following list receives fresh server ACL metadata");
 });
 
@@ -1150,7 +1199,7 @@ test("real Codex stdio survives HTTP 503 catalogue failure and reloads without O
   try {
     assert.ok((await request("initialize", { clientInfo, protocolVersion: "2025-03-26" })).result);
     const initial = await request("tools/list");
-    assert.deepEqual(initial.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read", "trelio_call_tool",
+    assert.deepEqual(initial.result.tools.map(tool => tool.name), ["trelio_retry_catalog", "trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide",
       "approve_agent_workspace_bridge_pairing", "prepare_codex_connection"]);
     const retry = () => request("tools/call", { name: "trelio_retry_catalog", arguments: {} });
     assert.equal(readResult(await retry()).reason, "REMOTE_MCP_HTTP_ERROR");
@@ -1169,7 +1218,7 @@ test("real Codex stdio survives HTTP 503 catalogue failure and reloads without O
     const exact = readResult(await request("tools/call", { name: "trelio_read", arguments: { name: "list_companies" } }));
     assert.deepEqual(exact.tool, { name: "list_companies", inputSchema: { type: "object", properties: {} } });
     const fresh = await request("tools/list");
-    assert.deepEqual(fresh.result.tools.map(tool => tool.name), ["list_companies", "trelio_connect", "trelio_read", "trelio_call_tool"]);
+    assert.deepEqual(fresh.result.tools.map(tool => tool.name), ["list_companies", "trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide"]);
     assert.equal(fresh.result._meta, undefined, "healthy catalogue has no failure diagnostics");
     assert.equal(catalogReads, 5);
     assert.equal(businessCalls, 0);

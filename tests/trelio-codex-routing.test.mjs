@@ -72,6 +72,32 @@ test("assistant standalone setup switches its two legacy plugins atomically and 
   assert.deepEqual(buildCodexStandaloneMcpPatch(applied.nextSource,config),
     {nextSource:applied.nextSource,migratedPlugin:false});
 });
+test("explicit reinstall only upgrades exact eager Codex registrations and preserves App history", () => {
+  for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
+    const fresh = buildCodexStandaloneMcpPatch(initial, standalonePaths).nextSource;
+    assert.equal(fresh.match(/omit_tools_from = \[\]/gu)?.length, 1);
+    const previous = fresh.replace("omit_tools_from = []", "omit_tools_from = [ 'deferred' ] # saved");
+    const upgraded = buildCodexStandaloneMcpPatch(previous, standalonePaths).nextSource;
+    assert.equal(upgraded, previous.replace("[ 'deferred' ]", "[]"));
+    if (initial) {
+      // A plugin switch and a shorter array may occur in either order.
+      // Replacing one value must not move the other edit or touch App history.
+      const header = initial.replace("false", "true");
+      const after = previous.slice(initial.length) + header;
+      const moved = buildCodexStandaloneMcpPatch(after, { ...standalonePaths, migratePlugin: true });
+      assert.equal(moved.nextSource, upgraded.slice(initial.length) + initial);
+      const hiddenConflict = previous.replace('["direct","deferred","code_mode"]', '["deferred"]');
+      assert.throws(() => buildCodexStandaloneMcpPatch(hiddenConflict, standalonePaths),
+        { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+    }
+    assert.equal(buildCodexStandaloneMcpPatch(upgraded, standalonePaths).nextSource, upgraded);
+    for (const conflict of [previous.replace("'deferred'", "'direct'"), previous.replace("[ 'deferred' ]", "[]\nomit_tools_from = []"),
+      previous.replace("command = ", "command = 'foreign' # ")]) {
+      assert.throws(() => buildCodexStandaloneMcpPatch(conflict, standalonePaths), { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+    }
+  }
+});
+
 test("standalone installer leaves unknown MCP or plugin configuration intact", async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "trelio-codex-mcp-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
