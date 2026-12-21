@@ -30,10 +30,10 @@ const runProcess = (program, args, environment, input) => new Promise((resolve, 
     stdout: Buffer.concat(stdout).toString("utf8"),
     stderr: Buffer.concat(stderr).toString("utf8"),
   }));
-  child.stdin.end(input === undefined ? undefined : JSON.stringify(input));
+  child.stdin.end(typeof input === "string" || input === undefined ? input : JSON.stringify(input));
 });
 
-test("signed package reaches the real hook and the standalone Codex doctor through the stable loader", async (t) => {
+test("stable loader reaches the signed package for legacy hooks, Codex diagnostics, and Claude Local MCP", async (t) => {
   const temporaryHome = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-signed-hook-"));
   t.after(() => fs.rm(temporaryHome, { recursive: true, force: true }));
   const launcherPluginDirectory = path.join(temporaryHome, "plugin-alias");
@@ -245,34 +245,121 @@ test("signed package reaches the real hook and the standalone Codex doctor throu
         assert.equal(nonces.has(proof.nonce), false, "Each invocation must sign a new nonce");
         nonces.add(proof.nonce);
       }
-      // Exercise the actual CLI and the staged command, not an import of
-      // the source module. No plugin variables or Claude account are needed.
-      if (index === 0) await shellTest.test("Claude user MCP hooks use the signed package outside a plugin", async () => {
+      // Keep the legacy hook above and exercise the new Claude installer and
+      // its actual signed stdio entry separately. The two modes must not share
+      // a hook session, and the local launcher must reject hosted clients.
+      if (index === 0) await shellTest.test("Claude Local MCP reaches the signed package without hooks", async () => {
         const profile = path.join(home, "Claude profile");
+        await fs.mkdir(profile);
+        const settingsFile = path.join(profile, "settings.json");
+        const existingSettings = '{"disableAllHooks":true}';
+        await fs.writeFile(settingsFile, existingSettings);
+        const claudeSessionId = crypto.randomUUID();
         const env = { ...environment, CLAUDE_CONFIG_DIR: profile, FIPPO_MCP_NAMES: "1",
-          CLAUDE_CODE_ENTRYPOINT: "claude-desktop" };
-        for (const key of ["CODEX_THREAD_ID", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"]) delete env[key];
+          CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli",
+          CLAUDE_CODE_SESSION_ID: claudeSessionId, CLAUDE_PROJECT_DIR: physicalHome };
+        for (const key of ["CODEX_THREAD_ID", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT",
+          "CLAUDE_CODE_REMOTE", "CLAUDE_CODE_REMOTE_SESSION_ID"]) delete env[key];
         const install = await runProcess(process.execPath, [
           path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "bridge", "claude", "install",
         ], env);
         assert.equal(install.code, 0, install.stderr);
         assert.equal(JSON.parse(install.stdout).restartRequired, true);
-        const settings = JSON.parse(await fs.readFile(path.join(profile, "settings.json"), "utf8"));
-        const handler = settings.hooks.PreToolUse[0].hooks[0];
+        assert.equal(await fs.readFile(settingsFile, "utf8"), existingSettings);
+
         const { mcpServers } = JSON.parse(await fs.readFile(path.join(profile, ".claude.json"), "utf8"));
-        const [launcher] = mcpServers.fippo.args;
-        assert.deepEqual(handler.args, [launcher, "hook"]);
-        const result = await runProcess(handler.command, handler.args, env,
-          { ...input, tool_name: "mcp__fippo__get_agent_instructions" });
-        assert.equal(result.code, 0, result.stderr);
-        const output = JSON.parse(result.stdout).hookSpecificOutput;
-        assert.equal(output.permissionDecision, "allow", output.permissionDecisionReason);
-        const proof = output.updatedInput.runtimeSessionProof;
-        assert.equal(proof.runtimeSessionId, runtimeSessionId);
-        assert.equal(nonces.has(proof.nonce), false);
-        assert.ok(crypto.verify(null, Buffer.from([
-          "trelio-runtime-proof-v1", runtimeSessionId, "get_agent_instructions", proof.issuedAt, proof.nonce,
-        ].join("\n")), signingSession.publicKey, Buffer.from(proof.signature, "base64url")));
+        const { fippo, "fippo-remote-skills": local } = mcpServers;
+        assert.deepEqual(fippo.args.slice(1), ["mcp", "--claude-local", "remote"]);
+        assert.deepEqual(local.args, [fippo.args[0], "mcp", "--claude-local", "local"]);
+        const initialize = { jsonrpc: "2.0", id: 1, method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "claude-code", version: "2.1.259" } } };
+        const launch = async ({ command, args }, host) => {
+          const result = await runProcess(command, args, { ...env, ...host }, JSON.stringify(initialize) + "\n");
+          assert.equal(result.code, 0, result.stderr);
+          return JSON.parse(result.stdout);
+        };
+        assert.equal((await launch(local, {})).result?.serverInfo.name, "Fippo");
+        assert.equal((await launch(local, { CLAUDE_CODE_ENTRYPOINT: "claude-desktop",
+          CLAUDE_CODE_HOST_SESSION_ID: "local_" + crypto.randomUUID() })).result?.serverInfo.name, "Fippo");
+        for (const registration of [fippo, local]) {
+          for (const host of [{ CLAUDE_CODE_REMOTE: "true" }, { CLAUDE_CODE_ENTRYPOINT: "cowork" }]) {
+            assert.equal((await launch(registration, host)).error?.message, "FIPPO_CLAUDE_CODE_LOCAL_REQUIRED");
+          }
+        }
+
+        // Reuse a synthetic paired credential and pre-registered snapshot to
+        // verify the installed package's protected MCP dispatch. Only the
+        // outbound connection is replaced. Transcript matching, private key
+        // access and signing run inside the package that the loader verified.
+        const nativeOrigin = "https://trelio.ru";
+        const nativeSession = crypto.randomUUID();
+        const observation = { schemaVersion: 1, clientFamily: "claude-code", source: "claude_mcp",
+          evidenceLevel: "local_observed", modelId: "claude-opus-5", effortLevel: "high",
+          observedAt: new Date().toISOString() };
+        await writePrivateJsonFile(path.join(config, "credentials.json"), {
+          [origin]: { bridgeSessionToken: fixtureToken },
+          [nativeOrigin]: { bridgeSessionToken: fixtureToken },
+        });
+        const nativeDigest = crypto.createHash("sha256").update(`${nativeOrigin}\nclaude-mcp:${claudeSessionId}`).digest("hex");
+        await writePrivateJsonFile(path.join(config, "runtime-sessions", `${nativeDigest}.json`), {
+          schemaVersion: 1, runtimeSessionId: nativeSession, runtimeRefreshSupported: true, observation,
+          bridgeBinding: crypto.createHash("sha256").update("trelio-runtime-bridge-v1\0")
+            .update(nativeOrigin).update("\0").update(fixtureToken).digest("hex"),
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          privateKeyPkcs8: signingSession.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64url"),
+        });
+        const project = path.join(profile, "projects", physicalHome.replace(/[^A-Za-z0-9]/gu, "-"));
+        const toolUseId = "toolu_signed_fixture";
+        await fs.mkdir(project, { recursive: true });
+        await fs.writeFile(path.join(project, claudeSessionId + ".jsonl"), JSON.stringify({
+          type: "assistant", sessionId: claudeSessionId, effort: observation.effortLevel,
+          message: { model: observation.modelId, content: [{ type: "tool_use", id: toolUseId }] },
+        }) + "\n");
+        const packagedMcp = path.join(config, "host-runtimes", "0.0.0",
+          descriptor.runtime.packageSha256, "scripts", "trelio-remote-mcp.mjs");
+        const invocations = await runProcess(process.execPath, ["--input-type=module", "-e", `
+          import assert from "node:assert/strict";
+          import { pathToFileURL } from "node:url";
+          const { createClaudeLocalMcpHandler, createDesktopOAuthMcpHandler } =
+            await import(pathToFileURL(process.argv[2]).href);
+          globalThis.fetch = () => assert.fail("Pre-registered fixture must not contact Fippo");
+          const proofs = [];
+          const remote = createDesktopOAuthMcpHandler("claude-code", {
+            claudeLocal: true,
+            connect: () => ({
+              listTools: async () => [{ name: "get_agent_instructions" }],
+              call: async (_, args) => {
+                proofs.push(args.runtimeSessionProof);
+                return { content: [] };
+              },
+            }),
+          });
+          const handle = createClaudeLocalMcpHandler({ lane: "remote", remote });
+          const initialize = ${JSON.stringify(initialize)};
+          const context = { clientInfo: initialize.params.clientInfo };
+          assert.ok((await handle(initialize, context)).result);
+          const call = _meta => handle({ jsonrpc: "2.0", id: 2, method: "tools/call",
+            params: { name: "get_agent_instructions", arguments: { companySlug: "synthetic-company" }, _meta } }, context);
+          const refused = await call({});
+          assert.equal(refused.result.structuredContent.code, "TRELIO_RUNTIME_OBSERVATION_REQUIRED");
+          assert.equal(proofs.length, 0);
+          for (let i = 0; i < 2; i++) {
+            const success = await call({ "claudecode/toolUseId": process.argv[3] });
+            assert.notEqual(success.result?.isError, true, success.result?.structuredContent?.code);
+          }
+          console.log(JSON.stringify(proofs));
+        `, "fixture-probe", packagedMcp, toolUseId], { ...env, TRELIO_HOST_RUNTIME_VERSION: "0.0.0", TRELIO_PLUGIN_VERSION: "3.0.0" });
+        assert.equal(invocations.code, 0, invocations.stderr);
+        const proofs = JSON.parse(invocations.stdout);
+        assert.equal(proofs.length, 2);
+        for (const proof of proofs) {
+          assert.equal(proof.runtimeSessionId, nativeSession);
+          assert.equal(nonces.has(proof.nonce), false);
+          assert.ok(crypto.verify(null, Buffer.from([
+            "trelio-runtime-proof-v1", nativeSession, "get_agent_instructions", proof.issuedAt, proof.nonce,
+          ].join("\n")), signingSession.publicKey, Buffer.from(proof.signature, "base64url")));
+          nonces.add(proof.nonce);
+        }
       });
       const rejected = await runProcess(shell.program, shell.args, environment, {
         ...input,
