@@ -160,7 +160,7 @@ const MIRROR_FIRST_SYNC_WAIT_MS = 10 * 60 * 1000 + 30 * 1000;
 const MIRROR_STALE_READ_REFRESH_WAIT_MS = 30 * 1000;
 const MIRROR_GENERATION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const TRELIO_LOCAL_MIRROR_MEMORY_TTL_SECONDS = 600;
-export const TRELIO_LOCAL_PROPOSAL_RESOURCE_URI = "ui://trelio/task-proposals/v14.html";
+export const TRELIO_LOCAL_PROPOSAL_RESOURCE_URI = "ui://trelio/task-proposals/v15.html";
 export const TRELIO_LOCAL_PROPOSAL_LEGACY_RESOURCE_URIS = [
   "ui://trelio/task-proposals/v13.html",
   "ui://trelio/task-proposals/v9.html",
@@ -8531,7 +8531,7 @@ const saveLocalProposal = async ({
     0,
   );
   let body;
-  let localFilePreviews = [];
+  let localFilePreviews = [], localFileSources = [];
 
   if (kind === "comment") {
     const proposalText = normalizeBoundedString(
@@ -8575,10 +8575,9 @@ const saveLocalProposal = async ({
           signal,
         })
       : [];
-    localFilePreviews = await prepareLocalProposalFiles({ origin, allowEncrypted: true, signal,
-      files: encryptedFiles.flatMap((file) => file[LOCAL_PROPOSAL_FILES]
-        ? [{ ...file[LOCAL_PROPOSAL_FILES], sourceRunId: target.runId, filePath: file.filePath }] : []),
-    });
+    localFileSources = encryptedFiles.flatMap((file) => file[LOCAL_PROPOSAL_FILES]
+      ? [{ ...file[LOCAL_PROPOSAL_FILES], sourceRunId: target.runId, filePath: file.filePath }] : []);
+    localFilePreviews = await prepareLocalProposalFiles({ origin, allowEncrypted: true, signal, files: localFileSources });
     const protectedValues = {
       proposal_text: proposalText,
       ...Object.fromEntries(encryptedFiles.flatMap((file, index) => [
@@ -8735,7 +8734,7 @@ const saveLocalProposal = async ({
       body,
       signal,
     });
-    Object.defineProperty(result, LOCAL_PROPOSAL_FILES, { value: bindLocalProposalFilePreviews(result, localFilePreviews) });
+    Object.defineProperty(result, LOCAL_PROPOSAL_FILES, { value: bindLocalProposalFilePreviews(result, localFilePreviews, localFileSources) });
     return result;
   } finally {
     // A lost response can still mean that the proposal was persisted. Mark

@@ -365,8 +365,8 @@ test("local and desktop MCP routes share the approved CAPTCHA budget and same-ta
 
 test("unified Codex keeps per-call admission, local continuations and independent App routes", async () => {
   const nativeUri = "ui://trelio/task-proposals/v14.html"; // also a legacy encrypted URI
-  const encryptedUri = "ui://trelio/task-proposals/local/unified-v1.html";
-  const localMetadata = { ui: { resourceUri: "ui://trelio/task-proposals/v14.html" },
+  const encryptedUri = "ui://trelio/task-proposals/local/unified-v2.html";
+  const localMetadata = { ui: { resourceUri: "ui://trelio/task-proposals/v15.html" },
     "trelio/taskProposalApp": { capabilityToken: "local-grant" } };
   const remoteTool = (name, meta = {}) => ({ name, inputSchema: { type: "object" }, _meta: meta });
   const observations = [], remoteCalls = [], localCalls = [], resources = [];
@@ -455,20 +455,20 @@ test("unified Codex keeps per-call admission, local continuations and independen
   callContext.loadCatalogPermissions = async () => ({ companySkillManagement: false, accountLanguage: "da" });
   const next = await handler(frame("tools/list"), callContext);
   const taskTool = next.result.tools.find(tool => tool.name === "render_trelio_local_proposal");
-  assert.equal(taskTool._meta.ui.resourceUri, uri("u1", "da"));
-  localMetadata.ui.resourceUri = uri("s1", "pt");
+  assert.equal(taskTool._meta.ui.resourceUri, uri("u2", "da"));
+  localMetadata.ui.resourceUri = uri("s2", "pt");
   const rendered = await handler(frame("tools/call", {
     name: taskTool.name, arguments: { operation: "save", kind: "bundle", companySlug: "demo", payload: {} },
   }), callContext);
-  assert.equal(rendered.result._meta.ui.resourceUri, uri("u1", "pt"));
-  assert.equal(rendered.result._meta["openai/outputTemplate"], uri("u1", "pt"));
+  assert.equal(rendered.result._meta.ui.resourceUri, uri("u2", "pt"));
+  assert.equal(rendered.result._meta["openai/outputTemplate"], uri("u2", "pt"));
   assert.equal(rendered.result._meta["trelio/taskProposalApp"].capabilityToken, "local-grant");
   const read = address => handler(frame("resources/read", { uri: address }), callContext);
-  await read(uri("u1", "pt"));
-  for (const address of [uri("s1", "pt"), uri("u1", "xx"), uri("u1", "pt") + "?extra"]) {
+  await read(uri("u2", "pt"));
+  for (const address of [uri("s2", "pt"), uri("u2", "xx"), uri("u2", "pt") + "?extra"]) {
     assert.equal((await read(address)).error.code, -32002);
   }
-  assert.deepEqual(resources, [["local", encryptedUri], ["remote", nativeUri], ["local", uri("u1", "pt")]]);
+  assert.deepEqual(resources, [["local", encryptedUri], ["remote", nativeUri], ["local", uri("u2", "pt")]]);
   // The old App-only namespace can still reopen a split card from history.
   const historic = { ...callContext, codexMcpRuntime: true, codexMcpAppCompatibility: true };
   await handleLocalMcpMessage(frame("resources/read", { uri: uri("s1", "pt") }), historic);

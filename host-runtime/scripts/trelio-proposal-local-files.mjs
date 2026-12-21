@@ -20,38 +20,143 @@ const MAX_CACHE_ENTRIES = 512;
 const RETENTION_MS = 31 * 24 * 60 * 60 * 1000;
 const NATIVE_RENDERERS = new Set(["propose_task_comment", "render_task_comment_proposal", "render_task_proposals"]);
 
-export const bindLocalProposalFilePreviews = (proposal, files) => {
+export const bindLocalProposalFilePreviews = (proposal, files, sources = []) => {
   const draft = proposal?.currentDraft;
   if (!draft?.proposalId || !Array.isArray(draft.attachments)) return [];
   return draft.attachments.flatMap((attachment) => {
     const matching = files.filter((file) => file.sourceFileId && file.sourceFileId === attachment.encryptedSourceFileId);
-    if (matching.length !== 1) return [];
-    const file = matching[0];
-    return [{ proposalId: draft.proposalId, attachmentId: attachment.id, sha256: attachment.sha256,
-      localPath: file.localPath, expiresAt: file.expiresAt }];
+    const source = sources.find(item => item.sourceFileId === attachment.encryptedSourceFileId);
+    const file = matching.length === 1 ? matching[0] : null;
+    if (!source && !file) return [];
+    const binding = { proposalId: draft.proposalId, attachmentId: attachment.id, sha256: attachment.sha256,
+      ...(file ? { localPath: file.localPath, expiresAt: file.expiresAt } : {}) };
+    // Retain the authenticated manifest even when eager copying hit quota.
+    // This plaintext descriptor must not be serialized into any MCP result.
+    if (source) Object.defineProperty(binding, LOCAL_PROPOSAL_FILES, { value: source });
+    return [binding];
   });
 };
 
-/** Expired snapshots alone may be removed; unexpired cards retain their files. */
-export const pruneLocalProposalFilePreviews = async (cacheRoot, now = Date.now()) => {
-  let entries;
-  try { entries = await fs.readdir(cacheRoot, { withFileTypes: true }); } catch { return; }
-  for (const entry of entries.slice(0, 512)) {
-    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-    const match = /^(\d{13})-([0-9a-f-]{36})$/u.exec(entry.name);
-    if (!match || !UUID.test(match[2]) || Number(match[1]) + RETENTION_MS >= now) continue;
-    const directory = path.join(cacheRoot, entry.name);
+// A view is created only on a user's click. Its path never backs a long-lived
+// card: replacing an old view is safe because every click resolves it afresh.
+// Use the same budget as a single preparation and keep 31-day copies separate.
+const VIEW_RETENTION_MS = 60 * 60 * 1000;
+
+const inspectSnapshot = async (root, entry, lifetime) => {
+  const match = /^(\d{13})-([0-9a-f-]{36})$/u.exec(entry.name);
+  if (!match || !UUID.test(match[2]) || !entry.isDirectory()) return null;
+  const directory = path.join(root, entry.name);
+  const parent = await assertRealOwnedPath(directory, "directory");
+  const children = await fs.readdir(directory);
+  if (children.length !== 1) return null;
+  const localPath = path.join(directory, children[0]);
+  const stat = await assertRealOwnedPath(localPath, "file");
+  // In particular never chmod a hard link to some unrelated file on cleanup.
+  if (stat.nlink !== 1) return null;
+  const immutable = process.platform === "win32" ? !(stat.mode & 0o200)
+    : (parent.mode & 0o777) === 0o500 && (stat.mode & 0o777) === 0o400;
+  return { directory, localPath, sizeBytes: stat.size, immutable, expires: Number(match[1]) + lifetime };
+};
+
+const removeSnapshot = async ({ directory, localPath }) => {
+  await fs.chmod(directory, 0o700);
+  if (process.platform === "win32") await fs.chmod(localPath, 0o600);
+  await fs.unlink(localPath);
+  await fs.rmdir(directory);
+};
+
+// Inspect once under the shared retention lock. Saturation stops allocations,
+// never lookups. Unknown entries prevent writes but cannot be pruned or reused.
+const inventory = async (root, now, lifetime, signal) => {
+  const cache = { files: [], bytes: 0, writable: true };
+  for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+    if (entry.name === "retention.lock") continue;
+    signal?.throwIfAborted();
     try {
-      await assertRealOwnedPath(directory, "directory");
-      const children = await fs.readdir(directory, { withFileTypes: true });
-      if (children.length !== 1 || !children[0].isFile() || children[0].isSymbolicLink()) continue;
-      const file = path.join(directory, children[0].name);
-      await assertRealOwnedPath(file, "file");
-      await fs.chmod(directory, 0o700);
-      await fs.chmod(file, 0o600);
-      await fs.unlink(file);
-      await fs.rmdir(directory);
-    } catch { /* Cleanup never broadens its scope or blocks proposal preparation. */ }
+      const file = await inspectSnapshot(root, entry, lifetime);
+      if (!file) { cache.writable = false; continue; }
+      if (file.expires <= now) { await removeSnapshot(file); continue; }
+      cache.files.push(file);
+      cache.bytes += file.sizeBytes;
+    } catch { cache.writable = false; }
+  }
+  return cache;
+};
+
+export const pruneLocalProposalFilePreviews = async (cacheRoot, now = Date.now()) => {
+  await inventory(cacheRoot, now, RETENTION_MS).catch(() => undefined);
+};
+
+// Read exactly the bounded bytes we hash and later persist. A growing or
+// truncated source cannot exceed the budget or change between hash and copy.
+const readSnapshotBytes = async (filePath, limit, signal) => {
+  signal?.throwIfAborted();
+  await assertRealOwnedPath(filePath, "file");
+  const file = await fs.open(filePath, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW));
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || !stat.size || stat.size > limit) throw new Error("preview size");
+    const bytes = Buffer.alloc(stat.size);
+    for (let offset = 0; offset < bytes.length;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw new Error("preview truncated");
+      offset += bytesRead;
+    }
+    if ((await file.stat()).size !== bytes.length) throw new Error("preview size changed");
+    return { bytes, sizeBytes: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
+  } finally { await file.close(); }
+};
+
+const findSnapshot = async (cache, name, expected, signal) => {
+  for (const file of cache.files) {
+    if (!file.immutable || path.basename(file.localPath) !== name || file.sizeBytes !== expected.sizeBytes) continue;
+    signal?.throwIfAborted();
+    try {
+      // Older caches have no index. Check actual bytes even on a name/size
+      // hit, preserving the original timestamp used by older cleanup workers.
+      const { sha256 } = await readSnapshotBytes(file.localPath, file.sizeBytes, signal);
+      signal?.throwIfAborted();
+      if (sha256 === expected.sha256) return file;
+    } catch { /* Missing or changed snapshots are misses. */ }
+  }
+};
+
+const storeSnapshot = async (root, cache, name, source, now, temporary) => {
+  if (!cache.writable) return;
+  if (temporary) {
+    // Only replace scratch views, oldest first. Each path is unique, so even
+    // an old open file handle can never start pointing at different bytes.
+    cache.files.sort((a, b) => a.expires - b.expires);
+    while (cache.files.length >= MAX_FILES || cache.bytes + source.sizeBytes > MAX_BYTES) {
+      const oldest = cache.files.shift();
+      await removeSnapshot(oldest);
+      cache.bytes -= oldest.sizeBytes;
+    }
+  } else if (cache.files.length >= MAX_CACHE_ENTRIES || cache.bytes + source.sizeBytes > MAX_CACHE_BYTES) return;
+
+  const directory = path.join(root, String(now) + "-" + crypto.randomUUID());
+  await fs.mkdir(directory, { mode: 0o700 });
+  try {
+    await ensurePrivateDirectory(directory);
+    const localPath = path.join(directory, name);
+    const target = await fs.open(localPath, "wx", 0o600);
+    try {
+      if (process.platform === "win32") await hardenWindowsPrivatePath(localPath, "file");
+      await target.writeFile(source.bytes);
+      await target.sync();
+    } finally { await target.close(); }
+    await fs.chmod(localPath, 0o400);
+    if (process.platform !== "win32") await fs.chmod(directory, 0o500);
+    const snapshot = { directory, localPath, immutable: true, sizeBytes: source.sizeBytes,
+      expires: now + (temporary ? VIEW_RETENTION_MS : RETENTION_MS) };
+    cache.files.push(snapshot);
+    cache.bytes += source.sizeBytes;
+    return snapshot;
+  } catch (error) {
+    await fs.chmod(directory, 0o700).catch(() => undefined);
+    await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
 };
 
@@ -90,19 +195,7 @@ const assertRealOwnedPath = async (entry, kind) => {
   return stat;
 };
 
-/**
- * Prepare a private read-only snapshot, never a link to the mutable worktree.
- * No network or Git mutation is needed. For native plain cards the backend
- * later compares this digest with its accepted Run; encrypted cards supply
- * the digest from their authenticated, locally decrypted file manifest.
- * Any optional-preview failure leaves the ordinary download path available.
- */
-export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted = false, signal }, {
-  readRegistry = readRunRegistry,
-  configDirectory = resolveWorkspaceBridgeConfigDirectory(),
-  now = Date.now(),
-} = {}) => {
-  if (!Array.isArray(files) || files.length === 0) return [];
+const registeredSources = async ({ files, origin, allowEncrypted, signal, readRegistry }) => {
   const roots = [];
   const requestedRuns = new Set(files.map((file) => file.sourceRunId).filter(Boolean));
   const requestedCompanies = new Set(files.filter((file) => !file.sourceRunId)
@@ -127,7 +220,28 @@ export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted 
     // Cancellation during the final metadata read must not turn an incomplete
     // inventory into a unique source, even when there is no next iteration.
     signal?.throwIfAborted();
+    return roots;
   } catch { return []; }
+};
+
+/**
+ * Prepare a private read-only snapshot, never a link to the mutable worktree.
+ * No network or Git mutation is needed. For native plain cards the backend
+ * later compares this digest with its accepted Run; encrypted cards supply
+ * the digest from their authenticated, locally decrypted file manifest.
+ * Any optional-preview failure leaves the ordinary download path available.
+ */
+export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted = false, signal, onClick = false }, {
+  readRegistry = readRunRegistry,
+  configDirectory = resolveWorkspaceBridgeConfigDirectory(),
+  now = Date.now(),
+} = {}) => {
+  if (!Array.isArray(files) || files.length === 0) return [];
+  // A repeat click can succeed even after the registry was cleaned up. Only
+  // scan it on a miss. Eager hooks still do discovery outside the cache lock.
+  const discover = () => registeredSources({ files, origin, allowEncrypted, signal, readRegistry });
+  let roots = onClick ? null : await discover();
+  if (signal?.aborted) return [];
   const cacheRoot = path.join(configDirectory, "proposal-file-previews");
   try {
     await ensurePrivateDirectory(configDirectory);
@@ -136,32 +250,21 @@ export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted 
     });
     // Use the existing PID-owned private-directory lock so concurrent hooks
     // cannot exceed the quota or clean a snapshot while it is being copied.
-    // Contention is optional-preview unavailability, never an admission wait.
+    // An eager admission hook never waits for another writer. A click can
+    // reuse that writer's completed file within the caller's abort budget.
     const prepared = await withMirrorRetentionLock(cacheRoot, async () => {
-      let cacheBytes = 0, cacheEntries = 0;
-      try {
-        await ensurePrivateDirectory(configDirectory);
-        await ensurePrivateDirectory(cacheRoot);
-        await pruneLocalProposalFilePreviews(cacheRoot, now);
-        const entries = (await fs.readdir(cacheRoot, { withFileTypes: true }))
-          .filter(entry => entry.name !== "retention.lock");
-        // Do not evict a snapshot belonging to a live card to make space for a new
-        // one. Unknown entries or an exhausted cache simply keep downloads active.
-        if (entries.length >= MAX_CACHE_ENTRIES) return [];
-        cacheEntries = entries.length;
-        for (const entry of entries) {
-          signal?.throwIfAborted();
-          const directory = path.join(cacheRoot, entry.name);
-          await assertRealOwnedPath(directory, "directory");
-          const children = await fs.readdir(directory);
-          if (children.length !== 1) return [];
-          cacheBytes += (await assertRealOwnedPath(path.join(directory, children[0]), "file")).size;
-          if (cacheBytes >= MAX_CACHE_BYTES) return [];
-        }
-      } catch { return []; }
+      await ensurePrivateDirectory(cacheRoot);
+      const cache = await inventory(cacheRoot, now, RETENTION_MS, signal);
+      const viewRoot = path.join(configDirectory, "proposal-file-views");
+      let views;
+      if (onClick) {
+        await ensurePrivateDirectory(viewRoot);
+        views = await inventory(viewRoot, now, VIEW_RETENTION_MS, signal);
+      }
       const result = [];
       let remaining = MAX_BYTES;
-      const candidatesByFile = files.flatMap((selected) => selected.sourceRunId ? [selected]
+      // A click always carries the exact source Run in its sealed reference.
+      const candidatesByFile = onClick ? files : files.flatMap((selected) => selected.sourceRunId ? [selected]
         : roots.filter(({ metadata }) => metadata.company?.slug === selected.companySlug)
           .map(({ metadata }) => ({ ...selected, sourceRunId: metadata.runId, workspaceId: metadata.workspaceId })));
       const seen = new Set();
@@ -170,82 +273,136 @@ export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted 
         // Run. Missing files in other Runs are lookup misses, not prepared
         // previews; only successful immutable copies consume the file quota.
         // The byte/cache quotas and the same caller deadline still bound work.
-        if (result.length >= MAX_FILES) break;
-        let directory, source, target;
+        if (result.length >= MAX_FILES || signal?.aborted) break;
         try {
           signal?.throwIfAborted();
           if (!safeRelativeFile(selected.filePath) || !isHumanFacingEncryptedWorkspacePath(selected.filePath)
             || selected.filePath.split("/").includes(".git")) continue;
           // E2EE must compare with the authenticated decrypted manifest. Native
           // plain previews are compared with accepted server bytes after signing.
-          if (allowEncrypted && (!SHA256.test(String(selected.sha256))
-            || !Number.isSafeInteger(selected.sizeBytes) || selected.sizeBytes <= 0)) continue;
+          if ((allowEncrypted || onClick) && (!SHA256.test(String(selected.sha256))
+            || !Number.isSafeInteger(selected.sizeBytes) || selected.sizeBytes <= 0 || selected.sizeBytes > remaining)) continue;
           const key = `${selected.sourceRunId}:${selected.filePath}`;
           if (seen.has(key)) continue;
           seen.add(key);
-          const candidates = roots.filter(({ metadata }) => metadata.runId === selected.sourceRunId
-            && (!selected.workspaceId || metadata.workspaceId === selected.workspaceId));
-          if (candidates.length !== 1) continue;
-          const { metadata } = candidates[0];
           const parts = selected.filePath.split("/");
-          let sourcePath = metadata.workspaceDirectory;
-          await assertRealOwnedPath(sourcePath, "directory");
-          for (const part of parts.slice(0, -1)) {
-            sourcePath = path.join(sourcePath, part);
+          const name = parts.at(-1);
+          // A click already has the trusted accepted digest. It can reuse an
+          // immutable copy after Run cleanup. Eager native preparation must
+          // still establish the source from the registry before signing it.
+          let snapshot = onClick && (await findSnapshot(cache, name, selected, signal)
+            ?? await findSnapshot(views, name, selected, signal));
+          let { workspaceId, sha256, sizeBytes } = selected;
+          if (!snapshot) {
+            roots ??= await discover();
+            const candidates = roots.filter(({ metadata }) => metadata.runId === selected.sourceRunId
+              && (!workspaceId || metadata.workspaceId === workspaceId));
+            if (candidates.length !== 1) continue;
+            const { metadata } = candidates[0];
+            workspaceId = metadata.workspaceId;
+            let sourcePath = metadata.workspaceDirectory;
             await assertRealOwnedPath(sourcePath, "directory");
-          }
-          sourcePath = path.join(sourcePath, parts.at(-1));
-          await assertRealOwnedPath(sourcePath, "file");
-          source = await fs.open(sourcePath, constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW));
-          const stat = await source.stat();
-          if (!stat.isFile() || stat.size <= 0 || stat.size > remaining || cacheBytes + stat.size > MAX_CACHE_BYTES
-            || cacheEntries >= MAX_CACHE_ENTRIES) continue;
-          await ensurePrivateDirectory(configDirectory);
-          await ensurePrivateDirectory(cacheRoot);
-          directory = path.join(cacheRoot, `${now}-${crypto.randomUUID()}`);
-          await fs.mkdir(directory, { mode: 0o700 });
-          await ensurePrivateDirectory(directory);
-          const localPath = path.join(directory, parts.at(-1));
-          target = await fs.open(localPath, "wx", 0o600);
-          if (process.platform === "win32") await hardenWindowsPrivatePath(localPath, "file");
-          const hash = crypto.createHash("sha256");
-          let sizeBytes = 0;
-          for await (const bytes of source.createReadStream({ autoClose: false })) {
+            for (const part of parts.slice(0, -1)) {
+              sourcePath = path.join(sourcePath, part);
+              await assertRealOwnedPath(sourcePath, "directory");
+            }
+            const source = await readSnapshotBytes(path.join(sourcePath, name), remaining, signal);
+            if ((sha256 !== undefined && sha256 !== source.sha256)
+              || (sizeBytes !== undefined && sizeBytes !== source.sizeBytes)) continue;
+            ({ sha256, sizeBytes } = source);
             signal?.throwIfAborted();
-            sizeBytes += bytes.length;
-            if (sizeBytes > stat.size || sizeBytes > remaining) throw new Error("preview size changed");
-            hash.update(bytes);
-            let offset = 0;
-            while (offset < bytes.length) offset += (await target.write(bytes, offset)).bytesWritten;
+            if (!onClick) snapshot = await findSnapshot(cache, name, source, signal);
+            signal?.throwIfAborted();
+            if (!snapshot) snapshot = await storeSnapshot(cacheRoot, cache, name, source, now, false);
+            if (!snapshot && onClick) snapshot = await storeSnapshot(viewRoot, views, name, source, now, true);
           }
-          const sha256 = hash.digest("hex");
-          if (sizeBytes !== stat.size || (selected.sha256 && (!SHA256.test(selected.sha256) || sha256 !== selected.sha256))
-            || (selected.sizeBytes !== undefined && selected.sizeBytes !== sizeBytes)) throw new Error("preview digest changed");
-          await target.sync();
-          await target.close(); target = null;
-          await fs.chmod(localPath, 0o400);
-          // Ordinary editor saves cannot replace the snapshot either. The private
-          // parent remains writable solely for bounded runtime cleanup after expiry.
-          if (process.platform !== "win32") await fs.chmod(directory, 0o500);
-          result.push({ sourceRunId: selected.sourceRunId, workspaceId: metadata.workspaceId,
-            filePath: selected.filePath, sha256, sizeBytes, localPath, expiresAt: new Date(now + RETENTION_MS).toISOString(),
+          if (!snapshot) continue;
+          // Deduplication shares bytes only. Every binding retains the exact
+          // Run/Workspace/path and encrypted file ID of this proposal.
+          result.push({ sourceRunId: selected.sourceRunId, workspaceId, filePath: selected.filePath,
+            sha256, sizeBytes, localPath: snapshot.localPath, expiresAt: new Date(snapshot.expires).toISOString(),
             ...(selected.sourceFileId ? { sourceFileId: selected.sourceFileId } : {}) });
           remaining -= sizeBytes;
-          cacheBytes += sizeBytes;
-          cacheEntries += 1;
-          directory = null;
         } catch { /* Preview is optional; neither errors nor source paths enter diagnostics. */ }
-        finally {
-          await source?.close().catch(() => undefined);
-          await target?.close().catch(() => undefined);
-          if (directory) {
-            await fs.chmod(directory, 0o700).catch(() => undefined);
-            await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
-          }
-        }
       }
       return result;
-    }, { waitMs: 0 });
+    }, { waitMs: onClick ? 2000 : 0, signal });
     return Array.isArray(prepared) ? prepared : [];
   } catch { return []; }
+};
+
+// A published state exposes attachment IDs and hashes, but no longer the
+// accepted Run source. Seal its coordinates at render time on this device.
+// Derive a distinct key per review grant and provider so a reference cannot
+// be transplanted to a different card family or survive a grant replacement.
+// The grant itself still goes through the normal live ACL check on each read.
+const previewKey = (key, origin, encrypted, token) => crypto.hkdfSync("sha256", key, Buffer.alloc(0),
+  crypto.createHash("sha256").update(JSON.stringify(["trelio-preview-v1", origin, encrypted, token])).digest(), 32);
+
+const LOCAL_FILES_META = "trelio/taskProposalLocalFiles";
+
+export const addProposalPreviewRefs = async (result, { origin, encrypted, loadKey, bindings = [], toolName }) => {
+  if (!encrypted && !NATIVE_RENDERERS.has(toolName)) return result;
+  const metadata = result?._meta;
+  const grant = metadata?.["trelio/taskProposalApp"];
+  const payload = metadata?.["trelio/taskProposalPayload"];
+  if (!grant?.capabilityToken || result.isError || !payload) return result;
+  const files = [...(metadata[LOCAL_FILES_META] ?? [])];
+  let key;
+  try {
+    const proposals = payload.blocks?.map(block => block.proposal) ?? [payload];
+    for (const proposal of proposals) {
+      const draft = proposal?.currentDraft;
+      for (const attachment of draft?.attachments ?? []) {
+        const { proposalId } = draft;
+        const { id: attachmentId, sha256 } = attachment;
+        const matches = file => file.proposalId === proposalId && file.attachmentId === attachmentId && file.sha256 === sha256;
+        const index = files.findIndex(matches);
+        // Reused copies keep the old expiry. Supply a renewal path for cards
+        // whose own grant can still be valid after that snapshot disappears.
+        if (index >= 0 && Date.parse(files[index].expiresAt) >= Date.parse(grant.expiresAt)) continue;
+        const source = encrypted ? bindings.find(matches)?.[LOCAL_PROPOSAL_FILES]
+          : !attachment.encryptedSourceFileId && attachment;
+        if (!source || !UUID.test(source.sourceRunId) || !UUID.test(source.workspaceId)
+          || !safeRelativeFile(source.filePath) || !SHA256.test(source.sha256)
+          || !Number.isSafeInteger(source.sizeBytes) || source.sizeBytes <= 0 || source.sizeBytes > MAX_BYTES) continue;
+        const binding = { proposalId, attachmentId, sha256 };
+        const { sourceRunId, workspaceId, filePath, sizeBytes } = source;
+        key ??= previewKey(await loadKey(), origin, encrypted, grant.capabilityToken);
+        const nonce = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
+        const body = cipher.update(JSON.stringify({ binding, source: {
+          sourceRunId, workspaceId, filePath, sha256: source.sha256, sizeBytes,
+        } }));
+        const previewRef = Buffer.concat([nonce, body, cipher.final(), cipher.getAuthTag()]).toString("base64url");
+        if (index >= 0) files[index] = { ...files[index], previewRef };
+        else files.push({ ...binding, previewRef });
+      }
+    }
+  } catch { return result; } // Optional preview failure cannot invalidate a saved proposal.
+  return files.length ? { ...result, _meta: { ...metadata, [LOCAL_FILES_META]: files } } : result;
+};
+
+export const resolveProposalPreview = async (result, args, { origin, encrypted, loadKey, signal, ...options }) => {
+  if (result?.isError || args.actionRequest !== undefined || !args.capabilityToken || !args.localPreviewRef) return result;
+  const state = result?.structuredContent;
+  const draft = state?.currentDraft ?? state?.lastPublished;
+  if (!draft || draft.proposalId !== args.proposalId) return result;
+  try {
+    const key = previewKey(await loadKey(), origin, encrypted, args.capabilityToken);
+    const bytes = Buffer.from(args.localPreviewRef, "base64url");
+    const cipher = crypto.createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
+    cipher.setAuthTag(bytes.subarray(-16));
+    const { binding, source } = JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12, -16)), cipher.final()]).toString());
+    // Only the selected subset survives publication. A removed attachment or
+    // superseding draft must fail before reading even the local Run registry.
+    if (binding.proposalId !== draft.proposalId || !draft.attachments?.some(file =>
+      (file.proposalAttachmentId ?? file.id) === binding.attachmentId && file.sha256 === binding.sha256)) return result;
+    const [file] = await prepareLocalProposalFiles({ origin, allowEncrypted: encrypted, signal, onClick: true, files: [source] }, options);
+    if (!file) return result;
+    // A host may replay this result as a notification. Keep it separate
+    // from the initial array so a click never unbinds the other attachments.
+    return { ...result, _meta: { ...result._meta, "trelio/taskProposalResolvedFile":
+      { ...binding, localPath: file.localPath, expiresAt: file.expiresAt } } };
+  } catch { return result; } // Stale key, malformed reference or missing source keeps normal download.
 };
