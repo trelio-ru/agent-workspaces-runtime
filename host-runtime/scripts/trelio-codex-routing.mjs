@@ -1166,7 +1166,12 @@ export const configureCodexStandaloneMcp = async ({
     currentSha256: sha256(state.bytes),
     nextBytes: Buffer.from((state.bom ? "\ufeff" : "") + patch.nextSource, "utf8"),
   } });
+  // Квитанция называет именно те серверы, которые выбрал план установки.
+  // Старым карточкам App нужен второй адрес для сохранённых действий.
   return { configurationPath: configPath,
+    ...(patch.serverName ? { serverName: patch.serverName } : {
+      serverName: CODEX_RUNTIME_REMOTE_SERVER, compatibilityServerName: CODEX_RUNTIME_LOCAL_SERVER,
+    }),
     changed, migratedPlugin: patch.migratedPlugin, restartRequired: changed };
 };
 
