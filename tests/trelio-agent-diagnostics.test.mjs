@@ -864,6 +864,13 @@ test("a missing Codex wizard capability reaches telemetry as a typed recovery ou
   assert.deepEqual(untrustedOutcomeCodes, ["REMOTE_MCP_HOST_ERROR"]);
 });
 
+test("native diagnostics preserve reviewed tools and collapse foreign identifiers", () => {
+  for (const tool of ["read_messenger", "search_fippo_docs", "request_user_approval", "render_task_creation_proposal"]) {
+    assert.equal(buildDiagnosticObservation(tool, {}, "OK").tool, tool);
+  }
+  assert.equal(buildDiagnosticObservation("private_unregistered_tool", {}, "OK").tool, "unknown");
+});
+
 test("new tool and validation dimensions negotiate down-level servers without losing paired counts", async () => {
   for (const mode of ["new", "old", "legacy"]) {
     let body;

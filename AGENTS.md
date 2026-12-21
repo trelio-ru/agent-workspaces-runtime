@@ -2574,6 +2574,8 @@ namespace команд и URI карточек доступны старым к�
   Separate the final bridge process frame with LF. Attribute only reviewed
   skill codes from complete refusals. Keep missing causes explicit and
   native action errors distinct from opaque provider refusals.
+  Keep nativeTools aligned with the backend. Mark standalone browser input
+  errors only at the local guard before dispatch, never from worker text.
   Codex wizard capability diagnostics come from its typed local guard.
   Native MCP counts successful local continuations as ROUTED and reads the
   closed diagnostic marker from authenticated text-only backend refusals.

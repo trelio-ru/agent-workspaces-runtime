@@ -672,16 +672,21 @@ export async function prepareStandaloneVisualSecret({ origin, owner, observation
 /** Native MCP still owns the live browser identity. A named profile selector
  * identifies only reusable local state, never another chat's active browser.
  */
-export async function runStandaloneVisualBrowser({ origin, owner, input, signal, directory, run = runVisualSession }) {
+export async function runStandaloneVisualBrowser({ origin, owner, input, signal, directory, run = runVisualSession, onInvalidInput }) {
   const { operation, args: supplied = {}, profileId } = input ?? {};
   const chatProfile = profileId === STANDALONE_CHAT_PROFILE;
   const command = standaloneBrowserCommand(operation);
   // This refusal precedes profile lookup, protected observation and browser
   // dispatch. A worker error, by contrast, may already have spent a frame.
-  const invalid = (problem = '') => standaloneProfileResult({
-    state: 'error', reason: 'invalid_input',
-    instruction: ['No browser action was dispatched.', problem, standaloneBrowserUsage(operation, input)].filter(Boolean).join(' '),
-  });
+  const invalid = (problem = '') => {
+    // Report only which branch ran. The diagnostic callback never receives
+    // the command, profile, arguments or model-facing correction text.
+    onInvalidInput?.();
+    return standaloneProfileResult({
+      state: 'error', reason: 'invalid_input',
+      instruction: ['No browser action was dispatched.', problem, standaloneBrowserUsage(operation, input)].filter(Boolean).join(' '),
+    });
+  };
   if (!command) return invalid();
   if (!exact(input, ['operation', 'args', 'profileId'])) return invalid('Remove unsupported top level fields.');
   if (profileId !== undefined && (command.catalogue || !chatProfile && (typeof profileId !== 'string' || !uuid.test(profileId))))

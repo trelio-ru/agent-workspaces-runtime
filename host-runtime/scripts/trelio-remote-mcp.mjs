@@ -8289,6 +8289,10 @@ export const handleLocalMcpMessage = async (
   if (message.method === "tools/call") {
     try {
       let delegated = false;
+      // Only the standalone validator knows that the call stopped before
+      // browser dispatch. Keep that fact local to this request, even when
+      // another call on the same connection returns an identical error.
+      let browserInputRejected = false;
       // Codex emits threadId in the JSON-RPC request metadata for each tool
       // call. A shared MCP process cannot use its inherited environment or an
       // ID supplied in tool arguments to identify the current chat.
@@ -8326,7 +8330,8 @@ export const handleLocalMcpMessage = async (
               "The client did not establish a local browser session. Reconnect the local Fippo MCP server.");
             const { runStandaloneVisualBrowser } = await import("./trelio-visual-session.mjs");
             return runStandaloneVisualBrowser({ origin, owner, input: message.params?.arguments, signal: callSignal,
-              directory: browserProfileDirectory, run: runBrowser });
+              directory: browserProfileDirectory, run: runBrowser,
+              onInvalidInput: () => { browserInputRejected = true; } });
           }
           const args = claudeLocalMcp && name === TRELIO_LOCAL_ACTION_TOOL.name
             ? await prepareClaudeLocalMcpToolArguments({
@@ -8456,6 +8461,7 @@ export const handleLocalMcpMessage = async (
       const providerRefused = result?.isError === true || remoteMcpRefusalResults.has(value);
       try { recordDiagnostic?.(message.params?.name, nativeTool === TRELIO_BROWSER_TOOL.name ? undefined : message.params?.arguments,
         secretAdmission ? LEGACY_RUNTIME_ADMISSION_CODE
+          : browserInputRejected ? "REMOTE_MCP_INVALID_INPUT"
           : nativeRefusal ? nativeMcpDiagnosticCode(value, nativeTool)
           : providerRefused ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK"); }
       catch { /* Keep original result. */ }

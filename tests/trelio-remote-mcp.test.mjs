@@ -587,7 +587,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     browserConnectionId: "11111111-1111-4111-8111-111111111111",
     loadCatalogPermissions: async () => { throw Error("no backend"); },
     callTool: async () => assert.fail("the standalone browser cannot dispatch a skill or native tool"),
-    recordDiagnostic: (tool, args) => diagnostics.push({ tool, args }),
+    recordDiagnostic: (tool, args, code) => diagnostics.push({ tool, args, code }),
     runBrowser: async options => {
       calls.push(options);
       return { kind: "trelio.visual-browser/v1", state: "ready", reason: "none" };
@@ -718,8 +718,18 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     { ...download, args: { ...download.args, filePath: "/tmp/unapproved" } },
     { ...download, args: { ...download.args, x: -1 } },
     { ...download, presentation: "windowed" },
-  ]) assert.match((await dispatch(threadId, input)).result.content[0].text, /invalid_input/u);
+  ]) {
+    assert.match((await dispatch(threadId, input)).result.content[0].text, /invalid_input/u);
+    assert.equal(diagnostics.at(-1).code, "REMOTE_MCP_INVALID_INPUT");
+  }
   assert.equal(calls.length, 4);
+  // The same spelling from an already invoked worker cannot prove that
+  // dispatch was skipped. Its protocol refusal must stay opaque.
+  const workerFailure = await dispatch(threadId, click, {
+    runBrowser: async () => ({ kind: "trelio.visual-browser/v1", state: "error", reason: "invalid_input" }),
+  });
+  assert.equal(workerFailure.result.isError, true);
+  assert.equal(diagnostics.at(-1).code, "REMOTE_MCP_PROVIDER_ERROR");
   assert.ok(diagnostics.every(event => event.tool === name && event.args === undefined));
 
   const generic = { codexMcpRuntime: false, clientInfo: { name: "claude-code" } };
