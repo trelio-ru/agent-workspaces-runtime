@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { standaloneBrowserCommand } from "../host-runtime/scripts/trelio-visual-result.mjs";
 import { runVisualSession } from "../host-runtime/scripts/trelio-visual-session.mjs";
 
 import {
@@ -471,7 +472,9 @@ test("each standalone browser command refuses malformed input before any profile
     "read-dom": [{ selector: "" }, { selector: "[value]" }, { selector: "a:visited" }, { offset: -1 },
       { mode: "normal" }, { selector: "main *", script: "document" }],
     click: [{ x: 10, y: 20 }, { ...point, y: -1 }],
-    "select-option": [{ ...point, optionIndex: -1, optionLabel: "Option" }, { ...point, optionIndex: 0 }],
+    "select-option": [{ ...point, optionIndex: -1, optionLabel: "Option" }, { ...point, optionIndex: 0 },
+      { ...point, optionLabel: "PRIVATE_LABEL" }, { frameId, name: "PRIVATE_NAME", optionLabel: "PRIVATE_LABEL" },
+      { ...point, optionIndex: 1, optionLabel: "PRIVATE_LABEL", selector: "#PRIVATE", controlQuery: "PRIVATE" }],
     "follow-link": [{ ...point, url: "https://example.test/" }],
     scroll: [{ ...point, deltaY: 1601 }, { ...point, deltaX: 0.5, deltaY: 10 }],
     "type-text": [{ frameId, text: "" }, { frameId, text: "x".repeat(4001) }],
@@ -482,6 +485,28 @@ test("each standalone browser command refuses malformed input before any profile
     setup: [{}, { url: "" }], "show-login": [{ frameId }], ready: [{ frameId }], close: [{ frameId }],
     "list-profiles": [{ name: "Unknown" }], "create-profile": [{}, { name: " " }, { name: "Test", mode: null }],
   };
+  // Assert the field mapping independently of the host table. Every new
+  // operation needs an error case, a useful correction and a native scenario.
+  const noArgs = /Omit args or pass \{\}/u;
+  const launch = /Required fields are url\. Optional fields are mode\..*HTTP.*normal or protected/u;
+  const corrections = {
+    navigate: launch, setup: launch,
+    wait: noArgs, status: noArgs, screenshot: noArgs, "show-login": noArgs, ready: noArgs, close: noArgs,
+    "read-text": /Optional fields are query, offset, includeControls, controlQuery, controlOffset\..*nextControlsOffset/u,
+    "read-dom": /Optional fields are selector, offset\..*Normal mode.*CSS.*19999/u,
+    "secret-target": /Required fields are sessionId, frameId, url\..*HTTPS origin only/u,
+    click: /Required fields are frameId, x, y\..*visible control/u,
+    "select-option": /Required fields are frameId, x, y, optionIndex, optionLabel\..*read-text.*same enabled.*optionIndex to index.*optionLabel to label/u,
+    "follow-link": /Required fields are frameId, x, y\..*visible link/u,
+    scroll: /Required fields are frameId, x, y, deltaY\. Optional fields are deltaX\..*-1600 to 1600/u,
+    "type-text": /Required fields are frameId, text\..*4000.*Never type secrets/u,
+    key: /Required fields are frameId, key\..*Enter.*ArrowDown.*Shift\+Tab/u,
+    "download-attachment": /Required fields are frameId, x, y\..*visible download control/u,
+    "download-audio": /Required fields are frameId, x, y\..*visible audio player/u,
+    "upload-files": /Required fields are frameId, x, y, files\..*absolute local paths/u,
+    "list-profiles": /Omit args or pass \{\}\. Omit profileId/u,
+    "create-profile": /Required fields are name\. Optional fields are mode\..*120.*Omit profileId/u,
+  };
   let workerCalls = 0;
   const context = { origin: "https://trelio.test", codexMcpRuntime: true, clientInfo: { name: "codex-mcp-client" },
     browserConnectionId: "11111111-1111-4111-8111-111111111111",
@@ -490,14 +515,42 @@ test("each standalone browser command refuses malformed input before any profile
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, context);
   const tool = catalogue.result.tools.find(item => item.name === "use_trelio_browser");
   assert.deepEqual(Object.keys(invalid).sort(), [...tool.inputSchema.properties.operation.enum].sort());
+  assert.deepEqual(Object.keys(corrections).sort(), Object.keys(invalid).sort());
+  const publicFields = tool.inputSchema.properties.operation.enum.flatMap(operation => {
+    const { required = [], optional = [] } = standaloneBrowserCommand(operation);
+    return [...required, ...optional];
+  });
+  assert.deepEqual([...new Set(publicFields)].sort(), Object.keys(tool.inputSchema.properties.args.properties).sort());
+  const reject = async input => {
+    const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+      name: tool.name, _meta: { threadId: "33333333-3333-7333-8333-333333333333" }, arguments: input,
+    } }, context);
+    assert.equal(response.result.isError, true);
+    const { state, reason, instruction } = JSON.parse(response.result.content[0].text);
+    assert.equal(state, "error");
+    assert.equal(reason, "invalid_input", input.operation);
+    assert.match(instruction, /No browser action was dispatched/u);
+    assert.doesNotMatch(instruction, /PRIVATE|example\.test|\/tmp\/|55555555|domSelector|injected/u);
+    return instruction;
+  };
   for (const [operation, cases] of Object.entries(invalid)) {
-    for (const args of cases) {
-      const response = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 2, method: "tools/call", params: {
-        name: tool.name, _meta: { threadId: "33333333-3333-7333-8333-333333333333" }, arguments: { operation, args },
-      } }, context);
-      assert.equal(JSON.parse(response.result.content[0].text).reason, "invalid_input", operation);
+    for (const args of [...cases, { PRIVATE_KEY: "PRIVATE_VALUE" }, null]) {
+      const instruction = await reject({ operation, args });
+      assert.ok(instruction.includes(`operation "${operation}"`));
+      assert.match(instruction, corrections[operation], operation);
     }
   }
+  for (const input of [{}, { operation: "PRIVATE_COMMAND" }, { operation: "__proto__" }]) {
+    assert.ok((await reject(input)).includes(tool.inputSchema.properties.operation.enum.join(", ")));
+  }
+  assert.match(await reject({ operation: "status", profileId: "PRIVATE_PROFILE" }), /Invalid profileId.*saved UUID/u);
+  assert.match(await reject({ operation: "list-profiles", profileId: "chat" }), /Omit profileId/u);
+  assert.match(await reject({ operation: "click", ...point }), /top level.*Add frameId, x, y to args/u);
+  const select = args => reject({ operation: "select-option", args });
+  assert.match(await select({ ...point, optionIndex: 1 }), /Add optionLabel to args\./u);
+  assert.match(await select({ ...point, optionLabel: "PRIVATE_LABEL" }), /Add optionIndex to args\./u);
+  assert.match(await select({ ...point, optionIndex: 1, optionLabel: "PRIVATE_LABEL", selector: "#PRIVATE", controlQuery: "PRIVATE" }),
+    /Remove controlQuery, selector from args\./u);
   assert.equal(workerCalls, 0);
 });
 
@@ -543,8 +596,9 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
   assert.match(tool.description, /continue other work/iu);
-  assert.match(tool.description, /protected on request or access failure/iu);
-  assert.match(tool.description, /setup before asking for authorized manual login/iu);
+  assert.match(tool.description, /protected on request\/access failure/iu);
+  assert.match(tool.description, /setup before authorized login prompts/iu);
+  assert.match(tool.description, /select index AND label/iu);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));
@@ -620,7 +674,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     assert.equal(result.reason, reason);
     assert.match(result.instruction, reason === "credential_form_visible" ? /keep the current page open/iu : /continue independent work/iu);
     if (reason === "session_closed") assert.match(result.instruction, /with navigate in the same profile/u);
-    if (reason === "stale_frame") assert.match(result.instruction, /read the current page/iu);
+    if (reason === "stale_frame") assert.match(result.instruction, /read the current page.*new frameId.*coordinates/iu);
     assert.equal(result.instruction.includes("Call read-text on this page"), operation === "screenshot");
     if (reason === "credential_form_visible") {
       assert.match(result.instruction, /call setup with the known sign-in URL and the same profileId/u);
@@ -699,6 +753,31 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   const missingLabel = { ...select, args: { ...click.args, optionIndex: 1 } };
   assert.match((await dispatch(threadId, missingLabel)).result.content[0].text, /invalid_input/u);
   assert.equal(calls.length, 11);
+  // A refusal after dispatch must keep the real reason and account binding.
+  // Different operations can share a worker code, e.g. file and audio links.
+  for (const [operation, args, reason, correction] of [
+    ["click", click.args, "invalid_input", /integer x and y/u],
+    ["select-option", select.args, "select_option_unavailable", /same enabled entry/u],
+    ["follow-link", click.args, "navigation_link_missing", /visible link/u],
+    ["download-attachment", click.args, "attachment_link_required", /download control/u],
+    ["download-audio", click.args, "attachment_link_required", /audio player/u],
+    ["upload-files", upload.args, "upload_control_required", /visible file chooser/u],
+    ["upload-files", upload.args, "upload_file_invalid", /absolute local paths/u],
+    ["navigate", { url: "https://site.test/" }, "navigation_blocked", /absolute HTTP/u],
+  ]) {
+    let attempts = 0;
+    const response = await dispatch(threadId, { operation, args }, { runBrowser: async () => {
+      attempts++;
+      return { kind: "trelio.visual-browser/v1", state: "error", reason, sessionId };
+    } });
+    const result = JSON.parse(response.result.content[0].text);
+    assert.equal(attempts, 1);
+    assert.equal(result.reason, reason);
+    assert.equal(result.sessionId, sessionId);
+    assert.match(result.instruction, correction);
+    assert.match(result.instruction, /Never replay an uncertain write/u);
+    assert.doesNotMatch(result.instruction, /No browser action was dispatched|Сумма|synthetic|site\.test/u);
+  }
   assert.ok(diagnostics.every(event => event.args === undefined));
 });
 
@@ -754,7 +833,9 @@ test("standalone MCP lists reusable profiles and selects one per call across cha
   assert.deepEqual((await dispatch(list, firstChat, { origin: "https://other-trelio.test" })).profiles, []);
   assert.match((await dispatch(list, "invalid-chat")).code, /TRELIO_BROWSER_SESSION_REQUIRED/u);
   assert.equal((await dispatch({ operation: "status", profileId: firstChat })).reason, "invalid_input");
-  assert.equal((await dispatch({ operation: "status", profileId: "55555555-5555-4555-8555-555555555555" })).reason, "profile_not_found");
+  const missing = await dispatch({ operation: "status", profileId: "55555555-5555-4555-8555-555555555555" });
+  assert.equal(missing.reason, "profile_not_found");
+  assert.match(missing.instruction, /list-profiles without profileId or args/u);
   assert.equal((await dispatch(create(" "))).reason, "invalid_input");
   assert.equal((await dispatch({ ...list, profileId: personal.profile.id })).reason, "invalid_input");
   assert.equal(calls.length, 0, "metadata and invalid selectors must not dispatch Chromium");

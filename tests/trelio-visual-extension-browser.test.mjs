@@ -12,7 +12,8 @@ import { createHash, randomUUID, X509Certificate } from 'node:crypto';
 import { ExtensionVisualBrowser, visualLifecycleFailureEvidence, visualExtensionBootstrapPage, createVisualStartupFixtureTrace } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
-import { createVisualControlServer, prepareStandaloneVisualSecret, runStandaloneVisualBrowser } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { createVisualControlServer, prepareStandaloneVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { handleLocalMcpMessage } from '../host-runtime/scripts/trelio-remote-mcp.mjs';
 import { visualNamedProfileStorageScope, visualStandaloneStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { writePrivateJsonFile } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
@@ -670,8 +671,22 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
           const page = await browser.call('navigate', { url: origin + '/one-password' });
           assert.equal(page.credentialContentOmitted, true, page.reason);
           const args = { sessionId: page.sessionId, frameId: page.frameId, url: origin };
-          const lookup = async args => JSON.parse((await runStandaloneVisualBrowser({ origin, owner, directory,
-            input: { operation: 'secret-target', profileId, args } })).content[0].text);
+          // Use the public MCP envelope and the actual client identity source.
+          // The worker must still check the current HTTPS document after a
+          // local syntax error. Neither check grants access to a credential.
+          const lookup = async args => {
+            const codex = owner.kind === 'codex';
+            const { result } = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+              params: { name: 'use_trelio_browser', ...(codex && { _meta: { threadId: owner.id } }),
+                arguments: { operation: 'secret-target', profileId, args } },
+            }, { origin, browserProfileDirectory: directory, browserConnectionId: codex ? randomUUID() : owner.id,
+              codexMcpRuntime: codex, clientInfo: { name: codex ? 'codex-mcp-client' : 'claude-code' } });
+            return JSON.parse(result.content[0].text);
+          };
+          const malformed = await lookup({ ...args, url: origin + '/one-password' });
+          assert.equal(malformed.reason, 'invalid_input');
+          assert.match(malformed.instruction, /HTTPS origin only/u);
+          assert.doesNotMatch(malformed.instruction, /one-password/u);
           assert.equal((await lookup({ ...args, url: siteOrigin })).reason, 'target_origin_changed');
           const result = await lookup(args);
           assert.equal(result.state, 'ready', result.reason);

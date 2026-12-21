@@ -66,13 +66,112 @@ const siteDialogInstructions = new Map([
 ]);
 export const visualSiteDialogInstruction = reason => siteDialogInstructions.get(reason);
 for (const reason of siteDialogInstructions.keys()) reasons.add(reason);
+
+// tools/list has one compact args object for all operations. Publish only
+// operation names there and expand the relevant signature on a refusal. The
+// same closed list limits the standalone dispatcher: fields for a signed
+// skill must never become browser arguments by appearing in the worker ABI.
+const point = ['frameId', 'x', 'y'];
+const launch = {
+  required: ['url'], optional: ['mode'],
+  hint: 'Use an absolute HTTP(S) url without credentials, up to 4096 characters. Set mode to normal or protected only at launch. Omit mode for a live browser.',
+};
+const standaloneCommands = new Map([
+  ['navigate', launch],
+  ['wait', {}],
+  ['status', {}],
+  ['screenshot', {}],
+  ['read-text', {
+    optional: ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset'],
+    hint: 'Use strings up to 120 characters for query and controlQuery. includeControls is boolean. Use integer offset 0–100000 and controlOffset 0–1200 from nextOffset and nextControlsOffset.',
+  }],
+  ['read-dom', {
+    optional: ['selector', 'offset'],
+    hint: 'Normal mode only. Use structural CSS (tag, *, #id, .class, space or >) up to 8 parts and 256 characters, without attributes or pseudo-classes. Use integer offset 0–19999. For visible controls use read-text.',
+  }],
+  ['secret-target', {
+    required: ['sessionId', 'frameId', 'url'],
+    hint: 'Copy both UUIDs from the same fresh form observation. Use the intended HTTPS origin only, up to 512 characters, without a trailing slash, path, query or fragment. Never supply credentials.',
+  }],
+  ['click', { required: point, hint: 'Target a visible control. In a dialog use a displayed button.' }],
+  ['select-option', {
+    required: [...point, 'optionIndex', 'optionLabel'],
+    hint: 'Use read-text with includeControls=true. Copy x and y from the select. From the same enabled entry in its options, set optionIndex to index (zero-based integer) and optionLabel to label (exact text, up to 240 characters). Check selected before saving.',
+  }],
+  ['follow-link', { required: point, hint: 'Target a visible link. Omit the URL.' }],
+  ['scroll', {
+    required: [...point, 'deltaY'], optional: ['deltaX'],
+    hint: 'Use integer deltas from -1600 to 1600. For horizontal scrolling set deltaY to 0.',
+  }],
+  ['type-text', {
+    required: ['frameId', 'text'],
+    hint: 'Focus the intended field first. Use a string of 1–4000 characters. For a dialog prompt use one line without control characters. Never type secrets.',
+  }],
+  ['key', {
+    required: ['frameId', 'key'],
+    hint: 'Use one of Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Control+A, Meta+A, Shift+Tab, Alt+Shift+S or a clipboard shortcut (Control+C, Control+V, Meta+C, Meta+V). In site dialogs use Escape or an offered Enter action.',
+  }],
+  ['download-attachment', { required: point, hint: 'Target the visible download control. Omit URLs and paths.' }],
+  ['download-audio', { required: point, hint: 'Target the visible audio player. Omit URLs and paths.' }],
+  ['upload-files', {
+    required: [...point, 'files'],
+    hint: 'Target the visible file chooser. For a single-file control supply one file. Use an array of 1–32 distinct absolute local paths, each up to 4096 characters without control characters. Keep args within 32768 UTF-8 bytes.',
+  }],
+  ['setup', launch],
+  ['show-login', {}],
+  ['ready', {}],
+  ['close', {}],
+  ['list-profiles', { catalogue: true }],
+  ['create-profile', {
+    catalogue: true, required: ['name'], optional: ['mode'],
+    hint: 'Use a nonblank name of up to 120 characters without control characters. Choose normal or protected for mode.',
+  }],
+]);
+export const STANDALONE_BROWSER_OPERATIONS = Object.freeze([...standaloneCommands.keys()]);
+export const standaloneBrowserCommand = operation => standaloneCommands.get(operation);
+
+// Project only names from the public catalogue, never an unknown key, a
+// supplied value, a path or a site label. A worker refusal can follow frame
+// consumption. Only the caller that rejected the input locally can say that
+// no browser action was attempted.
+const publicArgumentNames = new Set([...standaloneCommands.values()].flatMap(
+  ({ required = [], optional = [] }) => [...required, ...optional]));
+export function standaloneBrowserUsage(operation, input) {
+  const command = standaloneBrowserCommand(operation);
+  if (!command) return 'Set operation to one of ' + STANDALONE_BROWSER_OPERATIONS.join(', ')
+    + '. Put command fields inside args and the selected profileId at the top level.';
+  const { required = [], optional = [], catalogue, hint } = command;
+  const parts = [`Use operation "${operation}".`];
+  if (input) {
+    const supplied = input.args ?? {};
+    const missing = required.filter(name => !Object.hasOwn(supplied, name));
+    const extra = [...publicArgumentNames].filter(name => Object.hasOwn(supplied, name)
+      && !required.includes(name) && !optional.includes(name));
+    if (missing.length) parts.push(`Add ${missing.join(', ')} to args.`);
+    if (extra.length) parts.push(`Remove ${extra.join(', ')} from args.`);
+  }
+  if (!required.length && !optional.length) parts.push('Omit args or pass {}.');
+  else {
+    parts.push('Use only the following fields in args.');
+    if (required.length) parts.push(`Required fields are ${required.join(', ')}.`);
+    if (optional.length) parts.push(`Optional fields are ${optional.join(', ')}.`);
+  }
+  if (required.includes('frameId') && operation !== 'secret-target') {
+    parts.push('Use the latest unused frameId (UUID) from read-text or screenshot.'
+      + (required.includes('x') ? ' Use integer x and y inside that frame.' : ''));
+  }
+  if (hint) parts.push(hint);
+  parts.push(catalogue ? 'Omit profileId.' : 'Keep the selected profileId (saved UUID or "chat") outside args.');
+  return parts.join(' ');
+}
+
 // The ordinary headless browser can stop observing one site while the chat
 // keeps working. Keep these instructions separate from signed skill handling.
 const standaloneRecoveryInstructions = new Map([
   ['protected_mode', 'This profile or launch is protected. Omit mode when opening it. Use read-text or screenshot.'],
   ['observation_mode_mismatch', 'Do not switch a live browser. Check the previous outcome and unsaved input. When safe, close and reopen the same profile with the intended mode. Never replay a write.'],
   ['credential_form_visible', 'Keep the current page open. Use the authorized sign-in route if access is needed. For authorized manual sign-in, call setup with the known sign-in URL and the same profileId before asking the user to enter anything. If manual sign-in needs consent, offer to open the login window. Verify any previous submission before repeating it.'],
-  ['stale_frame', 'Read the current page or take a fresh screenshot before the next action. Check the result of any previous submission first. Continue independent work if this step remains blocked.'],
+  ['stale_frame', 'Read the current page with read-text or screenshot. Check any previous submission first. Use the new frameId and refresh any coordinates and option details from that observation. Continue independent work if this step remains blocked.'],
   ['manual_control_active', 'Browser input or observation is blocked. Continue independent work. If the user already took control, leave that window with them. Otherwise leave this site pending and verify any previous submission before repeating it.'],
   ['site_dialog_document_unverified', 'A website dialog opened before the page could be verified. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
   ['site_dialog_unsupported', 'This website dialog cannot be handled by the browser runtime. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
@@ -463,10 +562,18 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
   let standaloneInstruction;
   if (standaloneOperation) {
     standaloneInstruction = standaloneRecoveryInstructions.get(metadata.reason);
+    // Invalid coordinates, unsupported keys and changed options can be
+    // detected inside Chromium only. Preserve the native code and metadata.
+    if (['invalid_input', 'select_option_unavailable', 'navigation_link_missing', 'attachment_link_required',
+      'upload_control_required', 'upload_file_invalid'].includes(metadata.reason)
+      || metadata.reason === 'navigation_blocked' && ['navigate', 'setup'].includes(standaloneOperation)) {
+      standaloneInstruction = standaloneBrowserUsage(standaloneOperation)
+        + ' Check the current state and any prior submission before another action. Never replay an uncertain write.';
+    }
     // Deliver mode-specific help on launch, where the model learns which
     // operations are available, instead of repeating it on every tool list.
     if (standaloneOperation === 'navigate' && metadata.state === 'preparing' && standaloneMode) {
-      standaloneInstruction = 'Call wait with the same profileId. Navigate is headless. Read text or screenshot for frameId. Select options by index and label. Upload absolute paths.'
+      standaloneInstruction = 'Call wait with the same profileId. Navigate is headless. Use read-text or screenshot for frameId. For select-option use frameId, x, y and both optionIndex and optionLabel from the same option in read-text. Upload absolute paths.'
         + (standaloneMode === 'normal'
           ? ' read-dom accepts an optional CSS selector (tag, #id, .class, descendant or >) and offset. For site access problems, safely close and reopen this profile with args.mode=protected. Never replay writes.'
           : ' This launch is visual only.');

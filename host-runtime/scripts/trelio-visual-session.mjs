@@ -13,7 +13,8 @@ import { prepareVisualPrivateDirectory, prepareVisualLockRoot, visualDependencyE
 import { visualGuestStorageScope, visualStandaloneStorageScope, visualNamedProfileStorageScope, standaloneProfileCatalogue, standaloneChatProfileMode,
   normalizeVisualProfileName, visualStorageScope, ProtectedVisualStore, assertVisualAccountPresent, visualCloseFailureFile } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths } from './trelio-visual-browser.mjs';
-import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
+import { visualStartupDiagnostic, visualStartupReason, validVisualArguments, MAX_VISUAL_PASTE_COMMAND_BYTES,
+  standaloneBrowserCommand, standaloneBrowserUsage, visualMcpResult, visualStatus, validateVisualCommandResult } from './trelio-visual-result.mjs';
 import { DEFAULT_LEASE_MS, MAX_LEASE_MS, readBrowserSessionBinding, browserExecutionOwner, withBrowserAccountState, browserProfileTooLarge } from './trelio-browser-session.mjs';
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { nodeChildEnvironment } from './trelio-local-path.mjs';
@@ -586,36 +587,21 @@ export function normalizeVisualManualCompletion(value, { origins, fixtureOnly = 
   return { success, publicSearch: { parameter: search.parameter, field: search.field, captcha } };
 }
 
-const standaloneEmptyCommands = new Set(['wait', 'status', 'screenshot', 'show-login', 'ready', 'close']);
-const standaloneInputCommands = new Set(['click', 'select-option', 'follow-link', 'scroll', 'type-text', 'key',
-  'download-attachment', 'download-audio', 'upload-files']);
-
 function validStandaloneVisualCommand(operation, args) {
-  if (standaloneEmptyCommands.has(operation)) return Object.keys(args).length === 0;
+  // The public signature already excluded private worker options. Commands
+  // without parameters (including wait and close) have no values to check.
+  if (!Object.keys(args).length) return true;
   if (!validVisualArguments(operation, args)) return false;
   if (operation === 'read-dom') return true;
   if (operation === 'navigate' || operation === 'setup') {
-    return Object.keys(args).length === 1 && typeof args.url === 'string'
-      && args.url.length > 0 && args.url.length <= 4096;
+    return typeof args.url === 'string' && args.url.length > 0 && args.url.length <= 4096;
   }
   if (operation === 'read-text') {
-    // The ordinary browser can read any visited page. Signed field checks and
-    // exact-document assertions come from a skill's declared policy instead.
-    return !Object.hasOwn(args, 'checks') && !Object.hasOwn(args, 'expectedDocumentUrl') && !Object.hasOwn(args, 'controlView')
-      && !Object.hasOwn(args, 'embeddedTextPath') && !Object.hasOwn(args, 'embeddedControlPath')
-      && !Object.hasOwn(args, 'expectedPageUrl') && !Object.hasOwn(args, 'readLinkedItems')
-      && !Object.hasOwn(args, 'controlMatch') && !Object.hasOwn(args, 'includeUnlabelledTextboxes')
-      && (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
+    return (!Object.hasOwn(args, 'includeControls') || typeof args.includeControls === 'boolean')
       && (!Object.hasOwn(args, 'query') || typeof args.query === 'string' && args.query.length <= 120)
       && (!Object.hasOwn(args, 'offset') || Number.isInteger(args.offset) && args.offset >= 0 && args.offset <= 100_000);
   }
-  if (!standaloneInputCommands.has(operation) || typeof args.frameId !== 'string' || !uuid.test(args.frameId))
-    return false;
-  if (operation === 'click' && Object.hasOwn(args, 'expectedButtonLabel')) return false;
-  // The standalone route offers the regular private-file delivery only.
-  if (operation === 'download-attachment'
-    && ['inlineMimeType', 'preparedAttachment', 'pdfFormDownload', 'temporaryMimeType', 'pngThumbnail', 'svgThumbnail']
-      .some(key => Object.hasOwn(args, key))) return false;
+  if (typeof args.frameId !== 'string' || !uuid.test(args.frameId)) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
   const coordinate = value => Number.isSafeInteger(value) && value >= 0;
@@ -689,25 +675,31 @@ export async function prepareStandaloneVisualSecret({ origin, owner, observation
 export async function runStandaloneVisualBrowser({ origin, owner, input, signal, directory, run = runVisualSession }) {
   const { operation, args: supplied = {}, profileId } = input ?? {};
   const chatProfile = profileId === STANDALONE_CHAT_PROFILE;
-  if (!exact(input, ['operation', 'args', 'profileId']) || typeof operation !== 'string'
-      || (profileId !== undefined && !chatProfile && (typeof profileId !== 'string' || !uuid.test(profileId)))) {
-    return visualMcpResult(visualStatus('error', 'invalid_input'));
-  }
+  const command = standaloneBrowserCommand(operation);
+  // This refusal precedes profile lookup, protected observation and browser
+  // dispatch. A worker error, by contrast, may already have spent a frame.
+  const invalid = (problem = '') => standaloneProfileResult({
+    state: 'error', reason: 'invalid_input',
+    instruction: ['No browser action was dispatched.', problem, standaloneBrowserUsage(operation, input)].filter(Boolean).join(' '),
+  });
+  if (!command) return invalid();
+  if (!exact(input, ['operation', 'args', 'profileId'])) return invalid('Remove unsupported top level fields.');
+  if (profileId !== undefined && (command.catalogue || !chatProfile && (typeof profileId !== 'string' || !uuid.test(profileId))))
+    return invalid('Invalid profileId for this operation.');
+  const { required = [], optional = [] } = command;
+  if (!exact(supplied, [...required, ...optional]) || !required.every(name => Object.hasOwn(supplied, name)))
+    return invalid();
   const listing = operation === 'list-profiles';
   const creating = operation === 'create-profile';
-  // Mode belongs to the launch or profile, never to a page command. Strip
-  // it before validating the existing navigation and worker protocols.
-  if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied))
-    return visualMcpResult(visualStatus('error', 'invalid_input'));
   // An explicit origin records where the user intends to sign in. A redirect
   // must not implicitly choose a destination for a saved credential. This
   // read uses the original frame, including a masked password continuation.
   if (operation === 'secret-target') {
-    if (!exact(supplied, ['sessionId', 'frameId', 'url'])) return visualMcpResult(visualStatus('error', 'invalid_input'));
     const { sessionId, frameId, url: targetOrigin } = supplied;
-    if (!uuid.test(sessionId ?? '') || !uuid.test(frameId ?? '')) return visualMcpResult(visualStatus('error', 'invalid_input'));
+    if (typeof sessionId !== 'string' || !uuid.test(sessionId) || typeof frameId !== 'string' || !uuid.test(frameId))
+      return invalid('Invalid sessionId or frameId.');
     try { assertVisualSecretOrigin(targetOrigin); }
-    catch { return visualMcpResult(visualStatus('error', 'invalid_input')); }
+    catch { return invalid('Invalid url.'); }
     const named = !chatProfile && profileId ? { profileId } : {};
     const deadline = AbortSignal.timeout(5000);
     try {
@@ -722,15 +714,12 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
         instruction: 'Check the intended HTTPS origin and get a fresh frame in the original Fippo browser. No secret was requested.' });
     }
   }
+  // Only launch and profile creation allow mode in their public signature.
+  // Keep it out of the page command sent to the worker.
   const { mode, ...args } = supplied;
-  if (mode !== undefined && (!['normal', 'protected'].includes(mode)
-    || !creating && operation !== 'navigate' && operation !== 'setup'))
-    return visualMcpResult(visualStatus('error', 'invalid_input'));
+  if (mode !== undefined && !['normal', 'protected'].includes(mode)) return invalid('Invalid mode.');
   const name = creating ? normalizeVisualProfileName(args.name) : undefined;
-  const validCommand = listing || creating
-    ? profileId === undefined && exact(args, creating ? ['name'] : []) && (!creating || name !== null)
-    : validStandaloneVisualCommand(operation, args);
-  if (!validCommand) return visualMcpResult(visualStatus('error', 'invalid_input'));
+  if (name === null || !command.catalogue && !validStandaloneVisualCommand(operation, args)) return invalid();
 
   signal?.throwIfAborted();
   const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
@@ -748,7 +737,8 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
       return standaloneProfileResult({ state: 'ready', profile: catalogue });
     }
     const selected = catalogue.find(profile => profile.id === profileId.toLowerCase());
-    if (!selected) return standaloneProfileResult({ state: 'error', reason: 'profile_not_found' });
+    if (!selected) return standaloneProfileResult({ state: 'error', reason: 'profile_not_found',
+      instruction: 'Call list-profiles without profileId or args. Use the intended saved profile id as top-level profileId.' });
     profileMode = selected.mode;
     if (profileMode === 'protected' && (mode === 'normal' || operation === 'read-dom'))
       return visualMcpResult(visualStatus('error', 'protected_mode'), { standaloneOperation: operation, standaloneMode: profileMode });

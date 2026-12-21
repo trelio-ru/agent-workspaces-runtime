@@ -30,7 +30,7 @@ import { RuntimeProofPreparationError } from "./trelio-runtime-proof-preparation
 import { ACCOUNT_CAPABILITY, ACCOUNT_MINIMUM_HOST_VERSION, appendSkillConnectionHints } from "./trelio-skill-accounts.mjs";
 import { bridgeHttpDiagnosticCode, nativeMcpDiagnosticCode, projectRuntimeAdmissionFailure } from "./trelio-bridge-http-diagnostics.mjs";
 import { LOCAL_PROPOSAL_FILES } from "./trelio-proposal-local-files.mjs";
-import { visualMcpResult } from './trelio-visual-result.mjs';
+import { STANDALONE_BROWSER_OPERATIONS, visualMcpResult } from './trelio-visual-result.mjs';
 import {
   HOST_RUNTIME_UPGRADE_REQUIRED_CODES, HostRuntimeRecoveryError,
   prepareHostRuntimeUpgrade, resolveHostRuntimeLoader, classifyHostRuntimeRecoveryFailure,
@@ -4991,12 +4991,11 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Fippo browser",
-  description: "Reuse profileId. Protected on request or access failure. Run setup before asking for authorized manual login. Continue other work.",
+  description: "Reuse profileId. Protected on request/access failure. Setup before authorized login prompts. Continue other work. Select index AND label.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
-      operation: { type: "string", enum: ["navigate", "wait", "status", "screenshot", "read-text", "read-dom", "secret-target", "click", "select-option", "follow-link", "scroll",
-        "type-text", "key", "download-attachment", "download-audio", "upload-files", "setup", "show-login", "ready", "close", "list-profiles", "create-profile"] },
+      operation: { type: "string", enum: STANDALONE_BROWSER_OPERATIONS },
       profileId: { anyOf: [{ type: "string", format: "uuid" }, { const: "chat" }] },
       // The standalone dispatcher validates the fields and bounds for each
       // operation. The shared catalogue only needs to describe their types.

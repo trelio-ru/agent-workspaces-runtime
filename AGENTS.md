@@ -2470,6 +2470,10 @@ namespace команд и URI карточек доступны старым к�
   `select-option` changes the observed `<select>` through that same document
   and frame, emits input/change once, and returns a fresh text observation.
   Verify the native Chromium selection through a separate synthetic form save.
+  Keep public browser arguments, operation discovery and error guidance in
+  the [same command table](docs/visual-browser.md#standalone-argument-recovery).
+  Test every operation through MCP. Only a local validation refusal proves
+  that no command reached the browser. Never reflect caller data in a hint.
   Other navigation and input still return images by default.
   A visible password/OTP field, empty or filled, permits redacted same-document
   reading. Return that text instead of pixels and keep the original page open.

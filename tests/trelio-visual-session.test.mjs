@@ -954,7 +954,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   };
   const catalogue = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, context);
   const tool = catalogue.result.tools.find(item => item.name === 'use_trelio_browser');
-  const completedOperations = new Set();
+  const exercisedOperations = new Set();
   const call = async (operation, args = {}, currentOwner = owner, signal = t.signal, profileId) => {
     const response = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
       name: tool.name, _meta: { threadId: currentOwner.id },
@@ -962,8 +962,9 @@ test('standalone browser exercises every MCP operation against real pages and ch
     } }, { ...context, signal });
     const [meta, image] = response.result.content;
     const result = JSON.parse(meta.text);
-    if (['ready', 'preparing', 'manual_input_required', 'saved_unverified', 'closed'].includes(result.state)) {
-      completedOperations.add(operation);
+    if (['ready', 'preparing', 'manual_input_required', 'saved_unverified', 'closed'].includes(result.state)
+      || operation === 'secret-target' && result.reason === 'target_origin_changed') {
+      exercisedOperations.add(operation);
     }
     return { ...result, image };
   };
@@ -1029,8 +1030,26 @@ test('standalone browser exercises every MCP operation against real pages and ch
   };
   const form = await observe('Раздел');
   assert.deepEqual(form.controls[0].options.map(option => option.label), ['Первый', 'Второй']);
-  const choice = await call('select-option', { ...point(form, 'Раздел'), optionIndex: 1, optionLabel: 'Второй' });
+  // A local syntax refusal must leave the observed frame usable. A changed
+  // option, however, reaches the renderer and requires a fresh observation.
+  const dropdown = point(form, 'Раздел');
+  const incomplete = await call('select-option', { ...dropdown, optionIndex: 1 });
+  assert.equal(incomplete.reason, 'invalid_input');
+  assert.match(incomplete.instruction, /Add optionLabel to args/u);
+  const changed = await call('select-option', { ...dropdown, optionIndex: 1, optionLabel: 'Первый' });
+  assert.equal(changed.reason, 'select_option_unavailable');
+  assert.match(changed.instruction, /read-text.*optionIndex.*optionLabel/u);
+  const fresh = await observe('Раздел');
+  assert.equal(fresh.controls[0].options[0].selected, true);
+  const option = fresh.controls[0].options[1];
+  const choice = await call('select-option', { ...point(fresh, 'Раздел'), optionIndex: option.index, optionLabel: option.label });
   assert.equal(choice.controls.find(item => item.label === 'Раздел').options[1].selected, true);
+  // The renderer checks key names after receiving the input. Report usable
+  // keys without claiming it is safe to resubmit with the previous frame.
+  const badKey = await call('key', { frameId: choice.frameId, key: 'Space' });
+  assert.equal(badKey.reason, 'invalid_input');
+  assert.match(badKey.instruction, /ArrowDown/u);
+  assert.doesNotMatch(badKey.instruction, /No browser action was dispatched/u);
   const subject = await observe('Тема');
   const focused = await call('click', point(subject, 'Тема'));
   const selectionFrame = await call('key', { frameId: focused.frameId, key: process.platform === 'darwin' ? 'Meta+A' : 'Control+A' });
@@ -1048,7 +1067,16 @@ test('standalone browser exercises every MCP operation against real pages and ch
   const loginDom = await call('read-dom');
   assert.equal(loginDom.reason, 'credential_form_visible');
   assert.doesNotMatch(JSON.stringify(loginDom), /PRIVATE_PASSWORD/u);
-  assert.equal((await call('read-text')).credentialContentOmitted, true);
+  const masked = await call('read-text');
+  assert.equal(masked.credentialContentOmitted, true);
+  // This fixture serves HTTP. The native worker must refuse a well-formed
+  // HTTPS origin that differs from the form. The separate HTTPS extension
+  // fixture checks the successful binding in both modes.
+  const refusedTarget = await call('secret-target', {
+    sessionId: masked.sessionId, frameId: masked.frameId, url: 'https://example.test',
+  });
+  assert.equal(refusedTarget.reason, 'target_origin_changed');
+  assert.doesNotMatch(JSON.stringify(refusedTarget), /PRIVATE_PASSWORD|example\.test/u);
   const tallPage = await call('navigate', { url: origin + '/fixture-edit' });
   const centered = { frameId: tallPage.frameId, x: Math.floor(tallPage.width / 2), y: Math.floor(tallPage.height / 2) };
   const scrolled = await call('scroll', { ...centered, deltaY: 1200 });
@@ -1210,7 +1238,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.equal(uploads.length, 2);
   assert.deepEqual((await call('list-profiles')).profiles.find(item => item.id === profile.id), profile);
   // A new public operation cannot silently land without a native scenario.
-  assert.deepEqual([...completedOperations].sort(), [...tool.inputSchema.properties.operation.enum].sort());
+  assert.deepEqual([...exercisedOperations].sort(), [...tool.inputSchema.properties.operation.enum].sort());
 });
 
 test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {
