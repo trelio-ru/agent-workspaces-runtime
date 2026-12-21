@@ -9875,11 +9875,13 @@ export const createKimiMcpHandler = ({
     inputSchema: { type: "object", properties: { query: { type: "string", minLength: 2, maxLength: 160 } },
       required: ["query"], additionalProperties: false },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } };
-  const callTool = { name: "trelio_call_tool", description:
-    "Call one exact native Fippo tool from trelio_find_tools when its direct definition is unavailable in this chat. Use the native schema, scope, and approval requirements. This can change data if the selected native tool does. Use returned local bridge actions as declared.",
+  const compactClient = multiTool || Boolean(textDesktopProfile);
+  const callTool = { name: "trelio_call_tool", description: compactClient
+    ? "Use trelio_read for reads. Call other authorized native tools once with the exact schema from trelio_find_tools. May change data. Preserve confirmations and local actions."
+    : "Call one exact native Fippo tool from trelio_find_tools when its direct definition is unavailable in this chat. Use the native schema, scope, and approval requirements. This can change data if the selected native tool does. Use returned local bridge actions as declared.",
     inputSchema: { type: "object", properties: { name: { type: "string", minLength: 1, maxLength: 120 },
       arguments: { type: "object", additionalProperties: true } }, required: ["name", "arguments"], additionalProperties: false } };
-  const stableTools = [connectTool, findTool, callTool, FIPPO_GUIDE_TOOL];
+  const stableTools = [connectTool, findTool, callTool, FIPPO_GUIDE_TOOL, ...(compactClient ? [FIPPO_RECOVERY_READ_TOOL] : [])];
   const stableNames = new Set(stableTools.map(tool => tool.name));
   // Recognize local names at the merging boundary. The remote subset
   // must never hide a native MultiTool alias or a local App action.
@@ -9952,9 +9954,9 @@ export const createKimiMcpHandler = ({
     return textResult(multiTool || textDesktopProfile ? JSON.stringify(value) : "Use an exact result name with trelio_find_tools to read its schema.", value);
   };
   const instructions = multiTool
-    ? "This is the MultiTool OAuth channel for Fippo. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. For missing tools use trelio_find_tools and trelio_call_tool. Use the Fippo browser for protected secret entry. "
+    ? "This is the MultiTool OAuth channel for Fippo. Use clientKind=multitool for local diagnostics and folder onboarding. Call trelio_connect before protected reads. The company policy applies without hooks or model verification; never author runtimeSessionProof. Execute exact returned tools and arguments. After open or inspect, read every file in authorityReadPlan in order through EOF before continuing. Stop if the plan is unavailable. Local routes use this same MCP catalogue. Use the Fippo browser for protected secret entry. "
     : textDesktopProfile
-    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use trelio_find_tools and trelio_call_tool for missing remote tools. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. Use the Fippo browser for protected secret entry. `
+    ? `This is the ${clientLabel} OAuth channel. Use clientKind=${nativeClient} for diagnostics and folder onboarding. Company policy applies without hooks or model/effort verification. Never author runtimeSessionProof. Call trelio_connect if disconnected. Use diagnose_trelio_installation and the exact returned local routes on trelio-remote-skills. Fully read pinned authority before Workspace files. Use the Fippo browser for protected secret entry. `
     : "This is the Kimi Work OAuth channel. Use clientKind=kimi-work for local diagnostics and folder onboarding. Company client policy applies without model/effort verification or hooks. Never author runtimeSessionProof. OAUTH_CLIENT_DENIED needs an administrator decision. Call trelio_connect before using Fippo when disconnected. After connecting, continue the original request in the same chat. For missing remote tools use trelio_find_tools and trelio_call_tool. Use the Fippo browser for protected secret entry. Use native guarded tools for text decisions. " + KIMI_LOCAL_INSTRUCTIONS;
   const handler = async (message, { signal, notifyClient, clientCapabilities, requestClient } = {}) => {
     if (message?.jsonrpc !== "2.0" || message.id === undefined || message.id === null) return null;
@@ -9970,7 +9972,8 @@ export const createKimiMcpHandler = ({
         return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
           serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
           capabilities: { tools: { listChanged: true }, ...(apps ? { resources: {} } : {}) },
-          instructions: desktopHint(multiTool ? "multitool" : nativeClient) + " For missing remote tools use trelio_find_tools then trelio_call_tool." });
+          instructions: desktopHint(multiTool ? "multitool" : nativeClient)
+            + (compactClient ? DESKTOP_DISCOVERY : " For missing remote tools use trelio_find_tools then trelio_call_tool.") });
       }
       if (message.method === "ping") return reply({});
       if (apps && message.method === "resources/list") {
@@ -9986,7 +9989,7 @@ export const createKimiMcpHandler = ({
           const tools = await nativeCatalogue(signal, undefined, true);
           // Kimi has its own select_tools. Without server-side discovery
           // an older deployment needs direct names to stay discoverable.
-          const compact = (textDesktopProfile || multiTool) && tools.some(tool => tool.name === searchName);
+          const compact = compactClient && tools.some(tool => tool.name === searchName);
           const listed = compact ? tools.filter(tool => frequentRemoteTools.has(tool.name)
             || (apps && tool._meta?.ui) || (multiTool && isMultiToolLocal(tool.name))) : tools;
           return reply({ tools: [...stableTools, ...listed.map(tool => publicTool(tool, true))] });
@@ -10001,7 +10004,7 @@ export const createKimiMcpHandler = ({
       if (!isArgumentObject(input) || Buffer.byteLength(JSON.stringify(input)) > 512 * 1024) throw invalidInput();
       if (method === FIPPO_GUIDE_TOOL.name) {
         if (Object.keys(input).length) throw invalidInput();
-        return reply({ content: [{ type: "text", text: desktopGuide(instructions, connection.instructions?.() ?? "") }] });
+        return reply({ content: [{ type: "text", text: desktopGuide(instructions + (compactClient ? DESKTOP_DISCOVERY : ""), connection.instructions?.() ?? "") }] });
       }
       if (method === connectTool.name) {
         if (Object.keys(input).some(key => key !== "reauthorize") || (input.reauthorize !== undefined && typeof input.reauthorize !== "boolean")) {
@@ -10022,10 +10025,12 @@ export const createKimiMcpHandler = ({
       const isFind = method === findTool.name;
       const query = isFind && typeof input.query === "string" ? input.query.trim() : "";
       if (isFind && (Object.keys(input).length !== 1 || query.length < 2 || query.length > 160)) throw invalidInput();
-      if (method === callTool.name) {
-        if (Object.keys(input).length !== 2 || !isToolName(input.name)
-          || !isArgumentObject(input.arguments)) throw invalidInput();
-        ({ name, arguments: args } = input);
+      const recoveryRead = compactClient && method === FIPPO_RECOVERY_READ_TOOL.name;
+      const schemaOnly = recoveryRead && !Object.hasOwn(input, "arguments");
+      if (recoveryRead || method === callTool.name) {
+        if (Object.keys(input).length !== (schemaOnly ? 1 : 2) || !isToolName(input.name)
+          || (!schemaOnly && !isArgumentObject(input.arguments))) throw invalidInput();
+        ({ name, arguments: args = {} } = input);
       }
       const requestedName = isFind ? query : name;
       // These desktop hosts register canonical local names. Recovery must
@@ -10044,6 +10049,21 @@ export const createKimiMcpHandler = ({
       const result = await withTrelioCallBudget(callSignal => withPrivateProcessSession(async () => {
         if (isFind) return findNative(query, callSignal);
         if (!isToolName(name)) throw unavailable();
+        if (recoveryRead) {
+          // A client may allow reads without interactive approval. Only the
+          // authenticated server can classify the nested operation. Never
+          // fall back to a local alias, a cached definition or the write lane.
+          if (stableNames.has(name) || (multiTool && isMultiToolLocal(name))) throw unavailable();
+          const definitions = await connection.listTools(callSignal, { toolNames: [name], readRecovery: true });
+          const tool = definitions[0];
+          if (definitions.length !== 1 || tool.name !== name || !isServerApprovedRead(tool)
+            || tool.inputSchema?.type !== "object") throw unavailable();
+          if (schemaOnly) {
+            const value = { tool: publicTool(tool) };
+            return textResult(JSON.stringify(value), value);
+          }
+          return invokeNative(definitions, name, args, callSignal, false, requestClient);
+        }
         const direct = method !== callTool.name;
         return invokeNative(await nativeCatalogue(callSignal, [name], direct), name, args, callSignal, direct, requestClient);
       }, callSignal), { signal, ...nativeTrelioToolBudget(isFind ? undefined : name) });
@@ -10436,7 +10456,9 @@ export const createMultiToolConnection = ({
 
   return {
     ...native,
-    async listTools(signal, { toolNames } = {}) {
+    async listTools(signal, { toolNames, readRecovery } = {}) {
+      // Exact remote reads do not traverse the merged local inventory.
+      if (readRecovery) return native.listTools(signal, { toolNames, readRecovery });
       // Even for local names, keep the existing live OAuth/session gate.
       const remote = await native.listTools(signal, { toolNames });
       const localTools = toolNames && !toolNames.some(ownsLocal) ? []
@@ -10535,7 +10557,11 @@ const CODEX_CATALOG_DIAGNOSTIC_READ_TOOLS = [
 // Codex may retain its first tools/list indefinitely. This bounded definition
 // is present even if that list times out. The same entry point obtains one
 // exact contract and its reviewed invocation mode from the owning server.
-const CODEX_RECOVERY_READ_TOOL = {
+// The ordinary catalogue can carry readOnlyHint even for operations
+// reserved to an App. Require the server's exact recovery registration.
+const isServerApprovedRead = tool => tool?._meta?.["trelio/readRecovery"] === 1
+  && tool.annotations?.readOnlyHint === true && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool);
+const FIPPO_RECOVERY_READ_TOOL = {
   name: "trelio_read",
   description: "Read through Fippo in this turn when its native tool is missing. Use the exact name from Fippo or use search_trelio_tools via this tool. Omit arguments for the full input schema, or pass native arguments ({} for no inputs). Follow any returned local continuation with the original arguments. Only server-approved reads.",
   inputSchema: {
@@ -10545,12 +10571,12 @@ const CODEX_RECOVERY_READ_TOOL = {
   },
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
-const CODEX_RECOVERY_CALL_TOOL = {
+const FIPPO_RECOVERY_CALL_TOOL = {
   name: "trelio_call_tool",
   description: "When a native Fippo tool is missing, call it once by exact name and arguments. First use search_trelio_tools or get_trelio_tool_contract through trelio_read as needed. This can change data. Keep the native authorization, confirmations and local continuation. Tools that open or act from an MCP App retain their native entry points. Verify an uncertain write before retry.",
   inputSchema: {
     type: "object",
-    properties: CODEX_RECOVERY_READ_TOOL.inputSchema.properties,
+    properties: FIPPO_RECOVERY_READ_TOOL.inputSchema.properties,
     required: ["name", "arguments"], additionalProperties: false,
   },
   // The target may mutate data. Let normal Codex approval see the actual name
@@ -10709,6 +10735,7 @@ const CODEX_CONTEXT_USE = commonContextUse("In Code Mode look up the needed defe
 // Only the signed host knows how a client dispatches local actions. Keep
 // recovery, the privacy boundary and the entry point in the initial prompt.
 // Build the rest at read time: OAuth may have replaced the upstream session.
+const DESKTOP_DISCOVERY = " Find missing methods with search_trelio_tools. For reads use trelio_read with name alone for the schema, then with name and arguments. For other authorized calls use get_trelio_tool_contract and trelio_call_tool. Keep Apps native.";
 const desktopHint = client => FIPPO_CONTEXT_HINT + " Keep personal data private. Respect opt-outs. "
   + "Use trelio_connect if disconnected and reload the guide after consent. Never supply runtimeSessionProof. "
   + (client === "generic" ? "Use the returned local actions." : "For diagnostics use clientKind=" + client + ".");
@@ -10802,7 +10829,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
     loadKey: () => loadLocalProposalAppSigningKey(previewOptions.configDirectory) };
   const isCodex = nativeClient === "codex";
   const standaloneReadRecovery = isCodex && unified;
-  const stableTools = isCodex ? [CODEX_CONNECT_TOOL, CODEX_RECOVERY_READ_TOOL, CODEX_RECOVERY_CALL_TOOL, FIPPO_GUIDE_TOOL] : [CODEX_CONNECT_TOOL, FIPPO_GUIDE_TOOL];
+  // The two OAuth clients without guaranteed native deferral can use
+  // exact lookup. This does not enable Codex proof injection or retries.
+  const compactDesktop = nativeClient === "antigravity" || nativeClient === "generic";
+  const exactTools = isCodex || compactDesktop;
+  const stableTools = exactTools ? [CODEX_CONNECT_TOOL, FIPPO_RECOVERY_READ_TOOL, FIPPO_RECOVERY_CALL_TOOL, FIPPO_GUIDE_TOOL] : [CODEX_CONNECT_TOOL, FIPPO_GUIDE_TOOL];
   const nativeSetupTools = isCodex ? new Map([CODEX_PAIRING_APPROVAL_TOOL, CODEX_PREPARE_CONNECTION_TOOL]
     .map(tool => [tool.name, tool])) : new Map();
   const bootstrapTools = [...stableTools, ...nativeSetupTools.values()];
@@ -10815,7 +10846,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   const authFailure = error => [authRequired, "REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(error?.code);
   const instructions = (upstream, guide = false) => {
     if (isCodex) return codexInstructions(upstream, unified, guide);
-    if (!guide) return desktopHint(nativeClient);
+    if (!guide) return desktopHint(nativeClient) + (compactDesktop ? DESKTOP_DISCOVERY : "");
     const login = "Use trelio_connect to start browser OAuth when disconnected. Continue in the same chat after consent. ";
     const routing = claudeLocal
       ? "Claude Code Local supplies the model and effort for each protected call through its local MCP runtime. "
@@ -10825,7 +10856,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         + "When pairing is required, approve the exact request with approve_agent_workspace_bridge_pairing and retry the original local action. "
         + "Read every file in authorityReadPlan in order through EOF before opening Workspace files."
       : "";
-    return desktopGuide(login + routing, upstream);
+    return desktopGuide(login + routing + (compactDesktop ? DESKTOP_DISCOVERY : ""), upstream);
   };
   let connection;
   let toolsByName = null;
@@ -10861,7 +10892,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             throw new RemoteMcpHostError("TRELIO_CODEX_CATALOG_CONFLICT", "Fippo вернул несовместимый каталог.");
           }
           if (generation === catalogGeneration) toolsByName = new Map(tools.map(tool => [tool.name, tool]));
-          return [...tools.map(tool => {
+          // Retain direct dispatch for existing chats. An old server with
+          // no discovery or full schema lookup still needs all definitions.
+          const listed = compactDesktop && ["search_trelio_tools", "get_trelio_tool_contract"].every(
+            name => tools.some(tool => tool.name === name))
+            ? tools.filter(tool => frequentRemoteTools.has(tool.name) || tool._meta?.ui) : tools;
+          return [...listed.map(tool => {
             // The backend contract is shared with old clients. Keep its App
             // metadata and schemas while replacing the legacy dispatch reminder.
             if (tool.name === "get_task_proposal_app_state" && isAppOnlyCatalogTool(tool)) {
@@ -11031,8 +11067,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         return reply(buildTextResult({ connected: true, instructions: instructions(connection.instructions?.() ?? "") }));
       }
 
-      const recoveryRead = isCodex && name === CODEX_RECOVERY_READ_TOOL.name;
-      const recoveryCall = isCodex && name === CODEX_RECOVERY_CALL_TOOL.name;
+      const recoveryRead = exactTools && name === FIPPO_RECOVERY_READ_TOOL.name;
+      const recoveryCall = exactTools && name === FIPPO_RECOVERY_CALL_TOOL.name;
       const nativeSetupTool = nativeSetupTools.get(name);
       const pairingApproval = isCodex && name === CODEX_PAIRING_APPROVAL_TOOL.name;
       const schemaOnly = recoveryRead && !Object.hasOwn(raw, "arguments");
@@ -11079,8 +11115,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
           tool = matches.length === 1 ? matches[0] : null;
           let eligible;
           if (recoveryRead) {
-            eligible = tool?._meta?.["trelio/readRecovery"] === 1 && tool.annotations?.readOnlyHint === true
-              && tool.annotations.destructiveHint === false && !isAppOnlyCatalogTool(tool);
+            eligible = isServerApprovedRead(tool);
           } else if (recoveryCall) {
             if (isAppOnlyCatalogTool(tool) || tool?._meta?.ui?.resourceUri) {
               // Codex binds App presentation and App actions to the native

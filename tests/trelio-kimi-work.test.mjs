@@ -250,7 +250,8 @@ for (const { nativeClient, clientId } of [
       const initialize = await handler({ jsonrpc: "2.0", id: 1, method: "initialize" });
       assert.match(initialize.result.instructions, /trelio_connect/);
       const listed = await handler({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-      assert.deepEqual(listed.result.tools.map(tool => tool.name), ["trelio_connect", "get_fippo_guide"]);
+      assert.deepEqual(listed.result.tools.map(tool => tool.name), ["antigravity", "generic"].includes(nativeClient)
+        ? ["trelio_connect", "trelio_read", "trelio_call_tool", "get_fippo_guide"] : ["trelio_connect", "get_fippo_guide"]);
     }
     const notifications = [];
     const connected = await handler(call("trelio_connect"), {
@@ -1371,5 +1372,55 @@ test("compact desktop catalogue defers only remote tools with live discovery, pr
     tools.splice(tools.indexOf(rare), 1);
     assert.ok((await invoke()).result.isError);
     assert.deepEqual(calls, [{ name: rare.name, args }, { name: rare.name, args }]);
+  }
+});
+
+test("compact clients resolve a hidden read without using the mutation wrapper, even with no interactive approval", async () => {
+  const { createMultiToolConnection, withFippoMcpNames } = await import("../host-runtime/scripts/trelio-remote-mcp.mjs");
+  for (const client of ["generic", "antigravity", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"]) {
+    const calls = [];
+    const inputSchema = { type: "object", properties: { registrySlug: { type: "string" }, runtimeSessionProof: {} } };
+    const read = { name: "get_registry", inputSchema, annotations: { readOnlyHint: true, destructiveHint: false },
+      _meta: { "trelio/readRecovery": 1 } };
+    const app = { name: "render_work_review", inputSchema, _meta: { ui: { resourceUri: "ui://test" } } };
+    const catalog = [{ name: read.name, inputSchema }, app, { name: "get_trelio_tool_contract", inputSchema }];
+    let available = [read];
+    const native = {
+      listTools: async (_signal, { toolNames, readRecovery }) => {
+        if (!readRecovery) return catalog;
+        return toolNames[0] === read.name ? available : [];
+      },
+      call: async (name, args) => { calls.push({ name, args }); return { content: [{ type: "text", text: "ok" }] }; },
+    };
+    const desktop = ["generic", "antigravity"].includes(client);
+    const connection = client === "multitool" ? createMultiToolConnection({ native }) : native;
+    const handle = withFippoMcpNames(desktop ? createDesktopOAuthMcpHandler(client, { connect: () => native })
+      : createKimiMcpHandler({ connection, nativeClient: client, multiTool: client === "multitool" }));
+    await handle({ jsonrpc: "2.0", id: 1, method: "initialize" });
+    if (desktop) {
+      const list = async () => (await handle({ jsonrpc: "2.0", id: 2, method: "tools/list" })).result.tools;
+      assert.ok((await list()).some(tool => tool.name === read.name));
+      catalog.push({ name: "search_trelio_tools", inputSchema });
+      const listed = await list();
+      assert.ok(!listed.some(tool => tool.name === read.name));
+      assert.ok(listed.some(tool => tool.name === app.name && tool._meta.ui.resourceUri === "ui://test"));
+      assert.ok(listed.some(tool => tool.name === "fippo_read" && tool.annotations.readOnlyHint));
+      assert.ok((await handle(call("fippo_call_tool", { name: app.name, arguments: {} }))).result.isError);
+    }
+    const schema = await handle(call("fippo_read", { name: read.name }));
+    assert.match(schema.result.content[0].text, /registrySlug/u);
+    assert.doesNotMatch(schema.result.content[0].text, /runtimeSessionProof/u);
+    const args = { registrySlug: "shipping" };
+    const invoke = (name = read.name) => handle(call("fippo_read", { name, arguments: args }));
+    assert.equal((await invoke()).result.content[0].text, "ok", client);
+    assert.ok((await invoke("create_workspace")).result.isError);
+    // A previous schema lookup does not authorize a future dispatch. Simulate
+    // revocation, an old server ignoring the selector and a wrong operation.
+    for (available of [[], [{ ...read, _meta: {} }], [{ ...read, name: "fetch" }],
+      [{ ...read, _meta: { ...read._meta, ui: { visibility: ["app"] } } }],
+      [{ ...read, annotations: { readOnlyHint: true, destructiveHint: true } }]]) {
+      assert.ok((await invoke()).result.isError, client);
+    }
+    assert.deepEqual(calls, [{ name: read.name, args }]);
   }
 });
