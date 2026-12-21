@@ -877,7 +877,7 @@ test('same OAuth vault isolates human and managed devices even for identical pro
   const items=new Map(), keychain={read:async(s,a)=>items.get(`${s}:${a}`)||null,
     write:async(s,a,v)=>{items.set(`${s}:${a}`,v);},remove:async(s,a)=>{items.delete(`${s}:${a}`);}};
   const make=namespace=>createRemoteMcpOAuthVault({platform:'darwin',credentialFile:'/unused/same.json',keychain,namespace});
-  const human=make(null),first=make('assistant:synthetic:device-one'),second=make('assistant:synthetic:device-two');
+  const human=make(null),first=make('isolated:synthetic:device-one'),second=make('isolated:synthetic:device-two');
   const declaration=resolved('f'.repeat(64)), session={issuer,clientId:'synthetic-client',accessToken:'synthetic-only-token',refreshToken:null,expiresAt:Date.now()+60000};
   await human.write('https://trelio.ru',declaration,session);
   assert.equal(await first.read('https://trelio.ru',declaration),null);
@@ -941,7 +941,7 @@ const refreshFixture = () => {
   } };
   const session = label => ({ issuer, clientId: "synthetic-client", accessToken: "synthetic-old-" + label,
     refreshToken: "synthetic-refresh-" + label, expiresAt: Date.now() - 1000 });
-  const managedProfile = namespace => ({ kind: "digital_assistant", remoteMcpCredentialNamespace: namespace,
+  const managedProfile = namespace => ({ kind: "fixture", remoteMcpCredentialNamespace: namespace,
     requireToken: async () => assert.fail("no native HTTP"), prepareRequest: async () => assert.fail("no native HTTP"),
     assertRemoteMcpCurrent: async () => {}, resolveRemoteMcpCredentialDirectory: () => "/unused/managed" });
   return { createVault, declaration, session, managedProfile };
@@ -1094,11 +1094,6 @@ test("interactive OAuth first use exposes one exact continuation and honors a pe
 
   await assert.rejects(run(doctor, { ...args, companyId: "33333333-3333-4333-8333-333333333333" }),
     error => error.details.oauthSetup.state === "required");
-  const profile = managedProfile("assistant:synthetic:device");
-  await assert.rejects(withWorkspaceExecutionProfile(profile, () => run(doctor)),
-    error => error.code === "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED" && error.details === null);
-  await assert.rejects(withWorkspaceExecutionProfile(profile, () => run(connect, decision)),
-    { code: "REMOTE_MCP_INVALID_INPUT" });
   await assert.rejects(run(doctor, args, { ...dependencies, loadCredential: async () => {
     throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_RECONNECT_REQUIRED", "Synthetic uncertain refresh");
   } }), error => error.details === null);
@@ -1113,7 +1108,7 @@ for (const variation of ["company", "skill", "managed namespace"]) {
       ...(variation === "company" ? { companyId: "33333333-3333-4333-8333-333333333333" } : {}),
       ...(variation === "skill" ? { skillId: "other-mcp" } : {}),
     } };
-    const namespace = variation === "managed namespace" ? "assistant:synthetic:other-device" : null;
+    const namespace = variation === "managed namespace" ? "isolated:synthetic:other-device" : null;
     const firstVault = createVault({ credentialFile: "/unused/first.json", namespace: null });
     const otherVault = createVault({ credentialFile: "/unused/second.json", namespace });
     await firstVault.write("https://trelio.ru", declaration, session("first"));
@@ -1227,7 +1222,7 @@ test("OAuth cancelled joiner cannot receive another caller's eventual token", as
 test('forget waits for an active OAuth rotation and cannot resurrect its credential', async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'trelio-oauth-forget-race-')));
   const { createVault, declaration, session, managedProfile } = refreshFixture();
-  const profile = { ...managedProfile('assistant:synthetic:forget-race'), resolveRemoteMcpCredentialDirectory: () => root };
+  const profile = { ...managedProfile('isolated:synthetic:forget-race'), resolveRemoteMcpCredentialDirectory: () => root };
   const started = deferred(), release = deferred();
   try {
     await withWorkspaceExecutionProfile(profile, async () => {

@@ -1838,7 +1838,6 @@ const withSkillRuntimeOnboarding = (payload) => {
         || stringArray(record(skill.runtimeRequirements)?.capabilities).includes("local-accounts-v1");
     if (!signedGuides && !localAccounts)
         return payload;
-    const managed = action.server === "trelio-assistant";
     return {
         ...payload,
         runtimeExecution: {
@@ -1846,15 +1845,11 @@ const withSkillRuntimeOnboarding = (payload) => {
             onboarding: {
                 ...(signedGuides ? { signedGuides: {
                         firstArguments: ["guides"],
-                        instruction: managed
-                            ? "Read all signed guide pages via the returned nextCall before provider work. No account is required for these pages."
-                            : "Read all signed guide pages before provider work. Start with guides; use guides --part N for nextGuidePart until null. No account is required for these pages.",
+                        instruction: "Read all signed guide pages before provider work. Start with guides; use guides --part N for nextGuidePart until null. No account is required for these pages.",
                     } } : {}),
                 ...(localAccounts ? { localAccount: {
                         listArguments: ["account", "list"],
-                        instruction: managed
-                            ? "Use the managed account inventory and owner-approved setup route. Select a bound account before provider commands, including legacy guides."
-                            : "Before the first provider command in this scope (including legacy guides), list local accounts unless the exact binding is confirmed. Follow accountSelection, or read bound/default on older hosts. Honor the explicit account choice ahead of defaults. When a binding is required and missing, offer the saved account or continue without the skill. Verify a named source company’s binding with bound=true in that scope. Bind the exact choice using the list revision; verify provider readiness. Ask on ambiguity. A failed list or transport timeout proves no account state.",
+                        instruction: "Before the first provider command in this scope (including legacy guides), list local accounts unless the exact binding is confirmed. Follow accountSelection, or read bound/default on older hosts. Honor the explicit account choice ahead of defaults. When a binding is required and missing, offer the saved account or continue without the skill. Verify a named source company’s binding with bound=true in that scope. Bind the exact choice using the list revision; verify provider readiness. Ask on ambiguity. A failed list or transport timeout proves no account state.",
                     } } : {}),
             },
         },

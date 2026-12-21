@@ -3,17 +3,6 @@
 <a id="messenger-files"></a>
 ## Файлы мессенджера
 
-В `continue_trelio_local_action`, route=action, `upload_messenger_file` требует
-`localFilePath` и arguments с companySlug, clientRequestId (UUID), chatId либо
-kind + targetId, userExplicitlyRequestedImmediateSend=true. В ответе — квитанция
-одной реплики. При потере ответа восстанавливается та же сессия по nativeTool.
-Для E2EE клиент передаёт контейнер, маркеры имени и типа, отпечаток повтора.
-`download_messenger_file` с companySlug и fileId получает бинарный ответ на тот же
-защищённый POST. Host проверяет файл и режим компании, локально открывает
-контейнер и возвращает временный owner-private файл с обычной квитанцией
-`delivery=local-file`. Лимит транспорта в обе стороны 64 МиБ с контейнером.
-Права определяет сервер по текущему составу чата. Оба действия выполняются
-от имени подключённого сотрудника, без расширения прав цифровых ассистентов.
 
 ## Универсальный импорт данных
 
@@ -150,13 +139,6 @@ wrapping material в прежнем owner-private store. Личная ключ-�
 повторяет source identity/envelope, ownership/module/ACL/CAS. Первоначальный
 доступ человека к company key по-прежнему выдаёт владелец.
 
-Host не выполняет grant: только один browser open и bounded readiness GET до
-пяти минут с cancellation. Каждое чтение проверяет actor/company/device/fingerprint
-и stable encrypted state. Timeout/ошибка не создают новый device или повторную
-запись; следующий явный setup использует сохранённую identity. После ready
-сохраняются recipient/scope binding и обычный TRELIOE1 self-test. Managed
-assistant/existing-only profiles не получают human browser fallback. Доступ к
-другим людям, task/Workspace ACL и owner/recovery flows не меняются.
 
 <a id="call-time-budget"></a>
 
@@ -185,16 +167,6 @@ HTTP для JSON сохраняет абсолютный срок 60 секун�
 подписи, ACL и exact head проверяются перед выдачей. После долгого чтения
 папки или её отдельного файла bridge ещё раз проверяет текущий доступ и head.
 
-`inspect`, `open`, `download_file`, длительные шаги работы с контекстом Run,
-сохранение черновика и бинарные действия с вложениями и импортом продолжаются
-в локальном host за пределами короткого MCP-вызова. Ответ `state=running`
-содержит счётчики прогресса и typed `nextCall` для `transfer_status`. Отмена
-ожидания не отменяет передачу. Для явной отмены есть typed `cancelCall`.
-Только исходный чат/соединение видит результат. Дубли одного активного вызова
-лишь ждут его. EOF закрывает принадлежащие этому соединению передачи. Managed
-assistant сохраняет свой исходный deadline и право на отмену. У `finish` остаётся
-существующий отдельный lifecycle, а отдельные передачи частей используют
-тот же таймер простоя.
 
 `TRELIO_CALL_TIMEOUT` сохраняет `automaticRetry=false`. Для простоя
 возвращается `details.timeoutKind=idle`. Истечение срока не доказывает исход
@@ -350,15 +322,6 @@ MVCC snapshot; старый backend возвращает полный manifest �
 Runtime проверяет форму ответа и SHA-256 до сравнения. Ошибка, отказ или
 невалидный ответ не инициируют отдельное чтение полного manifest.
 
-При подготовке human mirror парный bridge использует пакетное чтение
-небольших файлов, если exact Workspace overview объявил `searchFileBatchVersion: 1`
-и это подтвердил расшифрованный manifest той же projection. В запрос входят
-accepted head, projection ID и 2–16 opaque file IDs, отсутствующих в encrypted
-scratch cache. До 128 КиБ plaintext на файл. Крупные файлы, старый backend,
-старая projection и managed assistants используют исходный single-file путь.
-Один batch за раз, большие downloads не перекрываются с ним. После отказа
-по размеру ciphertext или занятому слоту до I/O остаток этого Workspace
-обрабатывается пофайлово.
 
 Runtime проверяет точные IDs, порядок и длины до расшифровки каждого
 `TRELIOE1`; digest, размер plaintext и company/scope/epoch/file AAD
@@ -452,13 +415,6 @@ Backend/runtime source выпускается независимо от plugin r
 
 ## Независимые human Codex hooks
 
-Human main может явно подавлять conventional hooks в native Codex manifest и
-объявлять `codex-hook-component.json`: exact pluginId, version и SHA-256 inventory
-отдельного `trelio-agent-workspaces-hooks@trelio-plugins`. Claude сохраняет прежний
-hook file. Новый `humanHooks` – закрытый профиль того же verifier/retention engine,
-с official human repository; assistant identity и его историческое разрешение
-root `.git` для 0.1.0 сюда не переносятся. Human component всегда устанавливается
-native `git-subdir ./plugin`, без Git metadata в hook-owning bundle.
 
 Diagnostic Codex main с пустой native definition проверяет отдельный компонент,
 а не conventional файл Claude. Native installed/enabled metadata выбирает один
@@ -538,17 +494,13 @@ OAuth, pairing, hooks/trust и модель открытого чата не м�
 не повторяет исходные business actions и не создаёт runtime proof.
 
 Два закрытых host profile используют этот же engine: обычный plugin и
-`trelio-digital-assistant@trelio-digital-assistants`. Profile определяется только
 по exact loader-selected path внутри текущего `CODEX_HOME/plugins/cache` и
-проверяется по native manifest; модель не выбирает его. Assistant code-copy
 namespace отделён от human retention. Metadata/version/path/hash, regular-file,
 size, private-storage и concurrent-publication guards остаются теми же; новый
 credential store или способ выбрать другой установленный plugin не добавляется.
 Dedicated distribution и её pinned common loader имеют независимые версии:
-`TRELIO_PLUGIN_VERSION` остаётся версией общего компонента. Retention assistant
 берёт distribution version только из basename exact loader-selected cache path
 и проверяет её по native manifest; human environment/version equality прежняя.
-Assistant MCP запускает lifecycle после записи initialize, а supervisor – после
 проверки exact OS registration и до первого worker; каждый закрывает только свой
 watcher при EOF/shutdown. Это сохраняет уже используемую shell, но не исправляет
 задним числом старую регистрацию, чьи files были удалены до создания snapshot.
@@ -578,14 +530,6 @@ retained-копии публикация удаляет только полож�
 snapshot, реальный permission failure остаётся terminal. Immutable receipt,
 native plugin inventory и hook trust не переписываются.
 
-Assistant snapshots могут содержать проверенные, но ещё не активированные
-кандидаты. Сохранение загруженной версии и finalizer native CLI восстанавливают
-только exact entry своего вызывающего процесса. Архив другой версии остаётся
-приватной immutable-копией: его наличие не устанавливает эту версию обратно.
-Иначе native Codex выбирает более новый materialized cache и отменяет выполненный
-откат. Другие живые MCP/supervisor сохраняют собственные paths через прежние
-watchers. Human/hook-компоненты и явный bulk-restore сохраняют прежний контракт;
-остальные integrity/type/CAS/no-replay проверки не меняются.
 
 Если failed candidate уже владеет живым supervisor, его watcher сохраняет этот
 код до обычного завершения процесса. Откат сначала выбирает exact previous
@@ -621,30 +565,6 @@ MCP уже завершили свои watchers. Если parent уже испо
 тот же close fence всё равно исключает живой MCP неудачной версии. Новая GUI
 generation не закрывается повторно; lost handoff наблюдается через штатный CAS.
 До успешного native read-back версия не объявляется установленной/готовой.
-
-После rollback native source остаётся на exact `v<previous>`: восстановление
-`main` позволяет самому Desktop снова выбрать отклонённую версию. Ref читается
-тем же bounded no-symlink TOML reader, без raw config write. Новые версии
-обнаруживаются отдельным fixed public HTTPS GET main marketplace JSON; прежний
-native source parser, оба immutable Git refs, intent-before-effect и полная
-native tree/hook verification обязательны. Потерянный source remove/add допускает
-лишь prior-receipt rollback по положительному native отсутствию и сохранённому
-owner-enabled main; неизвестность/отказ не считаются отсутствием. Существующая
-точная old installation не устанавливается повторно. Fresh native reselection
-уже отклонённой версии после старого rollback исправляется тем же guarded
-rollback с неизменным previous receipt/hook и failed latch. Подробный flow –
-[maintenance](assistant-scheduler.md#model-free-maintenance).
-
-Native rollback может заново клонировать тот же detached distribution commit
-после появления новых коммитов в official `main`. Только hook-free assistant
-main с явным отдельным hookComponent допускает различия inactive
-`.git/refs/heads/main`, `packed-refs` и pack-контейнеров. Все прочие bytes,
-включая HEAD, config, hooks, alternates, loose objects и payload, совпадают;
-HEAD обязан быть detached. Тот же isolated Git reader декодирует и независимо
-проверяет каждый объект, а SHA-256 самого выбранного commit совпадает со
-снимком. Extra valid packed history не становится исполняемым кодом/authority.
-Оба полных дерева проверяются ещё раз после чтения. Legacy/human/hook-owner
-ветви сохраняют прежнее равенство полного object inventory и refs.
 
 Protected updater journal может передать exact version/full historical digest
 в native inventory. Только соответствующий immutable retained snapshot и эта
@@ -686,7 +606,6 @@ production `runStdioHost`, удаляет старую shell внешним де
 проверяет старые skill bytes и исполняет прежний hook на том же соединении.
 Отдельно проверяются медленный snapshot вне handshake, повреждённая копия,
 не-Codex root и прекращение восстановления после закрытия транспорта.
-Та же regression запускает dedicated assistant MCP и supervisor, удаляет их
 exact старую shell внешним действием и исполняет прежний восстановленный hook;
 новая версия, human profile и trust/config остаются независимыми.
 Конкурентный directory rename на Windows может дать `EPERM` вместо `EEXIST`:
@@ -957,14 +876,6 @@ shell-версию. Локальная Run/inspection metadata сохраняе�
 
 ### Signed skill resolution
 
-При свежем обычном запуске bridge использует `skillRuntimeResolveVersion: 2`
-из уже выполняемого `/bridge-compatibility`. Один
-`POST /api/agent-skills/runtime/resolve-v2` передаёт координаты релиза и
-опциональный `runtimeSessionId`. Сервер проверяет привязку сессии и политику
-компании до выдачи релиза. Повторное чтение после согласия использует тот же
-маршрут. Ответ без поддержки v2 сохраняет прежние раздельные вызовы, а отказ v2
-останавливает текущий запуск. Допуски из кэша, Remote MCP, выделенные
-ассистенты и одноразовая выдача Agent Secret следуют своим контрактам.
 
 ### Native Codex bridge session
 
@@ -1068,12 +979,6 @@ Rollout: сначала совместимый backend и подписанный
 
 Укажите абсолютный путь к загрузчику. Если приложение запускается без системного PATH, укажите и абсолютный путь к Node.js. Для OAuth используется браузер и защищённое хранилище ОС. На Linux требуется работающий Secret Service и `secret-tool`. После загрузки серверов вызовите `fippo_connect` и подтвердите доступ в браузере. Для первой операции с рабочими файлами рантайм выдаёт заявку на привязку устройства. Подтвердите её через `approve_agent_workspace_bridge_pairing` и повторите исходную операцию.
 
-Команды `bridge assistant-plugin status` и `bridge assistant-plugin install`
-читают состояние выделенного подключения ассистента в Codex.
-Только явный install добавляет отсутствующий официальный каталог или плагин
-через штатный CLI. Существующая регистрация, в том числе отключённая, сохраняется.
-Проверка доступности инструментов, доверие к hooks и привязка устройства
-остаются отдельными шагами.
 
 Новые подключения получают единый словарь Fippo при инициализации,
 в списке инструментов, при диагностике и восстановлении.
@@ -1418,24 +1323,6 @@ AXValue/ValuePattern, соседний текст и порядок полей �
 Последний step может оставаться field-only для заранее определённого browser
 click в той же вкладке; MFA/SMS/push не обходятся, успешный fill не доказывает login.
 
-Планы с frames/accessibility names всегда используют исходный native browser,
-без Chrome fallback. Header `x-trelio-agent-secret-bound-browser-fill: v1`
-проверяется backend на context и consume (включая managed assistant): старый
-host не может проигнорировать неизвестные bindings и получить value. Existing
-id-only top-document grants сохраняют прежний ABI. Без `frames` вложенные
-документы по-прежнему исключены; macOS miss с видимой границей WebArea возвращает
-`nested_document_unbound`: наличие iframe не доказывает, что поле в нём.
-Новый frame binding задаётся только после проверки пустой формы.
-Обычный bounded readiness grace основной формы и закрытые причины отказов сохранены.
-
-Уже наблюдаемая вкладка управляемого браузера цифрового ассистента использует
-свой исходный Chromium через отдельный защищённый канал. Тот же контроллер
-закрепляет exact top document и объект поля по accessible name. После
-передачи значения снимки, текст и диалоги страницы скрыты до смены документа.
-При положительном результате field-only допустим один явный клик по ранее
-показанной закреплённой кнопке в той же вкладке. См. [контракт цифрового
-ассистента](assistant-scheduler.md#private-secret-browser-use).
-
 macOS discovery обходит native shell до границ HTTP(S) WebArea и не читает их
 потомков до выбора exact target. Non-HTTP Electron shell остаётся проходимым
 для вложенной browser view. Application, `AXWindows`, main и focused roots
@@ -1607,12 +1494,6 @@ Windows installation metadata проверяются отдельно от nativ
 `trelio-browser-session.mjs`. Подписанный host package сохраняет прежний предел
 в 100 файлов; новый канал не расширяет ограничения защищённого parser.
 
-Host >=3.24.0 добавляет `browser-controller` в SAME admitted `skill_run`, без
-изменения stable plugin/MCP envelope. Opt-in – exact файл
-`trelio-browser-controller.json` с `{"schemaVersion":1}` в verified inventory,
-browser/local-session capabilities и signed browserSession. Без marker/lease
-либо в assistant profile команда закрыта до account/provider I/O. Account
-selector и admission/signature/materialisation повторяют обычный путь навыка.
 
 Admitted provider `client` вызывает общий
 `trelio-browser-session.mjs.prepareBrowserController()`. Inherited поля
@@ -1810,16 +1691,6 @@ mismatch завершается обновлением вместо fallback к 
 
 <a id="reply-language"></a>
 
-Пользователь может явно выбрать язык ответа. Если выбора нет, агент учитывает
-язык разговора с человеком. Когда его нельзя установить, действует язык
-аккаунта из текущих правил или закреплённого снимка Run. Язык служебной
-команды, планировщика или исходного документа сам по себе такого выбора
-не задаёт. Статические инструкции MCP, цифрового ассистента и локального
-`AGENTS.md` описывают приоритет без конкретной локали. Язык приходит с
-обычным чтением правил, включая расшифрованные слои. Изменение текста слоя
-обновляет его ключ даже при прежнем номере редакции. После compaction
-действует прежний порядок полного перечитывания. Настройки из каталога App
-не заменяют правила и не меняют уже закреплённые файлы.
 
 Если полный MCP envelope task core и каталога инструкций превышает бюджет, exact read
 возвращает `effectiveInstructions.status=incomplete` с manifest. Агент получает
@@ -2085,15 +1956,6 @@ node fippo.mjs bridge claude install
 Команда сохраняет проверяемую оболочку в `native-clients/claude-code/shells`.
 При обновлении удаляются только точные группы хуков прежней установки Fippo.
 
-Оба сервера проверяют локальный режим до OAuth, выдачи каталога или
-исполнения действия. Cowork и Code Cloud получают `FIPPO_CLAUDE_CODE_LOCAL_REQUIRED`.
-На каждом защищённом обращении рантайм сверяет `claudecode/toolUseId`
-из MCP-кадра с записью ассистента в журнале этой локальной сессии. Берёт
-`message.model` и `effort` из одной записи и использует её для одноразового
-proof. Если запись ещё пишется, рантайм ждёт её ограниченное время. Если
-модель или effort не получены, возвращает `TRELIO_RUNTIME_OBSERVATION_REQUIRED`.
-Повторное наблюдение после смены модели или effort создаёт новый снимок.
-Предыдущий снимок сохраняет срок действия для уже закреплённых Runs.
 
 При `FIPPO_CLAUDE_PLUGIN_MIGRATION_REQUIRED` после согласия пользователя
 повторите установку с `--migrate-plugin`. Это отключит только известные
@@ -2186,11 +2048,6 @@ DPAPI привязывает его к текущему пользователю
 его состояние. Последний клиент завершает общий процесс. Сбой процесса
 разрывает его подключения. Вызовы автоматически не повторяются.
 
-Если защищённый канал недоступен до передачи запроса, подключение работает
-в собственной подписанной точке входа. Другие клиенты и явная трассировка
-запуска используют отдельный процесс. В трассировке этапы `runtime_entry`
-и `stdio_start` относятся к одному PID. Bridge, hook и ассистент сохраняют
-отдельные процессы.
 
 Для уже открытого чата подписанный релиз можно установить тем же загрузчиком
 через `__update`. Работающий Codex MCP проверяет установленный указатель после
@@ -2572,15 +2429,6 @@ CLI-эквивалент — `trelio-workspace files fetch --path <path>` или
 актуального Run, а на промахе действует существующий Run object endpoint.
 Проверенные bytes кэшируются по SHA-256 и копируются без mutable hardlink.
 
-Неоткрытые файлы сохраняют указатели в Git. При сохранении backend по
-существующему Run API привязывает унаследованный указатель без передачи файла.
-Перемещённый указатель может потребовать доказательства владения байтами
-на новом пути; в этом случае bridge берёт конкретный оригинал из кэша или
-действующего Run и передаёт его для регистрации. Удалённый указатель не
-вызывает скачивание. Только скачанные оригиналы отмечаются `skip-worktree`.
-Read-only context сохраняет отдельное точечное чтение через
-`trelio-workspace context fetch --path <path>`, без массовой загрузки.
-Encrypted Git и управляемые фоновые ассистенты используют прежний маршрут открытия.
 
 Writable-копия одного Workspace постоянно живёт в одном локальном
 root. Для нового Workspace, открытого из прошедшей onboarding папки с
@@ -2773,17 +2621,6 @@ Setup и диагностический refresh используют один а
 открывается локальным bridge. Запись начинается отдельным
 `prepare_agent_workspace_run`.
 
-Общий MCP-обработчик `open` и `inspect` сохраняет прежний `stdout` и добавляет
-`workspaceDirectory` и `authorityReadPlan`. План перечисляет оба локальных
-файла в порядке чтения. Для постраничного читателя он даёт путь, смещение,
-лимит и номер последней строки. Текст файлов остаётся в локальном снимке.
-Клиент читает оба файла целиком перед работой с папкой. Если построить план
-невозможно, ответ сохраняет завершившееся действие и возвращает
-`authorityReadPlan.state=unavailable`. Повторный `open` из-за этого не нужен.
-Пользовательские клиенты получают этот контракт через MCP, включая прямое
-подключение без расширения Мультитула. Управляемый ассистент получает
-`authorityReads` от своего фасада и читает закреплённые файлы по логическим
-путям. Закрытая квитанция процесса ассистента сохраняет прежний набор полей.
 
 Company owner/admin history analytics сохраняет тот же plaintext boundary.
 Native `get_workspace_revision_diff` и `read_workspace_revision_file` выбирают
@@ -3390,17 +3227,6 @@ ordinary open: выбирается активный registered root с преж
 Посторонние duplicate roots остаются
 неоднозначными; ни возраст файла, ни максимальный fence не выбирают путь.
 
-Обычный local MCP `open` сам один раз открывает exact целевой Run в
-детерминированном `suggestedDirectory` после положительного LOCAL/DRAFT отказа
-заменить исходное дерево. Поддерживаются persistent root и terminal legacy
-`<workspaceId>/<sourceRunId>`; Workspace/Run/runtime session, cwd и исходный
-signal сохраняются. Другой код, произвольный suggested path, отсутствие exact
-target Run, unknown outcome или повторный отказ не разрешают автоматический
-retry. Callback цифрового ассистента сохраняет дополнительную private-root
-проверку; повторный `open` проходит прежние native ACL/claim/fencing и Git guards.
-Последующий exact `open` использует зарегистрированный recovery того же Run
-перед legacy container без своей metadata. Чужой Run не выбирается; duplicate
-exact copies по-прежнему требуют однозначного выбора.
 
 Успешный ответ содержит `recovery` с прежними bounded source/target locators,
 changed paths и следующим шагом. Агент сравнивает весь материал с открытой
@@ -4121,7 +3947,6 @@ epoch/device связывают кешированный текст с одни�
 не добавляются. Proof остаётся внутри защищённого локального зеркала.
 И пакетная, и индивидуальная загрузка сверяют digest контейнера с этой
 квитанцией. Её запрашивает только paired human bridge. Управляемый профиль
-ассистента продолжает читать через свой native маршрут, в том числе когда
 дескриптор проекции объявляет поддержку пакетной загрузки.
 Старые записи без proof читаются штатно, final generation/recipient fence
 остаётся обязательным для выдачи.
@@ -4182,14 +4007,6 @@ clientRequestId, typed date/number values и оригинальные operations
 переписываются. Uploads, proof submission и mutation POST остаются вне recovery;
 неизвестный результат записи требует read-back, а не автоматического повтора.
 
-Для полных снимков обычного MCP действует одноразовый процесс чтения.
-Он открывает существующий bridge, сверяет получателя и версию ключа с исходным
-вызовом и завершается перед продолжением операции. Родитель получает ответ на
-чтение либо выбранные адреса, типы полей, данные удаления или ключи строк.
-Тексты изменений и полномочия на запись остаются у исходного вызова.
-Отмена прерывает чтение и дожидается завершения процесса. Ошибка подготовки
-завершает вызов до загрузки данных. Поиск сохраняет отдельный процесс с TTL,
-ассистент использует собственный изолированный процесс.
 
 Подготовка local action явно различает domain evidence и поиск aliases.
 Закрытый reviewed allowlist `MIRROR_INDEPENDENT_LOCAL_ACTIONS` разрешает не
@@ -4666,7 +4483,6 @@ Signed capability `local-accounts-v1` (host 3.7.0+) требует `local-sessio
 ИИ-клиентов одного пользователя ОС. Он хранится в
 `<device-config>/personal-skills/skill-accounts/<sha256(origin, skillId)>.json`.
 OAuth, pairing и runtime admission продолжают использовать профиль каждого
-клиента. Managed assistant сохраняет собственный scoped каталог. Формат
 личного каталога – schemaVersion 1, revision, до 64 accounts и 512
 company/member bindings. Название – 120 Unicode
 code points, комментарий – 2000 с переносами; весь файл – максимум 1 MiB.
@@ -4793,17 +4609,6 @@ CAS, удаляет bindings/defaults и receipts после подтвержд�
 и не создают повторный аккаунт. Аккаунт у внешнего сервиса и его история
 сохраняются.
 
-Внутренний owner-authorized assistant setup использует ту же операцию create,
-lock и atomic write, добавляя optional v1-карту `creations` в корне каталога:
-account UUID → UUID native intent, хеш company/member scope и хеш исходных
-id/name/comment. CLI не принимает это поле. Receipt сохраняется вместе с
-metadata/binding и не входит в account record, поэтому не выдаётся через list
-или provider environment, включая старую shallow-spread проекцию. Fresh native admission обязателен при каждом вызове;
-receipt не является разрешением. После потерянного ответа тот же intent читает
-свой результат даже при старой CAS-ревизии, без повторной записи. Другой UUID,
-payload, scope, чужая запись без receipt или снятая binding дают отказ; owner
-rename не отменяется. Повреждённый receipt закрывает весь каталог по прежнему
-fail-closed правилу, без сброса или adoption. Отдельного журнала/хранилища нет.
 
 `--local-account UUID` удаляется из provider argv до запуска; unknown/unbound
 selector отклоняется, дубликат тоже. Без selector используется default либо
@@ -4854,15 +4659,6 @@ SQLite, dependency bootstrap или запросов провайдера.
 
 ### Аккаунт навыка из Agent Secret
 
-`--agent-secret-account UUID COMMAND` выбирает exact карточку Trelio в
-обычном signed action. `trelio-account-secret.json` подписывает поля и
-разрешённые команды, включая `doctor`. Host повторно разрешает точный
-platform-reviewed релиз, получает checkout через выбранный data plane и
-сверяет компанию, участника, артефакт и команду. Зашифрованные поля
-открываются локально. Полный разрешённый набор значений передаётся одному
-provider process через owner-only файл, который удаляется после вызова.
-Селектор исключает локальный аккаунт, assistant execution и общий
-`secret exec`. Сценарий не создаёт запись в локальном каталоге.
 
 ### Внутренний consumer фонового чтения
 

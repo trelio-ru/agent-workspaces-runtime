@@ -277,8 +277,6 @@ jobs:
         run: node tests/trelio-browser-controller.test.mjs
       - name: Preserve ARM64 open Codex sessions during plugin updates
         run: node tests/trelio-plugin-preservation.test.mjs
-      - name: Verify native ARM64 assistant autostart
-        run: node tests/trelio-assistant-windows-background.test.mjs
 
   git-main-guard:
     if: github.event_name == 'workflow_dispatch'
@@ -387,21 +385,6 @@ jobs:
           node tests/trelio-folder-onboarding.test.mjs
           node tests/trelio-git.test.mjs
           node tests/trelio-skill-accounts.test.mjs
-          node tests/trelio-assistant-inbox.test.mjs
-          node tests/trelio-assistant-scheduler.test.mjs
-          node tests/trelio-assistant-scheduled-transport.test.mjs
-          node tests/trelio-assistant-checkpoint-material.test.mjs
-          node tests/trelio-assistant-codex.test.mjs
-          node tests/trelio-assistant-private.test.mjs
-          node tests/trelio-assistant-transport.test.mjs
-          node tests/trelio-assistant-company-completion.test.mjs
-          node tests/trelio-assistant-source-reader.test.mjs
-          node tests/trelio-assistant-setup.test.mjs
-          node tests/trelio-assistant-local-skills.test.mjs
-          node tests/trelio-assistant-windows-background.test.mjs
-          node tests/trelio-assistant-maintenance.test.mjs
-          node tests/trelio-assistant-hook.test.mjs
-          node tests/trelio-assistant-coordinator.test.mjs
           node tests/trelio-host-runtime-entry.test.mjs
           node tests/trelio-hook-signed-chain.test.mjs
           node tests/trelio-host-runtime-recovery.test.mjs
@@ -444,14 +427,6 @@ jobs:
           node tests/trelio-workspace-files.test.mjs
           node tests/trelio-workspace.test.mjs
 
-      - name: Run selected assistant and shared-boundary tests
-        if: matrix.suite == 'host' && needs.ci-plan.outputs.profile == 'assistant-orchestration'
-        run: node scripts/runtime-ci-plan.mjs assistant-tests
-
-      - name: Run macOS owner company context fixtures
-        if: matrix.suite == 'owner-company-context'
-        run: node scripts/runtime-ci-plan.mjs run-suite --name owner-company-context
-
       - name: Build deterministic runtime packages
         if: matrix.suite == 'host'
         shell: bash
@@ -459,80 +434,6 @@ jobs:
           node scripts/build-host-runtime-package.mjs --runtime-version 0.0.0 --output "$RUNNER_TEMP/runtime-a.skillpkg"
           node scripts/build-host-runtime-package.mjs --runtime-version 0.0.0 --output "$RUNNER_TEMP/runtime-b.skillpkg"
           cmp "$RUNNER_TEMP/runtime-a.skillpkg" "$RUNNER_TEMP/runtime-b.skillpkg"
-
-  # The long assistant suite owns its checkout, native worker and private
-  # fixtures. Running it in parallel saves the other Windows job's wait and
-  # lets a retry preserve the successful job on the original CI plan.
-  windows-assistant:
-    if: github.event_name == 'workflow_dispatch'
-    name: Windows assistant runtime
-    needs: [ci-plan, windows-private-build]
-    runs-on: windows-latest
-
-    steps:
-      - name: Check out runtime repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ needs.windows-private-build.outputs.artifact }}
-          path: host-runtime/scripts/native-private-process/bin
-
-      - name: Check out plugin contract
-        uses: actions/checkout@v4
-        with:
-          repository: trelio-ru/agent-workspaces
-          path: _contracts/agent-workspaces
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22.23.2
-
-      # The ordinary-chat schema budget uses the exact root tokenizer, just as
-      # Linux/macOS do. Install the committed lock rather than skipping this
-      # assertion or relying on unrelated browser fixture dependencies.
-      - name: Install exact Windows test dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Run Windows assistant transport and accepted inspection regressions
-        run: node tests/trelio-assistant-transport.test.mjs
-
-      - name: Run Windows composed owner company context regressions
-        run: node scripts/runtime-ci-plan.mjs run-suite --name owner-company-context
-
-      - name: Run Windows assistant runtime and private storage regressions
-        run: |
-          node tests/trelio-assistant-windows-background.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-inbox.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-scheduler.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-scheduled-transport.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-checkpoint-material.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-codex.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-private.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-source-reader.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-setup.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-local-skills.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-maintenance.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-hook.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-coordinator.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-assistant-company-completion.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows-acl:
     if: github.event_name == 'workflow_dispatch'
@@ -642,14 +543,6 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/run-windows-account-fixture.ps1
 
-      - name: Run selected assistant Workspace and proof boundaries
-        if: needs.ci-plan.outputs.profile == 'assistant-orchestration'
-        run: |
-          node tests/trelio-local-context.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node tests/trelio-runtime-policy.test.mjs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Run Windows ACL regressions
         if: needs.ci-plan.outputs.profile == 'full'
         run: >-
@@ -752,16 +645,9 @@ jobs:
 
       # Pin/read/discover uses real Windows config and bounded transport too;
       # the separate native CLI fixture covers actual source registration.
-      - name: Run Windows assistant immutable-source discovery regressions
-        if: needs.ci-plan.outputs.profile == 'full'
-        run: >-
-          node --test
-          --test-name-pattern="assistant plugin updater|assistant public marketplace|assistant publication preflight"
-          tests/trelio-workspace.test.mjs
-
       - name: Run Windows persisted hook settings diagnostics
         if: needs.ci-plan.outputs.profile == 'full'
-        run: node --test --test-name-pattern="persisted hook|assistant marketplace" tests/trelio-codex-routing.test.mjs
+        run: node --test --test-name-pattern="persisted hook" tests/trelio-codex-routing.test.mjs
 
       - name: Run native Windows private process regressions
         run: node tests/trelio-windows-native-private.test.mjs

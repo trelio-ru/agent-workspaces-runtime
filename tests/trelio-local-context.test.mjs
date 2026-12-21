@@ -2929,15 +2929,6 @@ test("local action protects nested task content and converts Markdown before upl
       privateJwk: device.privateBundle.encryptionPrivateJwk,
     },
   };
-  const delegated={operation:'create_workspace',arguments:{unfiled:true,title:'DELEGATED_LOCAL_TITLE',description:'DELEGATED_LOCAL_DESCRIPTION'},clientRequestId:'delegated-local-test'};
-  const native=await protectLocalActionArguments({nativeTool:'execute_assistant_operation',arguments:delegated,companyEncryption});
-  const reviewed=await protectLocalActionArguments({nativeTool:'request_assistant_action',companyEncryption,
-    arguments:{operation:'execute_assistant_operation',fields:{operation:delegated.operation,arguments:delegated.arguments},
-      reason:'DELEGATED_LOCAL_REASON',clientRequestId:delegated.clientRequestId}});
-  assert.deepEqual(native.value.arguments,reviewed.value.fields.arguments,'owner planning and execution protect the identical native content identity');
-  assert.equal(native.value.arguments.clientRequestId,undefined);
-  assert.equal(JSON.stringify(native.value).includes('DELEGATED_LOCAL_'),false);
-  assert.equal(JSON.stringify(reviewed.value).includes('DELEGATED_LOCAL_'),false);
   const protectedRequest = await protectLocalActionArguments({
     nativeTool: "create_task",
     arguments: {
@@ -6322,42 +6313,6 @@ test("public screenshot staging preserves bytes and forwards only inspected plai
     await assert.rejects(() => buildLocalTaskAttachmentStreamRequest({ ...request, rawArguments: { ...request.rawArguments, publicContentSafetyConfirmed: false } }), /inspected/u);
     await assert.rejects(() => buildLocalTaskAttachmentStreamRequest({ ...request, rawArguments: { ...request.rawArguments, contentType: "image/svg+xml" } }), /JPEG/u);
   } finally { await fs.rm(staging.temporaryDirectory, { recursive: true, force: true }); await fs.rm(root, { recursive: true, force: true }); }
-});
-
-test('Remote MCP owner planning and final admission protect the same complete argument object',async()=>{
-  const device=await createAgentEncryptionDevice();
-  const companyEncryption={runtime:{company:{id:'11111111-1111-4111-8111-111111111111',slug:'acme'},
-    scope:{id:'22222222-2222-4222-8222-222222222222',epoch:1,publicEncryptionJwk:device.publicEncryptionJwk},
-    device:{id:'33333333-3333-4333-8333-333333333333'}},device,
-    scopePrivateEncryptionKey:{privateKey:device.privateKeys.encryptionPrivateKey,privateJwk:device.privateBundle.encryptionPrivateJwk}};
-  const fields={companyId:companyEncryption.runtime.company.id,skillId:'synthetic-remote',releaseId:'44444444-4444-4444-8444-444444444444',
-    toolName:'update_record',arguments:{unclassifiedProviderKey:'SYNTHETIC_REMOTE_PRIVATE',nested:[{url:'https://private.example/value',value:'arbitrary company prose'}]}};
-  const clientRequestId='55555555-5555-4555-8555-555555555555';
-  const plan=await protectLocalActionArguments({nativeTool:'request_assistant_action',companyEncryption,
-    arguments:{operation:'call_remote_agent_skill_tool',fields,reason:'SYNTHETIC_REMOTE_REASON',clientRequestId}});
-  const final=await protectLocalActionArguments({nativeTool:'call_remote_agent_skill_tool',companyEncryption,
-    arguments:{...fields,clientRequestId}});
-  assert.deepEqual(plan.value.fields.arguments,final.value.arguments,'the original owner decision seals one native immutable argument marker');
-  assert.ok(!JSON.stringify(plan.value).includes('SYNTHETIC_REMOTE_PRIVATE'));
-  assert.ok(!JSON.stringify(final.value).includes('private.example'));
-  assert.deepEqual(Object.values(final.expectedPayloadValues).map(value=>value.remote_arguments_json),[fields.arguments]);
-});
-
-test('external signup owner preview and native admission share exact protected origin, purpose and plan',async()=>{
-  const device=await createAgentEncryptionDevice();
-  const companyEncryption={runtime:{company:{id:'11111111-1111-4111-8111-111111111111',slug:'acme'},
-    scope:{id:'22222222-2222-4222-8222-222222222222',epoch:1,publicEncryptionJwk:device.publicEncryptionJwk},
-    device:{id:'33333333-3333-4333-8333-333333333333'}},device,
-    scopePrivateEncryptionKey:{privateKey:device.privateKeys.encryptionPrivateKey,privateJwk:device.privateBundle.encryptionPrivateJwk}};
-  const fields={siteOrigin:'https://private-signup.example.test',purpose:'PRIVATE_SIGNUP_PURPOSE',intendedHolder:'company',signupPlan:'PRIVATE_SIGNUP_PLAN'},clientRequestId='55555555-5555-4555-8555-555555555555';
-  const plan=await protectLocalActionArguments({nativeTool:'request_assistant_action',companyEncryption,
-    arguments:{operation:'create_external_account',fields,reason:'PRIVATE_SIGNUP_REASON',clientRequestId}});
-  const admitted=await protectLocalActionArguments({nativeTool:'continue_assistant_workspace_action',companyEncryption,
-    arguments:{schemaVersion:1,operation:'external_account_admit',parameters:{...fields,clientRequestId,ownerDecisionId:'66666666-6666-4666-8666-666666666666',expectedTaskUpdatedAt:'2026-10-23T00:00:00.000Z'}}});
-  for(const key of ['siteOrigin','purpose','signupPlan'])assert.deepEqual(plan.value.fields[key],admitted.value.parameters[key]);
-  assert.equal(admitted.value.parameters.intendedHolder,'company');
-  for(const value of [plan.value,admitted.value])assert.doesNotMatch(JSON.stringify(value),/private-signup|PRIVATE_SIGNUP/);
-  assert.deepEqual(Object.values(admitted.expectedPayloadValues).map(row=>Object.keys(row).sort()),[['external_origin','external_purpose','external_signup_plan']]);
 });
 
 test("local file formulations share bounded normalization and skip negative Unicode regex scans", () => {

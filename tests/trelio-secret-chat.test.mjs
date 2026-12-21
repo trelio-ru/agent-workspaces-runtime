@@ -56,7 +56,7 @@ const encryptionFixture = async () => {
   };
 };
 
-test("protected human input reuses company Secret codecs without chat flags or assistant-content markers", async () => {
+test("protected human input reuses company Secret codecs without chat flags or private content markers", async () => {
   const input = { runId, clientRequestId: "synthetic-protected-input", expectedCurrentVersion: 0,
     newSecret: createInput().newSecret };
   const values = { username: "synthetic-input-user", password: "synthetic-input-password", optional: null };

@@ -7,12 +7,11 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { promisify } from "node:util";
 import { runStdioHost } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { runAssistantSetupMcp, runAssistantBackground } from "../host-runtime/scripts/trelio-assistant-entry.mjs";
 import { retainLoadedCodexPluginInstallation, restoreRetainedCodexPluginInstallations, startLoadedCodexPluginPreservation,
-  readCodexPluginUpdateInventory, restoreAssistantCodexPluginVersion, prepareAssistantCodexPluginRollbackHost, resolveInstalledCodexPluginBridge,
-  validateCodexHookComponentRequirement, verifyAssistantHookComponentIntegrity,
+  readCodexPluginUpdateInventory, resolveInstalledCodexPluginBridge,
+  validateCodexHookComponentRequirement, verifyCodexHookComponentIntegrity,
   inspectHumanCodexHookComponent, inspectBundledPlugin, startHumanCodexPluginPreservation,
-  migrateHumanCodexHookComponent, readAssistantPluginPublishedRef } from "../host-runtime/scripts/trelio-workspace.mjs";
+  migrateHumanCodexHookComponent, readCodexPluginPublishedRef } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { createHash } from "node:crypto";
 import { buildTrelioInstallationDiagnostic } from "../host-runtime/scripts/trelio-installation-diagnostic.mjs";
 
@@ -239,17 +238,17 @@ test("all other clients and legacy combined hooks stay outside Codex dependency 
 
 test("human hooks use the same exact immutable publication reader with the human official repository", async () => {
   const observed = [];
-  assert.equal(await readAssistantPluginPublishedRef({ profile: "humanHooks", version: "0.1.0",
+  assert.equal(await readCodexPluginPublishedRef({ profile: "humanHooks", version: "0.1.0",
     readGit: async args => { observed.push(args); return { stdout: `${"a".repeat(40)}\trefs/tags/hooks-v0.1.0\n`, stderr: "" }; } }), true);
   assert.deepEqual(observed[0].slice(-2), ["https://github.com/trelio-ru/agent-workspaces.git", "refs/tags/hooks-v0.1.0"]);
 });
 
-test("human hook inventory shares the strict verifier without assistant identity or legacy .git exceptions", async t=>{
+test("human hook inventory shares the strict verifier without another identity or legacy .git exceptions", async t=>{
   const f=await humanHookFixture(t);
-  const verify=()=>verifyAssistantHookComponentIntegrity(f.component,{profile:"humanHooks",version:"0.1.0",integritySha256:f.requirement.integritySha256});
+  const verify=()=>verifyCodexHookComponentIntegrity(f.component,{profile:"humanHooks",version:"0.1.0",integritySha256:f.requirement.integritySha256});
   assert.equal(await verify(),f.requirement.integritySha256);
   assert.deepEqual(validateCodexHookComponentRequirement(f.requirement,"humanHooks"),f.requirement);
-  assert.throws(()=>validateCodexHookComponentRequirement(f.requirement,"assistantHooks"));
+  assert.throws(()=>validateCodexHookComponentRequirement(f.requirement,"unrelatedHooks"));
   await fs.mkdir(path.join(f.component,".git"));
   await assert.rejects(verify(),/Unexpected hook checkout/);
   await fs.rm(path.join(f.component,".git"),{recursive:true});
@@ -327,8 +326,8 @@ const waitUntil = async (predicate) => {
 };
 const fixture = async (profile = "human") => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-plugin-preservation-"));
-  const assistant=profile==="assistant",name=assistant?"trelio-digital-assistant":"trelio-agent-workspaces";
-  const version=assistant?"0.1.3":"3.2.3",marketplace=assistant?"trelio-digital-assistants":"trelio-plugins";
+  const name = "trelio-agent-workspaces";
+  const version="3.2.3",marketplace="trelio-plugins";
   const plugin = path.join(root, "codex", "plugins", "cache", marketplace, name, version);
   for (const directory of [".codex-plugin", "hooks", "scripts", "skills/example"]) {
     await fs.mkdir(path.join(plugin, directory), { recursive: true });
@@ -338,225 +337,12 @@ const fixture = async (profile = "human") => {
   await fs.writeFile(path.join(plugin, "skills/example/SKILL.md"), "exact old instructions\n");
   await fs.writeFile(path.join(plugin, "scripts/hook.mjs"), 'process.stdout.write("exact-old-hook");\n', { mode: 0o755 });
   return { root, plugin, retentionDirectory: path.join(root, "private", "retention"), environment: {
-    // Actual dedicated distribution 0.1.3 embeds the unchanged common loader
-    // component 3.2.3. Its environment must not pretend these versions coincide.
     CODEX_HOME: path.join(root, "codex"), TRELIO_PLUGIN_ROOT: plugin, TRELIO_PLUGIN_VERSION: "3.2.3",
     TRELIO_HOST_RUNTIME_VERSION: "3.18.0",
   } };
 };
 
-for (const lostResult of [false, true]) {
-  test(`assistant caller preservation does not reinstall a dormant newer archive (lost result: ${lostResult})`, async t => {
-    const f = await fixture("assistant");
-    t.after(() => fs.rm(f.root, {recursive: true, force: true}));
-    await fs.writeFile(path.join(f.plugin, "scripts/trelio-host-runtime-loader.mjs"), "synthetic loader, never executed\n");
-    const newer = path.join(path.dirname(f.plugin), "0.1.4");
-    await fs.cp(f.plugin, newer, {recursive: true});
-    await fs.writeFile(path.join(newer, ".codex-plugin/plugin.json"), JSON.stringify({name: "trelio-digital-assistant", version: "0.1.4"}));
-    const candidate = await retainLoadedCodexPluginInstallation({profile: "assistant", retentionDirectory: f.retentionDirectory,
-      loadedPluginDirectory: newer, loadedPluginVersion: "0.1.4"});
-    const candidateReceipt = await fs.readFile(path.join(candidate.entryDirectory, "metadata.json"));
-    const original = await retainLoadedCodexPluginInstallation({profile: "assistant", retentionDirectory: f.retentionDirectory,
-      loadedPluginDirectory: f.plugin, loadedPluginVersion: "0.1.3"});
-    await fs.rm(newer, {recursive: true});
-    // An inactive verified candidate is not a live caller. Merely starting an
-    // old MCP must not publish that newer archive back into native discovery.
-    const errors = [], watcher = startLoadedCodexPluginPreservation({environment: f.environment,
-      retentionDirectory: f.retentionDirectory, onError: error => errors.push(error)});
-    try { await watcher.ready; await assert.rejects(fs.lstat(newer), {code: "ENOENT"}); }
-    finally { await watcher.close(); }
-    assert.deepEqual(errors, []);
-
-    let adds = 0;
-    const options = {profile: "assistant", environment: f.environment, verifyMarketplace: false,
-      loadedPluginDirectory: f.plugin, loadedPluginVersion: "0.1.3", retentionDirectory: f.retentionDirectory,
-      execFileCommand: async (_command, args) => {
-        assert.deepEqual(args, ["plugin", "add", "trelio-digital-assistant@trelio-digital-assistants", "--json"]);
-        adds++;
-        // Native add may prune even its caller's old path. A failed/lost
-        // result must preserve that caller without reviving unrelated copies.
-        await fs.rm(f.plugin, {recursive: true});
-        if (lostResult) throw Object.assign(new Error("synthetic lost result"), {code: "ETIMEDOUT"});
-        await fs.cp(original.pluginDirectory, f.plugin, {recursive: true});
-        return {stdout: JSON.stringify({pluginId: "trelio-digital-assistant@trelio-digital-assistants",
-          marketplaceName: "trelio-digital-assistants", installedPath: f.plugin, version: "0.1.3"})};
-      }};
-    if (lostResult) await assert.rejects(resolveInstalledCodexPluginBridge(options), {code: "ETIMEDOUT"});
-    else assert.equal((await resolveInstalledCodexPluginBridge(options)).version, "0.1.3");
-    assert.equal(adds, 1, "preservation never replays native add");
-    await assert.rejects(fs.lstat(newer), {code: "ENOENT"});
-    assert.deepEqual(await fs.readFile(path.join(f.plugin, ".codex-plugin/plugin.json")),
-      await fs.readFile(path.join(original.pluginDirectory, ".codex-plugin/plugin.json")));
-    assert.deepEqual(await fs.readFile(path.join(candidate.entryDirectory, "metadata.json")), candidateReceipt,
-      "the unused private archive/receipt remains available and immutable");
-    assert.equal(await fs.readFile(path.join(candidate.pluginDirectory, ".codex-plugin/plugin.json"), "utf8"),
-      JSON.stringify({name: "trelio-digital-assistant", version: "0.1.4"}));
-  });
-}
-
-// A source switch can remove the entire watched marketplace, not only the
-// old version. Keep the SAME live observer across a positively absent parent;
-// it must neither recreate that parent nor stop forever on its transient gap.
-test("assistant live preservation survives native marketplace removal and restores only its caller after return", async t => {
-  const f=await fixture("assistant"),errors=[];
-  t.after(()=>fs.rm(f.root,{recursive:true,force:true}));
-  const preservation=startLoadedCodexPluginPreservation({environment:f.environment,
-    retentionDirectory:f.retentionDirectory,checkIntervalMs:20,onError:error=>errors.push(error)});
-  try {
-    const entry=await preservation.ready;
-    const market=path.dirname(path.dirname(f.plugin)),displaced=path.join(f.root,"displaced-marketplace");
-    const lstat=fs.lstat;let missingParentObservations=0;
-    fs.lstat=async(...args)=>{try{return await lstat(...args);}
-      catch(error){if(args[0]===market&&error.code==='ENOENT')missingParentObservations++;throw error;}};
-    try {
-      await fs.rename(market,displaced);
-      // Witness genuine filesystem absence rather than infer that a slow
-      // runner finished a check from elapsed time. No injected error or retry.
-      await waitUntil(()=>missingParentObservations>=2||errors.length>0);
-      await assert.rejects(lstat(market),{code:"ENOENT"});
-      assert.deepEqual(errors,[]);
-    } finally {fs.lstat=lstat;}
-    await fs.rm(path.join(displaced,path.basename(path.dirname(f.plugin)),entry.version),{recursive:true});
-    await fs.rename(displaced,market);
-    await waitUntil(()=>fs.readFile(path.join(f.plugin,"scripts/hook.mjs"),"utf8").then(v=>v.includes("exact-old-hook"),()=>false));
-    assert.deepEqual(errors,[]);
-    assert.deepEqual(await fs.readFile(path.join(f.plugin,".codex-plugin/plugin.json")),
-      await fs.readFile(path.join(entry.pluginDirectory,".codex-plugin/plugin.json")));
-  } finally {await preservation.close();}
-});
-
-// Reproduce the independent rollback deadlock AFTER an old observer has
-// already stopped: the updater has the original full receipt, but its own
-// loader root was pruned. Native inventory remains the installed NEW version.
-// Repair is limited to the positively missing SAME previous caller, never a
-// changed existing tree, a missing failed candidate, another HOME or receipt.
-test("assistant rollback prepares a pruned previous caller from its exact protected receipt",async t=>{
-  const f=await fixture("assistant");t.after(()=>fs.rm(f.root,{recursive:true,force:true}));
-  await fs.rm(path.join(f.plugin,"hooks"),{recursive:true});
-  await fs.writeFile(path.join(f.plugin,"package-integrity.json"),JSON.stringify({schemaVersion:1,
-    plugin:"trelio-digital-assistant",hookComponent:{pluginId:"trelio-digital-assistant-hooks@trelio-digital-assistants",
-      version:"0.1.1",integritySha256:"a".repeat(64)}}));
-  const saved=await retainLoadedCodexPluginInstallation({profile:"assistant",loadedPluginDirectory:f.plugin,
-    loadedPluginVersion:"0.1.3",retentionDirectory:f.retentionDirectory});
-  const receiptBytes=await fs.readFile(path.join(saved.entryDirectory,"metadata.json"));
-  const newer=path.join(path.dirname(f.plugin),"0.1.4");await fs.cp(f.plugin,newer,{recursive:true});
-  await fs.writeFile(path.join(newer,".codex-plugin/plugin.json"),JSON.stringify({name:"trelio-digital-assistant",version:"0.1.4"}));
-  const market=path.join(f.root,"market");await fs.mkdir(path.join(market,".agents/plugins"),{recursive:true});
-  await fs.writeFile(path.join(market,".agents/plugins/marketplace.json"),JSON.stringify({name:"trelio-digital-assistants",
-    plugins:[{name:"trelio-digital-assistant",source:{source:"url",url:"https://github.com/trelio-ru/digital-assistants.git",ref:"plugin-v0.1.4"}}]}));
-  const execFileCommand=async(_command,args)=>{
-    let value;
-    if(args[1]==="marketplace"&&args[2]==="list")value={marketplaces:[{name:"trelio-digital-assistants",root:market,
-      marketplaceSource:{sourceType:"git",source:"https://github.com/trelio-ru/digital-assistants.git"}}]};
-    else {assert.equal(args[1],"list","rollback preparation cannot mutate native installation");
-      value={installed:[{pluginId:"trelio-digital-assistant@trelio-digital-assistants",version:"0.1.4",installed:true,enabled:true}]};}
-    return {stdout:JSON.stringify(value),stderr:""};
-  };
-  const options={version:"0.1.3",treeSha256:saved.treeSha256,loadedPluginDirectory:f.plugin,loadedPluginVersion:"0.1.3",
-    retentionDirectory:f.retentionDirectory,environment:f.environment,execFileCommand};
-  await fs.rm(f.plugin,{recursive:true});
-  await assert.rejects(prepareAssistantCodexPluginRollbackHost({...options,treeSha256:"f".repeat(64)}));
-  await assert.rejects(fs.lstat(f.plugin),{code:"ENOENT"});
-  await assert.rejects(prepareAssistantCodexPluginRollbackHost({...options,environment:{...f.environment,CODEX_HOME:path.join(f.root,"foreign")}}));
-  await assert.rejects(fs.lstat(f.plugin),{code:"ENOENT"});
-  // The missing NEW caller may not borrow the previous version's receipt.
-  await assert.rejects(prepareAssistantCodexPluginRollbackHost({...options,
-    loadedPluginDirectory:path.join(path.dirname(f.plugin),"0.1.5"),loadedPluginVersion:"0.1.5"}));
-  await assert.rejects(fs.lstat(f.plugin),{code:"ENOENT"});
-  // A damaged retained snapshot cannot be repaired or used as loader bytes.
-  const retainedFile=path.join(saved.pluginDirectory,"scripts/hook.mjs"),retainedBytes=await fs.readFile(retainedFile);
-  await fs.writeFile(retainedFile,"corrupted snapshot; never executed");
-  await assert.rejects(prepareAssistantCodexPluginRollbackHost(options));
-  await assert.rejects(fs.lstat(f.plugin),{code:"ENOENT"});
-  await fs.writeFile(retainedFile,retainedBytes);
-  assert.equal(await prepareAssistantCodexPluginRollbackHost(options),null);
-  assert.deepEqual(await fs.readFile(path.join(saved.entryDirectory,"metadata.json")),receiptBytes);
-  assert.equal((await readCodexPluginUpdateInventory({profile:"assistant",environment:f.environment,execFileCommand})).version,"0.1.4");
-  await fs.writeFile(path.join(f.plugin,"scripts/hook.mjs"),"changed caller bytes; never executed");
-  await assert.rejects(prepareAssistantCodexPluginRollbackHost(options));
-  assert.equal(await fs.readFile(path.join(f.plugin,"scripts/hook.mjs"),"utf8"),"changed caller bytes; never executed");
-});
-
-test("hook-free main rollback reconciles a real native re-clone against its original receipt without rewriting Git or trust", async t => {
-  const f = await fixture("assistant");
-  t.after(() => fs.rm(f.root, {recursive: true, force: true}));
-  await fs.rm(path.join(f.plugin, "hooks"), {recursive: true});
-  await fs.writeFile(path.join(f.plugin, "package-integrity.json"), JSON.stringify({schemaVersion: 1,
-    plugin: "trelio-digital-assistant", hookComponent: {pluginId: "trelio-digital-assistant-hooks@trelio-digital-assistants",
-      version: "0.1.1", integritySha256: "a".repeat(64)}}));
-  const source = path.join(f.root, "source"), hooks = path.join(f.root, "empty-hooks");
-  const config = path.join(f.root, "empty-git-config");
-  await fs.mkdir(hooks); await fs.writeFile(config, ""); await fs.rename(f.plugin, source);
-  const git = (cwd, ...args) => execute("git", ["-c", `core.hooksPath=${hooks}`, ...args], {
-    cwd, env: {...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: config},
-  });
-  const commit = cwd => git(cwd, "-c", "user.name=Synthetic", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
-  await git(source, "init"); await git(source, "branch", "-M", "main"); await git(source, "add", "."); await commit(source);
-  const detached = (await git(source, "rev-parse", "HEAD")).stdout.trim();
-  await git(source, "repack", "-ad", "-n");
-  await git(f.root, "clone", "--no-hardlinks", source, f.plugin); await git(f.plugin, "checkout", "--detach", detached);
-  const entry = await retainLoadedCodexPluginInstallation({profile: "assistant", retentionDirectory: f.retentionDirectory,
-    loadedPluginDirectory: f.plugin, loadedPluginVersion: "0.1.3"});
-  const receiptBytes = await fs.readFile(path.join(entry.entryDirectory, "metadata.json"));
-  // The official repository advanced after the first install. Reinstalling
-  // the SAME immutable old commit now clones newer inactive main/tag history.
-  // Only the disposable fixture is pruned; no live/native cache is touched.
-  await fs.writeFile(path.join(source, "newer-source-only"), "not part of the old distribution\n");
-  await git(source, "add", "."); await commit(source); await git(source, "tag", "future-version"); await git(source, "repack", "-ad", "-n");
-  await fs.rm(f.plugin, {recursive: true});
-  await git(f.root, "clone", "--no-hardlinks", source, f.plugin); await git(f.plugin, "checkout", "--detach", detached);
-  const currentRefs = await fs.readFile(path.join(f.plugin, ".git/packed-refs"));
-  const market = path.join(f.root, "market"); await fs.mkdir(path.join(market, ".agents/plugins"), {recursive: true});
-  await fs.writeFile(path.join(market, ".agents/plugins/marketplace.json"), JSON.stringify({name: "trelio-digital-assistants",
-    plugins: [{name: "trelio-digital-assistant", source: {source: "url", url: "https://github.com/trelio-ru/digital-assistants.git", ref: "plugin-v0.1.3"}}]}));
-  const mutations = []; let present = true, sourceRef = "main";
-  const execFileCommand = async (_command, args) => {
-    let result;
-    if (args[1] === "marketplace" && args[2] === "list") result = {marketplaces: present ? [{name: "trelio-digital-assistants", root: market,
-      marketplaceSource: {sourceType: "git", source: "https://github.com/trelio-ru/digital-assistants.git"}}] : []};
-    else if (args[1] === "list") result = {installed: [{pluginId: "trelio-digital-assistant@trelio-digital-assistants", version: "0.1.3", installed: true, enabled: true}]};
-    else {
-      mutations.push(args);
-      assert.equal(args[1], "marketplace", "a positive rollback read-back NEVER repeats plugin add");
-      if (args[2] === "remove") {present = false; result = {};}
-      else {assert.deepEqual(args, ["plugin", "marketplace", "add", "https://github.com/trelio-ru/digital-assistants.git", "--ref", "v0.1.3", "--json"]); present = true; sourceRef = "v0.1.3"; result = {};}
-    }
-    return {stdout: JSON.stringify(result)};
-  };
-  const options = {profile: "assistant", execFileCommand, environment: f.environment, retentionDirectory: f.retentionDirectory};
-  const receipt = {version: "0.1.3", treeSha256: entry.treeSha256};
-  const raw = await readCodexPluginUpdateInventory(options);
-  assert.notEqual(raw.treeSha256, receipt.treeSha256, "the real clone must have different physical Git bytes");
-  const observed = await readCodexPluginUpdateInventory({...options, receipt});
-  assert.equal(observed.treeSha256, receipt.treeSha256);
-  assert.equal(observed.observedTreeSha256, raw.treeSha256);
-  assert.equal(await restoreRetainedCodexPluginInstallations({profile: "assistant", retentionDirectory: f.retentionDirectory}), 1);
-  const restored = await restoreAssistantCodexPluginVersion({...options, ...receipt,
-    loadedPluginDirectory: f.plugin, loadedPluginVersion: "0.1.3", readSource: async()=>({configured:present,ref:sourceRef})});
-  assert.equal(restored.treeSha256, receipt.treeSha256);
-  assert.equal(mutations.length, 2, "only the exact immutable source is pinned, once");
-  assert.deepEqual(await fs.readFile(path.join(f.plugin, ".git/packed-refs")), currentRefs);
-  assert.deepEqual(await fs.readFile(path.join(entry.entryDirectory, "metadata.json")), receiptBytes);
-
-  for (const name of [".git/config", ".git/HEAD", ".git/refs/heads/foreign", ".git/hooks/post-checkout", "skills/example/SKILL.md"]) {
-    const file = path.join(f.plugin, name); let original = null;
-    try { original = await fs.readFile(file); } catch (error) { if (error.code !== "ENOENT") throw error; }
-    await fs.mkdir(path.dirname(file), {recursive: true}); await fs.writeFile(file, "changed authority or executable bytes\n");
-    await assert.rejects(readCodexPluginUpdateInventory({...options, receipt}), undefined, name);
-    assert.equal(await fs.readFile(file, "utf8"), "changed authority or executable bytes\n", "refusal never repairs/overwrites changed bytes");
-    if (original === null) await fs.rm(file); else await fs.writeFile(file, original);
-  }
-  await assert.rejects(readCodexPluginUpdateInventory({...options, receipt: {...receipt, treeSha256: "f".repeat(64)}}), /unavailable/);
-  const packDirectory=path.join(f.plugin,'.git/objects/pack');
-  const pack=path.join(packDirectory,(await fs.readdir(packDirectory)).find(name=>name.endsWith('.pack')));
-  const originalPack=await fs.readFile(pack),mode=(await fs.stat(pack)).mode&0o777;
-  await fs.chmod(pack,0o600);const corrupt=Buffer.from(originalPack);corrupt[20]^=0xff;await fs.writeFile(pack,corrupt);
-  await assert.rejects(readCodexPluginUpdateInventory({...options,receipt}),/could not be verified/);
-  await fs.writeFile(pack,originalPack);await fs.chmod(pack,mode);
-  assert.equal(mutations.length, 2, "negative receipt checks are read-only");
-});
-
-for (const profile of ["human", "assistant"]) {
+for (const profile of ["human"]) {
   test(`${profile} live preservation restores an in-place empty native version root`, async () => {
     const f = await fixture(profile);
     const errors = [];
@@ -729,79 +515,6 @@ for (const profile of ["human", "assistant"]) {
   });
 }
 
-test("dedicated assistant MCP preserves only its exact loaded shell and stops after EOF",async()=>{
-  const f=await fixture("assistant"),input=new PassThrough(),output=new PassThrough();
-  let data="",preservation,starts=0;
-  output.on("data",chunk=>{data+=chunk;});
-  const host=runAssistantSetupMcp({input,output,environment:f.environment,createMcp:async()=>assert.fail("initialize never needs a device credential"),
-    preservePlugin:options=>{
-      starts++;assert.ok(data.includes('"id":1'),"snapshot cannot delay initialize");
-      preservation=startLoadedCodexPluginPreservation({...options,retentionDirectory:f.retentionDirectory,checkIntervalMs:20,
-        onError:error=>assert.fail(error)});
-      return preservation;
-    }});
-  try{
-    input.write('{"jsonrpc":"2.0","id":1,"method":"initialize"}\n');
-    await waitUntil(()=>preservation!==undefined);const entry=await preservation.ready;
-    assert.equal(entry.profile,"assistant");
-    assert.equal(entry.version,"0.1.3");
-    const before=await fs.readFile(path.join(f.plugin,"hooks/hooks.json"));
-    await fs.rm(path.dirname(f.plugin),{recursive:true});
-    const newer=path.join(path.dirname(f.plugin),"0.1.4");await fs.mkdir(newer,{recursive:true});
-    await fs.writeFile(path.join(newer,"sentinel"),"independent new installation");
-    await waitUntil(()=>fs.readFile(path.join(f.plugin,"scripts/hook.mjs"),"utf8").then(v=>v.includes("exact-old-hook"),()=>false));
-    assert.deepEqual(await fs.readFile(path.join(f.plugin,"hooks/hooks.json")),before);
-    assert.equal((await execute(process.execPath,[path.join(f.plugin,"scripts/hook.mjs")])).stdout,"exact-old-hook");
-    assert.equal(await fs.readFile(path.join(newer,"sentinel"),"utf8"),"independent new installation");
-    input.write('{"jsonrpc":"2.0","id":2,"method":"ping"}\n');await waitUntil(()=>data.includes('"id":2'));
-    assert.equal(starts,1);input.end();await host;
-    await fs.rm(f.plugin,{recursive:true});await new Promise(resolve=>setTimeout(resolve,80));
-    await assert.rejects(fs.stat(f.plugin),{code:"ENOENT"});
-  }finally{input.end();await host;await fs.rm(f.root,{recursive:true,force:true});}
-});
-
-test("assistant supervisor keeps the same shell for later workers independently of any MCP",async()=>{
-  const f=await fixture("assistant"),order=[],identity={origin:"https://assistant.test",assistantId:"synthetic",deviceId:"synthetic"};
-  let preservation;
-  try{
-    const result=await runAssistantBackground({environment:f.environment,
-      readHost:async()=>({identity,activation:null}),verifyRegistration:async()=>{order.push("registration");},
-      startConsoleIcon:async()=>null,
-      preservePlugin:options=>{
-        order.push("preservation");preservation=startLoadedCodexPluginPreservation({...options,retentionDirectory:f.retentionDirectory,
-          checkIntervalMs:20,onError:error=>assert.fail(error)});return preservation;
-      },
-      request:async request=>{
-        if(request.operation==="health"){
-          order.push("worker");assert.ok(await preservation.ready);
-          await fs.rm(f.plugin,{recursive:true});
-          await waitUntil(()=>fs.readFile(path.join(f.plugin,"scripts/hook.mjs"),"utf8").then(v=>v.includes("exact-old-hook"),()=>false));
-          return {};
-        }
-        assert.equal(request.operation,"background_tick");return {state:"quiescing"};
-      }});
-    assert.equal(result.state,"stopped");assert.deepEqual(order,["registration","preservation","worker"]);
-    await fs.rm(f.plugin,{recursive:true});await new Promise(resolve=>setTimeout(resolve,80));
-    await assert.rejects(fs.stat(f.plugin),{code:"ENOENT"},"stopped supervisor does not retain an eternal watcher");
-  }finally{await preservation?.close();await fs.rm(f.root,{recursive:true,force:true});}
-});
-
-test("assistant cache paths cannot adopt a human manifest or foreign CODEX_HOME",async()=>{
-  const f=await fixture("assistant");
-  try{
-    const wrong=startLoadedCodexPluginPreservation({...f,environment:{...f.environment,CODEX_HOME:path.join(f.root,"foreign")}});
-    assert.equal(await wrong.ready,null);await wrong.close();
-    const missing=startLoadedCodexPluginPreservation({...f,environment:{...f.environment,TRELIO_PLUGIN_VERSION:""}});
-    assert.equal(await missing.ready,null);await missing.close();
-    await fs.writeFile(path.join(f.plugin,".codex-plugin/plugin.json"),JSON.stringify({name:"trelio-digital-assistant",version:"0.1.4"}));
-    const mismatch=startLoadedCodexPluginPreservation({...f,onError:()=>{}});
-    await assert.rejects(mismatch.ready,/manifest/);await mismatch.close();
-    await fs.writeFile(path.join(f.plugin,".codex-plugin/plugin.json"),JSON.stringify({name:"trelio-agent-workspaces",version:"0.1.3"}));
-    const errors=[],preservation=startLoadedCodexPluginPreservation({...f,onError:error=>errors.push(error)});
-    await assert.rejects(preservation.ready,/manifest/);await preservation.close();
-    await assert.rejects(fs.stat(f.retentionDirectory),{code:"ENOENT"});
-  }finally{await fs.rm(f.root,{recursive:true,force:true});}
-});
 
 // This regression uses the production MCP composition, not only the retention
 // helper. A signed-runtime refactor must not silently disconnect this lifecycle

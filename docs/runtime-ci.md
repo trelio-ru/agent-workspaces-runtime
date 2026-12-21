@@ -7,17 +7,6 @@ executing candidate modules. The successful ticket binds the current base and
 exact commit. The canonical hook reads that ticket without launching tests or
 using GitHub Actions.
 
-The main gate selects focused tested boundaries, not complete transitive runtime
-coverage. Literal imports/exports, literal dynamic imports and `new URL(...,
-import.meta.url)` connect source files and fixtures to their actual suites.
-Query/hash suffixes do not change the source identity. Test helpers are followed
-transitively. A changed module selects all its direct suites AND the nearest
-tested boundary on each production-consumer branch, even if it has its own unit
-test. At that boundary the proven same-name suite (or explicit reviewed owner)
-stops traversal; every unrelated client of a large Workspace/assistant entrypoint
-is not added. A text-only source assertion is direct coverage, never evidence
-that the asserted file's imports were executed. Full cross-module/native coverage
-remains a release responsibility.
 
 Both pinned revisions contribute edges, so a deleted/renamed helper cannot erase
 its surviving consumers. Changed tests execute once. A removed test needs a
@@ -93,7 +82,6 @@ the expected SHA, including when the candidate is already integrated.
 - `Runtime tests (ubuntu-latest)`
 - `Runtime tests (macos-15-intel)`
 - `Owner company context (macos-15-intel)`
-- `Windows assistant runtime`
 - `Windows runtime and private ACL`
 - `Native visual browser (ubuntu-latest)`
 - Two native browser jobs each on macOS and Windows x64: desktop and extension
@@ -171,7 +159,6 @@ serial stdio host launches actual request workers with the production factories,
 native Keychain/DPAPI store, private sessions and managed HPKE/mirror. Only remote
 server data is synthetic and loopback-owned. The separate Intel macOS job
 runs the full suite in both CI profiles in parallel with the generic macOS
-job. Windows continues running the same suite inside its assistant job.
 The cold case reads 3,000 genuine
 encrypted containers (~150 MiB), then searches and reads an exact task/current
 discussion and a warm second question without a Task/Run. Separate native child
@@ -200,10 +187,7 @@ budgets. An independent twelve-second warm-read delay verifies that planned
 faults do not shorten later queries. The second deliberate timeout remains
 terminal without a third attempt.
 
-Windows x64 runs assistant transport, the composed owner-company test and the
-assistant runtime/private-storage suites on a dedicated runner. A second runner
 covers Workspace, ACL, native private worker and client compatibility. Both
-jobs are required, including for the narrow assistant profile, and consume the
 same verified worker artifact on their own exact checkouts. Each job can be
 rerun independently. Windows keeps the shared Workspace process/finish/
 directory/files boundaries, local context/policy/proof, signed hook chain,
@@ -244,7 +228,6 @@ invokes it at the signed deadline after the real loopback poll observes the
 waiting request. Transport timers, native ACL, cleanup and one-effect checks
 remain real. Load cannot consume an artificially shortened lease.
 
-Windows multi-command assistant groups explicitly stop at each nonzero Node
 exit; a later passing suite cannot hide an earlier failure.
 The pinned public Codex archive GET permits only two bounded transient retries;
 hash/member verification still precedes extraction and the real Windows MCP test.

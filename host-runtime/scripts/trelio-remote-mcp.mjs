@@ -775,14 +775,6 @@ export const resolveRemoteMcpCredentialFile = (identity, options = {}) => {
   const pathModule = (options.platform ?? process.platform) === "win32"
     ? path.win32
     : path.posix;
-  // A trusted managed profile selects only its own namespace. The SAME PAT
-  // writer/OAuth vault is reused; no human credential/session is read/imported.
-  const profile = currentWorkspaceExecutionProfile();
-  if (profile?.kind === "digital_assistant") {
-    if (typeof profile.resolveRemoteMcpCredentialDirectory !== "function") throw new RemoteMcpHostError("REMOTE_MCP_PROFILE_DENIED", "Managed Remote MCP namespace required.");
-    return pathModule.join(profile.resolveRemoteMcpCredentialDirectory(identity, resolveTrelioConfigHome(options)),
-      "remote-mcp", "secrets", "personal-credential.json");
-  }
   return pathModule.join(
     resolveTrelioConfigHome(options),
     "integrations",
@@ -1223,10 +1215,6 @@ export const resolveRemoteMcpDeclaration = async (
   { signal, forceRefresh = false, writeCandidate = null } = {},
 ) => {
   const input = normalizeToolInput(rawInput);
-  const executionProfile = currentWorkspaceExecutionProfile();
-  // Device task passes are short, live authority, never twelve-hour human
-  // admissions. Every declaration read rechecks the same native pass/ACL.
-  if (executionProfile?.kind === "digital_assistant") forceRefresh = true;
   let admissionKey;
   let admissionToken;
   let admissionHit = false;
@@ -1251,11 +1239,7 @@ export const resolveRemoteMcpDeclaration = async (
         signal: operationSignal,
       });
       admissionToken = token;
-      // Managed invocations have an opaque, non-exportable credential handle.
-      // They always resolve live and never derive/read the human 12h cache key.
-      // forceRefresh alone is insufficient: HMAC-ing that handle fails before
-      // declaration resolution and would mix independent admission profiles.
-      admissionKey = executionProfile?.kind === "digital_assistant" ? null : skillAdmissionKey({ origin, token,
+      admissionKey = skillAdmissionKey({ origin, token,
         sessionId: remoteAdmissionSessionId(), kind: "remote_mcp",
         ...input, hostVersion: HOST_RUNTIME_VERSION });
       // A write approval can remain open for minutes. Its final authorization
@@ -1294,14 +1278,6 @@ export const resolveRemoteMcpDeclaration = async (
         },
       );
       let rawResolution = await response.json();
-      if (executionProfile?.kind === "digital_assistant") {
-        if (typeof executionProfile.hydrateSkillRuntimeResolution !== "function") throw new RemoteMcpHostError("REMOTE_MCP_PROFILE_DENIED", "Managed hydration required.");
-        const common = await import("./trelio-workspace.mjs");
-        rawResolution = (await executionProfile.hydrateSkillRuntimeResolution(rawResolution, common, operationSignal)).rawResolution;
-        const config = validateRemoteMcpPublicationConfig(rawResolution.remoteMcp?.config);
-        return validateResolvedRemoteMcp({ ...rawResolution, remoteMcp: { ...rawResolution.remoteMcp,
-          config, configFingerprint: fingerprintRemoteMcpConfig(config) } });
-      }
       // Decide before hydration/normalization: these may remove the wire marker.
       // A decrypted company declaration must never enter the admission cache.
       admissionCacheable = canCacheSkillAdmission(rawResolution);
@@ -1531,9 +1507,6 @@ const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, cre
   try {
     return await operation();
   } catch (error) {
-    // Background/managed execution has its own owner admission and never gets
-    // the ordinary interactive setup continuation.
-    if (currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw error;
     if (error instanceof RemoteMcpOAuthSetupRequiredError) {
       throw remoteOAuthSetupRequired(resolved, await readRemoteOAuthSetupPreference(origin, resolved) === "no_access");
     }
@@ -1927,7 +1900,7 @@ export const buildRemoteMcpRequestHeaders = ({
     "content-length": String(body.byteLength),
   } : {}),
   ...(sessionId ? { "mcp-session-id": sessionId } : {}),
-  ...(["personal_bearer_pat", "oauth2_pkce", "assistant_device"].includes(config.authentication.type)
+  ...(["personal_bearer_pat", "oauth2_pkce",].includes(config.authentication.type)
     ? { authorization: `Bearer ${credential}` }
     : {}),
 });
@@ -2559,9 +2532,6 @@ const selectServerCatalogTools = tools => {
     candidates.set(name, candidates.has(name) ? null : tool);
   }
 
-  // A duplicated name has no unique dispatch target. Skip only that name.
-  // Provider annotations are descriptive; they cannot exempt a background
-  // assistant from the one-use owner decision or make a call replayable.
   const selected = { tools: [], ignoredTools: [], writeTools: [] };
   for (const [name, tool] of candidates) {
     if (tool === null) {
@@ -7499,11 +7469,10 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
     throw new RemoteMcpHostError("REMOTE_MCP_UNKNOWN_LOCAL_TOOL", "Unknown Remote MCP operation.");
   const setupDecision = name === "connect_remote_agent_skill" ? rawArguments?.oauthSetupDecision : undefined;
   const stepUpId = name === "connect_remote_agent_skill" ? rawArguments?.oauthStepUpId : undefined;
-  const managed = currentWorkspaceExecutionProfile()?.kind === "digital_assistant";
-  if (setupDecision !== undefined && (managed || !["no_access", "retry"].includes(setupDecision))) {
+  if (setupDecision !== undefined && (!["no_access", "retry"].includes(setupDecision))) {
     throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Решение о показе окна OAuth доступно только в личном интерактивном подключении.");
   }
-  if (stepUpId !== undefined && (managed || setupDecision !== undefined
+  if (stepUpId !== undefined && (setupDecision !== undefined
     || typeof stepUpId !== "string" || !UUID_PATTERN.test(stepUpId))) {
     throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Для дополнительных прав используйте точное продолжение интерактивного входа.");
   }
@@ -7567,7 +7536,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
           resourceMetadataUrl = remoteMcpOAuthChallenges.get(error)?.resource_metadata;
         }
       }
-      if (!managed && await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
+      if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
         throw remoteOAuthSetupRequired(resolved, true);
       }
       let clientCredential;
@@ -7575,9 +7544,6 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
         const saved = previousSession ?? await useOAuthVault(() => vault.read(origin, resolved));
         clientCredential = saved?.clientCredential;
         if (!clientCredential) {
-          if (managed && currentWorkspaceExecutionProfile()?.interactiveLocal !== true) {
-            throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_CLIENT_CREDENTIAL_REQUIRED", "Сначала настройте конфиденциальный OAuth-клиент в интерактивном чате.");
-          }
           clientCredential = await collectConfidentialOAuthCredential(origin, resolved, signal);
         }
       }
@@ -7620,9 +7586,6 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
   }
   if (name === "doctor_remote_agent_skill") {
     if (rawArguments.contextRequest !== undefined) {
-      if (managed && currentWorkspaceExecutionProfile()?.interactiveLocal !== true) {
-        throw new RemoteMcpHostError("REMOTE_MCP_CONTEXT_NOT_ALLOWED", "Этот маршрут чтения MCP-контекста доступен в интерактивном чате.");
-      }
       if (rawArguments.schemaToolName !== undefined) {
         throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Выберите чтение MCP-контекста или схемы инструмента.");
       }
@@ -7655,16 +7618,6 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
         toolName,
         toolArguments,
         { signal, loadCredential, httpRequest,
-          // Explicit owner chat retains the ordinary exact-argument browser
-          // confirmation. Background task profiles still require their separate
-          // sealed native owner decision; presentation alone grants neither.
-          ...(currentWorkspaceExecutionProfile()?.kind === "digital_assistant"
-            && currentWorkspaceExecutionProfile()?.interactiveLocal !== true ? {
-            confirmWrite: async () => { if (typeof currentWorkspaceExecutionProfile()?.authorizeRemoteMcpWrite !== "function")
-              throw new RemoteMcpHostError("REMOTE_MCP_OWNER_DECISION_REQUIRED", "Exact owner decision required."); },
-            beforeWrite: (fresh, selectedName, selectedArguments, options) => currentWorkspaceExecutionProfile().authorizeRemoteMcpWrite(
-              fresh, selectedName, selectedArguments, rawArguments, options),
-          } : {}),
         },
       ), createOAuthVault);
     const receipt = buildTextResult({
@@ -8227,8 +8180,7 @@ export const handleLocalMcpMessage = async (
       return { jsonrpc: "2.0", id: message.id, result: { tools: LOCAL_TOOLS.filter(isAppOnlyCatalogTool) } };
     }
     // Enumeration does not start Chromium, read its profile or require Trelio OAuth.
-    const availableTools = currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
-      && (clientInfo?.name === "codex-mcp-client" || (!codexMcpRuntime && browserConnectionId))
+    const availableTools = (clientInfo?.name === "codex-mcp-client" || (!codexMcpRuntime && browserConnectionId))
       ? [...LOCAL_TOOLS, TRELIO_BROWSER_TOOL] : LOCAL_TOOLS;
     const toolsForLanguage = language => availableTools.map(tool => {
       if (codexMcpUnified && CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
@@ -8333,7 +8285,7 @@ export const handleLocalMcpMessage = async (
       // trusted request metadata, and a dedicated legacy MCP host uses its
       // connection ID. Managed passes retain their original execution clock.
       const owner = nativeCodex || codexMcpRuntime ? nativeThreadId : localTransferOwner ?? browserConnectionId;
-      const transferScope = owner && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
+      const transferScope = owner
         ? JSON.stringify([origin, browserConnectionId, owner]) : null;
       const execute = async (callSignal, onTransferProgress) => {
         try {
@@ -8350,7 +8302,7 @@ export const handleLocalMcpMessage = async (
             ? await requireClaudeLocalMcpObservation({ metadata: message.params?._meta, signal: callSignal }) : null;
           if (name === TRELIO_BROWSER_TOOL.name) {
             const owner = standaloneBrowserOwner;
-            if (!owner || currentWorkspaceExecutionProfile()?.kind === "digital_assistant") throw new RemoteMcpHostError("TRELIO_BROWSER_SESSION_REQUIRED",
+            if (!owner) throw new RemoteMcpHostError("TRELIO_BROWSER_SESSION_REQUIRED",
               "The client did not establish a local browser session. Reconnect the local Fippo MCP server.");
             const { runStandaloneVisualBrowser } = await import("./trelio-visual-session.mjs");
             return runStandaloneVisualBrowser({ origin, owner, input: message.params?.arguments, signal: callSignal,

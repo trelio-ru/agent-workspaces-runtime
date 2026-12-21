@@ -38,32 +38,6 @@ test('protected Telegram setup retains only a reviewed code and bounded wait acr
   }
 });
 
-test('the actual protected setup child preserves the safe refusal, never its stdout or stderr fields', async t => {
-  const directory=await fs.mkdtemp(path.join(os.tmpdir(),'trelio-setup-diagnostic-'));
-  t.after(()=>fs.rm(directory,{recursive:true,force:true}));
-  await fs.writeFile(path.join(directory,'main.mjs'),`process.stdout.write('PRIVATE_STDOUT');
-    process.stderr.write(JSON.stringify({ok:false,code:'TELEGRAM_PASSWORD_INVALID',error:'PRIVATE_PASSWORD',details:{path:'PRIVATE_PATH'}}));process.exit(2);`);
-  let admissions=0,lateChecks=0;
-  const profile={kind:'digital_assistant',requireToken:()=>assert.fail('no native HTTP in this executor fixture'),
-    prepareRequest:()=>assert.fail('no native HTTP in this executor fixture'),
-    authorizeHumanInputSkillSetup:async()=>{admissions++;return 10000;},assertHumanInputSkillSetupCurrent:async()=>{lateChecks++;}};
-  const artifact={skillId:'telegram-mtproto',runtimeVersion:'0.0.0',parsedPackage:{entrypoint:{path:'main.mjs',interpreter:'node'},capabilities:[]}};
-  const call=()=>withWorkspaceExecutionProfile(profile,()=>runMaterializedAgentSkill({artifact,runtimeDirectory:directory,
-    runtimeArguments:['login','--qr'],executionContext:{skillId:artifact.skillId,companyId:randomUUID(),releaseId:randomUUID()},
-    captureOutput:true,captureMode:'assistant_skill_setup',timeoutMs:10000}));
-  await assert.rejects(call(),error=>{
-    assert.equal(error.code,'TRELIO_SKILL_RUNTIME_EXIT_2');
-    assert.equal(error.details.providerCode,'TELEGRAM_PASSWORD_INVALID');
-    assert.doesNotMatch(formatBridgeCommandError(error),/PRIVATE/);return true;
-  });
-  assert.equal(admissions,1);assert.equal(lateChecks,1);
-  // Complete foreign provider output and an aborted child never acquire a
-  // Telegram password diagnosis, even when their text uses a reviewed code.
-  artifact.skillId='foreign-provider';
-  await assert.rejects(call(),error=>error.code==='TRELIO_SKILL_RUNTIME_EXIT_2'&&error.details.providerCode===undefined);
-  assert.equal(admissions,2);assert.equal(lateChecks,2);
-});
-
 test("every process category and local recovery code is admitted by the closed telemetry catalog", () => {
   for (const code of [...PROCESS_DIAGNOSTIC_CODES, "TRELIO_WORKSPACE_LOCAL_RECOVERY_REQUIRED"]) {
     assert.equal(buildAgentDiagnosticEvent("continue_trelio_workspace_action", {}, code).code, code);

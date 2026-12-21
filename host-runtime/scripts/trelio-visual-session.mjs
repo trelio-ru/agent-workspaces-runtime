@@ -27,14 +27,6 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const busy = () => visualStatus('error', 'session_busy');
 
-/** The same account locator is used at managed-browser launch and when a
- * protected grant looks for that browser. It never identifies a user profile.
- */
-export function assistantVisualBrowserAccountId({ origin, assistantId, deviceId, companyId }, siteOrigin) {
-  const digest = hash(['assistant-browser/v1', origin, assistantId, deviceId, companyId, siteOrigin]);
-  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-a${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
-}
-
 export const VISUAL_IDLE_TIMEOUT_MS = 10 * 60_000;
 
 /** A host-owned idle clock, independent of the signed absolute browser lease.
@@ -288,119 +280,16 @@ function assertVisualSecretOrigin(origin) {
   if (url.protocol !== 'https:' || url.origin !== origin) throw Error('VISUAL_IDENTITY_INVALID');
 }
 
-/** Resolve a value-free locator without interpreting a redirected URL as
- * consent. The browser's storage origin and the intended form origin can
- * differ. Neither may carry a path, credentials, query or fragment. */
-export function normalizeAssistantManagedVisualObservation(value, { originOnly = false } = {}) {
-  if (!value || Object.getPrototypeOf(value) !== Object.prototype
-    || Object.keys(value).sort().join(',') !== (originOnly ? 'frameId,sessionId,siteOrigin' : 'frameId,sessionId,siteOrigin,targetOrigin')
-    || !uuid.test(value.sessionId ?? '') || !uuid.test(value.frameId ?? '')) throw Error('VISUAL_IDENTITY_INVALID');
-  assertVisualSecretOrigin(value.siteOrigin);
-  if (!originOnly) assertVisualSecretOrigin(value.targetOrigin);
-  return { sessionId: value.sessionId, frameId: value.frameId, siteOrigin: value.siteOrigin,
-    ...(originOnly ? {} : { targetOrigin: value.targetOrigin }) };
-}
-
-/** Locate only the original managed browser of the observed task execution.
- * A provider worker, another session or a human browser is never eligible.
- * These paths hold the existing loopback capability. A managed observation
- * selects the same site entry used at launch. Legacy fills still reject
- * ambiguity across the execution's windows.
- */
-async function selectAssistantManagedVisualSecretOwner({ identity, runtimeSessionId, siteOrigin: selectedSite,
-  deadline, directory, unavailable }) {
-  if (!uuid.test(runtimeSessionId ?? '') || !uuid.test(identity?.companyId ?? '')) throw unavailable();
-  const executionOwner = browserExecutionOwner({ TRELIO_SKILL_RUNTIME_SESSION_ID: runtimeSessionId });
-  const root = path.join(directory, 'visual-browser');
-  try { await assertPrivatePathKind(root, 'directory'); } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw unavailable();
-  }
-  const selectedScope = selectedSite === undefined ? null : visualStorageScope({ origin: identity.origin,
-    skillId: 'assistant-browser', accountId: assistantVisualBrowserAccountId(identity, selectedSite) });
-  const entries = await fs.readdir(root, { withFileTypes: true });
-  if (entries.length > 1024) throw unavailable();
-  let selected = null;
-  for (const entry of entries) {
-    deadline.throwIfAborted();
-    if (!entry.isDirectory() || !/^[a-f0-9]{64}$/u.test(entry.name)
-      || selectedScope !== null && entry.name !== selectedScope) continue;
-    const account = path.join(root, entry.name);
-    const session = path.join(account, 'sessions', executionOwner);
-    try {
-      for (const value of [account, path.join(account, 'sessions'), session, path.join(session, 'active')])
-        await assertPrivatePathKind(value, 'directory');
-      const owner = await readVisualOwner(path.join(session, 'active', 'owner.json'));
-      const siteOrigin = owner.origins?.length === 1 ? owner.origins[0] : null;
-      if (typeof siteOrigin !== 'string' || selectedSite !== undefined && siteOrigin !== selectedSite
-        || owner.mailIdentity?.origin !== identity.origin
-        || owner.mailIdentity.companyId !== identity.companyId || owner.executionOwner !== executionOwner
-        || owner.presentation !== 'hidden' || owner.externalNavigation !== true
-        || visualStorageScope({ origin: identity.origin, skillId: 'assistant-browser',
-          accountId: assistantVisualBrowserAccountId(identity, siteOrigin) }) !== entry.name) continue;
-      const browserBinding = { origin: identity.origin, skillId: 'assistant-browser',
-        accountId: assistantVisualBrowserAccountId(identity, siteOrigin), companyId: identity.companyId,
-        memberId: owner.mailIdentity.memberId, executionOwner };
-      if (selected || !validOwner(owner, { scope: entry.name }) || owner.deadlineAt <= Date.now() || owner.assistantBrowserSecrets !== true
-        || !uuid.test(browserBinding.memberId ?? '') || owner.bindingHash !== hash(browserBinding)
-        || !Number.isInteger(owner.port) || owner.port < 1 || owner.port > 65535) throw unavailable();
-      selected = owner;
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw unavailable();
-    }
-  }
-  return selected;
-}
-
-/** Obtain only the native digest of the just-observed document. This
- * operation performs no Secret read, grant preparation, or user input. */
-export async function observeAssistantManagedVisualTarget({ identity, runtimeSessionId, observation, signal,
-  directory = resolveWorkspaceBridgeConfigDirectory(), originOnly = false }) {
-  const { SecretBrowserFillError } = await import('./trelio-secret-browser.mjs');
-  const selected = normalizeAssistantManagedVisualObservation(observation, { originOnly });
-  const unavailable = () => new SecretBrowserFillError('Не удалось подтвердить текущую managed-вкладку.', 'browser_unavailable');
-  const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000);
-  const owner = await selectAssistantManagedVisualSecretOwner({ identity, runtimeSessionId, siteOrigin: selected.siteOrigin,
-    deadline, directory, unavailable });
-  if (!owner) throw unavailable();
-  return observeVisualTarget({ owner, selected, originOnly, deadline, unavailable });
-}
-
-// The two entry points authenticate different owners. Only after that check
-// can they share the worker protocol and its value-free response schema.
-async function observeVisualTarget({ owner, selected, originOnly, deadline, unavailable }) {
+async function observeVisualTarget({ owner, selected, deadline, unavailable }) {
   const { SecretBrowserFillError, isSecretBrowserFillReason } = await import('./trelio-secret-browser.mjs');
   const result = await requestVisualSecret(owner, { operation: 'observe', sessionId: selected.sessionId,
-    frameId: selected.frameId, expectedOrigin: originOnly ? null : selected.targetOrigin }, deadline).catch(() => { throw unavailable(); });
-  if (originOnly && result?.state === 'located' && Object.keys(result).sort().join(',') === 'state,targetOrigin') {
-    // Report only native origin as page metadata; the next preparation still
-    // needs an independently intended origin and a fresh exact frame check.
-    const { targetOrigin } = normalizeAssistantManagedVisualObservation({ ...selected, targetOrigin: result.targetOrigin });
-    return { targetOrigin };
-  }
-  if (originOnly || result?.state !== 'observed' || Object.keys(result).sort().join(',') !== 'observedFrameSha256,state,targetOrigin,targetUrlSha256'
+    frameId: selected.frameId, expectedOrigin: selected.targetOrigin }, deadline).catch(() => { throw unavailable(); });
+  if (result?.state !== 'observed' || Object.keys(result).sort().join(',') !== 'observedFrameSha256,state,targetOrigin,targetUrlSha256'
     || result.targetOrigin !== selected.targetOrigin || !/^[a-f0-9]{64}$/u.test(result.targetUrlSha256 ?? '')
     || !/^[a-f0-9]{64}$/u.test(result.observedFrameSha256 ?? ''))
     throw new SecretBrowserFillError('Не удалось подтвердить адрес наблюдаемой формы.',
       isSecretBrowserFillReason(result?.reasonCode) ? result.reasonCode : 'adapter_error');
   return { targetOrigin: result.targetOrigin, targetUrlSha256: result.targetUrlSha256, observedFrameSha256: result.observedFrameSha256 };
-}
-
-/** Prepare a previously issued grant. The observed route must stay on the
- * same managed worker; a missing or stale one cannot open a fallback browser.
- * Grant and values remain private to memory and authenticated local pipes. */
-export async function prepareAssistantManagedVisualSecret({ identity, runtimeSessionId, context, targetUrl,
-  observation, signal, directory = resolveWorkspaceBridgeConfigDirectory() }) {
-  const { SecretBrowserFillError } = await import('./trelio-secret-browser.mjs');
-  const unavailable = () => new SecretBrowserFillError('Не удалось подтвердить исходную managed-вкладку.', 'browser_unavailable');
-  const deadline = signal ? AbortSignal.any([signal, AbortSignal.timeout(40_000)]) : AbortSignal.timeout(40_000);
-  const observed = observation === undefined ? null : normalizeAssistantManagedVisualObservation(observation);
-  if (observed && targetUrl !== undefined) throw unavailable();
-  const selected = await selectAssistantManagedVisualSecretOwner({ identity, runtimeSessionId, siteOrigin: observed?.siteOrigin,
-    deadline, directory, unavailable });
-  if (!selected && observed) throw unavailable();
-  if (!selected) return null;
-  return prepareVisualSecret({ selected, context, observed, targetUrl, deadline, unavailable });
 }
 
 async function prepareVisualSecret({ selected, context, observed, targetUrl, deadline, unavailable }) {
@@ -709,7 +598,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     const deadline = AbortSignal.timeout(5000);
     try {
       const worker = await standaloneSecretWorker({ origin, owner, directory, ...named });
-      const target = await observeVisualTarget({ owner: worker, selected: { sessionId, frameId, targetOrigin }, originOnly: false,
+      const target = await observeVisualTarget({ owner: worker, selected: { sessionId, frameId, targetOrigin },
         deadline: signal ? AbortSignal.any([signal, deadline]) : deadline, unavailable: () => Error('VISUAL_WORKER_UNAVAILABLE') });
       return standaloneProfileResult({ state: 'ready', fippoTarget: { ...target, sessionId, frameId, ...named },
         instruction: 'Use prepare_agent_secret_browser_fill with one step containing this exact fippoTarget and fields. Run bridge.action unchanged. Use the original frameId for the following click and verify sign-in.' });
@@ -776,7 +665,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, assistantBrowserSecrets = false, env = process.env, fixture, standaloneScope, standaloneOwnerScope, standaloneAccess, discoverStandaloneProfiles = false, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, env = process.env, fixture, standaloneScope, standaloneOwnerScope, standaloneAccess, discoverStandaloneProfiles = false, signal }) {
   if (operation === 'read-dom' && !standaloneScope) return visualStatus('error', 'invalid_input');
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
@@ -852,7 +741,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   // derivation untouched. The ordinary top-frame file chooser and receiver
   // are available here. Provider-only extensions still need a signed policy.
   if (standaloneScope !== undefined && (!/^[0-9a-f]{64}$/u.test(standaloneScope)
-    || assistantBrowserSecrets || authentication || manualCompletion || attachmentFilePolicy?.origins.length
+    || authentication || manualCompletion || attachmentFilePolicy?.origins.length
     || attachmentRedirectDomains.length || fileUploadPickerPaths.length))
     return visualStatus('error', 'invalid_input');
   // There is one live worker per named profile. Using a different owner's
@@ -862,17 +751,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   const binding = standaloneScope
     ? standaloneBinding(standaloneScope, standaloneOwnerScope)
     : visualSessionBinding(env);
-  // The first-party assistant uses a separate profile for this device, company
-  // and site. A read-only recovery can narrow navigation while restoring the
-  // same encrypted SSO cookie snapshot. Using the origin-filtered cookie
-  // parser here would reject even the site's existing parent-domain cookies.
-  const assistantProfile = binding.skillId === 'assistant-browser' && Boolean(binding.executionOwner)
-    && presentation === 'hidden' && !authentication && !manualCompletion;
-  const profileAuthentication = requestedProfileAuthentication ?? assistantProfile;
-  if (typeof assistantBrowserSecrets !== 'boolean'
-    || assistantBrowserSecrets && (binding.skillId !== 'assistant-browser' || !binding.executionOwner
-    || presentation !== 'hidden' || requestedExternalNavigation !== true || authentication))
-    return visualStatus('error', 'invalid_input');
+  const profileAuthentication = requestedProfileAuthentication ?? false;
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
   const authenticationFingerprint = visualAuthenticationPolicyFingerprint(authentication);
   if (typeof captureCopyLink !== 'boolean' || captureCopyLink && (standaloneScope || presentation !== 'hidden'
@@ -888,9 +767,6 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   // Native tests use an isolated directory and synthetic localhost. A signed
   // provider invocation cannot enable fixture controls or select an arbitrary root.
   const configDirectory = fixture?.directory || resolveSkillVisualStorageDirectory(binding.storageProfile);
-  // Only an admitted personal account opened from another client can need the
-  // longer Keychain read. A guest, assistant or ordinary browser cannot opt in
-  // through its command; the original encrypted directory and key stay intact.
   const sharedMacVaultRead = process.platform === 'darwin' && !fixture && binding.accountId
     && binding.storageProfile && binding.storageProfile !== (workspaceBridgeClientProfile() ?? 'base');
   const accountDirectory = path.join(configDirectory, 'visual-browser', binding.scope);
@@ -957,10 +833,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       // setting must let an already-running owner finish under its own policy.
       const navigationChanged = requestedExternalNavigation !== undefined
         && (owner.externalNavigation === true) !== externalNavigation;
-      // Apply the assistant default on the next launch. A genuine live owner
-      // keeps the overlay it started with, and explicit choices stay pinned.
-      const profileAuthenticationChanged = (!assistantProfile || requestedProfileAuthentication !== undefined)
-        && (owner.profileAuthentication === true) !== profileAuthentication;
+      const profileAuthenticationChanged = (owner.profileAuthentication === true) !== profileAuthentication;
       if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !['status', 'wait', 'close', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
@@ -1064,7 +937,6 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         ...(standaloneScope ? { standaloneBrowser: true, standaloneMode } : {
           mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },
         }),
-        ...(assistantBrowserSecrets === true ? { assistantBrowserSecrets: true } : {}),
         ...(fixture ? { allowLoopback: true, testHeadless: fixture.headless === true } : {}),
       };
       startupStage = 'owner_publish';

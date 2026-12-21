@@ -9,16 +9,6 @@ the result for text delivery. Count it once as the fixed provider code. Keep
 the original receipt and omit provider data from telemetry.
 [Contract](docs/agent-skills-and-secrets.md#remote-mcp).
 
-Protected Telegram setup failures preserve only the reviewed provider code and
-bounded wait alongside the original process-exit bucket; see the
-[setup diagnostic contract](docs/assistant-scheduler.md#telegram-login-diagnostics).
-Raw factors/prose never cross the pipe, and classification never grants replay. Exact
-source read/ASR refusals retain their complete process exit; reference codes
-remain provider-scoped and operational Telegram codes share the monitor decoder.
-Empty failed stdout is never classified as an empty/malformed incoming message.
-Passive monitor refusals likewise consume complete bounded stderr privately
-(legacy stdout only when stderr is empty), then expose only reviewed source
-codes or the original exit bucket. Success/partial-pipe guards stay unchanged.
 
 GitHub can copy successful jobs to a new attempt with new IDs. Match the
 original execution interval and runner before selecting its immutable artifact.
@@ -45,29 +35,11 @@ publication tooling также остаются вне этого публичн
 
 ## Общие правила
 
-- Distinguish an updater failure from a lost fresh-worker observation.
-  An unknown probe defers the check without overwriting device health.
-  See [maintenance](docs/assistant-scheduler.md#model-free-maintenance).
 
 - The empty `.encrypted-uploads` parent is part of the shared Workspace
   layout after publication. A link or any remaining entry still counts as
   local work during root reuse, migration and retention.
 
-
-- Каталог инструментов ассистента показывает публичные схемы. Прямой MCP
-  и legacy hook используют одну политику допуска из объявления команды.
-  `use_assistant_skill` подписывается в обычном чате по данным текущего
-  вызова Codex. Выбор компании не начинает операцию и отбрасывает proof
-  из аргументов модели.
-  Browser calls and accepted-material reads share the signed request deadline
-  policy in both the MCP facade and its worker. Native operation timeouts and
-  the original caller cancellation still apply.
-  [Контракт](docs/assistant-scheduler.md#direct-assistant-mcp-in-codex-windows).
-
-- Desktop servicing with a ready private journal and no failed version takes
-  the coordinator lease only when its existing six-hour check is due. Pending
-  attempts and failed-version recovery still use the ordinary guard.
-  [Contract](docs/assistant-scheduler.md#automatic-codex-desktop-updates-windows).
 - Encrypted local skill discovery preserves per-name results from the shared
   matcher under the [skill-awareness contract](docs/agent-workspace-runtime.md#skill-awareness).
   Local and unified MCP use the same generated skill-first instruction before
@@ -117,7 +89,6 @@ publication tooling также остаются вне этого публичн
   `temporaryMimeType` option. The skill names the expected format. The host
   checks the same document, native download and actual file type, and retains
   the private receipt only within the current Chromium launch.
-  In ordinary assistant tasks the same browser download can be imported into
   an open writable Run. A deliberately retained screenshot uses its returned
   frameId as the file handle. Keep the existing PNG envelope readable by live
   older facades and distinguish screen copies from original files on import.
@@ -177,12 +148,10 @@ publication tooling также остаются вне этого публичн
 
 - Human encrypted-device setup follows [browser self-enrollment](docs/agent-workspace-runtime.md#self-device-enrollment): personal phrases stay in Trelio, own-device confirmation and bounded readiness reads; managed/existing-only profiles never open that flow.
 
-- Очередь цифрового ассистента – [контракт](docs/assistant-inbox.md).
   После подтверждённого освобождения исполнителя новый проход той же задачи
   использует обычные инструменты. Heartbeat сообщает совместимость сервера.
   Исходные события и квитанции остаются в старой доставке. Допуск операции
   и проверка её результата принадлежат обычному исполнителю этой операции.
-  [Запуск после остановки](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
   The carry of a stopped owner answer cannot settle unknown external effects.
   Release its calendar fence only after complete native read-only evidence and
   the exact accepted successor receipt. Settlement does not require the
@@ -261,13 +230,11 @@ publication tooling также остаются вне этого публичн
   Cloud deletions resolve only from unique exact prior refs in the SAME account
   journal; ambiguous known peers retain the cursor without wake/ACK. Unjournaled
   ordinary group deletions are ignored without inventing peer identity.
-  Циклы принадлежат runtime, не native Codex automations: [контракт](docs/assistant-scheduler.md).
   Обычный проход выполняет один ход в исходном чате.
   Next-run и обработка inbox коммитятся вместе; marker read-back и one-use
   startInvocation обязательны, queue/exit code не являются завершением.
   Внеплановый ответ или сообщение не поглощает наступивший цикл. Время
   следующего цикла меняют плановый проход и подтверждённая смена расписания.
-  При полном восстановлении ассистент сам повторяет разрешённые чтения
   и проверяет исход возможной записи по её квитанции. Неопределённая запись
   не повторяется. Полномочия отдельных режимов сохранения и просмотра
   черновика определяются существующими native проверками.
@@ -285,7 +252,6 @@ publication tooling также остаются вне этого публичн
 
 - Managed skill consent/setup and company Secret recipes reuse SAME owner/consent/grant engine, signed inspector, account catalogue and bounded protected input; no model argv/import/unattended login. Local setup/status resolve native company UUID/slug references; a sole company is selected in code, without browser/UUID questions. See the local-first scheduler contract.
   Ordinary owner chat uses the complete scoped catalogue and SAME published
-  commands/account/forms via the taskless local profile; no assistant-specific
   provider setup declaration. Ordinary skill reads and setup coexist with
   another chat's pass. The native intent rejects the observed task/intake
   conversation itself. Only changing background polling needs device idle.
@@ -298,7 +264,6 @@ publication tooling также остаются вне этого публичн
   matched to its own bound local account and project scope. Names are never
   identity. Source configuration alone verifies neither login nor send
   authority and never changes the selected account or polling state.
-  See [ordinary skills](docs/assistant-scheduler.md#ordinary-owner-chat-skills).
   `set_background` uses that SAME observed taskless intent and signed bound
   account selection for Telegram/email/MAX desired polling. Native source CAS
   and its receipt commit atomically; no provider/login process, intake grant,
@@ -320,10 +285,8 @@ publication tooling также остаются вне этого публичн
   does not block this narrower read. Send ordinary answers and clarifications
   through `reply_owner` in the verified original private chat. Preserve native
   in-app decisions/approvals and the original reply receipt and send fence.
-- Модель ассистента: один owner choice/company, fresh execution state перед
   create/queue; native model/list и exact Desktop pair, без fallback. Policy block
   пропускается без ack/roll-forward, не останавливает другие компании и не
-  снимает unknown-outcome fence. [Контракт](docs/assistant-scheduler.md#company-model-selection).
   Existing background status keeps OS state and appends a content-free native
   execution/SELECT-only inbox aggregate: missing model blocks even an empty
   queue, denied/incomplete reads stay unknown/null. Receipt-bound waiting_owner
@@ -351,27 +314,6 @@ publication tooling также остаются вне этого публичн
 - Продление device authorization проверяется сервером на каждом fixed endpoint;
   локальная дата pairing не запрещает контакт после owner renewal. Отказ не
   удаляет credential и не разрешает blind retry mutation.
-- Dedicated plugin использует явный `bridge assistant mcp|hook` profile общего
-  signed entry; unknown command не переходит к human bridge/OAuth. Setup MCP
-  композирует protected S256/private storage/fixed HTTPS без model credential и
-  не объявляет businessReady. Assistant hook использует общий observer/proof/lock
-  и exact protected pass journal; без live task-pass registration даёт JSON deny
-  с exit 0. Ключ до HTTP сохраняется в OS-backed runtime slot, не human state. Контракт –
-  [assistant setup](docs/assistant-scheduler.md#dedicated-plugin-entry-and-setup).
-- Owned Codex execution disables local Code Mode routing flags and its host and
-  exposes only the admitted `mcp__trelio_assistant` namespace directly through
-  invocation and thread overrides. Test the actual model-facing catalogue and
-  native MCP call when a disposable model catalogue selects Code Mode.
-  [Native invocation](docs/assistant-scheduler.md#native-invocation).
-- Ordinary task execution follows the live writer lease from admission to
-  native read-back, including when resuming an ordinary task after a terminal
-  marker. Resume preparation uses the recovery deadline until the owned
-  writer has positively confirmed its renewed lease. Later verified
-  renewals advance that same lease, not the turn or its authority.
-  The supervisor waits for its signed worker without a second elapsed cutoff.
-  Keep the existing restricted-pass deadlines, terminal receipt and one-use
-  native start. See the [scheduler contract](docs/assistant-scheduler.md).
-- A successful assistant Run open/reopen returns both ordered pinned authority
   read calls with the verified Run locators. Each call keeps independent native
   admission and local lease validation. The suggested reads carry no absolute
   filesystem path, proof or write authority.
@@ -383,7 +325,6 @@ publication tooling также остаются вне этого публичн
   Status never creates a checkout. When the base still belongs to a prior
   Run of the same Workspace, report only the verified native status with
   unverified local state. Keep heartbeat and edits on the exact opened Run.
-  The assistant starts Workspace heartbeat early enough for its shorter leases.
 - The initial task catalogue includes the native exact accepted-file reader
   for an independently authorized Workspace/head/path. It works before a Run
   and uses the same company-read transport and ACL.
@@ -427,7 +368,6 @@ publication tooling также остаются вне этого публичн
   A final in-progress finish with its exact native poll handle may preserve
   the same local candidate after native expiry. This path verifies the
   private finish marker, intact Git tree and existing process lock before
-  claim. New assistant finish uploads the validated final draft, including its
   generated worklog, before writing handoff. The native handoff receipt and
   submitted tree must match that draft; a lost reply reuses the same handoff.
   Settled native owner question/control receipts may precede
@@ -525,8 +465,6 @@ publication tooling также остаются вне этого публичн
   An already accepted scheduled Run can confirm after technical retirement.
   Match independent signed read and committed native receipts. Recheck under
   the newly owned writer and limit the session to ordinary confirmation.
-  A genuine answered owner question can wake its task after a fully verified interrupted scheduled review. Match the existing notification, retired writer, entire native turn and clean accepted base in the [inbox contract](docs/assistant-inbox.md#owner-answer-after-a-retired-scheduled-pass-schema-v36).
-  A separately admitted scheduled review may carry the checkpointed own WORK into its own fresh Run through the [fixed file command](docs/assistant-inbox.md#carry-forward-work). Verify both immutable blobs and preserve divergent destination edits.
   Bind a stopped ordinary answer's file evidence to the exact latest native
   checkpoint and complete replacement chain. After a lost checkpoint reply,
   require the committed server checkpoint, matching local metadata and both
@@ -538,7 +476,6 @@ publication tooling также остаются вне этого публичн
   Open this successor in its deterministic parallel checkout, including beside an expired source. Keep the original checkout and its registry entry.
   SQLite v34 records one start marker before dispatch and settles the same
   schedule only from matching backend read-back. Unknown effects stay held.
-  [Contract](docs/assistant-scheduler.md#interrupted-workspace-draft-settlement).
 - A retired task may claim new work in the same chat with its original effect
   still fenced. Keep the restricted signer across renew/restart, select provider
   reads from the actual signed arguments. An unverified historical command stays
@@ -557,16 +494,11 @@ publication tooling также остаются вне этого публичн
   are all classified by signed read receipts. Claim that due slot immediately
   before spawn in inbox v41. The same UUID, bound account and request survive
   a different delivery of the slot. The provider owns send and read-back.
-  [Contract](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
 - Cached Desktop discovery retains two native intake definitions before pass
   activation. During an owner pass its model view hides triage-only resolver
   fields from the native schema. Triage, pre-activation discovery and live
   native validation keep the original fields and bounds. See the inbox and
   scheduler intake contracts.
-- Outgoing self-check: optional native intake metadata in task/owner intake.
-  Only empty arguments reach HTTP. Send authority stays with the selected
-  action. [Contract](docs/assistant-scheduler.md#managed-browser-routing-and-cleanup).
-- Assistant stdio получает read schemas только из dedicated backend catalog;
   fixed host allowlist и общий bounded MCP transport не создают domain authority.
   Нет schema copy, human OAuth/PAT fallback или automatic tools/call retry.
   Fresh native input inventory checks closed fields/container types BEFORE managed staging;
@@ -663,12 +595,10 @@ publication tooling также остаются вне этого публичн
   fallback keeps the SAME original and never rereads or enlarges the budget.
   Exercise cold task and owner profiles plus changed-head/revoked-file refusal.
   Before pairing discovery не читает credential. Confirmed local device mismatch
-  or fixed assistant native/MCP auth denial preserves exactly six public setup
   tools plus a closed diagnostic, never business authority or false readiness;
   private I/O/malformed/network failures remain hard. Staged replacement uses
   SAME protected enrollment/host lock, explicit native owner receipt and exact
   idle background CAS; no exchange/credential/unknown OS replay. Retained passes
-  block before pairing; only definitive denied/expired pending intent may unwind. [Контракт](docs/assistant-scheduler.md#assistant-read-mcp-proxy).
 
 - Личная очередь и server/model response contract – [контракт](docs/agent-workspace-runtime.md#unfiled-response-reminders).
   Пустая очередь не добавляет инструкции; fresh metadata не требует unlock.
@@ -682,15 +612,6 @@ publication tooling также остаются вне этого публичн
   [приоритет алгоритмического исполнения](docs/agent-workspace-runtime.md#algorithmic-execution).
 - Подробно комментируй нетривиальный код, особенно security, transport, ACL,
   credential и cross-platform решения.
-- [Личные аккаунты навыков](docs/agent-workspace-runtime.md#device-skill-account-catalogue)
-  общие для поддерживаемых ИИ-клиентов пользователя ОС. При миграции сохраняй
-  UUID, company/member bindings и исходный зашифрованный браузерный vault.
-  OAuth и runtime admission, гостевые и managed assistant профили остаются
-  раздельными.
-- [Гостевой визуальный профиль](docs/visual-browser.md#guest-browser-profile)
-  включается подписанным opt-in. При пустой привязке обычный skill run
-  использует отдельный scope компании и участника. Явный выбор аккаунта и
-  managed assistant сохраняют обязательную проверку привязки.
 - Не добавляй tokens, credentials, cookies, sessions, workspace content, signing
   keys или production runtime packages в Git, fixtures и logs.
 - Не ослабляй exact confirmation, idempotency/CAS, bounds, attestation, package
@@ -913,7 +834,6 @@ publication tooling также остаются вне этого публичн
   Any directly opened credential form uses the ordinary rendered form reader
   and approved fill, regardless of field values. Keep a document masked after
   protected injection until the existing native continuation verifies the outcome.
-  Managed assistant frame binding остаётся самостоятельным.
   macOS исключает процесс с неподтверждённой подписью до AX. Отказ одного
   процесса не блокирует проверенный браузер. Без проверенных процессов
   подготовка останавливается, подпись выбранного процесса проверяется перед записью.
@@ -1068,7 +988,6 @@ publication tooling также остаются вне этого публичн
   Unreadable messages on verified pages can be dismissed. Report exact closed
   site dialog refusals without declaring manual handoff. Login and OS gates
   use their own routes.
-  Ordinary browsers, text-mode skills and managed assistant sessions share
   the value-free form reader with visible labels and controls. The presence
   of a password/OTP field changes presentation only. Signed authentication,
   protected Secret delivery, field comparisons and manual handoff keep their
@@ -1077,7 +996,6 @@ publication tooling также остаются вне этого публичн
   graceful save/cleanup path. Only valid working commands reset idle; status,
   wait and heartbeats never do. In-flight bounded work finishes first; manual
   login cannot disable idle. The original absolute lease never slides.
-  Digital assistants default to matching signed browser skills or the native
   managed browser with fixed hidden presentation, never silent ordinary
   Chrome/computer fallback. Native browser admission is structural only;
   URL/input stay local. Verified private-owner intake admits browser input
@@ -1085,7 +1003,6 @@ publication tooling также остаются вне этого публичн
   protected Secret input stays task-only. Each command repeats the pass/proof
   checks. Its local five-second budget starts before native HTTP, including
   private I/O; server/device wall-clock skew never renews or rejects it. See
-  [routing](docs/assistant-scheduler.md#native-browser-observation-recovery).
   Production startup failures carry the SAME closed stage/code result through
   worker HTTP/MCP and later status/wait. Never forward exception prose, enable
   native logs, guess a root cause or retry startup from diagnostic evidence.
@@ -1347,7 +1264,6 @@ publication tooling также остаются вне этого публичн
   Cookie overlay по умолчанию сохраняет exact scopes. Signed profileAuthentication
   вместе с externalNavigation сохраняет все auth cookies изолированного профиля
   без списка SSO; protected credential delivery сохраняет exact scopes.
-  Новый штатный скрытый профиль цифрового ассистента использует этот же
   overlay для своей сессии входа. Живой браузер сохраняет прежний режим
   до обычного закрытия. Проверь native reopen с отдельным хостом входа.
 - Входящие вложения – отдельный signed `attachmentDownloads` opt-in в
@@ -1803,7 +1719,6 @@ publication tooling также остаются вне этого публичн
   root на hosted Windows в обеих Node lanes через общий CI helper, а не зависят от toolcache/PATH; bounded cleanup retry
   применяется только к их disposable cwd после native abort, не к provider work.
 
-- Assistant Workspace: generated policy, one-action profile, dedicated typed continuation/shared read/write engine, isolated inspection cache, no human auth fallback. [Contract](docs/assistant-scheduler.md#shared-workspace-http-profile). Linked-task Secret reads use an exact source UUID and native ACL.
   Handoff outcomes follow the exact native target scope, never the enclosing task pass: named Workspaces omit taskOutcome; task targets use no_status_change.
   Positive common LOCAL/DRAFT recovery may reopen its exact owned sibling once;
   retain original files and return reconciliation evidence in the same chat.
@@ -1822,7 +1737,6 @@ publication tooling также остаются вне этого публичн
   independent, fixed local materialization clock. Fresh status admission
   locates the same child; no claim replay, longer HTTP deadline or second
   writer. An interrupted empty directory stays untouched. See
-  [slow Workspace open](docs/assistant-scheduler.md#slow-workspace-open).
   Pinned parent/related context shares that SAME original open signal through
   encrypted-chain Git and checkout, on both new and reused roots. Ordinary
   context-sync keeps its normal transport budget. Late cancellation cannot
@@ -1871,18 +1785,7 @@ publication tooling также остаются вне этого публичн
   the incompatible fields locally before protected material reads or completion.
   Managed setup uses that SAME registration/read-back, OS store and local scope
   opening/TRELIOE1 self-test; key_verified grants no content execution. See
-  [identity ownership](docs/assistant-scheduler.md#managed-encryption-identity-ownership).
-- Managed encryption identities use the SAME crypto codecs and assistant OS store,
-  isolated by device/company; no human remembered-key fallback. An identity is
-  not an envelope grant or encrypted readiness. [Contract](docs/assistant-scheduler.md#managed-encryption-identity-ownership).
-  Explicit existing-only managed-key reads validate one fresh atomic OS slot
-  before/after live admission and do not acquire the enrollment lock. First
-  creation still serializes its original publication/read-back. The native
-  timed-out search fixture holds the enrollment lock across its allowed resume;
-  no slot recreation, lock cleanup, extra deadline or failed-write replay.
-- Assistant task skills use the SAME `skill_run`, signed loader/cache, account
   catalogue and process engine. Only native read admission/profile changes;
-  no human cache/import/setup fallback. [Contract](docs/assistant-scheduler.md#shared-task-skill-execution).
   Stdio closes its 45s native admission before starting the validated signed
   task child once. Execution keeps a separate fixed 240s outer bound, the
   existing 180s provider limit, fresh child admission and all original HTTP,
@@ -1890,7 +1793,6 @@ publication tooling также остаются вне этого публичн
   Test the real stdio and child pipe across expiry of the admission clock.
   Signed v2 humanInputCommands reuse the SAME setup parser; existing-account
   auth requires independent owner/account admission and never ordinary task prefixes.
-  Ordinary signed skills require no assistant-specific command declaration.
   Shared task admission still checks device, company, pass, release and bound
   account before execution. Protected account/setup and native source entry
   points are checked before account/bootstrap and again at execution. Honor
@@ -1898,18 +1800,6 @@ publication tooling также остаются вне этого публичн
   Missing policy yields unknown effects and cannot supply recovery receipts.
 
 - Typed custom fields use native type/revision discovery and the SAME value protector; no model type hint or structural prose over HTTP.
-- Owner dialogue keeps only structural question IDs in SQLite/stdin; live pass reads supply answers, never action approval. See [contract](docs/assistant-scheduler.md#private-owner-dialogue).
-  Own personal-rule changes reuse that SAME sealed decision and profile journal;
-  see [task/intake profile update](docs/assistant-scheduler.md#personal-profile-update).
-  Content preflight compares the real three-field device-client identity with
-  the exact versioned host journal; test their production composition, not two
-  identical fixture DTOs. Storage schema metadata grants no extra authority.
-  Managed encrypted content/whole skill argv reuse the SAME protector/payload collision/hydrator;
-  Comments reuse SAME human mention canonicalizer and signed native member/group selection.
-  reject model markers before signing. Native exact target/proof/ACL/CAS and
-  persisted owner consent remain independent. No human bridge or content journal.
-- Source owner identity uses fresh native bindings, never usernames or a task grant: [contract](docs/assistant-scheduler.md#owner-identity-metadata-for-source-routing).
-- Model-free source reads reuse common signature/cache/account execution under a fresh fixed device HTTP profile; no human admission cache, task pass, ACK or cursor reset. [Contract](docs/assistant-scheduler.md#model-free-source-reader).
   Local-first setup reserves inert available refs; only owner activation enters the SAME inbox. See scheduler.
   Fixed device discovery returns scoped desired refs only, never login/readiness
   evidence; failed/foreign/malformed inventories are not empty configurations.
@@ -1943,10 +1833,6 @@ publication tooling также остаются вне этого публичн
   No local source/codec fixture proves a real MAX/Windows business E2E.
   Encrypted public source/task skill uses SAME managed keys/native builders and
   injected exact ciphertext hydration, not human payload resolve or a second
-  executor. See [contract](docs/assistant-scheduler.md#encrypted-source-and-exact-public-task-skill).
-- Delegated native operations: [contract](docs/assistant-scheduler.md#delegated-native-operations). Exact live schemas/coverage, same protector and independent owner decisions; no human identity or domain-schema copy.
-- Assistant reads/writes, native guidance, relation intents, accepted file refs/read/delete and question choices forward live dedicated schemas/closed names only; no human approval flags or retries. [Contract](docs/assistant-scheduler.md#task-local-domain-actions).
-  Allow the exact `use_assistant_workspace_files` schema locator only as
   company discovery metadata; the file executor remains own-Run-only and
   outside the company-read allowlist.
   Encrypted comment files reuse native-selected signed same-task accepted manifests and the SAME local human link composer before whole-body sealing; native atomic references/receipts remain authoritative, never server append to opaque JSON.
@@ -1958,10 +1844,6 @@ publication tooling также остаются вне этого публичн
   Supporting task creation uses the SAME proxy/native creator with independent
   project ACL and exact disclosure/absence decisions; no inherited pass/chat/route or sender proof.
 
-- A committed task pass settles from its exact backend receipt and native
-  writer release before reading chat history. Persist the original delivery,
-  never invent a turn UUID. After local commit, repeat only the exact receipt
-  read before releasing the retained pass. See [scheduler recovery](docs/assistant-scheduler.md#moving-recovery-to-operation-receipts).
 - Expired task recovery may read one exact native context for intermediate
   draft and local anchor selection. This partial observation grants no replay
   or renewal. Final checkpoint settlement keeps its terminal-task selector.
@@ -1975,9 +1857,7 @@ publication tooling также остаются вне этого публичн
   chat/pass and schema19 episode clock; no quota/network/prose inference or
   uncertain-action replay. Empty READY retries keep their original
   provision/thread. Health v3 notifies after fifteen minutes and preserves
-  independent latches. [Scheduler contract](docs/assistant-scheduler.md#automatic-terminal-continuation).
   Native browser attachment recovery stays in eligible task/owner handoffs only;
-  see [observation recovery](docs/assistant-scheduler.md#native-browser-observation-recovery).
   Never turn a tab failure into new login, provider bypass or uncertain input replay.
   Unread owner questions use the SAME clock and original event/chat in schema21;
   exact native capacity plus absent body/task/send gates one durable cancel
@@ -1995,16 +1875,11 @@ publication tooling также остаются вне этого публичн
   factory's fresh identity/private-context forwarding. Exercise that factory,
   real HTTP codec and SQLite restart together; direct coordinator injection
   alone cannot prove the background recovery path is connected.
-- An exact retired task writer in inbox v32 frees the device after native closed-pass read-back and protected key removal. The original task still retains its delivery, due time and no-replay fence. No outcome or ACK is inferred. See [inbox](docs/assistant-inbox.md#retired-task-writer-schema-v32).
-  Retired-pass context reads use the same device codec with the original receipt and exact closed lease revision. See the scheduler recovery contract.
-  Stopped scheduled successors preserve historical links. Validate their inspection against their own closed receipt, without adopting the old active profile.
 - Dispatch uncertainty uses SAME independent device-health/owner notice latch; clear only after durable native/business completion + pass release + zero retained device uncertainty, never metadata/READY. Health protocol v2 preserves old closed readers.
   New leased task invocations sample their original native lease once (max 30m),
   including preflight, rather than the shorter 15m observer default. Renewals never
   reset that clock; old uncertainty and expired zero-start recovery stay unchanged.
-- Assistant maintenance: fixed signed worker, no replay/health shortcut; retained-pass updates require the same coordinator lease and native evidence. For expired task passes, a tool-free writer claim and release with live lease rechecks also allows signed code maintenance while preserving unresolved work. MCP facade survives runtime updates. Check the exact public installable ref before any plugin install intent; pending publication preserves latches. Only legacy hook 0.1.0 admits native directory-only .git metadata. Current hooks require exact immutable git-subdir ./plugin with no installed .git; never prune cache or migrate trust. Plugin hooks live in a separately immutable companion: main-only updates preserve native hashes, real hook/loader changes require native review; never migrate approval or hide mutable bytes. Desktop maintenance defaults on for new/existing paired devices, preserves explicit owner opt-out and uses signed official MSIX under the SAME idle/setup locks; no standalone CLI update, forced exit or uncertain install replay. Plugin maintenance is an explicit per-device setup opt-in: SAME updater/retention, idle coordinator + setup mutex, durable native install/GUI/registered-parent handoff and bounded rollback; never automate hook trust. Installer options must cross both real entry boundaries; unknown commands/values refuse before spawn. Desktop discovery/exit uses SAME native worker, exact AppModel/user/session/process-root/generation, and normal Restart Manager; a tray-hidden process stays running, never force or local compile. [Contract](docs/assistant-scheduler.md#model-free-maintenance).
   Idle maintenance shares the dispatch predicate for an unreleased delivery.
-  Standalone assistant registration keeps the native Codex update choice.
   Setup, status, supervisor recovery and servicing use the loaded standalone
   shell directly. The old plugin journal and disabled marketplace entry are
   irrelevant to its native registration. Desktop maintenance still applies.
@@ -2069,7 +1944,6 @@ publication tooling также остаются вне этого публичн
   Ordinary SCM ACLs only: no force, elevation, config/ACL changes or other users'
   process control. Lost stop/register/start results remain read-back-only;
   service_failed preserves the candidate latch and permits healthy old work.
-- Isolated assistant execution reuses the SAME permanent Codex chat in its own
   native App Server. Verify disabled execution features and the dedicated MCP
   in that process before a model turn. No GUI queue, alternate writer or config
   edits. Native resume must acquire the existing chat's writer even if the
@@ -2095,7 +1969,6 @@ publication tooling также остаются вне этого публичн
   real signed provider child and account-bound paging, not handwritten pages.
   New signed `trelio-instruction-guides.json` packages read Markdown from the
   verified in-memory package after admission and before account/provider I/O.
-  Preserve assistant pass/command policy, device consent and E2EE. Legacy guide
   handlers keep their normal account gate. The shared parser is generated by
   the product repository's `build-agent-skill-budget.mjs` script.
   Label both complete platform documents after the current execution adapter;
@@ -2148,10 +2021,6 @@ publication tooling также остаются вне этого публичн
   byte-for-byte including its final LF; no trim or handwritten prompt copy.
   Test the actual queue payload through native polling and final reconciliation,
   not only an independently constructed completed-history fixture.
-- Native account preflight diagnoses login only from explicit missing auth, not
-  prose or a cached catalogue. Only a fresh completed turn with exact read-back
-  clears its current login latch; unrelated health incidents and delivery fences
-  remain independent. [Contract](docs/assistant-scheduler.md#company-model-selection).
 - Codex discovery shares that original deadline. A fixed public mode of the SAME
   native binary selects the current-user Codex package; vendor four-file hashes
   select/verify its exact existing relocated copy, never cache scanning/newest.
@@ -2162,10 +2031,6 @@ publication tooling также остаются вне этого публичн
   uses pinned public CLI + isolated synthetic MCP, never an account/model turn.
   All native Windows scenarios stage directories under the pinned CLI carrier
   for cleanup after Node exits. Keep the CMD fixture's space in its path.
-- Background composition keeps one native pass per signed worker and private
-  invocations per call. Supervisor updates only between cycles; full backend
-  readiness gates business work. Task folders use compact full-identity hashes; prototype writable roots require review. OS installation and Windows E2E remain explicit
-  gates: [contract](docs/assistant-scheduler.md#protected-background-host-composition).
 - Maintainer QA launcher is source-tree-only: SAME verifier/factories, exact QA
   origin/configuration hash, isolated state; no model/env origin override or readiness mock.
 - Explicit Windows autostart uses current paired identity/SID, least-privilege
@@ -2180,7 +2045,6 @@ publication tooling также остаются вне этого публичн
   protected snapshot/identity fences never permit stop, force, path execution or session migration.
   It loads only the fixed OS utility manifest with process-local autoload off;
   slow module discovery never permits extra time or OS mutation replay.
-  [Contract](docs/assistant-scheduler.md#per-user-windows-autostart).
   Idle MCP recovery of a previously started failed supervisor uses that SAME
   native task/idle lease and a durable pre-start CAS fence; unknown starts stay
   read-back-only. Never reinstall, retarget, replay work or override a user stop.
@@ -2188,7 +2052,6 @@ publication tooling также остаются вне этого публичн
   startup identity/native-status READ failures, without an open MCP. Definitive
   refusal, code preservation and metadata writes never enter that retry loop.
 - Windows console/taskbar branding uses the SAME signed native binary after
-  host/registration checks. Its pipe accepts only that host's assistant UUID;
   only the direct parent's owned visible classic console may change. Ownership
   includes at most three contiguous same-user, exact-image Node ancestors
   (registered loader/entry/supervisor), pinned by live handles and creation times;
@@ -2200,9 +2063,7 @@ publication tooling также остаются вне этого публичн
   or Node.exe patch. Restore only own values at EOF/partial failure; private
   worker startup stays unchanged. Native fixtures independently read Shell
   properties/resources and EOF restoration, not only WM_GETICON receipts.
-  See [contract](docs/assistant-scheduler.md#owned-windows-console-and-taskbar-identity).
 
-- Windows computer diagnostics: owner/device default-on, closed typed samples, private minute buffer and independent server incidents. See [host health](docs/assistant-scheduler.md#computer-health). Never gate/replay business work or expose raw native output.
 
 ## Граница plugin/runtime
 
@@ -2266,7 +2127,6 @@ namespace команд и URI карточек доступны старым к�
   переход combined main без заранее установленного companion и все клиенты.
   Main-only update не меняет hook identity.
 
-- Assistant code retention preserves each actual loaded caller, not every
   dormant candidate snapshot. Never resurrect a failed newer cache entry during
   native rollback; see [preservation](docs/agent-workspace-runtime.md#codex-plugin-preservation).
   A live failed-version parent must first close its known GUI generation and
@@ -2277,7 +2137,6 @@ namespace команд и URI карточек доступны старым к�
   main discovery reuses the SAME source parser and both exact Git-ref proofs;
   source metadata is never edited by hand. Native bundled marketplace rows
   need only their common name/root shape; Git provenance belongs to the exact
-  selected assistant source, never to unrelated bundled metadata.
   A positively absent marketplace parent keeps the SAME live preservation timer;
   never create that parent or turn access/integrity errors into prune evidence.
   Native return permits only the original caller's verified restoration. A
@@ -2294,11 +2153,6 @@ namespace команд и URI карточек доступны старым к�
   through the protected intent, explicit enabled setting and original previous
   receipt. Native failed-version reselection preserves its latch and hook basis.
 
-- Долгие цели: host передаёт только проверенные UUID/path locators собственного
-  `assistants/<assistantUserId>/WORK.md` по stdin; формат/continuation – task-worker
-  нового плагина и [контракт](docs/assistant-scheduler.md#durable-human-goal).
-  Markdown не хранится в SQLite, не становится authority и не закрывает цель
-  по одному native completed turn. READY не создаёт task files.
 - Mention-derived comment-only access uses native `workMode:discussion`, the SAME
   permanent chat/proof/comment/outcome engine, no Workspace or periodic timer.
   Completion requires the exact native reply receipt; full task material and
@@ -2332,14 +2186,6 @@ namespace команд и URI карточек доступны старым к�
   Изменяемое состояние сессии создавай через connectionResource. После
   первого отправленного байта нельзя менять транспорт или повторять вызов.
   Профиль хранилища выбирается до импорта bridge. [Контракт](docs/agent-workspace-runtime.md#shared-codex-runtime).
-- Human Codex stdio MCP принимает direct и Code Mode вызовы с текущим outer
-  metadata. Для nested local continuation передавай полные исходные аргументы:
-  direct transcript recovery не распознаёт exec. Direct assistant MCP shares
-  the native Codex observation and existing assistant proof lifecycle. Legacy
-  hooks use the unchanged route. The Windows direct migration uses atomic
-  common Codex registration, a private stable loader and the scheduled task's
-  existing idle handoff. Resume the same native task and keep its receipts. Диагностика проверяет доступные
-  маршруты текущего чата. [Контракт](docs/agent-workspace-runtime.md#readiness-diagnostics).
 - OAuth Claude, Cursor и Antigravity использует закрытый signed launcher profile
   по [контракту](docs/agent-workspace-runtime.md#oauth-в-claude-cursor-и-antigravity).
   Claude Local подписывает exact remote tool внутри MCP. Legacy Claude сохраняет hook proof. Cursor и Antigravity
@@ -2413,18 +2259,11 @@ namespace команд и URI карточек доступны старым к�
   `get_agent_skill`, без подмены observed tool/session и без admission cache.
   Без cache/pairing/Run. Диагностика остаётся доступна;
   проверка точного действия остаётся у backend. [Контракт](docs/agent-workspace-runtime.md#catalog-permissions).
-- Язык ответа выбирает человек. В отсутствие явного выбора учитывай язык
-  беседы с человеком, затем язык аккаунта из exact или pinned rules.
-  Не закрепляй локаль в статических инструкциях MCP, ассистента или Run.
-  Для [защищённых карточек и форм](docs/agent-workspace-runtime.md#proposal-language)
-  используй текущие ответы bridge без дополнительного запроса и данных задачи.
 - Публичный ABI между ними включает signed package format, три entrypoint mode
   `bridge|hook|mcp`, descriptor fields, `minimumPluginVersion`, environment
   variables, headers и typed upgrade errors.
 - Открытый Codex MCP сохраняет точную loader-selected shell после записи initialize
   и восстанавливает только её проверенные bytes при внешней очистке cache.
-  Dedicated assistant MCP and supervisor reuse that SAME retention engine with
-  a closed assistant profile and separate code-copy namespace. Supervisor waits
   for its snapshot after exact OS registration, before starting workers; no
   human plugin store, version discovery, trust/config change or task replay.
   An in-place empty regular cache root uses only nonrecursive rmdir before
@@ -2435,7 +2274,6 @@ namespace команд и URI карточек доступны старым к�
   activation only at the official desired version, preserving the rollback
   basis and normal trust/GUI/MCP/parent gates; unknown install/dependency phases
   and the failed version never authorize adoption or another native add.
-  Hook-free assistant main re-clones reconcile only through the same saved
   receipt, detached commit/content and bounded Git reader; see preservation.
   Dedicated cache/native-manifest version is independent of the pinned common
   loader's TRELIO_PLUGIN_VERSION; exercise the actual differing versions.
@@ -2460,7 +2298,6 @@ namespace команд и URI карточек доступны старым к�
   Named profiles reuse the protected snapshot across chats on the same device
   and Trelio origin. Keep the current window bound to its native owner and
   pass the selected named profile on each call. Catalogue metadata stays local
-  to the browser tool and never imports or shares skill/assistant state.
   Choose `args.mode` at `create-profile` or chat launch (`navigate`/`setup`).
   Default to `normal` for new profiles and launches. Choose `protected` on
   request, for visual-only work or after site access trouble. Preserve legacy
@@ -2725,7 +2562,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   Windows ARM visual core, extension, session and focus run as separate
   mandatory hosted jobs. The native focus fixture owns its runner desktop.
   Keep all four results in the exact release plan and retain per-job reruns.
-  Windows x64 assistant runtime and private ACL are separate required jobs
   in both profiles. Both consume the same verified worker artifact.
   The planner owns the host and visual matrices and their required job names.
   The macOS owner-company suite and the macOS/Windows x64 extension suites
@@ -2769,10 +2605,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   Для отдельной ветки или прямого запуска проверок из task worktree передавай
   `TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT`. Неверный override отклоняется до тестов
   интеграции. [Контракт](docs/runtime-ci.md#runtime-checks).
-- Перед commit проверь `git diff --check`, полный diff и clean status после commit.
-  New host test files must enter both generic and applicable Windows direct CI lanes; the suite-inventory guard must remain strict.
-  Scheduled recovery exercises both the signed transport and checkpoint carry on Linux, macOS and Windows. Run both suites when changing either side of this handoff.
-  Journal schema bumps must check both inbox and scheduler legacy-upgrade fixtures, then the complete assistant direct-test intersection before enqueue.
 
 - Windows retention claim: bounded sharing retries before acquisition, during an unacquired atomic directory scan, and for removal of the same empty atomic claim. Private validation and protected operations never replay. See [mirror retention](docs/agent-workspace-runtime.md#mirror-retention).
 - Concurrent plugin-retention tests await both real publication finalizers before the next prune; file visibility alone is not completed verification. Keep EPERM/access-denial and observed-deletion cases separate.
@@ -2786,7 +2618,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   first proof open across real recovery and preserve Task Scheduler starts,
   failure receipts, exact counts and stale-snapshot assertions.
 - Для продолжения doctor используй идентификаторы из [контракта точного чтения схемы](docs/agent-mcp-responses.md).
-- Assistant Remote MCP reuses the SAME resolver/forms/vault/doctor/call with a managed namespace, native-selected encrypted config and one-use owner attempt fence. Presentation views never grant authority; see [contract](docs/assistant-scheduler.md#managed-remote-mcp-profile).
   Interactive [first-use OAuth](docs/agent-skills-and-secrets.md#первый-вход-remote-mcp-oauth)
   offers the exact connection continuation only for a missing binding. The
   human grants provider consent. Persist an explicit no-access decision
@@ -2814,7 +2645,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   отдельно. Изменение каталога провайдера не должно блокировать другие команды.
   Отдельное подтверждение определяется `confirmationTools` (по умолчанию `[]`).
   После него хост заново проверяет допуск выбранной команды перед вызовом.
-  Управляемый ассистент использует отдельное решение владельца для записи.
   Remote MCP v6 выбирает весь живой OAuth-каталог вместо fixed allowlist.
   `contextKinds`, `optionalScopes` и confidential OAuth входят в fingerprint
   v6 и требуют host 3.41.0+. Контекст читается через допущенный MCP endpoint.
@@ -2822,7 +2652,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   Закрытый ключ или секрет вводится в локальной форме и хранится вместе с
   OAuth-сессией в OS vault. Декларация содержит только публичные параметры.
   Provider annotations не разрешают replay и не заменяют решение владельца
-  фонового ассистента. Интерактивные подтверждения задаёт издатель.
   See [Remote MCP](docs/agent-skills-and-secrets.md#remote-mcp).
   OAuth refresh joins only the SAME canonical vault-account/declaration promise
   and native cross-process transaction, including company/skill/device namespace;
@@ -2833,13 +2662,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   A live same-cell rotation is not a reconnect failure.
   Missing/changed-issuer rereads refuse before POST; uncertain persisted fences
   and each joiner's cancellation remain intact. See the [OAuth contract](docs/agent-workspace-runtime.md#remote-mcp-oauth-sessions).
-- Assistant owner actions: live sealed intent and persisted decision; never text-as-approval. Signup is one attempt, never site success. See [contract](docs/assistant-scheduler.md#exact-owner-action-client).
-- Encrypted incremental saves select only the own Run/current native v2 base manifest; same reader/crypto and native late ACL. See the scheduler encrypted Run contract.
-  Projection verifies literal Git blob paths in bounded batches with native
-  clean/EOL behavior; raw bytes streamed into new ciphertext must match the
-  source digest. Reused files also service the same lease heartbeat.
-  Assistant file commands and retained finish share the bounded private Run
-  metadata reader. Its inventory/authority limit is independent of the wire.
 - An interrupted ordinary task continuation can recover once after its lease
   expires only from exact full native read-only history and its completed parent.
   The same native writer rereads both before renewing the original pass; no
@@ -2849,7 +2671,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   newest full native turn and the same writer before renewing once. Persist
   this distinct witness in the existing continuation row; older workers fail
   closed. Provider commands and Workspace operations still prevent recovery.
-  [Contract](docs/assistant-scheduler.md#interrupted-read-only-task-continuation).
   Task account inventory attests the existing-only bound host catalogue with
   the same read witness. It never creates/imports accounts or starts a provider.
   Signed artifact commands return a separate file-effect witness. Match only
@@ -2860,15 +2681,12 @@ after the browser closes. Keep browser operations and assertions single-run.
   diagnostic release/untouched canonical Run proof. Check the full original
   turn under the same writer and freeze its structural witness. No provider
   replay, new Run, source/owner input or ordinary v1/v2 receipt substitution.
-  [Contract](docs/assistant-scheduler.md#interrupted-technical-prelude).
   A later exact named-archive finish may settle through its separate restricted
   tool set and retained native handoff. Only accepted native/clean Git evidence
   permits one subsequent ordinary task continuation; the archive alone never
   releases the pass. A completed save history may retain only the closed hook
   refusal of its exact open-status poll before finish; native handle/Run/pass
   and later clean accepted-head evidence remain mandatory. No failed write or
-  unknown result qualifies. [Contract](docs/assistant-scheduler.md#interrupted-named-archive-finish).
-- Assistant pass completion requires the exact backend receipt. Ordinary
   completion uses native read-back. An interrupted marker with a closed pass
   verifies the exact native writer release through exclusive tool-free resume,
   empty queue and observer close before rechecking the receipt. No tool
@@ -2876,7 +2694,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   inbox commit together. Post-commit release reuses that journal receipt and
   fresh exact backend confirmation. Signed maintenance can use the same
   writer proof without settling the delivery. Only adapters without a writer
-  check use the legacy whole-turn receipt. [Contract](docs/assistant-scheduler.md#durable-pass-completion-and-recovery).
   An ordinary task follows its live native writer lease. Test lease renewal
   through the HTTP device client with native state, mode and full binding.
   App Server caps each JSON frame, discards processed notifications and allows
@@ -2888,7 +2705,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   projection. Test actual daily completion, health boundary, read-only SQLite
   reopen and the next scheduled cycle; unknown schema and retained uncertainty
   stay closed. Status never migrates schedules or clears health by itself.
-  Keep ordinary selection in claimNextAssistantTask. Use the same wake query
   for read-only status and claims. A paused source cannot starve the next timer.
   Test a fresh wake after 50,000 completed records. Retain original receipts.
   For new Workspace checkouts keep the common error category or failing step
@@ -2907,10 +2723,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   similarly offers an exact argument correction only for a forbidden Run
   selector; real ACL/encryption refusals remain unchanged. See the scheduler.
 - Encrypted own cancellation reuses SAME managed audit codec/store/collision equality; no human retry/local cleanup.
-- Own abandoned Workspace cancellation is a server-only dedicated MCP call with
-  the live native schema. No local cancel/restore alias, cleanup, human flag or
-  automatic retry; accepted history, goal and cycle are retained. See the
-  [MCP contract](docs/assistant-scheduler.md#assistant-read-mcp-proxy).
 - Own accepted-error repair also forwards only the live dedicated native schema:
   retire evidence, safe accepted correction, exact file verification and record
   the correction before a valid business outcome. No local history reset or
@@ -2978,7 +2790,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   remain metadata. Separately reviewed NEW password generation reuses the same
   HMAC/fingerprint/keyring writer, original pass/Run and protected device material;
   no human intent flags, new vault, account signup or existing-card adoption. Metadata operations
-  return before the local executor: [contract](docs/assistant-scheduler.md#private-secret-browser-use).
 
 - Rate-limit and portable-Workspace fixtures budget all sequential CLI calls plus
   setup/cleanup separately; each original process deadline and no-duplicate
@@ -2992,7 +2803,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   not module auto-discovery; fixed phase diagnostics never extend its deadline.
 
 
-- Owner commands reuse one accepted task through the [existing intake](docs/assistant-inbox.md#verified-owner-intake-schema-v9-reply-receipts-v16-unread-recovery-v17). Test its single-original receipt through the device codec and SQLite reopen. Compact state/noChange follows the [goal contract](docs/assistant-scheduler.md#durable-human-goal).
 - Verified owner source intake is taskless, uses the SAME observer/proof/native
   creator/question/account engines; private owner replies use signed exact peer
   and schema16 attempt/positive receipts without task/Run. Lost provider results
@@ -3005,7 +2815,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   incoming/original linked sender ID is separate from model command assessment.
   Task and source-intake registrations both preserve the native observation
   source (Codex MCP or the legacy hook during migration) through device transport.
-  Original media and ready local ASR follow assistant-inbox: empty text never
   proves absent media; unknown starts never restart the decoder.
   Read-only delivery rechecks native admission after local I/O and again at
   final MCP output; structural source status never substitutes for recipient ACL.
@@ -3023,7 +2832,6 @@ after the browser closes. Keep browser operations and assertions single-run.
   Additional company bind uses immutable owner origin-source/revision admission
   and SAME atomic catalogue intent receipt/CAS, preserving sessions/old bindings;
   no human import, pre-existing binding adoption, provider login or extra vault.
-  See `docs/assistant-inbox.md` schema v9 and the scheduler companion contract.
 
 NEW company Secret uses the SAME neutral sealed intent/generator/metadata/value
 writer. `secret_company_create` binds holder, current task Run and original
@@ -3031,9 +2839,6 @@ valueSource; protected input records one native begin before the SAME local
 form. Unknown begin/save permits exact receipt GET only, never automatic form
 or value retry. Private legacy holder/AAD and company ACL remain separate.
 
-- First outgoing reply routing is a post-capture structural projection on the
-  SAME signed provider/account/pass engine. No hint failure repeats send; native
-  bind stays independent. See [contract](docs/assistant-scheduler.md#first-outgoing-reply-routing).
 
 - Existing-task source triage reuses SAME v10 inbox, nullable-thread native company
   selection, observed proof and two-tool `source_intake` view. Freeze original UUID
@@ -3051,21 +2856,9 @@ or value retry. Private legacy holder/AAD and company ACL remain separate.
   Conversation binding is nonexclusive correlation; every inbound batch is
   partitioned by original UUID across tasks before delivery. Permanent task
   routing and material processing remain independent. See the
-  schema v10 section in `docs/assistant-inbox.md`; no per-message chats or new executor.
   Autonomous email unsubscribe uses the same signed source engine and native
   one-attempt receipt, never owner approval per list or a mail skip filter;
-  see [contract](docs/assistant-inbox.md#autonomous-email-unsubscribe).
 
-- MAX account roots require native selected `maxChatUrl:null`, fresh
-  `maxAccountDiscovery:true` admission and signed provider >=2.13.0. Observe only
-  the browser-emitted full sync/list chain through marker zero; no partial unread
-  folder becomes an account cursor. Persist native dialog hints and original
-  account-time seed atomically in SAME streams. First inventory has zero hints;
-  exact native history covers only NEW rows strictly after that original seed.
-  Old unread never becomes automatic work; full unread ACK coverage stays separate. Read-elsewhere flags never filter new references.
-  Exact-chat rows retain >=2.11.0 semantics; body/material/ACK/owner proof remain
-  independent, and root/exact duplicates choose only one local triage queue.
-  [Contract](docs/assistant-inbox.md#native-max-through-the-same-source-journal).
 
 Pre-native reservation recovery keeps the same delivery, zero start bit, lease
 and native history. An exact committed renewal that has expired permits the next
@@ -3073,20 +2866,17 @@ lease revision under the same owned writer. Unknown renewal outcomes keep their
 original key. After guarded renewal, observe the same live lease through
 the ordinary watchdog. Test the real coordinator and native executor together for
 an answered notification and scheduled reconciliation with/without an answer.
-For a terminal reconciliation turn, re-read the protected pass by value and verify its original restriction in every v2 continuation response. See [automatic terminal continuation](docs/assistant-scheduler.md#automatic-terminal-continuation).
 Resume that calendar check's own draft or accepted Run and preserve later edits to its WORK.
 Calendar work keeps its own native input, marker and scope header. Signed read-only
 commands check new source intervals with existing accounts. The old action stays fenced.
   Reconciliation browser clicks resolve a visible same-origin link on the fresh native
   frame and navigate without calling page input. Buttons, downloads and protected
   forms retain their ordinary authority requirements.
-  Assistant navigation observes a preparing worker through its existing wait
   within the original call and lease. The caller gets the first navigation's
   result without repeating navigation or racing it with a screenshot.
   Restricted native browsing uses the existing profile on its exact origin.
   The signed provider owns cross-origin routes, exact page evidence and
   fallback within its existing account and approved scope.
-  See the [calendar browser contract](docs/assistant-scheduler.md).
 An authenticated owner mention may wake the same restricted profile after writer
 release. Prefer the admitted calendar continuation so the existing guarded
 report can use its original evidence. Reread from the accepted bookmark when
@@ -3099,17 +2889,6 @@ retirement receipt and notification before releasing its device writer.
   A due calendar check carrying that answer's existing WORK requires the exact
   restricted pass, source checkpoint and new own Run. Keep previously released
   writers out of the device-key retirement gate; their task outcomes remain
-  fenced. [Scheduler contract](docs/assistant-scheduler.md#new-work-with-a-retained-external-effect).
-See [the scheduler contract](docs/assistant-scheduler.md).
-
-Technical provision waits for the same exact connected MCP catalogue. Schema31
-can recover a legacy unmaterialized task provision only with both exact native
-not-loaded responses and the original unregistered device/task claim. Keep its
-old thread/start/failure and permit one independent tool-free READY marker;
-unknown starts stay read-back-only. No provider/body/pass/ACK or health shortcut.
-See [native provision recovery](docs/assistant-scheduler.md#native-invocation).
-
-
 
 Native DeepSeek Harness connection принадлежит host runtime; его bootstrap,
 compatibility range, exact qualification fixture и границы описаны в [runtime contract](docs/agent-workspace-runtime.md#native-deepseek-harness-connection). Desktop navigation включается в новом native bundle, использует owner-only Host route и общий формат черновика запуска из задачи.
@@ -3174,8 +2953,6 @@ After compaction the extension loads fresh scope authority. Exact MultiTool open
 cwd. The shared Workspace action handler builds one `authorityReadPlan` for human
 MCP clients from locally materialized rules and profile, using the same bounds
 as the snapshot writer. Preserve stdout and the completed action when the plan
-is unavailable. The managed assistant keeps its closed subprocess receipt and
-reads pinned rules through the assistant file tool. The MultiTool adapter only
 projects the result and handles optional navigation. Read through EOF before
 using the Workspace.
 MultiTool's signed extension observes the native chat on each skill call.
@@ -3198,13 +2975,7 @@ same runtime contract. Cover actual skill/import/bootstrap child processes.
 Потерянная MCP-сессия восстанавливается только по полному pre-dispatch отказу
 из этого же контракта: один handshake/retry, без OAuth и blind mutation replay.
 
-- Codex quotas use model-free native account/rate-limit reads and independent
-  device metering CAS. Below-10 notices default on per owner assistant setting;
-  hard blocks/recovery stay mandatory. Never infer recovery from reset clocks
-  or percentages, purchase credits/reset limits, or replay unknown work.
-  See [metering](docs/assistant-scheduler.md#codex-usage-monitoring).
 
-- Read-only owner recovery: unique consumed parent, whole terminal witness and durable begin fence; no Task/dialogue or old lease renewal. Technical, cancelled, generation and final dispatch-refusal corrections require distinct native capabilities/ancestry. Only dispatch may follow generation; no mode follows dispatch. All share the original bound; confirmed/unknown sends never become absent. See [scheduler](docs/assistant-scheduler.md#one-post-fix-reply-only-owner-question-recovery).
   An ordinary cancelled file-read root requires its separate native capability
   and exact pre-reservation whole-turn certificate. Legacy continuation never
   borrows that root; no provider attempt, ready result or arbitrary action qualifies.
@@ -3231,14 +3002,6 @@ same runtime contract. Cover actual skill/import/bootstrap child processes.
   No successful/unknown read, provider call, business tool or prose earns this
   certificate. Keep its failure label separate from rate-limit diagnostics.
 
-- Prepared owner output delivery is a separate model-free FIRST send, never a
-  read-only replay certificate. Capture one exact terminal pre-native-arguments
-  refusal privately; freeze prepare intent in SAME schema27 journal, then use
-  the independent native receipt and SAME signed provider/one-spawn fence.
-  Unknown prepare/send/confirmation is read-back-only across restart. Earlier
-  arbitrary settled actions are never re-executed or called effect-free; old
-  cancellation/lease/read/ACK stays immutable. See the prepared-output section
-  in `docs/assistant-scheduler.md`; backend capability precedes runtime activation.
 
 Agent Secrets используют приватный каталог для файлов. Для stdin проверяй
 полную запись и ранний выход реального процесса через одноразовый checkout.

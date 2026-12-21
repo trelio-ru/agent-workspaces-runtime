@@ -14,7 +14,6 @@ import {
   configureCodexStandaloneMcp,
   inspectCodexTrelioHookSettings,
   readCodexPluginEnablement,
-  readCodexAssistantMarketplaceSource,
   parseCodexTrelioHookSettings,
   migrateCodexLegacyTrelioMcpForRuntime,
   planCodexTrelioHookRouting,
@@ -55,23 +54,6 @@ test("standalone config retains the original MCP App names and excludes the hist
     { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
 });
 
-test("assistant standalone setup switches its two legacy plugins atomically and preserves human settings", () => {
-  const legacy=[
-    '[plugins."trelio-agent-workspaces@trelio-plugins"]', 'enabled = true', '',
-    '[plugins."trelio-digital-assistant@trelio-digital-assistants"]', 'enabled = true', '',
-    '[plugins."trelio-digital-assistant-hooks@trelio-digital-assistants"]', 'enabled = true', '',
-  ].join("\n");
-  const config={...standalonePaths,assistant:true};
-  const applied=buildCodexStandaloneMcpPatch(legacy,{...config,migratePlugin:true});
-  assert.equal(applied.migratedPlugin,true);
-  assert.match(applied.nextSource,/trelio-agent-workspaces@trelio-plugins"\]\nenabled = true/);
-  assert.match(applied.nextSource,/trelio-digital-assistant@trelio-digital-assistants"\]\nenabled = false/);
-  assert.match(applied.nextSource,/trelio-digital-assistant-hooks@trelio-digital-assistants"\]\nenabled = false/);
-  assert.match(applied.nextSource,/\[mcp_servers.trelio-assistant\]/);
-  assert.match(applied.nextSource,/"bridge","assistant","mcp-direct"/);
-  assert.deepEqual(buildCodexStandaloneMcpPatch(applied.nextSource,config),
-    {nextSource:applied.nextSource,migratedPlugin:false});
-});
 test("explicit reinstall only upgrades exact eager Codex registrations and preserves App history", () => {
   for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
     const fresh = buildCodexStandaloneMcpPatch(initial, standalonePaths).nextSource;
@@ -150,40 +132,6 @@ test("dependency opt-out survives missing native cache and focused TOML reading 
     await writeFile(configPath, `[plugins.'other-${pluginId}']\nenabled=false\n[unrelated]\nnotes="""\n[plugins.'${pluginId}']\nenabled=false\n"""`);
     assert.equal(await read(), null);
   } finally { await rm(root, { recursive: true, force: true }); }
-});
-
-test('assistant marketplace source reads exact native TOML without guessing refs, opt-out or config writes',async()=>{
-  const root=await mkdtemp(path.join(os.tmpdir(),'trelio-assistant-source-')),configPath=path.join(root,'config.toml');
-  const read=()=>readCodexAssistantMarketplaceSource({configPath}),id='trelio-digital-assistant@trelio-digital-assistants';
-  try{
-    assert.deepEqual(await read(),{configured:false});
-    const fields='source_type = "git"\n source = "https://github.com/trelio-ru/digital-assistants.git"\n ref = "v0.1.3" # exact native pin\n';
-    for(const source of ['[marketplaces.trelio-digital-assistants]\n'+fields,
-      '[marketplaces."trelio-digital-assistants"]\n'+fields,
-      fields.split('\n').filter(Boolean).map(line=>'marketplaces.trelio-digital-assistants.'+line.trim()).join('\n')]){
-      await writeFile(configPath,source);assert.deepEqual(await read(),{configured:true,ref:'v0.1.3'});
-      assert.equal(await readFile(configPath,'utf8'),source);
-    }
-    await writeFile(configPath,'[marketplaces.trelio-digital-assistants]\nsource_type="git"\nsource="https://github.com/trelio-ru/digital-assistants.git"\n');
-    assert.deepEqual(await read(),{configured:true,ref:null},'native default is observed, never called pinned');
-    for(const source of ['[marketplaces.trelio-digital-assistants]',
-      '[marketplaces]\ntrelio-digital-assistants={source_type="git"}',
-      '[marketplaces.trelio-digital-assistants.ref]\nx="v0.1.3"',
-      '[[marketplaces.trelio-digital-assistants]]\n'+fields,
-      '[["marketplaces"."trelio-digital-assistants"]]\n'+fields,
-      '[marketplaces.trelio-digital-assistants]\n'+fields+'[marketplaces.trelio-digital-assistants]\n',
-      '[marketplaces.trelio-digital-assistants]\n'+fields+'ref="main"',
-      '[marketplaces.trelio-digital-assistants]\n'+fields.replace('"v0.1.3"','true'),
-      '[marketplaces.trelio-digital-assistants]\n'+fields.replace('trelio-ru/digital-assistants.git','other/foreign.git')]){
-      await writeFile(configPath,source);await assert.rejects(read(),CodexRoutingConfigError);
-      assert.equal(await readFile(configPath,'utf8'),source);
-    }
-    await writeFile(configPath,`[plugins."${id}"]\nenabled=true\n`);
-    assert.equal(await readCodexPluginEnablement({pluginId:id,configPath}),true);
-    await writeFile(configPath,`[plugins."${id}"]\nenabled=false\n`);
-    assert.equal(await readCodexPluginEnablement({pluginId:id,configPath}),false);
-    await assert.rejects(readCodexPluginEnablement({pluginId:'foreign',configPath}));
-  }finally{await rm(root,{recursive:true,force:true});}
 });
 
 test("persisted hook inspection separates disabled PreToolUse, saved trust and unknown live state", () => {
@@ -598,36 +546,4 @@ test("plan refuses a non-file config target", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
-});
-
-test("assistant bootstrap uses only the official native installation and reconciles a lost reply", async t => {
-  const { setupAssistantPlugin } = await import("../host-runtime/scripts/trelio-workspace.mjs");
-  const home = await mkdtemp(path.join(os.tmpdir(), "fippo-assistant-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
-  const name = "trelio-digital-assistants";
-  const pluginId = "trelio-digital-assistant@" + name;
-  let source = "https://github.com/trelio-ru/digital-assistants.git";
-  const writes = [];
-  let registered = false, installed = false, enabled = true;
-  const options = { environment: { CODEX_HOME: home }, execFileCommand: async (command, args) => {
-    assert.equal(command, "codex");
-    const json = object => ({ stdout: JSON.stringify(object) });
-    if (args[2] === "list") return json({ marketplaces: registered ? [
-      { name, root: home, marketplaceSource: { sourceType: "git", source } }] : [] });
-    if (args[1] === "list") return json({ installed: installed ? [{ pluginId, installed, enabled }] : [] });
-    writes.push(args);
-    if (args[1] === "marketplace") registered = true;
-    else installed = true;
-    throw new Error("lost reply");
-  } };
-  assert.equal((await setupAssistantPlugin("status", options)).installed, false);
-  assert.equal(writes.length, 0);
-  assert.deepEqual(await setupAssistantPlugin("install", options), { state: "plugin", installed: true, enabled: true });
-  assert.deepEqual(writes, [["plugin", "marketplace", "add", source, "--ref", "main", "--json"],
-    ["plugin", "add", pluginId, "--json"]]);
-  enabled = false;
-  assert.equal((await setupAssistantPlugin("install", options)).enabled, false);
-  source = "https://example.org/another.git";
-  await assert.rejects(setupAssistantPlugin("install", options), /официального/u);
-  assert.equal(writes.length, 2);
 });

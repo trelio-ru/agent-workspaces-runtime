@@ -216,9 +216,6 @@ test('current repository selection fixes real diagnostics/fixture gaps without p
   assert.deepEqual(plan(['tests/fixtures/context-search-ranking-v2.json'], files).tests,
     ['tests/trelio-context-search-ranking.test.mjs']);
   assert.ok(plan(['host-runtime/scripts/trelio-process-diagnostics.mjs'], files).tests.includes('tests/trelio-agent-diagnostics.test.mjs'));
-  const setup = plan(['host-runtime/scripts/trelio-assistant-setup.mjs'], files);
-  for (const suite of ['setup', 'maintenance', 'windows-background']) assert.ok(setup.tests.includes(`tests/trelio-assistant-${suite}.test.mjs`));
-  assert.ok(!setup.tests.includes('tests/trelio-assistant-coordinator.test.mjs'));
   const workflow = fs.readFileSync(path.join(root, '.github/workflows/runtime-tests.yml'), 'utf8');
   assert.match(workflow, /node scripts\/runtime-main-checks\.test\.mjs/u);
 });

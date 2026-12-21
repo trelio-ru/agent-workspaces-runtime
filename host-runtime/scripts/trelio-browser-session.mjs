@@ -38,9 +38,6 @@ const browserControllerPolicy = (() => {
   const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
-  /** The opt-in lives in the SAME verified package inventory. A capability name
-   * or model-supplied environment value alone must not open a command surface.
-   * Assistant task policies remain separate and cannot inherit this human API. */
   function browserControllerEnabled(parsedPackage) {
     const files = parsedPackage?.files?.filter(file => file.path === 'trelio-browser-controller.json') ?? [];
     if (!files.length) return false;

@@ -14,7 +14,6 @@ import { createPrivateAclWorker, windowsPrivateWorkerOptions, scopedPrivateAclWo
 import { hardenWindowsPrivatePath, protectWindowsBridgeSessionToken, unprotectWindowsBridgeSessionToken,
   buildWindowsBridgeDpapiInvocation, resolveWindowsPowerShellExecutable } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { validateWindowsPrivateWorker } from '../scripts/validate-windows-private-worker.mjs';
-import { createAssistantPrivateStore, resolveAssistantCompanyEncryptionDevice } from '../host-runtime/scripts/trelio-assistant-private.mjs';
 import { createEncryptedSearchFileCache } from '../host-runtime/scripts/trelio-local-context.mjs';
 
 const windows = {skip: process.platform !== 'win32'};
@@ -34,26 +33,6 @@ test('isolated installed selector retains its complete module dependencies', asy
     const installed=await import(pathToFileURL(path.join(root,'trelio-hook-private-session.mjs')).href);
     assert.ok(installed.windowsPrivateWorkerOptions('arm64').executable.endsWith('trelio-private-process.exe'));
   } finally { await rm(root,{recursive:true,force:true}); }
-});
-test('managed company identity survives real CurrentUser DPAPI restart without plaintext key files', windows, async () => {
-  const root=await mkdtemp(path.join(os.tmpdir(),'trelio-assistant-company-key-'));
-  const identity={origin:'https://fixture.invalid',assistantId:crypto.randomUUID(),deviceId:crypto.randomUUID()};
-  const companyId=crypto.randomUUID(),directory=path.join(root,'credentials');
-  const input={origin:identity.origin,kind:'company_encryption',id:companyId,deviceId:identity.deviceId};
-  const prepare=()=>withRuntimeHookPrivateSession(8_000,async()=>{
-    const store=createAssistantPrivateStore({directory});
-    const device=await resolveAssistantCompanyEncryptionDevice({identity,companyId,store,
-      lockDirectory:path.join(root,'locks'),assertCurrent:async()=>{}});
-    const saved=await store.get(input);
-    // Assertions receive booleans, never a private JWK or derived unlock key.
-    const disk=await Promise.all((await fsReaddir(directory)).map(name=>readFile(path.join(directory,name),'utf8')));
-    assert.equal(disk.some(text=>text.includes(device.privateBundle.encryptionPrivateJwk.d)
-      ||text.includes(saved.trustedUnlockKey)),false,'OS-protected files contain no plaintext key');
-    assert.equal(await store.get({...input,deviceId:crypto.randomUUID()}),null);
-    return device.fingerprint;
-  });
-  try { assert.equal(await prepare(),await prepare()); }
-  finally { await rm(root,{recursive:true,force:true}); }
 });
 test('native package admission rejects changed source and binary bytes', async () => {
   const root=await mkdtemp(path.join(os.tmpdir(),'trelio-native-package-'));

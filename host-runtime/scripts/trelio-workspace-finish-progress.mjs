@@ -435,12 +435,6 @@ export const createCompanySearchOperations = ({ authorize, execute, validate, cl
   }
 };
 
-/** Keep the latest bounded terminal output while reading progress immediately.
- * execFile's maxBuffer kills a long-lived child when logs fill the buffer;
- * progress must never turn a healthy save into an interrupted mutation.
- * The optional stdin is a bounded typed assistant envelope, never a native
- * credential or checkpoint secret transport. Ordinary human finish is unchanged.
- */
 export const runWorkspaceFinishProcess = (executable, args, { cwd, signal, onProgress, input, env,
   maximumCharacters = 1024 * 1024 }) => new Promise((resolve, reject) => {
   // Only the trusted skill worker opts into the existing visual envelope's
@@ -458,8 +452,6 @@ export const runWorkspaceFinishProcess = (executable, args, { cwd, signal, onPro
   child.stderr.on("data", (chunk) => {
     parse(chunk);
   });
-  // Assistant actions carry their bounded typed envelope over stdin, never
-  // credentials/content in argv. Human finish retains its existing ignore ABI.
   if (child.stdin) { child.stdin.on("error", error => { failure ??= error; }); child.stdin.end(input); }
   child.on("error", (error) => { failure = error; });
   child.on("close", (code, terminationSignal) => {

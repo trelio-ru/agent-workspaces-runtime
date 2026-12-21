@@ -27,7 +27,7 @@ const startWorker = (config, context, pageAddress = 'undefined') => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, assistantBrowserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, browserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -87,7 +87,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseWheel') await mouseWheel?.();
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mousePressed') dispatchTimes.push(['click', monotonicTime]);
-          if (assistantBrowserSecrets && method === 'Runtime.evaluate') {
+          if (browserSecrets && method === 'Runtime.evaluate') {
             if (args.expression.startsWith('globalThis.__trelioSecretBrowserApply(')) return { result: { value: { outcome: 'succeeded' } } };
             if (args.expression.startsWith('globalThis.__trelioSecretBrowserCheckFollowingClick')) return { result: { value: secretHit } };
           }
@@ -104,7 +104,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
                 { frameId: 'picker', backendNodeId: 3, mode: 'selectSingle' });
               return {};
             }
-            if (assistantBrowserSecrets) {
+            if (browserSecrets) {
               loaderId = 'new-document';
               nativeEvent({ tabId: 1 }, 'Page.frameNavigated', { frame: { id: 'main', loaderId, url: currentUrl } });
               return {};
@@ -190,10 +190,10 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     initialUrl: manualSearchProbe ? 'https://example.test/search?q=exact+query' : 'https://example.test/',
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
-    observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !assistantBrowserSecrets,
+    observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !browserSecrets,
     attachmentDownloads: Boolean(pngCodec || svgWire),
     semanticControls: !image,
-    assistantBrowserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
+    browserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
     ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context, pageAddress);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
@@ -837,7 +837,7 @@ test('discussion copy rejects an echoed credential after leaving the protected d
   const privateValue = 'fixture_private_value';
   let discussionId = 'Thread_123';
   const point = { x: 25, y: 30 };
-  const worker = await dialogWorker({ assistantBrowserSecrets: true,
+  const worker = await dialogWorker({ browserSecrets: true,
     referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'none', discussionParameter: 'thread' }],
     textObservation: message => message.controlMatch ? { controls: [{ role: 'menuitem', label: 'Link to this comment', ...point }],
       privateControlMatch: 'current-menu-item', nextControlsOffset: null } : undefined,
@@ -890,7 +890,7 @@ for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-d
   test('managed field-only fill masks the page and admits one original submit click only when proven: ' + mode, async () => {
     let worker;
     const protectedNextForm = () => mode === 'next-password-form' && worker?.counts().clicks === 1;
-    worker = await dialogWorker({ assistantBrowserSecrets: true, secretHit: mode !== 'changed-button',
+    worker = await dialogWorker({ browserSecrets: true, secretHit: mode !== 'changed-button',
       credentialCheck: protectedNextForm, textObservation: protectedNextForm });
     const original = await worker.dispatch('read-text');
     const handle = randomUUID(), targetUrl = 'https://example.test/';
@@ -930,7 +930,7 @@ for (const scenario of ['password_form_visible', 'verification_code_visible', 'c
     let worker;
     const protectedPage = () => worker?.counts().clicks > 0;
     worker = await dialogWorker({
-      assistantBrowserSecrets: true, credentialCheck: protectedPage, textObservation: protectedPage,
+      browserSecrets: true, credentialCheck: protectedPage, textObservation: protectedPage,
       protectedFormProbe(kind) {
         if (kind === 'protected-password-form' && worker.counts().clicks === 1) return { x: 25, y: 30 };
         if (kind === 'protected-password-outcome' && worker.counts().clicks === 2) {
@@ -979,7 +979,7 @@ for (const [elapsedAfterRelease, admitted] of [[10_000, true], [60_001, false]])
   test('a managed submit uses the confirmed field-only release clock: ' + elapsedAfterRelease, async () => {
     let now = Date.now();
     const clock = class extends Date { static now() { return now; } };
-    const worker = await dialogWorker({ assistantBrowserSecrets: true, clock, leaseMs: 150_000 });
+    const worker = await dialogWorker({ browserSecrets: true, clock, leaseMs: 150_000 });
     const original = await worker.dispatch('read-text');
     const handle = randomUUID();
 
@@ -1321,7 +1321,7 @@ test('manual phases release renderer emulation and a new owned attachment enable
 
 test('only an observed credential form annotates an agent observation refusal', async () => {
   let blocked = true;
-  const worker = await dialogWorker({ assistantBrowserSecrets: true,
+  const worker = await dialogWorker({ browserSecrets: true,
     textObservation: () => blocked, credentialCheck: () => blocked });
   const refusal = {
     state: 'error', reason: 'manual_control_active', authenticationDiagnostic: 'credential_form_visible',

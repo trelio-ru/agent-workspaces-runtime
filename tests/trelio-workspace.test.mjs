@@ -100,7 +100,6 @@ import {
   assertEncryptedCandidateSafe,
   readEncryptedWorkspaceContextWarning,
   assertMaterializedWorkspaceFileTypes,
-  assertPristineIncompleteWorkspaceRoots,
   applyAgentRulesHandshake,
   buildAgentWorkspaceRuntimeAgentsMarkdown,
   buildCompanyE2eeAgentSecretWrite,
@@ -136,7 +135,6 @@ import {
   resolveWorkspaceContextFileName,
   recoverBridgeHostRuntimeUpgrade,
   ensureAutomaticRunWorklog,
-  verifyRetainedAssistantHandoff,
   findTrelioWorkingFolderRoot,
   formatBridgeCommandError,
   ensureBridgeCompatibility,
@@ -174,11 +172,7 @@ import {
   retainCurrentContextObjects,
   updateCodexPluginMarketplace,
   readCodexPluginUpdateInventory,
-  readAssistantPluginPublishedRef,
-  readAssistantPluginLatestVersion,
-  inspectAssistantHookComponent,
-  verifyAssistantHookComponentIntegrity,
-  installAssistantHookComponent,
+  verifyCodexHookComponentIntegrity,
   unprotectWindowsBridgeSessionToken,
   validateHandoffTaskOutcome,
   validateEncryptedAgentWorkspaceDerivedArtifacts,
@@ -4809,9 +4803,7 @@ test("blocker checkpoint transfers the exact draft and continuation state to ano
 });
 
 for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles", "before_acceptance", "after_acceptance",
-  "accepted_dirty", "accepted_identity_changed", "lost_checkpoint", "changed_input", "changed_draft", "read_denied",
-  "assistant_lost_checkpoint", "assistant_conflicting_checkpoint", "assistant_concurrent_edit",
-  "assistant_intermediate_draft", "assistant_intermediate_draft_wrong_head"]) test(
+  "accepted_dirty", "accepted_identity_changed", "lost_checkpoint", "changed_input", "changed_draft", "read_denied",]) test(
   `bridge finish recovers saved handoff: ${recovery}`, {
   timeout: 30_000,
 }, async () => {
@@ -4824,8 +4816,6 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
     CODEX_HOME: path.join(homeDirectory, ".codex"), TRELIO_CONFIG_HOME: path.join(homeDirectory, "trelio"),
     TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1" };
   let baseHead, draftHead, originalDraftHead, latestCheckpoint = null;
-  const assistantFinish = recovery.startsWith("assistant_");
-  const intermediateDraft = recovery.startsWith("assistant_intermediate_draft");
   const outdated = ["outdated", "outdated_task"].includes(recovery);
   const interrupted = !["clean", "outdated", "outdated_task", "lingering_handles"].includes(recovery);
   let serverAccepted = false, serverCandidateHead = null, denyRecoveryRead = recovery === "read_denied";
@@ -4873,19 +4863,6 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
       }
 
       if (request.url?.endsWith("/checkpoints")) {
-        if (intermediateDraft) {
-          const payload = JSON.parse(body.toString("utf8"));
-          assert.equal(payload.checkpointType, "draft");
-          assert.equal(payload.draftHead, draftHead);
-          assert.equal(payload.assistantFinalDraft, undefined);
-          latestCheckpoint = {
-            id: "88888888-8888-4888-8888-888888888888", runId, checkpointType: "draft",
-            candidateHead: recovery.endsWith("_wrong_head") ? originalDraftHead : draftHead,
-          };
-          response.writeHead(200, { "content-type": "application/json" });
-          response.end(JSON.stringify(latestCheckpoint));
-          return;
-        }
         if (outdated && JSON.parse(body.toString("utf8")).checkpointType === "draft") {
           response.setHeader("content-type", "application/json");
           response.end(JSON.stringify({ id: "88888888-8888-4888-8888-888888888888", createdAt: new Date().toISOString() }));
@@ -4895,19 +4872,8 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
         handoffPayload = JSON.parse(body.toString("utf8"));
         assert.equal(handoffPayload.checkpointType, "handoff");
         assert.deepEqual(handoffPayload.filesChanged, ["artifacts/result.md"]);
-        if (assistantFinish) {
-          assert.equal(draftAttempts, 1, "the complete tree must already be portable when handoff is written");
-          assert.equal(handoffPayload.draftHead, draftHead);
-          assert.equal(handoffPayload.assistantFinalDraft, true);
-          assert.notEqual(draftHead, originalDraftHead);
-          assert.match((await runGit(workspaceDirectory, ["show", `${draftHead}:artifacts/result.md`])).stdout,
-            /Правка непосредственно перед finish/u);
-          assert.equal((await runGit(workspaceDirectory, ["status", "--porcelain"])).stdout, "");
-          assert.match((await runGit(workspaceDirectory, ["ls-tree", "-r", "--name-only", draftHead, "--", "worklog"])).stdout,
-            new RegExp(`-run-${runId}\\.md`, "u"));
-        } else assert.equal(handoffPayload.assistantFinalDraft, undefined);
         latestCheckpoint = { id: "99999999-9999-4999-8999-999999999999", runId,
-          checkpointType: "handoff", candidateHead: recovery === "assistant_conflicting_checkpoint" ? originalDraftHead : draftHead,
+          checkpointType: "handoff", candidateHead: draftHead,
           summary: handoffPayload.summary,
           evidenceJson: handoffPayload.evidence ?? [], filesChangedJson: handoffPayload.filesChanged ?? [],
           openQuestionsJson: handoffPayload.openQuestions ?? [],
@@ -4915,13 +4881,10 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
             ? { ...handoffPayload.nextAction, taskOutcome: handoffPayload.taskOutcome }
             : handoffPayload.nextAction ?? null,
           createdAt: new Date().toISOString() };
-        if (["lost_checkpoint", "assistant_lost_checkpoint"].includes(recovery) && handoffAttempts === 1) {
+        if (["lost_checkpoint",].includes(recovery) && handoffAttempts === 1) {
           // The record exists, but its response never reaches this process.
           request.socket.destroy();
           return;
-        }
-        if (recovery === "assistant_concurrent_edit") {
-          await writeFile(path.join(workspaceDirectory, "artifacts", "result.md"), "Отдельная локальная правка.\n", "utf8");
         }
         response.setHeader("content-type", "application/json");
         response.end(JSON.stringify(latestCheckpoint));
@@ -4933,7 +4896,7 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
         response.end(JSON.stringify({ workspace: { acceptedHead: "d".repeat(40) } }));
         return;
       }
-      if ((outdated || assistantFinish) && request.url?.endsWith("/draft")) {
+      if ((outdated) && request.url?.endsWith("/draft")) {
         draftAttempts += 1;
         assert.ok(body.byteLength > 0);
         draftHead = (await runGit(workspaceDirectory, ["rev-parse", "HEAD"])).stdout.trim();
@@ -4950,7 +4913,7 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
           response.end(JSON.stringify({ code: "WORKSPACE_OUTDATED", message: "Synthetic competing acceptance" }));
           return;
         }
-        if (interrupted && !["lost_checkpoint", "assistant_lost_checkpoint"].includes(recovery) && candidateAttempts === 1) {
+        if (interrupted && !["lost_checkpoint",].includes(recovery) && candidateAttempts === 1) {
           // The handoff was committed already. A later connection loss must
           // not make a new bridge process append the same immutable record.
           if (["after_acceptance", "accepted_dirty", "accepted_identity_changed"].includes(recovery)) {
@@ -5014,7 +4977,7 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
       origin,
       pluginVersion: PLUGIN_VERSION,
       hostRuntimeVersion: HOST_RUNTIME_VERSION,
-      scopeType: recovery === "outdated_task" || assistantFinish ? "task" : "project",
+      scopeType: recovery === "outdated_task" ? "task" : "project",
       workspaceId: "44444444-4444-4444-8444-444444444444",
       runId,
       leaseId: "55555555-5555-4555-8555-555555555555",
@@ -5085,47 +5048,6 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
       "Завершён уже сохранённый переносимый draft без искусственной правки.", "--evidence",
       "Проверен полный candidate delta относительно pinned base.", "--next-action",
       "Используйте принятый итоговый материал."];
-    if (intermediateDraft) {
-      await writeFile(path.join(workspaceDirectory, "artifacts", "result.md"), "# Новый промежуточный результат\n", "utf8");
-      // Run the production draft upload and native checkpoint in the same
-      // disposable profile used by the final-save checks below.
-      const script = `import * as common from ${JSON.stringify(pathToFileURL(bridgePath).href)};
-        const result = await common.withWorkspaceExecutionProfile({
-          kind: "digital_assistant",
-          requireToken: async () => "integration-token",
-          prepareRequest: async ({origin, pathname, options, buildHeaders}) => ({
-            url: new URL(pathname, origin), headers: buildHeaders("integration-token", options.headers || {}), options: {},
-          }),
-        }, () => common.runWorkspaceCommand(["checkpoint", "--type", "draft", "--summary", "Промежуточный результат"]));
-        console.log(JSON.stringify(result ?? null));`;
-      const saved = await execFileAsync(process.execPath, ["--input-type=module", "-e", script],
-        { cwd: workspaceDirectory, encoding: "utf8", timeout: 8_000, env: fixtureEnv });
-      const result = JSON.parse(saved.stdout.trimEnd().split("\n").at(-1));
-      assert.notEqual(draftHead, originalDraftHead);
-      assert.deepEqual(result, recovery.endsWith("_wrong_head") ? null : { taskDraftCheckpoint: {
-        workspaceId: baseMetadata.workspaceId, runId, checkpointId: latestCheckpoint.id, draftHead,
-      } });
-      assert.equal(draftAttempts, 1);
-      assert.equal(candidateAttempts, 0);
-      assert.ifError(serverError);
-      return;
-    }
-    if (assistantFinish) {
-      // Only the test HTTP profile replaces native auth. The disposable
-      // child still runs the common lock, draft upload, handoff and submit.
-      await writeFile(path.join(workspaceDirectory, "artifacts", "result.md"),
-        "# Итог\n\nПравка непосредственно перед finish.\n", "utf8");
-      finishArguments.push("--task-outcome", "no_status_change");
-      const script = `import * as common from ${JSON.stringify(pathToFileURL(bridgePath).href)};
-        await common.withWorkspaceExecutionProfile({
-          kind: "digital_assistant",
-          requireToken: async () => "integration-token",
-          prepareRequest: async ({origin, pathname, options, buildHeaders}) => ({
-            url: new URL(pathname, origin), headers: buildHeaders("integration-token", options.headers || {}), options: {},
-          }),
-        }, () => common.runWorkspaceCommand(${JSON.stringify(finishArguments.slice(1))}));`;
-      finishArguments.splice(0, finishArguments.length, "--input-type=module", "-e", script);
-    }
     if (recovery === "lingering_handles") {
       // Exercise the actual CLI through server acceptance, metadata and lock
       // cleanup. A referenced dependency handle must not retain a settled
@@ -5137,15 +5059,11 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
     }
     if (recovery === "outdated_task") finishArguments.push("--task-outcome", "no_status_change");
     const finishOptions = { cwd: workspaceDirectory, encoding: "utf8", timeout: 8_000, env: fixtureEnv };
-    if (["assistant_conflicting_checkpoint", "assistant_concurrent_edit"].includes(recovery)) {
-      const refusal = recovery === "assistant_conflicting_checkpoint"
-        ? /handoff для другой ревизии draft/u : /изменились после сохранения handoff/u;
+    if ([].includes(recovery)) {
+      const refusal = /изменились после сохранения handoff/u;
       await assert.rejects(execFileAsync(process.execPath, finishArguments, finishOptions), refusal);
       assert.equal(handoffAttempts, 1);
       assert.equal(candidateAttempts, 0, "a mismatched native handoff cannot publish a candidate");
-      if (recovery === "assistant_concurrent_edit") {
-        assert.equal(await readFile(path.join(workspaceDirectory, "artifacts", "result.md"), "utf8"), "Отдельная локальная правка.\n");
-      }
       assert.ifError(serverError);
       return;
     }
@@ -5233,10 +5151,6 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
       "reuse only the exact live handoff, preserving changed semantic input/draft");
     assert.equal(candidateAttempts, ["before_acceptance", "changed_input", "changed_draft", "read_denied"].includes(recovery) ? 2 : 1);
     assert.equal(heartbeatAttempts, ["clean", "lingering_handles", "after_acceptance"].includes(recovery) ? 3 : recovery === "lost_checkpoint" ? 4 : 6);
-    if (assistantFinish) {
-      assert.equal(draftAttempts, 1, "the confirmed handoff reuses the original portable draft after response loss");
-      assert.equal(serverCandidateHead, draftHead);
-    }
     const receipt = JSON.parse(await readFile(metadataPath, "utf8"));
     assert.equal(receipt.terminalStatus, "accepted");
     assert.equal(receipt.finishRecovery, undefined, "confirmed acceptance retires the local recovery marker");
@@ -6323,9 +6237,8 @@ test("runtime CI pins Node 22 and avoids the parent test-runner IPC", async () =
   // other platforms used 22.23.2. Exact patch parity removes that mismatch.
   // Direct execution keeps each file's node:test harness in its own process
   // and avoids the parent runner's intermittent serialized IPC corruption.
-  // Both Windows jobs pin the same patch as generic tests, the native
-  // build, tagged packaging and the two diff/receipt verifier jobs.
-  assert.equal([...workflowSource.matchAll(/node-version: 22\.23\.2/gu)].length, 8);
+  // Generic jobs, native builds and the release jobs all pin the same patch.
+  assert.equal([...workflowSource.matchAll(/node-version: 22\.23\.2/gu)].length, 7);
   assert.doesNotMatch(workflowSource, /node-version: 22(?:\s|$)/u);
   // Read only the generic job. Its adjacent job can change as CI is split.
   const genericJobSource = workflowSource.match(/^  node-tests:\n([\s\S]*?)(?=^  [\w-]+:)/mu)?.[1];
@@ -10188,14 +10101,6 @@ const buildConnectionFreeRuntimeResolutionPayload = () => {
   };
 };
 
-test("assistant source package URLs require an explicit closed transport profile", () => {
-  const payload = buildConnectionFreeRuntimeResolutionPayload();
-  payload.packageUrl = payload.packageUrl.replace("/api/agent-skills/runtime/", "/api/digital-assistants/runtime/source-skills/");
-  assert.throws(() => normalizeResolvedSkillRuntimeArtifact(payload), /runtime resolution/u);
-  assert.equal(normalizeResolvedSkillRuntimeArtifact(payload, { transportProfile: "assistant_source" }).packageUrl, payload.packageUrl);
-  assert.throws(() => normalizeResolvedSkillRuntimeArtifact(payload, { transportProfile: "https://other.test" }), /transport profile/u);
-});
-
 test("connection-free skill runtime receives member identity without synthetic connection authority", () => {
   const payload = buildConnectionFreeRuntimeResolutionPayload();
   const { companyId, memberId, skillId } = payload.localIdentity;
@@ -10397,8 +10302,6 @@ test("browser skill receives a host-bound module, policy and absolute deadline",
   assert.throws(() => buildAgentSkillRuntimeEnvironment({ artifact: resolution.artifact,
     runtimeDirectory: "/verified/runtime", executionContext,
     grantedEnvironment: { TRELIO_EXECUTION_SESSION_MODULE_URL: "file:///forged.mjs" } }), /runtime env binding/);
-  assert.throws(()=>buildAgentSkillRuntimeEnvironment({artifact:resolution.artifact,runtimeDirectory:'/verified/runtime',executionContext,
-    grantedEnvironment:{TRELIO_ASSISTANT_SOURCE_HISTORY:'1'}}), /runtime env binding/);
   // Native-supervised adapters receive diagnostics without an invented lease.
   resolution.artifact.parsedPackage = { capabilities: ["browser"] };
   const nativeEnvironment = buildAgentSkillRuntimeEnvironment({ artifact: resolution.artifact,
@@ -12369,7 +12272,7 @@ test("bridge resumes external object registration from durable per-file progress
   }
 });
 
-for (const inspectionProfile of ["human", "assistant"]) test(`bridge inspects accepted Workspace through ${inspectionProfile} profile without a Run`, async () => {
+test(`bridge inspects accepted Workspace through human profile without a Run`, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-workspace-inspect-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
   const workspaceId = "44444444-4444-4444-8444-444444444444";
@@ -12494,19 +12397,9 @@ for (const inspectionProfile of ["human", "assistant"]) test(`bridge inspects ac
     const origin = `http://127.0.0.1:${address.port}`;
     await writeTestCredential(homeDirectory, origin);
 
-    // Exercise the actual shared Git/integrity/cache reader in an isolated
-    // process. Production device/proof and resolver identity are covered in the
-    // transport suite; this fixture replaces only HTTP auth to use loopback.
     const args = ["inspect", "--origin", origin, "--workspace", workspaceId];
-    const moduleUrl = pathToFileURL(bridgePath).href;
-    const profileScript = `import * as common from ${JSON.stringify(moduleUrl)};
-      await common.withWorkspaceExecutionProfile({kind:'digital_assistant',
-        requireToken:async()=> 'integration-token',
-        prepareRequest:async({origin,pathname,options,buildHeaders})=>({url:new URL(pathname,origin),headers:buildHeaders('integration-token',options.headers||{}),options:{}}),
-        resolveInspectionDirectory:async(config)=>config+'/assistant-inspections-fixture'},
-        ()=>common.runWorkspaceCommand(${JSON.stringify(args)}));`;
     const inspectAgain = () => execFileAsync(process.execPath,
-      inspectionProfile === "human" ? [bridgePath, ...args] : ["--input-type=module", "-e", profileScript],
+      [bridgePath, ...args],
       { cwd: temporaryDirectory, encoding: "utf8", timeout: 15_000, env: { ...process.env, HOME: homeDirectory } });
     const inspected = await inspectAgain();
     const inspectionRoot = path.join(
@@ -12514,7 +12407,7 @@ for (const inspectionProfile of ["human", "assistant"]) test(`bridge inspects ac
       ".config",
       "trelio",
       "workspace-bridge",
-      inspectionProfile === "human" ? "workspace-inspections" : "assistant-inspections-fixture",
+      "workspace-inspections",
       workspaceId,
     );
     const workspaceDirectory = path.join(inspectionRoot, "workspace");
@@ -12538,9 +12431,6 @@ for (const inspectionProfile of ["human", "assistant"]) test(`bridge inspects ac
     assert.equal(index.workspace.acceptedHead, accepted.head);
     assert.equal(index.agentInstructions.path, path.join(contextDirectory, "agent-instructions.md"));
     assert.equal(await pathExists(path.join(inspectionRoot, ".trelio-run.json")), false);
-    if (inspectionProfile === "assistant") assert.equal(await pathExists(path.join(homeDirectory,
-      ".config", "trelio", "workspace-bridge", "workspace-inspections", workspaceId)), false,
-      "assistant personal profile never enters the human inspection cache");
     assert.equal(await pathExists(path.join(workspaceDirectory, ".trelio-run.json")), false);
     if (process.platform !== "win32") {
       assert.equal((await stat(workspaceDirectory)).mode & 0o222, 0);
@@ -12596,7 +12486,7 @@ for (const inspectionProfile of ["human", "assistant"]) test(`bridge inspects ac
       ".config",
       "trelio",
       "workspace-bridge",
-      inspectionProfile === "human" ? "workspace-inspections" : "assistant-inspections-fixture",
+      "workspace-inspections",
       workspaceId,
     );
     if (process.platform !== "win32") {
@@ -13010,68 +12900,6 @@ test("bridge creates one deterministic worklog entry from handoff", async () => 
   }
 });
 
-test("retained task handoff verifies the original checkpoint and every dirty byte", async () => {
-  const workspaceDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-retained-handoff-"));
-  const metadataPath = path.join(workspaceDirectory, ".fixture-metadata");
-  const runId = "11111111-1111-4111-8111-111111111111";
-  const workspaceId = "22222222-2222-4222-8222-222222222222";
-  const checkpointId = "33333333-3333-4333-8333-333333333333";
-  const write = (name, content) => writeFile(path.join(workspaceDirectory, name), content);
-  const commit = async message => {
-    await runGit(workspaceDirectory, ["add", "WORK.md"]);
-    await runGit(workspaceDirectory, ["commit", "-m", message]);
-    return (await runGit(workspaceDirectory, ["rev-parse", "HEAD"])).stdout.trim();
-  };
-  const digest = text => createHash("sha256").update(text).digest("hex");
-  try {
-    await runGit(workspaceDirectory, ["init", "--initial-branch=main"]);
-    await runGit(workspaceDirectory, ["config", "user.name", "Trelio Test"]);
-    await runGit(workspaceDirectory, ["config", "user.email", "trelio@example.test"]);
-    await write("WORK.md", "Base");
-    const baseHead = await commit("Base");
-    await write("WORK.md", "Stored portable draft");
-    const draftHead = await commit("Draft");
-    const metadata = {
-      runId, workspaceId, workspaceDirectory, baseHead, draftHead, materializedHead: draftHead, candidateHead: draftHead,
-      scopeType: "task", runAuthor: testRunAuthor, finishRecovery: { schemaVersion: 1, workspaceId, runId },
-    };
-    const summary = "Synthetic native handoff already committed.";
-    const evidence = ["Verified native operation"], questions = ["Synthetic outstanding issue"];
-    const nextActionInstruction = "Continue the original task after recovery.";
-    const contents = "Latest original replacement";
-    await write("WORK.md", contents);
-    metadata.automaticWorklogPath = await ensureAutomaticRunWorklog({
-      metadata, metadataPath, summary, evidence, candidatePaths: ["WORK.md"], openQuestions: questions, nextActionInstruction,
-    });
-    await rm(metadataPath);
-    const checkpoint = { id: checkpointId, runId, checkpointType: "handoff", candidateHead: draftHead, summary,
-      evidenceJson: evidence, filesChangedJson: ["WORK.md"], openQuestionsJson: questions,
-      nextActionJson: { instruction: nextActionInstruction, taskOutcome: "no_status_change" } };
-    const proof = { workspaceId, runId, checkpointId, draftHead,
-      handoffSha256: digest(JSON.stringify([summary, evidence, ["WORK.md"], questions, nextActionInstruction, "no_status_change"])),
-      replacements: [{ pathSha256: digest("WORK.md"), contentSha256: digest(contents) }] };
-    const verify = (current = checkpoint) => verifyRetainedAssistantHandoff({ metadata, checkpoint: current, proof });
-    assert.equal((await verify()).options.summary, summary);
-    await assert.rejects(verify({ ...checkpoint, summary: "Changed after the original save" }), /retained task handoff/u);
-    await write("WORK.md", "New unrelated draft");
-    await assert.rejects(verify(), /retained task handoff/u);
-    await runGit(workspaceDirectory, ["update-index", "--assume-unchanged", "WORK.md"]);
-    await assert.rejects(verify(), /retained task handoff/u);
-    await runGit(workspaceDirectory, ["update-index", "--no-assume-unchanged", "WORK.md"]);
-    await write("WORK.md", contents);
-    await runGit(workspaceDirectory, ["add", "WORK.md"]);
-    await assert.rejects(verify(), /Git command failed|exit code|non-zero|git/u);
-    await runGit(workspaceDirectory, ["restore", "--staged", "WORK.md"]);
-    await write("unrelated.md", "Do not save this file");
-    await assert.rejects(verify(), /retained task handoff/u);
-    await rm(path.join(workspaceDirectory, "unrelated.md"));
-    await write(metadata.automaticWorklogPath, "The original worklog was replaced");
-    await assert.rejects(verify(), /retained task handoff/u);
-    assert.equal(await readFile(path.join(workspaceDirectory, "WORK.md"), "utf8"), contents);
-  } finally {
-    await rm(workspaceDirectory, { recursive: true, force: true });
-  }
-});
 
 test("bridge repairs a legacy automatic worklog pointer inherited from the previous Run", async () => {
   const runDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-legacy-automatic-worklog-"));
@@ -13313,291 +13141,10 @@ test("bridge keeps AGENTS.md, CLAUDE.md and .trelio as protected inline control 
   assert.equal(isProtectedWorkspaceControlPath("work/CLAUDE.md"), false);
 });
 
-
-test("assistant plugin updater reuses official native CLI and rejects disabled/foreign/ref-mismatched inventory",async t=>{
-  const fs=await import('node:fs/promises'),root=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-plugin-updater-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const market=path.join(root,'market'),home=path.join(root,'codex'),name='trelio-digital-assistant',marketplace='trelio-digital-assistants';
-  const cache=v=>path.join(home,'plugins','cache',marketplace,name,v);
-  const writePlugin=async v=>{await fs.mkdir(path.join(cache(v),'.codex-plugin'),{recursive:true});await fs.mkdir(path.join(cache(v),'scripts'),{recursive:true});
-    await fs.writeFile(path.join(cache(v),'.codex-plugin','plugin.json'),JSON.stringify({name,version:v}));
-    await fs.writeFile(path.join(cache(v),'scripts','trelio-host-runtime-loader.mjs'),'// synthetic immutable loader');};
-  await writePlugin('0.1.3');await fs.mkdir(path.join(market,'.agents','plugins'),{recursive:true});
-  const writeMarket=ref=>fs.writeFile(path.join(market,'.agents','plugins','marketplace.json'),JSON.stringify({name:marketplace,
-    plugins:[{name,source:{source:'url',url:'https://github.com/trelio-ru/digital-assistants.git',ref}}]}));
-  await writeMarket('plugin-v0.1.3');let version='0.1.3',enabled=true,source='https://github.com/trelio-ru/digital-assistants.git',adds=0,prepared=null;
-  let latest='0.1.4',registered=true,sourceRef='main';
-  await fs.writeFile(path.join(home,'config.toml'),'[plugins."trelio-digital-assistant@trelio-digital-assistants"]\nenabled=true\n');
-  // Real installed Codex also reports bundled marketplaces without a Git
-  // source descriptor. They do not grant our source provenance or disappear
-  // when this updater's native source-remove result is lost.
-  const builtins=[{name:'openai-bundled',root:path.join(root,'builtin')},
-    {name:'native-default',root:path.join(root,'native'),marketplaceSource:null}];
-  const argsSeen=[];
-  const execFileCommand=async(_command,args)=>{
-    argsSeen.push(args);let value;
-    if(args[1]==='marketplace'&&args[2]==='list')value={marketplaces:[...builtins,...(registered?[{name:marketplace,root:market,marketplaceSource:{sourceType:'git',source}}]:[])]};
-    else if(args[1]==='list')value={installed:[{pluginId:`${name}@${marketplace}`,version,installed:true,enabled}]};
-    else if(args[1]==='marketplace'){
-      assert.equal(prepared,latest,'intent must precede source switching too');
-      if(args[2]==='remove'){assert.equal(args[3],marketplace);registered=false;}
-      else{assert.deepEqual(args,['plugin','marketplace','add',source,'--ref',`v${latest}`,'--json']);registered=true;sourceRef=`v${latest}`;await writeMarket(`plugin-v${latest}`);}
-      value={};
-    }else{
-      assert.deepEqual(args,['plugin','add',`${name}@${marketplace}`,'--json']);
-      assert.equal(prepared,latest,'intent must be durable before native add');adds++;version=latest;await writePlugin(version);
-      value={pluginId:`${name}@${marketplace}`,marketplaceName:marketplace,version,installedPath:cache(version)};
-    }
-    return {stdout:JSON.stringify(value)};
-  };
-  let published=false,publicationReads=0;
-  const options={profile:'assistant',environment:{CODEX_HOME:home},execFileCommand,preserveLoadedPlugin:false,
-    readLatestVersion:async()=>latest,readSource:async()=>({configured:registered,ref:sourceRef}),
-    readPublishedRef:async selection=>{publicationReads++;assert.equal(selection.profile,'assistant');assert.equal(selection.version,latest);
-      assert.ok(selection.sourceTag===undefined||selection.sourceTag===true);return published;}};
-  const before=await readCodexPluginUpdateInventory(options);assert.equal(before.version,'0.1.3');assert.match(before.treeSha256,/^[a-f0-9]{64}$/);
-  const pending=await updateCodexPluginMarketplace({...options,onlyIfNewerThan:'0.1.3',beforeInstall:()=>assert.fail('unpublished version must not acquire an install intent')});
-  assert.equal(pending.publicationPending,true);assert.equal(pending.unchanged,true);assert.equal(adds,0);assert.equal(prepared,null);assert.equal(version,'0.1.3');
-  await assert.rejects(updateCodexPluginMarketplace({...options,onlyIfNewerThan:'0.1.3',
-    readPublishedRef:async()=>{throw Error('synthetic incomplete Git read');},beforeInstall:()=>assert.fail('unknown publication must not install')}));
-  assert.equal(adds,0);assert.equal(prepared,null);published=true;
-  await updateCodexPluginMarketplace({...options,onlyIfNewerThan:'0.1.3',beforeInstall:async target=>{prepared=target;}});
-  assert.equal(adds,1);const after=await readCodexPluginUpdateInventory(options);assert.equal(after.version,'0.1.4');assert.notEqual(after.treeSha256,before.treeSha256);
-  await updateCodexPluginMarketplace({...options,onlyIfNewerThan:'0.1.4',beforeInstall:()=>assert.fail('unchanged must not install')});assert.equal(adds,1);
-  assert.equal(publicationReads,3,'both immutable refs are checked once; current needs neither another Git probe nor another add');
-  latest='0.1.3';
-  assert.equal((await updateCodexPluginMarketplace({...options,onlyIfNewerThan:'0.1.2',beforeInstall:()=>assert.fail('public metadata must not downgrade a newer native installation')})).unchanged,true);
-  latest='0.1.5';
-  assert.equal((await updateCodexPluginMarketplace({...options,onlyIfNewerThan:'0.1.4',
-    readPublishedRef:async selection=>!selection.sourceTag,beforeInstall:()=>assert.fail('missing immutable source ref must not acquire intent')})).publicationPending,true);
-  assert.equal(prepared,'0.1.4');assert.equal(adds,1);
-  latest='0.1.5';let removes=0;
-  const lost={...options,execFileCommand:async(command,args,settings)=>{
-    const result=await execFileCommand(command,args,settings);if(args[1]==='marketplace'&&args[2]==='remove'){removes++;throw Error('lost source removal response');}return result;
-  }};
-  await assert.rejects(updateCodexPluginMarketplace({...lost,onlyIfNewerThan:'0.1.4',beforeInstall:async target=>{prepared=target;}}),/lost source removal response/);
-  assert.equal(removes,1);assert.equal(adds,1,'unknown source switch never repeats target install');
-  await assert.rejects(readCodexPluginUpdateInventory(options));
-  assert.deepEqual(await readCodexPluginUpdateInventory({...options,allowMissingMarketplace:true}),{state:'marketplace_absent'});
-  for(const marketplaces of [[null],[{}],[{name:'foreign'}]])await assert.rejects(readCodexPluginUpdateInventory({
-    ...options,allowMissingMarketplace:true,execFileCommand:async()=>({stdout:JSON.stringify({marketplaces})})}),/Invalid native/);
-  await assert.rejects(readCodexPluginUpdateInventory({...options,allowMissingMarketplace:true,
-    execFileCommand:async()=>({stdout:JSON.stringify({marketplaces:[...builtins,{name:marketplace,root:market}]})})}),
-    'a present selected source without Git provenance is never an absent source');
-  await fs.writeFile(path.join(home,'config.toml'),'[plugins."trelio-digital-assistant@trelio-digital-assistants"]\nenabled=false\n');
-  await assert.rejects(readCodexPluginUpdateInventory({...options,allowMissingMarketplace:true}));
-  await assert.rejects(readCodexPluginUpdateInventory({...options,allowMissingMarketplace:true,execFileCommand:async()=>({stdout:'{}'})}));
-  registered=true;
-  enabled=false;assert.deepEqual(await readCodexPluginUpdateInventory(options),{state:'disabled'});
-  source='https://github.com/other/foreign.git';await assert.rejects(readCodexPluginUpdateInventory(options));await assert.rejects(readCodexPluginUpdateInventory({...options,allowMissingMarketplace:true}));source='https://github.com/trelio-ru/digital-assistants.git';
-  await writeMarket('main');await assert.rejects(readCodexPluginUpdateInventory(options));
-  assert.ok(argsSeen.every(args=>!args.includes('trelio-plugins')&&!args.includes('trelio-agent-workspaces@trelio-plugins')));
-});
-
-test('assistant public marketplace discovery is fixed, bounded and never executable/native-install authority',async()=>{
-  const manifest={name:'trelio-digital-assistants',plugins:[{name:'trelio-digital-assistant',source:{source:'url',url:'https://github.com/trelio-ru/digital-assistants.git',ref:'plugin-v0.1.4'}}]};
-  let calls=0;
-  const fetchResponse=async(url,options)=>{calls++;assert.equal(url,'https://raw.githubusercontent.com/trelio-ru/digital-assistants/main/.agents/plugins/marketplace.json');
-    assert.equal(options.credentials,'omit');assert.equal(options.redirect,'error');assert.equal(options.cache,'no-store');assert.equal(options.signal.aborted,false);
-    return new Response(JSON.stringify(manifest));};
-  assert.equal(await readAssistantPluginLatestVersion({fetchResponse}),'0.1.4');assert.equal(calls,1);
-  for(const response of [new Response('',{status:404}),new Response('',{status:429}),new Response('bad JSON PRIVATE_SENTINEL'),
-    new Response(Buffer.from([0xff])),new Response('x',{headers:{'content-length':String(256*1024+1)}}),
-    new Response('x'.repeat(256*1024+1)),new Response(JSON.stringify({...manifest,name:'foreign'})),
-    new Response(JSON.stringify({...manifest,plugins:[{...manifest.plugins[0],source:{...manifest.plugins[0].source,url:'https://foreign.invalid/x'}}]}))]){
-    let count=0;await assert.rejects(readAssistantPluginLatestVersion({fetchResponse:async()=>{count++;return response;}}));assert.equal(count,1);
-  }
-  const cancelled=new AbortController();cancelled.abort();
-  await assert.rejects(readAssistantPluginLatestVersion({signal:cancelled.signal,fetchResponse:()=>assert.fail('cancelled before network')}),{name:'AbortError'});
-  const late=new AbortController();await assert.rejects(readAssistantPluginLatestVersion({signal:late.signal,fetchResponse:async()=>{
-    late.abort();return new Response(JSON.stringify(manifest));}}),{name:'AbortError'});
-});
-
 for (const componentVersion of ['0.1.0','0.1.1']) {
-test(`stable assistant hook ${componentVersion} uses the SAME official installer, exact bytes and one durable attempt`,async t=>{
-  const fs=await import('node:fs/promises'),root=await fs.mkdtemp(path.join(os.tmpdir(),'assistant-hook-component-test-'));
-  t.after(()=>fs.rm(root,{recursive:true,force:true}));
-  const home=path.join(root,'codex'),market=path.join(root,'market'),name='trelio-digital-assistant-hooks',marketplace='trelio-digital-assistants';
-  const cache=v=>path.join(home,'plugins','cache',marketplace,name,v),digest=bytes=>createHash('sha256').update(bytes).digest('hex');
-  const files={'.gitattributes':'* -text\n','.codex-plugin/plugin.json':JSON.stringify({name,version:componentVersion,hooks:'./hooks/hooks.json'}),'hooks/hooks.json':'{}'};
-  for(const file of ['launch-trelio-node','launch-trelio-node.cmd','resolve-node.ps1','trelio-host-runtime-download.mjs','trelio-host-runtime-loader.mjs','trelio-host-runtime-shell.mjs','trelio-mcp-startup-budget.mjs'])files[`scripts/${file}`]='// synthetic immutable executable';
-  const inventory={schemaVersion:1,plugin:name,version:componentVersion,sharedShell:{},files:Object.entries(files).map(([p,text])=>({path:p,mode:0o644,size:Buffer.byteLength(text),sha256:digest(text)}))};
-  const bytes=JSON.stringify(inventory)+'\n',requirement={pluginId:`${name}@${marketplace}`,version:componentVersion,integritySha256:digest(bytes)};
-  const create=async()=>{
-    // Match the actual native Git-URL cache, not a directory-copy fixture:
-    // Codex leaves its real .git metadata alongside the immutable payload.
-    const sourceDirectory=path.join(root,'published-source');
-    for(const [p,text] of [...Object.entries(files),['package-integrity.json',bytes]]){
-      await fs.mkdir(path.dirname(path.join(sourceDirectory,p)),{recursive:true});await fs.writeFile(path.join(sourceDirectory,p),text);
-    }
-    await runGit(sourceDirectory,['init','-q']);await runGit(sourceDirectory,['add','.']);
-    await runGit(sourceDirectory,['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','-qm','Immutable fixture']);
-    if(componentVersion==='0.1.0')await runGit(root,['clone','--quiet','--no-hardlinks',sourceDirectory,cache(componentVersion)]);
-    else await fs.cp(sourceDirectory,cache(componentVersion),{recursive:true,filter:p=>path.basename(p)!=='.git'});
-  };
-  await fs.mkdir(path.join(market,'.agents/plugins'),{recursive:true});
-  await fs.writeFile(path.join(market,'.agents/plugins/marketplace.json'),JSON.stringify({name:marketplace,plugins:[{name,source:{source:componentVersion==='0.1.0'?'url':'git-subdir',...(componentVersion==='0.1.0'?{}:{path:'./plugin'}),url:'https://github.com/trelio-ru/digital-assistants.git',ref:`hooks-v${componentVersion}`}}]}));
-  let present=false,enabled=true,source='https://github.com/trelio-ru/digital-assistants.git',adds=0,intent=null;
-  const execFileCommand=async(_c,args)=>{
-    let result;
-    if(args[1]==='marketplace'&&args[2]==='list')result={marketplaces:[{name:marketplace,root:market,marketplaceSource:{sourceType:'git',source}}]};
-    else if(args[1]==='list')result={installed:present?[{pluginId:requirement.pluginId,version:componentVersion,installed:true,enabled}]:[]};
-    else {assert.deepEqual(args,['plugin','add',requirement.pluginId,'--json']);assert.deepEqual(intent,{...requirement,previousVersion:null});adds++;await create();present=true;
-      result={pluginId:requirement.pluginId,marketplaceName:marketplace,version:componentVersion,installedPath:cache(componentVersion)};}
-    return {stdout:JSON.stringify(result)};
-  };
-  let published=false;
-  const options={requirement,environment:{CODEX_HOME:home},execFileCommand,
-    readPublishedRef:async selection=>{assert.deepEqual(selection,{profile:'assistantHooks',version:componentVersion,signal:undefined});return published;}};
-  const marketFile=path.join(market,'.agents/plugins/marketplace.json');
-  const selectedMarket=JSON.parse(await fs.readFile(marketFile,'utf8'));
-  const validSource=selectedMarket.plugins[0].source;
-  for(const change of [{source:'local'},{path:'./other'},{ref:'main'},{sha:'a'.repeat(40)},
-    {source:componentVersion==='0.1.0'?'git-subdir':'url'}]){
-    selectedMarket.plugins[0].source={...validSource,...change};await fs.writeFile(marketFile,JSON.stringify(selectedMarket));
-    await assert.rejects(inspectAssistantHookComponent(options));assert.equal(adds,0);assert.equal(intent,null);
-  }
-  selectedMarket.plugins[0].source=validSource;await fs.writeFile(marketFile,JSON.stringify(selectedMarket));
-  assert.equal((await inspectAssistantHookComponent(options)).state,'absent');
-  const pending=await installAssistantHookComponent({...options,beforeInstall:()=>assert.fail('unpublished dependency must not record an attempt')});
-  assert.equal(pending.publicationPending,true);assert.equal(pending.matches,false);assert.equal(adds,0);assert.equal(intent,null);
-  published=true;
-  const installed=await installAssistantHookComponent({...options,beforeInstall:async record=>{intent=record;}});
-  assert.equal(installed.matches,true);assert.equal(adds,1);
-  const gitDirectory=path.join(cache(componentVersion),'.git');
-  if(componentVersion==='0.1.0'){
-    assert.equal((await fs.lstat(gitDirectory)).isDirectory(),true);
-    await assert.rejects(verifyAssistantHookComponentIntegrity(cache(componentVersion),{...requirement,filesystem:{...fs,
-      lstat:async p=>p===gitDirectory?{isDirectory:()=>true,isSymbolicLink:()=>true}:fs.lstat(p)}}),/Unsafe hook checkout metadata/);
-    const savedMetadata=path.join(root,'saved-git');await fs.rename(gitDirectory,savedMetadata);
-    await fs.writeFile(gitDirectory,'gitdir: external\n');await assert.rejects(inspectAssistantHookComponent(options),/Unsafe hook checkout metadata/);
-    await fs.rm(gitDirectory);await fs.rename(savedMetadata,gitDirectory);
-  }else{
-    await assert.rejects(fs.lstat(gitDirectory),{code:'ENOENT'});
-    await fs.mkdir(gitDirectory);
-    await assert.rejects(inspectAssistantHookComponent(options),/Unexpected hook checkout metadata/);
-    assert.equal((await fs.lstat(gitDirectory)).isDirectory(),true,'verification must preserve unexpected metadata');
-    await fs.rm(gitDirectory,{recursive:true}); // owned synthetic fixture only
-  }
-  await fs.writeFile(path.join(cache(componentVersion),'.git-extra'),'untrusted sibling');
-  await assert.rejects(inspectAssistantHookComponent(options),/Unexpected hook component file/);await fs.rm(path.join(cache(componentVersion),'.git-extra'));
-  assert.equal((await installAssistantHookComponent({...options,beforeInstall:()=>assert.fail('unchanged executable component cannot require a new install intent')})).unchanged,true);
-  enabled=false;await assert.rejects(installAssistantHookComponent(options));assert.equal(adds,1,'a human-disabled component is never enabled');enabled=true;
-  source='https://github.com/foreign/plugin.git';await assert.rejects(inspectAssistantHookComponent(options));source='https://github.com/trelio-ru/digital-assistants.git';
-  await fs.appendFile(path.join(cache(componentVersion),'scripts/trelio-host-runtime-loader.mjs'),'\n// tampered');
-  await assert.rejects(inspectAssistantHookComponent(options));assert.equal(adds,1,'changed installed bytes cannot be overwritten by replay');
-});
 
 }
 
-test('assistant publication preflight reads only one exact official public ref and preserves unknown/aborted results',async()=>{
-  const ref='refs/tags/plugin-v0.1.6',signal=new AbortController().signal;
-  let reads=0,result={stdout:'',stderr:''};
-  const readGit=async(args,options)=>{reads++;
-    assert.deepEqual(args,['-c','credential.helper=','-c','core.askPass=','ls-remote','--refs',
-      'https://github.com/trelio-ru/digital-assistants.git',ref]);
-    assert.deepEqual(options,{signal,timeout:10000,maxBuffer:16*1024,
-      env:{GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',GIT_ASKPASS:'',SSH_ASKPASS:''}});
-    return result;
-  };
-  const options={profile:'assistant',version:'0.1.6',signal,readGit};
-  assert.equal(await readAssistantPluginPublishedRef(options),false);
-  result={stdout:`${'a'.repeat(40)}\t${ref}\n`,stderr:''};assert.equal(await readAssistantPluginPublishedRef(options),true);
-  for(const value of [{stdout:result.stdout,stderr:'warning'},{stdout:'a'.repeat(1025),stderr:''},
-    {stdout:`${'a'.repeat(40)}\trefs/tags/plugin-v0.1.5\n`,stderr:''},
-    {stdout:result.stdout+result.stdout,stderr:''},{stdout:'',stderr:null},{stdout:null,stderr:''}]){
-    result=value;await assert.rejects(readAssistantPluginPublishedRef(options));
-  }
-  const count=reads;
-  for(const change of [{profile:'human'},{profile:'foreign'},{version:'../bad'},{version:'main'}])
-    await assert.rejects(readAssistantPluginPublishedRef({...options,...change}));
-  assert.equal(reads,count,'invalid selection refuses before Git');
-  await assert.rejects(readAssistantPluginPublishedRef({...options,readGit:async()=>{throw Error('synthetic network failure');}}),/network failure/);
-  const cancelled=new AbortController();cancelled.abort();
-  await assert.rejects(readAssistantPluginPublishedRef({...options,signal:cancelled.signal,readGit:()=>assert.fail('cancelled before Git')}),{name:'AbortError'});
-  const late=new AbortController();
-  await assert.rejects(readAssistantPluginPublishedRef({...options,signal:late.signal,readGit:async()=>{late.abort();return {stdout:`${'a'.repeat(40)}\t${ref}\n`,stderr:''};}}),{name:'AbortError'});
-  assert.equal(await readAssistantPluginPublishedRef({profile:'assistant',version:'0.1.6',sourceTag:true,readGit:async args=>{
-    assert.equal(args.at(-1),'refs/tags/v0.1.6');return {stdout:`${'b'.repeat(40)}\trefs/tags/v0.1.6\n`,stderr:''};}}),true);
-  await assert.rejects(readAssistantPluginPublishedRef({profile:'assistantHooks',version:'0.1.0',sourceTag:true,readGit:()=>assert.fail('invalid source tag profile')}));
-  assert.equal(await readAssistantPluginPublishedRef({profile:'assistantHooks',version:'0.1.0',readGit:async args=>{
-    assert.equal(args.at(-1),'refs/tags/hooks-v0.1.0');return {stdout:`${'b'.repeat(40)}\trefs/tags/hooks-v0.1.0\n`,stderr:''};}}),true);
-});
-
-
-// This boundary deliberately reads real Git + filesystem state. Git's clean
-// bit is insufficient: ignored files, staged-only edits and assume-unchanged
-// work must never be abandoned by a new pre-metadata recovery checkout.
-test("incomplete Workspace recovery preserves pristine bytes and refuses hidden or divergent work", async () => {
-  const { cp, rename } = await import("node:fs/promises");
-  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-partial-open-"));
-  const fresh = path.join(root, "fresh");
-  await mkdir(fresh);
-  try {
-    await runGit(fresh, ["init", "--initial-branch=main"]);
-    await runGit(fresh, ["config", "user.name", "Fixture"]);
-    await runGit(fresh, ["config", "user.email", "fixture@example.invalid"]);
-    await writeFile(path.join(fresh, "result.md"), "original\n");
-    await writeFile(path.join(fresh, ".gitignore"), "ignored.txt\n");
-    await runGit(fresh, ["add", "--all"]);
-    await runGit(fresh, ["commit", "-m", "Base"]);
-    const head = (await runGit(fresh, ["rev-parse", "HEAD"])).stdout.trim();
-    const mutations = {
-      pristine: async () => {},
-      edited: d => writeFile(path.join(d, "result.md"), "local edit\n"),
-      untracked: d => writeFile(path.join(d, "extra.md"), "local work\n"),
-      ignored: d => writeFile(path.join(d, "ignored.txt"), "local work\n"),
-      empty_directory: d => mkdir(path.join(d, "unsaved")),
-      deleted: d => rm(path.join(d, "result.md")),
-      staged_only: async d => {
-        await writeFile(path.join(d, "result.md"), "staged edit\n");
-        await runGit(d, ["add", "result.md"]);
-        await writeFile(path.join(d, "result.md"), "original\n");
-      },
-      assumed_unchanged: async d => {
-        await runGit(d, ["update-index", "--assume-unchanged", "result.md"]);
-        await writeFile(path.join(d, "result.md"), "hidden edit\n");
-      },
-      skip_worktree: async d => {
-        await runGit(d, ["update-index", "--skip-worktree", "result.md"]);
-        await writeFile(path.join(d, "result.md"), "hidden edit\n");
-      },
-      divergent_head: d => runGit(d, ["commit", "--allow-empty", "-m", "Local history"]),
-      metadata: d => writeFile(path.join(path.dirname(d), ".trelio-run.json"), "{}"),
-      unknown_root_file: d => writeFile(path.join(path.dirname(d), "notes.md"), "local work\n"),
-      missing_git: d => rm(path.join(d, ".git"), {recursive:true}),
-      git_file: async d => { await rename(path.join(d,".git"),path.join(root,"retained-git")); await writeFile(path.join(d,".git"),"gitdir: ../retained-git\n"); },
-      // Directory junctions need no symlink privilege on native Windows.
-      linked_git: async d => { await rm(path.join(d,".git"),{recursive:true}); await symlink(path.join(fresh,".git"),path.join(d,".git"),"junction"); },
-      linked_metadata: d => symlink(path.join(fresh,".git","objects"),path.join(d,".git","linked"),"junction"),
-      cancelled: async () => {},
-    };
-    // Hash every regular byte, including Git, and record links without following
-    // them. The refused operation must not even rewrite source Git metadata.
-    const capture = async directory => {
-      const rows=[];
-      const walk=async(relative="")=>{
-        for(const entry of (await readdir(path.join(directory,relative),{withFileTypes:true})).sort((a,b)=>a.name.localeCompare(b.name))){
-          const item=path.join(relative,entry.name),absolute=path.join(directory,item),info=await lstat(absolute);
-          if(info.isSymbolicLink())rows.push([item,"link"]);
-          else if(info.isDirectory()){rows.push([item,"dir"]);await walk(item);}
-          else rows.push([item,createHash("sha256").update(await readFile(absolute)).digest("hex")]);
-        }
-      };await walk();return rows;
-    };
-    for (const [kind, mutate] of Object.entries(mutations)) {
-      const partial=path.join(root,kind),directory=path.join(partial,"workspace");
-      await mkdir(partial);await cp(fresh,directory,{recursive:true});await mkdir(path.join(partial,"context"));
-      await mutate(directory);
-      const before=await capture(partial),controller=new AbortController();
-      if(kind==="cancelled")controller.abort(new Error("synthetic cancellation"));
-      const check=()=>assertPristineIncompleteWorkspaceRoots([partial],fresh,head,controller.signal);
-      if(kind==="pristine")await check();else await assert.rejects(check,undefined,kind);
-      assert.deepEqual(await capture(partial),before,kind+" source preserved");
-      await rm(partial,{recursive:true,force:true});
-    }
-  } finally { await rm(root,{recursive:true,force:true}); }
-});
 
 test("desktop names use system display names and a portable hostname fallback", async () => {
   const calls = [];

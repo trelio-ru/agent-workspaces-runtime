@@ -25,8 +25,7 @@ const fail = (code) => { const error = new Error(code); error.code = code; throw
 
 const RUN_FILE_LIMIT = 512 * 1024;
 const RUN_FILE_WRITE_LIMIT = 24 * 1024;
-export const ASSISTANT_PINNED_AUTHORITY_FILES = Object.freeze(["agent-instructions.md", "user-profile.md"]);
-const RUN_AUTHORITY_FILES = new Set([...ASSISTANT_PINNED_AUTHORITY_FILES, "run-checkpoint.json"]);
+const RUN_AUTHORITY_FILES = new Set(["agent-instructions.md", "user-profile.md", "run-checkpoint.json"]);
 const relativeRunPath = (value) => typeof value === "string" && value.length > 0
   && Buffer.byteLength(value) <= 512
   && !isProtectedWorkspaceControlPath(value)
@@ -35,45 +34,13 @@ const relativeRunPath = (value) => typeof value === "string" && value.length > 0
     && !/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/iu.test(part))
   && !["agents.md", "claude.md"].includes(value.toLowerCase());
 
-/** Close the local grammar before requesting a native receipt. The server's
- * command placeholder does not grant an OS path, filesystem option or text
- * payload on the wire. All model-facing coordinates are relative to one root
- * selected by the verified own Run. */
-export const parseAssistantRunFileCommand = (input) => {
-  const invalid = () => fail("ASSISTANT_WORKSPACE_FILE_INPUT_INVALID");
-  if (!input || typeof input !== "object" || Object.getPrototypeOf(input) !== Object.prototype) invalid();
-  const { action, source = "workspace", path: relative, offset = 0, expectedSha256, text } = input;
-  // Only the private scheduler may select the immutable checkpoint, exact own
-  // WORK file and expected hashes. No source coordinates come from the model.
-  if (action === "carry_forward" && Object.keys(input).length === 1) return { action };
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset > RUN_FILE_LIMIT) invalid();
-  const importing = action === "import_download";
-  const allowed = importing ? ["action", "path", "expectedSha256", "downloadId"] : action === "list" ? ["action", "path", "offset"] : action === "read"
-    ? ["action", "source", "path", "offset"] : action === "replace"
-      ? ["action", "path", "expectedSha256", "text"] : [];
-  if (!allowed.length || Object.keys(input).some(key => !allowed.includes(key))) invalid();
-  if (source === "authority" ? action !== "read" || !RUN_AUTHORITY_FILES.has(relative)
-    : source !== "workspace" || (action !== "list" || relative !== undefined) && !relativeRunPath(relative)) invalid();
-  if (action === "replace" || importing) {
-    if (expectedSha256 !== null && (typeof expectedSha256 !== "string" || !/^[0-9a-f]{64}$/u.test(expectedSha256))) invalid();
-    if (importing) {
-      if (!UUID.test(input.downloadId ?? "")) invalid();
-      return { action, path: relative, expectedSha256, downloadId: input.downloadId };
-    }
-    if (typeof text !== "string" || !text.isWellFormed() || text.includes("\0")
-      || Buffer.byteLength(text) > RUN_FILE_WRITE_LIMIT) invalid();
-    return { action, path: relative, expectedSha256, text };
-  }
-  return { action, ...(action === "read" ? { source } : {}), path: relative, offset };
-};
-
 // Every directory entry is checked before following it. realpath also catches
 // Windows junctions/reparse redirections. The Run root is selected and held
 // by the private host, not by the model or the opened site's filesystem.
 const assertRunFileDirectory = async (directory) => {
   const state = await fs.lstat(directory);
   if (!state.isDirectory() || state.isSymbolicLink() || !sameLocalPath(await fs.realpath(directory), directory))
-    fail("ASSISTANT_WORKSPACE_FILE_UNSAFE");
+    fail("WORKSPACE_FILE_UNSAFE");
 };
 const resolveRunFileParent = async (base, parts, create = false) => {
   await assertRunFileDirectory(base);
@@ -93,12 +60,12 @@ const sameEntry = (left, right) => left.dev === right.dev && left.ino === right.
 const readRunBytes = async (target, maximum = RUN_FILE_LIMIT) => {
   const before = await fs.lstat(target, { bigint: true });
   if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n
-    || !sameLocalPath(await fs.realpath(target), target)) fail("ASSISTANT_WORKSPACE_FILE_UNSAFE");
-  if (before.size > BigInt(maximum)) fail("ASSISTANT_WORKSPACE_FILE_LIMIT");
+    || !sameLocalPath(await fs.realpath(target), target)) fail("WORKSPACE_FILE_UNSAFE");
+  if (before.size > BigInt(maximum)) fail("WORKSPACE_FILE_LIMIT");
   const handle = await fs.open(target, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
   try {
     const opened = await handle.stat({ bigint: true });
-    if (!opened.isFile() || opened.nlink !== 1n || !sameEntry(before, opened)) fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
+    if (!opened.isFile() || opened.nlink !== 1n || !sameEntry(before, opened)) fail("WORKSPACE_FILE_CHANGED");
     const bytes = Buffer.alloc(Number(opened.size) + 1);
     let read = 0;
     while (read < bytes.length) {
@@ -107,119 +74,17 @@ const readRunBytes = async (target, maximum = RUN_FILE_LIMIT) => {
       read += bytesRead;
     }
     if (read !== Number(opened.size) || !sameEntry(opened, await handle.stat({ bigint: true })))
-      fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
+      fail("WORKSPACE_FILE_CHANGED");
     const source = bytes.subarray(0, read);
     return { bytes: source, sha256: createHash("sha256").update(source).digest("hex"), state: opened };
   } finally { await handle.close(); }
 };
-/** Read only a path resolved by the host from a native file receipt. Check
- * the actual bytes and file identity before archiving or handing them off. */
-export const readAssistantDownloadBytes = async ({filePath, sizeBytes, sha256}) => {
-  const file = await readRunBytes(filePath, LOCAL_ATTACHMENT_MAX_BYTES);
-  if (file.sha256 !== sha256 || file.bytes.length !== sizeBytes) fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
-  return file.bytes;
-};
 const readRunText = async target => {
   const { bytes, sha256, state } = await readRunBytes(target);
-  if (!isUtf8(bytes) || bytes.includes(0)) fail("ASSISTANT_WORKSPACE_FILE_NOT_TEXT");
+  if (!isUtf8(bytes) || bytes.includes(0)) fail("WORKSPACE_FILE_NOT_TEXT");
   return { text: bytes.toString("utf8"), sha256, state };
 };
 const noSplitSurrogate = (text, at) => at <= 0 || at >= text.length || !(/[\uDC00-\uDFFF]/u.test(text[at]));
-
-/** Run under the existing finish lock and a fresh native lease check. The
- * bytes stay in the private workspace, and ordinary checkpoint/finish remains
- * the only way to persist them into the accepted history. */
-export const executeAssistantRunFileCommand = async ({ root, input, assertCurrent, readDownload }) => {
-  const command = parseAssistantRunFileCommand(input);
-  // The ordinary file tool has no retired-pass authority. Only its admitted
-  // scheduled handler may translate this request into a regular CAS replace.
-  if (command.action === "carry_forward") fail("ASSISTANT_CAPABILITY_UNAVAILABLE");
-  await assertCurrent();
-  const base = path.join(root, command.source === "authority" ? "context" : "workspace");
-  const parts = command.path?.split("/") ?? [];
-  if (command.action === "list") {
-    const directory = await resolveRunFileParent(base, parts);
-    const items = [];
-    let visited = 0;
-    for await (const entry of await fs.opendir(directory)) {
-      if (++visited > 2048) fail("ASSISTANT_WORKSPACE_FILE_LIMIT");
-      if (relativeRunPath([...parts, entry.name].join("/")) && (entry.isDirectory() || entry.isFile()))
-        items.push({ name: entry.name, kind: entry.isDirectory() ? "directory" : "file" });
-    }
-    items.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-    await assertCurrent();
-    const end = command.offset + 32;
-    return { entries: items.slice(command.offset, end), nextOffset: end < items.length ? end : null };
-  }
-  const importing = command.action === "import_download";
-  const name = parts.pop();
-  const directory = await resolveRunFileParent(base, parts, (command.action === "replace" || importing) && command.expectedSha256 === null);
-  const target = path.join(directory, name);
-  if (command.action === "read") {
-    const { text, sha256 } = await readRunText(target);
-    if (command.offset > text.length || !noSplitSurrogate(text, command.offset)) fail("ASSISTANT_WORKSPACE_FILE_INPUT_INVALID");
-    let end = Math.min(command.offset + 8000, text.length);
-    if (!noSplitSurrogate(text, end)) end--;
-    await assertCurrent();
-    return { text: text.slice(command.offset, end), sha256, nextOffset: end < text.length ? end : null };
-  }
-
-  // Stage beside the private metadata, outside Git's working tree. A killed
-  // process cannot accidentally add an uncommitted temporary file to a Run.
-  await assertRunFileDirectory(root);
-  // Imported bytes come only from the host-issued, same-pass receipt. Both
-  // text and binary changes use this Run's existing atomic publication step.
-  const download = importing ? await readDownload(command.downloadId) : null;
-  const body = importing ? download.bytes : command.text;
-  const sha256 = createHash("sha256").update(body).digest("hex");
-  const updated = { sha256, state: "draft_updated", ...(importing ? { sourceKind: download.sourceKind } : {}) };
-  const temporary = path.join(root, `.trelio-edit-${randomUUID()}.tmp`);
-  const handle = await fs.open(temporary, "wx", 0o600);
-  try {
-    try { await handle.writeFile(body); await handle.sync(); }
-    finally { await handle.close(); }
-    await assertCurrent();
-    await resolveRunFileParent(base, parts);
-    let previous = null;
-    try { previous = importing ? await readRunBytes(target, LOCAL_ATTACHMENT_MAX_BYTES) : await readRunText(target); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    // A caller can recover a lost successful import by submitting the same
-    // immutable download and target; identical stored bytes need no rewrite.
-    if (importing && previous?.sha256 === sha256) return updated;
-    if ((previous?.sha256 ?? null) !== command.expectedSha256) fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
-    // Existing destinations use atomic replacement. Creation uses a hard
-    // link to the closed temp file so it cannot clobber a newly created name.
-    if (previous) {
-      if (!sameEntry(previous.state, await fs.lstat(target, { bigint: true }))) fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
-      await fs.rename(temporary, target);
-    } else {
-      try { await fs.link(temporary, target); }
-      catch (error) { if (error.code === "EEXIST") fail("ASSISTANT_WORKSPACE_FILE_CHANGED"); throw error; }
-    }
-    return updated;
-  } finally { await fs.unlink(temporary).catch(error => { if (error.code !== "ENOENT") throw error; }); }
-};
-
-/** Verify actual Git bytes, including newlines, before using an old checkpoint
- * as material in a different Run. The caller supplies a native-pinned commit
- * and an independently attested file digest. A symlink, missing file or
- * checkout filter can never substitute its bytes for a regular Git blob. */
-export const readAssistantWorkfileRevision = async ({ workspaceDirectory, revision, assistantId, sha256, signal, includeText = false }) => {
-  if (!UUID.test(assistantId) || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(revision)
-    || !/^[a-f0-9]{64}$/u.test(sha256)) fail("ASSISTANT_WORKSPACE_BINDING_CHANGED");
-  const relative = `assistants/${assistantId}/WORK.md`;
-  const entry = await readGitTreeEntry(workspaceDirectory, revision, relative,
-    { signal, timeout: 10000, env: { GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0" } });
-  if (entry?.mode !== "100644" || entry.objectType !== "blob") fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
-  return readAcceptedWorkspaceBlob({ workspaceDirectory, blobId: entry.objectId, signal }, async stream => {
-    const bytes = await readBoundedBytes({ body: stream }, includeText ? RUN_FILE_WRITE_LIMIT : RUN_FILE_LIMIT, signal);
-    try {
-      if (createHash("sha256").update(bytes).digest("hex") !== sha256 || !isUtf8(bytes) || bytes.includes(0))
-        fail("ASSISTANT_WORKSPACE_FILE_CHANGED");
-      return includeText ? bytes.toString("utf8") : undefined;
-    } finally { bytes.fill(0); }
-  });
-};
 
 export const validateWorkspaceFileLocator = ({ workspaceId, workspaceHead, filePath }) => {
   if (!UUID.test(String(workspaceId)) || !HEAD.test(String(workspaceHead))
@@ -461,8 +326,7 @@ const assertWorkspaceSearchFileHeader = (input, file, header) => {
 
 /** Stream authenticated bytes into bounded index pieces without writing plaintext. */
 export const readEncryptedWorkspaceSearchChunks = async (input, file) => {
-  const config = currentWorkspaceExecutionProfile()?.kind === "digital_assistant"
-    ? resolveCompanyContextMirrorDirectory() : resolveWorkspaceBridgeConfigDirectory();
+  const config = resolveWorkspaceBridgeConfigDirectory();
   await ensurePrivateDirectory(config);
   const root = path.join(config, "search-staging");
   await ensurePrivateDirectory(root);

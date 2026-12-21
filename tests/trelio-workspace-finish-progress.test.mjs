@@ -539,7 +539,7 @@ test("handoff recovery compares the exact decrypted intent, Run, lease and draft
 });
 
 
-test('shared finish process accepts a bounded assistant envelope on stdin with unchanged human argv ABI',async()=>{
+test('shared finish process accepts a bounded command envelope on stdin with unchanged human argv ABI',async()=>{
   const source=`let text='';for await(const chunk of process.stdin)text+=chunk;process.stdout.write(JSON.parse(text).note);`;
   const result=await runWorkspaceFinishProcess(process.execPath,['--input-type=module','-e',source],{input:JSON.stringify({note:'Только stdin'})});
   assert.equal(result.stdout,'Только stdin');

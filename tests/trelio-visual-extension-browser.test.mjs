@@ -17,7 +17,6 @@ import { handleLocalMcpMessage } from '../host-runtime/scripts/trelio-remote-mcp
 import { visualNamedProfileStorageScope, visualStandaloneStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { writePrivateJsonFile } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
-import { normalizeAssistantPrivateBrowserArguments } from '../host-runtime/scripts/trelio-assistant-transport.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
 import { syntheticDocx, syntheticEpub } from './fixtures/visual-original-zips.mjs';
 import { syntheticPng } from './fixtures/visual-test-png.mjs';
@@ -447,7 +446,7 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
         testTlsSpki: createHash('sha256').update(spki).digest('base64') };
       browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text',
         lease: { deadlineAt: Date.now() + 100_000 } });
-      browser.enableAssistantBrowserSecrets();
+      browser.enableBrowserSecrets();
       const token = createHash('sha256').update(randomUUID()).digest('hex');
       const control = createVisualControlServer({ token, dispatch: (...args) => browser.call(...args),
         secretDispatch: message => browser.secretBrowserCall(message) });
@@ -558,21 +557,12 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const displayed = visualMcpResult(emptyPassword);
       assert.equal(displayed.content.length, 1, 'a protected password observation exposes no image');
       const receipt = JSON.parse(displayed.content[0].text);
-      // Copy the field array exactly as shown to the model. The observed
-      // origins and the fixture's independent Run/Secret are still explicit.
-      const { selected: passwordInput } = await normalizeAssistantPrivateBrowserArguments({
-        schemaVersion: 1, operation: 'secret_browser_prepare',
-        parameters: { runId: randomUUID(), secretId: randomUUID(), steps: [{
-          observation: { sessionId: receipt.sessionId, frameId: receipt.frameId, siteOrigin, targetOrigin: origin },
-          fields: receipt.passwordFields,
-        }] },
-      });
       const passwordObservation = { sessionId: emptyPassword.sessionId, frameId: emptyPassword.frameId };
       const passwordBinding = await request({ operation: 'observe', ...passwordObservation, expectedOrigin: origin }).then(response => response.json());
       assert.equal(passwordBinding.state, 'observed');
       const passwordStep = {
         targetOrigin: origin, targetUrlSha256: passwordBinding.targetUrlSha256, observedFrameSha256: passwordBinding.observedFrameSha256,
-        fields: passwordInput.parameters.steps[0].fields,
+        fields: receipt.passwordFields,
       };
       const passwordContext = { ...context, fieldKeys: ['password'], targetUrlSha256: passwordBinding.targetUrlSha256, browserSteps: [passwordStep] };
       const passwordPlan = { operation: 'prepare', context: passwordContext, observation: passwordObservation };
@@ -609,12 +599,12 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
       if (afterPassword === 'signed-in') {
-        // Exercise the standalone assistant's image observation on a directly
+        // Exercise the standalone browser's image observation on a directly
         // opened password form, including its read after the protected fill.
         await browser.close();
         browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'image',
           lease: { deadlineAt: Date.now() + 35_000 } });
-        browser.enableAssistantBrowserSecrets();
+        browser.enableBrowserSecrets();
         const knownAccount = origin + '/known-account';
         const direct = await browser.call('navigate', { url: knownAccount });
         assert.equal(direct.state, 'ready', direct.reason);
@@ -657,7 +647,7 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
           await browser.close();
           browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text', standaloneBrowser: true,
             standaloneMode: mode, semanticControls: true, lease: { deadlineAt: Date.now() + 45_000 } });
-          browser.enableAssistantBrowserSecrets();
+          browser.enableBrowserSecrets();
           const owner = { kind: mode === 'normal' ? 'stdio' : 'codex', id: randomUUID() };
           const profileId = mode === 'normal' ? randomUUID() : undefined;
           const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
@@ -951,10 +941,6 @@ test('a linked HTML office viewer exposes safe menus and downloads the complete 
   await listener.listen();
   const origin = `http://127.0.0.1:${server.address().port}`;
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
-  // Exercise the actual signed hidden route used by digital assistants, even
-  // on a headed CI desktop. A native confirm is allowed to activate a windowed
-  // Chromium; the background route must preserve foreground through BOTH the
-  // confirmation and the original download, with no Save As or second GET.
   const browser = new ExtensionVisualBrowser({ dependencies, observationMode: 'text', attachmentDownloads: true, presentation: 'hidden',
     testDiagnostics: value => evidence.push(value),
     store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} },

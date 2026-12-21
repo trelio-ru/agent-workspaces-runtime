@@ -348,172 +348,17 @@ export const handleGeneratedAgentSecretSave = async (
   }
 };
 
-/** Managed generation reuses the SAME model-free generator/fingerprint and
- * Secret writer. Only a native sealed create+generate decision admits this
- * host callback. An opaque requireToken handle is never generation material.
- * Preflight/read-back occurs BEFORE key access; uncertain write is not retried. */
-export const handleAssistantGeneratedPrivateSecret = async ({ origin, input, scope, token,
-  withGenerationKey, sendRequest = request }) => {
-  const receipt = result => {
-    if (!isRecord(result) || result.created !== true || result.secret?.id !== input.clientRequestId
-      || result.secret?.scopeType !== "assistant" || result.secret?.currentVersion !== 1 || result.secret?.hasValue !== true) invalid();
-    // Project only structural receipt fields even if a broken upstream ever
-    // adds a value/fingerprint to its response. Never echo a native object.
-    return { created: true, secret: { id: result.secret.id, scopeType: "assistant", currentVersion: 1, hasValue: true } };
-  };
-  const query = new URLSearchParams(Object.fromEntries(Object.entries(input).map(([key,value])=>
-    [key,key==='neutralPlan'?JSON.stringify(value):value])));
-  const context = await (await sendRequest(origin, token,
-    "/api/agent-secrets/generated-save-context?" + query)).json();
-  if (context?.completed === true) {
-    if (!isRecord(context.receipt) || Object.keys(context).sort().join(",") !== "completed,receipt") invalid();
-    return receipt(context.receipt);
-  }
-  if (!isRecord(context) || context.schemaVersion !== 1 || context.completed !== false
-    || context.secretId !== input.clientRequestId || context.runId !== input.runId
-    || ["assistantUserId", "deviceId", "companyId", "taskId"].some(key => context[key] !== scope[key])
-    || typeof withGenerationKey !== "function") invalid();
-  const policy = normalizeGeneratedPasswordPolicy(context.fields, context.generatedFields);
-  // The exact owner decision, assistant/device, company/task, original Run and
-  // schema all separate the existing protected device key's HMAC domain.
-  return withGenerationKey(async key => {
-    const binding = { ...scope, ...input, secretId: context.secretId, fields: context.fields, policy };
-    const values = generateAgentSecretPasswordValues({ key, policy, seed: canonicalJson(binding) });
-    const requestFingerprint = buildLocalSecretRequestFingerprint({ key, source: "assistant_generated", binding: { ...binding, values } });
-    try {
-      const result = await (await sendRequest(origin, token,
-        `/api/agent-secrets/secrets/${context.secretId}/value-from-bridge`, {
-          method: "PUT", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ ...input, expectedCurrentVersion: 0, requestFingerprint, values }),
-        })).json();
-      return receipt(result);
-    } finally {
-      // Like the ordinary human primitive, immutable JS strings live only in
-      // this protected invocation; no file, clipboard or model output is used.
-      for (const key of Object.keys(values)) delete values[key];
-    }
-  });
-};
-
-/** NEW company/private cards through the SAME protected producer and genuine
- * Secret HTTP profile. Only native-neutral metadata enters this local path.
- * Company metadata/value and global private keyring AAD stay independent.
- * Preflight proves current ACL/Run and reads a committed receipt before key or
- * human input. No response failure retries begin/save or reopens a form. */
-export const handleAssistantNewSecretCreation = async ({origin,input,scope,token,withGenerationKey,
-  companyEncryption=null,onContext=()=>undefined,sendRequest=request,collectValues}) => {
-  const personal=input.holder==='assistant';
-  if(personal&&input.plan?.valueSource!=='protected_input')invalid();
-  const receipt=result=>{
-    const secret=result?.receipt?.secret;
-    if(personal){
-      if(result?.completed!==true||result.receipt?.created!==true||secret?.id!==input.clientRequestId
-        ||secret.holder!=='assistant'||secret.scopeType!=='assistant'||secret.storageMode!=='trelio'
-        ||secret.currentVersion!==1||secret.hasValue!==true)invalid();
-      return {created:true,secret:{id:secret.id,holder:'assistant',scopeType:'assistant',storageMode:'trelio',currentVersion:1,hasValue:true}};
-    }
-    if(result?.completed!==true||result.receipt?.created!==true||!UUID.test(secret?.id??'')||secret.holder!=='company'
-      ||secret.companyId!==scope.companyId||secret.scopeType!=='task'||secret.scopeId!==scope.taskId
-      ||secret.currentVersion!==(input.plan.valueSource==='empty'?0:1)||secret.hasValue!==(input.plan.valueSource!=='empty')
-      ||secret.storageMode!==(companyEncryption?'company_e2ee':'trelio')
-      ||result.receipt.setupPath!==undefined&&(typeof result.receipt.setupPath!=='string'
-        ||!new RegExp(`^/[a-z0-9][a-z0-9_-]{0,119}/agent-secrets/${secret.id}/setup/$`,'u').test(result.receipt.setupPath)))invalid();
-    return {created:true,secret:{id:secret.id,holder:'company',companyId:scope.companyId,scopeType:'task',scopeId:scope.taskId,
-      storageMode:secret.storageMode,currentVersion:secret.currentVersion,hasValue:secret.hasValue},setupPath:result.receipt.setupPath};
-  };
-  const read=async()=>{
-    const query=new URLSearchParams(Object.entries(input).map(([key,value])=>[key,key==='plan'?JSON.stringify(value):value]));
-    return (await sendRequest(origin,token,'/api/agent-secrets/generated-save-context?'+query)).json();
-  };
-  const context=await read();
-  if(context?.completed===true)return receipt(context);
-  if(context?.pending===true)throw new AgentSecretGenerateError('ASSISTANT_SECRET_INPUT_ATTEMPT_UNCERTAIN',
-    'Предыдущий ввод или сохранение не подтверждены. Проверьте исходный запрос; форма повторно не открывается.');
-  if(!isRecord(context)||context.schemaVersion!==1||context.completed!==false||!UUID.test(context.secretId??'')
-    ||context.runId!==input.runId||['assistantUserId','deviceId','companyId','taskId'].some(key=>context[key]!==scope[key])
-    ||context.valueSource!==input.plan.valueSource||!personal&&(context.scopeType!=='task'||context.scopeId!==scope.taskId)
-    ||context.storageMode!==(!personal&&companyEncryption?'company_e2ee':'trelio')||!isRecord(context.metadata)
-    ||context.metadata.name!==(personal?'Personal secret':'Company secret')||personal&&context.secretId!==input.clientRequestId||typeof withGenerationKey!=='function')invalid();
-  await onContext(context);
-  const endpoint=`/api/agent-secrets/secrets/${context.secretId}/value-from-bridge`;
-  const headers = { 'content-type': 'application/json' };
-  if (companyEncryption?.runtime?.suite) headers['x-trelio-e2ee'] = companyEncryption.runtime.suite;
-  const post=async body=>(await sendRequest(origin,token,endpoint,{method:'PUT',headers,body:JSON.stringify(body)})).json();
-  const newSecret={...context.metadata,scopeType:'task',scopeId:scope.taskId};
-  const save=async(values,key)=>{
-    if(personal){
-      // Global private values use the SAME native private keyring/AAD. Only
-      // the surrounding task question uses company E2EE; never wrap these
-      // bytes with company metadata/value markers or send a holder override.
-      const requestFingerprint=buildLocalSecretRequestFingerprint({key,source:'protected_input',
-        binding:{...scope,...input,secretId:context.secretId,fields:context.fields,values}});
-      return receipt(await post({...input,secretId:context.secretId,stage:'save',expectedCurrentVersion:0,requestFingerprint,values}));
-    }
-    let localWrite;
-    if(input.plan.valueSource==='empty'){
-      const protectedMetadata=companyEncryption?await protectNewSecretMetadata(newSecret,context,companyEncryption):null;
-      localWrite={companySlug:context.companySlug,contentProtection:companyEncryption?'company_e2ee_v1':'server_keyring_v1',
-        requestFingerprint:buildLocalSecretRequestFingerprint({key,source:'assistant_generated',binding:{...scope,...input,secretId:context.secretId,metadata:newSecret}}),
-        fieldKeys:[],values:{},newSecret:protectedMetadata?.card??newSecret,
-        ...(protectedMetadata?{encryptedPayloads:[protectedMetadata.payload]}:{})};
-    }else{
-      const transport=await buildLocalAgentSecretWrite({input:{runId:input.runId,clientRequestId:input.clientRequestId,expectedCurrentVersion:0,newSecret},
-        context,companyEncryption,token,values,source:input.plan.valueSource==='generated'?'generated':'protected_input',fingerprintKey:key});
-      // Human API permission flags are NOT authority here. The native adapter
-      // independently checks the original persisted owner decision and source.
-      localWrite=transport.localWrite;
-    }
-    const {newSecret:card,...write}=localWrite;
-    return receipt(await post({...input,secretId:context.secretId,stage:'save',expectedCurrentVersion:0,...write,
-      name:card.name,publicDescription:card.publicDescription,templateType:card.templateType,fields:card.fields}));
-  };
-  try{return await withGenerationKey(async key=>{
-    if(input.plan.valueSource==='protected_input'){
-      if(context.protectedInputStorageSupported!==true)invalid();
-      const started=await post({...input,secretId:context.secretId,stage:'begin'});
-      if(started?.started!==true||started.secretId!==context.secretId)throw new AgentSecretGenerateError('ASSISTANT_SECRET_INPUT_ATTEMPT_UNCERTAIN',
-        'Ввод не допущен либо уже был начат. Форма повторно не открывается.');
-      const collect=collectValues??collectAgentSecretThroughProtectedForm;
-      let result;
-      await collect({origin,fields:context.fields,holder:personal?'assistant':'company',persistValues:async values=>{
-        // Reread original pending attempt after human delay. Neither a stale
-        // form nor logout/Run expiry can skip the native final ACL/owner CAS.
-        const current=await read();
-        if(current?.completed===true){result=receipt(current);return;}
-        if(current?.pending!==true||current.secretId!==context.secretId)invalid();
-        result=await save(values,key);
-      }});
-      if(!result)invalid();return result;
-    }
-    const policy=input.plan.valueSource==='generated'?normalizeGeneratedPasswordPolicy(context.fields,context.generatedFields):null;
-    const values=policy?generateAgentSecretPasswordValues({key,policy,seed:canonicalJson({...scope,...input,secretId:context.secretId,fields:context.fields,policy})}):{};
-    try{return await save(values,key);}finally{for(const field of Object.keys(values))delete values[field];}
-  });
-  }catch(error){
-    // An observed transport/form failure is never a writer retry. A single
-    // exact structural read-back may prove that the original atomic write
-    // committed; otherwise keep the pending latch and original failure.
-    try{const recovered=await read();if(recovered?.completed===true)return receipt(recovered);}catch{}
-    throw error;
-  }
-};
-
-// Preserve the existing company adapter import; both holders execute the one
-// implementation above, not another form/HTTP/credential engine.
-export const handleAssistantCompanySecretCreation=handleAssistantNewSecretCreation;
-
 /** Human-entered values use the SAME protected loopback and renderer as PAT
  * setup. This is an internal host callback, never an MCP value/file producer.
  * Native callers must first persist their exact one-use capture-attempt latch,
  * then pass only the native-reviewed schema. A form opening is not a save.
- * Both corporate and personal holders share this implementation; their native
- * ACL, owner intent, AAD and atomic writer remain separate and authoritative. */
+ * The company writer retains responsibility for permissions and atomic storage. */
 export const collectAgentSecretThroughProtectedForm = async ({
   origin, fields, holder, persistValues, ...formOptions
 }) => {
   const fail = () => { throw new AgentSecretGenerateError("AGENT_SECRET_PROTECTED_INPUT_INVALID",
     "Проверьте полную схему и заполните обязательные поля. Значения не передаются в чат."); };
-  if (!["company", "assistant"].includes(holder) || typeof persistValues !== "function"
+  if (holder !== "company" || typeof persistValues !== "function"
     || !Array.isArray(fields) || fields.length < 1 || fields.length > 50
     || fields.some(field => !isRecord(field) || !FIELD_KEY.test(field.key || "") || ["nonce", "decision"].includes(field.key)
       || !boundedString(field.label, 120) || typeof field.required !== "boolean"
@@ -531,7 +376,7 @@ export const collectAgentSecretThroughProtectedForm = async ({
     terminalPersistenceFailure: true,
     renderForm: ({ nonce, errorMessage }) => renderLocalFormPage({
       title: "Сохранить доступы",
-      description: holder === "company" ? "Новый секрет компании для этой задачи" : "Новый личный секрет ассистента",
+      description: "Новый секрет компании для этой задачи",
       sections: [{ paragraphs: ["Введите значения здесь. Они не попадут в чат. Общий размер – до 8 КиБ.",
         "Эта форма не извлекает данные из браузера, аккаунтов или файлов."],
       ...(errorMessage ? { notice: { tone: "error", text: "Проверьте обязательные поля и общий размер значений." } } : {}),

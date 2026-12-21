@@ -1085,7 +1085,6 @@ const LOCAL_AGENT_INSTRUCTION_PUBLICATION_TOOLS = new Set([
   "publish_agent_instructions",
   "plan_my_agent_profile_update",
   "publish_my_agent_profile",
-  "request_assistant_profile_update",
 ]);
 const LOCAL_COMPANY_AGENT_INSTRUCTIONS_MAX_BYTES = 16 * 1024;
 const LOCAL_PROJECT_AGENT_INSTRUCTIONS_MAX_BYTES = 8 * 1024;
@@ -1149,7 +1148,7 @@ export const assertLocalAgentInstructionPublicationWithinLimit = ({
   if (typeof instructionsMarkdown !== "string") return null;
 
   const isPersonalProfile = nativeTool === "plan_my_agent_profile_update"
-    || nativeTool === "publish_my_agent_profile" || nativeTool === "request_assistant_profile_update";
+    || nativeTool === "publish_my_agent_profile";
   const isProjectScope = !isPersonalProfile && typeof rawArguments?.projectSlug === "string"
     && rawArguments.projectSlug.trim().length > 0;
   const maxBytes = isPersonalProfile
@@ -2243,28 +2242,6 @@ export const protectLocalActionArguments = async ({
   const mentions = includeTaskMentions && mentionField
     ? collectLocalRichTextMentions(normalizedArguments[mentionField], id => normalizeUuid(id, "mention ID"))
     : null;
-  if (nativeTool === 'execute_assistant_operation') {
-    const operation=normalizedArguments.operation,fields=normalizedArguments.arguments;
-    if(typeof operation!=='string'||!fields||typeof fields!=='object'||Array.isArray(fields))
-      throw new TrelioLocalContextError('LOCAL_CONTEXT_INVALID_INPUT','An exact native operation is required.');
-    // The proxy already checked the live native schema. This is only content
-    // formatting under the SAME protector, not an approval/execution alias.
-    // Deletion's local assertion selects tombstone formatting; the server
-    // independently consumes the sealed owner decision before any effect.
-    const protectedValue=await protectLocalActionArguments({nativeTool:operation,companyEncryption,mirror,
-      customFieldTypeForId,arguments:{...fields,clientRequestId:normalizedArguments.clientRequestId,
-        ...(operation==='delete_workspace'?{userRequestedDeletion:true}:{})}});
-    const {clientRequestId:_id,userRequestedDeletion:_deletion,...business}=protectedValue.value;
-    return {...protectedValue,value:{...normalizedArguments,arguments:business}};
-  }
-  if (nativeTool === 'request_assistant_action' && normalizedArguments.operation === 'execute_assistant_operation') {
-    const protectedValue=await protectLocalActionArguments({nativeTool:'execute_assistant_operation',companyEncryption,mirror,
-      customFieldTypeForId,arguments:{...normalizedArguments.fields,clientRequestId:normalizedArguments.clientRequestId}});
-    const {clientRequestId:_id,...business}=protectedValue.value;
-    normalizedArguments={...normalizedArguments,fields:business};
-    payloads.push(...protectedValue.payloads);
-    Object.assign(expectedPayloadValues,protectedValue.expectedPayloadValues);
-  }
   if (nativeTool === "register_codex_folder") {
     // A personal filesystem path shares the signed content codec, but has a
     // dedicated entity type so the generic company resolver can enforce the
@@ -2338,8 +2315,6 @@ export const protectLocalActionArguments = async ({
   });
   const stableRequestId = typeof normalizedArguments.clientRequestId === "string"
     ? normalizedArguments.clientRequestId.trim()
-    : nativeTool === "continue_assistant_workspace_action" && normalizedArguments.operation === "external_account_admit"
-      && typeof normalizedArguments.parameters?.clientRequestId === "string" ? normalizedArguments.parameters.clientRequestId
     : typeof normalizedArguments.plan?.clientRequestId === "string"
       ? normalizedArguments.plan.clientRequestId.trim()
       : "";
@@ -2354,16 +2329,7 @@ export const protectLocalActionArguments = async ({
         normalizedArguments.title, normalizedArguments.descriptionJson ?? null,
       ]));
     }
-    if (nativeTool === "request_assistant_action" && normalizedArguments.operation === "create_external_account" && objectPath === "$.fields"
-      || nativeTool === "continue_assistant_workspace_action" && normalizedArguments.operation === "external_account_admit" && objectPath === "$.parameters") {
-      // Planning and admission describe the SAME original immutable plan.
-      // Re-encryption under a new field path cannot borrow the sealed approval.
-      return deriveLocalActionEntityId(companyEncryption, `create_external_account\0${stableRequestId}\0${purpose}\0$`);
-    }
-    if (nativeTool === "call_remote_agent_skill_tool" && objectPath === "$"
-      || nativeTool === "request_assistant_action" && normalizedArguments.operation === "call_remote_agent_skill_tool" && objectPath === "$.fields") {
-      // Owner planning nests the SAME full arguments under fields. Final
-      // admission must derive the identical immutable payload, not invent a
+    if (nativeTool === "call_remote_agent_skill_tool" && objectPath === "$") {
       // second marker that could not match the sealed native owner intent.
       return deriveLocalActionEntityId(companyEncryption,
         `call_remote_agent_skill_tool\0${stableRequestId}\0${purpose}\0$`);
@@ -2576,16 +2542,8 @@ export const protectLocalActionArguments = async ({
         && (Object.hasOwn(current, "color") || Object.hasOwn(current, "isFinal"));
       const acceptedCommentPath = nativeTool === "create_comment" && field === "filePath"
         && /^\$\.encryptedFiles\[\d+\]$/u.test(objectPath);
-      const remoteArguments = field === "arguments" && (nativeTool === "call_remote_agent_skill_tool" && objectPath === "$"
-        || nativeTool === "request_assistant_action" && normalizedArguments.operation === "call_remote_agent_skill_tool" && objectPath === "$.fields");
-      const skillArguments = nativeTool === "continue_assistant_workspace_action" && normalizedArguments.operation === "skill_run"
-        && objectPath === "$.parameters" && field === "encryptedArguments";
-      const secretRecipe = nativeTool==='continue_assistant_workspace_action'&&normalizedArguments.operation==='secret_skill_prepare'
-        &&objectPath==='$.secretRecipe'&&field==='command';
-      const signupField = (nativeTool === "request_assistant_action" && normalizedArguments.operation === "create_external_account" && objectPath === "$.fields"
-        || nativeTool === "continue_assistant_workspace_action" && normalizedArguments.operation === "external_account_admit" && objectPath === "$.parameters")
-        ? ({siteOrigin:"external_origin",purpose:"external_purpose",signupPlan:"external_signup_plan"})[field] : undefined;
-      const protectedField = (signupField || remoteArguments || skillArguments || secretRecipe || acceptedCommentPath || LOCAL_ACTION_PROTECTED_FIELDS.has(field))
+      const remoteArguments = field === "arguments" && nativeTool === "call_remote_agent_skill_tool" && objectPath === "$";
+      const protectedField = (remoteArguments || acceptedCommentPath || LOCAL_ACTION_PROTECTED_FIELDS.has(field))
         && !statusDictionaryLabel
         && !isEmptyLocalActionValue(child)
         && !isEncryptedLocalActionMarker(child)
@@ -2597,13 +2555,11 @@ export const protectLocalActionArguments = async ({
           || nativeTool === "upsert_registry_rows"
         );
       if (protectedField) protectedEntries.push([field, child,
-        signupField ?? (remoteArguments ? "remote_arguments_json" : skillArguments ? "skill_arguments_json" : secretRecipe ? "skill_setup_command_json" :
+        (remoteArguments ? "remote_arguments_json" :
         // The existing `reason` input is already encrypted by older hosts.
         // They fail closed on the new field contract without sending plaintext.
         acceptedCommentPath ? "file_path" : nativeTool === "delete_workspace" && field === "reason"
           ? "deletion_reason"
-          : field === "options" && ["ask_assistant_owner", "resolve_assistant_intake"].includes(nativeTool)
-            ? "answer_options_json"
             : LOCAL_ACTION_PROTECTED_FIELDS.get(field))]);
       else result[field] = await visit(child, `${objectPath}.${field}`);
     }
@@ -3721,7 +3677,7 @@ const resolveLocalCompanyProvider = async ({
   const cacheKey = companyContextSessionKey(origin, companySlug);
   // A provider retained by company alone may carry a different bridge. Both
   // managed and bound Codex invocations keep their credentials invocation-local.
-  const cacheable = !nativeCodexBridge() && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant";
+  const cacheable = !nativeCodexBridge();
   if (cacheable && allowCached && !requirePlain && localCompanyProviderCache().has(cacheKey)) {
     return localCompanyProviderCache().get(cacheKey);
   }
@@ -4088,10 +4044,7 @@ const buildWorkspaceRecord = async ({
   const binding = { workspaceId: workspace.id, acceptedHead: workspace.acceptedHead };
   const cached = await searchCache?.readWorkspace?.(binding);
   if (cached !== null && cached !== undefined) return { ...workspace, documents: cached };
-  // Managed assistants pass an opaque credential binding through the same
-  // mirror builder. The optional inventory is only for a paired human bridge.
-  const includeSearchFileInventory = currentWorkspaceExecutionProfile()?.kind !== "digital_assistant"
-    && typeof token === "string" && token.startsWith("twb_");
+  const includeSearchFileInventory = typeof token === "string" && token.startsWith("twb_");
   const documents = await readEncryptedWorkspaceSearchDocuments({
     origin,
     token,
@@ -8974,8 +8927,6 @@ export const readLocalProjectionWithRevisionRefresh = async ({
 };
 
 const getReadyMirror = async ({ origin, companySlug, forceSync = false, signal, onProgress }) => {
-  const managed = currentWorkspaceExecutionProfile()?.kind === "digital_assistant";
-  forceSync ||= managed;
   const provider = await resolveLocalCompanyProvider({
     origin,
     companySlug,
@@ -9039,7 +8990,6 @@ const getReadyMirror = async ({ origin, companySlug, forceSync = false, signal, 
     signal,
     onProgress,
   });
-  if (managed) return { ...synced, token, companyEncryption, requestOrigin };
   if (synced.syncInProgress) {
     // A readable fallback keeps this single request available while another
     // process owns the writer, but it is not proof of startup freshness. Do
@@ -9261,8 +9211,6 @@ const createMirrorReader = ({ spawnReader, idleMs = 600_000, stopGraceMs = 5000 
   } };
 };
 
-// Human MCP only. The assistant has its own short-lived process and scoped
-// credentials. Neither its identity nor a human grant can cross that boundary.
 const isolateMirror = () => !IS_HUMAN_SEARCH_READER && !IS_PROJECTION_READER && !currentWorkspaceExecutionProfile();
 
 export const readIsolatedProjection = async ({ origin, provider, companySlug, selection, signal, spawnReader }) => {
@@ -9730,7 +9678,6 @@ export const handleTrelioLocalContextOperation = async (
       return readFreshExactContextDocument({ companySlug, nativeTool, input,
         selection: documentSelection, provider, signal, unfiledQueue });
     }
-    if(profile?.kind==="digital_assistant" && source?.type==="context")return readFreshManagedContextDocument({origin,companySlug,selection:source,provider,profile,signal});
     // Historical aliases and older servers need discovery of this domain only.
     // A failed capable exact read never reaches this compatibility branch.
     if (contextReadProjection(nativeTool, input))
@@ -12448,11 +12395,7 @@ export const executeTrelioWorkspaceActionOperation = async (
       ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
     });
     const openingRun = invocation.operation === "open";
-    // The managed assistant's child-process receipt has a closed schema. Its
-    // facade issues logical authority reads after open, so the human MCP plan
-    // and its local paths belong only to the ordinary client response.
-    const includeAuthorityReadPlan = (openingRun || invocation.operation === "inspect")
-      && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant";
+    const includeAuthorityReadPlan = (openingRun || invocation.operation === "inspect");
     const needsRunIdentity = openingRun && (heartbeatManager || runBridge === runWorkspaceBridge);
     let workspaceDirectory;
     if (needsRunIdentity || includeAuthorityReadPlan) {
@@ -12676,12 +12619,6 @@ export const executeTrelioWorkspaceActionOperation = async (
         )
       : null;
     if (openRecovery) {
-      // LOCAL/DRAFT positively refuse replacement of the source tree, rather
-      // than reporting an ambiguous failed save. Their exact Run can open in
-      // its deterministic sibling without asking a human to move old files.
-      // Directory ambiguity, unknown/live old Runs and transport/ACL failures
-      // retain their original refusal. A trusted assistant profile additionally
-      // checks its private root through the existing host-only selector.
       const recoverable = recoveryRunId && [
         "TRELIO_WORKSPACE_LOCAL_RECOVERY_REQUIRED", "TRELIO_WORKSPACE_DRAFT_RECOVERY_REQUIRED",
       ].includes(openRecovery.code);

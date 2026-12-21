@@ -168,12 +168,6 @@ Local company search и Workspace-file search возвращают один ко
 неизвестный operation ID не разрешает blind retry.
 [Контракт](docs/agent-workspace-runtime.md#finish-progress).
 
-Tagged artifact собирается на GitHub только после проверки successful PR gate
-того же exact SHA на Linux/macOS/Windows и ARM64. [CI-профиль](docs/runtime-ci.md)
-выбирается по полному pinned base/head diff: только closed assistant orchestration
-сохраняет узкий набор, остальные изменения – full. Tag заново проверяет Git diff,
-receipt и exact run/attempt jobs перед загрузкой native artifact. Main/tag не
-повторяют уже зелёные проверки; новый source SHA сначала проходит новый PR gate.
 
 ### Поиск Python для Agent Skills
 
@@ -188,12 +182,6 @@ Python runtime требует Python 3.10+ и использует фиксир�
 права администратора для этого не требуются. Нестандартные директории, venv
 и WindowsApps aliases не добавляются автоматически.
 
-Если подходящего интерпретатора нет, общий resolver возвращает
-`TRELIO_SKILL_PYTHON_REQUIRED` до запуска provider. Assistant setup сохраняет
-этот code вместо общего `ASSISTANT_SOURCE_SETUP_UNAVAILABLE`: установите
-официальный Python в стандартный каталог текущего Windows-пользователя и
-повторно проверьте prerequisite. Это не повод перепривязывать аккаунт, менять
-PATH/права или повторять неизвестный результат входа.
 
 Profile текущей OS identity определяется через `os.userInfo()`, без выбора
 пользователя из окружения навыка. Canonical executable не может находиться в
@@ -462,11 +450,6 @@ Runtime не выбирает другую версию plugin cache и не м�
 
 ## Локальная разработка
 
-Механика inbox цифрового ассистента находится в
-[`trelio-assistant-inbox.mjs`](host-runtime/scripts/trelio-assistant-inbox.mjs).
-Это библиотека SQLite без модели, сетевых запросов или daemon entrypoint.
-[Контракт](docs/assistant-inbox.md) описывает cursor/queue/ack, отказ от blind
-replay и границы ещё не подключённых provider/Codex adapters.
 
 Требуются Node.js 22+ и standalone Git 2.28+.
 
@@ -669,18 +652,3 @@ Tag workflow загружает native artifact только из успешно
 Package builder требует metadata с SHA исходника, размером/SHA и PE machine
 каждого binary; missing/stale input блокирует сборку. Готовые helpers входят
 в общий подписанный runtime и проверяются stable loader вместе с его файлами.
-
-## Assistant runtime-owned cycles
-
-[Scheduler and native adapter contract](docs/assistant-scheduler.md) describes
-cyclic task scheduling, atomic inbox completion and exact native Codex read-back.
-These components do not install or activate an autonomous assistant by themselves.
-Explicit [Windows autostart](docs/assistant-scheduler.md#per-user-windows-autostart)
-setup registers the paired user's supervisor and reads its actual OS state;
-it does not provide automatic logon or establish business readiness.
-
-Maintainer integration and release reservation use the [shared FIFO coordinator](docs/git-coordination.md).
-
-Signed visual `manualCompletion` can close its own human-login window after two
-stable exact-origin UI confirmations, through the existing stop/save gate.
-Unknown challenges remain manual; see [visual contract](docs/visual-browser.md).

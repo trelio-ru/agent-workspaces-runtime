@@ -206,11 +206,8 @@ export const protectNewSecretMetadata = async (card, context, companyEncryption)
   };
 };
 
-/** Shared logical-write fingerprint before randomized encryption. The private
- * key never leaves the caller; native assistant ownership supplies a different
- * domain/binding without inventing human consent flags or a second codec. */
 export const buildLocalSecretRequestFingerprint = ({ key, source, binding }) => {
-  if (!Buffer.isBuffer(key) || !key.length || !["chat", "generated", "assistant_generated", "protected_input"].includes(source)) invalid();
+  if (!Buffer.isBuffer(key) || !key.length || !["chat", "generated", "protected_input"].includes(source)) invalid();
   return crypto.createHmac("sha256", key).update(`trelio:local-secret-${source}:v1\0`)
     .update(canonicalJson(binding)).digest("hex");
 };

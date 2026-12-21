@@ -177,7 +177,7 @@ export const browserFillBinding = (context) => {
     || !Array.isArray(context.fieldKeys) || context.fieldKeys.length < 1
     || context.fieldKeys.some((key) => !/^[a-z][a-z0-9_]{0,63}$/u.test(key))
     || new Set(context.fieldKeys).size !== context.fieldKeys.length
-    || context.holder !== undefined && context.holder !== 'assistant'
+    || context.holder !== undefined
     || !/^[0-9a-f]{64}$/u.test(context.targetUrlSha256 || "")) {
     throw new SecretBrowserFillError("Некорректный browser-fill context.");
   }
@@ -252,7 +252,7 @@ export const browserFillBinding = (context) => {
     grantId: context.grantId, runId: context.runId, secretVersion: context.secretVersion,
     deliveryMode: context.deliveryMode, executable: context.executable,
     fieldKeys: context.fieldKeys, clientFamily: context.clientFamily ?? null,
-    ...(context.holder === 'assistant' ? { holder: 'assistant' } : {}),
+    ...({}),
     targetOrigin: context.targetOrigin, targetUrlSha256: context.targetUrlSha256,
     browserSteps: normalized,
   };

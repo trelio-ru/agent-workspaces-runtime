@@ -28,7 +28,7 @@ const reportFinishProgress = (stage, counts = {}) => {
   writeFinishProgress({ stage, ...counts });
 };
 
-import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHumanInputSetupCommand, readSkillHumanInputSetupCommands, deliverSkillSetupEnvironment, assertAssistantTaskSkillCommand, assistantTaskArtifactFromOutput, matchesHistoricalReplyHeaders,
+import { readSkillSecretSetupCommand, readSkillSecretSetupCommands, readSkillHumanInputSetupCommand, readSkillHumanInputSetupCommands, deliverSkillSetupEnvironment,
   readSkillSecretAccountProfile, readSkillSecretAccountValues, splitSkillSecretAccountArguments, decodeAgentSecretFileValue } from "./trelio-skill-secret-setup.mjs";
 import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserControllerEnabled, parseBrowserControllerArguments,
   BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge,
@@ -40,7 +40,7 @@ import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnviro
 import {
   FIPPO_RUNTIME_SERVER, FIPPO_RUNTIME_PROFILE, CODEX_RUNTIME_LOCAL_SERVER, CODEX_RUNTIME_REMOTE_SERVER, CODEX_RUNTIME_UNIFIED_PROFILE,
   configureCodexStandaloneMcp, diagnoseCodexStandaloneMcp, resolveCodexConfigPath,
-  readCodexPluginEnablement, readCodexAssistantMarketplaceSource,
+  readCodexPluginEnablement,
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
 import { readRuntimeChatBinding, readClaudeChatBinding, normalizeRuntimeChatId, loadNativeCodexBridgeToken,
@@ -77,7 +77,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
-import { assistantArtifactPathDigest, isDirectModuleInvocation, isLocalPathInside, sameLocalPath, nodeChildEnvironment } from "./trelio-local-path.mjs";
+import { isDirectModuleInvocation, isLocalPathInside, sameLocalPath, nodeChildEnvironment } from "./trelio-local-path.mjs";
 import {
   buildEncryptedWorkspaceProjectionRecord, materializeEncryptedWorkspaceChain,
   prepareCachedEncryptedWorkspaceFile, uploadEncryptedWorkspaceFile,
@@ -164,7 +164,7 @@ import {
  * model. A profile can only replace transport inside its own async call. The
  * native Workspace algorithms and backend admission remain authoritative. */
 const workspaceExecutionProfileStorage = new AsyncLocalStorage();
-const denyWorkspaceExecutionProfile = () => { throw Object.assign(new Error('Workspace execution profile is unavailable.'), { code:'ASSISTANT_WORKSPACE_PROFILE_DENIED' }); };
+const denyWorkspaceExecutionProfile = () => { throw Object.assign(new Error('Workspace execution profile is unavailable.'), { code:'WORKSPACE_PROFILE_DENIED' }); };
 export const currentWorkspaceExecutionProfile = () => {
   const current=workspaceExecutionProfileStorage.getStore();
   // A timer/child async resource surviving its action may not fall back to the
@@ -222,7 +222,7 @@ export const AGENT_REPLY_LANGUAGE_RULE =
 // The same materialized folder can be resumed from an older registration or
 // a new client with different names. The returned action owns the exact route.
 export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
-  workspaceContextFileName = WORKSPACE_CONTEXT_FILE_NAME, { assistant = false } = {},
+  workspaceContextFileName = WORKSPACE_CONTEXT_FILE_NAME, { } = {},
 ) => { const lines = [
   "# Инструкции папки",
   "",
@@ -263,22 +263,7 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "- Сначала сообщай человеку итог и требуемое решение, не SHA/UUID/Run status. Candidate отправляй только через bridge. Если Fippo отклонил устаревший base head, начни новый Run и перенеси изменения осознанно; не переписывай protected refs и не обходи conflict guard.",
   "",
 ];
-  if (!assistant) return lines.join("\n");
-  // These human-only instructions are replaced only for the trusted
-  // assistant execution profile. Immutable actorRole in pinned instructions
-  // owns authority; this protected local bootstrap adds no permissions.
-  const humanPrefixes = ["- Для изменения личного профиля", "- Native Fippo MCP", "- Выполняй returned",
-    "- При наличии `../context/workspace-files.json`",
-    "- До финального ответа", "- Комментарий, статус", "- Заверши Run action"];
-  return [...lines.filter(line => !humanPrefixes.some(prefix => line.startsWith(prefix))),
-    "## Digital assistant execution",
-    "",
-    "- Read the complete pinned agent-instructions.md and user-profile.md after open and every compaction. Use use_assistant_workspace_files with the opened runIdentity and command {action:\"read\",source:\"authority\",path:<file name>}. The versioned actor role specializes human-only clauses; it never expands company/task ACL, model policy or owner authority.",
-    "- Use only the dedicated trelio-assistant MCP and returned continue_assistant_workspace_action. Never substitute human OAuth, approval flags or the human proposal App. Follow assistant-task-worker for your own accepted WORK.md and recurring pass lifecycle.",
-    "- Profile/company-rule changes, sensitive actions and missing capabilities require the owner decision channel. If it is unavailable, preserve the blocker; do not fall back to a human flow on this computer.",
-    "- Finish through the returned shared Workspace action with evidence and no_status_change. Accepted files do not publish a comment, change task state or close a pass. Use the dedicated task policy for task actions, then complete_assistant_pass with the accepted evidence.",
-    "",
-  ].join("\n");
+  return lines.join("\n");
 };
 export const AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN =
   buildAgentWorkspaceRuntimeAgentsMarkdown();
@@ -452,10 +437,6 @@ const PERSONAL_SKILL_STORAGE = {
   clientCatalogues: LEGACY_SKILL_ACCOUNT_PROFILES.map(profile => ({ profile, directory: skillProfileDirectory(profile) })),
 };
 
-/** Only a selected human account's host-owned locator changes this directory.
- * Migrated accounts keep their existing ciphertext, OS key and active worker
- * at the original address. New personal accounts use the ordinary device root.
- * Guest, managed-assistant and standalone sessions retain their own paths. */
 export const resolveSkillVisualStorageDirectory = profile => {
   if (profile === undefined) return resolveWorkspaceBridgeConfigDirectory();
   if (!LEGACY_SKILL_ACCOUNT_PROFILES.includes(profile)) throw new Error("VISUAL_IDENTITY_INVALID");
@@ -796,9 +777,6 @@ const MAX_INLINE_TEXT_BYTES = 4 * 1024 * 1024;
 const TARGET_INLINE_GIT_TREE_BYTES = 48 * 1024 * 1024;
 const MAX_ENCRYPTED_WORKSPACE_TREE_BYTES = 100 * 1024 * 1024;
 const MAX_ENCRYPTED_WORKSPACE_FILE_COUNT = 20_000;
-// Run metadata contains decoded authority snapshots and local inventories. It
-// is larger than a file-command envelope but still bounded at the local fd.
-const MAX_ASSISTANT_RUN_METADATA_BYTES = 32 * 1024 * 1024;
 const ENCRYPTED_WORKSPACE_PROJECTION_HASH_BATCH_SIZE = 64;
 const ENCRYPTED_WORKSPACE_BROWSER_PROJECTION_MAGIC = Buffer.from("TRELIOP1", "ascii");
 const ENCRYPTED_WORKSPACE_BROWSER_PROJECTION_CONTENT_TYPE =
@@ -1130,15 +1108,8 @@ const installDirectory = () => !brandedInstall() ? resolveWorkspaceBridgeConfigD
     ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Fippo", "workspace-bridge")
     : path.join(os.homedir(), ".config", "fippo", "workspace-bridge");
 const standaloneEntry = () => brandedInstall() ? "fippo.mjs" : CODEX_STANDALONE_SHELL_FILES[0];
-const codexStandaloneShells = (configDirectory,assistant=false) =>
-  path.join(configDirectory,"native-clients","codex",assistant?"assistant-shells":"shells");
-export const codexAssistantStandaloneShellsDirectory = environment =>
-  codexStandaloneShells(resolveWorkspaceBridgeConfigDirectory({environment}),true);
-export const isCodexAssistantStandaloneShell = (environment=process.env) => {
-  const root=environment.TRELIO_PLUGIN_ROOT;
-  return typeof root==="string"&&path.isAbsolute(root)&&/^[a-f0-9]{64}$/u.test(path.basename(root))
-    &&sameLocalPath(path.dirname(root),codexAssistantStandaloneShellsDirectory(environment));
-};
+const codexStandaloneShells = (configDirectory) =>
+  path.join(configDirectory,"native-clients","codex","shells");
 
 /**
  * Inspect only the exact bundle that loaded this bridge. Cache scanning could
@@ -1927,8 +1898,7 @@ const bridgeBinaryRoutes = {
 const isBridgeBinaryTransfer = (pathname, options) => {
   const [route] = pathname.split("?", 1);
   const method = options.method ?? "GET";
-  if (method === "GET" && ["/api/agent-skills/runtime/package",
-    "/api/digital-assistants/runtime/source-skills/package"].includes(route)) return true;
+  if (method === "GET" && route === "/api/agent-skills/runtime/package") return true;
   const prefix = "/api/agent-workspaces/";
   return route.startsWith(prefix) && (method === "GET" || options.duplex === "half" || Buffer.isBuffer(options.body))
     && bridgeBinaryRoutes[method]?.some(pattern => pattern.test(route.slice(prefix.length)));
@@ -3330,11 +3300,6 @@ export const readPrivateJsonFile = async (
   }
 };
 
-export const readAssistantWorkspaceRunMetadata = (rootDirectory) => readPrivateJsonFile(
-  path.join(rootDirectory, ".trelio-run.json"),
-  { maximumBytes: MAX_ASSISTANT_RUN_METADATA_BYTES },
-);
-
 const readFallbackCredentials = async () => {
   await ensurePrivateDirectory(CONFIG_DIRECTORY);
   try {
@@ -3631,10 +3596,6 @@ export const isStableVersionAtLeast = (rawVersion, rawMinimumVersion) => {
   return true;
 };
 
-// Installed shells/components use ONE immutable-code retention engine. Profiles are
-// closed host constants, never tool input or discovery of another cache version.
-// Separate code-copy namespaces preserve the human store's legacy metadata and
-// keep an assistant lifecycle from restoring the human plugin (or vice versa).
 const codexRetentionProfiles = Object.freeze({
   human: Object.freeze({ name: "trelio-agent-workspaces", marketplace: CODEX_MARKETPLACE_NAME,
     pluginId: CODEX_PLUGIN_ID, directory: CODEX_PLUGIN_RETENTION_DIRECTORY,
@@ -3643,18 +3604,6 @@ const codexRetentionProfiles = Object.freeze({
     pluginId: "trelio-agent-workspaces-hooks@trelio-plugins",
     directory: path.join(CONFIG_DIRECTORY, "codex-human-hook-plugin-retention"),
     repository: CODEX_OFFICIAL_MARKETPLACE_SOURCE }),
-  assistant: Object.freeze({ name: "trelio-digital-assistant", marketplace: "trelio-digital-assistants",
-    pluginId: "trelio-digital-assistant@trelio-digital-assistants",
-    directory: path.join(CONFIG_DIRECTORY, "codex-assistant-plugin-retention"),
-    repository: "https://github.com/trelio-ru/digital-assistants.git" }),
-  // Native Codex pins ALL files in a hook-owning bundle. This separately
-  // installed, immutable executable component has no MCP/skills or mutable
-  // main-version metadata. Reuse the same verifier/retention engine; do not
-  // migrate trust, rewrite hashes or smuggle changing files into exclusions.
-  assistantHooks: Object.freeze({ name: "trelio-digital-assistant-hooks", marketplace: "trelio-digital-assistants",
-    pluginId: "trelio-digital-assistant-hooks@trelio-digital-assistants",
-    directory: path.join(CONFIG_DIRECTORY, "codex-assistant-hook-plugin-retention"),
-    repository: "https://github.com/trelio-ru/digital-assistants.git" }),
 });
 const codexRetentionProfile = profile => {
   if (!Object.hasOwn(codexRetentionProfiles, profile)) throw new Error("Unknown plugin retention profile.");
@@ -3776,11 +3725,6 @@ const inspectImmutableCodexPluginTree = async (
         repackHash.update(`:${bytes.byteLength}:`);
         repackHash.update(bytes);
       }
-      // A native re-clone of a detached immutable distribution may carry a
-      // newer INACTIVE main ref/tag inventory and more valid packed history.
-      // This comparison is usable ONLY for hook-free assistant main bundles,
-      // with identical detached HEAD/commit content and decoded object checks.
-      // Config/hooks/alternates/loose objects/all package bytes stay strict.
       if (!checkoutState && !objectPack && ![".git/packed-refs", ".git/refs/heads/main"].includes(relativePath)) {
         recloneHash.update(`${Buffer.byteLength(relativePath, "utf8")}:`);
         recloneHash.update(relativePath, "utf8");
@@ -3996,27 +3940,11 @@ const matchesRetainedCodexPluginTree = async (entry, retained, existing) => {
       || existing.hasCheckoutMetadata && retained.hasCheckoutMetadata
         && existing.payloadTreeSha256 === retained.payloadTreeSha256) return true;
     if (!existing.hasCheckoutMetadata || !retained.hasCheckoutMetadata) return false;
-    let selectedCommit = null;
-    if (existing.repackTreeSha256 !== retained.repackTreeSha256) {
-      if (entry.profile !== "assistant" || existing.recloneTreeSha256 !== retained.recloneTreeSha256) return false;
-      // Never extend the hook-owner/legacy human comparison. Only a main
-      // bundle explicitly delegating its hooks to the independent immutable
-      // component can ignore inactive native clone refs. An inline/default
-      // hook declaration or any executable hook path keeps the strict refusal.
-      if (!await readAssistantHookComponentRequirement(entry.pluginDirectory)) return false;
-      const manifest = JSON.parse(await fs.readFile(path.join(entry.pluginDirectory, ".codex-plugin/plugin.json"), "utf8"));
-      if (Object.hasOwn(manifest, "hooks")) return false;
-      for (const name of ["hooks", "hooks.json"]) {
-        try { await fs.lstat(path.join(entry.pluginDirectory, name)); return false; }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
-      }
-      selectedCommit = (await fs.readFile(path.join(entry.pluginDirectory, ".git/HEAD"), "utf8")).trim();
-      if (!/^[a-f0-9]{40}$/u.test(selectedCommit)) return false;
-    }
+    if (existing.repackTreeSha256 !== retained.repackTreeSha256) return false;
     const signal = AbortSignal.timeout(10_000); // ONE budget for both object stores.
-    const before = await readRetainedPluginGitObjects(entry.pluginDirectory, signal, selectedCommit);
-    const after = await readRetainedPluginGitObjects(entry.installedPath, signal, selectedCommit);
-    if (selectedCommit === null ? before !== after : before.selectedSha256 !== after.selectedSha256) return false;
+    const before = await readRetainedPluginGitObjects(entry.pluginDirectory, signal);
+    const after = await readRetainedPluginGitObjects(entry.installedPath, signal);
+    if (before !== after) return false;
     // A reader cannot bless a concurrently changing pack/config/payload. The
     // historical schema-v1 hash and the complete observed installed tree must
     // STILL match after decoding. No source or metadata is rewritten.
@@ -4169,19 +4097,7 @@ export const retainLoadedCodexPluginInstallation = async ({
     loadedPluginVersion,
     { profile },
   );
-  // Assistant snapshots also contain verified but NEVER activated candidates.
-  // They are immutable recovery evidence, not a request to install every saved
-  // version again. Native Codex chooses the newest materialized cache version:
-  // resurrecting a failed candidate here silently undoes its native rollback.
-  // Each live assistant MCP/supervisor already owns a watcher for its exact
-  // loaded entry; this invocation may preserve only that same source. Keep the
-  // historical human/component lifecycle unchanged, including explicit full
-  // restore calls and every ordinary snapshot/type/integrity guard.
-  if (profile === "assistant") {
-    // The old batch restore also initialized this protected root. Keep that
-    // SAME private-directory admission before publishing our first snapshot.
-    await ensurePrivateDirectory(retentionDirectory);
-  } else {
+  {
     await restoreRetainedCodexPluginInstallations({ retentionDirectory, profile });
   }
   const entryId = buildCodexPluginRetentionEntryId({
@@ -4307,13 +4223,6 @@ export const startLoadedCodexPluginPreservation = ({
     const cacheRoot = path.resolve(environment.CODEX_HOME || path.join(os.homedir(), ".codex"), "plugins", "cache");
     profile = Object.keys(codexRetentionProfiles).find(key => {
       const item = codexRetentionProfiles[key];
-      // The dedicated plugin embeds the pinned HUMAN loader unchanged. Its
-      // TRELIO_PLUGIN_VERSION is that common component's version (e.g. 3.2.3),
-      // not the assistant distribution version (e.g. 0.1.3). Select only the
-      // basename of this exact loader-selected directory, never a sibling or
-      // a "latest" version. The immutable-tree inspector below independently
-      // requires the assistant's native manifest to match that exact version.
-      // Keep the human profile's existing environment/version equality intact.
       const version = key !== "human"
         ? path.basename(path.resolve(loadedPluginDirectory)) : shellComponentVersion;
       return sameLocalPath(loadedPluginDirectory, path.join(cacheRoot, item.marketplace, item.name, version));
@@ -4449,14 +4358,7 @@ const runCodexPluginMutationWithRetention = async (
   }
 
   try {
-    // Codex may prune versioned cache folders on both marketplace upgrade and
-    // an otherwise harmless `plugin add`. Preserve the actual caller even on
-    // failure, but never turn dormant assistant archives into native installs.
-    // In particular an archived newer FAILED candidate must stay private after
-    // an exact older-version add. Other live assistant callers independently
-    // watch their own entries; human/component restoration retains its ABI.
-    if (profile === "assistant") await restoreOneRetainedCodexPlugin(loadedEntry);
-    else await restoreRetainedCodexPluginInstallations({ retentionDirectory, profile });
+    await restoreRetainedCodexPluginInstallations({ retentionDirectory, profile });
   } catch (retentionError) {
     throw new Error(
       "Codex обновил plugin cache, но Fippo не смог восстановить пути активных задач.",
@@ -4508,10 +4410,6 @@ const runCodexJsonCommand = async (
   return parseJsonCommandOutput(result.stdout, `codex ${argumentsList.join(" ")}`);
 };
 
-class AssistantCodexMarketplaceAbsentError extends Error {
-  constructor(){super('The native assistant marketplace is absent.');}
-}
-
 const assertOfficialCodexMarketplace = async ({
   execFileCommand = execFileAsync,
   environment = process.env, profile = "human",
@@ -4522,15 +4420,7 @@ const assertOfficialCodexMarketplace = async ({
     { execFileCommand, environment },
   );
   if(!Array.isArray(result?.marketplaces))throw new Error('Invalid native marketplace inventory.');
-  // Native Codex lists bundled marketplaces as name/root only. Validate their
-  // common row shape, not Git-only fields they do not own. Only the exact
-  // selected assistant source below may establish official Git provenance.
-  if(profile==='assistant'&&(result.marketplaces.some(row=>!row||typeof row!=='object'||Array.isArray(row)
-    ||typeof row.name!=='string'||!row.name||typeof row.root!=='string'||!path.isAbsolute(row.root))
-    ||new Set(result.marketplaces.map(row=>row.name)).size!==result.marketplaces.length))
-    throw new Error('Invalid native assistant marketplace inventory.');
   const matches=result.marketplaces.filter(item=>item?.name===selected.marketplace);
-  if(profile==='assistant'&&matches.length===0)throw new AssistantCodexMarketplaceAbsentError();
   const marketplace=matches.length===1?matches[0]:null;
 
   if (
@@ -4543,100 +4433,25 @@ const assertOfficialCodexMarketplace = async ({
   }
 };
 
-// Only an explicit local CLI invocation can request installation. Keep
-// marketplace IDs inside the native Codex command, separate from the user's
-// Fippo enrollment text. The same official source check as the updater rules
-// out an unrelated marketplace. No config writes, trust changes or login.
-export const setupAssistantPlugin = async (operation, options = {}) => {
-  if (!["status", "install"].includes(operation)) throw new Error("Используйте assistant-plugin status или install.");
-  const selected = codexRetentionProfile("assistant");
-  const environment = options.environment ?? process.env;
-  const { readCodexAssistantStandaloneLoader } = await import("./trelio-codex-routing.mjs");
-  const direct = await readCodexAssistantStandaloneLoader({
-    environment, nodePath: process.execPath,
-    acceptLoader: file => typeof file === "string" && path.basename(file) === "trelio-host-runtime-loader.mjs"
-      && sameLocalPath(path.dirname(file), path.join(path.dirname(path.dirname(file)), "scripts"))
-      && isCodexAssistantStandaloneShell({ ...environment, TRELIO_PLUGIN_ROOT: path.dirname(path.dirname(file)) }),
-  });
-  if (direct) return { state: "standalone", installed: true, enabled: true };
-  const read = async () => {
-    try { await assertOfficialCodexMarketplace({ ...options, profile: "assistant" }); }
-    catch (error) {
-      if (error instanceof AssistantCodexMarketplaceAbsentError) return { state: "no_marketplace", installed: false };
-      throw error;
-    }
-    const listing = await runCodexJsonCommand(["plugin", "list", "--marketplace", selected.marketplace, "--json"], options);
-    if (!Array.isArray(listing?.installed) || listing.installed.some(row => typeof row?.pluginId !== "string")) {
-      throw new Error("Не удалось проверить список установленных плагинов Codex.");
-    }
-    const rows = listing.installed.filter(row => row.pluginId === selected.pluginId);
-    if (!rows.length) return { state: "available", installed: false };
-    if (rows.length !== 1 || rows[0].installed !== true || typeof rows[0].enabled !== "boolean") {
-      throw new Error("Неоднозначное состояние плагина ассистента Fippo.");
-    }
-    return { state: "plugin", installed: true, enabled: rows[0].enabled };
-  };
-  // A lost reply may follow a successful native install. Check inventory once
-  // in either case and never retry or auto-enable a disabled installation.
-  const apply = async (args, expected) => {
-    let failure;
-    try { await runCodexJsonCommand(args, options); } catch (error) { failure = error; }
-    const after = await read();
-    if (!expected(after)) throw failure ?? new Error("Codex не подтвердил установку ассистента Fippo.");
-    return after;
-  };
-  let current = await read();
-  if (operation === "status" || current.installed) return current;
-  if (current.state === "no_marketplace") {
-    current = await apply(["plugin", "marketplace", "add", selected.repository, "--ref", "main", "--json"],
-      result => result.state !== "no_marketplace");
-  }
-  return current.installed ? current : apply(["plugin", "add", selected.pluginId, "--json"], result => result.installed);
-};
-
 // Native inventory and public discovery MUST interpret exactly the same fixed
 // repository/ref grammar. Public metadata is only an update hint; immutable
 // native installation, retained bytes and hook review remain separate gates.
 const codexMarketplaceSourceVersion=(manifest,profile)=>{
   const selected=codexRetentionProfile(profile),entries=manifest?.plugins?.filter(row=>row?.name===selected.name);
   const source=entries?.length===1?entries[0].source:null;
-  const hookProfile=profile==='humanHooks'||profile==='assistantHooks';
+  const hookProfile=profile==='humanHooks';
   const sourceVersion=typeof source?.ref==='string'?(hookProfile?/^hooks-v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})$/u:/^plugin-v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})$/u).exec(source.ref)?.[1]:null;
   // The first component was a root Git-URL checkout. Native Codex includes
   // that checkout's mutable index/reflog in its hook fingerprint. New releases
   // use its supported fixed subdirectory projection so NO checkout metadata
   // enters the installed hook bundle. Keep the immutable legacy source readable
   // during migration; never reinterpret it or prune metadata after installation.
-  const projectedHooks=profile==='humanHooks'||profile==='assistantHooks'&&sourceVersion!=='0.1.0';
+  const projectedHooks=profile==='humanHooks';
   const validHookSource=!hookProfile||Object.keys(source??{}).sort().join(',')===(projectedHooks?'path,ref,source,url':'ref,source,url');
   if(manifest?.name!==selected.marketplace||source?.source!==(projectedHooks?'git-subdir':'url')
     ||projectedHooks&&source.path!=='./plugin'||!validHookSource||source?.url!==selected.repository||!sourceVersion)
     throw new Error('Invalid immutable plugin source.');
   return sourceVersion;
-};
-
-/** Fixed public-code discovery only. Keeping native Codex pinned prevents its
- * own startup from installing a rejected candidate. This bounded token-free
- * read still discovers future releases without temporarily unpinning native
- * configuration. Never execute response content or treat it as install proof. */
-const readAssistantMarketplace=async(ref,{signal,fetchResponse=fetch}={})=>{
-  const deadline=AbortSignal.timeout(10_000);signal=signal?AbortSignal.any([signal,deadline]):deadline;
-  signal.throwIfAborted();
-  const response=await fetchResponse(`https://raw.githubusercontent.com/trelio-ru/digital-assistants/${ref}/.agents/plugins/marketplace.json`,
-    {redirect:'error',credentials:'omit',cache:'no-store',signal});
-  if(response.status!==200)throw new Error('Official assistant marketplace discovery failed.');
-  const bytes=await readBoundedResponseBuffer(response,256*1024,'Assistant marketplace');signal.throwIfAborted();
-  if(!isUtf8(bytes))throw new Error('Invalid official assistant marketplace encoding.');
-  try{return JSON.parse(bytes.toString('utf8'));}catch{throw new Error('Invalid official assistant marketplace JSON.');}
-};
-
-export const readAssistantPluginLatestVersion=async options=>
-  codexMarketplaceSourceVersion(await readAssistantMarketplace('main',options),'assistant');
-const readAssistantPluginCandidateHookVersion=async (version,options)=>{
-  const manifest=await readAssistantMarketplace(`v${version}`,options);
-  if(codexMarketplaceSourceVersion(manifest,'assistant')!==version)
-    throw new Error('Assistant marketplace tag does not select the expected candidate.');
-  return codexMarketplaceSourceVersion(manifest,'assistantHooks');
 };
 
 /** Content-free native inventory for the same fixed updater/retention profile.
@@ -4645,21 +4460,12 @@ const readAssistantPluginCandidateHookVersion=async (version,options)=>{
  * enumerate cache versions or accept a model-selected Git URL/ref/path. */
 export const readCodexPluginUpdateInventory = async ({profile = "human",
   execFileCommand = execFileAsync, environment = process.env, filesystem = fs,
-  receipt = null, retentionDirectory,allowMissingMarketplace=false, standaloneMigration = false} = {}) => {
+  standaloneMigration = false} = {}) => {
   const selected = codexRetentionProfile(profile);
-  if(typeof allowMissingMarketplace!=='boolean'||allowMissingMarketplace&&profile!=='assistant')throw new Error('Invalid native absence selection.');
   if (typeof standaloneMigration !== "boolean" || standaloneMigration && profile !== "human") {
     throw new Error("Invalid standalone Codex migration profile.");
   }
-  try{await assertOfficialCodexMarketplace({execFileCommand, environment, profile});}
-  catch(error){
-    // Only a COMPLETE native empty catalogue and the owner's explicit enabled
-    // plugin setting can reconcile a protected source-switch gap. IO/foreign/
-    // malformed inventories and an owner opt-out never acquire this result.
-    if(!(error instanceof AssistantCodexMarketplaceAbsentError)||!allowMissingMarketplace
-      ||await readCodexPluginEnablement({pluginId:selected.pluginId,environment})!==true)throw error;
-    return {state:'marketplace_absent'};
-  }
+  await assertOfficialCodexMarketplace({execFileCommand, environment, profile});
   const catalog = await runCodexJsonCommand(CODEX_MARKETPLACE_LIST_ARGUMENTS, {execFileCommand, environment});
   const matches = catalog.marketplaces.filter(row => row.name === selected.marketplace);
   if (matches.length !== 1 || typeof matches[0].root !== "string" || !path.isAbsolute(matches[0].root))
@@ -4682,7 +4488,7 @@ export const readCodexPluginUpdateInventory = async ({profile = "human",
     && source?.source === "local" && source.path === "./plugins/trelio-agent-workspaces"
     && Object.keys(source).sort().join(",") === "path,source";
   const sourceVersion = bundledForMigration ? null : codexMarketplaceSourceVersion(manifest, profile);
-  const hookProfile = profile === "humanHooks" || profile === "assistantHooks";
+  const hookProfile = profile === "humanHooks";
   const listing = await runCodexJsonCommand(["plugin", "list", "--marketplace", selected.marketplace, "--json"], {execFileCommand, environment});
   if (!Array.isArray(listing.installed)) throw new Error("Invalid plugin inventory.");
   const installed = listing.installed.filter(row => row.pluginId === selected.pluginId);
@@ -4697,77 +4503,48 @@ export const readCodexPluginUpdateInventory = async ({profile = "human",
   // The SAME bounded immutable-tree inspector hashes every regular payload
   // file and validates the native manifest, not merely version text.
   const tree = await inspectImmutableCodexPluginTree(installedPath, version, {profile});
-  let receiptTreeSha256 = tree.treeSha256;
-  if (receipt !== null) {
-    if (profile !== "assistant" || !parseStableVersion(receipt.version) || !/^[a-f0-9]{64}$/u.test(receipt.treeSha256 ?? ""))
-      throw new Error("Invalid protected assistant plugin receipt.");
-    if (receipt.version === version && receipt.treeSha256 !== tree.treeSha256) {
-      // The protected updater's ORIGINAL digest selects one immutable snapshot,
-      // never a latest sibling/hash guess. A native re-clone may have changed
-      // metadata only: reuse the SAME strict retention comparison, including
-      // full saved-digest validation and end-of-read fences. No journal, source,
-      // Git metadata or Codex approval is rewritten to make a mismatch pass.
-      const entries = (await readRetainedCodexPluginEntries(retentionDirectory ?? selected.directory, profile))
-        .filter(entry => entry.version === version && entry.treeSha256 === receipt.treeSha256
-          && sameLocalPath(entry.installedPath, installedPath));
-      if (entries.length !== 1) throw new Error("Original assistant plugin receipt is unavailable.");
-      const retained = await assertRetainedCodexPluginEntry(entries[0]);
-      if (!await matchesRetainedCodexPluginTree(entries[0], retained, tree)) throw new Error("Assistant plugin receipt bytes differ.");
-      receiptTreeSha256 = receipt.treeSha256;
-    }
-  }
-  const requirement=profile==='assistant'?await readAssistantHookComponentRequirement(installedPath):null;
   let integritySha256=null;
   if(hookProfile){
-    integritySha256=await verifyAssistantHookComponentIntegrity(installedPath,{version,filesystem,profile});
+    integritySha256=await verifyCodexHookComponentIntegrity(installedPath,{version,filesystem,profile});
   }
   return {state: "installed", version, desiredVersion: sourceVersion, installedPath,
-    treeSha256: receiptTreeSha256,...(receiptTreeSha256 !== tree.treeSha256 ? {observedTreeSha256:tree.treeSha256} : {}),
-    ...(requirement?{hookComponent:requirement}:{}),...(integritySha256?{integritySha256}:{})};
+    treeSha256: tree.treeSha256, ...(integritySha256 ? {integritySha256} : {}) };
 };
 
-/** A marketplace source commit can advertise a version BEFORE its generated
- * immutable Git ref has been published. Check that exact public ref with the
- * SAME verified Git engine before writing an installation intent. A successful
- * empty read is pending publication; network/diagnostic/ambiguous reads throw
- * and never mean absence. This is readiness only, not trust or install proof.
- * Native Codex still installs/verifies the official source independently. */
-export const readAssistantPluginPublishedRef = async ({profile,version,signal,readGit=runGit,sourceTag=false}) => {
-  if(!['assistant','assistantHooks','humanHooks'].includes(profile)||!parseStableVersion(version)
-    ||typeof sourceTag!=='boolean'||sourceTag&&profile!=='assistant')
-    throw new Error('Invalid assistant distribution selection.');
+export const validateCodexHookComponentRequirement = (value, profile) => {
+  if (profile !== 'humanHooks') throw new Error("Invalid Codex hook profile.");
+  if(!value||Object.getPrototypeOf(value)!==Object.prototype
+    ||Object.keys(value).sort().join(',')!=='integritySha256,pluginId,version'
+    ||value.pluginId!==codexRetentionProfile(profile).pluginId
+    ||!parseStableVersion(value.version)||!/^[a-f0-9]{64}$/u.test(value.integritySha256??''))
+    throw new Error('Invalid Codex hook component requirement.');
+  return {...value};
+};
+
+/** Validate the whole executable dependency, not merely a version or its
+ * inventory text. The native trust decision remains separate and mandatory.
+ * No mutable main instructions, credentials or new executor belong here. */
+// Проверяем опубликованный тег компонента Codex до изменения установленной версии.
+export const readCodexPluginPublishedRef = async ({profile,version,signal,readGit=runGit}) => {
+  if (profile !== 'humanHooks' || !parseStableVersion(version)) throw new Error('Invalid hook version.');
   signal?.throwIfAborted();
-  const ref=`refs/tags/${sourceTag?'v':profile==='assistant'?'plugin-v':'hooks-v'}${version}`;
+  const ref = `refs/tags/hooks-v${version}`;
   const result=await readGit(['-c','credential.helper=','-c','core.askPass=','ls-remote','--refs',
     codexRetentionProfile(profile).repository,ref],{signal,timeout:10_000,maxBuffer:16*1024,
     env:{GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',GIT_ASKPASS:'',SSH_ASKPASS:''}});
   signal?.throwIfAborted();
   if(typeof result?.stdout!=='string'||typeof result.stderr!=='string'||result.stderr.length
-    ||Buffer.byteLength(result.stdout)>1024)throw new Error('Assistant distribution read was not complete.');
+    ||Buffer.byteLength(result.stdout)>1024)throw new Error('Codex distribution read was not complete.');
   const text=result.stdout.trim();
   if(!text)return false;
   const parts=text.split('\t');
   if(parts.length!==2||!/^[a-f0-9]{40}$/u.test(parts[0])||parts[1]!==ref)
-    throw new Error('Assistant distribution read was ambiguous.');
+    throw new Error('Codex distribution read was ambiguous.');
   return true;
 };
 
-export const validateCodexHookComponentRequirement = (value, profile) => {
-  if (!["humanHooks", "assistantHooks"].includes(profile)) throw new Error("Invalid Codex hook profile.");
-  if(!value||Object.getPrototypeOf(value)!==Object.prototype
-    ||Object.keys(value).sort().join(',')!=='integritySha256,pluginId,version'
-    ||value.pluginId!==codexRetentionProfile(profile).pluginId
-    ||!parseStableVersion(value.version)||!/^[a-f0-9]{64}$/u.test(value.integritySha256??''))
-    throw new Error('Invalid assistant hook component requirement.');
-  return {...value};
-};
-export const validateAssistantHookComponentRequirement = value => validateCodexHookComponentRequirement(value, "assistantHooks");
-
-/** Validate the whole executable dependency, not merely a version or its
- * inventory text. The native trust decision remains separate and mandatory.
- * No mutable main instructions, credentials or new executor belong here. */
-export const verifyAssistantHookComponentIntegrity = async (root,{version,integritySha256=null,filesystem=fs,profile="assistantHooks"}={}) => {
-  if (!["humanHooks", "assistantHooks"].includes(profile)) throw new Error("Invalid Codex hook profile.");
+export const verifyCodexHookComponentIntegrity = async (root,{version,integritySha256=null,filesystem=fs,profile="humanHooks"}={}) => {
+  if (profile !== 'humanHooks') throw new Error("Invalid Codex hook profile.");
   if(!path.isAbsolute(root)||!parseStableVersion(version))throw new Error('Invalid hook component root.');
   const names=['.gitattributes','.codex-plugin/plugin.json','hooks/hooks.json',
     ...['launch-trelio-node','launch-trelio-node.cmd','resolve-node.ps1','trelio-host-runtime-download.mjs',
@@ -4783,12 +4560,7 @@ export const verifyAssistantHookComponentIntegrity = async (root,{version,integr
       // accepting .git there would reintroduce unstable native trust hashes.
       // Do not remove it: refuse the unexpected materialization, preserving all
       // bytes and the native user's trust decision for diagnosis.
-      if(relative===''&&name==='.git'){
-        if(profile!=="assistantHooks"||version!=='0.1.0')throw new Error('Unexpected hook checkout metadata.');
-        const gitMetadata=await filesystem.lstat(path.join(directory,name));
-        if(!gitMetadata.isDirectory()||gitMetadata.isSymbolicLink())throw new Error('Unsafe hook checkout metadata.');
-        continue;
-      }
+      if (relative === '' && name === '.git') throw new Error('Unexpected hook checkout metadata.');
       if(!(relative===''&&directories.has(name))&&child!=='package-integrity.json'&&!allowed.has(child))
         throw new Error('Unexpected hook component file.');
     }
@@ -4814,20 +4586,6 @@ export const verifyAssistantHookComponentIntegrity = async (root,{version,integr
   return hash;
 };
 
-/** Metadata from the exact already selected main bundle, never a model path or
- * a sibling cache scan. Legacy combined bundles legitimately have no field.
- * A malformed present descriptor is never a legacy/no-hook fallback. */
-export const readAssistantHookComponentRequirement = async root => {
-  if(typeof root!=='string'||!path.isAbsolute(root))throw new Error('Invalid assistant plugin root.');
-  const file=path.join(root,'package-integrity.json');let metadata;
-  try{metadata=await fs.lstat(file);}catch(error){if(error.code==='ENOENT')return null;throw error;}
-  if(!metadata.isFile()||metadata.isSymbolicLink()||metadata.size>256*1024)throw new Error('Unsafe assistant plugin inventory.');
-  const inventory=JSON.parse(await fs.readFile(file,'utf8'));
-  if(!Object.hasOwn(inventory,'hookComponent'))return null;
-  if(inventory.schemaVersion!==1||inventory.plugin!=='trelio-digital-assistant')throw new Error('Invalid assistant plugin inventory.');
-  return validateAssistantHookComponentRequirement(inventory.hookComponent);
-};
-
 /** Read one requirement from the exact loader-selected main package. Missing
  * metadata is legacy only for a combined main; the new empty native declaration
  * is checked by diagnostics and must never be interpreted as hook-free access. */
@@ -4841,10 +4599,6 @@ export const readHumanCodexHookComponentRequirement = async root => {
   return validateCodexHookComponentRequirement(JSON.parse(await fs.readFile(file, "utf8")), "humanHooks");
 };
 
-/** Native installed/enabled metadata selects ONE exact cache path. The SAME
- * full-file verifier used for assistant hooks checks every executable byte.
- * No directory scan, installation, trust/config write or approval migration is
- * part of this read. Keep disabled and unreadable states separate from absence. */
 export const inspectHumanCodexHookComponent = async ({ pluginDirectory = LOADED_CODEX_PLUGIN_DIRECTORY,
   environment = process.env, execFileCommand = execFileAsync } = {}) => {
   const selected = codexRetentionProfile("humanHooks");
@@ -4866,7 +4620,7 @@ export const inspectHumanCodexHookComponent = async ({ pluginDirectory = LOADED_
   const codeHome = path.resolve(environment.CODEX_HOME || path.join(os.homedir(), ".codex"));
   const installedPath = path.join(codeHome, "plugins/cache", selected.marketplace, selected.name, expected.version);
   try {
-    await verifyAssistantHookComponentIntegrity(installedPath, { profile: "humanHooks", version: expected.version,
+    await verifyCodexHookComponentIntegrity(installedPath, { profile: "humanHooks", version: expected.version,
       integritySha256: expected.integritySha256 });
   } catch { return { ...result, status: "invalid_component" }; }
   return { ...result, status: "ready", installedPath };
@@ -4887,7 +4641,7 @@ export const inspectHumanCodexHookComponent = async ({ pluginDirectory = LOADED_
 export const migrateHumanCodexHookComponent = async ({
   entry, environment = process.env, migrationDirectory, retentionDirectory,
   execFileCommand = execFileAsync, resolveExecutable = resolveCodexExecutable,
-  readPublishedRef = readAssistantPluginPublishedRef, signal,
+  readPublishedRef = readCodexPluginPublishedRef, signal,
 } = {}) => {
   if (entry?.profile !== "human" || environment.CLAUDE_CODE_ENTRYPOINT || environment.CLAUDE_ENV_FILE
     || environment.TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE === "1") return { status: "not_applicable" };
@@ -5032,39 +4786,6 @@ export const startHumanCodexPluginPreservation = (options = {}) => {
   } };
 };
 
-export const inspectAssistantHookComponent = async ({requirement,...options}) => {
-  const expected=validateAssistantHookComponentRequirement(requirement);
-  const current=await readCodexPluginUpdateInventory({...options,profile:'assistantHooks'});
-  return {...current,matches:current.state==='installed'&&current.version===expected.version
-    &&current.integritySha256===expected.integritySha256};
-};
-
-/** ONE native dependency installation through the existing official updater.
- * Its caller persists the exact intent before this function reaches native
- * add. A lost reply must use inspectAssistantHookComponent, NEVER call this
- * installer again. Disabled, newer or same-version/tampered installations are
- * not silently enabled, downgraded or overwritten. This writes no trust. */
-export const installAssistantHookComponent = async ({requirement,beforeInstall,
-  readPublishedRef=readAssistantPluginPublishedRef,signal,...options}) => {
-  const expected=validateAssistantHookComponentRequirement(requirement);
-  const before=await inspectAssistantHookComponent({...options,requirement:expected});
-  if(before.matches)return {...before,unchanged:true};
-  if(before.state==='disabled'||before.desiredVersion!==expected.version
-    ||before.state==='installed'&&isStableVersionAtLeast(before.version,expected.version)
-    ||typeof beforeInstall!=='function')throw new Error('Assistant hook component is unavailable.');
-  if(!await readPublishedRef({profile:'assistantHooks',version:expected.version,signal}))
-    return {...before,publicationPending:true,unchanged:true};
-  if(before.state==='installed')await retainLoadedCodexPluginInstallation({profile:'assistantHooks',
-    loadedPluginDirectory:before.installedPath,loadedPluginVersion:before.version});
-  await beforeInstall({...expected,previousVersion:before.state==='installed'?before.version:null});
-  await resolveInstalledCodexPluginBridge({...options,profile:'assistantHooks',minimumVersion:expected.version,
-    preserveLoadedPlugin:before.state==='installed',
-    loadedPluginDirectory:before.installedPath,loadedPluginVersion:before.version});
-  const installed=await inspectAssistantHookComponent({...options,requirement:expected});
-  if(!installed.matches)throw new Error('Assistant hook component installation was not confirmed.');
-  return {...installed,unchanged:false};
-};
-
 export const resolveInstalledCodexPluginBridge = async ({
   minimumVersion = null,
   execFileCommand = execFileAsync,
@@ -5153,68 +4874,16 @@ export const updateCodexPluginMarketplace = async ({
   preserveLoadedPlugin = true,
   loadedPluginDirectory = LOADED_CODEX_PLUGIN_DIRECTORY,
   loadedPluginVersion = PLUGIN_VERSION,
-  retentionDirectory, profile = "human",signal,readPublishedRef=readAssistantPluginPublishedRef,
-  readLatestVersion=readAssistantPluginLatestVersion,readSource=readCodexAssistantMarketplaceSource,
-  readCandidateHookVersion=readAssistantPluginCandidateHookVersion,
+  retentionDirectory, profile = "human", signal,
 } = {}) => {
   const selected = codexRetentionProfile(profile);
   let lastError = null;
 
   await assertOfficialCodexMarketplace({ execFileCommand, environment, profile });
 
-  if(profile==='assistant'){
-    const options={profile,execFileCommand,environment,filesystem,retentionDirectory};
-    const inventory=await readCodexPluginUpdateInventory(options);
-    if(inventory.state!=='installed')throw new Error('Plugin is disabled.');
-    const latest=await readLatestVersion({signal});
-    if(!parseStableVersion(latest))throw new Error('Invalid assistant release discovery.');
-    if(isStableVersionAtLeast(inventory.version,latest)||onlyIfNewerThan&&isStableVersionAtLeast(onlyIfNewerThan,latest)){
-      if(minimumVersion&&!isStableVersionAtLeast(inventory.version,minimumVersion))throw new Error('No eligible assistant version satisfies the required minimum.');
-      return {...inventory,unchanged:true};
-    }
-    if(minimumVersion&&!isStableVersionAtLeast(latest,minimumVersion))throw new Error('Assistant discovery is below the required minimum.');
-    // Check both independent refs before an install intent. An immutable main
-    // distribution without its versioned marketplace source is not ready.
-    if(!await readPublishedRef({profile,version:latest,signal})
-      ||!await readPublishedRef({profile,version:latest,signal,sourceTag:true}))
-      return {...inventory,unchanged:true,publicationPending:true};
-    if(typeof beforeInstall!=='function')throw new Error('Missing assistant maintenance fence.');
-    const fresh=await readCodexPluginUpdateInventory(options),source=await readSource({environment});
-    if(fresh.state!=='installed'||![inventory.version,latest].includes(fresh.version)||source.configured!==true)
-      throw new Error('Assistant source changed during public discovery.');
-    if(preserveLoadedPlugin)await retainLoadedCodexPluginInstallation({profile,retentionDirectory,
-      loadedPluginDirectory:inventory.installedPath,loadedPluginVersion:inventory.version});
-    // Only a release keeping the installed companion has no dependency
-    // publication or native trust wait. Its immutable source can prove that
-    // before asking the caller to take Desktop offline for cache replacement.
-    const sameHookComponent=Boolean(inventory.hookComponent
-      &&await readCandidateHookVersion(latest,{signal})===inventory.hookComponent.version);
-    await beforeInstall(latest,{sameHookComponent});
-    await assertOfficialCodexMarketplace({execFileCommand,environment,profile});
-    const mutate=args=>runCodexPluginMutationWithRetention(()=>runCodexJsonCommand(args,{execFileCommand,environment}),
-      {profile,preserveLoadedPlugin,loadedPluginDirectory,loadedPluginVersion,retentionDirectory});
-    // Native Codex cannot change a registered Git ref in place. Its SAME
-    // durable installation intent covers this source gap; unknown outcomes
-    // reconcile the original inventory and roll back, never repeat target add.
-    await mutate(['plugin','marketplace','remove',selected.marketplace,'--json']);
-    await mutate(['plugin','marketplace','add',selected.repository,'--ref',`v${latest}`,'--json']);
-    const pinned=await readSource({environment});
-    if(pinned.configured!==true||pinned.ref!==`v${latest}`)throw new Error('Assistant native source pin differs from its intent.');
-    const selectedTarget=await readCodexPluginUpdateInventory(options);
-    if(selectedTarget.state!=='installed'||selectedTarget.desiredVersion!==latest
-      ||![inventory.version,latest].includes(selectedTarget.version))throw new Error('Assistant native source changed during installation.');
-    // Desktop can materialize the newly eligible source itself. A positive
-    // exact native installation is reconciled without another add invocation.
-    if(selectedTarget.version===latest)return {version:latest,installedPath:selectedTarget.installedPath};
-    const installation=await resolveInstalledCodexPluginBridge({minimumVersion:latest,execFileCommand,environment,filesystem,
-      verifyMarketplace:false,preserveLoadedPlugin,loadedPluginDirectory,loadedPluginVersion,retentionDirectory,profile});
-    if(installation?.version!==latest)throw new Error('Assistant native install version differs from its intent.');
-    return installation;
-  }
-
   for (
     let attempt = 0;
-    attempt <= (profile === "assistant" ? 0 : PLUGIN_UPDATE_NETWORK_RETRY_DELAYS_MS.length);
+    attempt <= (PLUGIN_UPDATE_NETWORK_RETRY_DELAYS_MS.length);
     attempt += 1
   ) {
     try {
@@ -5278,132 +4947,6 @@ export const updateCodexPluginMarketplace = async ({
   throw new Error(
     `Тихое обновление Fippo plugin не выполнено: ${buildChildProcessErrorDetail(lastError)}`,
   );
-};
-
-/** A failed main may itself own the registered supervisor. Its live retention
- * watcher MUST preserve that code until normal parent handoff, so installing
- * an older version first would immediately resurrect the failed native cache.
- * Select only the protected previous receipt in the SAME cache family and
- * retained-code verifier. This is a technical handoff basis, never native
- * installed-version/readiness evidence or permission to delete live code. */
-export const prepareAssistantCodexPluginRollbackHost = async ({version,treeSha256,
-  loadedPluginDirectory,loadedPluginVersion,execFileCommand=execFileAsync,
-  environment=process.env,retentionDirectory,guard=async()=>{},signal,allowMissingMarketplace=false,beforeRestore=null}={})=>{
-  await guard();signal?.throwIfAborted();
-  if(!parseStableVersion(version)||!/^[a-f0-9]{64}$/u.test(treeSha256??''))throw new Error('Invalid rollback host receipt.');
-  if(beforeRestore!==null&&typeof beforeRestore!=='function')throw new Error('Invalid bootstrap preservation admission.');
-  const profile='assistant',selected=codexRetentionProfile(profile);
-  const current=await readCodexPluginUpdateInventory({profile,execFileCommand,environment,retentionDirectory,allowMissingMarketplace,
-    receipt:{version,treeSha256}});
-  if(!['installed','marketplace_absent'].includes(current.state))throw new Error('Rollback plugin is not enabled.');
-  // Establish the SAME exact current-user native cache family lexically
-  // before consulting the protected receipt. The live caller's old cache can
-  // already have been positively pruned; requiring that vanished manifest
-  // before restoring its own saved receipt deadlocks automatic rollback.
-  const loadedPath=assertCodexPluginVersionPath(loadedPluginDirectory,loadedPluginVersion,profile);
-  const home=environment.CODEX_HOME||path.join(environment.USERPROFILE||environment.HOME||'','.codex');
-  if(!path.isAbsolute(home)||!sameLocalPath(path.dirname(loadedPath),path.join(home,'plugins','cache',selected.marketplace,selected.name)))
-    throw new Error('Rollback host cache family differs.');
-  const installedPath=path.join(path.dirname(loadedPath),version);
-  const entries=(await readRetainedCodexPluginEntries(retentionDirectory??selected.directory,profile))
-    .filter(entry=>entry.version===version&&entry.treeSha256===treeSha256&&sameLocalPath(entry.installedPath,installedPath));
-  if(entries.length!==1)throw new Error('Original rollback host receipt is unavailable.');
-  const retained=await assertRetainedCodexPluginEntry(entries[0]);
-  const hookComponent=await readAssistantHookComponentRequirement(entries[0].pluginDirectory);
-  let loaded=null;
-  try {loaded=await inspectImmutableCodexPluginTree(loadedPath,loadedPluginVersion,{profile});}
-  catch(error){
-    // ONLY the positively absent SAME previous caller can use its original
-    // receipt. A nested missing file in an existing tree is not absence, and
-    // a missing failed/newer loader cannot borrow this previous snapshot.
-    if(error.code!=='ENOENT'||!sameLocalPath(loadedPath,installedPath))throw error;
-    let absent=false;
-    try {await fs.lstat(loadedPath);}
-    catch(observation){if(observation.code!=='ENOENT')throw observation;absent=true;}
-    if(!absent)throw error;
-  }
-  const loadedHook=loaded?await readAssistantHookComponentRequirement(loaded.installedPath):hookComponent;
-  if(['pluginId','version','integritySha256'].some(key=>hookComponent?.[key]!==loadedHook?.[key]
-    ||current.state==='installed'&&hookComponent?.[key]!==current.hookComponent?.[key]))
-    throw new Error('Rollback would change the hook component.');
-  // Restore only a positively absent exact previous path. The common publisher
-  // refuses changed/nonempty/unsafe trees; no cache scan, merge or pruning.
-  await guard();signal?.throwIfAborted();
-  // A surviving newer facade may preserve ONLY its still-running registered
-  // previous parent's lost bootstrap. Its native registration observation is
-  // host-owned and occurs after all receipt/hook/path checks, immediately before
-  // publication. It never starts/retargets a task or authorizes GUI/business work.
-  // Ordinary daemon rollback has no additional callback and retains its ABI.
-  if(beforeRestore!==null){await beforeRestore();await guard();signal?.throwIfAborted();}
-  await restoreOneRetainedCodexPlugin(entries[0]);
-  const tree=await inspectImmutableCodexPluginTree(installedPath,version,{profile});
-  if(!await matchesRetainedCodexPluginTree(entries[0],retained,tree))throw new Error('Rollback host receipt bytes differ.');
-  await guard();signal?.throwIfAborted();
-  if(sameLocalPath(loadedPath,installedPath))return null;
-  return {state:'retained',version,installedPath,treeSha256,...(hookComponent?{hookComponent}:{})};
-};
-
-/** Recover the last verified assistant distribution through native Codex
- * commands only. The official immutable source tag contains the marketplace
- * reference for that SAME version. Marketplace remove/add is necessary because
- * native Codex refuses changing an existing source ref. It preserves the plugin
- * identity/configuration and never edits hook trust. Each lost phase is resolved
- * by fresh native inventory; no cache folder/config file is rewritten by us. */
-export const restoreAssistantCodexPluginVersion = async ({version,treeSha256,execFileCommand=execFileAsync,
-  environment=process.env,loadedPluginDirectory,loadedPluginVersion,retentionDirectory,
-  readSource=readCodexAssistantMarketplaceSource}={}) => {
-  if(!parseStableVersion(version)||!/^[0-9a-f]{64}$/u.test(treeSha256??''))throw new Error("Invalid rollback receipt.");
-  const profile="assistant",selected=codexRetentionProfile(profile);
-  const readInventory=()=>readCodexPluginUpdateInventory({profile,execFileCommand,environment,retentionDirectory,
-    receipt:{version,treeSha256}});
-  const run=args=>runCodexPluginMutationWithRetention(()=>runCodexJsonCommand(args,{execFileCommand,environment}),
-    {profile,loadedPluginDirectory,loadedPluginVersion,retentionDirectory});
-  const sources=async()=>{
-    const result=await runCodexJsonCommand(CODEX_MARKETPLACE_LIST_ARGUMENTS,{execFileCommand,environment});
-    if(!Array.isArray(result?.marketplaces))throw new Error("Invalid native marketplace inventory.");
-    const rows=result.marketplaces.filter(row=>row.name===selected.marketplace);
-    if(rows.length>1)throw new Error("Ambiguous native marketplace.");
-    if(rows.length&& (rows[0].marketplaceSource?.sourceType!=="git"
-      ||rows[0].marketplaceSource.source!=="https://github.com/trelio-ru/digital-assistants.git"))throw new Error("Foreign marketplace.");
-    return rows[0]??null;
-  };
-  const present=await sources();
-  // Even after losing the final response, an exact previously verified tree in
-  // the native installed inventory proves installation. Confirm its pinned
-  // source below without reinstalling/reopening that version a second time.
-  let installed=null;
-  if(present)installed=await readInventory();
-  if(installed?.state==="disabled")throw new Error("Plugin was disabled by its owner.");
-  if(installed?.version!==version||installed.treeSha256!==treeSha256){
-    if(present)await run(["plugin","marketplace","remove",selected.marketplace,"--json"]);
-    await run(["plugin","marketplace","add","https://github.com/trelio-ru/digital-assistants.git","--ref",`v${version}`,"--json"]);
-    // The rollback tag must itself point to the matching immutable distribution,
-    // not merely have a matching source tag name.
-    const metadata=await readInventory();
-    if(metadata.desiredVersion!==version)throw new Error("Rollback tag mismatch.");
-    if(metadata.version!==version||metadata.treeSha256!==treeSha256){
-      const result=await resolveInstalledCodexPluginBridge({profile,minimumVersion:version,execFileCommand,environment,
-        loadedPluginDirectory,loadedPluginVersion,retentionDirectory});
-      if(result?.version!==version)throw new Error("Rollback version mismatch.");
-    }
-    installed=await readInventory();
-    if(installed.version!==version||installed.treeSha256!==treeSha256)throw new Error("Rollback tree mismatch.");
-  }
-  // Desktop startup can install main's advertised version independently of our
-  // failed-version latch. Keep the native source pinned to this SAME immutable
-  // prior release. Public, bounded discovery still finds future eligible fixes.
-  // Read the native ref (which marketplace/list omits) before any repetition of
-  // source registration after a lost result; never rewrite config ourselves.
-  let source=await readSource({environment});
-  if(source.configured!==true||source.ref!==`v${version}`){
-    if(await sources())await run(['plugin','marketplace','remove',selected.marketplace,'--json']);
-    await run(['plugin','marketplace','add',selected.repository,'--ref',`v${version}`,'--json']);
-    source=await readSource({environment});
-  }
-  if(source.configured!==true||source.ref!==`v${version}`)throw new Error('Rollback source pin was not confirmed.');
-  const restored=await readInventory();
-  if(restored.version!==version||restored.treeSha256!==treeSha256||restored.desiredVersion!==version)throw new Error("Rollback read-back mismatch.");
-  return restored;
 };
 
 const removePlaintextBridgeSessionToken = async (
@@ -7823,19 +7366,10 @@ export const ensureCompanyEncryptionContext = async ({
   token,
   company,
   collectEncryptionKey = collectCompanyEncryptionKeyThroughLoopback,
-  registrationOnly = false,
-  allowPendingRegistration = false,
   existingOnly = false,
   signal,
 }) => {
   const executionProfile = currentWorkspaceExecutionProfile();
-  // Only the internal managed enrollment profile can stop at the public
-  // registration boundary. A model flag, ordinary task profile or human caller
-  // cannot turn this into a context/key-unlock bypass.
-  if (typeof registrationOnly !== 'boolean' || typeof allowPendingRegistration !== 'boolean'
-    || (registrationOnly || allowPendingRegistration) && executionProfile?.kind !== 'digital_assistant_enrollment') {
-    denyWorkspaceExecutionProfile();
-  }
   const encryptedRequestOrigin = resolveEncryptedDataPlaneOrigin(origin, requestOrigin);
   const initialRuntime = await readCompanyEncryptionRuntime({
     origin: encryptedRequestOrigin,
@@ -7939,7 +7473,6 @@ export const ensureCompanyEncryptionContext = async ({
   // one native registration/read-back. It may return pending, but a ready
   // envelope still traverses the SAME recipient checks and key-opening code.
   // Ordinary callers cannot opt out of the ready-key requirement this way.
-  if (registrationOnly || allowPendingRegistration && runtime.accessState === 'access_pending') return { runtime };
 
   if (runtime.accessState === "access_pending") {
     if (!executionProfile && !existingOnly && runtime.selfEnrollmentPath) {
@@ -8227,9 +7760,6 @@ export const hydrateAgentCompanyEncryptedJson = async ({
   token,
   companyEncryption,
   signal,
-  // Trusted native snapshot adapters may supply the exact bundled ciphertext.
-  // Decryption/field binding stay in this SAME hydrator; a restricted assistant
-  // must never gain the human company's general payload-resolve capability.
   resolvePayloads,
 }) => {
   if (!companyEncryption) return value;
@@ -9438,12 +8968,10 @@ export const normalizeResolvedSkillRuntimeArtifact = (
   // An internal closed transport selector reuses the exact artifact validator.
   // It is never a caller-supplied origin/prefix or a permission grant. Source
   // requests still pass the device-only HTTP profile at each actual download.
-  if (!["human", "assistant_source"].includes(transportProfile)) {
+  if (transportProfile !== 'human') {
     throw new Error("Unknown skill runtime transport profile.");
   }
-  const packagePrefix = transportProfile === "assistant_source"
-    ? "/api/digital-assistants/runtime/source-skills/package?"
-    : "/api/agent-skills/runtime/package?";
+  const packagePrefix = "/api/agent-skills/runtime/package?";
   const artifact = payload?.artifact;
   const contentProtection = artifact?.contentProtection ?? "plain";
   const encryptedRuntime = contentProtection === "company_e2ee_v1";
@@ -9997,10 +9525,6 @@ export const resolveTrustedPythonInvocation = async ({
     }
   }
 
-  // This is a prerequisite failure BEFORE any provider process, not a failed
-  // login or an uncertain subprocess outcome. Preserve a closed code across
-  // the assistant source boundary without exporting searched paths/probe errors
-  // or weakening fixed-root discovery into PATH fallback.
   throw Object.assign(new Error(
     "Не найден подходящий Python 3.10+ в стандартных каталогах вне workspace/temp/plugin cache. Проверьте версию и расположение установленного Python; установка для всех пользователей не обязательна.",
   ), { code: "TRELIO_SKILL_PYTHON_REQUIRED" });
@@ -10136,7 +9660,6 @@ export const buildAgentSkillRuntimeEnvironment = ({
         "TRELIO_BROWSER_CONTROLLER_ENABLED",
         "TRELIO_BROWSER_CONTROLLER_ORIGIN",
         "TRELIO_EXECUTION_SESSION_MODULE_URL",
-        "TRELIO_ASSISTANT_SOURCE_HISTORY",
       ].includes(key)
     );
     if (
@@ -10279,141 +9802,23 @@ const runMaterializedAgentSkillUnqueued = async ({
   // a fresh window only after the setup step returns.
   const runtimeStartedAt = clock.wall;
   const runtimeStartedClock = clock.monotonic;
-  // This is an internal consumer of the ordinary verified execution engine,
-  // not a tool/argv option or a new admission path. A background caller must
-  // first obtain live source authority, verify/materialize the signed package
-  // and select a bound account with the same catalogue used by human calls.
-  // Monitor cannot borrow a secret checkout, run a setup step or wait for a
-  // human prompt on inherited stdin. A provider's command semantics still
-  // belong to its reviewed signed implementation, not this string check.
-  const taskCapture = captureMode === 'assistant_task';
-  const sourceSetupCapture = captureMode === 'assistant_source_setup';
-  const taskSetupCapture = captureMode === 'assistant_skill_setup';
-  // An explicit owner chat can make separate account and setup decisions.
-  // The private local profile independently fences device, owner, scope and
-  // one invocation;
-  // a model-selected captureMode or an active task profile cannot grant it.
-  const interactiveCapture = captureMode === 'assistant_interactive';
-  // The SAME signed Secret setup may run in an explicit owner chat. Its value
-  // still comes only from the native ACL/audit endpoint and the existing
-  // process-only environment filter; successful stdout is never observable.
-  const interactiveSecretSetup = interactiveCapture && prepareSetupEnvironment !== null
-    ? readSkillSecretSetupCommand(artifact.parsedPackage, runtimeArguments) : null;
-  const sourceAckCapture = captureMode === 'assistant_source_ack';
-  const sourceIntakeCapture = captureMode === 'assistant_source_intake';
-  const sourceReplyCapture = captureMode === 'assistant_source_reply';
   const accountRemovalCapture = captureMode === 'account_removal';
-  const profile = currentWorkspaceExecutionProfile();
-  const privateSetup = privateSecretSetup !== null;
-  // This flag comes only from the verified current pass. Recheck at the last
-  // shared executor so a differently composed caller cannot switch capture
-  // modes, supply setup grants or turn an ordinary command into a read.
-  // Carrying a checkpoint never reopens the original invocation. In a
-  // scheduled pass, an explicit receipt-bearing report is checked against
-  // that retired turn and claimed in the current calendar slot before spawn.
-  const scheduledReport = profile?.retiredScheduled
-    ? scheduledTelegramReport(artifact.skillId,runtimeArguments) : null;
-  if (profile?.retiredScheduled && !profile.retiredReconcile
-    || profile?.retiredReconcile && (!taskCapture || !captureOutput || privateSetup || prepareSetupEnvironment
-    || Object.keys(grantedEnvironment).length || grantedStdin !== null
-    || assertAssistantTaskSkillCommand(artifact.parsedPackage,runtimeArguments) !== 'read_only'
-      && !(scheduledReport&&typeof profile.claimScheduledTelegramReport==='function'
-        &&typeof executionContext.verifyScheduledReportCurrent==='function')))
-    throw Object.assign(new Error('ASSISTANT_CAPABILITY_UNAVAILABLE'),{code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
-  if(privateSetup && (!taskCapture || profile?.kind!=='digital_assistant'
-    || typeof profile.authorizePrivateSkillCheckout!=='function' || typeof prepareSetupEnvironment!=='function'
-    || typeof privateSecretSetup.fieldKey!=='string' || typeof privateSecretSetup.environmentVariable!=='string'))
-    throw Object.assign(new Error('Private setup requires its exact task profile.'),{code:'ASSISTANT_SECRET_SKILL_COMMAND_DENIED'});
-  const interactiveRemoval=accountRemovalCapture&&profile?.kind==='digital_assistant'&&profile.interactiveLocal===true
-    &&typeof profile.authorizeAccountRemovalCommand==='function'&&typeof profile.assertInteractiveSkillCurrent==='function';
-  if (accountRemovalCapture && (!captureOutput || profile&&!interactiveRemoval || !executionContext.account
+  if (accountRemovalCapture && (!captureOutput || !executionContext.account
     || JSON.stringify(runtimeArguments) !== '["__trelio_account_remove"]' || !supportsSkillAccountRemoval(artifact)))
     throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
-  if (!['monitor','assistant_task','assistant_interactive','assistant_skill_setup','assistant_source_setup','assistant_source_ack','assistant_source_intake','assistant_source_reply','account_removal'].includes(captureMode)
-    || taskCapture && (!captureOutput || profile?.kind !== 'digital_assistant'
-      || typeof profile.resolveSkillRuntimeChat !== 'function')
-    || taskSetupCapture && (!captureOutput || profile?.kind !== 'digital_assistant'
-      || typeof profile.authorizeHumanInputSkillSetup !== 'function'
-      || typeof profile.assertHumanInputSkillSetupCurrent !== 'function')
-    || interactiveCapture && (!captureOutput || profile?.kind !== 'digital_assistant' || profile.interactiveLocal !== true
-      || typeof profile.authorizeInteractiveSkillCommand !== 'function'
-      || typeof profile.assertInteractiveSkillCurrent !== 'function')
-    || sourceSetupCapture && (!captureOutput || profile?.kind !== 'digital_assistant_source'
-      || typeof profile.authorizeInteractiveSourceSetup !== 'function'
-      || typeof profile.assertInteractiveSourceSetupCurrent !== 'function')
-    || sourceAckCapture && (!captureOutput || profile?.kind !== 'digital_assistant_source'
-      || typeof profile.authorizeSourceAcknowledgement !== 'function'
-      || typeof profile.startSourceAcknowledgement !== 'function')
-    || sourceIntakeCapture && (!captureOutput || profile?.kind !== 'digital_assistant_source'
-      || typeof profile.authorizeSourceIntake !== 'function' || typeof profile.startSourceIntake !== 'function')
-    || sourceReplyCapture && (!captureOutput || profile?.kind !== 'digital_assistant_source'
-      || typeof profile.authorizeSourceIntake !== 'function' || typeof profile.startSourceIntake !== 'function'
-      || typeof profile.readSourceReplyInput !== 'function' || runtimeArguments?.[0]!=='reply-reference')
+  if (!['monitor', 'account_removal'].includes(captureMode)
     || typeof captureOutput !== 'boolean' || typeof captureExitCode !== 'boolean'
     || captureExitCode && !captureOutput
-    || captureOutput && (!Array.isArray(runtimeArguments) || !accountRemovalCapture && !taskCapture && !interactiveCapture && !taskSetupCapture && !sourceSetupCapture && !sourceAckCapture && !sourceIntakeCapture && !sourceReplyCapture && runtimeArguments[0] !== 'monitor'
-    || runtimeArguments.length > (sourceAckCapture ? 211 : taskCapture || interactiveCapture ? 128 : 64) || runtimeArguments.some(value => typeof value !== 'string' || value.length > 16384)
-    || Object.keys(grantedEnvironment).length || grantedStdin !== null || prepareSetupEnvironment !== null && !privateSetup && !interactiveSecretSetup
-    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > (sourceSetupCapture || taskSetupCapture || interactiveCapture ? 10 * 60_000 : 180_000)
+    || captureOutput && (!Array.isArray(runtimeArguments) || !accountRemovalCapture && runtimeArguments[0] !== 'monitor'
+    || runtimeArguments.length > 64 || runtimeArguments.some(value => typeof value !== 'string' || value.length > 16384)
+    || Object.keys(grantedEnvironment).length || grantedStdin !== null || prepareSetupEnvironment !== null
+    || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 180_000
     || signal !== null && !(signal instanceof AbortSignal))) {
     throw Object.assign(new Error('Invalid private monitor invocation.'), { code: 'TRELIO_SKILL_MONITOR_INPUT_INVALID' });
   }
   if (captureOutput && signal?.aborted) {
     throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_TERMINATED', 'Чтение навыка отменено.',
       { operation: 'skill_run', causeCode: 'ABORT_ERR' });
-  }
-  // Opening a protected provider form is a different native permission from
-  // polling or creating an empty catalogue entry. The SAME process engine is
-  // reused, but a private profile must consume its exact live owner admission
-  // before interpreter/bootstrap I/O. Neither a capture-mode string nor an
-  // arbitrary provider command grants setup. Later, immediately before spawn,
-  // we repeat the non-consuming identity/deadline check below.
-  if (taskSetupCapture) {
-    const remaining = await profile.authorizeHumanInputSkillSetup({artifact, executionContext, runtimeArguments});
-    if (!Number.isSafeInteger(remaining) || remaining < 1000 || remaining > 600000)
-      throw Object.assign(new Error('Invalid protected setup budget.'), {code:'ASSISTANT_SKILL_SETUP_REQUIRED'});
-    timeoutMs = Math.min(timeoutMs, remaining);
-  }
-  if (interactiveCapture) {
-    const remaining = await profile.authorizeInteractiveSkillCommand({artifact, executionContext, runtimeArguments});
-    if (!Number.isSafeInteger(remaining) || remaining < 1000 || remaining > 600000)
-      throw Object.assign(new Error('Interactive skill invocation expired.'), {code:'ASSISTANT_SKILL_SCOPE_DENIED'});
-    timeoutMs = Math.min(timeoutMs, remaining);
-  }
-  if (interactiveRemoval) await profile.authorizeAccountRemovalCommand({artifact,executionContext,runtimeArguments});
-  if (sourceSetupCapture) {
-    const remaining = await profile.authorizeInteractiveSourceSetup({artifact, executionContext, runtimeArguments});
-    if (!Number.isSafeInteger(remaining) || remaining < 1000 || remaining > 10 * 60_000)
-      throw Object.assign(new Error('Invalid protected setup budget.'), {code:'ASSISTANT_SKILL_SETUP_REQUIRED'});
-    timeoutMs = Math.min(timeoutMs, remaining);
-  }
-  // Defense in the shared executor, before interpreter discovery, provider
-  // credentials or native bootstrap. Source setup has its own exact one-use
-  // native admission; it cannot select this task capture mode.
-  if (sourceAckCapture) {
-    const remaining = await profile.authorizeSourceAcknowledgement({artifact,executionContext,runtimeArguments});
-    if (!Number.isSafeInteger(remaining) || remaining < 1000 || remaining > 60000)
-      throw Object.assign(new Error('Invalid acknowledgement budget.'), {code:'ASSISTANT_SOURCE_ACK_REQUIRED'});
-    timeoutMs = Math.min(timeoutMs,remaining);
-  }
-  if (sourceIntakeCapture || sourceReplyCapture) {
-    const remaining = await profile.authorizeSourceIntake({artifact,executionContext,runtimeArguments});
-    if (!Number.isSafeInteger(remaining) || remaining < 1000 || remaining > 60000)
-      throw Object.assign(new Error('Invalid owner intake budget.'),{code:'ASSISTANT_INTAKE_ACCESS_DENIED'});
-    timeoutMs = Math.min(timeoutMs,remaining);
-  }
-  let taskEffect;
-  if (taskCapture) {
-    if(privateSetup){
-      const command=readSkillSecretSetupCommand(artifact.parsedPackage,runtimeArguments);
-      if(command?.purpose!=='authenticate' || command.fieldKey!==privateSecretSetup.fieldKey
-        || command.environmentVariable!==privateSecretSetup.environmentVariable)
-        throw Object.assign(new Error('Use exact signed authentication setup.'),{code:'ASSISTANT_SECRET_SKILL_COMMAND_DENIED'});
-      // Validate the SAME environment filter BEFORE consuming the one-use
-      // grant. This placeholder has no credential and never reaches a child.
-      buildAgentSkillRuntimeEnvironment({artifact,runtimeDirectory,executionContext,
-        grantedEnvironment:{[privateSecretSetup.environmentVariable]:'protected-preflight'},now:runtimeStartedAt});
-    }else taskEffect=assertAssistantTaskSkillCommand(artifact.parsedPackage, runtimeArguments);
   }
   const entrypointPath = path.join(
     runtimeDirectory,
@@ -10445,8 +9850,6 @@ const runMaterializedAgentSkillUnqueued = async ({
 
   // Resolve the interpreter before delivering a value; setup is authorized
   // immediately before spawn and cannot reuse a previous invocation's secret.
-  if(privateSetup && (signal?.aborted || performance.now()-runtimeStartedClock>=timeoutMs))
-    throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_LEASE_EXPIRED','Private setup expired before checkout.',{operation:'skill_run'});
   if (prepareSetupEnvironment) grantedEnvironment = await prepareSetupEnvironment();
   let runtimeEnvironment = buildAgentSkillRuntimeEnvironment({
     artifact,
@@ -10459,19 +9862,13 @@ const runMaterializedAgentSkillUnqueued = async ({
   // granted Secret. Apply after the closed environment builder and only for
   // Node packages; Python/executable entrypoints retain their existing ABI.
   if (interpreter === "node") runtimeEnvironment = nodeChildEnvironment(runtimeEnvironment, executable);
-  // An ordinary skill caller cannot inherit or supply the protected Telegram
-  // history mode. Only the exact native-admitted intake below grants it.
-  delete runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_HISTORY;
-  if (sourceSetupCapture) await profile.assertInteractiveSourceSetupCurrent();
-  if (taskSetupCapture) await profile.assertHumanInputSkillSetupCurrent();
-  if (interactiveCapture || interactiveRemoval) await profile.assertInteractiveSkillCurrent();
   const browserSessionDeadlineAt = Number(
     runtimeEnvironment.TRELIO_BROWSER_SESSION_DEADLINE_AT || 0,
   );
   if (captureOutput) {
     // A model-free poll has no active Codex conversation. Never leak a stale
     // persistent MCP process's inherited chat ID into a provider prompt/route.
-    if (!taskCapture) delete runtimeEnvironment.CODEX_THREAD_ID;
+    delete runtimeEnvironment.CODEX_THREAD_ID;
     // A single monotonic budget includes interpreter/bootstrap preparation.
     // The signed browser lease can shorten it, never extend it. execFile owns
     // bounded pipes and destroys them when timeout/overflow kills the child;
@@ -10489,54 +9886,14 @@ const runMaterializedAgentSkillUnqueued = async ({
     // The source adapter's original durable attempt is written only here,
     // after native bootstrap, immediately before ONE provider child. Failure
     // after this callback is conservatively reconciled; never replay a write.
-    if (sourceAckCapture) {
-      await profile.startSourceAcknowledgement();
-      remaining = budget - (performance.now() - runtimeStartedClock);
-      if (signal?.aborted || remaining <= 0) throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_LEASE_EXPIRED',
-        'Истёк срок native ACK.', {operation:'skill_run'});
-    }
-    if(sourceIntakeCapture || sourceReplyCapture){
-      await profile.startSourceIntake();remaining=budget-(performance.now()-runtimeStartedClock);
-      if(signal?.aborted||remaining<=0)throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_LEASE_EXPIRED','Owner intake expired.',{operation:'skill_run'});
-    }
     let result;
-    const replyInput=sourceReplyCapture?await profile.readSourceReplyInput():
-      sourceIntakeCapture&&typeof profile.readSourceIntakeInput==='function'?await profile.readSourceIntakeInput():null;
-    if(sourceReplyCapture&&(!Buffer.isBuffer(replyInput)||replyInput.length<1||replyInput.length>16384))
-      throw Object.assign(new Error('Invalid private reply input.'),{code:'ASSISTANT_INTAKE_ACCESS_DENIED'});
-    if(sourceIntakeCapture&&replyInput!==null&&(!Buffer.isBuffer(replyInput)||replyInput.length<1||replyInput.length>8192))
-      throw Object.assign(new Error('Invalid private original-media input.'),{code:'ASSISTANT_INTAKE_ACCESS_DENIED'});
-    // This process-only marker never carries paths/content and is never
-    // inherited from the caller. Only the native-admitted exact read receives
-    // the host-created scratch destination through its bounded private pipe.
-    delete runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_MEDIA;
-    delete runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_AUDIO;
-    if(sourceIntakeCapture&&profile.sourceIntakeInputKind==='telegram-conversation-history/v1'&&replyInput===null)
-      runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_HISTORY='1';
-    if(sourceIntakeCapture&&replyInput!==null){
-      if(profile.sourceIntakeInputKind==='assistant-source-audio/v1')runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_AUDIO='1';
-      else if(profile.sourceIntakeInputKind==='source-original-audio/v1')runtimeEnvironment.TRELIO_ASSISTANT_SOURCE_MEDIA='1';
-      else throw Object.assign(new Error('Invalid private original input protocol.'),{code:'ASSISTANT_INTAKE_ACCESS_DENIED'});
-    }
-    if(scheduledReport){
-      await profile.claimScheduledTelegramReport(scheduledReport,executionContext.account,
-        executionContext.verifyScheduledReportCurrent,signal);
-      remaining=budget-(performance.now()-runtimeStartedClock);
-      if(signal?.aborted||remaining<=0)throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_LEASE_EXPIRED',
-        'Истёк срок выполнения навыка.',{operation:'skill_run'});
-    }
     try {
       const pending = execFileAsync(executable, args, {
         cwd: runtimeDirectory, env: runtimeEnvironment, shell: false, windowsHide: true,
-        encoding: 'buffer', maxBuffer: (taskCapture || interactiveCapture ? 3 : 1) * 1024 * 1024, timeout: Math.max(1, Math.floor(remaining)),
+        encoding: 'buffer', maxBuffer: 1024 * 1024, timeout: Math.max(1, Math.floor(remaining)),
         killSignal: 'SIGKILL', ...(signal ? { signal } : {}),
       });
-      // Only exact native-admitted owner reply/original media reads have
-      // bounded private input. Passive monitors still close stdin immediately.
-      // The body and media destination never enter
-      // argv/env/a temporary file, and the common process/deadline is unchanged.
-      pending.child.stdin.on('error', () => {});
-      pending.child.stdin.end(replyInput??undefined,()=>replyInput?.fill(0));
+      pending.child.stdin.end();
       try {
         result = { ...await pending, exitCode: 0 };
       } catch (error) {
@@ -10549,51 +9906,11 @@ const runMaterializedAgentSkillUnqueued = async ({
           || error.signal || error.killed || signal?.aborted) throw error;
         result = { stdout: error.stdout, stderr: error.stderr, exitCode: error.code };
       }
-      // Decode only after the pipe is complete. Chunk-level toString() can
-      // corrupt a multibyte character; replacement decoding could turn an
-      // invalid native ID/checkpoint into a different valid JSON reference.
-      // Only native source monitor, native-ACK and source-setup consumers inspect
-      // a complete failed provider's stderr. Their strict adapters immediately
-      // project closed codes; normal/task calls never receive that pipe. A
-      // monitor's nonzero exit with empty stdout is a refusal, not malformed
-      // success. Keep successful stdout and every partial-pipe guard unchanged.
-      // Exact source readers have the SAME complete-refusal convention. Prefer
-      // their failed stderr when present, otherwise retain legacy stdout; the
-      // trusted read adapter alone projects closed codes. Success and partial
-      // pipes retain their original handling, and no provider is replayed.
-      // Setup providers deliberately leave stdout empty on failure. Reading
-      // stdout in that case would hide the original failure behind a JSON error.
-      // A credential setup is deliberately output-free: even a reviewed
-      // provider could echo/encode the granted value. Do not project its text,
-      // image or stderr to the model. A separate native auth probe must verify
-      // login; process success alone neither proves login nor completes work.
-      // Legacy reviewed monitors may put their refusal on stdout. Retain that
-      // ABI only when completed stderr is empty; never merge pipes, scan prose
-      // or turn invalid UTF-8 into a success.
-      const failedPrivatePipe=result.exitCode!==0 && (sourceAckCapture || sourceSetupCapture
-        || (sourceIntakeCapture || captureMode==='monitor' && profile?.kind==='digital_assistant_source') && result.stderr.length>0);
-      const stdout = privateSetup || interactiveSecretSetup ? JSON.stringify({schemaVersion:1,state:'command_completed',verificationRequired:true})
-        : new TextDecoder('utf-8', { fatal: true }).decode(failedPrivatePipe ? result.stderr : result.stdout);
-      return captureExitCode ? { stdout, exitCode: result.exitCode }
-        : { stdout, ...(taskEffect==='read_only'?{taskReadOnly:true}
-          :taskEffect==='local_artifact'?{taskLocalArtifact:true}:{}) };
+      const stdout = new TextDecoder('utf-8', { fatal: true }).decode(result.stdout);
+      return captureExitCode ? { stdout, exitCode: result.exitCode } : { stdout };
     } catch (error) {
-      // Never copy an execFile error/cause/command or provider stdout/stderr.
-      // Raw output is private host memory, not model input or diagnostics.
-      // Partial/signal/timeout/overflow pipes cannot certify a refusal.
-      // Only a complete browser command can carry a profile failure. Keep
-      // setup/secret output private and throw before any success witness or
-      // outgoing receipt can be issued for the failed child.
-      const completedFailure = Number.isInteger(error.code) && error.code > 0
-        && !error.signal && !error.killed && !signal?.aborted;
-      const profileRefused = completedFailure && (taskCapture || interactiveCapture)
-        && artifact.parsedPackage.browserSession && !prepareSetupEnvironment && !privateSetup
-        && skillOutputFailureCode(error.stdout) === BROWSER_PROFILE_LIMIT_ERROR;
-      const setupFailure = taskSetupCapture && completedFailure
-        ? skillSetupExitError(error.code, {skillId: artifact.skillId, stderr: error.stderr}) : null;
       if (Buffer.isBuffer(error.stdout)) error.stdout.fill(0);
       if (Buffer.isBuffer(error.stderr)) error.stderr.fill(0);
-      if (profileRefused) throw browserProfileTooLarge();
       if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
         throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_OUTPUT_LIMIT', 'Превышен объём результата фонового чтения.', { operation: 'skill_run' });
       }
@@ -10603,7 +9920,7 @@ const runMaterializedAgentSkillUnqueued = async ({
       if (error.killed && error.signal === 'SIGKILL') {
         throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_LEASE_EXPIRED', 'Истёк срок фонового чтения навыка.', { operation: 'skill_run' });
       }
-      if (Number.isInteger(error.code)) throw setupFailure ?? skillRuntimeExitError(error.code);
+      if (Number.isInteger(error.code)) throw skillRuntimeExitError(error.code);
       if (error.signal) {
         throw new ProcessDiagnosticError('TRELIO_SKILL_RUNTIME_TERMINATED', 'Runtime чтения завершён сигналом.', { operation: 'skill_run', signal: error.signal });
       }
@@ -10617,7 +9934,6 @@ const runMaterializedAgentSkillUnqueued = async ({
       // Do not retain the extra byte copies after successful decode or failure.
       result?.stdout?.fill(0);
       result?.stderr?.fill(0);
-      replyInput?.fill(0);
     }
   }
   const exactRead = !prepareSetupEnvironment && grantedStdin === null
@@ -10968,137 +10284,15 @@ export const resolveAgentSkillRuntimeWithDeviceConsent = async ({
   }
 };
 
-/** Recognise the ordinary guide command without changing its account binding.
- * This is syntax only; the signed executor still owns every admission check. */
-export const assistantSkillGuideSelection = (args, part) => {
-  const invalid = () => { throw Object.assign(new Error("ASSISTANT_SKILL_GUIDE_INPUT_INVALID"), {
-    code: "ASSISTANT_SKILL_GUIDE_INPUT_INVALID",
-  }); };
-  if (part !== undefined && (!Number.isSafeInteger(part) || part < 0 || part > 63)) invalid();
-  // Account selection belongs to the existing host parser. Do not duplicate
-  // its grammar, remove a selector from the actual invocation, or choose a
-  // default account when resuming the next page. Signature/task/account
-  // admission still runs below before the provider command.
-  const { providerArguments } = splitAccountArguments(args);
-  const guides = providerArguments.length === 1 && providerArguments[0] === "guides";
-  if (part !== undefined && !guides) invalid();
-  // The ordinary guide command must be usable without a shell. Returning
-  // only local filenames strands an isolated assistant before its first read.
-  return guides ? part ?? 0 : undefined;
-};
-
 // A calendar report is one explicit own-account text send. Reject forms that
 // the provider's durable text receipt doesn't support, such as a scheduled
 // send, attachment, or alternate author. The ordinary CLI remains unchanged.
-const scheduledTelegramReport = (skillId,args) => {
-  if(skillId!=='telegram-mtproto'||args[0]!=='send')return null;
-  const values=new Map();
-  for(let i=1;i<args.length;i++){
-    const option=args[i];
-    if(values.has(option))return null;
-    if(['--confirm','--silent','--no-link-preview'].includes(option)){values.set(option,true);continue;}
-    if(!['--chat','--message','--delivery-id'].includes(option)||i+1>=args.length)return null;
-    values.set(option,args[++i]);
-  }
-  const operationId=values.get('--delivery-id');
-  if(!values.has('--confirm')||!/^-[1-9]\d{0,18}$/u.test(values.get('--chat')??'')||!values.get('--message')
-    ||typeof operationId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u.test(operationId))return null;
-  return {operationId,chat:values.get('--chat'),body:values.get('--message'),
-    silent:values.has('--silent'),noLinkPreview:values.has('--no-link-preview')};
-};
-
-/** Validate assistant-only paging, then project the ordinary CLI action.
- * Both pre-encryption privacy checks and admitted execution must use this
- * projection. The generic human CLI has no guidePart field. Keep the original
- * action intact for its native signed binding/echo and nextCall; removing the
- * selector there would silently return page zero again. This is syntax only:
- * every page still needs fresh pass, package and account admission. */
-export const assistantSkillActionWithoutGuidePart = action => {
-  if (action.operation !== 'skill_run') return action;
-  assistantSkillGuideSelection(action.parameters?.arguments, action.parameters?.guidePart);
-  const { guidePart: _part, ...parameters } = action.parameters;
-  return { ...action, parameters };
-};
-
-/** Package-relative guide names, shared by the producer and final wire guard.
- * The package builder may take scripts/ itself as its source root. Repository
- * layout is not package identity: both reviewed layouts must work, but an
- * arbitrary signed file still cannot become a guide. This predicate grants
- * no filesystem read; the producer also verifies ALL manifest rows/digests. */
-export const isAssistantSkillGuidePath = value => typeof value === "string"
-  && /^(?:(?:scripts\/)?instruction-guides\/part-[0-9]{2}\.md|references\/[a-zA-Z0-9_-]+\.md)$/u.test(value);
-
-/** Check the producer's page frame without acquiring a file or a skill.
- * Retained native history uses this same contract to classify completed
- * reads. A page's text and continuation are never new execution authority. */
-export const isAssistantSkillGuidePage = (page, part) => !!page
-  && Object.keys(page).sort().join(',') === 'count,nextGuidePart,part,path,schemaVersion,sha256,text'
-  && page.schemaVersion === 1 && Number.isSafeInteger(part) && part >= 0 && page.part === part
-  && Number.isSafeInteger(page.count) && page.count >= 1 && page.count <= 64 && part < page.count
-  && page.nextGuidePart === (part + 1 < page.count ? part + 1 : null)
-  && isAssistantSkillGuidePath(page.path) && typeof page.text === 'string'
-  && Buffer.byteLength(page.text) <= 24 * 1024
-  && crypto.createHash('sha256').update(page.text).digest('hex') === page.sha256;
-
-/** Project only the already validated signed result and original action.
- * Keeping the routing here lets historical inspection verify the actual
- * delivered structure without treating mutable display text as a receipt. */
-export const projectAssistantSkillGuideResult = (value, action, part) => {
-  let page;
-  try { page = JSON.parse(value.stdout); } catch { return null; }
-  if (!isAssistantSkillGuidePage(page, part)) return null;
-  return { ...value,
-    instruction: page.nextGuidePart === null
-      ? 'The last signed guide part is in stdout.text. Read it before working; all earlier parts remain required. No local file reader is needed.'
-      : 'Read this signed guide part in stdout.text, then execute nextCall for the next part before working. No local file reader or owner action is needed; each call receives fresh native admission.',
-    nextCall: page.nextGuidePart === null ? null : { tool: 'continue_assistant_workspace_action', arguments: {
-      ...action, parameters: { ...action.parameters, guidePart: page.nextGuidePart },
-    } },
-  };
-};
-
-/** Resolve only a complete guide manifest from the signed command, then use
- * the already verified immutable package bytes. Provider stdout never
- * becomes authority to open a local path. One part is small enough to read
- * in full through MCP, independently of the total guide size. */
-export const assistantSkillGuidePage = ({ stdout, runtimeDirectory, parsedPackage, part }) => {
-  const invalid = () => { throw Object.assign(new Error("ASSISTANT_SKILL_GUIDE_RESULT_INVALID"), {
-    code: "ASSISTANT_SKILL_GUIDE_RESULT_INVALID",
-  }); };
-  if (!Number.isSafeInteger(part) || part < 0 || part > 63 || typeof stdout !== "string"
-    || Buffer.byteLength(stdout) > 64 * 1024) invalid();
-  let report;
-  try { report = JSON.parse(stdout); } catch { invalid(); }
-  if (!(report?.ok === true || (report?.schemaVersion === 1 && report.requiredBeforeWork === "all_in_order"))
-    || !Array.isArray(report.guides) || report.guides.length < 1 || report.guides.length > 64
-    || part >= report.guides.length) invalid();
-  const packageFiles = new Map(parsedPackage.files.map(file => [file.path, file]));
-  const seen = new Set();
-  const guides = report.guides.map(row => {
-    if (typeof row?.path !== "string" || !path.isAbsolute(row.path)) invalid();
-    const relative = path.relative(runtimeDirectory, row.path).split(path.sep).join("/");
-    if (!isAssistantSkillGuidePath(relative)
-      || seen.has(relative) || !sameLocalPath(row.path, path.join(runtimeDirectory, relative))) invalid();
-    seen.add(relative);
-    const bytes = packageFiles.get(relative)?.bytes;
-    if (!Buffer.isBuffer(bytes) || bytes.length > 24 * 1024 || bytes.length !== (row.sizeBytes ?? row.bytes)
-      || crypto.createHash("sha256").update(bytes).digest("hex") !== row.sha256) invalid();
-    return { relative, sha256: row.sha256, bytes };
-  });
-  const selected = guides[part];
-  let text;
-  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(selected.bytes); }
-  catch { invalid(); }
-  return { schemaVersion: 1, part, count: guides.length, nextGuidePart: part + 1 < guides.length ? part + 1 : null,
-    path: selected.relative, sha256: selected.sha256, text };
-};
-
 const skillCommand = async (
   origin,
   options,
   positional,
-  { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false, privateSecretSetup = null,
-    humanInputSetup = null, assistantGuidePart, browserText, skillInput, multiToolSkillOwner, requireMultiToolBrowserOwner = false } = {},
+  { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false,
+    browserText, skillInput, multiToolSkillOwner, requireMultiToolBrowserOwner = false } = {},
 ) => {
   const skillSubcommand = positional[0];
   const secretAccountSelector = skillSubcommand === "run" ? splitSkillSecretAccountArguments(positional.slice(1)) : null;
@@ -11111,14 +10305,6 @@ const skillCommand = async (
   if (skillSubcommand === "run" && positional.slice(1).some(arg => /^--input-stdin(?:=|$)/u.test(arg))) {
     throw Object.assign(new Error("SKILL_INPUT_UNSUPPORTED"), { code: "SKILL_INPUT_UNSUPPORTED" });
   }
-  if (assistantGuidePart !== undefined && (skillSubcommand !== "run"
-    || currentWorkspaceExecutionProfile()?.kind !== "digital_assistant")) {
-    throw Object.assign(new Error("ASSISTANT_SKILL_GUIDE_INPUT_INVALID"), { code: "ASSISTANT_SKILL_GUIDE_INPUT_INVALID" });
-  }
-  if (skillSubcommand === "run" && currentWorkspaceExecutionProfile()?.kind === "digital_assistant") {
-    assistantGuidePart = assistantSkillGuideSelection(positional.slice(1), assistantGuidePart);
-  }
-
   if (skillSubcommand === "pack") {
     const sourceDirectory = path.resolve(String(options.source || ""));
     const outputPath = path.resolve(String(options.output || ""));
@@ -11164,16 +10350,10 @@ const skillCommand = async (
 
   const token = await requireToken(origin);
   const compatibility = await ensureBridgeCompatibility(origin, token);
-  const profile = currentWorkspaceExecutionProfile();
-  const assistant = profile?.kind === "digital_assistant";
-  // Same executor and package/account/secret engine, different admission.
-  // Human admission caching must never hold an assistant task's grant alive
-  // after pause/reassignment, or hash its private opaque handle as a token.
-  if (assistant && typeof profile.resolveSkillRuntimeChat !== "function") denyWorkspaceExecutionProfile();
-  const admissionKey = assistant ? null : skillAdmissionKey({ origin, token,
+  const admissionKey = skillAdmissionKey({ origin, token,
     sessionId: runtimeSessionId, kind: "runtime", companyId, projectId,
     skillId, releaseId, hostVersion: HOST_RUNTIME_VERSION });
-  const cachedAdmission = assistant || refreshAdmission || secretAccountSelector ? null
+  const cachedAdmission = refreshAdmission || secretAccountSelector ? null
     : await readRuntimeSkillAdmission(admissionKey, token);
   const admissionCheckedAt = Date.now();
   let rawResolution = cachedAdmission;
@@ -11182,34 +10362,20 @@ const skillCommand = async (
     // Expiry never falls back to stale access when Trelio is unavailable.
     // Select the combined resolver from the existing compatibility response.
     // A refusal from v2 must never fall back to the legacy resolver.
-    const admission = !assistant && compatibility.skillRuntimeResolveVersion === 2
+    const admission = compatibility.skillRuntimeResolveVersion === 2
       ? { runtimeSessionId }
       : null;
-    if (!assistant && !admission) await assertOrdinaryRuntimePolicyForCompany({
+    if (!admission) await assertOrdinaryRuntimePolicyForCompany({
       origin, token, companyId, runtimeSessionId,
     });
     const response = await resolveAgentSkillRuntimeWithDeviceConsent({
       origin, token, companyId, projectId, skillId, releaseId, admission,
-    }, assistant ? {
-      // An unattended task never opens the human bridge's loopback consent
-      // window or posts its device-consent endpoint. The managed owner action
-      // writes the SAME native grant; only a fresh resolve can observe it.
-      collectConsentFn: value => {
-        if(profile.retiredReconcile||typeof profile.collectSkillRuntimeConsent!=="function")denyWorkspaceExecutionProfile();
-        return profile.collectSkillRuntimeConsent(value);
-      },
-      prepareEncryptedConsentFn: value => {
-        if(profile.retiredReconcile||typeof profile.prepareSkillRuntimeConsent!=="function")denyWorkspaceExecutionProfile();
-        return profile.prepareSkillRuntimeConsent(value);
-      },
-    } : undefined);
+    });
     rawResolution = await response.json();
   }
   // Retain only the original wire representation, before any E2EE hydration.
   const admissionResolution = structuredClone(rawResolution);
-  const hydratedRuntime = await (assistant && typeof profile.hydrateSkillRuntimeResolution === "function"
-    ? profile.hydrateSkillRuntimeResolution(rawResolution, await import("./trelio-workspace.mjs"))
-    : hydrateEncryptedAgentSkillRuntimeResolution({
+  const hydratedRuntime = await (hydrateEncryptedAgentSkillRuntimeResolution({
     rawResolution,
     origin,
     token,
@@ -11265,8 +10431,7 @@ const skillCommand = async (
   const providerArguments = secretAccountSelector?.providerArguments ?? positional.slice(1);
   const modelInput = browserText !== undefined || skillInput !== undefined;
   if (modelInput) {
-    if (profile || grantedStdin !== null || Object.keys(grantedEnvironment).length
-      || privateSecretSetup || humanInputSetup) {
+    if (currentWorkspaceExecutionProfile() || grantedStdin !== null || Object.keys(grantedEnvironment).length) {
       const code = browserText !== undefined ? 'SKILL_BROWSER_TEXT_UNSUPPORTED' : 'SKILL_INPUT_UNSUPPORTED';
       throw Object.assign(new Error(code), { code });
     }
@@ -11292,46 +10457,13 @@ const skillCommand = async (
   if (resumeBrowser && (hostArguments.length !== 2 || !UUID_PATTERN.test(hostArguments[1])
     || !manifest.capabilities.includes('browser') || manifest.browserSession?.sessionClass !== 'protected-snapshot'
     || manifest.browserSession.manualAssist !== true
-    || profile || modelInput || secretAccountSelector || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
+    || currentWorkspaceExecutionProfile() || modelInput || secretAccountSelector || grantedStdin !== null || Object.keys(grantedEnvironment).length)) {
     throw Object.assign(new Error('BROWSER_RESUME_COMMAND_DENIED'), { code: 'BROWSER_RESUME_COMMAND_DENIED' });
   }
-  if (controllerCommand && (assistant || !browserControllerEnabled(artifactForCache.parsedPackage)
+  if (controllerCommand && (!browserControllerEnabled(artifactForCache.parsedPackage)
     || Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw Object.assign(new Error('BROWSER_CONTROLLER_COMMAND_DENIED'), { code: 'BROWSER_CONTROLLER_COMMAND_DENIED' });
   }
-  let scheduledReportOperation=false;
-  if (profile?.retiredReconcile) {
-    // Immutable guide pages and inventory below are host reads. All other
-    // calls must have an affirmative declaration in this exact signed package
-    // before touching an account or letting the provider see the arguments.
-    const parsed=artifactForCache.parsedPackage;
-    const accountCommand=parseAccountCommand(providerArguments);
-    const args=parsed.capabilities.includes(ACCOUNT_CAPABILITY)?splitAccountArguments(providerArguments).providerArguments:providerArguments;
-    const inventory=parsed.capabilities.includes(ACCOUNT_CAPABILITY)&&accountCommand?.operation==='list'&&!accountCommand.help;
-    scheduledReportOperation=Boolean(profile.retiredScheduled&&scheduledTelegramReport(artifactForCache.skillId,args));
-    if (resolution.artifact.contentProtection!=='plain'||resolution.trust.level!=='platform_verified'
-      ||resolution.trust.artifactLevel!=='platform_verified'||resolution.trust.requiresDeviceConsent
-      ||setupCommand||privateSecretSetup||humanInputSetup||controllerCommand||Object.keys(grantedEnvironment).length||grantedStdin!==null
-      ||accountCommand&&!inventory||(!inventory&&!readsSignedGuide&&assertAssistantTaskSkillCommand(parsed,args)!=='read_only'&&!scheduledReportOperation))
-      throw Object.assign(new Error('ASSISTANT_CAPABILITY_UNAVAILABLE'),{code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
-  }
-  const humanInputCommand = humanInputSetup === null ? null : readSkillHumanInputSetupCommand(artifactForCache.parsedPackage, humanInputSetup.commandId);
-  if(humanInputSetup !== null && (!assistant || privateSecretSetup || !humanInputCommand
-    || !artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
-    || JSON.stringify(splitAccountArguments(positional.slice(1)).providerArguments)!==JSON.stringify(humanInputCommand.arguments)
-    || typeof profile.prepareHumanInputSkillSetupAccount!=='function'))
-    throw Object.assign(new Error('Use exact signed human-input setup.'),{code:'ASSISTANT_SKILL_SETUP_REQUIRED'});
-  if(privateSecretSetup && (!assistant || setupCommand?.purpose!=='authenticate'
-    || setupCommand.fieldKey!==privateSecretSetup.fieldKey || setupCommand.environmentVariable!==privateSecretSetup.environmentVariable))
-    throw Object.assign(new Error('Use exact signed authentication setup.'),{code:'ASSISTANT_SECRET_SKILL_COMMAND_DENIED'});
-  if (assistant && !privateSecretSetup && !humanInputSetup && !parseAccountCommand(positional.slice(1))) {
-    // Refuse protected operations and any explicit signed restrictions before
-    // account I/O. Remove only the existing strict host account selector.
-    const providerArguments = artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
-      ? splitAccountArguments(positional.slice(1)).providerArguments : positional.slice(1);
-    assertAssistantTaskSkillCommand(artifactForCache.parsedPackage, providerArguments);
-  }
-  if (assistant && setupCommand && !privateSecretSetup) throw Object.assign(new Error("ASSISTANT_SKILL_SETUP_REQUIRED"), {code:"ASSISTANT_SKILL_SETUP_REQUIRED"});
   if (setupCommand && (Object.keys(grantedEnvironment).length || grantedStdin !== null)) {
     throw new Error("Команда настройки использует собственную signed-доставку. Запустите её через runtimeExecution без checkout grant.");
   }
@@ -11340,7 +10472,7 @@ const skillCommand = async (
   if (setupCommand && cachedAdmission) {
     return skillCommand(origin, options, positional, { multiToolSkillOwner, requireMultiToolBrowserOwner, refreshAdmission: true });
   }
-  if (!assistant && !cachedAdmission) {
+  if (!cachedAdmission) {
     await saveRuntimeSkillAdmission(admissionKey, token, admissionResolution, admissionCheckedAt);
   }
   const executionContext = {
@@ -11355,52 +10487,11 @@ const skillCommand = async (
     // cache key and device consent keep the real runtimeSessionId above.
     ...(multiToolSkillOwner && (artifactForCache.parsedPackage.browserSession || controllerCommand)
       ? { browserChatOwner: multiToolSkillOwner } : {}),
-    codexThreadId: assistant ? await profile.resolveSkillRuntimeChat({ companyId, runtimeSessionId })
-      : nativeCodexBridge()?.threadId ?? (runtimeSessionId ? await readRuntimeChatBinding({
+    codexThreadId: nativeCodexBridge()?.threadId ?? (runtimeSessionId ? await readRuntimeChatBinding({
         configDirectory: resolveWorkspaceBridgeConfigDirectory(), origin, runtimeSessionId, readPrivateJsonFile,
       }) : null),
     localIdentity: resolution.localIdentity,
     companyConnection: resolution.companyConnection,
-  };
-  let verifyLocalAccount;
-  const verifyCurrentAssistantSkill = async () => {
-    // Materialization/account discovery may cross I/O. Repeat only the native
-    // read admission immediately before launch; never replay the provider.
-    // The same resolver verifies live policy/pass and exact current release.
-    const current = await request(origin, token, "/api/agent-skills/runtime/resolve", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({companyId,projectId,skillId,expectedReleaseId:releaseId}),
-    });
-    const liveRaw=await current.json();
-    const liveHydrated=typeof profile.hydrateSkillRuntimeResolution === "function"
-      ? await profile.hydrateSkillRuntimeResolution(liveRaw, await import("./trelio-workspace.mjs"))
-      : {rawResolution:liveRaw};
-    const live = normalizeResolvedSkillRuntimeArtifact(liveHydrated.rawResolution);
-    // A changed selected connection or local member scope cannot execute the
-    // old decrypted config after materialization. Refuse; never rerun provider.
-    if(profile.retiredReconcile&&(live.artifact.contentProtection!=='plain'||live.trust.level!=='platform_verified'
-      ||live.trust.artifactLevel!=='platform_verified'||live.trust.requiresDeviceConsent))
-      throw Object.assign(new Error("ASSISTANT_CAPABILITY_UNAVAILABLE"),{code:"ASSISTANT_CAPABILITY_UNAVAILABLE"});
-    if(JSON.stringify(live.companyConnection)!==JSON.stringify(resolution.companyConnection)
-      ||JSON.stringify(live.localIdentity)!==JSON.stringify(resolution.localIdentity))
-      throw Object.assign(new Error("ASSISTANT_SKILL_SCOPE_DENIED"),{code:"ASSISTANT_SKILL_SCOPE_DENIED"});
-    // Encrypted materialization changes only artifactForCache to its verified
-    // plaintext content address. Native admission still names the signed
-    // ciphertext. Compare two immutable wire identities, never ciphertext
-    // against the local cache digest (which would reject every private run).
-    if (live.artifact.id !== resolution.artifact.id || live.artifact.packageSha256 !== resolution.artifact.packageSha256)
-      throw Object.assign(new Error("AGENT_SKILL_RELEASE_CHANGED"), {code:"AGENT_SKILL_RELEASE_CHANGED"});
-    // The native resolver checks membership and the service connection. The
-    // selected account belongs to the local catalogue and can be unbound
-    // independently while the provider reads. Check both before disclosure.
-    if (verifyLocalAccount) await verifyLocalAccount();
-  };
-  const taskEffectReceipt = (stdout,artifact) => {
-    if(resolution.artifact.contentProtection!=='plain'||resolution.trust.level!=='platform_verified'
-      ||resolution.trust.artifactLevel!=='platform_verified'||resolution.trust.requiresDeviceConsent)return undefined;
-    const binding={schemaVersion:1,releaseId,packageSha256:resolution.artifact.packageSha256,
-      outputSha256:crypto.createHash('sha256').update(stdout,'utf8').digest('hex')};
-    return artifact?{taskSkillArtifact:{...binding,artifact}}:{taskSkillRead:binding};
   };
   if (readsSignedGuide) {
     // The release is already admitted, signature/consent checked and E2EE
@@ -11408,33 +10499,29 @@ const skillCommand = async (
     // an account import, provider child, setup grant or filesystem path from
     // argv. Legacy releases without the marker keep their normal account gate.
     const invalid = () => Object.assign(new Error("Invalid signed guide page request."), { code: "SKILL_GUIDE_PART_INVALID" });
-    if (guideArguments.accountId || secretAccountSelector || privateSecretSetup || humanInputSetup || setupCommand
+    if (guideArguments.accountId || secretAccountSelector || setupCommand
       || Object.keys(grantedEnvironment).length || grantedStdin !== null) throw invalid();
     const [command, flag, index] = providerArguments;
-    let part = assistantGuidePart ?? 0;
+    let part = 0;
     if (command !== "guides") throw invalid();
     if (providerArguments.length !== 1) {
-      if (assistant || providerArguments.length !== 3 || flag !== "--part"
+      if (providerArguments.length !== 3 || flag !== "--part"
         || !/^(?:0|[1-9][0-9]?)$/u.test(index)) throw invalid();
       part = Number(index);
     }
     const relativePath = guidePaths[part];
     if (!relativePath) throw invalid();
     const file = artifactForCache.parsedPackage.files.find(entry => entry.path === relativePath);
-    if (assistant) await verifyCurrentAssistantSkill();
     const stdout=`${JSON.stringify({
       schemaVersion: 1, part, count: guidePaths.length,
       nextGuidePart: part + 1 < guidePaths.length ? part + 1 : null,
       path: file.path, sha256: file.sha256, text: decodeSkillInstructionGuide(file.bytes),
     })}\n`;
     process.stdout.write(stdout);
-    // Bind this completed immutable read through the same signed pipe as any
-    // other read-only command. No provider or account executor was started.
-    return assistant ? taskEffectReceipt(stdout) : undefined;
+    return;
   }
 
   let runtimeArguments = providerArguments;
-  if (humanInputSetup) await profile.prepareHumanInputSkillSetupAccount({artifact:artifactForCache,runtimeDirectory,executionContext,humanInputCommand});
   if (secretAccountSelector) {
     // The portable identity belongs to the Secret card. Never import it into
     // the local catalogue or try the current device default on a refused grant.
@@ -11449,28 +10536,10 @@ const skillCommand = async (
     };
     executionContext.secretAccount = true;
   } else if (artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)) {
-    const inventory = assistant && profile.interactiveLocal !== true && !privateSecretSetup && !humanInputSetup
-      && parseAccountCommand(runtimeArguments)?.operation === 'list';
-    let inventoryOutput;
-    // Account inventory runs on the host and never enters the child executor.
-    // Repeat the same live admission before taking the bound, existing-only
-    // snapshot. Capture the host's bytes through the usual result pipe.
-    if (inventory) await verifyCurrentAssistantSkill();
     const accountResult = await prepareSkillAccount({ origin, artifact: artifactForCache,
       runtimeDirectory, executionContext, runtimeArguments, existingCatalogueOnly: resumeBrowser,
-      ...(inventory ? { existingInventoryOnly: true, output: result => {
-        inventoryOutput = `${JSON.stringify(result)}\n`;
-        if (!profile.retiredReconcile) process.stdout.write(inventoryOutput);
-      } } : {}),
     });
-    verifyLocalAccount = accountResult.verifyLocalAccount;
-    if (accountResult.handled) {
-      if (profile?.retiredReconcile) {
-        await verifyCurrentAssistantSkill();
-        process.stdout.write(inventoryOutput);
-      }
-      return inventory ? taskEffectReceipt(inventoryOutput) : undefined;
-    }
+    if (accountResult.handled) return;
     executionContext.account = accountResult.account;
     executionContext.visualGuestProfile = accountResult.visualGuestProfile === true;
     runtimeArguments = accountResult.runtimeArguments;
@@ -11495,18 +10564,6 @@ const skillCommand = async (
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }
-  // The retired report has a native history read before its claim. Move the
-  // existing current-release/account read to the end of that observation.
-  if(scheduledReportOperation) executionContext.verifyScheduledReportCurrent=verifyCurrentAssistantSkill;
-  else if (assistant) await verifyCurrentAssistantSkill();
-  // Observe an exact queued body through the SAME signed process/account
-  // engine. The private profile validates native source/task routing before
-  // launch and after complete successful pipes; no provider output is saved
-  // or promoted to processing merely because the command returned zero.
-  const bodyRead = assistant && !profile.retiredReconcile && !privateSecretSetup && !humanInputSetup && typeof profile.prepareSkillBodyRead === 'function'
-    ? await profile.prepareSkillBodyRead({artifact:artifactForCache,executionContext,runtimeArguments}) : null;
-  const outgoing = assistant && !profile.retiredReconcile && !privateSecretSetup && typeof profile.prepareOutgoingConversation === 'function'
-    ? await profile.prepareOutgoingConversation({artifact:artifactForCache,executionContext,runtimeArguments}) : null;
   const executeProvider = (prepareEnvironment) => runMaterializedAgentSkill({
     artifact: artifactForCache,
     runtimeDirectory,
@@ -11514,18 +10571,15 @@ const skillCommand = async (
     executionContext,
     grantedEnvironment,
     grantedStdin: browserText ?? (skillInput === undefined ? grantedStdin : JSON.stringify(skillInput)),
-    ...(assistant ? {captureOutput:true,captureMode:humanInputSetup?'assistant_skill_setup':'assistant_task',timeoutMs:humanInputSetup?600000:180_000} : {}),
-    privateSecretSetup: privateSecretSetup ? {fieldKey:privateSecretSetup.fieldKey,environmentVariable:privateSecretSetup.environmentVariable} : null,
-    prepareSetupEnvironment: prepareEnvironment ?? (privateSecretSetup ? privateSecretSetup.prepareEnvironment : setupCommand ? () => deliverSkillSetupEnvironment({
+    prepareSetupEnvironment: prepareEnvironment ?? (setupCommand ? () => deliverSkillSetupEnvironment({
       request, origin, token, command: setupCommand, resolution, companyId,
       projectId, skillId, releaseId, runtimeSessionId,
     }) : null),
   });
-  let executed;
   if (secretAccountSelector) {
     let deliveryDirectory;
     try {
-      executed = await executeProvider(async () => {
+      await executeProvider(async () => {
         const values = await readSkillSecretAccountValues({
           profile: artifactForCache.parsedPackage.secretAccountProfile, selector: secretAccountSelector,
           resolution, companyId, projectId, skillId, releaseId, runtimeSessionId,
@@ -11552,56 +10606,8 @@ const skillCommand = async (
       if (deliveryDirectory) await fs.rm(deliveryDirectory, { recursive: true, force: true });
     }
   } else {
-    executed = await executeProvider(null);
+    await executeProvider(null);
   }
-  if (bodyRead !== null) await profile.commitSkillBodyRead(bodyRead,executed);
-  // In-process assistant composition must not inherit the provider's OS fd1:
-  // it would bypass the bridge's bounded result/visual projection. The SAME
-  // native executor captures its pipes and hands bytes back to that projector.
-  if (assistant && !humanInputSetup) {
-    // Routing observes only the one completed business send. Protected login
-    // output is discarded independently and never enters this projection.
-    const projected = outgoing !== null && typeof profile.projectOutgoingConversation === 'function'
-      ? await profile.projectOutgoingConversation(outgoing, executed) : executed;
-    // Discard a completed read if membership, binding or release changed
-    // during the child process. A discarded result never reruns the provider.
-    if (profile.retiredReconcile) await verifyCurrentAssistantSkill();
-    let stdout=projected.stdout;
-    if (assistantGuidePart !== undefined) {
-      const page = assistantSkillGuidePage({ stdout: projected.stdout, runtimeDirectory,
-        parsedPackage: artifactForCache.parsedPackage, part: assistantGuidePart });
-      await verifyCurrentAssistantSkill();
-      stdout=`${JSON.stringify(page)}\n`;
-    }
-    process.stdout.write(stdout);
-    // The signed platform package and actual process arguments were checked
-    // by the common executor. A company-local consent, outgoing route or
-    // field inside provider stdout cannot issue a structural read witness.
-    if(outgoing===null){
-      if(executed.taskReadOnly===true)return taskEffectReceipt(stdout);
-      // The declaration can issue only a candidate bound to this successful
-      // child and output. Never promote it to a read or a completed save.
-      const artifact=executed.taskLocalArtifact===true?assistantTaskArtifactFromOutput(stdout,runtimeArguments):null;
-      if(artifact)return taskEffectReceipt(stdout,artifact);
-    }
-  }
-  // Provider setup stdout may contain private profile paths or handoff URLs.
-  // Exit zero/window close is not a login proof. Only this closed structural
-  // completion crosses the MCP boundary; a fresh native provider probe is next.
-  if (humanInputSetup) return {state:'handoff_finished',loginVerified:false,replayAllowed:false};
-};
-
-/** Host-only continuation of one native owner-approved account setup. The
- * current profile supplies its immutable native plan, then the SAME package,
- * catalogue and process engine reselect the signed command before any child.
- * This is not a CLI/MCP argv or a second executor. */
-export const runAssistantSkillAccountSetup = async ({origin}) => {
-  const profile=currentWorkspaceExecutionProfile();
-  if(profile?.kind!=='digital_assistant'||typeof profile.readHumanInputSkillSetupCommand!=='function')denyWorkspaceExecutionProfile();
-  const selected=await profile.readHumanInputSkillSetupCommand(await import('./trelio-workspace.mjs'));
-  return skillCommand(origin,{company:selected.companyId,...(selected.projectId?{project:selected.projectId}:{}),
-    skill:selected.skillId,release:selected.releaseId,...(selected.runtimeSessionId?{'runtime-session':selected.runtimeSessionId}:{})},
-    ['run','--local-account',selected.accountId,...selected.arguments],{humanInputSetup:{commandId:selected.commandId}});
 };
 
 /** Run only the signed provider's fixed read-only migration entry. Its bounded
@@ -11655,10 +10661,6 @@ const supportsSkillAccountRemoval = artifact => {
     && marker.bytes.toString('utf8').trim() === '{"schemaVersion":1}';
 };
 
-// The standard Node visual adapter uses the host's protected browser store.
-// A native adapter (including a Python client with supplementary webmail)
-// can keep separate credentials, so its legacy signed removal hook still owns
-// cleanup. Managed assistant identities retain their existing removal route.
 const usesHostVisualAccountStorage = manifest => manifest?.capabilities?.includes(ACCOUNT_CAPABILITY)
   && manifest.entrypoint?.interpreter === 'node' && manifest.browserSession?.sessionClass === 'protected-snapshot'
   && manifest.browserSession.manualAssist === true;
@@ -11707,37 +10709,6 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   // marker and may spawn the provider. Help and malformed input need neither.
   const command = parseAccountCommand(runtimeArguments);
   const profile = currentWorkspaceExecutionProfile();
-  // Background reads use the same managed account namespace as task calls.
-  // Treating a source as an ordinary human here would import that OS user's
-  // legacy sessions before any explicit assistant/company account binding.
-  const assistant = ["digital_assistant", "digital_assistant_source"].includes(profile?.kind);
-  if (profile?.retiredReconcile && command && (command.operation !== 'list' || command.help))
-    throw Object.assign(new Error('ASSISTANT_CAPABILITY_UNAVAILABLE'), {code:'ASSISTANT_CAPABILITY_UNAVAILABLE'});
-  let accountCreation = null;
-  if (assistant && command?.operation && command.operation !== "list") {
-    // A task/read profile cannot authorize setup. The native source-owner
-    // profile may admit one exact new EMPTY entry or owner-reviewed extra-company
-    // bind; it repeats identity/deadline/scope and never admits legacy import.
-    if (!["digital_assistant_source","digital_assistant"].includes(profile.kind) || typeof profile.authorizeAccountCreation !== "function")
-      throw Object.assign(new Error("ASSISTANT_SKILL_SETUP_REQUIRED"), {code:"ASSISTANT_SKILL_SETUP_REQUIRED"});
-    accountCreation = await profile.authorizeAccountCreation(command,{companyId:executionContext.companyId,projectId:executionContext.projectId??null,
-      skillId:artifact.skillId,memberId:executionContext.localIdentity?.memberId,connectionId:executionContext.localIdentity?.connectionId??null});
-    const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
-    if(command.operation==='bind'){
-      if(!accountCreation||Object.keys(accountCreation).sort().join(',')!=='bindingOrigin,bindingRequestId'
-        ||!uuid.test(accountCreation.bindingRequestId)||!accountCreation.bindingOrigin
-        ||Object.keys(accountCreation.bindingOrigin).sort().join(',')!=='companyId,memberId'
-        ||!uuid.test(accountCreation.bindingOrigin.companyId)||!uuid.test(accountCreation.bindingOrigin.memberId))
-        throw Object.assign(new Error("ASSISTANT_SKILL_SETUP_REQUIRED"),{code:"ASSISTANT_SKILL_SETUP_REQUIRED"});
-      const bindingOriginScope=accountScope({origin,skillId:artifact.skillId,...accountCreation.bindingOrigin}).company;
-      accountCreation={bindingRequestId:accountCreation.bindingRequestId,bindingOriginScope};
-    }else if(profile.interactiveLocal===true&&command.operation!=='create'){
-      if(!accountCreation||Object.keys(accountCreation).join(',')!=='mutationRequestId'||!uuid.test(accountCreation.mutationRequestId))
-        throw Object.assign(new Error("ASSISTANT_SKILL_SETUP_REQUIRED"),{code:"ASSISTANT_SKILL_SETUP_REQUIRED"});
-      accountCreation=null;
-    }else if(!accountCreation||Object.keys(accountCreation).join(',')!=='creationRequestId'||!uuid.test(accountCreation.creationRequestId))
-      throw Object.assign(new Error("ASSISTANT_SKILL_SETUP_REQUIRED"),{code:"ASSISTANT_SKILL_SETUP_REQUIRED"});
-  }
   if (command?.help) {
     output({ ok: true, help: command.help }); return { handled: true };
   }
@@ -11759,47 +10730,19 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   const scope = accountScope({ origin, skillId: artifact.skillId, companyId: executionContext.companyId,
     memberId: executionContext.localIdentity?.memberId,
     connectionId: executionContext.localIdentity?.connectionId ?? null });
-  if (assistant && typeof profile.resolveSkillCatalogueDirectory !== "function") denyWorkspaceExecutionProfile();
-  const storage = assistant
-    ? { directory: await profile.resolveSkillCatalogueDirectory(catalogueDirectory ?? CONFIG_DIRECTORY) }
-    : catalogueDirectory === undefined ? PERSONAL_SKILL_STORAGE : { directory: catalogueDirectory };
+  const storage = catalogueDirectory === undefined ? PERSONAL_SKILL_STORAGE : { directory: catalogueDirectory };
   const catalogue = createAccountCatalogue({ ...storage, scope,
-    boundMutationsOnly: assistant && profile.interactiveLocal===true, io: {
+    io: {
     ensureDirectory: ensurePrivateDirectory, read: readPrivateJsonFile, write: writePrivateJsonFile,
     checkDirectory: directory => assertPrivatePathKind(directory, "directory"),
   } });
-  // A managed identity never silently imports the logged-in human's old local
-  // accounts. The owner must configure/bind its accounts explicitly. Ordinary
-  // users retain the existing migration, catalogue and storage implementation.
-  // Protected setup also calls this helper for the revision that precedes its
-  // authorized account CAS. Keep that path on its original migration logic.
-  const taskInventory = (existingInventoryOnly || profile?.retiredReconcile) && profile?.kind === 'digital_assistant'
-    && profile.interactiveLocal !== true && command?.operation === 'list';
-  // Host removal acts on an existing UUID at the caller's catalogue revision.
-  // Discovering more accounts here could both start provider code and change
-  // that revision before we even try to erase the selected account.
-  if (!visualRemoval && !taskInventory && !profile?.retiredReconcile && !existingCatalogueOnly)
-    await catalogue.importOnce(assistant ? async () => [] : () => discover({ artifact, runtimeDirectory, executionContext }));
+  if (!visualRemoval && !existingCatalogueOnly)
+    await catalogue.importOnce(() => discover({ artifact, runtimeDirectory, executionContext }));
   if (command?.operation === 'list') {
     // Managed identities retain their bound-only view and native setup route.
     // The ordinary device inventory describes choices, never authority to bind.
-    const listed = await catalogue.list({
-      existingOnly: taskInventory, includeSelection: !assistant, allowUnboundGuest,
-    });
-    const accounts = assistant ? listed.accounts.filter(account => account.bound) : listed.accounts;
-    // A scoped native Telegram source can identify an account even when the
-    // locally installed entries share a display name. Keep the real list
-    // intact. Failure to read current native configuration gives no hint.
-    const configuredTelegramSource = assistant && !profile.retiredReconcile && artifact.skillId === 'telegram-mtproto'
-      && typeof profile.describeTelegramTaskAccount === 'function'
-      ? await profile.describeTelegramTaskAccount({ companyId: executionContext.companyId,
-        projectId: executionContext.projectId ?? null, accounts }).catch(() => null)
-      : null;
-    output({ ok: true, ...listed, accounts, ...(configuredTelegramSource ? { configuredTelegramSource } : {}) });
-    if (profile?.retiredReconcile) return { handled: true, verifyLocalAccount: async () => {
-      if ((await catalogue.list({existingOnly:true})).revision !== listed.revision)
-        throw Object.assign(new Error('ACCOUNT_CATALOGUE_CONFLICT'), {code:'ACCOUNT_CATALOGUE_CONFLICT'});
-    } };
+    const listed = await catalogue.list({ includeSelection: true, allowUnboundGuest });
+    output({ ok: true, ...listed });
     return { handled: true };
   }
   if (command) {
@@ -11824,18 +10767,15 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
           || receipt?.accountId !== account.id || Object.keys(receipt).sort().join(',') !== 'accountId,removed,schemaVersion')
           throw Object.assign(new Error('ACCOUNT_REMOVAL_UNVERIFIED'), { code: 'ACCOUNT_REMOVAL_UNVERIFIED' });
       } })
-      : await catalogue.change({ ...command, ...(accountCreation??{}), id: command.id ?? (command.operation === 'create' ? crypto.randomUUID() : null) });
+      : await catalogue.change({ ...command, id: command.id ?? (command.operation === 'create' ? crypto.randomUUID() : null) });
     const listed=await catalogue.list();
-    output({ ok: true, ...result, ...listed, ...(assistant?{accounts:listed.accounts.filter(account=>account.bound)}:{}) }); return { handled: true };
+    output({ ok: true, ...result, ...listed });
+    // Account maintenance completes here. Only provider commands select an account below.
+    return { handled: true };
   }
   const account = await catalogue.select(parsed.accountId,
-    { allowUnboundGuest, existingOnly: existingCatalogueOnly || Boolean(profile?.retiredReconcile) });
+    { allowUnboundGuest, existingOnly: existingCatalogueOnly });
   return { handled: false, account, runtimeArguments: parsed.providerArguments,
-    ...(profile?.retiredReconcile ? { verifyLocalAccount: async () => {
-      const current = await catalogue.select(parsed.accountId, {existingOnly:true});
-      if (current.id !== account.id || current.providerRef !== account.providerRef)
-        throw Object.assign(new Error('ACCOUNT_CATALOGUE_CONFLICT'), {code:'ACCOUNT_CATALOGUE_CONFLICT'});
-    } } : {}),
     ...(account === null ? { visualGuestProfile: true } : {}) };
 };
 
@@ -13252,7 +12192,6 @@ export const materializeRuntimeControlFiles = async (workspaceDirectory) => {
       workspaceDirectory,
       "AGENTS.md",
       buildAgentWorkspaceRuntimeAgentsMarkdown(workspaceContextFileName, {
-        assistant: currentWorkspaceExecutionProfile()?.kind === 'digital_assistant',
       }),
     ),
     writeRuntimeControlFile(
@@ -14842,9 +13781,10 @@ const assertValidMaterializedRoot = async (rootDirectory, metadata, workspaceId,
   }
 };
 
+const MAX_RUN_METADATA_BYTES = 32 * 1024 * 1024;
 const readRunRootLocator = async (rootDirectory) => {
   const text = await readBoundedLocalTextFile(
-    path.join(rootDirectory, ".trelio-run.json"), MAX_ASSISTANT_RUN_METADATA_BYTES,
+    path.join(rootDirectory, ".trelio-run.json"), MAX_RUN_METADATA_BYTES,
   );
   return text === null ? null : JSON.parse(text);
 };
@@ -15300,121 +14240,7 @@ const synchronizePersistentWorkspaceToAcceptedHead = async ({
   }
 };
 
-/** A finish can add its own immutable worklog after the portable draft
- * checkpoint. The draft and candidate may be sibling commits after the
- * common index rebuild. Only exact trees differing by this Run's one newly
- * generated journal entry qualify, never an arbitrary local continuation. */
-export const retainedAssistantFinishDraftHead = async (metadata, candidateHead) => {
-  const draftHead = metadata.draftHead ?? null;
-  if (draftHead === null || draftHead === candidateHead) return draftHead;
-  const exactHead = value => typeof value === "string" && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u.test(value);
-  if (!exactHead(draftHead) || !exactHead(candidateHead) || !exactHead(metadata.baseHead)) {
-    throw new Error("Retained Workspace finish lacks an exact Git revision.");
-  }
-  const { workspaceDirectory, automaticWorklogPath } = metadata;
-  if (typeof automaticWorklogPath !== "string"
-    || !/^worklog\/\d{4}-\d{2}-\d{2}-run-[0-9a-f-]{36}\.md$/u.test(automaticWorklogPath)
-    || !automaticWorklogPath.endsWith(`-run-${requireUuid(metadata.runId, "run")}.md`)) {
-    throw new Error("Retained Workspace finish lacks its own automatic worklog.");
-  }
-  await runGit(["merge-base", "--is-ancestor", metadata.baseHead, draftHead], { cwd: workspaceDirectory });
-  await runGit(["merge-base", "--is-ancestor", metadata.baseHead, candidateHead], { cwd: workspaceDirectory });
-  const { stdout } = await runGit(
-    ["diff", "--name-status", "--no-renames", "-z", draftHead, candidateHead, "--"],
-    { cwd: workspaceDirectory },
-  );
-  if (stdout !== `A\0${automaticWorklogPath}\0`
-    || await readGitTreeEntry(workspaceDirectory, metadata.baseHead, automaticWorklogPath)) {
-    throw new Error("Retained Workspace candidate differs from the portable draft.");
-  }
-  const entry = await readGitTreeEntry(workspaceDirectory, candidateHead, automaticWorklogPath);
-  if (entry?.mode !== "100644" || entry.objectType !== "blob") {
-    throw new Error("Retained Workspace finish contains an unsafe automatic worklog.");
-  }
-  return draftHead;
-};
-
-/** A final portable draft is already immutable and validated. No staging,
- * new checkpoint, or inference about a provider is involved in resuming it.
- * These checks run under the existing Workspace finish lock before claim and
- * again before submission with the current Run lease.
- */
-export const assertPortableAssistantFinish = async ({ metadata, snapshot, receipt, status }) => {
-  const { run, latestCheckpoint } = snapshot ?? {};
-  const { workspaceId, runId, draftHead, checkpointId } = receipt;
-  if (metadata.scopeType !== "task" || !hasFinishRecoveryMarker(metadata)
-    || metadata.terminalStatus || metadata.workspaceId !== workspaceId || metadata.runId !== runId
-    || run?.workspaceId !== workspaceId || run.id !== runId || run.status !== status
-    || run.baseHead !== metadata.baseHead || run.draftHead !== draftHead || run.candidateHead
-    || metadata.baseHead === draftHead || metadata.draftHead !== draftHead
-    || metadata.candidateHead !== draftHead || metadata.materializedHead !== draftHead
-    || latestCheckpoint?.id !== checkpointId || latestCheckpoint.runId !== runId
-    || latestCheckpoint.checkpointType !== "handoff" || latestCheckpoint.candidateHead !== draftHead
-    || latestCheckpoint.nextActionJson?.taskOutcome !== "no_status_change"
-    || (status === "running" && (run.leaseId !== metadata.leaseId || run.fencingToken !== metadata.fencingToken))) {
-    throw new Error("The final assistant draft or its native handoff changed.");
-  }
-  const head = await runGit(["rev-parse", "HEAD"], { cwd: metadata.workspaceDirectory,
-    env: { GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" } });
-  if (head.stdout.trim() !== draftHead || await getGitStatus(metadata.workspaceDirectory, metadata.objects ?? [])) {
-    throw new Error("The final assistant draft has different local files.");
-  }
-};
-
-/** Preservation-only recovery of a pre-metadata open, never adoption. Native
- * base bytes are reconstructed independently by the ordinary bundle/object
- * engine. Compare real files (including ignored files), HEAD and complete index,
- * not Git's cached clean bit. Retain every source byte and its Git history even
- * on success. A staged edit, hidden flag, divergent HEAD, extra file, symlink or
- * newly published metadata refuses; no cleanup/metadata repair is authorised.
- */
-export const assertPristineIncompleteWorkspaceRoots = async (roots, freshWorkspace, baseHead, signal) => {
-  if (!roots.length) return;
-  const env = { GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1",
-    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: "false" };
-  const index = (directory) => runGit(["ls-files", "--stage", "-z"], { cwd: directory, env, signal });
-  const expectedIndex = (await index(freshWorkspace)).stdout;
-  const expectedBytes = await fingerprintWorkspaceInspection(freshWorkspace, { signal });
-  for (const root of roots) {
-    signal?.throwIfAborted();
-    const rootStat = await fs.lstat(root);
-    const entries = await fs.readdir(root, { withFileTypes: true });
-    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()
-      || entries.some(entry => !["workspace", "context"].includes(entry.name)
-        || !entry.isDirectory() || entry.isSymbolicLink())) {
-      throw new Error("Незавершённая локальная копия изменилась до восстановления.");
-    }
-    const directory = path.join(root, "workspace");
-    const gitStat = await fs.lstat(path.join(directory, ".git"));
-    if (!gitStat.isDirectory() || gitStat.isSymbolicLink()) {
-      throw new Error("Незавершённая локальная копия не содержит безопасный Git.");
-    }
-    // The pre-metadata tree has no trusted ownership record. Refuse links and
-    // special nodes anywhere in its Git metadata before Git could follow them.
-    // This read-only walk shares the original open clock and never repairs ACLs.
-    let gitEntries = 0;
-    const verifyGitEntries = async (current) => {
-      signal?.throwIfAborted();
-      for (const entry of await fs.readdir(current, { withFileTypes: true })) {
-        if (++gitEntries > 100_000) throw new Error("Незавершённый Git превышает предел проверки.");
-        const item = path.join(current, entry.name), stat = await fs.lstat(item);
-        if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
-          throw new Error("Незавершённый Git содержит неподдерживаемый тип файла.");
-        }
-        if (stat.isDirectory()) await verifyGitEntries(item);
-      }
-    };
-    await verifyGitEntries(path.join(directory, ".git"));
-    const head = (await runGit(["rev-parse", "HEAD"], { cwd: directory, env, signal })).stdout.trim();
-    if (head !== baseHead || (await index(directory)).stdout !== expectedIndex
-      || await fingerprintWorkspaceInspection(directory, { signal }) !== expectedBytes) {
-      throw new Error("Незавершённая локальная копия содержит несохранённые изменения.");
-    }
-  }
-  signal?.throwIfAborted();
-};
-
-const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssistantFinish, localMaterializationSignal, assertAssistantMaterializationCurrent) => {
+const openWorkspaceLocked = async (origin, options, workspaceId, localMaterializationSignal) => {
   const token = await requireToken(origin);
   let compatibility = await ensureBridgeCompatibility(origin, token);
   let activeAgentRules = compatibility?.agentRules ?? null;
@@ -15556,7 +14382,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
   };
 
   let displacedLegacyRoot = null;
-  if (!retainedAssistantFinish && rootDirectoryExists && rootResolution.layout === "legacy-default"
+  if (rootDirectoryExists && rootResolution.layout === "legacy-default"
     && sameLocalPath(rootDirectory, path.join(LEGACY_DEFAULT_WORKSPACES_DIRECTORY, workspaceId))) {
     const boundCheckout = await findBoundCheckoutForMissingLegacyWorkspace({
       legacyRoot: rootDirectory, workspaceId, requestedRunId, origin,
@@ -15578,64 +14404,9 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     loadRunState,
     loadRunSnapshot,
   });
-  const incompleteRoots = [];
   let directoryPreflight;
   try {
-    // A cancelled old opener can leave base/context bytes without publishing
-    // its private metadata. Never adopt/delete these directories or infer
-    // ownership from their name. Only an exact admitted, unsaved own Run may
-    // open a fresh deterministic sibling; below, every preserved writable tree
-    // must match the freshly materialized native base byte-for-byte before the
-    // new metadata can become usable. Unknown/dirty sources remain hard errors.
-    if (localMaterializationSignal && requestedRunId && rootDirectoryExists && options.dir
-      && currentWorkspaceExecutionProfile()?.kind === "digital_assistant"
-      && runOverview?.workspace?.id === workspaceId && !await readOptionalRunMetadata(rootDirectory)) {
-      const originalRun = await loadRunSnapshot(requestedRunId);
-      if (originalRun?.run?.id === requestedRunId && originalRun.run.workspaceId === workspaceId
-        && ["running", "expired"].includes(originalRun.run.status)
-        && GIT_OBJECT_PATTERN.test(originalRun.run.baseHead)
-        && !expiredRunHasServerWork(originalRun)) {
-        for (let depth = 0; depth < 4; depth++) {
-          localMaterializationSignal.throwIfAborted();
-          const rootStat = await fs.lstat(rootDirectory);
-          if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
-            throw new Error("Незавершённый локальный root не является безопасным каталогом.");
-          }
-          const entries = await fs.readdir(rootDirectory, { withFileTypes: true });
-          if (entries.some(entry => !["workspace", "context"].includes(entry.name)
-            || !entry.isDirectory() || entry.isSymbolicLink())
-            || (entries.length && !entries.some(entry => entry.name === "workspace"))) {
-            throw new Error("Незавершённый локальный root содержит неподтверждённые файлы.");
-          }
-          if (entries.length) incompleteRoots.push(rootDirectory);
-          const sibling = workspaceRecoveryDirectory(rootDirectory, workspaceId, requestedRunId);
-          let stat;
-          try { stat = await fs.lstat(sibling); }
-          catch (error) { if (error.code !== "ENOENT") throw error; }
-          if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
-            throw new Error("Отдельный корень не является безопасным каталогом.");
-          }
-          const siblingMetadata = stat ? await readOptionalRunMetadata(sibling) : null;
-          if (!stat || siblingMetadata) {
-            const siblingPreflight = await preflight(sibling, true);
-            if (siblingPreflight.existingMetadata?.runId
-              && siblingPreflight.existingMetadata.runId !== requestedRunId) {
-              throw new Error("Отдельный корень уже принадлежит другому Run.");
-            }
-            directoryPreflight = siblingPreflight;
-            rootDirectory = sibling;
-            rootDirectoryExists = directoryPreflight.rootDirectoryExists;
-            parallelOpen = true;
-            break;
-          }
-          // Only a derived sibling in this SAME parent is considered. A fixed
-          // bound prevents a disk census or unbounded chain of abandoned roots.
-          rootDirectory = sibling;
-        }
-        if (!directoryPreflight) throw new Error("Превышен предел незавершённых локальных копий.");
-      }
-    }
-    directoryPreflight ??= await preflight(rootDirectory);
+    directoryPreflight = await preflight(rootDirectory);
     if (displacedLegacyRoot && (!directoryPreflight.existingMetadata
       || await pathEntryExists(path.join(displacedLegacyRoot, "workspace")))) {
       throw new Error("Локальные копии папки изменились во время открытия; повторите выбор каталога.");
@@ -15695,42 +14466,6 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     const existingRun = await loadRunState(requestedRunId);
     if (!existingRun) {
       throw new Error("Run не найден в указанной папке или недоступен пользователю.");
-    }
-    // This object is an in-process option of the signed assistant worker,
-    // never a flag or a model-selected path. The worker holds the existing
-    // finish lock while the original Run's live lease is claimed.
-    if (retainedAssistantFinish && (
-      retainedAssistantFinish.workspaceId !== workspaceId
-      || retainedAssistantFinish.runId !== requestedRunId
-      || existingRun.status !== "expired"
-      || existingRun.baseHead !== retainedAssistantFinish.baseHead
-      || runOverview?.workspace?.acceptedHead !== retainedAssistantFinish.baseHead
-      || (existingRun.draftHead ?? null) !== retainedAssistantFinish.draftHead
-      || existingRun.candidateHead
-    )) {
-      throw new Error("Исходный Run изменился перед восстановлением незавершённого сохранения.");
-    }
-    const retainedTaskHandoff = retainedAssistantFinish?.retainedTaskHandoff;
-    const localDraftRecovery = retainedAssistantFinish?.localDraftRecovery;
-    if (localDraftRecovery) {
-      const local = await readOptionalRunMetadata(rootDirectory);
-      if (!local) refuseAssistantRecovery("checkout");
-      assertAssistantLocalDraftRun(local, exactRuns.get(requestedRunId), localDraftRecovery.basis, "expired");
-      await verifyAssistantLocalDraft({ metadata: local, ...localDraftRecovery });
-    }
-    if (retainedAssistantFinish?.portableFinish) {
-      const local = await readOptionalRunMetadata(rootDirectory);
-      if (!local) throw new Error("The final assistant draft lacks its original checkout.");
-      await assertPortableAssistantFinish({ metadata: local, snapshot: exactRuns.get(requestedRunId),
-        receipt: retainedAssistantFinish.portableFinish, status: "expired" });
-    }
-    if (retainedTaskHandoff) {
-      // The common opener rereads the native Run before claiming it. Compare
-      // the previously verified handoff again under the same local lock.
-      const local = await readOptionalRunMetadata(rootDirectory);
-      if (!local) throw new Error("The retained task checkout is missing.");
-      await verifyRetainedAssistantHandoff({ metadata: local,
-        checkpoint: exactRuns.get(requestedRunId)?.latestCheckpoint, proof: retainedTaskHandoff });
     }
     const pinnedAgentRules = existingRun.agentInstructionsSnapshotJson?.platform;
 
@@ -15907,9 +14642,6 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
 
   const existingMetadata = await readOptionalRunMetadata(rootDirectory);
 
-  if (retainedAssistantFinish && !existingMetadata) {
-    throw new Error("Локальный кандидат недоступен; новый корень для сохранения не создаётся.");
-  }
   if (existingMetadata) {
     await assertValidMaterializedRoot(rootDirectory, existingMetadata, workspaceId, origin);
     const continuingSameRun = existingMetadata.runId === runId;
@@ -15923,22 +14655,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     // to sync it backwards to the unchanged server base. No ordinary open
     // gets this exception, and the ordinary finish still validates/uploads
     // the complete delta and performs its server acceptance CAS.
-    if (retainedAssistantFinish && (!continuingSameRun
-      || !retainedAssistantFinish.localDraftRecovery && existingMetadata.candidateHead !== retainedAssistantFinish.candidateHead
-      || localHead !== retainedAssistantFinish.candidateHead
-      || existingMetadata.baseHead !== agentRun.baseHead
-      || (!retainedAssistantFinish.retainedTaskHandoff && !retainedAssistantFinish.localDraftRecovery
-        && await getGitStatus(workspaceDirectory, existingMetadata.objects || [])))) {
-      throw new Error("Локальный кандидат изменился; незавершённое сохранение не восстановлено.");
-    }
-    if (retainedAssistantFinish?.retainedTaskHandoff) {
-      await verifyRetainedAssistantHandoff({ metadata: existingMetadata,
-        checkpoint: exactRuns.get(runId)?.latestCheckpoint, proof: retainedAssistantFinish.retainedTaskHandoff });
-    }
-    if (retainedAssistantFinish?.localDraftRecovery) {
-      await verifyAssistantLocalDraft({ metadata: existingMetadata, ...retainedAssistantFinish.localDraftRecovery });
-    }
-    if (localHead !== materializedHead && !retainedAssistantFinish) {
+    if (localHead !== materializedHead) {
       const syncDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-draft-sync-"));
       const syncBundlePath = path.join(syncDirectory, "run.bundle");
 
@@ -16021,7 +14738,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       fencingToken: agentRun.fencingToken,
       baseHead: agentRun.baseHead,
       draftHead: agentRun.draftHead || null,
-      materializedHead: retainedAssistantFinish?.candidateHead ?? materializedHead,
+      materializedHead: materializedHead,
       encryptedDraft: downloadedEncryptedDraft
         || (continuingSameRun && agentRun.draftHead
           ? resolveReusableEncryptedDraftRevision({
@@ -16058,8 +14775,6 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       lastUsedAt: now,
     };
     localMaterializationSignal?.throwIfAborted();
-    await assertAssistantMaterializationCurrent?.(agentRun);
-    await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
     await writeRunMetadata(metadataPath, refreshedMetadata);
     const contexts = await materializeRunContexts({
       origin: workspaceOrigin,
@@ -16076,7 +14791,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       runId,
       workspaceDirectory,
       knownObjects: existingMetadata.objects || [],
-      defer: !companyEncryption && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant",
+      defer: !companyEncryption,
     });
     await writeContextIndex(
       rootDirectory,
@@ -16087,8 +14802,6 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       runId,
     );
     localMaterializationSignal?.throwIfAborted();
-    await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
-    await assertAssistantMaterializationCurrent?.(agentRun);
     await writeRunMetadata(metadataPath, {
       ...refreshedMetadata,
       contexts: serializeMaterializedContexts(contexts),
@@ -16174,12 +14887,9 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
       token,
       runId,
       workspaceDirectory,
-      // Encrypted Git bundles and managed-assistant consumers retain their
-      // materialization contracts. Plain interactive Runs can defer objects.
-      defer: !companyEncryption && currentWorkspaceExecutionProfile()?.kind !== "digital_assistant",
+      defer: !companyEncryption,
     });
 
-    await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
     const contextHeads = agentRun.contextHeadsJson || {};
     openFailure = "TRELIO_WORKSPACE_CONTEXT_FAILED";
     const contexts = await materializeRunContexts({
@@ -16237,9 +14947,7 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
     localMaterializationSignal?.throwIfAborted();
     // A long local history restore is not authority. Native independently
     // checks the exact own Run/pass and current lease before local publication.
-    await assertPristineIncompleteWorkspaceRoots(incompleteRoots, workspaceDirectory, agentRun.baseHead, localMaterializationSignal);
     openFailure = "TRELIO_WORKSPACE_LEASE_FAILED";
-    await assertAssistantMaterializationCurrent?.(agentRun);
     openFailure = "TRELIO_WORKSPACE_METADATA_FAILED";
     await writeRunMetadata(metadataPath, metadata);
     await writeWorkspaceFilesInventory(metadataPath, metadata);
@@ -16278,12 +14986,12 @@ const openWorkspaceLocked = async (origin, options, workspaceId, retainedAssista
   }
 };
 
-const openWorkspace = async (origin, options, retainedAssistantFinish, localMaterializationSignal, assertAssistantMaterializationCurrent) => {
+const openWorkspace = async (origin, options, localMaterializationSignal) => {
   const workspaceId = requireUuid(options.workspace, "workspace");
 
   await withWorkspaceOpenLock(
     workspaceId,
-    () => openWorkspaceLocked(origin, options, workspaceId, retainedAssistantFinish, localMaterializationSignal, assertAssistantMaterializationCurrent),
+    () => openWorkspaceLocked(origin, options, workspaceId, localMaterializationSignal),
   );
 
   // Schedule only after the new Run is visible to the retention guards. The
@@ -16419,17 +15127,7 @@ export const fingerprintWorkspaceInspection = async (directory, { signal } = {})
   return digest.digest("hex");
 };
 
-/** Resolve from trusted invocation state only, never a model path. The human
- * cache remains byte/path compatible. A missing assistant resolver must deny
- * before filesystem access instead of leaking its personal profile there. */
-export const resolveWorkspaceInspectionDirectory = async () => {
-  const profile = currentWorkspaceExecutionProfile();
-  if (profile?.kind !== 'digital_assistant') return WORKSPACE_INSPECTION_DIRECTORY;
-  if (typeof profile.resolveInspectionDirectory !== 'function') denyWorkspaceExecutionProfile();
-  const directory = await profile.resolveInspectionDirectory(resolveWorkspaceBridgeConfigDirectory());
-  if (typeof directory !== 'string' || !path.isAbsolute(directory)) denyWorkspaceExecutionProfile();
-  return directory;
-};
+export const resolveWorkspaceInspectionDirectory = async () => WORKSPACE_INSPECTION_DIRECTORY;
 
 // Only reads long enough to outlive the former foreground call need a
 // second live access check. A sealed local directory is not an ACL capability.
@@ -16971,42 +15669,6 @@ export const inspectAcceptedWorkspace = async (origin, options, { signal } = {})
 const inspectWorkspace = async (origin, options, signal) => {
   const inspection = await inspectAcceptedWorkspace(origin, options, { signal });
   process.stdout.write(`${inspection.workspaceDirectory}\n`);
-};
-
-/** A business witness must read the immutable Git blob of the freshly
- * authenticated accepted snapshot, never editable files or a timestamp. The
- * computed own path is not caller input. Any previous revision is required to
- * be an ancestor in THAT verified bundle; no historical HTTP or human fallback.
- * Bodies/hashes remain in RAM and are erased before returning structural facts.
- */
-export const validateAcceptedAssistantWorkState = async ({ inspection, assistantId, workspaceHead, previousHead = null }) => {
-  if (!UUID_PATTERN.test(String(assistantId)) || !GIT_OBJECT_PATTERN.test(String(workspaceHead))
-    || inspection?.acceptedHead !== workspaceHead
-    || previousHead !== null && !GIT_OBJECT_PATTERN.test(String(previousHead))) denyWorkspaceExecutionProfile();
-  const filePath = `assistants/${assistantId}/WORK.md`, directory = inspection.workspaceDirectory;
-  const read = async head => {
-    const tree = await runGit(["ls-tree", head, "--", filePath], { cwd: directory });
-    if (!/^(?:100644|100755) blob [0-9a-f]{40,64}\t/u.test(tree.stdout)
-      || tree.stdout.trimEnd().split("\t")[1] !== filePath) denyWorkspaceExecutionProfile();
-    const size = await runGit(["cat-file", "-s", `${head}:${filePath}`], { cwd: directory });
-    if (!/^[0-9]+\s*$/u.test(size.stdout) || Number(size.stdout) < 1 || Number(size.stdout) > 65_536) denyWorkspaceExecutionProfile();
-    const bytes = await readGitRevisionFileBytes({ workspaceDirectory: directory, workspaceHead: head, filePath });
-    try {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      if (bytes.length > 65_536 || !text.trim() || text.includes("\0")) denyWorkspaceExecutionProfile();
-      return crypto.createHash("sha256").update(bytes).digest();
-    } finally { bytes.fill(0); }
-  };
-  let current, previous;
-  try {
-    current = await read(workspaceHead);
-    if (previousHead && previousHead !== workspaceHead) {
-      await runGit(["merge-base", "--is-ancestor", previousHead, workspaceHead], { cwd: directory });
-      previous = await read(previousHead);
-      if (!crypto.timingSafeEqual(current, previous)) denyWorkspaceExecutionProfile();
-    }
-  } catch { denyWorkspaceExecutionProfile(); }
-  finally { current?.fill(0); previous?.fill(0); }
 };
 
 const migrateEncryptedWorkspaceBrowserFiles = async (origin, options) => {
@@ -17853,242 +16515,6 @@ const renderAutomaticRunWorklog = ({
   ].join("\n");
 };
 
-const assistantRecoveryDigest = value => crypto.createHash("sha256").update(value).digest("hex");
-const refuseAssistantRecovery = stage => {
-  const error = new Error(`The retained task handoff or local files changed (${stage}).`);
-  error.code = "ASSISTANT_WORKSPACE_OUTCOME_REVIEW_REQUIRED";
-  throw error;
-};
-
-const readAssistantRecoveryChanges = async (metadata, anchorHead, signal) => {
-  const directory = metadata.workspaceDirectory;
-  const gitOptions = { cwd: directory, signal, env: { GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1",
-    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.fsmonitor", GIT_CONFIG_VALUE_0: "false" } };
-  const [head, index] = await Promise.all([
-    runGit(["rev-parse", "--verify", "HEAD"], gitOptions),
-    runGit(["ls-files", "-v", "-z"], gitOptions),
-  ]);
-  if (head.stdout.trim() !== anchorHead) refuseAssistantRecovery("head");
-  await runGit(["diff", "--cached", "--quiet", "--no-ext-diff", anchorHead, "--"], gitOptions);
-  // Only hydrated objects may be skip-worktree. They are compared through
-  // the common Git status reader and are never replaced by this recovery.
-  const hydrated = new Set((metadata.objects ?? []).map(object => object.filePath));
-  if (index.stdout.split("\0").filter(Boolean).some(entry => !entry.startsWith("H ")
-    && !(entry.startsWith("S ") && hydrated.has(entry.slice(2))))) refuseAssistantRecovery("index");
-  return { hydrated, changes: await getGitStatusEntries(directory, metadata.objects ?? [], gitOptions) };
-};
-
-/** Read-only guide recovery may reopen the current native Run only if it has
- * no local changes to reconcile. Older metadata can still name an inherited
- * checkpoint, but only a current draft or candidate can materialize it.
- * Reuse the full index/status checks, including hydrated object verification,
- * and refuse any extra ignored material besides generated client controls. */
-export const verifyAssistantReadOnlyPrelude = async ({ metadata, witness, signal }) => {
-  if (metadata.scopeType !== "task" || metadata.runId !== witness.runId || metadata.workspaceId !== witness.workspaceId
-    || metadata.baseHead !== witness.baseHead || metadata.materializedHead !== witness.baseHead
-    || metadata.draftHead != null || metadata.candidateHead != null && metadata.candidateHead !== witness.baseHead
-    || metadata.terminalStatus || hasFinishRecoveryMarker(metadata)) refuseAssistantRecovery("identity");
-
-  const directory = metadata.workspaceDirectory;
-  // The parent is already a private Run directory. Git creates its own
-  // subdirectory mode and a read-only witness must not rewrite Windows ACLs.
-  const git = await fs.lstat(path.join(directory, ".git"));
-  if (!git.isDirectory() || git.isSymbolicLink()) refuseAssistantRecovery("index");
-  const { changes } = await readAssistantRecoveryChanges(metadata, witness.baseHead, signal);
-  if (changes.length) refuseAssistantRecovery("changes");
-  const ignored = await runGit(["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], {
-    cwd: directory, signal, env: { GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" },
-  });
-  for (const control of ignored.stdout.split("\0").filter(Boolean)) {
-    if (control !== "AGENTS.md" && control !== "CLAUDE.md") refuseAssistantRecovery("ignored");
-    const stat = await fs.lstat(path.join(directory, control));
-    if (!stat.isFile() || stat.isSymbolicLink()) refuseAssistantRecovery("ignored");
-  }
-  signal?.throwIfAborted();
-};
-
-const verifyAssistantRecoveryFiles = async (directory, changes, hydrated, expectedHash, worklogPath) => {
-  const expectedFiles = new Map();
-  for (const { status, filePath } of changes) {
-    const receipt = expectedHash(filePath);
-    const expected = typeof receipt === 'string' ? receipt : receipt?.contentSha256;
-    if (!expected || ![" M", "??"].includes(status)
-      || filePath !== worklogPath && (isProtectedWorkspaceControlPath(filePath) || hydrated.has(filePath))) {
-      refuseAssistantRecovery("file_receipt");
-    }
-    // Check the exact Git path without following a link or opening an
-    // alternate data stream, then read through the verified file handle.
-    let fullPath = directory;
-    const segments = filePath.split("/");
-    if (!segments.every(part => part && part !== "." && part !== ".." && !/[\\:\x00-\x1f]/u.test(part))) {
-      refuseAssistantRecovery("file_path");
-    }
-    for (const segment of segments) {
-      fullPath = path.join(fullPath, segment);
-      if ((await fs.lstat(fullPath)).isSymbolicLink()) refuseAssistantRecovery("file_link");
-    }
-    const stat = await fs.lstat(fullPath);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024
-      || receipt?.sizeBytes !== undefined && stat.size !== receipt.sizeBytes) refuseAssistantRecovery("file_bytes");
-    const handle = await fs.open(fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
-    try {
-      const opened = await handle.stat();
-      if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1
-        || opened.size !== stat.size) refuseAssistantRecovery("file_bytes");
-      const bytes = Buffer.alloc(stat.size + 1);
-      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-      if (bytesRead !== stat.size || assistantRecoveryDigest(bytes.subarray(0, bytesRead)) !== expected) {
-        refuseAssistantRecovery("file_bytes");
-      }
-    } finally {
-      await handle.close();
-    }
-    expectedFiles.set(filePath, expected);
-  }
-  return expectedFiles;
-};
-
-/** A native export completion can name bytes, but it cannot prove those
- * bytes were committed. Match each bounded receipt against the changed
- * regular files of the independently selected draft, and hash the immutable
- * Git blob. No provider invocation, working tree import or path from
- * provider stdout is used for the verification. */
-export const verifyAssistantCheckpointArtifacts = async ({workspaceDirectory,baseHead,draftHead,artifacts,replyHeaderSha256,signal}) => {
-  if (replyHeaderSha256 !== undefined && (artifacts.length !== 1 || !/^[a-f0-9]{64}$/u.test(replyHeaderSha256)))
-    refuseAssistantRecovery("artifact_reply_binding");
-  const options={cwd:workspaceDirectory,signal,timeout:10_000,
-    env:{GIT_OPTIONAL_LOCKS:"0",GIT_NO_REPLACE_OBJECTS:"1"}};
-  const delta=(await runGit(["diff","--no-ext-diff","--no-renames","--diff-filter=AM","--name-only","-z",baseHead,draftHead,"--"],
-    options)).stdout.split("\0").filter(Boolean);
-  const files=new Map();
-  for(const relative of delta){
-    if(["agents.md","claude.md"].includes(relative.toLowerCase())||isForbiddenWorkspaceSecretPath(relative)
-      ||!relative.split("/").every(part=>part&&!part.startsWith(".")&&!/[\\:\x00-\x1f]/u.test(part)))continue;
-    const key=assistantArtifactPathDigest(path.join(workspaceDirectory,...relative.split("/")));
-    if(files.has(key))refuseAssistantRecovery("artifact_path");
-    files.set(key,relative);
-  }
-  for(const artifact of artifacts){
-    const relative=files.get(artifact.pathSha256);
-    if(!relative)refuseAssistantRecovery("artifact_delta");
-    const entry=await readGitTreeEntry(workspaceDirectory,draftHead,relative,options);
-    if(entry?.objectType!=="blob"||entry.mode!=="100644")refuseAssistantRecovery("artifact_blob");
-    const matches=await readAcceptedWorkspaceBlob({workspaceDirectory,blobId:entry.objectId,signal},async stream=>{
-      const hash=crypto.createHash("sha256");
-      // Ordinary artifact checks stream only a hash. The closed delivery
-      // receipt needs this one bounded immutable blob's original headers.
-      const header=replyHeaderSha256===undefined?null:Buffer.alloc(Math.min(16*1024,artifact.sizeBytes));
-      let bytes=0;
-      for await(const chunk of stream){
-        if(header&&bytes<header.length)chunk.copy(header,bytes,0,Math.min(chunk.length,header.length-bytes));
-        bytes+=chunk.length;
-        if(bytes>artifact.sizeBytes)refuseAssistantRecovery("artifact_size");
-        hash.update(chunk);
-      }
-      return bytes===artifact.sizeBytes&&hash.digest("hex")===artifact.contentSha256
-        &&(!header||matchesHistoricalReplyHeaders(header,replyHeaderSha256));
-    });
-    if(!matches)refuseAssistantRecovery("artifact_bytes");
-  }
-};
-
-const assertAssistantLocalDraftRun = (metadata, snapshot, basis, status) => {
-  const { run, latestCheckpoint } = snapshot ?? {};
-  if (run?.id !== basis.runId || run.workspaceId !== basis.workspaceId || run.status !== status
-    || run.baseHead !== basis.baseHead || run.candidateHead
-    || (run.draftHead ?? null) !== (basis.checkpointId === null ? null : basis.anchorHead)
-    || (latestCheckpoint?.id ?? null) !== basis.checkpointId
-    || latestCheckpoint && (latestCheckpoint.checkpointType !== "draft" || latestCheckpoint.candidateHead !== basis.anchorHead)
-    || status === "running" && (run.leaseId !== metadata.leaseId || run.fencingToken !== metadata.fencingToken)) {
-    refuseAssistantRecovery("native_anchor");
-  }
-};
-
-/** Select the exact still-local delta off the server-certified anchor. A
- * successful old tool call does not cover staged, unrelated or changed files.
- * Paths stay private; reserve the save using just an order-independent hash. */
-export const verifyAssistantLocalDraft = async ({ metadata, basis, replacements, retainedArtifacts = [] }) => {
-  if (metadata.scopeType !== "task" || metadata.terminalStatus || hasFinishRecoveryMarker(metadata)
-    || metadata.workspaceId !== basis.workspaceId || metadata.runId !== basis.runId || metadata.baseHead !== basis.baseHead
-    || (metadata.draftHead ?? null) !== (basis.checkpointId === null ? null : basis.anchorHead)
-    || metadata.materializedHead !== basis.anchorHead || metadata.candidateHead && metadata.candidateHead !== basis.anchorHead
-    || basis.checkpointId !== null && metadata.latestDraftCheckpointId !== basis.checkpointId) refuseAssistantRecovery("identity");
-  const receipts = new Map(replacements.map(row => [row.pathSha256, row.contentSha256]));
-  const artifacts = new Map(retainedArtifacts.map(row => [row.pathSha256, row]));
-  const { hydrated, changes } = await readAssistantRecoveryChanges(metadata, basis.anchorHead);
-  if (changes.length < 1 || changes.length > receipts.size + artifacts.size) {
-    refuseAssistantRecovery("changes");
-  }
-  // Look up each actual Git path, never open a destination from stdout.
-  // Export receipts use the normalized absolute-path digest already shared
-  // with checkpoint verification. The delta below still uses relative paths.
-  const expectedFiles = await verifyAssistantRecoveryFiles(metadata.workspaceDirectory, changes, hydrated,
-    filePath => receipts.get(assistantRecoveryDigest(filePath)) ?? artifacts.get(assistantArtifactPathDigest(
-      path.join(metadata.workspaceDirectory, ...filePath.split('/')))));
-  const delta = Array.from(expectedFiles, ([filePath, contentSha256]) => [assistantRecoveryDigest(filePath), contentSha256]).sort();
-  // Compare the checked-out witness during discovery, under the native
-  // writer and again in the signed opener/finisher using the same rule.
-  const deltaSha256 = assistantRecoveryDigest(JSON.stringify(delta));
-  if (basis.deltaSha256 !== undefined && basis.deltaSha256 !== deltaSha256) refuseAssistantRecovery("delta");
-  return { deltaSha256, expectedFiles };
-};
-
-/** The old finish persisted the handoff against the previous draft. Read back
- * the authenticated checkpoint and compare every later local byte with the
- * original native replace receipts or the same deterministic worklog writer.
- * The caller holds the existing finish lock for this check and the save.
- * Nothing here edits, hides or stages a file on a failed observation.
- */
-export const verifyRetainedAssistantHandoff = async ({ metadata, checkpoint, proof }) => {
-  const refuse = refuseAssistantRecovery;
-  if (metadata.scopeType !== "task" || !hasFinishRecoveryMarker(metadata)
-    || metadata.terminalStatus || metadata.runId !== checkpoint?.runId
-    || metadata.workspaceId !== proof.workspaceId || metadata.runId !== proof.runId
-    || checkpoint.id !== proof.checkpointId || checkpoint.checkpointType !== "handoff"
-    || checkpoint.candidateHead !== proof.draftHead || metadata.draftHead !== proof.draftHead
-    || metadata.candidateHead !== proof.draftHead || metadata.materializedHead !== proof.draftHead
-    || metadata.baseHead === proof.draftHead || checkpoint.nextActionJson?.taskOutcome !== "no_status_change"
-    || !normalizeAgentWorkspaceRunAuthor(metadata.runAuthor)) refuse("identity");
-
-  const digest = assistantRecoveryDigest;
-  const fields = [checkpoint.summary, checkpoint.evidenceJson ?? [], checkpoint.filesChangedJson ?? [],
-    checkpoint.openQuestionsJson ?? [], checkpoint.nextActionJson.instruction, "no_status_change"];
-  const boundFields = proof.automaticFiles ? [fields[0], fields[1], null, ...fields.slice(3)] : fields;
-  if (digest(JSON.stringify(boundFields)) !== proof.handoffSha256
-    || typeof fields[0] !== "string" || typeof fields[4] !== "string"
-    || !fields.slice(1, 4).every(list => Array.isArray(list) && list.every(item => typeof item === "string"))
-    || !Array.isArray(proof.replacements) || !proof.replacements.length || proof.replacements.length > 64
-    || !proof.replacements.every(row => /^[a-f0-9]{64}$/u.test(row?.pathSha256 ?? "")
-      && /^[a-f0-9]{64}$/u.test(row?.contentSha256 ?? ""))) refuse("handoff");
-  const replacements = new Map(proof.replacements.map(row => [row.pathSha256, row.contentSha256]));
-  if (replacements.size !== proof.replacements.length) refuse("receipts");
-
-  const directory = metadata.workspaceDirectory;
-  const worklogPath = metadata.automaticWorklogPath;
-  if (!/^worklog\/\d{4}-\d{2}-\d{2}-run-[0-9a-f-]{36}\.md$/u.test(worklogPath ?? "")
-    || !worklogPath.endsWith(`-run-${metadata.runId}.md`)) refuse("worklog_path");
-  const { hydrated, changes } = await readAssistantRecoveryChanges(metadata, proof.draftHead);
-  if (!changes.some(entry => entry.filePath === worklogPath) || changes.length < 2 || changes.length > 65) refuse("changes");
-  const candidatePaths = await getCandidateChangedPaths(metadata);
-  if (proof.automaticFiles) {
-    // When the original finish omitted an explicit file list, the ordinary
-    // checkpoint derives it from these same candidate paths. A native record
-    // with a different list cannot inherit that original finish.
-    const materialPaths = candidatePaths.filter(filePath => !isWorklogEntryPath(filePath)
-      && !isGeneratedWorkspaceContractPath(filePath, worklogPath));
-    if (JSON.stringify(materialPaths) !== JSON.stringify(fields[2])) refuse("materials");
-  }
-  const expectedWorklog = renderAutomaticRunWorklog({ metadata, summary: fields[0], evidence: fields[1],
-    candidatePaths, openQuestions: fields[3],
-    nextActionInstruction: fields[4], automaticWorklogPath: worklogPath });
-  const expectedFiles = await verifyAssistantRecoveryFiles(directory, changes, hydrated,
-    filePath => filePath === worklogPath ? digest(expectedWorklog) : replacements.get(digest(filePath)), worklogPath);
-  // Keep the original payload in the private caller. The finish adapter can
-  // reuse these parameters from the server without trusting model prose.
-  return { options: { summary: fields[0], evidence: fields[1], file: fields[2], question: fields[3],
-    "next-action": fields[4], "task-outcome": fields[5] }, expectedFiles };
-};
-
 export const ensureAutomaticRunWorklog = async ({
   metadata,
   metadataPath,
@@ -18400,7 +16826,7 @@ export const protectAgentWorkspaceCheckpoint = async ({
 };
 
 const checkpoint = async (options, nativeInput = null, {
-  finishSnapshot = null, finishing = false, mustReuseHandoff = false, localDraftRecovery,
+  finishSnapshot = null, finishing = false,
 } = {}) => withRun(async ({
   metadata,
   metadataPath,
@@ -18491,18 +16917,9 @@ const checkpoint = async (options, nativeInput = null, {
       // Do not encrypt/upload a second payload or append another handoff;
       // submission below still performs its normal validation and head CAS.
       process.stdout.write(`Handoff уже сохранён: ${retained.id}.\n`);
-      // Legacy handoffs may predate the final draft snapshot. Keep recovery
-      // compatible, but use the exact head for a clean, complete assistant
-      // draft even when the first checkpoint response was lost.
-      if (currentWorkspaceExecutionProfile()?.kind === "digital_assistant"
-        && retained.candidateHead && metadata.candidateHead === retained.candidateHead
-        && metadata.materializedHead === retained.candidateHead
-        && !await getGitStatus(metadata.workspaceDirectory, metadata.objects || [])) {
-        return retained.candidateHead;
-      }
       return undefined;
     }
-    if (mustReuseHandoff) throw new Error("The original task handoff could not be reused.");
+
   }
 
   if (checkpointType === "handoff") {
@@ -18527,14 +16944,7 @@ const checkpoint = async (options, nativeInput = null, {
     // The ordinary handoff writer can add only its deterministic journal
     // to the verified delta. If a receipt already covers that path, preserve
     // its bytes exactly and leave the previous user/model journal intact.
-    const existingWorklog = worklogMetadata.automaticWorklogPath;
-    if (!localDraftRecovery?.expectedFiles.has(existingWorklog)) {
-      const worklogPath = await ensureAutomaticRunWorklog(worklogInput);
-      if (localDraftRecovery && worklogPath) {
-        const worklog = renderAutomaticRunWorklog({ ...worklogInput, automaticWorklogPath: existingWorklog });
-        localDraftRecovery.expectedFiles.set(worklogPath, assistantRecoveryDigest(worklog));
-      }
-    }
+    await ensureAutomaticRunWorklog(worklogInput);
   }
 
   if (checkpointType === "blocker") {
@@ -18565,7 +16975,6 @@ const checkpoint = async (options, nativeInput = null, {
         )),
       })
     : null;
-  let finalAssistantDraftHead;
   if (finishing && checkpointType === "handoff") {
     // Worklog preparation may have updated metadata. Merge into that exact
     // file rather than restoring the stale pre-worklog automatic path.
@@ -18574,22 +16983,6 @@ const checkpoint = async (options, nativeInput = null, {
       || current.baseHead !== metadata.baseHead || current.leaseId !== metadata.leaseId
       || current.fencingToken !== metadata.fencingToken) {
       throw new Error("Локальный Agent Run изменился перед сохранением handoff.");
-    }
-    if (currentWorkspaceExecutionProfile()?.kind === "digital_assistant") {
-      // Prepare the portable final tree under the existing finish lock.
-      // A handoff attached to an earlier draft leaves later file changes
-      // stranded when the host stops before submit. Freeze the complete tree
-      // after generating the worklog, so recovery needs no new file edits.
-      const prepared = await saveRunDraftSnapshot({
-        metadata: current, metadataPath, origin: workspaceOrigin, token,
-        companyEncryption, message: String(options.message || "Подготовить результат Agent Run"),
-        localDraftRecovery,
-      });
-      finalAssistantDraftHead = prepared.draftHead;
-      current = prepared.metadata;
-      if (finalAssistantDraftHead === metadata.baseHead) {
-        throw new Error("В папке нет изменений для отправки.");
-      }
     }
     await writeRunMetadata(metadataPath, { ...current, finishRecovery: createFinishRecoveryMarker(metadata) });
   }
@@ -18621,7 +17014,7 @@ const checkpoint = async (options, nativeInput = null, {
         ...(nativeInput?.nextAction !== undefined ? { nextAction: nativeInput.nextAction }
           : nextActionInstruction ? { nextAction: { instruction: nextActionInstruction } } : {}),
       };
-  const checkpointDraftHead = draftSnapshot?.draftHead ?? finalAssistantDraftHead ?? nativeInput?.draftHead;
+  const checkpointDraftHead = draftSnapshot?.draftHead ?? nativeInput?.draftHead;
   const response = await requestWithRateLimitRetry({ origin: workspaceOrigin, token,
     pathname: `/api/agent-workspaces/runs/${metadata.runId}/checkpoints`, rejectedBeforeExecutionOnly: true,
     createOptions: () => ({
@@ -18637,18 +17030,12 @@ const checkpoint = async (options, nativeInput = null, {
         // Only a task finish after the complete portable upload emits this
         // structural flag. The backend binds it to the admitted pass and
         // commits it with the handoff, under the same Run/draft CAS.
-        ...(metadata.scopeType === "task" && finalAssistantDraftHead ? { assistantFinalDraft: true } : {}),
       }),
     }),
   });
   const checkpointPayload = await response.json();
   // Check the native receipt before acceptance. A successful HTTP response can
   // still describe a handoff tied to a different draft after a concurrent write.
-  if (finalAssistantDraftHead && (checkpointPayload.runId !== metadata.runId
-    || checkpointPayload.checkpointType !== "handoff"
-    || checkpointPayload.candidateHead !== finalAssistantDraftHead)) {
-    throw new Error("Fippo подтвердил handoff для другой ревизии draft.");
-  }
   if (draftSnapshot) {
     const nextMetadata = {
       ...draftSnapshot.metadata,
@@ -18668,28 +17055,6 @@ const checkpoint = async (options, nativeInput = null, {
   }
   process.stdout.write(`Checkpoint сохранён: ${checkpointPayload.id}.\n`);
   await synchronizeRunCodexTitle({ metadata, workspaceOrigin, token, companyEncryption });
-  if (localDraftRecovery && finalAssistantDraftHead) {
-    if (!UUID_PATTERN.test(checkpointPayload.id || "")) refuseAssistantRecovery("handoff_id");
-    return { workspaceId: metadata.workspaceId, runId: metadata.runId,
-      checkpointId: checkpointPayload.id, draftHead: finalAssistantDraftHead };
-  }
-  if (finalAssistantDraftHead) return finalAssistantDraftHead;
-  // This witness comes from the native checkpoint response after the portable
-  // draft and local metadata are both saved. A printed acknowledgement or
-  // the success of the preceding Git upload alone cannot produce it.
-  if (checkpointType === "draft" && draftSnapshot && metadata.scopeType === "task"
-    && currentWorkspaceExecutionProfile()?.kind === "digital_assistant"
-    && UUID_PATTERN.test(String(checkpointPayload.id || ""))
-    && checkpointPayload.runId === metadata.runId
-    && checkpointPayload.checkpointType === "draft"
-    && checkpointPayload.candidateHead === draftSnapshot.draftHead) {
-    return {
-      workspaceId: metadata.workspaceId,
-      runId: metadata.runId,
-      checkpointId: checkpointPayload.id,
-      draftHead: draftSnapshot.draftHead,
-    };
-  }
 }, nativeInput ? { validateMetadata: metadata => assertNativeCheckpointBinding(nativeInput, metadata) } : {});
 
 const inspectBenignWorkspaceMetadataFile = async (workspaceDirectory, filePath) => {
@@ -19123,7 +17488,7 @@ const mergeWorkspaceRun = async options => {
   return withWorkspaceFinishLock(requireUuid(metadata.runId, "run"), () => mergeWorkspaceRunUnlocked(options));
 };
 
-const finish = async (options, { retainedAssistantHandoff = false, retainedTaskHandoff, portableFinish, localDraftRecovery } = {}) => {
+const finish = async (options) => {
   const { metadata } = await findRunMetadata();
   const runId = requireUuid(metadata.runId, "run");
   // The MCP registry prevents repeats within one host. This private process
@@ -19188,58 +17553,6 @@ const finish = async (options, { retainedAssistantHandoff = false, retainedTaskH
         return;
       }
     }
-    if (retainedAssistantHandoff) {
-      // A named-archive recovery can only finish an already committed
-      // handoff. A missing receipt never authorizes a reconstructed handoff.
-      const handoff = finishSnapshot?.latestCheckpoint;
-      const run = finishSnapshot?.run;
-      if (!handoff || !run || !hasFinishRecoveryMarker(current)
-        || current.scopeType !== "project" && current.scopeType !== "company"
-        || run.status !== "running" || run.baseHead !== current.baseHead
-        || run.leaseId !== current.leaseId || run.fencingToken !== current.fencingToken
-        || !current.draftHead || run.draftHead !== current.draftHead
-        || handoff.runId !== runId || handoff.checkpointType !== "handoff"
-        || handoff.candidateHead !== current.draftHead
-        || await getGitStatus(current.workspaceDirectory, current.objects || [])) {
-        throw new Error("The exact named Workspace handoff could not be confirmed.");
-      }
-      const { stdout } = await runGit(["rev-parse", "HEAD"], { cwd: current.workspaceDirectory });
-      if (stdout.trim() !== current.candidateHead || current.materializedHead !== current.candidateHead) {
-        throw new Error("The retained named Workspace candidate changed.");
-      }
-      await retainedAssistantFinishDraftHead(current, current.candidateHead);
-    }
-    let checkpointOptions = options;
-    if (portableFinish) {
-      await assertPortableAssistantFinish({ metadata: current, snapshot: finishSnapshot, receipt: portableFinish, status: "running" });
-    }
-    if (retainedTaskHandoff) {
-      const run = finishSnapshot?.run;
-      if (run?.status !== "running" || run.leaseId !== current.leaseId || run.fencingToken !== current.fencingToken
-        || run.baseHead !== current.baseHead || run.draftHead !== retainedTaskHandoff.draftHead || run.candidateHead) {
-        throw new Error("The retained task Run changed after opening.");
-      }
-      checkpointOptions = (await verifyRetainedAssistantHandoff({ metadata: current,
-        checkpoint: finishSnapshot.latestCheckpoint, proof: retainedTaskHandoff })).options;
-    }
-    let verifiedLocalDraft;
-    if (localDraftRecovery) {
-      // Only describe the witnessed local save. Earlier external effects and
-      // new model parameters cannot determine what this recovery publishes.
-      const { basis } = localDraftRecovery;
-      const snapshot = await withRun(context => loadExactWorkspaceRun({
-        origin: context.workspaceOrigin, token: context.token,
-        workspaceId: basis.workspaceId, runId: basis.runId, companyEncryption: context.companyEncryption,
-      }));
-      assertAssistantLocalDraftRun(current, snapshot, basis, "running");
-      verifiedLocalDraft = await verifyAssistantLocalDraft({ metadata: current, ...localDraftRecovery });
-      checkpointOptions = {
-        summary: "Сохранены проверенные локальные правки прерванного прохода.",
-        evidence: ["Файлы сверены с исходными квитанциями записи и ревизией рабочего пространства."],
-        "next-action": "Сверить итог прохода по сохранённым материалам и подтверждённым квитанциям.",
-        "task-outcome": "no_status_change",
-      };
-    }
     finishProgressStage = "validating";
     try {
       reportFinishProgress("validating");
@@ -19247,21 +17560,9 @@ const finish = async (options, { retainedAssistantHandoff = false, retainedTaskH
       reportFinishProgress("heartbeat");
       await heartbeat();
       reportFinishProgress("checkpoint");
-      const checkpointHead = retainedAssistantHandoff || portableFinish ? current.candidateHead
-        : await checkpoint({ ...checkpointOptions, type: "handoff" }, null,
-          { finishing: true, finishSnapshot, mustReuseHandoff: Boolean(retainedTaskHandoff),
-            ...(verifiedLocalDraft ? { localDraftRecovery: { ...verifiedLocalDraft, anchorHead: localDraftRecovery.basis.anchorHead } } : {}) });
+      const checkpointHead = await checkpoint({ ...options, type: "handoff" }, null, { finishing: true, finishSnapshot });
       reportFinishProgress("preparing");
-      if (portableFinish) {
-        // A moved base cannot allocate a merge Run while settling this save.
-        await submit(options, checkpointHead, undefined, portableFinish);
-      } else if (verifiedLocalDraft) {
-        // The verified local delta is now an immutable portable draft.
-        // Continue with its exact handoff, without staging or merge again.
-        await submit(checkpointOptions, checkpointHead.draftHead, undefined, checkpointHead);
-      } else {
-        await submitWithMergeRecovery(retainedTaskHandoff ? checkpointOptions : options, checkpointHead, retainedTaskHandoff);
-      }
+      await submitWithMergeRecovery(options, checkpointHead);
       reportFinishProgress("cleanup");
       // The accepted receipt must not wait for retention or another token read.
       scheduleAutomaticLocalCleanup(current.origin || DEFAULT_ORIGIN);
@@ -20390,7 +18691,6 @@ const saveRunDraftSnapshot = async ({
   companyEncryption,
   message,
   requireChangedHead = false,
-  localDraftRecovery,
 }) => {
   // Даже draft без файловых изменений должен получить свежую lease перед
   // blocker checkpoint. В этом случае baseHead уже является полным
@@ -20403,13 +18703,7 @@ const saveRunDraftSnapshot = async ({
     token,
     companyEncryption,
     message,
-    retainedFiles: localDraftRecovery?.expectedFiles,
-    preserveExistingObjects: Boolean(localDraftRecovery),
   });
-  if (localDraftRecovery) {
-    await assertRetainedCandidateBytes(metadata.workspaceDirectory, localDraftRecovery.anchorHead,
-      prepared.head, localDraftRecovery.expectedFiles);
-  }
 
   // Ordinary autosave checkpoints describe new coherent work, not another
   // timestamp beside the same server tree. A blocker is different: it may
@@ -20528,7 +18822,7 @@ const assertRetainedCandidateBytes = async (workspaceDirectory, previousHead, he
   }
 };
 
-const submit = async (options, checkpointHead, retainedTaskHandoff, portableFinish) => withRun(async ({
+const submit = async (options, checkpointHead) => withRun(async ({
   metadata,
   metadataPath,
   origin,
@@ -20537,42 +18831,11 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
   companyEncryption,
 }) => {
   await heartbeat();
-  let expectedRetainedFiles;
-  if (retainedTaskHandoff) {
-    // The historical save exists only on the managed encrypted route. Until
-    // the immutable Git result has been checked, this path may read storage
-    // limits but must not upload objects, a browser projection or a revision.
-    if (!companyEncryption) throw new Error("Retained task handoff requires the original encrypted route.");
-    const snapshot = await loadExactWorkspaceRun({ origin: workspaceOrigin, token, workspaceId: metadata.workspaceId,
-      runId: metadata.runId, companyEncryption });
-    if (snapshot.run.status !== "running" || snapshot.run.leaseId !== metadata.leaseId
-      || snapshot.run.fencingToken !== metadata.fencingToken || snapshot.run.baseHead !== metadata.baseHead
-      || snapshot.run.draftHead !== retainedTaskHandoff.draftHead || snapshot.run.candidateHead) {
-      throw new Error("The retained task Run changed before submission.");
-    }
-    expectedRetainedFiles = (await verifyRetainedAssistantHandoff({ metadata, checkpoint: snapshot.latestCheckpoint,
-      proof: retainedTaskHandoff })).expectedFiles;
-  }
-  let prepared;
-  if (portableFinish) {
-    const snapshot = await loadExactWorkspaceRun({ origin: workspaceOrigin, token, workspaceId: metadata.workspaceId,
-      runId: metadata.runId, companyEncryption });
-    await assertPortableAssistantFinish({ metadata, snapshot, receipt: portableFinish, status: "running" });
-    // The recorded head, existing object mappings and accepted-base CAS
-    // come from the original draft. No local edits can be staged or
-    // registered as objects by this continuation.
-    prepared = { head: portableFinish.draftHead, candidateMetadata: metadata };
-  } else {
-    prepared = await prepareLocalCandidateSnapshot({
+  const prepared = await prepareLocalCandidateSnapshot({
       metadata, metadataPath, origin: workspaceOrigin, token, companyEncryption,
       message: String(options.message || "Подготовить результат Agent Run"),
-      retainedFiles: expectedRetainedFiles,
-    });
-  }
+  });
   const head = prepared.head;
-  if (expectedRetainedFiles) {
-    await assertRetainedCandidateBytes(metadata.workspaceDirectory, retainedTaskHandoff.draftHead, head, expectedRetainedFiles);
-  }
 
   if (checkpointHead && head !== checkpointHead) {
     // A changed file still belongs to the working copy. Do not publish a
@@ -20832,11 +19095,11 @@ const submit = async (options, checkpointHead, retainedTaskHandoff, portableFini
   );
 });
 
-const submitWithMergeRecovery = async (options, checkpointHead, retainedTaskHandoff) => {
-  try { return await submit(options, checkpointHead, retainedTaskHandoff); } catch (error) {
+const submitWithMergeRecovery = async (options, checkpointHead) => {
+  try { return await submit(options, checkpointHead); } catch (error) {
     // Only an explicit native CAS refusal establishes non-publication. A
     // timeout/lost response may already be accepted and stays read-back-only.
-    if (!retainedTaskHandoff && error instanceof TrelioApiError && error.statusCode === 409 && error.code === "WORKSPACE_OUTDATED") {
+    if (error instanceof TrelioApiError && error.statusCode === 409 && error.code === "WORKSPACE_OUTDATED") {
       await preserveOutdatedWorkspaceRun(options);
     }
     throw error;
@@ -21648,48 +19911,6 @@ const executeSecretCheckout = async (options, positional, multiToolSkillOwner) =
     throw new Error("Текущая папка не содержит активный Fippo Agent Run.");
   }
   const profile=currentWorkspaceExecutionProfile();
-  if(profile?.kind==='digital_assistant'){
-    if(typeof profile.authorizePrivateSkillCheckout!=='function')denyWorkspaceExecutionProfile();
-    const binding=await profile.authorizePrivateSkillCheckout({grantId,runId:metadata.runId,commandArguments});
-    const query=new URLSearchParams({runId:metadata.runId,purpose:'signed_skill'});
-    const before=await (await request(workspaceOrigin,token,
-      `/api/agent-secrets/checkout-grants/${grantId}/browser-fill-context?${query}`)).json();
-    const expectedKeys=['grantId','runId','secretId','secretVersion','storageMode','deliveryMode','executable','fieldKeys','environmentVariable','expiresAt'];
-    if(!hasExactJsonKeys(before,expectedKeys) || before.grantId!==grantId || before.runId!==metadata.runId
-      || !UUID_PATTERN.test(before.secretId??'') || !Number.isSafeInteger(before.secretVersion) || before.secretVersion<1
-      || !['trelio','company_e2ee'].includes(before.storageMode)
-      || before.storageMode==='company_e2ee' && !companyEncryption || before.deliveryMode!=='env' || before.executable!=='trelio-workspace'
-      || before.environmentVariable!==binding.environmentVariable || !Array.isArray(before.fieldKeys)
-      || before.fieldKeys.length!==1 || before.fieldKeys[0]!==binding.fieldKey
-      || !Number.isFinite(Date.parse(before.expiresAt)) || Date.parse(before.expiresAt)<=Date.now())
-      throw Object.assign(new Error('Private setup binding changed.'),{code:'ASSISTANT_SECRET_SKILL_COMMAND_DENIED'});
-    const parsed=parseArguments(commandArguments.slice(1));
-    if(commandArguments[0]!=='trelio-workspace' || parsed.command!=='skill' || parsed.positional[0]!=='run')
-      denyWorkspaceExecutionProfile();
-    let attempted=false;
-    // Signed public packages use the native control-plane resolver. The Run's
-    // ciphertext origin is selected independently; never send its origin as a
-    // new skill identity or borrow another credential after a failed request.
-    await skillCommand(normalizeOrigin(metadata.origin),parsed.options,parsed.positional,{privateSecretSetup:{
-      ...binding,async prepareEnvironment(){
-        if(attempted)denyWorkspaceExecutionProfile();attempted=true;
-        await profile.authorizePrivateSkillCheckout({grantId,runId:metadata.runId,commandArguments});
-        const response=await request(workspaceOrigin,token,`/api/agent-secrets/checkout-grants/${grantId}/consume`,{
-          method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({runId:metadata.runId,purpose:'signed_skill'}),
-        });
-        const payload=await response.json();
-        if(['grantId','runId','secretId','secretVersion','storageMode','deliveryMode','executable','environmentVariable']
-          .some(key=>payload[key]!==before[key]) || JSON.stringify(payload.fieldKeys)!==JSON.stringify(before.fieldKeys)
-          || payload.environmentVariables!==null)throw Object.assign(new Error('Private setup binding changed.'),{code:'ASSISTANT_SECRET_SKILL_COMMAND_DENIED'});
-        const values=await resolveCheckoutSecretValues(payload,payload.storageMode==='company_e2ee'?companyEncryption:null),value=values[binding.fieldKey];
-        if(typeof value!=='string' || !value.length || Buffer.byteLength(value)>65536 || value.includes('\0'))
-          throw Object.assign(new Error('Private setup value is unavailable.'),{code:'ASSISTANT_SECRET_SKILL_COMMAND_DENIED'});
-        await profile.authorizePrivateSkillCheckout({grantId,runId:metadata.runId,commandArguments});
-        return {[binding.environmentVariable]:value};
-      },
-    }});
-    return;
-  }
 
   // A signed account gets its complete current field set from its own
   // resolver. A generic caller-selected checkout could omit the configured
@@ -21833,26 +20054,18 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
     throw new Error("Browser-fill target does not match the protected browser profile.");
   }
   onPreflightPhase("grant_context");
-  let browserContext;
-  // GET не содержит value/ciphertext, не claim-ит grant и безопасен для
-  // bounded transport retry. Runtime обязан проверить собственную изолированную
-  // browser-сессию до необратимого consume одноразового grant.
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
+  // Повторяем только чтение контекста до расходования одноразового разрешения.
+  const browserContext = await withSafeBridgeTransport(async () => {
       const contextResponse = await withBrowserFailureStage("context", () => request(workspaceOrigin, token,
         `/api/agent-secrets/checkout-grants/${grantId}/browser-fill-context?runId=${metadata.runId}`,
         browserHeaders ? { headers: browserHeaders } : undefined));
-      browserContext = await withBrowserFailureStage("context", () => contextResponse.json());
+      const browserContext = await withBrowserFailureStage("context", () => contextResponse.json());
       if (browserContext.grantId !== grantId || browserContext.runId !== metadata.runId) {
         throw rememberDiagnosticDetail(new SecretBrowserFillError("Browser context принадлежит другому grant или Run."),
           { kind: "browser", stage: "context", reason: "adapter_error" });
       }
-      break;
-    } catch (error) {
-      if (!isRetryableBrowserOutcomeError(error) || attempt === 3) throw error;
-      await wait(250 * attempt);
-    }
-  }
+      return browserContext;
+  });
   const browserSession = await withBrowserFailureStage("preflight", () => prepareSecretBrowserSession({
     context: browserContext,
     targetUrl,
@@ -21865,14 +20078,13 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
   }));
   // The native grant context attests an own personal card independently of
   // Workspace encryption. Company cards keep the fail-closed E2EE decoder.
-  const ownKeyringCard = profile?.kind === 'digital_assistant' && browserContext.holder === 'assistant';
-  return { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId: metadata.runId, ownKeyringCard, browserHeaders };
+  return { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId: metadata.runId, browserHeaders };
 };
 
 const executeSecretBrowserFill = async (options, positional) => {
   // The inner deadline is exclusively value-free. Await its successful
   // completion before there is any path to atomically spend the grant.
-  const { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId, ownKeyringCard, browserHeaders } =
+  const { browserSession, browserContext, companyEncryption, workspaceOrigin, token, grantId, runId, browserHeaders } =
     await withSecretBrowserPreflight((onPreflightPhase) => withRun((context) =>
       prepareSecretBrowserFillAction(options, positional, onPreflightPhase, context)));
   try {
@@ -21907,12 +20119,9 @@ const executeSecretBrowserFill = async (options, positional) => {
     try {
       await withBrowserFailureStage("binding", () => {
         assertBrowserFillBindingUnchanged(browserContext, payload);
-        if (ownKeyringCard && payload.storageMode !== 'trelio') {
-          throw new SecretBrowserFillError('The personal browser grant changed its storage mode.');
-        }
       });
       const secretValues = await withBrowserFailureStage("decrypt", () =>
-        resolveCheckoutSecretValues(payload, ownKeyringCard ? null : companyEncryption));
+        resolveCheckoutSecretValues(payload, companyEncryption));
       // The prepared session already owns the checked URL, fields and
       // profile. Delivery supplies only the values from the one-use grant.
       const result = await withBrowserFailureStage("fill", () => browserSession.fill({ secretValues }));
@@ -23187,10 +21396,6 @@ const CODEX_STANDALONE_SHELL_FILES = [
   "trelio-host-runtime-download.mjs",
   "trelio-mcp-startup-budget.mjs",
 ];
-const ASSISTANT_STANDALONE_WORKFLOW_FILES = [
-  "skills/assistant-task-worker/SKILL.md",
-  "skills/assistant-task-worker/references/work-state.md",
-];
 
 const codexStandaloneDiagnosticCommand = ({ configPath, nodePath, loaderPath }) => {
   const args = [loaderPath, "bridge", "doctor", "--client", "codex", "--codex-home", path.dirname(configPath), "--json"];
@@ -23221,14 +21426,10 @@ const stageStandaloneShell = async ({
   claude = false,
   shellRoot = process.env.TRELIO_PLUGIN_ROOT,
   configDirectory = installDirectory(),
-  assistant = false,
 } = {}) => {
   if (!shellRoot || !path.isAbsolute(shellRoot)) throw new Error("TRELIO_CODEX_SHELL_REQUIRED");
   const sourceRoot=await fs.realpath(shellRoot);
-  const names=[...CODEX_STANDALONE_SHELL_FILES.map(name=>`scripts/${name}`),
-    // Keep the installed task role with the stable loader through migration.
-    // These are the two fixed instruction documents, not plugin code or state.
-    ...(assistant?ASSISTANT_STANDALONE_WORKFLOW_FILES:[])];
+  const names = CODEX_STANDALONE_SHELL_FILES.map(name => `scripts/${name}`);
   const files = await Promise.all(names.map(async name => {
     const source = path.join(sourceRoot,name);
     const info = await fs.lstat(source);
@@ -23237,13 +21438,13 @@ const stageStandaloneShell = async ({
   }));
   // Include the public wrapper in the same immutable inventory. It delegates
   // to the original verified loader. Never repurpose an old shell's path.
-  if (!assistant && (claude || brandedInstall())) files.push(["scripts/fippo.mjs", Buffer.from(
+  if ((claude || brandedInstall())) files.push(["scripts/fippo.mjs", Buffer.from(
     'process.env.FIPPO_MCP_NAMES = "1";\nconst { runLoaderCli } = await import("./trelio-host-runtime-loader.mjs");\nawait runLoaderCli();\n'
   )]);
   const digest = crypto.createHash("sha256")
-    .update(JSON.stringify(files.map(([name,bytes])=>[assistant?name:path.basename(name),bytes.toString("base64")])))
+    .update(JSON.stringify(files.map(([name,bytes])=>[path.basename(name),bytes.toString("base64")])))
     .digest("hex");
-  const root = claude ? claudeShells(configDirectory) : codexStandaloneShells(configDirectory,assistant);
+  const root = claude ? claudeShells(configDirectory) : codexStandaloneShells(configDirectory);
   await ensurePrivateDirectory(root);
   const directory = path.join(root,digest);
 
@@ -23270,7 +21471,7 @@ const stageStandaloneShell = async ({
   } finally {
     await fs.rm(stage, { recursive: true, force: true });
   }
-  return path.join(directory, "scripts", claude ? "fippo.mjs" : assistant ? CODEX_STANDALONE_SHELL_FILES[0] : standaloneEntry());
+  return path.join(directory, "scripts", claude ? "fippo.mjs" : standaloneEntry());
 };
 
 // Keep the task-role installer on the same Codex inventory and digest.
@@ -24055,15 +22256,12 @@ const runCloudAction = async (origin, grantId) => {
   }
 };
 
-export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), { assistantGuidePart, retainedAssistantFinish, retainedAssistantHandoff,
-  retainedTaskHandoff, portableFinish, localDraftRecovery, assistantMaterializationSignal, assertAssistantMaterializationCurrent } = {}) => {
+export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2)) => {
   const { command, options, positional } = parseArguments(rawArguments);
   const origin = normalizeOrigin(options.origin || DEFAULT_ORIGIN);
 
   if (command === "cloud") return runCloudAction(origin, positional[0]);
-  if (command === "assistant-plugin" && rawArguments.length === 2) {
-    process.stdout.write(JSON.stringify(await setupAssistantPlugin(rawArguments[1])) + "\n");
-  } else if (command === "codex" || command === "claude") {
+  if (command === "codex" || command === "claude") {
     const exactInstall = rawArguments.length === 2 || rawArguments.length === 3 && rawArguments[2] === "--migrate-plugin";
     if (rawArguments[1] !== "install" || !exactInstall) {
       throw new Error("Команда " + command + " поддерживает только install [--migrate-plugin].");
@@ -24133,9 +22331,9 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
     if (positional.length !== 0) {
       throw new Error("Команда inspect не принимает позиционные параметры.");
     }
-    await inspectWorkspace(origin, options, assistantMaterializationSignal);
+    await inspectWorkspace(origin, options);
   } else if (command === "open") {
-    await openWorkspace(origin, options, retainedAssistantFinish, assistantMaterializationSignal, assertAssistantMaterializationCurrent);
+    await openWorkspace(origin, options);
   } else if (command === "status") {
     await status();
   } else if (command === "heartbeat") {
@@ -24158,7 +22356,7 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
   } else if (command === "pause") {
     await pause(options);
   } else if (command === "finish") {
-    await finish(options, { retainedAssistantHandoff, retainedTaskHandoff, portableFinish, localDraftRecovery });
+    await finish(options);
   } else if (command === "submit") {
     await submitWithMergeRecovery(options);
   } else if (command === "merge") {
@@ -24173,7 +22371,7 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2), 
     const browserText = browserPipe === true ? await readSkillBrowserText(process.stdin) : undefined;
     const skillInput = skillPipe === true ? await readSkillInput(process.stdin) : undefined;
     const multiToolSkillOwner = WORKSPACE_CLIENT_PROFILE === "multitool" ? process.env.TRELIO_MULTITOOL_SKILL_OWNER : undefined;
-    return skillCommand(origin, options, positional, { assistantGuidePart, browserText, skillInput, multiToolSkillOwner,
+    return skillCommand(origin, options, positional, { browserText, skillInput, multiToolSkillOwner,
       requireMultiToolBrowserOwner: WORKSPACE_CLIENT_PROFILE === "multitool" });
   } else if (command === "secret") {
     if (positional[0] === "set") {

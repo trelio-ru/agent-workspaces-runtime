@@ -66,25 +66,6 @@ export const resolveHostRuntimeInvocation = (rawArguments) => {
     return { mode, profile: "cloud", entrypointPath: path.join(SCRIPT_DIRECTORY, MODE_ENTRYPOINTS.bridge), arguments: argumentsAfterMode };
   }
 
-  // Keep the stable three-mode shell ABI. The dedicated plugin selects an
-  // explicit bridge subprofile; neither an unknown assistant command nor a
-  // missing capability may fall through to human bridge/MCP authentication.
-  if (mode === "bridge" && argumentsAfterMode[0] === "assistant") {
-    // The optional setup policy is closed at BOTH entry boundaries. Forward
-    // only the exact installer flag; other commands, values or extra arguments
-    // must still refuse before importing/spawning the assistant implementation.
-    const flags=argumentsAfterMode.slice(2);
-    const pluginPolicy = argumentsAfterMode[1] === "background-install" && flags.length>0 && flags.length<=2
-      && flags.every(flag=>/^--auto-update-(plugin|codex)=(on|off)$/u.test(flag))
-      && new Set(flags.map(flag=>flag.split('=')[0])).size===flags.length;
-    if ((!pluginPolicy && argumentsAfterMode.length !== 2) || !["mcp", "mcp-direct", "standalone-install", "hook", "request", "background", "workspace",
-      "background-install", "background-status", "background-start", "background-remove"].includes(argumentsAfterMode[1])) {
-      throw new Error("ASSISTANT_COMMAND_UNSUPPORTED");
-    }
-    return { mode, profile: "assistant", entrypointPath: path.join(SCRIPT_DIRECTORY, "trelio-assistant-entry.mjs"),
-      arguments: argumentsAfterMode.slice(1) };
-  }
-
   return {
     mode,
     ...(kimiProfile ? { profile: "kimi-work" }
@@ -460,8 +441,8 @@ export const runHostRuntime = async ({
 } = {}) => {
   const invocation = resolveHostRuntimeInvocation(rawArguments);
   assertHostRuntimeNamespace(invocation, environment);
-  const isHook = invocation.mode === "hook" || invocation.profile === "assistant" && invocation.arguments[0] === "hook";
-  const isMcp = invocation.mode === "mcp" || invocation.profile === "assistant" && ["mcp","mcp-direct"].includes(invocation.arguments[0]);
+  const isHook = invocation.mode === "hook";
+  const isMcp = invocation.mode === "mcp";
   // A downloaded runtime is meaningful only together with the exact shell and
   // runtime releases selected by the signed loader. Rejecting an incomplete
   // launch here keeps every child mode from inventing a stale fallback version.
@@ -476,7 +457,6 @@ export const runHostRuntime = async ({
   // origin, metadata and fencing remain validated by the bridge itself.
   const handoffDirectory = environment.TRELIO_HOST_RUNTIME_BRIDGE_CWD;
   const bridgeHandoff = invocation.mode === "bridge"
-    && invocation.profile !== "assistant"
     && environment.TRELIO_HOST_RUNTIME_UPDATE_REEXEC === "1"
     && handoffDirectory !== undefined;
   if (bridgeHandoff && (typeof handoffDirectory !== "string"
@@ -548,7 +528,7 @@ if (isDirectModuleInvocation(import.meta.url)) {
     // На облачной машине у него должен быть тот же каталог, что и у bridge.
     if (invocation.profile === "cloud") process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = "cloud-" + invocation.arguments[1];
     if (invocation.profile === "generic") process.env.TRELIO_WORKSPACE_CLIENT_PROFILE = "generic";
-    if (invocation.profile !== "assistant" && invocation.mode !== "mcp") {
+    if (invocation.mode !== "mcp") {
       const { startMirrorCacheMaintenance } = await import("./trelio-mirror-retention.mjs");
       startMirrorCacheMaintenance();
     }

@@ -329,8 +329,6 @@ export const materializeEncryptedWorkspaceChain = async ({
   sourcePath, destination, companyEncryption, expectedWorkspaceId, expectedWorkspaceHead,
   expectedCiphertextSha256, runGit, ensurePrivateDirectory, signal,
 }) => {
-  // A cancelled assistant checkout must settle through this finally block;
-  // never kill the loader while Git is still mutating its temporary repository.
   const git = args => {
     signal?.throwIfAborted();
     return runGit(args, signal ? { signal } : undefined);

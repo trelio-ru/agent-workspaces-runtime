@@ -6,12 +6,11 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseRuntimeCiDiff, planRuntimeCi, readRuntimeCiPlan, selectRuntimeCiRun,
-  verifyRuntimeCiGate, requiredRuntimeCiJobs, ASSISTANT_CI_TESTS, RUNTIME_CI_SUITES } from './runtime-ci-plan.mjs';
+  verifyRuntimeCiGate, requiredRuntimeCiJobs, RUNTIME_CI_SUITES } from './runtime-ci-plan.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const baseSha = 'a'.repeat(40), headSha = 'b'.repeat(40);
-const sourcePath = 'host-runtime/scripts/trelio-assistant-coordinator.mjs';
-const entryPath = 'host-runtime/scripts/trelio-assistant-entry.mjs';
+const sourcePath = 'host-runtime/scripts/trelio-workspace-files.mjs';
 const modified = name => ({path: name, status: 'M', oldMode: '100644', newMode: '100644', oldOid: baseSha, newOid: headSha});
 const plan = (changes = [modified(sourcePath)], readSource = () => 'import fs from "node:fs";\nconst value = 1;') =>
   planRuntimeCi({baseSha, headSha, changes, readSource});
@@ -25,26 +24,8 @@ const setup = (selected = plan()) => ({receipt: {...selected, runId: 50, runAtte
   selection: {runId: 50, runAttempt: 2, headSha, event: 'pull_request'},
   jobsPages: [{jobs: jobsFor(selected.profile), total_count: requiredRuntimeCiJobs(selected.profile).length}]});
 
-test('closed assistant code/tests plus non-runtime maintainer docs keep all native host boundaries', () => {
-  const selected = plan([modified(sourcePath), modified('tests/trelio-assistant-coordinator.test.mjs'),
-    modified('AGENTS.md'), modified('README.md'), modified('docs/assistant-scheduler.md')]);
-  assert.equal(selected.profile, 'assistant-orchestration');
-  for (const name of ['Windows assistant runtime', 'Windows runtime and private ACL', 'Native Windows private worker (arm64)',
-    'Build native Windows private worker', 'Runtime tests (macos-15-intel)', 'Runtime tests (ubuntu-latest)',
-    'Owner company context (macos-15-intel)'])
-    assert.ok(selected.requiredJobs.includes(name));
-  assert.equal(selected.requiredJobs.some(name => name.startsWith('Native visual browser')), false);
-  assert.ok(ASSISTANT_CI_TESTS.includes('tests/trelio-assistant-transport.test.mjs'));
-  assert.ok(ASSISTANT_CI_TESTS.includes('tests/trelio-hook-signed-chain.test.mjs'));
-  assert.ok(ASSISTANT_CI_TESTS.includes('tests/trelio-workspace-action-process.test.mjs'));
-  assert.ok(!ASSISTANT_CI_TESTS.includes('tests/trelio-runtime-session-timeout.test.mjs'));
-  assert.ok(!ASSISTANT_CI_TESTS.includes(RUNTIME_CI_SUITES['owner-company-context']));
-  for (const name of ASSISTANT_CI_TESTS) assert.ok(fs.statSync(path.join(root, name)).isFile(), name);
-});
-
 test('unknown/shared/native/crypto/hook/transport/CI/runtime instructions always retain full gate', () => {
-  for (const name of ['host-runtime/scripts/trelio-assistant-transport.mjs', 'host-runtime/scripts/trelio-assistant-hook.mjs',
-    'host-runtime/scripts/trelio-assistant-private.mjs', 'host-runtime/scripts/trelio-company-encryption.mjs',
+  for (const name of [ 'host-runtime/scripts/trelio-company-encryption.mjs',
     'host-runtime/scripts/trelio-workspace.mjs', 'host-runtime/scripts/native-private-process/PrivateProcess.cpp',
     'host-runtime/scripts/instructions.md', 'host-runtime/scripts/visual-browser-dependencies/package-lock.json',
     'scripts/runtime-ci-plan.mjs', '.github/workflows/runtime-tests.yml', '.github/scripts/fixture.ps1',
@@ -53,8 +34,8 @@ test('unknown/shared/native/crypto/hook/transport/CI/runtime instructions always
     assert.equal(selected.profile, 'full', name);
     assert.ok(selected.requiredJobs.includes('Native visual browser (windows-latest, extension)'), name);
   }
-  for (const changes of [[], [modified('AGENTS.md')], [modified('docs/assistant-scheduler.md')],
-    [modified('tests/trelio-assistant-coordinator.test.mjs')]]) assert.equal(plan(changes).profile, 'full');
+  for (const changes of [[], [modified('AGENTS.md')], [modified('docs/runtime-ci.md')],
+    [modified('tests/trelio-workspace.test.mjs')]]) assert.equal(plan(changes).profile, 'full');
 });
 
 test('any structural change or changed import is full, even with an allowlisted destination', () => {
@@ -64,33 +45,6 @@ test('any structural change or changed import is full, even with an allowlisted 
   for (const after of ['import fs from "node:path";\nconst value=1;', 'import fs from "node:fs";\nawait import("new-security-module");']) {
     assert.equal(plan(undefined, revision => revision === baseSha ? 'import fs from "node:fs";\nconst value=1;' : after).profile, 'full');
   }
-});
-
-test('mixed entry permits only the uniquely anchored lifecycle forwarding block, not nearby authority', () => {
-  const action = '    const action={...plan.localAction,parameters:{...plan.localAction.parameters,\n';
-  const end = '    let nativeReason,nativeHealthCause,nativeCommandPolicyCause;';
-  const before = `import fs from 'node:fs';\nassertSameIdentity();\n${action}      taskOutcome:'no_status_change',\n    }};\n${end}\nconsumeProof();`;
-  const after = before.replace('no_status_change', 'validated_lifecycle_outcome');
-  const choose = next => plan([modified(entryPath)], revision => revision === baseSha ? before : next);
-  assert.equal(choose(after).profile, 'assistant-orchestration');
-  for (const next of [after.replace('assertSameIdentity();', ''), after.replace('consumeProof();', ''),
-    after + end, after + action, after.replace(action, ''), after.replace(end, ''),
-    after.replace(end, '    anotherStatement();\n' + end)]) assert.equal(choose(next).profile, 'full');
-});
-
-test('current production native-target handoff selection conservatively retains the full gate', () => {
-  const before = fs.readFileSync(path.join(root, entryPath), 'utf8');
-  // Native target discovery is deliberately outside policy v1's closed
-  // single-object forwarding shape. Keep the planner unchanged/fail-closed;
-  // synthetic test above still verifies that original narrow positive case.
-  const after = before.replace("parameters.taskOutcome='no_status_change'", "parameters.taskOutcome='fixture_lifecycle_outcome'");
-  assert.notEqual(before, after);
-  const selected = plan([modified(entryPath)], revision => revision === baseSha ? before : after);
-  assert.equal(selected.profile, 'full');
-  assert.ok(selected.requiredJobs.includes('Native visual browser (macos-15-intel, extension)'));
-  const outside = after.replace('const config=host.configurationDirectory', 'const config=otherConfigurationDirectory');
-  assert.notEqual(outside, after);
-  assert.equal(plan([modified(entryPath)], revision => revision === baseSha ? before : outside).profile, 'full');
 });
 
 test('raw diff requires complete bounded modes, IDs and NUL records, never a partial path inventory', () => {
@@ -110,8 +64,8 @@ test('complete Git tree diff sees hidden shared changes, rename/delete/mode and 
   const commit = message => {git('add', '-A'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', message); return git('rev-parse', 'HEAD');};
   git('init', '-q'); write(sourcePath, 'import fs from "node:fs";\nconst value=1;');
   write('host-runtime/scripts/trelio-workspace.mjs', 'shared-old'); const base = commit('base');
-  write(sourcePath, 'import fs from "node:fs";\nconst value=2;'); const narrow = commit('assistant');
-  assert.equal(readRuntimeCiPlan({repository: directory, baseSha: base, headSha: narrow}).profile, 'assistant-orchestration');
+  write(sourcePath, 'import fs from "node:fs";\nconst value=2;'); const narrow = commit('shared');
+  assert.equal(readRuntimeCiPlan({repository: directory, baseSha: base, headSha: narrow}).profile, 'full');
   // Real Git trace exits successfully while emitting metadata on stderr. The
   // planner must refuse that incomplete channel, not silently certify a diff.
   const previousTrace = process.env.GIT_TRACE;
@@ -146,14 +100,14 @@ test('tag gate accepts every required result, never workflow success alone', () 
   const narrow = setup(); narrow.jobsPages[0].jobs.push({id: 99, run_id: 50, run_attempt: 2, head_sha: headSha,
     name: 'Native visual browser', status: 'completed', conclusion: 'skipped'});
   narrow.jobsPages[0].total_count++;
-  assert.equal(verifyRuntimeCiGate(narrow).profile, 'assistant-orchestration');
+  assert.equal(verifyRuntimeCiGate(narrow).profile, 'full');
 });
 
 test('tag gate rejects forged diff/profile, stale run/attempt/base/head and incomplete/duplicate jobs', () => {
   const variants = [
     state => state.receipt.runId++, state => state.receipt.runAttempt++,
     state => {state.receipt.baseSha = headSha;}, state => {state.receipt.headSha = baseSha;},
-    state => {state.receipt.changesSha256 = '0'.repeat(64);}, state => {state.receipt.profile = 'full';},
+    state => {state.receipt.changesSha256 = '0'.repeat(64);}, state => {state.receipt.profile = 'incomplete';},
     state => {state.receipt.requiredJobs = [];}, state => {state.receipt.extra = true;},
     state => {state.selection.event = 'push';}, state => {state.receipt.event = 'push';},
     state => {state.receipt.pullRequestNumber = 0;},
@@ -233,7 +187,6 @@ test('actual CLI creates and verifies an exact Git/run receipt; tampered source 
   assert.deepEqual(host.map(({os, name, suite}) => [os, name, suite]), [
     ['ubuntu-latest', 'Runtime tests (ubuntu-latest)', 'host'],
     ['macos-15-intel', 'Runtime tests (macos-15-intel)', 'host'],
-    ['macos-15-intel', 'Owner company context (macos-15-intel)', 'owner-company-context'],
   ]);
   // Assert the distribution independently of the manifest. Each original
   // fixture group runs exactly once in its OS's native-browser matrix.
@@ -251,7 +204,6 @@ test('actual CLI creates and verifies an exact Git/run receipt; tampered source 
   assert.equal(new Set(matrixNames).size, matrixNames.length);
   assert.deepEqual(receipt.requiredJobs.filter(name => matrixNames.includes(name)), matrixNames);
   assert.deepEqual(RUNTIME_CI_SUITES, {
-    'owner-company-context': 'tests/trelio-assistant-company-context-e2e.test.mjs',
     'visual-extension': 'tests/trelio-visual-extension-browser.test.mjs',
   });
   assert.equal(invoke(['run-suite', '--name', 'unknown']).status, 1);
@@ -269,7 +221,7 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   // Both actual matrices and the gate must move together. A green result from
   // the old floating label must not satisfy the explicitly selected native OS.
   const visual = workflow.split('  visual-browser:\n')[1].split('  windows-private-build:\n')[0];
-  const host = workflow.split('  node-tests:\n')[1].split('  windows-assistant:\n')[0];
+  const host = workflow.split('  node-tests:\n')[1].split('  windows-acl:\n')[0];
   for (const [block, output] of [[host, 'host_matrix'], [visual, 'visual_matrix']]) {
     assert.ok(workflow.includes(output + ': ${{ steps.plan.outputs.' + output + ' }}'));
     assert.ok(block.includes('matrix: ${{ fromJSON(needs.ci-plan.outputs.' + output + ') }}'));
@@ -286,8 +238,6 @@ test('workflow connects the planner, exact attempt artifact verification and sel
     assert.ok(visual.includes(
       `if: runner.os != 'Linux' && matrix.${suite}\n        shell: bash\n        run: ${command}\n`));
   }
-  assert.match(host, /Run macOS owner company context fixtures\n        if: matrix\.suite == 'owner-company-context'\n        run: node scripts\/runtime-ci-plan\.mjs run-suite --name owner-company-context/u);
-  assert.doesNotMatch(host, /node tests\/trelio-assistant-company-context-e2e\.test\.mjs/u);
   const state = setup(plan([modified('.github/workflows/runtime-tests.yml')]));
   for (const job of state.jobsPages[0].jobs) job.name = job.name.replace('macos-15-intel', 'macos-latest');
   assert.throws(() => verifyRuntimeCiGate(state), /Incomplete exact CI gate/u);
@@ -296,7 +246,7 @@ test('workflow connects the planner, exact attempt artifact verification and sel
     incomplete.jobsPages[0].jobs.find(job => job.name === lane).name = 'Native visual browser (windows-11-arm)';
     assert.throws(() => verifyRuntimeCiGate(incomplete), {message: `Incomplete exact CI gate: ${lane}`});
   }
-  for (const lane of ['Owner company context (macos-15-intel)', 'Native visual browser (windows-latest, extension)',
+  for (const lane of ['Native visual browser (windows-latest, extension)',
     'Native visual browser (macos-15-intel, extension)']) {
     const incomplete = setup(plan([modified('.github/workflows/runtime-tests.yml')]));
     incomplete.jobsPages[0].jobs = incomplete.jobsPages[0].jobs.filter(job => job.name !== lane);
@@ -308,22 +258,13 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   assert.match(workflow, /fetch-depth: 0/u);
   assert.match(workflow, /\/jobs\?filter=all&per_page=25/u);
   assert.match(workflow, /runtime-ci-plan\.mjs verify --plan/u);
-  assert.match(workflow, /runtime-ci-plan\.mjs assistant-tests/u);
   assert.match(workflow, /Run Windows hook timeout regressions\n        if: needs\.ci-plan\.outputs\.profile == 'full'/u);
-  const assistant = workflow.split('  windows-assistant:\n')[1].split('  windows-acl:\n')[0];
   const windowsAcl = workflow.split('  windows-acl:\n')[1].split('  release-artifact:\n')[0];
-  // The split keeps both runners attached to the same exact producer. A
-  // green ACL job cannot replace the assistant tests in either gate profile.
-  for (const section of [assistant, windowsAcl]) {
+  for (const section of [windowsAcl]) {
     assert.match(section, /needs: \[ci-plan, windows-private-build\]/u);
     assert.ok(section.includes('name: ${{ needs.windows-private-build.outputs.artifact }}'));
   }
-  for (const name of ['Run Windows assistant transport and accepted inspection regressions',
-    'Run Windows composed owner company context regressions', 'Run Windows assistant runtime and private storage regressions']) {
-    assert.ok(assistant.includes(`- name: ${name}\n`), name);
-    assert.ok(!windowsAcl.includes(`- name: ${name}\n`), name);
-  }
-  for (const name of ['Run Windows assistant runtime and private storage regressions',
+  for (const name of [
     'Verify signed runtime hook through the complete Windows shell chain',
     'Run Windows Codex conversation metadata tests', 'Run native Windows private process regressions',
     'Run Windows ACL regression as a standard user']) {

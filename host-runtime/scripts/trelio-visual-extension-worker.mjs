@@ -310,8 +310,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const attempt = failedPublicSearch();
     return attempt && { ...attempt.failure, ...(!attempt.resumed ? { recovery: 'resume_browser' } : {}) };
   }
-  // One explicitly copied selection lives only in this worker. In particular,
-  // a hidden assistant must never paste from or write to the desktop clipboard.
   let copiedText, copyTimer;
   const clearCopiedText = () => { clearTimeout(copyTimer); copiedText = undefined; };
   let authenticating = false;
@@ -2478,7 +2476,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (secretBrowserOperations.has(op)) {
       // This lane is reached only from the signed worker's private Secret
       // admission. None of these operations is in visual MCP's command API.
-      if (config.assistantBrowserSecrets !== true
+      if (config.browserSecrets !== true
         || op !== 'secret-browser-observe' && !/^[0-9a-f-]{36}$/u.test(args.handle ?? '')) throw Error('invalid_input');
       if (op === 'secret-browser-release') {
         if (Object.keys(args).sort().join(',') !== 'allowFollowingClick,handle'

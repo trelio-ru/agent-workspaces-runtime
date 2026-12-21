@@ -377,7 +377,6 @@ export const syncRunCodexConversationTitle = async ({
   } finally { clearTimeout(timer); }
 };
 
-// Shared discovery/environment boundary for the assistant native adapter.
 export { resolveCodexExecutable, titleEnvironment as buildCodexEnvironment };
 
 /** Personal launch navigation shares this existing Codex boundary so the signed

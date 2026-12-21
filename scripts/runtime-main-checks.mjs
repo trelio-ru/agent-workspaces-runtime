@@ -52,7 +52,7 @@ const owners = new Map([
   ['host-runtime/scripts/native-secret-browser/SecretBrowser.swift', ['tests/trelio-secret-browser-native.test.mjs']],
   ...[...lockedTestPackages].flatMap(([directory, suites]) =>
     npmManifests.map(manifest => [`${directory}/${manifest}`, suites])),
-  ['host-runtime/scripts/trelio-assistant-entry.mjs', ['tests/trelio-assistant-transport.test.mjs']],
+  [ []],
   ['scripts/build-host-runtime-package.mjs', ['tests/trelio-host-runtime-entry.test.mjs', signedChainSuite]],
   ['scripts/host-runtime-package-layout.mjs', ['scripts/runtime-main-checks.test.mjs', signedChainSuite]],
   ['scripts/build-windows-private-worker.ps1', ['tests/trelio-windows-native-private.test.mjs']],
@@ -123,7 +123,7 @@ function impactGraph(before, after) {
           if (snapshot === after && dependency === pluginLayout) pluginSuites.add(suite);
           // Test helpers are part of the suite, not a production boundary.
           // Follow them fully, but do not explode through every production
-          // import of a large Workspace/assistant entrypoint.
+          // import of a large Workspace entrypoint.
           if (dependency.startsWith('tests/') && !isTest(dependency)) inspect(dependency);
         }
         for (const dependency of refs.get(file)?.reads ?? []) add(literalOwners, dependency, suite);

@@ -418,7 +418,7 @@ export const inspectCodexTrelioHookSettings = async ({
  * Unsupported inline/duplicate/typed forms refuse rather than look unset. */
 export const readCodexPluginEnablement = async ({ pluginId, environment = process.env,
   configPath = resolveCodexConfigPath({ environment }), filesystem = fs } = {}) => {
-  if (!["trelio-agent-workspaces-hooks@trelio-plugins","trelio-digital-assistant@trelio-digital-assistants"].includes(pluginId))
+  if (!["trelio-agent-workspaces-hooks@trelio-plugins"].includes(pluginId))
     throw new Error("Unsupported Codex dependency.");
   const { source } = await readCodexConfig(configPath, filesystem);
   const target = ["plugins", pluginId, "enabled"];
@@ -440,45 +440,6 @@ export const readCodexPluginEnablement = async ({ pluginId, environment = proces
     enabled = value === "true";
   }
   return enabled;
-};
-
-/** Native marketplace/list omits its configured Git ref. Reuse the SAME
- * bounded, no-symlink UTF-8/TOML reader to observe only our fixed assistant
- * source. This is configuration evidence, never plugin/hook readiness or a
- * config writer. Unknown inline/duplicate/typed forms refuse before effects. */
-export const readCodexAssistantMarketplaceSource=async({environment=process.env,
-  configPath=resolveCodexConfigPath({environment}),filesystem=fs}={})=>{
-  const {source}=await readCodexConfig(configPath,filesystem),prefix=['marketplaces','trelio-digital-assistants'];
-  const values=new Map();let table=[],selectedTable=false;
-  for(const statement of scanTomlStatements(source)){
-    const code=stripTrailingTomlComment(statement.text).trim();
-    if(code.startsWith('[')&&code.endsWith(']')){
-      table=parseTablePath(statement.text);
-      const arrayTable=code.startsWith('[[')&&code.endsWith(']]')?parseTomlKeyPath(code.slice(2,-2)):null;
-      if(arrayTable&&(keyPathStartsWith(arrayTable,prefix)||keyPathStartsWith(prefix,arrayTable)))
-        failUnsupported('Unsupported assistant marketplace table.');
-      if(table&&keyPathStartsWith(table,prefix)&&table.length!==prefix.length)failUnsupported('Unsupported assistant marketplace nesting.');
-      if(table&&keyPathEquals(table,prefix)){
-        if(selectedTable)failUnsupported('Duplicate assistant marketplace table.');
-        selectedTable=true;
-      }
-      continue;
-    }
-    const assignment=readAssignment(statement.text);if(!assignment||!table)continue;
-    const key=[...table,...assignment.keyPath];
-    if(!keyPathStartsWith(key,prefix)&&!keyPathStartsWith(prefix,key))continue;
-    if(key.length!==3||!['source_type','source','ref'].includes(key[2])||values.has(key[2]))
-      failUnsupported('Unsupported assistant marketplace assignment.');
-    const value=decodeComparableTomlString(stripTrailingTomlComment(statement.text).slice(assignment.equalsIndex+1).trim());
-    if(typeof value!=='string')failUnsupported('Unsupported assistant marketplace value.');
-    values.set(key[2],value);
-  }
-  if(values.size===0){if(selectedTable)failUnsupported('Incomplete assistant marketplace table.');return {configured:false};}
-  const ref=values.get('ref')??null;
-  if(values.get('source_type')!=='git'||values.get('source')!=='https://github.com/trelio-ru/digital-assistants.git'
-    ||ref!==null&&!/^(?:main|v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})$/u.test(ref))
-    failUnsupported('Assistant marketplace source differs from its fixed contract.');
-  return {configured:true,ref};
 };
 
 /**
@@ -1001,18 +962,6 @@ const writeCodexConfigAtomically = async ({
 };
 
 const CODEX_WORKSPACES_PLUGIN_ID = "trelio-agent-workspaces@trelio-plugins";
-export const CODEX_ASSISTANT_MCP_SERVER = "trelio-assistant";
-export const CODEX_ASSISTANT_PLUGIN_IDS = Object.freeze([
-  "trelio-digital-assistant@trelio-digital-assistants",
-  "trelio-digital-assistant-hooks@trelio-digital-assistants",
-]);
-export const standaloneAssistantCodexServer = ({nodePath,loaderPath}) => ({
-  command:nodePath,
-  args:[loaderPath,"bridge","assistant","mcp-direct"],
-  env_vars:CODEX_STANDALONE_ENV_VARS,
-  tool_timeout_sec:660,
-  startup_timeout_sec:60,
-});
 const CODEX_STANDALONE_ENV_VARS = Object.freeze([
   "CODEX_MCP_NODE_PATH", "CODEX_BROWSER_USE_NODE_PATH", "CODEX_ELECTRON_RESOURCES_PATH", "CODEX_CLI_PATH",
   "CODEX_HOME", "XDG_CACHE_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "PATH",
@@ -1057,17 +1006,15 @@ const matchesStandaloneSetting = (statement, equalsIndex, expected, onEagerSetti
   return typeof expected === "string" ? decodeComparableTomlString(value) === expected : value === String(expected);
 };
 
-const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant = false }) => {
-  const servers = assistant
-    ? new Map([[CODEX_ASSISTANT_MCP_SERVER,standaloneAssistantCodexServer({nodePath,loaderPath})]])
-    : standaloneCodexServers({ nodePath, loaderPath });
+const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, }) => {
+  const servers = standaloneCodexServers({ nodePath, loaderPath });
   const seen = new Map();
   // Only an explicit install upgrades the previous eager registration.
   // Remember the value span, preserving comments, quoting and neighbouring
   // settings. Do not prepare a change for app-compat or another product.
   const eagerSettings = [];
   const statements = scanTomlStatements(source);
-  const pluginIds = assistant ? CODEX_ASSISTANT_PLUGIN_IDS : [CODEX_WORKSPACES_PLUGIN_ID];
+  const pluginIds = [CODEX_WORKSPACES_PLUGIN_ID];
   const pluginAssignments = new Map();
   let tablePath = [];
   for (const statement of statements) {
@@ -1084,7 +1031,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
       const expected = servers.get(name);
       // Only the visible Fippo server has an empty exclusion list.
       // Validate the complete table before applying any collected edit.
-      const upgrade = !assistant && field === "omit_tools_from" && expected.omit_tools_from.length === 0
+      const upgrade = field === "omit_tools_from" && expected.omit_tools_from.length === 0
         ? ({ valueStart, closingIndex }) => eagerSettings.push({
           offset: statement.start + valueStart, end: statement.start + closingIndex + 1, text: "[]",
         }) : null;
@@ -1123,7 +1070,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, assistant 
       failUnsupported(`Неполная регистрация MCP ${name}. Сохраните её и разрешите конфликт.`);
     }
   }
-  if (!assistant) {
+  {
     // Saved App cards route back by server name. Even a disabled plugin or a
     // single remaining half of a split registration is historical evidence.
     // Once installed, the explicit registration wins on every subsequent run.
@@ -1165,31 +1112,8 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
   }
 };
 
-/** Read the loader selected by our exact direct config. A saved path alone
- * cannot admit a foreign command or a partial registration. */
-export const readCodexAssistantStandaloneLoader = async ({
-  environment=process.env,nodePath,acceptLoader,configPath=resolveCodexConfigPath({environment}),
-}) => {
-  const {source}=await readCodexConfig(configPath,fs);
-  let table=[];
-  for(const statement of scanTomlStatements(source)){
-    const code=stripTrailingTomlComment(statement.text).trim();
-    if(code.startsWith("[")){table=parseTablePath(statement.text);continue;}
-    const assignment=readAssignment(statement.text);
-    if(!keyPathEquals(table??[],["mcp_servers",CODEX_ASSISTANT_MCP_SERVER])
-      ||!keyPathEquals(assignment?.keyPath??[],["args"]))continue;
-    const {values}=parseStringArray(statement.text,assignment.equalsIndex);
-    const loaderPath=values[0]?.comparable;
-    if(!acceptLoader(loaderPath))return null;
-    const {seen,pluginAssignments}=inspectCodexStandaloneConfig(source,{nodePath,loaderPath,assistant:true});
-    if(seen.has(CODEX_ASSISTANT_MCP_SERVER)&&![...pluginAssignments.values()].some(entry=>entry.value==="true"))return loaderPath;
-    return null;
-  }
-  return null;
-};
-
-export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, assistant = false }) => {
-  const { servers, seen, pluginAssignments, eagerSettings } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, assistant });
+export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, }) => {
+  const { servers, seen, pluginAssignments, eagerSettings } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
   if (enabledPlugins.length && !migratePlugin) {
@@ -1219,7 +1143,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
 };
 
 export const configureCodexStandaloneMcp = async ({
-  nodePath, loaderPath, migratePlugin = false, verifyMigration, assistant = false,
+  nodePath, loaderPath, migratePlugin = false, verifyMigration,
   configPath = resolveCodexConfigPath(), filesystem = fs,
 }) => {
   if (![nodePath, loaderPath].every(value => typeof value === "string" && path.isAbsolute(value)
@@ -1228,7 +1152,7 @@ export const configureCodexStandaloneMcp = async ({
       "Для MCP Codex нужны абсолютные пути к Node.js и загрузчику.");
   }
   const state = await readCodexConfig(configPath, filesystem);
-  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, assistant });
+  const patch = buildCodexStandaloneMcpPatch(state.source, { nodePath, loaderPath, migratePlugin, });
   // Opt-in alone does not establish that older App calls used these names.
   // Qualify the loaded plugin before replacing the exact config snapshot.
   if (patch.migratedPlugin && await verifyMigration?.() !== true) {
@@ -1243,9 +1167,6 @@ export const configureCodexStandaloneMcp = async ({
     nextBytes: Buffer.from((state.bom ? "\ufeff" : "") + patch.nextSource, "utf8"),
   } });
   return { configurationPath: configPath,
-    ...(assistant ? {serverName:CODEX_ASSISTANT_MCP_SERVER} : patch.serverName ? { serverName: patch.serverName } : {
-      serverName:CODEX_RUNTIME_REMOTE_SERVER,compatibilityServerName:CODEX_RUNTIME_LOCAL_SERVER,
-    }),
     changed, migratedPlugin: patch.migratedPlugin, restartRequired: changed };
 };
 

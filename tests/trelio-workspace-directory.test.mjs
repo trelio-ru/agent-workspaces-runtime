@@ -9,14 +9,12 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { assistantArtifactPathDigest } from "../host-runtime/scripts/trelio-local-path.mjs";
 import { createWorkspaceFinishOperations } from "../host-runtime/scripts/trelio-workspace-finish-progress.mjs";
 import {
   formatBridgeCommandError,
   resolveRegisteredWorkspaceRootDirectory,
   resolveWorkspaceBridgeConfigDirectory,
   runGit as runBridgeGit,
-  verifyAssistantCheckpointArtifacts,
   mergeWorkspaceSnapshots,
 } from "../host-runtime/scripts/trelio-workspace.mjs";
 import {
@@ -109,102 +107,6 @@ const mergeFixture = async (t, { base, ours, theirs }) => {
   return { source: metadata[0], target: metadata[1] };
 };
 
-test("checkpoint export evidence binds native file digests to regular changed Git blobs", async t => {
-  const original = Buffer.from([0x00, 0xff, 0x0d, 0x0a, 0x61]);
-  const report = Buffer.from("A settled provider report\n");
-  const sent = Buffer.from("Message-ID: <reply@trelio.invalid>\r\nIn-Reply-To: <source@trelio.invalid>\r\n\r\nSynthetic body\r\n");
-  const { source, target } = await mergeFixture(t, { base: { "unchanged.bin": original },
-    ours: { "exports/original.bin": original, "exports/sent.eml": sent, "report.txt": report,
-      "secrets.json": "{}", "Agents.md": "Private control" }, theirs: {} });
-  const receipt = (relative, bytes) => ({
-    pathSha256: assistantArtifactPathDigest(path.join(target.workspaceDirectory, relative)),
-    contentSha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length,
-  });
-  const artifacts = [receipt("exports/original.bin", original), receipt("report.txt", report)];
-  const input = { workspaceDirectory: target.workspaceDirectory, baseHead: source.baseHead, draftHead: target.draftHead };
-  await verifyAssistantCheckpointArtifacts({ ...input, artifacts });
-  // An unchanged blob digest proves preservation only. Delivery settlement
-  // must also bind the archived reply to the independently observed source.
-  const reply = { ...input, artifacts: [receipt("exports/sent.eml", sent)] };
-  const headerDigest = sourceId => createHash("sha256")
-    .update(JSON.stringify(["<reply@trelio.invalid>", sourceId])).digest("hex");
-  await verifyAssistantCheckpointArtifacts({ ...reply, replyHeaderSha256: headerDigest("<source@trelio.invalid>") });
-  await assert.rejects(verifyAssistantCheckpointArtifacts({ ...reply, replyHeaderSha256: headerDigest("<other@trelio.invalid>") }),
-    { code: "ASSISTANT_WORKSPACE_OUTCOME_REVIEW_REQUIRED" });
-  for (const refused of [
-    receipt("unchanged.bin", original), receipt("secrets.json", Buffer.from("{}")),
-    receipt("Agents.md", Buffer.from("Private control")),
-    receipt("exports/unknown.bin", original), receipt("exports/original.bin", Buffer.alloc(original.length)),
-    { ...artifacts[0], sizeBytes: original.length - 1 },
-  ]) {
-    await assert.rejects(verifyAssistantCheckpointArtifacts({ ...input, artifacts: [refused] }),
-      { code: "ASSISTANT_WORKSPACE_OUTCOME_REVIEW_REQUIRED" });
-  }
-  await assert.rejects(verifyAssistantCheckpointArtifacts({ ...input, draftHead: source.draftHead, artifacts }));
-});
-
-test("a scheduled successor imports only the checkpointed own WORK and reconciles a lost response without another replace", async t => {
-  const { carryAssistantScheduledWorkfile } = await import("../host-runtime/scripts/trelio-assistant-entry.mjs");
-  const { assistantTaskStorageDirectory } = await import("../host-runtime/scripts/trelio-assistant-transport.mjs");
-  const { parseAssistantRunFileCommand, executeAssistantRunFileCommand } = await import("../host-runtime/scripts/trelio-workspace-files.mjs");
-  assert.deepEqual(parseAssistantRunFileCommand({ action: "carry_forward" }), { action: "carry_forward" });
-  assert.throws(() => parseAssistantRunFileCommand({ action: "carry_forward", path: "selected-by-caller" }));
-  await assert.rejects(executeAssistantRunFileCommand({ input: { action: "carry_forward" } }),
-    { code: "ASSISTANT_CAPABILITY_UNAVAILABLE" });
-
-  const identity = { origin: "https://trelio.invalid", assistantId: randomUUID(), deviceId: randomUUID() };
-  const scope = { assistantUserId: identity.assistantId, deviceId: identity.deviceId, companyId: randomUUID(),
-    taskId: randomUUID(), passId: randomUUID() };
-  const relative = `assistants/${identity.assistantId}/WORK.md`;
-  const before = "Previous accepted entry", after = "Состояние из прерванного хода 🗓";
-  const digest = value => createHash("sha256").update(value).digest("hex");
-  const { source, target } = await mergeFixture(t, { base: { [relative]: before }, theirs: {},
-    ours: { [relative]: after, "other.md": "Checkpoint content outside this review" } });
-  const config = await fs.realpath(path.dirname(path.dirname(source.workspaceDirectory)));
-  const task = assistantTaskStorageDirectory(config, { ...identity, companyId: scope.companyId, taskId: scope.taskId });
-  const old = path.join(task, "workspaces", workspaceId);
-  await fs.mkdir(path.dirname(old), { recursive: true });
-  await fs.rename(path.dirname(target.workspaceDirectory), old);
-  const root = path.join(task, "workspaces", "r-" + "x".repeat(43));
-  await fs.rename(path.dirname(source.workspaceDirectory), root);
-  const runIdentity = { workspaceId, runId: randomUUID() };
-  const material = { workspaceId, runId: randomUUID(), checkpointId: randomUUID(), draftHead: target.draftHead,
-    path: relative, beforeSha256: digest(before), afterSha256: digest(after) };
-  const base = { schemaVersion: 3, scopeType: "task", origin: identity.origin, company: { id: scope.companyId },
-    workspaceId, baseHead: source.baseHead, encryption: { enabled: false } };
-  const snapshots = [[old, { ...base, runId: material.runId, draftHead: material.draftHead,
-    latestDraftCheckpointId: material.checkpointId, materializedHead: material.draftHead }],
-    [root, { ...base, runId: runIdentity.runId, materializedHead: base.baseHead }]];
-  for (const [dir, metadata] of snapshots) {
-    const workspaceDirectory = path.join(dir, "workspace");
-    await fs.chmod(dir, 0o700);
-    await fs.chmod(workspaceDirectory, 0o700);
-    await fs.writeFile(path.join(dir, ".trelio-run.json"), JSON.stringify({ ...metadata, workspaceDirectory }), { mode: 0o600 });
-  }
-  const input = { config, identity, scope, runIdentity, material, root, baseHead: base.baseHead, assertCurrent: async () => {} };
-  const selected = path.join(root, "workspace", relative), oldFile = path.join(old, "workspace", relative);
-  // A newer local edit in the retired checkout is neither a source nor a
-  // destination of this operation. Only the reviewed immutable blob travels.
-  await fs.writeFile(oldFile, "Private later edit");
-  const carry = extra => carryAssistantScheduledWorkfile({ ...input, ...extra });
-  for (const wrong of [{ runId: runIdentity.runId }, { workspaceId: randomUUID() }, { checkpointId: randomUUID() },
-    { afterSha256: digest("different bytes") }, { beforeSha256: digest("different baseline") }, { path: "other.md" }]) {
-    await assert.rejects(carry({ material: { ...material, ...wrong } }));
-    assert.equal(await fs.readFile(selected, "utf8"), before);
-  }
-  const expected = { state: "carried_forward", sha256: material.afterSha256 };
-  assert.deepEqual(await carry(), expected);
-  const copied = await fs.stat(selected, { bigint: true });
-  assert.deepEqual(await carry(), expected);
-  assert.deepEqual(await fs.stat(selected, { bigint: true }).then(value => [value.ino, value.mtimeNs]),
-    [copied.ino, copied.mtimeNs]);
-  assert.equal(await fs.readFile(selected, "utf8"), after);
-  await assert.rejects(fs.stat(path.join(root, "workspace", "other.md")), { code: "ENOENT" });
-  assert.equal(await fs.readFile(oldFile, "utf8"), "Private later edit");
-  await fs.writeFile(selected, "Independent edit in the new Run");
-  await assert.rejects(carry(), { code: "ASSISTANT_WORKSPACE_FILE_CHANGED" });
-  assert.equal(await fs.readFile(selected, "utf8"), "Independent edit in the new Run");
-});
 
 test("three-way merge preserves both branches, literal paths, deletions and disjoint text edits", async t => {
   const lines = Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n") + "\n";

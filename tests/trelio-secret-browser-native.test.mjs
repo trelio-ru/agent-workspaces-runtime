@@ -1084,8 +1084,8 @@ test("a grant for an observed document keeps its frame binding and never opens a
   changed.browserSteps[0].observedFrameSha256 = "b".repeat(64);
   assert.throws(() => assertBrowserFillBindingUnchanged(marked, changed));
   assert.throws(() => assertBrowserFillBindingUnchanged(marked, context));
-  assert.throws(() => assertBrowserFillBindingUnchanged(marked, { ...marked, holder: 'assistant' }));
-  assert.throws(() => assertBrowserFillBindingUnchanged({ ...marked, holder: 'assistant' }, marked));
+  assert.throws(() => assertBrowserFillBindingUnchanged(marked, { ...marked, holder: 'other' }));
+  assert.throws(() => assertBrowserFillBindingUnchanged({ ...marked, holder: 'other' }, marked));
   assert.throws(() => browserFillBinding({ ...marked, holder: 'company' }));
   const f = fixture();
   for (const mode of ["auto", "embedded", "chrome"]) {

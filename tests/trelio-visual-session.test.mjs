@@ -8,9 +8,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
 import { runVisualSession, runStandaloneVisualBrowser, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, retireVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
-  VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, assistantVisualBrowserAccountId,
+  VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
-  createVisualControlServer, observeAssistantManagedVisualTarget, prepareAssistantManagedVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
+  createVisualControlServer, } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { BROWSER_PROFILE_LIMIT_ERROR, browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
 import { visualMcpResult, visualStartupDiagnostic, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { ProtectedVisualStore, visualNamedProfileStorageScope, visualStandaloneStorageScope, visualStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
@@ -109,94 +109,6 @@ test('a disconnected authenticated file request cancels only its own worker comm
   assert.equal((await status.json()).state, 'closed');
 });
 
-test('protected browser selection keeps the original assistant, device, company and observed execution', async t => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-secret-owner-')));
-  const identity = { origin: 'https://trelio.test', assistantId: randomUUID(), deviceId: randomUUID(), companyId: randomUUID() };
-  const runtimeSessionId = randomUUID(), memberId = randomUUID(), handle = randomUUID(), token = 'a'.repeat(64);
-  const sessionId = randomUUID(), frameId = randomUUID();
-  const redirectOrigin = 'https://login.form.test';
-  const redirectHash = createHash('sha256').update(redirectOrigin + '/account?fixture=1').digest('hex');
-  const observedFrameSha256 = 'e'.repeat(64);
-  const operations = [];
-  const control = createVisualControlServer({ token, dispatch: async () => assert.fail('public dispatch'), secretDispatch(message) {
-    operations.push(message.operation);
-    if (message.operation === 'observe') {
-      assert.deepEqual(message, { operation: 'observe', sessionId, frameId, expectedOrigin: redirectOrigin });
-      return { state: 'observed', targetOrigin: redirectOrigin, targetUrlSha256: redirectHash, observedFrameSha256 };
-    }
-    if (message.operation === 'prepare') {
-      if (message.observation) {
-        assert.deepEqual(message.observation, { sessionId, frameId });
-        assert.equal(Object.hasOwn(message, 'targetUrl'), false);
-        assert.equal(message.context.targetUrlSha256, redirectHash);
-        assert.equal(message.context.browserSteps[0].observedFrameSha256, observedFrameSha256);
-      }
-      return { state: 'ready', handle };
-    }
-    assert.equal(message.handle, handle);
-    return message.operation === 'fill' ? { outcome: 'succeeded' } : { state: 'released' };
-  } });
-  const listener = ownFixtureHttpServer(control, t.signal);
-  t.after(async () => { await listener.stop(); await fs.rm(directory, { recursive: true, force: true }); });
-  await listener.listen();
-  const installOwner = async (origin, bound = true) => {
-    const now = Date.now();
-    const env = { TRELIO_ORIGIN: identity.origin, TRELIO_SKILL_ID: 'assistant-browser',
-      TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: assistantVisualBrowserAccountId(identity, origin) }),
-      TRELIO_SKILL_COMPANY_ID: identity.companyId, TRELIO_SKILL_MEMBER_ID: memberId,
-      TRELIO_SKILL_RUNTIME_SESSION_ID: runtimeSessionId,
-      TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({ apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 120000 }),
-      TRELIO_BROWSER_SESSION_STARTED_AT: String(now), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(now + 120000) };
-    const binding = visualSessionBinding(env);
-    const active = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), env), 'active');
-    await fs.mkdir(active, { recursive: true, mode: 0o700 });
-    await writePrivateJsonFile(path.join(active, 'owner.json'), { schemaVersion: 1,
-      token, pid: process.pid, scope: binding.scope, bindingHash: binding.bindingHash, port: control.address().port,
-      deadlineAt: binding.deadlineAt, executionOwner: binding.executionOwner, origins: [origin], presentation: 'hidden',
-      externalNavigation: true, assistantBrowserSecrets: bound,
-      mailIdentity: { origin: identity.origin, companyId: identity.companyId, memberId } });
-  };
-  const targetOrigin = 'https://form.test', targetUrl = targetOrigin + '/login';
-  const targetUrlSha256 = createHash('sha256').update(targetUrl).digest('hex');
-  const input = { identity, runtimeSessionId, targetUrl, directory, context: {
-    deliveryMode: 'browser', executable: 'trelio-workspace', fieldKeys: ['login'],
-    targetOrigin, targetUrlSha256, browserSteps: [{ targetOrigin, targetUrlSha256,
-      fields: [{ fieldKey: 'login', accessibleName: 'Account' }] }],
-  } };
-  assert.equal(await prepareAssistantManagedVisualSecret(input), null);
-  await installOwner(targetOrigin, false);
-  await assert.rejects(prepareAssistantManagedVisualSecret(input), { reasonCode: 'browser_unavailable' });
-  assert.deepEqual(operations, [], 'an old owned worker must refuse before checkout');
-  await installOwner(targetOrigin);
-  assert.equal(await prepareAssistantManagedVisualSecret({ ...input, runtimeSessionId: randomUUID() }), null);
-  for (const key of ['assistantId', 'deviceId', 'companyId'])
-    assert.equal(await prepareAssistantManagedVisualSecret({ ...input, identity: { ...identity, [key]: randomUUID() } }), null);
-  const selected = await prepareAssistantManagedVisualSecret(input);
-  assert.deepEqual(await selected.fill({ secretValues: { login: 'test value' } }), { outcome: 'succeeded' });
-  await assert.rejects(selected.fill({ secretValues: { login: 'test value' } }));
-  await selected.close();
-  assert.deepEqual(operations, ['prepare', 'fill', 'release']);
-  await installOwner('https://other.form.test');
-  await assert.rejects(prepareAssistantManagedVisualSecret(input), { reasonCode: 'browser_unavailable' });
-  assert.deepEqual(operations, ['prepare', 'fill', 'release'], 'ambiguous ownership cannot try several browsers');
-
-  const observation = { sessionId, frameId, siteOrigin: targetOrigin, targetOrigin: redirectOrigin };
-  const lookup = { identity, runtimeSessionId, observation, directory };
-  await assert.rejects(observeAssistantManagedVisualTarget({ ...lookup, runtimeSessionId: randomUUID() }),
-    { reasonCode: 'browser_unavailable' });
-  await assert.rejects(observeAssistantManagedVisualTarget({ ...lookup, observation: { ...observation, targetOrigin: redirectOrigin + '/path' } }),
-    /VISUAL_IDENTITY_INVALID/u);
-  const target = await observeAssistantManagedVisualTarget(lookup);
-  assert.deepEqual(target, { targetOrigin: redirectOrigin, targetUrlSha256: redirectHash, observedFrameSha256 });
-  await assert.rejects(prepareAssistantManagedVisualSecret({ ...lookup, context: input.context }),
-    { reasonCode: 'target_origin_changed' });
-  const context = { ...input.context, targetOrigin: target.targetOrigin, targetUrlSha256: target.targetUrlSha256,
-    browserSteps: [{ ...input.context.browserSteps[0], ...target }] };
-  const bound = await prepareAssistantManagedVisualSecret({ ...lookup, context });
-  await bound.close();
-  assert.deepEqual(operations, ['prepare', 'fill', 'release', 'observe', 'prepare', 'release']);
-});
-
 test('presentation validation precedes identity/storage and an old worker cannot silently become hidden', async t => {
   const unreadable = new Proxy({}, { get() { throw Error('identity must not be accessed'); } });
   for (const options of [{ profileAuthentication: 'true' }, { profileAuthentication: true, externalNavigation: false }]) {
@@ -262,19 +174,6 @@ test('presentation validation precedes identity/storage and an old worker cannot
   assert.equal(calls, dispatches, 'changed completion evidence cannot control an old human window');
   assert.equal((await withCompletion(completion)).state, 'closed');
   assert.equal((await invoke('close', 'hidden')).state, 'closed', 'cleanup does not require widening the pinned policy');
-
-  const assistantEnv = { ...env, TRELIO_SKILL_ID: 'assistant-browser', TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() };
-  const assistant = visualSessionBinding(assistantEnv);
-  const assistantActive = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', assistant.scope), assistantEnv), 'active');
-  await fs.mkdir(assistantActive, { recursive: true, mode: 0o700 });
-  const assistantOwner = path.join(assistantActive, 'owner.json');
-  await writePrivateJsonFile(assistantOwner, { ...legacy, scope: assistant.scope, bindingHash: assistant.bindingHash,
-    executionOwner: assistant.executionOwner, externalNavigation: true, presentation: 'hidden', profileAuthentication: false });
-  const navigateAssistant = options => runVisualSession({ origins: [origin], externalNavigation: true, presentation: 'hidden',
-    operation: 'navigate', args: { url: origin }, env: assistantEnv, fixture: { directory }, ...options });
-  assert.equal((await navigateAssistant({})).state, 'closed', 'a pre-update browser still receives the existing command');
-  assert.equal((await readVisualOwner(assistantOwner)).profileAuthentication, false);
-  assert.equal((await navigateAssistant({ profileAuthentication: true })).reason, 'observation_mode_mismatch', 'explicit changes remain fenced');
 });
 
 test('resume-browser addresses only the existing worker for the bound account and execution', async t => {
@@ -1239,82 +1138,6 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.deepEqual((await call('list-profiles')).profiles.find(item => item.id === profile.id), profile);
   // A new public operation cannot silently land without a native scenario.
   assert.deepEqual([...exercisedOperations].sort(), [...tool.inputSchema.properties.operation.enum].sort());
-});
-
-test('a new assistant browser keeps the identity host session across a native restart and a read-only observation', {
-  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120_000,
-}, async t => {
-  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'assistant-sso-')));
-  const checked = [];
-  const server = http.createServer((request, response) => {
-    if (request.url === '/redirect') {
-      response.writeHead(302, { Location: identityOrigin + '/check' });
-      response.end();
-      return;
-    }
-    if (request.url === '/login') response.setHeader('Set-Cookie', 'fixture_sso=local-only; Path=/; HttpOnly; SameSite=Strict');
-    if (request.url === '/check') checked.push(request.headers.cookie?.split('; ').includes('fixture_sso=local-only') === true);
-    if (request.url === '/restricted') response.setHeader('Set-Cookie', 'fixture_source=local-only; Path=/; HttpOnly; SameSite=Strict');
-    if (request.url === '/source') checked.push(request.headers.cookie?.split('; ').includes('fixture_source=local-only') === true);
-    response.setHeader('Content-Type', 'text/html');
-    response.end('<!doctype html><h1>Synthetic sign-in</h1>');
-  });
-  const listener = ownFixtureHttpServer(server, t.signal);
-  await listener.listen();
-  const origin = `http://127.0.0.1:${server.address().port}`;
-  const identityOrigin = `http://localhost:${server.address().port}`;
-  const now = Date.now();
-  const env = {
-    TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'assistant-browser',
-    TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }),
-    TRELIO_SKILL_COMPANY_ID: randomUUID(), TRELIO_SKILL_MEMBER_ID: randomUUID(),
-    TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID(),
-    TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({ apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 120000 }),
-    TRELIO_BROWSER_SESSION_STARTED_AT: String(now), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(now + 120000),
-  };
-  const binding = visualSessionBinding(env);
-  const active = path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), env), 'active');
-  let restricted = false;
-  const call = (operation, args = {}) => runVisualSession({ origins: [origin], externalNavigation: !restricted, presentation: 'hidden',
-    assistantBrowserSecrets: !restricted, operation, args, env, fixture: { directory } });
-  const close = async () => {
-    await call('close');
-    for (let attempt = 0; attempt < 160; attempt++) {
-      if (!await fs.lstat(active).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) return;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    throw new Error('Assistant SSO fixture did not release its own worker');
-  };
-  t.after(async () => {
-    try { await close(); }
-    finally { await listener.stop(); }
-    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  });
-  const start = async url => {
-    assert.equal((await call('navigate', { url })).state, 'preparing');
-    const observed = await call('wait');
-    assert.equal(observed.state, 'ready', JSON.stringify({ reason: observed.reason, diagnostic: observed.diagnostic }));
-    const owner = await readVisualOwner(path.join(active, 'owner.json'));
-    // macOS may independently persist the same session through Chromium's
-    // native archive. Prove the private overlay is selected on every platform.
-    assert.equal(owner.profileAuthentication, true);
-  };
-  await start(identityOrigin + '/login');
-  assert.equal((await call('navigate', { url: identityOrigin + '/check' })).state, 'ready');
-  assert.equal((await call('navigate', { url: origin + '/restricted' })).state, 'ready');
-  assert.deepEqual(checked, [true]);
-  await close();
-  restricted = true;
-  assert.equal((await call('navigate', { url: identityOrigin + '/check' })).reason, 'navigation_blocked');
-  await start(origin + '/source');
-  assert.deepEqual(checked, [true, true]);
-  const redirected = await call('navigate', { url: origin + '/redirect' });
-  assert.equal(redirected.state, 'error');
-  assert.deepEqual(checked, [true, true], 'a same-origin request cannot redirect the restricted browser to an identity host');
-  await close();
-  restricted = false;
-  await start(identityOrigin + '/check');
-  assert.deepEqual(checked, [true, true, true]);
 });
 
 test('detached worker keeps its original lease and encrypted storage across short calls', { skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180_000 }, async t => {

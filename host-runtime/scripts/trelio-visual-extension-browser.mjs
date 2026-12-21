@@ -517,7 +517,7 @@ export class ExtensionVisualBrowser {
   #windowsClosed = false;
   #credentialSetup; #setupReason;
   #authenticationTask; #mailAttempt;
-  #assistantBrowserSecrets = false; #secretReservation; #protectedInputDispatched = false; #fixtureTlsSpki;
+  #browserSecrets = false; #secretReservation; #protectedInputDispatched = false; #fixtureTlsSpki;
   #manualCompletionTimer; #manualCompletionPending = false; #manualCompletionEvidence; #manualSearchParameter;
   #publicSearchFailureSeen = false;
   #uploadBytes = 0; #uploadFiles = 0;
@@ -525,8 +525,6 @@ export class ExtensionVisualBrowser {
   #startupStage; #startupDiagnostic; #headless = false;
   constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
-    // The host may restore an assistant's private authentication snapshot
-    // under a narrower navigation policy. The navigation guard remains active.
     if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || typeof externalNavigation !== 'boolean' || typeof profileAuthentication !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean') throw fault('invalid_input');
     try {
       fieldCheckPolicy = normalizeBusinessFieldPolicy(fieldCheckPolicy, origins);
@@ -581,10 +579,10 @@ export class ExtensionVisualBrowser {
         ? { manualWindowPresentation: this.#manualWindowPresentation } : {}),
       ...(this.#state === 'error' && this.#startupDiagnostic ? { diagnostic: this.#startupDiagnostic } : {}) });
   }
-  enableAssistantBrowserSecrets() {
+  enableBrowserSecrets() {
     if (this.#child || this.presentation !== 'hidden' || !this.externalNavigation || this.authentication)
       throw fault('invalid_input');
-    this.#assistantBrowserSecrets = true;
+    this.#browserSecrets = true;
   }
   async #releaseSecretReservation(reservation, allowFollowingClick) {
     // Only release local binding state. An expired or broken runner never
@@ -608,7 +606,7 @@ export class ExtensionVisualBrowser {
           reservation.fieldOnlySucceeded === true && Date.now() < reservation.expiry);
         return { state: 'released' };
       }
-      if (!this.#assistantBrowserSecrets || this.#manual || this.#closed || !this.#extensionReady
+      if (!this.#browserSecrets || this.#manual || this.#closed || !this.#extensionReady
         || this.#terminal || this.lease.deadlineAt <= Date.now() || !message || typeof message !== 'object')
         return { state: 'refused', reasonCode: 'browser_unavailable' };
       if (message.operation === 'observe' && keys === 'expectedOrigin,frameId,operation,sessionId') {
@@ -631,8 +629,6 @@ export class ExtensionVisualBrowser {
       }
       const observedPlan = keys === 'context,observation,operation';
       if (message.operation === 'prepare' && (keys === 'context,operation,targetUrl' || observedPlan)) {
-        // Standalone browser grants are always tied to an observed frame.
-        // The assistant's older URL-only plan is not a standalone target.
         if (this.standaloneBrowser && !observedPlan) return { state: 'refused', reasonCode: 'target_url_changed' };
         if (reservation?.expiry <= Date.now()) await this.#releaseSecretReservation(reservation, false);
         if (this.#secretReservation) return { state: 'refused', reasonCode: 'browser_unavailable' };
@@ -917,11 +913,11 @@ export class ExtensionVisualBrowser {
     // Load the ordinary rendered form reader for managed image sessions too.
     // Signed authentication owns its private step, and an injected value
     // still masks its exact document in the worker.
-    const textObserver = this.observationMode === 'text' || this.#assistantBrowserSecrets;
+    const textObserver = this.observationMode === 'text' || this.#browserSecrets;
     const redactCredentialForms = textObserver && !this.authentication;
     const privateClipboard = this.tablePaste && this.#headless && !manual && !this.standaloneBrowser;
     const captureCopyLink = this.captureCopyLink && this.#headless && !manual && !this.standaloneBrowser;
-    const config = { privateClipboard, captureCopyLink, endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#assistantBrowserSecrets ? { assistantBrowserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
+    const config = { privateClipboard, captureCopyLink, endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#browserSecrets ? { browserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
       semanticControls: this.semanticControls, redactCredentialForms,
       ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
       ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
@@ -1644,7 +1640,7 @@ export class ExtensionVisualBrowser {
       // The form guard can refuse any ordinary observation or framed input.
       // Password outcome evidence remains private to the protected screenshot.
       if (value.authenticationDiagnostic !== undefined
-        && (value.authenticationDiagnostic !== 'credential_form_visible' && (operation !== 'screenshot' || !this.#assistantBrowserSecrets)
+        && (value.authenticationDiagnostic !== 'credential_form_visible' && (operation !== 'screenshot' || !this.#browserSecrets)
           || value.state !== 'error'
           || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,reason,state')) throw fault('invalid_input');
       if (value.documentDiagnostic?.recovery === 'resume_browser') this.#publicSearchFailureSeen = true;
@@ -1660,12 +1656,12 @@ export class ExtensionVisualBrowser {
           ...(validVisualErrorPage(value.errorPage) ? { errorPage: value.errorPage } : {}) } : {}) });
       if (value.reason === 'protected_submit_dispatched') {
         // Acknowledging the click leaves ordinary later observations available.
-        if (operation !== 'click' || !this.#assistantBrowserSecrets || value.state !== 'manual_input_required'
+        if (operation !== 'click' || !this.#browserSecrets || value.state !== 'manual_input_required'
           || Object.keys(value).sort().join(',') !== 'reason,state') throw fault('invalid_input');
         return visualStatus(value.state, value.reason, { sessionId: this.sessionId });
       }
       if (value.reason === 'protected_password_ready') {
-        if (!['click', 'screenshot'].includes(operation) || !this.#assistantBrowserSecrets || value.state !== 'manual_input_required'
+        if (!['click', 'screenshot'].includes(operation) || !this.#browserSecrets || value.state !== 'manual_input_required'
           || Object.keys(value).sort().join(',') !== 'frameId,reason,state,submitPoint') throw fault('invalid_input');
         return visualStatus(value.state, value.reason, { sessionId: this.sessionId,
           frameId: value.frameId, submitPoint: value.submitPoint });

@@ -1,10 +1,5 @@
 #!/usr/bin/env node
-/** Maintainer-only CI policy. This file never enters the signed runtime.
- * A small, closed source set may omit unrelated browser/native GUI suites.
- * Every other change, including this policy/workflow/contract itself, retains
- * the complete gate. The tag verifier recomputes the same decision from Git;
- * a receipt, PR label, skipped job or successful workflow is not a waiver.
- */
+// The signed runtime has one distribution. Every change uses the complete host and browser matrix.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -15,50 +10,7 @@ import { effectiveHostedJobs, hostedJobExecution } from './git-hosted-ci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/u;
-const ENTRY = 'host-runtime/scripts/trelio-assistant-entry.mjs';
-const SOURCES = new Set(['codex', 'coordinator', 'inbox', 'scheduler'].map(name =>
-  `host-runtime/scripts/trelio-assistant-${name}.mjs`));
-const ASSISTANT_TESTS = ['inbox', 'scheduler', 'codex', 'private', 'transport',
-  'source-reader', 'setup', 'windows-background', 'maintenance', 'hook', 'coordinator']
-  .map(name => `tests/trelio-assistant-${name}.test.mjs`);
-const TEST_CHANGES = new Set(ASSISTANT_TESTS);
-// These are maintainer documentation only, never runtime-loaded instructions
-// or packaged policy. They do not make an otherwise broad code diff narrow.
-const maintainerDocument = name => name === 'AGENTS.md' || name === 'README.md'
-  || name.startsWith('docs/') && name.endsWith('.md');
-
-// The mixed entry module also contains encryption/Secret/admission code. Only
-// its existing lifecycle parameter forwarding block is in the narrow policy.
-// Compare complete old/new files with that ONE uniquely anchored block removed;
-// line numbers, a matching hunk header or a path alone cannot admit other edits.
-const ACTION_START = '    const action={...plan.localAction,parameters:{...plan.localAction.parameters,\n';
-const ACTION_END = '    let nativeReason,nativeHealthCause,nativeCommandPolicyCause;';
-const outsideLifecycleParameters = source => {
-  if (typeof source !== 'string' || source.length > 2 * 1024 * 1024) return null;
-  const first = source.indexOf(ACTION_START), end = source.indexOf(ACTION_END);
-  if (first < 0 || end <= first || source.indexOf(ACTION_START, first + 1) >= 0
-    || source.indexOf(ACTION_END, end + 1) >= 0) return null;
-  const block = source.slice(first, end);
-  // The allowed region remains one parameter declaration, not a place to add
-  // another executable statement before the ending anchor. Extra semicolons
-  // (even in a comment/string) conservatively require full rather than parsing
-  // or executing candidate JavaScript in the planner.
-  if (!block.endsWith('    }};\n') || block.slice(0, -6).includes(';')) return null;
-  return source.slice(0, first) + source.slice(end);
-};
-const imports = source => source.match(/\bimport\s*(?:\([^)]*\)|[^;]*;)/gu) ?? [];
-
-export const ASSISTANT_CI_TESTS = Object.freeze([
-  'tests/context-budget.test.mjs', ...ASSISTANT_TESTS,
-  ...['codex-conversation', 'host-runtime-entry', 'host-runtime-recovery',
-    'hook-signed-chain', 'hook-tool-identity', 'hook-private-session',
-    'runtime-policy', 'runtime-proof-preparation', 'local-context', 'local-path',
-    'instruction-reuse', 'local-continuation', 'plugin-preservation',
-    'workspace-action-process', 'workspace-finish-progress', 'workspace-directory',
-    'workspace-files'].map(name => `tests/trelio-${name}.test.mjs`),
-]);
 export const RUNTIME_CI_SUITES = Object.freeze({
-  'owner-company-context': 'tests/trelio-assistant-company-context-e2e.test.mjs',
   'visual-extension': 'tests/trelio-visual-extension-browser.test.mjs',
 });
 
@@ -78,7 +30,6 @@ const visualLane = (os, parts, label) => ({
 // their own desktops on Windows x64 and macOS, with focus still isolated on ARM.
 const hostLanes = [
   ...['ubuntu-latest', 'macos-15-intel'].map(os => ({os, name: `Runtime tests (${os})`, suite: 'host'})),
-  {os: 'macos-15-intel', name: 'Owner company context (macos-15-intel)', suite: 'owner-company-context'},
 ];
 const visualLanes = [
   ...['macos-15-intel', 'windows-latest'].flatMap(os => [
@@ -90,18 +41,17 @@ const visualLanes = [
 ];
 export const BASE_CI_JOBS = Object.freeze(['Runtime CI plan', 'Canonical main Git guard',
   ...hostLanes.map(lane => lane.name),
-  'Windows assistant runtime', 'Windows runtime and private ACL', 'Build native Windows private worker',
+  'Windows runtime and private ACL', 'Build native Windows private worker',
   'Native Windows private worker (arm64)']);
 export const VISUAL_CI_JOBS = Object.freeze(visualLanes.map(lane => lane.name));
 export const requiredRuntimeCiJobs = profile => {
-  if (!['full', 'assistant-orchestration'].includes(profile)) throw Error('Unknown runtime CI profile');
-  return [...BASE_CI_JOBS, ...(profile === 'full' ? VISUAL_CI_JOBS : [])];
+  if (profile !== 'full') throw Error('Unknown runtime CI profile');
+  return [...BASE_CI_JOBS, ...VISUAL_CI_JOBS];
 };
 
 /** Git raw -z includes both modes/object IDs and every pathname, without rename
  * heuristics or external diff/textconv. A bounded complete result is mandatory.
  * Deletions, additions, copies, renames and mode changes select full, even when
- * the destination happens to be an allowlisted assistant file.
  */
 export const parseRuntimeCiDiff = raw => {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > 4 * 1024 * 1024) throw Error('Incomplete CI diff');
@@ -119,26 +69,7 @@ export const parseRuntimeCiDiff = raw => {
 export const planRuntimeCi = ({baseSha, headSha, changes, readSource}) => {
   if (!SHA.test(baseSha ?? '') || !SHA.test(headSha ?? '') || !Array.isArray(changes)
     || new Set(changes.map(change => change.path)).size !== changes.length) throw Error('Invalid CI revisions');
-  let profile = 'assistant-orchestration', reason = 'closed-assistant-diff', sourceChanged = false;
-  if (!changes.length) { profile = 'full'; reason = 'empty-diff'; }
-  for (const change of changes) {
-    if (change.status !== 'M' || change.oldMode !== '100644' || change.newMode !== '100644') {
-      profile = 'full'; reason = 'structural-change'; break;
-    }
-    if (TEST_CHANGES.has(change.path) || maintainerDocument(change.path)) continue;
-    if (!SOURCES.has(change.path) && change.path !== ENTRY) { profile = 'full'; reason = 'outside-closed-source-set'; break; }
-    sourceChanged = true;
-    const oldSource = readSource(baseSha, change.path), newSource = readSource(headSha, change.path);
-    if (typeof oldSource !== 'string' || typeof newSource !== 'string'
-      || JSON.stringify(imports(oldSource)) !== JSON.stringify(imports(newSource))) {
-      profile = 'full'; reason = 'changed-imports'; break;
-    }
-    if (change.path === ENTRY) {
-      const before = outsideLifecycleParameters(oldSource), after = outsideLifecycleParameters(newSource);
-      if (before === null || after === null || before !== after) { profile = 'full'; reason = 'mixed-entry-change'; break; }
-    }
-  }
-  if (profile !== 'full' && !sourceChanged) { profile = 'full'; reason = 'no-source-change'; }
+  const profile = 'full', reason = changes.length ? 'shared-runtime' : 'empty-diff';
   const sorted = [...changes].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return {schemaVersion: 1, policyVersion: 1, baseSha, headSha, profile, reason,
     changesSha256: createHash('sha256').update(JSON.stringify(sorted)).digest('hex'),
@@ -166,7 +97,7 @@ export const readRuntimeCiPlan = ({repository = ROOT, baseSha, headSha, full = f
   const plan = planRuntimeCi({baseSha, headSha, changes,
     readSource: (revision, name) => git(repository, ['show', `${revision}:${name}`], 2 * 1024 * 1024)});
   // Release evidence always binds the full matrix, even for a docs-only,
-  // already-integrated candidate or an otherwise narrow assistant change.
+  // already-integrated candidate or any other change.
   return full ? {...plan, profile: 'full', reason: 'release-requested', requiredJobs: requiredRuntimeCiJobs('full')} : plan;
 };
 
@@ -281,11 +212,6 @@ const main = () => {
     if (selection.headSha !== args.head) throw Error('Wrong tagged source');
     const recomputedPlan = readRuntimeCiPlan({baseSha: receipt.baseSha, headSha: args.head, full: selection.event === 'workflow_dispatch'});
     console.log(JSON.stringify(verifyRuntimeCiGate({receipt, selection, jobsPages: json(args.jobs), recomputedPlan})));
-  } else if (command === 'assistant-tests') {
-    for (const file of ASSISTANT_CI_TESTS) runRequiredSuite(file);
-    const proof = spawnSync(process.execPath, ['--test', '--test-name-pattern=first protected call',
-      'tests/trelio-runtime-session.test.mjs'], {cwd: ROOT, stdio: 'inherit', shell: false});
-    if (proof.error || proof.status !== 0) throw Error('Required observed-proof suite failed');
   } else if (command === 'run-suite') {
     if (!Object.hasOwn(RUNTIME_CI_SUITES, args.name)) throw Error('Unknown runtime CI suite');
     runRequiredSuite(RUNTIME_CI_SUITES[args.name]);
