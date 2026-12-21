@@ -108,16 +108,18 @@ const readSnapshotBytes = async (filePath, limit, signal) => {
   } finally { await file.close(); }
 };
 
-const findSnapshot = async (cache, name, expected, signal) => {
+const findSnapshot = async (cache, name, expected, signal, inline = false) => {
   for (const file of cache.files) {
     if (!file.immutable || path.basename(file.localPath) !== name || file.sizeBytes !== expected.sizeBytes) continue;
     signal?.throwIfAborted();
     try {
       // Older caches have no index. Check actual bytes even on a name/size
       // hit, preserving the original timestamp used by older cleanup workers.
-      const { sha256 } = await readSnapshotBytes(file.localPath, file.sizeBytes, signal);
+      const { sha256, bytes } = await readSnapshotBytes(file.localPath, file.sizeBytes, signal);
       signal?.throwIfAborted();
-      if (sha256 === expected.sha256) return file;
+      // Reuse the verified bytes while still under the cache lock. Opening
+      // the temporary path again after eviction could read a different file.
+      if (sha256 === expected.sha256) return inline ? { ...file, bytes } : file;
     } catch { /* Missing or changed snapshots are misses. */ }
   }
 };
@@ -231,7 +233,7 @@ const registeredSources = async ({ files, origin, allowEncrypted, signal, readRe
  * the digest from their authenticated, locally decrypted file manifest.
  * Any optional-preview failure leaves the ordinary download path available.
  */
-export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted = false, signal, onClick = false }, {
+export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted = false, signal, onClick = false, inline = false }, {
   readRegistry = readRunRegistry,
   configDirectory = resolveWorkspaceBridgeConfigDirectory(),
   now = Date.now(),
@@ -290,8 +292,8 @@ export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted 
           // A click already has the trusted accepted digest. It can reuse an
           // immutable copy after Run cleanup. Eager native preparation must
           // still establish the source from the registry before signing it.
-          let snapshot = onClick && (await findSnapshot(cache, name, selected, signal)
-            ?? await findSnapshot(views, name, selected, signal));
+          let snapshot = onClick && (await findSnapshot(cache, name, selected, signal, inline)
+            ?? await findSnapshot(views, name, selected, signal, inline));
           let { workspaceId, sha256, sizeBytes } = selected;
           if (!snapshot) {
             roots ??= await discover();
@@ -315,12 +317,14 @@ export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted 
             signal?.throwIfAborted();
             if (!snapshot) snapshot = await storeSnapshot(cacheRoot, cache, name, source, now, false);
             if (!snapshot && onClick) snapshot = await storeSnapshot(viewRoot, views, name, source, now, true);
+            if (inline && snapshot) snapshot = { ...snapshot, bytes: source.bytes };
           }
           if (!snapshot) continue;
           // Deduplication shares bytes only. Every binding retains the exact
           // Run/Workspace/path and encrypted file ID of this proposal.
           result.push({ sourceRunId: selected.sourceRunId, workspaceId, filePath: selected.filePath,
             sha256, sizeBytes, localPath: snapshot.localPath, expiresAt: new Date(snapshot.expires).toISOString(),
+            ...(inline ? { bytes: snapshot.bytes } : {}),
             ...(selected.sourceFileId ? { sourceFileId: selected.sourceFileId } : {}) });
           remaining -= sizeBytes;
         } catch { /* Preview is optional; neither errors nor source paths enter diagnostics. */ }
@@ -358,9 +362,8 @@ export const addProposalPreviewRefs = async (result, { origin, encrypted, loadKe
         const { id: attachmentId, sha256 } = attachment;
         const matches = file => file.proposalId === proposalId && file.attachmentId === attachmentId && file.sha256 === sha256;
         const index = files.findIndex(matches);
-        // Reused copies keep the old expiry. Supply a renewal path for cards
-        // whose own grant can still be valid after that snapshot disappears.
-        if (index >= 0 && Date.parse(files[index].expiresAt) >= Date.parse(grant.expiresAt)) continue;
+        // Even a ready path cannot be read from a sandboxed MCP App. Bind
+        // its source for clients without a native opener and for renewals.
         const source = encrypted ? bindings.find(matches)?.[LOCAL_PROPOSAL_FILES]
           : !attachment.encryptedSourceFileId && attachment;
         if (!source || !UUID.test(source.sourceRunId) || !UUID.test(source.workspaceId)
@@ -398,8 +401,17 @@ export const resolveProposalPreview = async (result, args, { origin, encrypted, 
     // superseding draft must fail before reading even the local Run registry.
     if (binding.proposalId !== draft.proposalId || !draft.attachments?.some(file =>
       (file.proposalAttachmentId ?? file.id) === binding.attachmentId && file.sha256 === binding.sha256)) return result;
-    const [file] = await prepareLocalProposalFiles({ origin, allowEncrypted: encrypted, signal, onClick: true, files: [source] }, options);
+    // Only this App-only read may return bytes. The opaque ref binds the
+    // plaintext manifest locally, while the wire digest may identify E2EE
+    // ciphertext. Keep the native path protocol unchanged for old cards.
+    const inline = args.previewAttachmentId !== undefined;
+    if (inline && (args.previewAttachmentId !== binding.attachmentId || source.sizeBytes > 8 * 1024 * 1024)) return result;
+    const [file] = await prepareLocalProposalFiles({
+      origin, allowEncrypted: encrypted, signal, onClick: true, files: [source], inline,
+    }, options);
     if (!file) return result;
+    if (inline) return { ...result, _meta: { ...result._meta, "trelio/taskProposalPreview":
+      { ...binding, dataBase64: file.bytes.toString("base64") } } };
     // A host may replay this result as a notification. Keep it separate
     // from the initial array so a click never unbinds the other attachments.
     return { ...result, _meta: { ...result._meta, "trelio/taskProposalResolvedFile":

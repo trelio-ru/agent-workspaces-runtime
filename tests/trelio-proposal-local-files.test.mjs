@@ -340,6 +340,15 @@ test("native App resolves only its own published attachment through live ACL eve
   assert.deepEqual(await fs.readFile(opened.localPath), bytes);
   assert.equal(opened.attachmentId, id);
   assert.equal((await click()).localPath, opened.localPath);
+  await fs.unlink(f.source);
+  const inline = await send("tools/call", { name: refresh, arguments: {
+    capabilityToken, proposalId, localPreviewRef: previewRef, previewAttachmentId: id,
+  } });
+  assert.deepEqual(inline._meta["trelio/taskProposalPreview"], {
+    proposalId, attachmentId: id, sha256, dataBase64: bytes.toString("base64"),
+  });
+  assert.deepEqual(inline.structuredContent, state);
+  assert.equal(inline._meta["trelio/taskProposalResolvedFile"], undefined);
 });
 
 test("encrypted deferred reference keeps plaintext hash local and only accepts the verified manifest bytes", async t => {
@@ -365,4 +374,13 @@ test("encrypted deferred reference keeps plaintext hash local and only accepts t
   const view = await click();
   assert.equal(view.sha256, attachment.sha256);
   assert.deepEqual(await fs.readFile(view.localPath), bytes);
+  const preview = async (previewAttachmentId, extra = {}) => resolveProposalPreview({ structuredContent: proposal },
+    { capabilityToken, proposalId, localPreviewRef, previewAttachmentId, ...extra }, options);
+  assert.equal((await preview(crypto.randomUUID()))._meta, undefined);
+  assert.equal((await preview(attachment.id, { actionRequest: {} }))._meta, undefined);
+  const inline = await preview(attachment.id);
+  assert.deepEqual(inline._meta["trelio/taskProposalPreview"], {
+    proposalId, attachmentId: attachment.id, sha256: attachment.sha256, dataBase64: bytes.toString("base64"),
+  });
+  assert.doesNotMatch(JSON.stringify(inline), new RegExp(sha256 + "|result.md|localPath"));
 });

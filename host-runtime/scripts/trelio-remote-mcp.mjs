@@ -330,8 +330,8 @@ const localProposalAppCapabilityByToken = connectionResource(() => new Map());
 const localProposalAppActionCapabilityByToken = connectionResource(() => new Map());
 const localProposalAppSigningKeyPromiseByPath = connectionResource(() => new Map());
 const LOCAL_PROPOSAL_RESOURCE_PREFIX = "ui://trelio/task-proposals/local/";
-const CODEX_LOCAL_PROPOSAL_RESOURCE_URI = LOCAL_PROPOSAL_RESOURCE_PREFIX + "unified-v2.html";
-const PREVIOUS_UNIFIED_URI = LOCAL_PROPOSAL_RESOURCE_PREFIX + "unified-v1.html";
+const CODEX_LOCAL_PROPOSAL_RESOURCE_URI = LOCAL_PROPOSAL_RESOURCE_PREFIX + "unified-v3.html";
+const PREVIOUS_UNIFIED_URIS = ["unified-v1.html", "unified-v2.html"].map(name => LOCAL_PROPOSAL_RESOURCE_PREFIX + name);
 const CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX = "trelio_local_";
 const LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI = new Map([
   // The unified App uses distinct names for encrypted decisions. Never fall
@@ -339,7 +339,8 @@ const LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI = new Map([
   [CODEX_LOCAL_PROPOSAL_RESOURCE_URI, "/api/agent-workspaces/mcp-app-resources/task-proposals-unified-v1"],
   // runtime-proposal-before-deferred-preview. Only the client cache keys
   // change. The same fixed HTTP routes also work before the server rollout.
-  [PREVIOUS_UNIFIED_URI, "/api/agent-workspaces/mcp-app-resources/task-proposals-unified-v1"],
+  ...PREVIOUS_UNIFIED_URIS.map(uri => [uri, "/api/agent-workspaces/mcp-app-resources/task-proposals-unified-v1"]),
+  ["ui://trelio/task-proposals/v15.html", "/api/agent-workspaces/mcp-app-resources/task-proposals-v13"],
   ["ui://trelio/task-proposals/v14.html", "/api/agent-workspaces/mcp-app-resources/task-proposals-v13"],
   [TRELIO_LOCAL_PROPOSAL_RESOURCE_URI, "/api/agent-workspaces/mcp-app-resources/task-proposals-v13"],
   ...TRELIO_LOCAL_PROPOSAL_LEGACY_RESOURCE_URIS.map((uri) => {
@@ -359,16 +360,17 @@ const PROPOSAL_LANGUAGES = new Set(
   "en ru es fr pt de kk it tr pl uz id ro nl uk cs sv nb da fi el hu ar he sw bg hr et ga lt lv mt sk sl is fo ca sq sr mk hy az ka fa am kl".split(" "),
 );
 // Each URI occurs twice in the model-visible descriptor. Keep both versions
-// compact (s2 = split, u2 = unified) within its existing per-method budget.
+// compact (s3 = split, u3 = unified) within its existing per-method budget.
 const localProposalResourceUri = (language, unified = false) => PROPOSAL_LANGUAGES.has(language)
-  ? `${LOCAL_PROPOSAL_RESOURCE_PREFIX}${unified ? "u2" : "s2"}/${language}.html`
+  ? `${LOCAL_PROPOSAL_RESOURCE_PREFIX}${unified ? "u3" : "s3"}/${language}.html`
   : unified ? CODEX_LOCAL_PROPOSAL_RESOURCE_URI : TRELIO_LOCAL_PROPOSAL_RESOURCE_URI;
 const localizedProposalRoutes = new Map();
 for (const language of PROPOSAL_LANGUAGES) {
   for (const unified of [false, true]) {
     const baseUri = localProposalResourceUri(null, unified);
-    const previousUri = LOCAL_PROPOSAL_RESOURCE_PREFIX + (unified ? "u1/" : "s1/") + language + ".html";
-    for (const uri of [localProposalResourceUri(language, unified), previousUri]) {
+    const previous = [1, 2].map(version =>
+      LOCAL_PROPOSAL_RESOURCE_PREFIX + (unified ? "u" : "s") + version + "/" + language + ".html");
+    for (const uri of [localProposalResourceUri(language, unified), ...previous]) {
       localizedProposalRoutes.set(uri, { language, unified });
       LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI.set(uri,
         `${LOCAL_PROPOSAL_APP_RESOURCE_PATH_BY_URI.get(baseUri)}?lang=${language}`);
@@ -4872,6 +4874,7 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
         },
         proposalId: { type: "string", format: "uuid" },
         localPreviewRef: localPreviewRefSchema,
+        previewAttachmentId: { type: "string", format: "uuid" },
         actionRequest: {
           type: "object",
           additionalProperties: false,
@@ -6547,6 +6550,11 @@ const handleGenericLocalProposalAppToolCall = async (
   let target = review?.target || null;
 
   if (name === "get_task_proposal_app_state") {
+    // Preview reads must not mint an action grant, even when both fields
+    // arrive together from a saved or incompatible App.
+    if (rawArguments.previewAttachmentId !== undefined && rawArguments.actionRequest !== undefined) {
+      throw new TrelioLocalContextError("LOCAL_CONTEXT_PROPOSAL_TOOL_INVALID", "Preview is read-only.");
+    }
     const normalizedAction = rawArguments?.actionRequest !== undefined
       ? normalizeLocalProposalAppAction(target, rawArguments.actionRequest)
       : null;
@@ -8271,7 +8279,7 @@ export const handleLocalMcpMessage = async (
     try {
       const uri = String(message.params?.uri || "");
       if (uri.startsWith(LOCAL_PROPOSAL_RESOURCE_PREFIX)) {
-        const unified = uri === CODEX_LOCAL_PROPOSAL_RESOURCE_URI || uri === PREVIOUS_UNIFIED_URI || localizedProposalRoutes.get(uri)?.unified;
+        const unified = uri === CODEX_LOCAL_PROPOSAL_RESOURCE_URI || PREVIOUS_UNIFIED_URIS.includes(uri) || localizedProposalRoutes.get(uri)?.unified;
         if (unified !== codexMcpUnified) {
           throw new TrelioLocalContextError("LOCAL_CONTEXT_RESOURCE_NOT_FOUND", "Unknown local Fippo MCP App resource.");
         }
@@ -10765,7 +10773,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             // metadata and schemas while replacing the legacy dispatch reminder.
             if (tool.name === "get_task_proposal_app_state" && isAppOnlyCatalogTool(tool)) {
               return { ...tool, inputSchema: { ...tool.inputSchema,
-                properties: { ...tool.inputSchema.properties, localPreviewRef: localPreviewRefSchema } } };
+                properties: { ...tool.inputSchema.properties, localPreviewRef: localPreviewRefSchema,
+                  previewAttachmentId: { type: "string", format: "uuid" } } } };
             }
             const { description, ...definition } = tool;
             return isCodex || claudeLocal ? { ...definition, description: description?.replace(
@@ -11047,7 +11056,12 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // checks ACL even for an already-published comment. Only that live
         // response may unlock a local reference from the original render.
         const refresh = appOnly && name === "get_task_proposal_app_state";
-        if (refresh) delete args.localPreviewRef;
+        if (refresh) {
+          delete args.localPreviewRef;
+          // Local hit: ask only for live state. A remote-only request has
+          // no local ref and uses the ordinary backend preview read.
+          if (raw.localPreviewRef && raw.actionRequest === undefined) delete args.previewAttachmentId;
+        }
         let result = await connection.call(name, args, callSignal, requestClient);
         if (refresh && raw.localPreviewRef) {
           result = await resolveProposalPreview(result, raw, { ...previewContext, signal: callSignal });

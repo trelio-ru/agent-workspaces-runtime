@@ -3027,7 +3027,7 @@ Cleanup удаляет только просроченные validated собс�
 сохраняет исходный путь и дату удаления. Подпись и принадлежность файла
 формируются заново для каждой карточки.
 
-Если копии нет или она истекает до окончания разрешения карточки, runtime
+Для встроенного просмотра даже при наличии готового пути runtime
 добавляет в скрытые метаданные `previewRef`. Это локально зашифрованная
 ссылка на исходный Run, Workspace, относительный путь и точные свойства
 файла из ответа сервера или проверенного manifest. Ключ выводится из
@@ -3048,7 +3048,14 @@ Cleanup удаляет только просроченные validated собс�
 Remote revoke локальную копию
 не стирает, но App на каждом клике повторяет live ACL и точный file binding.
 Advertised experimental `openai/files` вызывает `openai/files/open({path})`;
-ошибка/unsupported/missing/stale ведут к прежнему download. Смешанный bundle
+если открыть путь нельзя, карточка может передать `previewAttachmentId`
+вместе с `localPreviewRef` в тот же App-only read. Оба поля удаляются до HTTP.
+Совпадение live attachment ID и digest с запечатанным источником позволяет
+вернуть до 8 MiB из уже проверенного буфера в скрытом
+`_meta["trelio/taskProposalPreview"]`. В E2EE сравниваем plaintext с локальным
+manifest, наружу в карточку передаём идентификатор по ciphertext. При отсутствии
+источника доступен просмотр через задачу после входа и разблокировки.
+Без локальной ссылки обычная карточка может запросить файл у сервера. Смешанный bundle
 пропускает opener только для assigned path своей дочерней карточки.
 Полный [backend/UI contract](https://github.com/ivaschru/Trelio/blob/main/docs/agent-workspaces-production.md#task-comment-attachments).
 
@@ -3134,16 +3141,16 @@ action и редактируемым input, включая Markdown и attachmen
 
 | Регистрация | URI локального App | Путь под `/api/agent-workspaces/mcp-app-resources/` |
 | --- | --- | --- |
-| Раздельная, в том числе история через `app-compat` | `ui://trelio/task-proposals/local/s2/<lang>.html` | `task-proposals-v13?lang=<lang>` |
-| Единая | `ui://trelio/task-proposals/local/u2/<lang>.html` | `task-proposals-unified-v1?lang=<lang>` |
+| Раздельная, в том числе история через `app-compat` | `ui://trelio/task-proposals/local/s3/<lang>.html` | `task-proposals-v13?lang=<lang>` |
+| Единая | `ui://trelio/task-proposals/local/u3/<lang>.html` | `task-proposals-unified-v1?lang=<lang>` |
 
 Таблица разрешённых URI строится по 46 кодам `PROPOSAL_LANGUAGES`.
 Сохранённая карточка открывается с прежним языком. Ответ на новый URI
 должен иметь совпадающий `Content-Language`. Неизвестный URI внутри
 `ui://trelio/task-proposals/local/` или ресурс чужой регистрации отклоняется
 локально. Прежние ссылки на поколения App открываются теми же обработчиками.
-При отсутствии поддерживаемого кода используются v15 и local/unified-v2.
-Клиент продолжает читать v14, local/unified-v1, local/s1 и local/u1 по
+При отсутствии поддерживаемого кода используются v16 и local/unified-v3.
+Клиент продолжает читать v14–15, local/unified-v1–2, local/s1–2 и local/u1–2 по
 исходному маршруту (`runtime-proposal-before-deferred-preview`).
 Локальный кеш разделён по origin и полному URI. Ответы с `no-store` и
 зависящие от языка ответы на старые ссылки без кода языка не кешируются.
