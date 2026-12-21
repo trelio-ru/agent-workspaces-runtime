@@ -2517,7 +2517,8 @@ namespace команд и URI карточек доступны старым к�
   settings handler и верхний hook proof, сохраняя history/editing и native
   envelope. Этот exact переход не допускает context mutations или guessed
   operation; [контракт](docs/agent-workspace-runtime.md#выбор-scope).
-- Encrypted exact Workspace UUID reads use only their scoped MVCC/authority
+- Resolve Workspace catalog URLs before project fallback and match the provider company.
+  Encrypted exact Workspace UUID reads use only their scoped MVCC/authority
   snapshot and final live ACL/revision fence after pinned files, never a company
   mirror or stale fallback; see [contract](docs/agent-workspace-runtime.md#поиск-и-отдельный-файл).
 - Имена полей action и native preparation tools не становятся executable

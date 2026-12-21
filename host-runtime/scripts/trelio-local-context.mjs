@@ -7468,6 +7468,15 @@ const parseMirrorDocumentUrl = (resultId) => {
     .filter(Boolean)
     .map(decodeMirrorDocumentIdPart);
 
+  // This reserved catalog route precedes the generic project matcher.
+  // A missing or malformed card id must never select a namesake project.
+  if (pathParts[1] === "workspaces" && pathParts[2] === "catalog") {
+    return {
+      type: "workspace",
+      companySlug: pathParts[0],
+      workspaceId: normalizeUuid(pathParts.length === 4 ? pathParts[3] : "", "workspaceId"),
+    };
+  }
   if (pathParts.length >= 3 && pathParts[1] === "registries") {
     return {
       type: "registry",
@@ -7557,6 +7566,11 @@ const fetchMirrorRegistry = (
 
 const fetchMirrorUrl = (mirror, locator, knownInstructionLayerKeys = []) => {
   assertMirrorDocumentCompany(mirror, locator.companySlug);
+  // The stable id branch owns deleted entries and accepted revision
+  // selection. Only the company-checked UUID can reach that branch.
+  if (locator.type === "workspace") {
+    return fetchMirrorResult(mirror, `workspace:${locator.workspaceId}`, knownInstructionLayerKeys);
+  }
   if (locator.type === "task") {
     return getTaskFromMirror(mirror, {
       projectSlug: locator.projectSlug,
@@ -9354,10 +9368,24 @@ const readFreshManagedContextDocument = async ({origin,companySlug,selection,pro
 
 /** Only exact UUID targets bypass discovery; arbitrary fetch/search inputs
  * retain their existing routes. Validate before target HTTP/file reads. */
-export const exactWorkspaceReadId = (nativeTool, input) => {
+export const exactWorkspaceReadId = (nativeTool, input, companySlug) => {
   if (nativeTool === "get_workspace") return normalizeUuid(input?.workspaceId, "workspaceId");
-  if (nativeTool === "fetch" && typeof input?.id === "string" && input.id.startsWith("workspace:")) {
-    return normalizeUuid(decodeMirrorDocumentIdPart(input.id.slice("workspace:".length)), "workspaceId");
+  if (nativeTool === "fetch" && typeof input?.id === "string") {
+    const id = input.id.trim();
+    if (id.startsWith("workspace:")) {
+      return normalizeUuid(decodeMirrorDocumentIdPart(id.slice("workspace:".length)), "workspaceId");
+    }
+    // Encrypted continuations recover the original URL locally. Compare it
+    // to the selected provider before issuing the exact ACL-fenced request.
+    if (/^(?:https?:\/\/|\/)/u.test(id)) {
+      const locator = parseMirrorDocumentUrl(id);
+      if (locator?.type === "workspace") {
+        if (locator.companySlug !== companySlug) {
+          throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Exact source belongs to another company.");
+        }
+        return locator.workspaceId;
+      }
+    }
   }
   return null;
 };
@@ -9709,7 +9737,7 @@ export const handleTrelioLocalContextOperation = async (
     if (contextReadProjection(nativeTool, input))
       return readNarrowCompanyContext({ origin, companySlug, nativeTool, input, provider, signal, onSearchSnapshot,
         unfiledQueue: await readInventoryLiveContext() });
-    const workspaceId = exactWorkspaceReadId(nativeTool, input);
+    const workspaceId = exactWorkspaceReadId(nativeTool, input, companySlug);
     if (workspaceId) {
       const unfiledQueue = MCP_UNFILED_CONTEXT_RESPONSE_TOOLS.has(nativeTool)
         ? await readUnfiledResponseContext(origin, companySlug,
@@ -9790,6 +9818,15 @@ export const handleTrelioLocalContextOperation = async (
   // Compatibility operations carry the same canonical coordinates outside
   // the native arguments envelope. Preserve their live queue and exact ACL.
   if (operation === "get_task" || operation === "fetch") {
+    // Older dispatchers use resultId instead of native_read.arguments.id.
+    // Give both shapes the same live fence before any full mirror fallback.
+    const workspaceId = operation === "fetch" && exactWorkspaceReadId("fetch", { id: rawInput.resultId }, companySlug);
+    if (workspaceId) {
+      return readFreshExactWorkspaceContext({ origin, companySlug, workspaceId, nativeTool: operation, provider, signal,
+        input: { id: rawInput.resultId, knownInstructionLayerKeys: rawInput.knownInstructionLayerKeys },
+        unfiledQueue: await readUnfiledResponseContext(origin, companySlug,
+          { signal, ...(readUnfiledQueue ? { readQueue: readUnfiledQueue } : {}) }) });
+    }
     const target = operation === "get_task" ? rawInput : exactCompanyFetchLocator(rawInput.resultId);
     if (usesFreshExactTaskRead("get_task", target)) {
       if (target.companySlug !== companySlug) throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Exact source belongs to another company.");

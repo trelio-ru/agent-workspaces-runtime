@@ -5601,6 +5601,10 @@ test("workspace tombstones are exact-readable but cannot expose even stale local
     createdAt: "2026-09-09T12:00:00Z", deletedAt: "2026-09-10T12:00:00Z", deletedByMemberId: "actor" }],
     workspaces: [{ id: workspaceId, acceptedHead: workspaceHead, documents: [{ path: "secret.md", content: "Не показывать" }] }] };
   const exact = fetchMirrorResult(mirror, `workspace:${workspaceId}`);
+  // The catalog link must share tombstone handling with the stable id.
+  const url = `https://trelio.example/acme/workspaces/catalog/${workspaceId}/`;
+  assert.deepEqual(fetchMirrorResult(mirror, url), exact);
+  assert.throws(() => fetchMirrorResult(mirror, url.replace("/acme/", "/other/")), { code: "LOCAL_CONTEXT_INVALID_INPUT" });
   assert.equal(exact.workspace.state, "deleted");
   assert.equal(exact.workspace.deletionReason, "Создан по ошибке");
   assert.equal(exact.acceptedWorkspace, null);
@@ -6202,6 +6206,15 @@ test("fresh Workspace reads open only the selected head and repeat the exact tar
   };
   assert.equal(exactWorkspaceReadId("get_workspace", { workspaceId }), workspaceId);
   assert.equal(exactWorkspaceReadId("fetch", { id: `workspace:${workspaceId}` }), workspaceId);
+  const url = `/acme/workspaces/catalog/${workspaceId}/`;
+  for (const id of [url, "https://trelio.example" + url]) {
+    assert.equal(exactWorkspaceReadId("fetch", { id }, "acme"), workspaceId);
+    assert.throws(() => exactWorkspaceReadId("fetch", { id }, "other"), { code: "LOCAL_CONTEXT_COMPANY_MISMATCH" });
+  }
+  for (const id of [url.replace(workspaceId, "bad"), url + "more"]) {
+    assert.throws(() => exactWorkspaceReadId("fetch", { id }, "acme"), { code: "LOCAL_CONTEXT_INVALID_INPUT" });
+  }
+  assert.equal(exactWorkspaceReadId("fetch", { id: "/acme/mobile/" }, "acme"), null);
   assert.equal(exactWorkspaceReadId("search", {}), null);
   assert.throws(() => exactWorkspaceReadId("get_workspace", { workspaceId: "bad-id" }));
   const result = await readFreshExactWorkspaceContext(options);
