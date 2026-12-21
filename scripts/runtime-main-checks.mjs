@@ -52,7 +52,6 @@ const owners = new Map([
   ['host-runtime/scripts/native-secret-browser/SecretBrowser.swift', ['tests/trelio-secret-browser-native.test.mjs']],
   ...[...lockedTestPackages].flatMap(([directory, suites]) =>
     npmManifests.map(manifest => [`${directory}/${manifest}`, suites])),
-  [ []],
   ['scripts/build-host-runtime-package.mjs', ['tests/trelio-host-runtime-entry.test.mjs', signedChainSuite]],
   ['scripts/host-runtime-package-layout.mjs', ['scripts/runtime-main-checks.test.mjs', signedChainSuite]],
   ['scripts/build-windows-private-worker.ps1', ['tests/trelio-windows-native-private.test.mjs']],

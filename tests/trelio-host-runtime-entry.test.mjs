@@ -13,8 +13,40 @@ import test from "node:test";
 import { createMcpStartupTrace } from "../host-runtime/scripts/trelio-mcp-startup-trace.mjs";
 import { detectAgentRuntimeAttestation } from "../host-runtime/scripts/trelio-runtime-attestation.mjs";
 
+// Устаревший запуск с сохранённой машины не должен находить второй
+// исполнитель ни через общий загрузчик, ни через отдельный скрипт. Проверяем
+// также автономные тестовые точки входа, которые запускали его напрямую.
+test("the shared MCP and bridge ship without a separate background executor", async () => {
+  const mcp = resolveHostRuntimeInvocation(["mcp"]);
+  const bridge = resolveHostRuntimeInvocation(["bridge", "assistant", "mcp-direct"]);
+  assert.equal(path.basename(bridge.entrypointPath), "trelio-workspace.mjs");
+  await fs.access(mcp.entrypointPath);
+  await fs.access(bridge.entrypointPath);
+  for (const retired of [
+    new URL("../host-runtime/scripts/trelio-assistant-codex.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-coordinator.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-entry.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-hook.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-inbox.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-private.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-scheduler.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-setup.mjs", import.meta.url),
+    new URL("../host-runtime/scripts/trelio-assistant-transport.mjs", import.meta.url),
+    new URL("../scripts/assistant-qa-pilot.mjs", import.meta.url),
+    new URL("../tests/fixtures/assistant-company-context/backend.mjs", import.meta.url),
+    new URL("../tests/fixtures/assistant-company-context/native-context.mjs", import.meta.url),
+    new URL("../tests/fixtures/assistant-company-context/question-driver.mjs", import.meta.url),
+    new URL("../tests/fixtures/assistant-company-context/question-provider.mjs", import.meta.url),
+    new URL("../tests/fixtures/assistant-company-context/question-telegram.py", import.meta.url),
+    new URL("../tests/fixtures/assistant-company-context/workspace-driver.mjs", import.meta.url),
+    new URL("../tests/fixtures/assistant-native-rpc.mjs", import.meta.url),
+  ]) {
+    await assert.rejects(fs.lstat(retired), { code: "ENOENT" }, retired.pathname);
+  }
+});
+
 test("removed MCP profiles fail before spawning a host or reading another client", async () => {
-  for (const args of [["gigacode"], ["gigacode", "--token"], ["unknown"]]) {
+  for (const args of [["assistant"], ["gigacode"], ["gigacode", "--token"], ["unknown"]]) {
     let spawned = false;
     await assert.rejects(runHostRuntime({ rawArguments: ["mcp", ...args],
       spawnProcess: () => { spawned = true; throw new Error("must not spawn"); },
