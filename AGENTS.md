@@ -700,6 +700,7 @@ publication tooling также остаются вне этого публичн
   entrypoint и exact upgrade replay сохраняют исходные часы, не выдавая новый
   бюджет дочернему hook. Истёкший при запуске срок блокирует первый private read.
   Stable shell до загрузки runtime остаётся отдельной границей времени.
+  Windows worker собирается без ресурса значка и управления панелью задач.
   Windows private transport живёт только в одном hook/bridge invocation и
   повторно проверяет каждый путь; результат проверки прав не кешируется.
   Зависший private subprocess отменяется, lock очищается, следующий hook
