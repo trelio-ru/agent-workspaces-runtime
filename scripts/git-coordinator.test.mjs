@@ -7,7 +7,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {queue, assertPush, recover, status, readPinnedRelease} from './git-coordinator.mjs';
-import {validateJobs, verifyHosted, waitForCi} from './git-hosted-ci.mjs';
+import {validateJobs, verifyHosted, waitForCi, verifyCapacityJobs} from './git-hosted-ci.mjs';
 import {integrationLaunchResult} from './git-background.mjs';
 
 const source = fileURLToPath(new URL('.', import.meta.url));
@@ -727,6 +727,55 @@ test('recovery refuses live descendants after owner SIGKILL, then permits exact 
   await assert.rejects(recover(one, entry.id), /live owner/);
   process.kill(-running.child.pid, 'SIGKILL'); await running.done; await delay(100);
   await recover(one, entry.id); assert.deepEqual(queue(one), []);
+});
+
+test('capacity proof covers only an unassigned exact job, survives read-only release verification and never hides tests', async () => {
+  const repo = 'fixture/skills', repository = {full_name: repo};
+  const run = {id: 17, run_attempt: 2, status: 'completed', conclusion: 'failure', head_sha: 'a'.repeat(40),
+    actor: {id: 23, type: 'User'}, repository, head_repository: repository};
+  const native = {id: 10, run_id: 17, run_attempt: 2, head_sha: run.head_sha, name: 'Mac', status: 'completed',
+    conclusion: 'cancelled', steps: [], labels: ['macos-latest'], runner_name: '', runner_id: 0, runner_group_id: 0,
+    completed_at: '2026-01-01T09:00:00Z', check_run_url: 'https://api.github.com/repos/fixture/skills/check-runs/10'};
+  const linux = {...native, id: 11, name: 'Linux', run_attempt: 1, runner_id: 5, conclusion: 'success', runner_group_name: 'GitHub Actions'};
+  const note = {path: '.github', annotation_level: 'failure',
+    message: 'The job was not acquired by Runner of type hosted even after multiple attempts'};
+  const receipts = [], notes = [note];
+  const options = {repo, run, names: ['Mac', 'Linux'], pages: [{jobs: [native, linux], total_count: 2}],
+    supports: job => job.name === 'Mac',
+    get: endpoint => {
+      if (endpoint === 'repos/fixture/skills/check-runs/10/annotations?per_page=100') return notes;
+      assert.equal(endpoint, 'repos/fixture/skills/commits/' + run.head_sha + '/statuses?per_page=100&page=1');
+      return receipts;
+    }};
+  const verify = (changes = {}) => verifyCapacityJobs({...options, ...changes});
+  await assert.rejects(verify(), /Missing local CI receipt/);
+  await assert.rejects(verify({execute: () => { throw Error('failed local test'); }}), /failed local test/);
+  await assert.rejects(verify({execute: () => {}}), /Unconfirmed/);
+  const evidence = await verify({execute: (job, proof) => {
+    assert.equal(job, native);
+    receipts.push({...proof, state: 'success', creator: {id: 23}, created_at: '2026-01-01T09:01:00Z'});
+  }});
+  assert.deepEqual([...evidence], [10]);
+  assert.deepEqual(await verify(), evidence);
+  assert.throws(() => validateJobs(run, options.pages, options.names));
+  for (const change of [{steps: [{}]}, {runner_id: 1}, {conclusion: 'failure'}, {runner_name: 'busy'},
+    {labels: ['self-hosted']}, {check_run_url: 'https://example.org'}, {run_attempt: 1}]) {
+    await assert.rejects(verify({pages: [{total_count: 2, jobs: [{...native, ...change}, linux]}]}));
+  }
+  for (const change of [{conclusion: 'failure'}, {conclusion: 'skipped'}, {runner_group_name: 'Other'}]) {
+    await assert.rejects(verify({pages: [{total_count: 2, jobs: [native, {...linux, ...change}]}]}));
+  }
+  await assert.rejects(verify({run: {...run, head_repository: {full_name: 'untrusted/fork'}}}));
+  const valid = receipts[0];
+  for (const patch of [{creator: {id: 42}}, {state: 'failure'}, {context: 'old'}, {created_at: '2025-01-01'},
+    {description: 'manual'}, {target_url: 'https://example.org'}]) {
+    receipts[0] = {...valid, ...patch}; await assert.rejects(verify());
+  }
+  receipts[0] = valid;
+  notes.push({...note, message: 'Cancelled by owner'});
+  await assert.rejects(verify(), /shortage/);
+  notes.splice(0);
+  await assert.rejects(verify(), /shortage/);
 });
 
 test('hosted gate rejects missing/skipped required jobs, stale attempts and self-hosted', () => {

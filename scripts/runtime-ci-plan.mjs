@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { effectiveHostedJobs, hostedJobExecution } from './git-hosted-ci.mjs';
+import { api, effectiveHostedJobs, hostedJobExecution, verifyCapacityJobs } from './git-hosted-ci.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/u;
@@ -39,6 +39,15 @@ const visualLanes = [
   visualLane('ubuntu-latest', visualParts),
   ...visualParts.map(part => visualLane('windows-11-arm', [part], part)),
 ];
+// Only this standalone test lane needs neither a signed/native artifact
+// nor a specific browser/desktop. Keep every producer and consumer hosted.
+export const localGuard = {
+  supports: job => job.name === 'Canonical main Git guard' && job.labels?.[0] === 'ubuntu-latest',
+  run({command}) {
+    command('npm', ['run', 'test:worktree-bootstrap']);
+    command('npm', ['run', 'test:git-guard']);
+  },
+};
 export const BASE_CI_JOBS = Object.freeze(['Runtime CI plan', 'Canonical main Git guard',
   ...hostLanes.map(lane => lane.name),
   'Windows runtime and private ACL', 'Build native Windows private worker',
@@ -102,7 +111,7 @@ export const readRuntimeCiPlan = ({repository = ROOT, baseSha, headSha, full = f
 };
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
-export const selectRuntimeCiRun = (pages, {headSha, repository, event = 'pull_request', runId}) => {
+export const selectRuntimeCiRun = (pages, {headSha, repository, event = 'pull_request', runId, inspectCapacity = false}) => {
   if (!SHA.test(headSha ?? '') || typeof repository !== 'string'
     || (runId !== undefined && !positive(runId))) throw Error('Invalid CI run target');
   if (!Array.isArray(pages) || !pages.length || pages.some(page => !Array.isArray(page.workflow_runs))) throw Error('Incomplete CI runs');
@@ -111,8 +120,12 @@ export const selectRuntimeCiRun = (pages, {headSha, repository, event = 'pull_re
     && run.repository?.full_name === repository && positive(run.id) && positive(run.run_attempt)
     && (runId === undefined || run.id === runId));
   const run = candidates.sort((a, b) => b.id - a.id)[0];
-  if (!run || run.status !== 'completed' || run.conclusion !== 'success') throw Error('Exact successful hosted gate is required');
-  return {runId: run.id, runAttempt: run.run_attempt, headSha, event: run.event};
+  // Only the pinned tag reader can inspect a non-green run; the final
+  // verify step must prove its exact missing job before releasing anything.
+  const inspect = inspectCapacity && runId && event === 'workflow_dispatch'
+    && ['cancelled', 'failure'].includes(run?.conclusion) && run.path === '.github/workflows/runtime-tests.yml';
+  if (!run || run.status !== 'completed' || (!inspect && run.conclusion !== 'success')) throw Error('Exact successful hosted gate is required');
+  return {runId: run.id, runAttempt: run.run_attempt, headSha, event: run.event, ...(inspect ? {shortage: run.conclusion} : {})};
 };
 export const runtimeCiInputs = (selection, jobsPages) => {
   const jobs = effectiveHostedJobs({
@@ -145,7 +158,7 @@ export const runtimeCiInputs = (selection, jobsPages) => {
     workerArtifact: `windows-private-worker-a${workerExecution.attempt}`};
 };
 
-export const verifyRuntimeCiGate = ({receipt, selection, jobsPages, recomputedPlan}) => {
+export const verifyRuntimeCiGate = ({receipt, selection, jobsPages, recomputedPlan, localJobs = new Set()}) => {
   if (!positive(selection?.runId) || !positive(selection?.runAttempt) || selection.headSha !== recomputedPlan.headSha
     || !['pull_request', 'workflow_dispatch'].includes(selection.event) || receipt?.event !== selection.event
     || (selection.event === 'pull_request' && !positive(receipt.pullRequestNumber))
@@ -157,9 +170,10 @@ export const verifyRuntimeCiGate = ({receipt, selection, jobsPages, recomputedPl
   assert.deepEqual(recordedPlan, recomputedPlan, 'CI plan must match complete exact Git diff');
   for (const name of requiredRuntimeCiJobs(receipt.profile)) {
     const job = jobs.find(row => row.name === name);
+    if (job && localJobs.has(job.id) && localGuard.supports(job)) continue;
     if (job?.conclusion !== 'success' || job.status !== 'completed') throw Error(`Incomplete exact CI gate: ${name}`);
   }
-  if (jobs.some(job => !['success', 'skipped'].includes(job.conclusion) || job.status !== 'completed')) throw Error('Unsuccessful CI job');
+  if (jobs.some(job => (!['success', 'skipped'].includes(job.conclusion) && !(localJobs.has(job.id) && localGuard.supports(job))) || job.status !== 'completed')) throw Error('Unsuccessful CI job');
   return {runId: selection.runId, runAttempt: selection.runAttempt, profile: receipt.profile, workerArtifact};
 };
 
@@ -179,7 +193,7 @@ const runRequiredSuite = file => {
   const result = spawnSync(process.execPath, [file], {cwd: ROOT, stdio: 'inherit', shell: false});
   if (result.error || result.status !== 0) throw Error(`Required runtime suite failed: ${file}`);
 };
-const main = () => {
+const main = async () => {
   const [command, ...raw] = process.argv.slice(2), args = options(raw);
   if (command === 'create') {
     const event = process.env.GITHUB_EVENT_NAME;
@@ -199,7 +213,7 @@ const main = () => {
     // The release annotation selects a run, not the authority to publish it.
     // Revalidate the exact source, workflow inventory, result and job proofs.
     const selection = selectRuntimeCiRun(json(args.runs), {headSha: args.head, repository: process.env.GITHUB_REPOSITORY,
-      event: 'workflow_dispatch', runId: Number(args['run-id'])});
+      event: 'workflow_dispatch', runId: Number(args['run-id']), inspectCapacity: true});
     write(args.output, selection);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `run-id=${selection.runId}\nrun-attempt=${selection.runAttempt}\n`);
   } else if (command === 'select-inputs') {
@@ -211,12 +225,23 @@ const main = () => {
     const receipt = json(args.plan), selection = json(args.selection);
     if (selection.headSha !== args.head) throw Error('Wrong tagged source');
     const recomputedPlan = readRuntimeCiPlan({baseSha: receipt.baseSha, headSha: args.head, full: selection.event === 'workflow_dispatch'});
-    console.log(JSON.stringify(verifyRuntimeCiGate({receipt, selection, jobsPages: json(args.jobs), recomputedPlan})));
+    const jobsPages = json(args.jobs), repo = process.env.GITHUB_REPOSITORY;
+    let localJobs;
+    if (selection.shortage) {
+      const get = endpoint => api(ROOT, endpoint);
+      const run = get('repos/' + repo + '/actions/runs/' + selection.runId);
+      if (run.id !== selection.runId || run.head_sha !== args.head || run.run_attempt !== selection.runAttempt
+        || run.conclusion !== selection.shortage || run.event !== 'workflow_dispatch'
+        || run.path !== '.github/workflows/runtime-tests.yml') throw Error('Changed runtime release run');
+      localJobs = await verifyCapacityJobs({repo, run, pages: jobsPages, names: requiredRuntimeCiJobs('full'),
+        supports: localGuard.supports, get});
+    }
+    console.log(JSON.stringify(verifyRuntimeCiGate({receipt, selection, jobsPages, recomputedPlan, localJobs})));
   } else if (command === 'run-suite') {
     if (!Object.hasOwn(RUNTIME_CI_SUITES, args.name)) throw Error('Unknown runtime CI suite');
     runRequiredSuite(RUNTIME_CI_SUITES[args.name]);
   } else throw Error('Unknown runtime CI operation');
 };
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
+  try { await main(); } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

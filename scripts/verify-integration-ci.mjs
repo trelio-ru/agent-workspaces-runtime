@@ -12,7 +12,7 @@ if (!release || release.sha !== sha) throw Error('Release verification requires 
 
 // The queued release branch is published before dispatch. The verifier still
 // reads the exact successful run and recomputes its plan before allowing a tag.
-await verifyHosted(cwd, sha, [{file: 'runtime-tests.yml', jobs: runtime.requiredRuntimeCiJobs('full')}], {
+await verifyHosted(cwd, sha, [{file: 'runtime-tests.yml', jobs: runtime.requiredRuntimeCiJobs('full'), local: runtime.localGuard}], {
   prepare: true,
   event: 'workflow_dispatch',
   pinnedRelease: {...release, record: change => recordReleaseCi(cwd, tag, change)},

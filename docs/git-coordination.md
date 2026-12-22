@@ -154,6 +154,31 @@ runtime/plugin or change any minimum version. Trelio's existing product queue
 keeps its hosted-pause and local-evidence policy for releases and uses the same release-before-CI
 invariant without replacing its mature runner/evidence implementation.
 
+## Runner capacity
+
+Use GitHub first. A completed run can retain successful jobs and replace only
+a named test lane that GitHub cancelled before assigning a runner or executing
+steps. Verify the scheduler failure on the exact check. A queue delay, manual
+cancellation, red test, missing report or transport error grants no exception.
+Adapters supply reviewed commands and matching native platforms. Keep release
+artifact producers, signing and any lane without an equivalent on GitHub.
+
+The integration queue exports tracked files of the exact commit into a fresh
+temporary directory. Only the user who started the same-repository run may
+record a successful local test. The separate GitHub commit status under
+`fippo/local-v1/RUN/ATTEMPT/JOB` contains the platform and a link to the
+original job. No logs or account material are uploaded. The verifier rechecks
+the newest status, issuer, source, cancellation and attempt. A tag reader has
+no execution or write authority. A new attempt needs new local proof.
+Without a matching machine or a confirmed status, retain the commit and use
+the original hosted job retry procedure. Windows VM startup still needs an
+explicit user decision.
+
+For runtime releases only the standalone Ubuntu Git guard has an equivalent
+local command. Native tests tied to the Windows build, plan and artifact
+producers retain their original hosted matrix. Ordinary integration already
+uses the local plan. Consumer repositories own their equivalent commands.
+
 ## Published task branch cleanup
 
 Runtime enables `remoteBranchCleanup` in its repository policy. Before the main

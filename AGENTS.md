@@ -2539,7 +2539,8 @@ after the browser closes. Keep browser operations and assertions single-run.
   исходного запуска. Повтор с теми же tag/source SHA может присоединиться к
   ожидающему тикету. `releaseRole=observer` и exit 3 дают результат интеграции
   без повторной публикации.
-  GitHub-hosted профиль сохраняется: unknown/shared/native/crypto/hook/transport/
+  Если GitHub не выделил машину, применяй [частичный локальный прогон](docs/git-coordination.md#runner-capacity).
+  Пройденные задания не повторяй. Состав профиля сохраняется: unknown/shared/native/crypto/hook/transport/
   CI требуют полной матрицы Windows, ARM64, macOS и browser jobs при релизе.
   Windows ARM64 ставит exact корневые зависимости перед тестами общего runtime.
   При обычном вливании их проверяет локальный план. [Контракт CI](docs/runtime-ci.md).

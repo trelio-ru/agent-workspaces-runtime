@@ -749,6 +749,11 @@ jobs:
       run-id: ${{ steps.source.outputs.run-id }}
       worker-artifact: ${{ steps.inputs.outputs.worker-artifact }}
     name: Verify exact hosted release gate
+    permissions:
+      actions: read
+      contents: read
+      checks: read
+      statuses: read
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -795,4 +800,4 @@ jobs:
         run: |
           node scripts/runtime-ci-plan.mjs verify --plan "$RUNNER_TEMP/source-ci-plan/ci-plan.json" --selection "$RUNNER_TEMP/selection.json" --jobs "$RUNNER_TEMP/jobs.json" --head "$GITHUB_SHA"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PR_RUN_ID" |
-            jq -e --arg sha "$GITHUB_SHA" --argjson attempt "$PR_RUN_ATTEMPT" '.head_sha == $sha and .run_attempt == $attempt and .status == "completed" and .conclusion == "success"'
+            jq -e --arg sha "$GITHUB_SHA" --argjson attempt "$PR_RUN_ATTEMPT" --slurpfile proof "$RUNNER_TEMP/selection.json" '.head_sha == $sha and .run_attempt == $attempt and .status == "completed" and .conclusion == ($proof[0].shortage // "success")'

@@ -106,9 +106,144 @@ export function hostedJobExecution(job, pages) {
   return {attempt: Math.min(...copies.map(row => row.run_attempt)), started, finished};
 }
 
-export function validateJobs(run, pages, names) {
+// A cancelled hosted job is never converted to a hosted success. Only an
+// explicitly supported test can supply separate evidence, after the provider
+// confirms no runner AND no steps. A skipped job, an offline API, a manual
+// cancellation and even a real test failure with the same log text cannot.
+const noRunner = 'The job was not acquired by Runner of type hosted even after multiple attempts';
+export async function confirmRunnerShortage(repo, job, get) {
+  const check = 'repos/' + repo + '/check-runs/' + job.id;
+  if (job.status !== 'completed' || job.conclusion !== 'cancelled'
+    || job.check_run_url !== 'https://api.github.com/' + check
+    || !Array.isArray(job.steps) || job.steps.length || job.runner_id !== 0
+    || job.runner_name || job.runner_group_id !== 0 || job.labels?.length !== 1
+    || !/^(?:macos-(?:latest|15-intel)|ubuntu-(?:latest|24\.04)|windows-latest)$/u.test(job.labels[0])) {
+    throw Error('Expected an unassigned hosted job without executed steps');
+  }
+  // Read the check attached to this job, never logs or an arbitrary URL
+  // supplied by a checkout. The first-party scheduler emits one failure and
+  // may add a platform-specific notice. Reject incomplete or mixed failures.
+  const notes = await get(check + '/annotations?per_page=100');
+  if (!Array.isArray(notes) || notes.length >= 100
+    || !notes.some(n => n.annotation_level === 'failure' && n.path === '.github' && n.message === noRunner)
+    || notes.some(n => n.annotation_level !== 'notice' && (n.annotation_level !== 'failure' || n.message !== noRunner))) {
+    throw Error('GitHub did not confirm a hosted runner shortage');
+  }
+}
+
+// Use an explicit commit status so the tag verifier can independently read
+// the exact result after the worktree has gone. This is a maintainer assertion,
+// never a replacement check-run, and contains no test output, paths or secrets.
+// Each new attempt (including a partial retry) changes the evidence key.
+function receipt(repo, run, job) {
+  return {
+    context: 'fippo/local-v1/' + run.id + '/' + run.run_attempt + '/' + job.id,
+    description: 'Local tests passed (' + job.labels[0] + ') after GitHub runner shortage',
+    target_url: 'https://github.com/' + repo + '/actions/runs/' + run.id + '/job/' + job.id,
+  };
+}
+
+async function readReceipt(get, repo, run, job) {
+  const expected = receipt(repo, run, job);
+  // Status history is newest first. A later revocation cannot be hidden by
+  // an older success, and only the user who initiated this same-repo run
+  // can attest its local execution. A workflow bot or fork is not that user.
+  for (let page = 1; page <= 20; page++) {
+    const rows = await get('repos/' + repo + '/commits/' + run.head_sha + '/statuses?per_page=100&page=' + page);
+    if (!Array.isArray(rows)) throw Error('Missing local CI status inventory');
+    const row = rows.find(s => s.context === expected.context);
+    if (row) {
+      if (row.creator?.id !== run.actor.id || row.state !== 'success' || row.target_url !== expected.target_url
+        || row.description !== expected.description || !(Date.parse(row.created_at) >= Date.parse(job.completed_at))) {
+        throw Error('Invalid local CI receipt: ' + job.name);
+      }
+      return true;
+    }
+    if (rows.length < 100) return false;
+  }
+  throw Error('Incomplete local CI status inventory');
+}
+
+export async function verifyCapacityJobs({repo, run, pages, names, supports, get, execute}) {
+  if (!['failure', 'cancelled'].includes(run.conclusion) || run.status !== 'completed'
+    || run.repository?.full_name !== repo || run.head_repository?.full_name !== repo
+    || !Number.isSafeInteger(run.actor?.id) || run.actor.type !== 'User') {
+    throw Error('Local CI requires an exact completed same-repository run');
+  }
   const jobs = effectiveHostedJobs(run, pages);
+  const missing = jobs.filter(job => !['success', 'skipped'].includes(job.conclusion));
+  if (!missing.length) throw Error('Unexplained failed workflow');
+  const pending = new Set();
+  for (const job of missing) {
+    if (!names.includes(job.name) || job.run_attempt !== run.run_attempt || !supports(job)) {
+      throw Error('No local equivalent for ' + job.name);
+    }
+    await confirmRunnerShortage(repo, job, get);
+    pending.add(job.id);
+  }
+  // Check the entire remaining matrix *before* spending time on local work.
+  // No callback gets to choose a smaller plan or cover an unsuccessful sibling.
+  validateMatrix(jobs, names, pending);
+  for (const job of missing) {
+    if (await readReceipt(get, repo, run, job)) continue;
+    if (!execute) throw Error('Missing local CI receipt: ' + job.name);
+    await execute(job, receipt(repo, run, job));
+    if (!await readReceipt(get, repo, run, job)) throw Error('Unconfirmed local test result: ' + job.name);
+  }
+  return pending;
+}
+
+async function runEquivalent(cwd, repo, run, job, proof, local) {
+  const label = job.labels[0];
+  const compatible = {
+    'macos-latest': 'darwin-arm64', 'macos-15-intel': 'darwin-x64',
+    'ubuntu-latest': 'linux-x64', 'ubuntu-24.04': 'linux-x64', 'windows-latest': 'win32-x64',
+  };
+  if (compatible[label] !== process.platform + '-' + process.arch) throw Error('Local CI requires ' + label);
+  if (label.startsWith('ubuntu-') && !/^ID=ubuntu$/mu.test(fs.readFileSync('/etc/os-release', 'utf8'))) {
+    throw Error('Local CI requires Ubuntu');
+  }
+  const user = api(cwd, 'user');
+  if (user.id !== run.actor.id || read('git', ['rev-parse', 'HEAD'], cwd) !== run.head_sha) {
+    throw Error('Local CI requires the exact initiating maintainer and checked-out source');
+  }
+  // Export only tracked bytes at the verified SHA. Run a fixed repository
+  // adapter, without inheriting GitHub tokens or the developer's SDK sessions.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fippo-local-ci-'));
+  const source = path.join(root, 'source');
+  const home = path.join(root, 'home');
+  fs.mkdirSync(source); fs.mkdirSync(home);
+  const env = {HOME: home, USERPROFILE: home, CI: 'true', TMPDIR: root, TEMP: root, TMP: root};
+  for (const key of ['PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LANG', 'LC_ALL']) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  const command = (file, args, extra = {}) => {
+    const child = spawnSync(file, args, {cwd: source, env: {...env, ...extra}, stdio: ['ignore', 'inherit', 'inherit']});
+    if (child.error || child.status !== 0) throw Error('Local CI failed: ' + job.name + ' / ' + file);
+  };
+  try {
+    console.log('Testing locally after confirmed GitHub capacity denial:', job.name, run.head_sha);
+    const archive = path.join(root, 'source.tar');
+    command('git', ['-C', cwd, 'archive', '--output', archive, run.head_sha]);
+    command('tar', ['-xf', archive]);
+    await local.run({job, source, root, command, cwd});
+  } finally { fs.rmSync(root, {recursive: true, force: true}); }
+  const current = api(cwd, 'repos/' + repo + '/actions/runs/' + run.id);
+  if (current.run_attempt !== run.run_attempt || current.head_sha !== run.head_sha
+    || current.conclusion !== run.conclusion || current.status !== 'completed') throw Error('CI changed during local testing');
+  // One write only. The caller reconciles a lost response via the exact
+  // status history instead of replaying a possibly successful request.
+  const post = spawnSync('gh', ['api', '--method', 'POST', 'repos/' + repo + '/statuses/' + run.head_sha,
+    '--input', '-'], {cwd, input: JSON.stringify({...proof, state: 'success'}), encoding: 'utf8', timeout: 60_000});
+  if (post.status !== 0) console.warn('Checking uncertain local CI status write');
+}
+
+export function validateJobs(run, pages, names) {
+  return validateMatrix(effectiveHostedJobs(run, pages), names, new Set());
+}
+function validateMatrix(jobs, names, local) {
   for (const job of jobs) {
+    if (local.has(job.id)) continue;
     if (job.status !== 'completed' || !['success', 'skipped'].includes(job.conclusion)) throw Error('Unsuccessful exact hosted job');
     if (job.conclusion === 'success' && (!job.labels?.includes('github-hosted')
       && !/^GitHub Actions /u.test(job.runner_group_name ?? ''))) {
@@ -119,7 +254,7 @@ export function validateJobs(run, pages, names) {
   }
   for (const name of names) {
     const matches = jobs.filter(job => job.name === name);
-    if (matches.length !== 1 || matches[0].conclusion !== 'success') throw Error(`Missing required hosted job: ${name}`);
+    if (matches.length !== 1 || (!local.has(matches[0].id) && matches[0].conclusion !== 'success')) throw Error(`Missing required hosted job: ${name}`);
   }
   return jobs;
 }
@@ -210,14 +345,27 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
         pinnedRunId = runId;
       }
       if (run.status !== 'completed') { pending = true; continue; }
-      if (run.conclusion !== 'success') {
+      if (run.conclusion !== 'success' && !requirement.local) {
         throw Error(`Exact hosted gate failed: ${requirement.file} (run ${runId}); rerun the failed jobs on that run`);
       }
       const jobsPages = pages(cwd, `repos/${repo}/actions/runs/${run.id}/jobs?filter=all`, 'jobs');
-      validateJobs(run, jobsPages, requirement.jobs);
-      await validate?.({run, jobsPages, requirement});
+      let localJobs = new Set();
+      if (run.conclusion === 'success') validateJobs(run, jobsPages, requirement.jobs);
+      else {
+        const local = requirement.local;
+        localJobs = await verifyCapacityJobs({repo, run, pages: jobsPages, names: requirement.jobs,
+          supports: local.supports, get: endpoint => api(cwd, endpoint),
+          execute: prepare ? (job, proof) => runEquivalent(cwd, repo, run, job, proof, local) : undefined});
+        // Local tests can outlive a new dispatch of this SHA. Never admit a
+        // superseded PR run just because the old one remains unchanged.
+        if (!pinnedRelease) {
+          const latest = api(cwd, `repos/${repo}/actions/workflows/${requirement.file}/runs?head_sha=${sha}&event=${event}&per_page=1`);
+          if (latest.workflow_runs?.[0]?.id !== run.id) throw Error('Local CI run was superseded');
+        }
+      }
+      await validate?.({run, jobsPages, requirement, localJobs});
       const current = api(cwd, `repos/${repo}/actions/runs/${run.id}`);
-      if (current.run_attempt !== run.run_attempt || current.status !== 'completed' || current.conclusion !== 'success') throw Error('Hosted attempt changed while verifying');
+      if (current.run_attempt !== run.run_attempt || current.status !== 'completed' || current.conclusion !== run.conclusion) throw Error('Hosted attempt changed while verifying');
     }
     return pending ? 'pending' : 'ready';
   }
@@ -235,7 +383,7 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
  * Download only the structural plan, then recompute its full pinned source diff.
  * Temporary receipts never contain credentials or company data.
  */
-export async function verifyRuntimePlan(cwd, {run, jobsPages}, implementation) {
+export async function verifyRuntimePlan(cwd, {run, jobsPages, localJobs}, implementation) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'trelio-ci-plan-'));
   try {
     const selection = {runId: run.id, runAttempt: run.run_attempt, headSha: run.head_sha, event: run.event};
@@ -245,7 +393,7 @@ export async function verifyRuntimePlan(cwd, {run, jobsPages}, implementation) {
     if (result.error || result.status !== 0) throw Error('Missing exact runtime CI plan');
     const receipt = JSON.parse(fs.readFileSync(path.join(directory, 'ci-plan.json'), 'utf8'));
     const recomputedPlan = implementation.readRuntimeCiPlan({repository: cwd, baseSha: receipt.baseSha, headSha: run.head_sha, full: run.event === 'workflow_dispatch'});
-    return implementation.verifyRuntimeCiGate({receipt, recomputedPlan, jobsPages,
+    return implementation.verifyRuntimeCiGate({receipt, recomputedPlan, jobsPages, localJobs,
       selection});
   } finally { fs.rmSync(directory, {recursive: true}); }
 }
