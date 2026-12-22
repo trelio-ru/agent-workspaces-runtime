@@ -63,7 +63,8 @@ CSS, JavaScript, callbacks и resource URL для изображения не п
 - `fields`: `name`, `label`, `type` (`text|password|email|tel|url|number|textarea|select|checkbox|file`),
   optional `help`, `error`, `required`, `minLength`, `maxLength`, `autocomplete`,
   `autofocus`, `disabled`. Select задаёт 1–128 `{label,value}` options; checkbox
-  остаётся native, file допускает optional `accept` и требует explicit multipart
+  остаётся native, только он принимает boolean `checked` для текущей отметки.
+  File допускает optional `accept` и требует explicit multipart
   у формы (проверка файла по-прежнему у владельца transport). Имя уникально; `nonce` зарезервировано. Нет `value`
   и автоматического сохранения draft. Видимая label связана с control; help и
   error – с `aria-describedby`, ошибка – с `aria-invalid` и `role=alert`.
@@ -103,6 +104,14 @@ quiet zone, не растягивает страницу и не зависит 
 draft persistence. Renderer не читает inputs и не включает app dirty-state,
 autosave, repeat submit или browser credential storage. Новый presentation
 callback не создаёт ещё одну точку сохранения.
+
+Форма [выбора компаний профиля](agent-workspace-runtime.md#personal-account-scope)
+использует тот же защищённый loopback. Select `accountScope` переключает список
+checkbox `membership_*` без скриптов и потери отметок. Действует выбранный
+режим, скрытые отметки не отправляются в каталог. Клиент отправляет индексы
+из показанного снимка. UUID и названия членств из POST не принимаются.
+Сохранение использует ревизию открытия. При конфликте перечитайте область
+и откройте форму заново.
 
 Provider сохраняет прежние loopback Host/port/socket/Origin/Fetch Metadata,
 nonce, limits, one-use confirmation, private storage, lease, cancellation и

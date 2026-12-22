@@ -6379,6 +6379,15 @@ select {
   height:20px;
   appearance:auto;
   accent-color:var(--secondary-text);
+  flex:none;
+}
+
+/* The account editor is script-free. Hide its company checkboxes when the
+   owner chooses all companies, retaining their values if they switch back.
+   On older browsers the labelled list remains visible and the POST parser
+   still uses only the chosen mode. */
+form:has(#local-field-accountScope option[value="all"]:checked) .local-section:has([name^="membership_"]) {
+  display:none;
 }
 
 .local-actions {
@@ -6596,11 +6605,17 @@ function renderLocalFormPageDefinition(spec) {
     return `<div class="local-status" data-tone="${notice.tone}" role="${notice.tone === 'error' ? 'alert' : 'status'}"${notice.tone === 'pending' ? ' aria-busy="true"' : ''}><p>${localFormText(notice.text)}</p></div>`;
   };
   const field = value => {
-    localFormKeys(value, ['name', 'label', 'type', 'help', 'error', 'required', 'minLength', 'maxLength', 'autocomplete', 'autofocus', 'disabled', 'options', 'accept']);
+    localFormKeys(value, ['name', 'label', 'type', 'help', 'error', 'required', 'minLength', 'maxLength', 'autocomplete', 'autofocus', 'disabled', 'options', 'accept', 'checked']);
     if (value.name === 'nonce' || !/^[a-z][a-z0-9_-]{0,63}$/i.test(value.name) || ids.has(value.name) || !['text', 'password', 'email', 'tel', 'url', 'number', 'textarea', 'select', 'checkbox', 'file'].includes(value.type)) localFormInvalid();
     ids.add(value.name);
     const id = `local-field-${value.name}`, described = [value.help && `${id}-help`, value.error && `${id}-error`].filter(Boolean).join(' ');
     let attributes = ` id="${id}" name="${value.name}" class="ui-field__control" autocomplete="${localFormText(value.autocomplete ?? 'off', 64)}"`;
+    // Only a boolean checkbox preference can be preselected. Credential
+    // fields still reject values and cannot be populated by the renderer.
+    if (value.checked !== undefined) {
+      if (value.type !== 'checkbox' || typeof value.checked !== 'boolean') localFormInvalid();
+      if (value.checked) attributes += ' checked';
+    }
     for (const key of ['required', 'autofocus', 'disabled']) { if (value[key] !== undefined && typeof value[key] !== 'boolean') localFormInvalid(); if (value[key]) attributes += ` ${key}`; }
     for (const [key, attribute] of [['minLength', 'minlength'], ['maxLength', 'maxlength']]) if (value[key] !== undefined) { if (!Number.isInteger(value[key]) || value[key] < 0 || value[key] > 65536) localFormInvalid(); attributes += ` ${attribute}="${value[key]}"`; }
     if (described) attributes += ` aria-describedby="${described}"`;
@@ -10274,6 +10289,7 @@ export const resolveAgentSkillRuntimeWithDeviceConsent = async ({
   skillId,
   releaseId,
   admission,
+  requestAccountScope = false,
 }, {
   requestFn = request,
   collectConsentFn = collectAgentSkillDeviceConsentThroughLoopback,
@@ -10285,7 +10301,8 @@ export const resolveAgentSkillRuntimeWithDeviceConsent = async ({
     admission ? "/api/agent-skills/runtime/resolve-v2" : "/api/agent-skills/runtime/resolve",
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json",
+        ...(requestAccountScope && { "X-Trelio-Account-Scope": "v1" }) },
       body: JSON.stringify({
         companyId,
         ...(projectId ? { projectId } : {}),
@@ -10419,7 +10436,12 @@ const skillCommand = async (
   const admissionKey = skillAdmissionKey({ origin, token,
     sessionId: runtimeSessionId, kind: "runtime", companyId, projectId,
     skillId, releaseId, hostVersion: HOST_RUNTIME_VERSION });
-  const cachedAdmission = refreshAdmission || secretAccountSelector ? null
+  // Resolve the membership directory only for the host's scope editor.
+  // Neither old cache entries nor a provider can supply its choices. A normal
+  // launch, including one in a future company, only needs the verified owner.
+  const requestAccountScope = positional[1] === 'account' && positional[2] === 'scope'
+    && positional[3] !== '--help' && positional[3] !== '-h';
+  const cachedAdmission = refreshAdmission || secretAccountSelector || requestAccountScope ? null
     : await readRuntimeSkillAdmission(admissionKey, token);
   const admissionCheckedAt = Date.now();
   let rawResolution = cachedAdmission;
@@ -10435,7 +10457,7 @@ const skillCommand = async (
       origin, token, companyId, runtimeSessionId,
     });
     const response = await resolveAgentSkillRuntimeWithDeviceConsent({
-      origin, token, companyId, projectId, skillId, releaseId, admission,
+      origin, token, companyId, projectId, skillId, releaseId, admission, requestAccountScope,
     });
     rawResolution = await response.json();
   }
@@ -10538,7 +10560,7 @@ const skillCommand = async (
   if (setupCommand && cachedAdmission) {
     return skillCommand(origin, options, positional, { multiToolSkillOwner, requireMultiToolBrowserOwner, refreshAdmission: true });
   }
-  if (!cachedAdmission) {
+  if (!cachedAdmission && !requestAccountScope) {
     await saveRuntimeSkillAdmission(admissionKey, token, admissionResolution, admissionCheckedAt);
   }
   const executionContext = {
@@ -10604,6 +10626,7 @@ const skillCommand = async (
   } else if (artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)) {
     const accountResult = await prepareSkillAccount({ origin, artifact: artifactForCache,
       runtimeDirectory, executionContext, runtimeArguments, existingCatalogueOnly: resumeBrowser,
+      personalAccount: admissionResolution.personalAccount,
     });
     if (accountResult.handled) return;
     executionContext.account = accountResult.account;
@@ -10766,8 +10789,58 @@ const supportsSkillVisualGuestProfile = artifact => {
     && marker.bytes.toString('utf8').trim() === '{"schemaVersion":1}';
 };
 
+// The same protected, one-use loopback as other host setup forms. Company
+// names, membership IDs and the form nonce stay off the agent command line.
+// The browser submits only indices into the frozen, server-authorized list.
+export async function editPersonalAccountScope({ origin, companies, snapshot, save }, formOptions = {}) {
+  const { collectCredentialThroughLoopback } = await import('./trelio-remote-mcp.mjs');
+  const options = [
+    { value: 'selected', label: 'Только выбранные' },
+    { value: 'all', label: 'Все, включая будущие' },
+  ];
+  let mode = snapshot.mode;
+  let chosen = new Set(snapshot.companyIds);
+  const fields = companies.map(({ name, slug, companyId }, index) => ({
+    companyId, field: { type: 'checkbox', name: `membership_${index}`, label: `${name} (/${slug}/)` },
+  }));
+  await collectCredentialThroughLoopback(origin, {}, {
+    ...formOptions, allowCancel: true, terminalPersistenceFailure: true,
+    renderForm: ({ nonce, errorMessage }) => {
+      // Keep the renderer's normal per-section limit for long directories.
+      const sections = [{ heading: snapshot.name, fields: [
+        { type: 'select', name: 'accountScope', label: 'В каких компаниях использовать профиль',
+          options: options[0].value === mode ? options : [...options].reverse(),
+          help: 'Настройка действует на этом устройстве в компаниях, где вам доступен навык.' },
+      ], ...(errorMessage && { notice: { tone: 'error', text: 'Выберите хотя бы одну компанию.' } }) }];
+      for (let start = 0; start < fields.length; start += 64) {
+        sections.push({ ...(start === 0 && { heading: 'Выбранные компании' }),
+          fields: fields.slice(start, start + 64).map(({ field, companyId }) => ({ ...field, checked: chosen.has(companyId) })) });
+      }
+      return renderLocalFormPage({ title: 'Компании профиля', sections,
+        form: { action: '/credential', nonce, actions: [
+          { label: 'Сохранить', name: 'decision', value: 'save' },
+          { label: 'Отмена', name: 'decision', value: 'cancel', variant: 'secondary', formNoValidate: true },
+        ] } });
+    },
+    parseSubmission: form => {
+      const submitted = form.get('accountScope');
+      if (form.get('decision') !== 'save' || form.getAll('accountScope').length !== 1
+        || !options.some(entry => entry.value === submitted)) throw new Error('ACCOUNT_SCOPE_INVALID');
+      mode = submitted;
+      chosen = new Set(fields.filter(({ field }) => form.has(field.name)).map(row => row.companyId));
+      if (mode === 'selected' && !chosen.size) throw new Error('ACCOUNT_SCOPE_INVALID');
+      return { mode, companyIds: mode === 'selected' ? [...chosen] : [], expectedRevision: snapshot.revision };
+    },
+    doctorCredential: async () => {},
+    persistCredential: async (_origin, _resolved, choice) => save(choice),
+    successTitle: 'Настройки профиля сохранены',
+    successMessage: 'Выбор применится при следующем обращении к навыку. Эту вкладку можно закрыть.',
+  });
+}
+
 export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, executionContext,
   runtimeArguments, catalogueDirectory, existingInventoryOnly = false, existingCatalogueOnly = false,
+  personalAccount, openScopeForm = editPersonalAccountScope,
   discover = discoverSkillAccounts, eraseVisualAccount = removeHostVisualAccount,
   output = value => process.stdout.write(`${JSON.stringify(value)}\n`) }) => {
   // Admission/signature checks belong to skillCommand above. This local syntax
@@ -10793,7 +10866,8 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
     if (!allowUnboundGuest) throw new SkillAccountSelectionError('ACCOUNT_GUEST_UNAVAILABLE');
     return { handled: false, account: null, runtimeArguments: parsed.providerArguments, visualGuestProfile: true };
   }
-  const scope = accountScope({ origin, skillId: artifact.skillId, companyId: executionContext.companyId,
+  const userId = profile ? undefined : personalAccount?.userId;
+  const scope = accountScope({ origin, skillId: artifact.skillId, companyId: executionContext.companyId, userId,
     memberId: executionContext.localIdentity?.memberId,
     connectionId: executionContext.localIdentity?.connectionId ?? null });
   const storage = catalogueDirectory === undefined ? PERSONAL_SKILL_STORAGE : { directory: catalogueDirectory };
@@ -10802,13 +10876,39 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
     ensureDirectory: ensurePrivateDirectory, read: readPrivateJsonFile, write: writePrivateJsonFile,
     checkDirectory: directory => assertPrivatePathKind(directory, "directory"),
   } });
+  if (command?.operation === 'scope') {
+    // Scope management is device-only. In particular it never needs to probe
+    // a mailbox, launch a provider or trigger an import just to read a choice.
+    if (!scope.owner || !Array.isArray(personalAccount.companies)) {
+      throw new SkillAccountCommandError('ACCOUNT_SCOPE_UNAVAILABLE', 'scope');
+    }
+    const companies = personalAccount.companies.map(({ companyId, memberId, name, slug }) => ({
+      companyId, name, slug, key: accountScope({ origin, skillId: artifact.skillId, companyId, memberId }).company,
+    }));
+    if (!companies.some(row => row.key === scope.company)) throw new SkillAccountCommandError('ACCOUNT_SCOPE_UNAVAILABLE', 'scope');
+    const target = { id: command.id, companies };
+    let result;
+    // Return the exact revision committed under the writer lock. The form
+    // may still be closing while another chat changes this same preference.
+    const save = async input => { result = await catalogue.setScope({ ...input, ...target }); };
+    if (command.edit) {
+      const snapshot = await catalogue.readScope(target);
+      await openScopeForm({ origin, companies, snapshot, save });
+    } else if (command.mode) await save(command);
+    else result = await catalogue.readScope(target);
+    const { id, revision, mode, companyIds } = result;
+    output({ ok: true, id, revision, mode, ...(mode === 'selected' && { companyIds }) });
+    return { handled: true };
+  }
   if (!visualRemoval && !existingCatalogueOnly)
     await catalogue.importOnce(() => discover({ artifact, runtimeDirectory, executionContext }));
   if (command?.operation === 'list') {
     // Managed identities retain their bound-only view and native setup route.
     // The ordinary device inventory describes choices, never authority to bind.
     const listed = await catalogue.list({ includeSelection: true, allowUnboundGuest });
-    output({ ok: true, ...listed });
+    output({ ok: true, ...listed, ...(scope.owner && {
+      scopeHelp: 'Only on user request: account scope --id UUID to read, add --edit for the local picker, or see account help scope to set all (including future companies) or selected companies.',
+    }) });
     return { handled: true };
   }
   if (command) {

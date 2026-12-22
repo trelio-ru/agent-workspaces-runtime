@@ -10601,6 +10601,8 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   const resolution = buildConnectionFreeRuntimeResolutionPayload();
   const { companyId, skillId } = resolution.localIdentity;
   const sourceCompanyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  let supportsProfileScope = false;
+  const scopeResolves = [];
   const packageBytes = await buildAgentSkillPackage({
     skillId, runtimeVersion: resolution.artifact.runtimeVersion, sourceDirectory: source,
     entrypointPath: "main.mjs", interpreter: "node", capabilities: ["local-session", "local-accounts-v1"],
@@ -10617,12 +10619,13 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     if (respondToPlainTestBridgeRouting(request, response)) return;
     response.setHeader("content-type", "application/json");
     if (request.url === "/api/agent-workspaces/bridge-compatibility") {
-      response.end(JSON.stringify(buildTestBridgeCompatibility(request)));
+      response.end(JSON.stringify({ ...buildTestBridgeCompatibility(request), ...(supportsProfileScope && { skillRuntimeResolveVersion: 2 }) }));
       return;
     } else if (request.url === resolution.packageUrl) {
       response.end(packageBytes);
       return;
-    } else if (!["/api/agent-workspaces/runtime-policy/admissions", "/api/agent-skills/runtime/resolve"].includes(request.url)) {
+    } else if (!["/api/agent-workspaces/runtime-policy/admissions", "/api/agent-skills/runtime/resolve",
+      "/api/agent-skills/runtime/resolve-v2"].includes(request.url)) {
       response.writeHead(404).end();
       return;
     }
@@ -10636,7 +10639,12 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
         evaluation: { enforced: false, satisfied: true },
       }));
     } else {
-      response.end(JSON.stringify({ ...resolution, localIdentity: { ...resolution.localIdentity, companyId: target } }));
+      const directory = request.headers["x-trelio-account-scope"] === "v1";
+      if (supportsProfileScope) scopeResolves.push([request.url, directory]);
+      response.end(JSON.stringify({ ...resolution, localIdentity: { ...resolution.localIdentity, companyId: target },
+        ...(supportsProfileScope && { personalAccount: { userId: "11111111-1111-4111-8111-111111111111",
+          ...(directory && { companies: [companyId, sourceCompanyId].map(companyId =>
+            ({ companyId, memberId: resolution.localIdentity.memberId, name: "Test", slug: "test" })) }) } }) }));
     }
   });
   await new Promise((resolve, reject) => {
@@ -10709,6 +10717,23 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     assert.equal(frame.details.exitCode, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT);
     return true;
   });
+  // Reuse the same legacy file through a real signed CLI invocation.
+  // Normal reads see only the mode, never another company's identifier.
+  supportsProfileScope = true;
+  const read = async (...args) => JSON.parse((await runSkill(companyId, "account", "scope", "--id", saved.id, ...args)).stdout);
+  const prior = await read();
+  assert.equal(prior.mode, "selected");
+  assert.deepEqual(prior.companyIds, [companyId, sourceCompanyId]);
+  const narrowed = await read("--mode", "selected", "--companies", sourceCompanyId, "--expected-revision", String(prior.revision));
+  const limited = JSON.parse((await runSkill(companyId, "account", "list")).stdout);
+  assert.equal(limited.accounts[0].bound, false);
+  assert.equal(JSON.stringify(limited).includes(sourceCompanyId), false);
+  assert.equal((await read("--mode", "all", "--expected-revision", String(narrowed.revision))).mode, "all");
+  const global = JSON.parse((await runSkill(companyId, "account", "list")).stdout);
+  assert.equal(global.accountSelection.accountId, saved.id);
+  assert.equal(global.accounts[0].scope, "all");
+  assert.deepEqual(scopeResolves.map(([url, requested]) => url.endsWith("/resolve-v2") && requested),
+    [true, true, false, true, false]);
 });
 
 test("the admitted skill bridge handles resume-browser without invoking a provider or importing accounts", async t => {

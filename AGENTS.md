@@ -1703,7 +1703,9 @@ publication tooling также остаются вне этого публичн
 
 - Для личных аккаунтов, их миграции и гонок блокировок читай
   [общий контракт](docs/agent-workspace-runtime.md#личные-аккаунты-навыков);
-  provider credential code остаётся вне host. `account remove` очищает стандартный
+  [выбор компаний](docs/agent-workspace-runtime.md#personal-account-scope)
+  берёт владельца из допуска и применяет одну ревизию для формы и агента.
+  Код авторизации провайдера остаётся вне host. `account remove` очищает стандартный
   protected browser в host по его account scope, без provider code. Reuse общего
   vault, lock и tombstone обязателен. Для собственных хранилищ действует прежний
   signed erasure marker и provider receipt. CAS и explicit all-companies общие.

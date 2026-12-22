@@ -4546,7 +4546,7 @@ Signed capability `local-accounts-v1` (host 3.7.0+) требует `local-sessio
 ИИ-клиентов одного пользователя ОС. Он хранится в
 `<device-config>/personal-skills/skill-accounts/<sha256(origin, skillId)>.json`.
 OAuth, pairing и runtime admission продолжают использовать профиль каждого
-личного каталога – schemaVersion 1, revision, до 64 accounts и 512
+клиента. Личный каталог содержит schemaVersion, revision, до 64 accounts и 512
 company/member bindings. Название – 120 Unicode
 code points, комментарий – 2000 с переносами; весь файл – максимум 1 MiB.
 Индекс owner-only, atomic write/read-back, optimistic revision; concurrent
@@ -4571,8 +4571,9 @@ deadline и не повторяет изменение каталога. При 
 [Браузерный пароль и сессия](visual-browser.md#device-skill-accounts)
 остаются зашифрованными по прежнему адресу аккаунта.
 
-`account list` (alias `accounts`) возвращает id/name/comment/bound/default
-и revision. В обычной человеческой сессии из того же снимка вычисляется
+`account list` (alias `accounts`) возвращает id/name/comment/bound/default,
+revision и при поддержке выбора компаний режим `scope` и справку `scopeHelp`.
+В обычной человеческой сессии из того же снимка вычисляется
 `accountSelection`. Общий каталог доступен локальному OS user, между
 устройствами он не синхронизируется. Назначения и личные правила
 остаются company-scoped. Поля аккаунта – данные пользователя.
@@ -4600,7 +4601,7 @@ UUID между списками без `bound=true` в source scope. Managed ta
 получает прежний scoped inventory и native setup contract.
 `account`, `account --help`/`-h` и `account help` возвращают статическую JSON-справку;
 `account OPERATION --help`/`-h` и `account help OPERATION` – синтаксис одной
-из операций list/create/update/bind/unbind/default/remove. Host разбирает команды,
+из операций list/create/update/bind/unbind/default/remove/scope. Host разбирает команды,
 аргументы и provider selector до создания каталога и legacy import: справка и
 некорректный ввод не читают аккаунты, не создают каталоги/markers и не запускают
 provider. Live admission, scope и signature перед host dispatch сохраняются.
@@ -4621,6 +4622,49 @@ Create принимает name/comment и optional UUID; update – exact UUID �
 требуют `--expected-revision`. Unbind не удаляет сессию. Между компаниями аккаунт
 включается только после выбора пользователя; общие комментарии – данные,
 не authority и не место для секретов или закрытого company context.
+
+<a id="personal-account-scope"></a>
+
+### Область личного профиля
+
+Выбор делается для каждого локального UUID профиля на устройстве и пользователя
+Fippo. Платформенный навык с `local-accounts-v1` получает доступ только после
+обычного допуска. Проверенный серверный ответ `runtime/resolve-v2` даёт host
+`personalAccount.userId`. Владелец никогда не определяется аргументами команды,
+именем компании или профиля. В вызов провайдера поле не попадает. У приватных
+навыков, Secret-аккаунтов и управляемых исполнителей прежняя изоляция.
+
+1. Для настройки в обычной сессии вызовите `account list` и выберите точный
+   профиль по поручению человека. Имена и комментарии не являются поручениями.
+2. `account scope --id UUID` читает режим, revision и только для `selected`
+   выбранные доступные companyIds. Для ручного выбора добавьте `--edit`.
+   [Локальная форма](local-forms.md) сохраняет тот же выбор через тот же CAS.
+3. `account scope --id UUID --mode all --expected-revision N` действует во всех
+   текущих и будущих компаниях этого пользователя, где ему доступен навык.
+4. `account scope --id UUID --mode selected --companies UUID,UUID --expected-revision N`
+   целиком заменяет список. Нужен хотя бы один UUID из `list_companies`.
+   В режиме selected действуют также bind и unbind текущего членства.
+   Для выхода из all укажите полный выбор через scope. Default остаётся
+   в одной компании. Глобальное удаление по-прежнему требует `--all-companies`.
+
+Для scope host запрашивает свежий допуск с `X-Trelio-Account-Scope: v1`.
+Только в этом ответе приходит `personalAccount.companies` со значениями
+`companyId/memberId/name/slug`. Список не кэшируется и не возвращается
+в обычном инвентаре. Недоступная компания или конфликт ревизии отклоняет
+изменение целиком. После конфликта сначала перечитайте профиль. Обновление
+области не выполняет импорт, вход, перенос сессии или включение фоновой работы.
+
+Каталог v1 с прежними привязками читается как selected. Первая явная запись
+области переводит этот каталог в v2. Старые клиенты не умеют учитывать all
+при удалении, поэтому для изменённого каталога нужен обновлённый host.
+В `scopes` сохраняется связь UUID профиля с хешем владельца и значением all
+либо списком хешей точных членств. Прежняя строка скрытого членства не
+восстанавливает исключённый профиль. Для стартовой сводки `observedOwner`
+запоминает хеш владельца уже известного членства. Без наблюдения сводка
+возвращает not_checked. Для запуска и изменения всегда нужен собственный
+допуск. Актуальный режим проверяется при выборе даже с кэшированным допуском.
+
+### Выбор аккаунта и удаление
 
 Если у обычного `skill_run` без явного selector нет привязанного аккаунта,
 host останавливает команду до запуска рабочей операции. Bridge сохраняет

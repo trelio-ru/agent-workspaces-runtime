@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { LOCAL_FORM_API, LOCAL_FORM_CSP, renderLocalFormPage, renderLocalFormMessage, renderCompanyEncryptionKeyPage, buildAgentSkillRuntimeEnvironment } from '../host-runtime/scripts/trelio-workspace.mjs';
+import { LOCAL_FORM_API, LOCAL_FORM_CSP, renderLocalFormPage, renderLocalFormMessage, renderCompanyEncryptionKeyPage, buildAgentSkillRuntimeEnvironment, editPersonalAccountScope } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { renderCredentialPage } from '../host-runtime/scripts/trelio-remote-mcp.mjs';
 import { loadVisualDependencies, ensureVisualChromium } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 
@@ -36,6 +36,7 @@ test('private form definitions cannot inject HTML/CSS, secret prefill, external 
   for (const mutate of [
     input => { input.html = '<form>'; }, input => { input.style = 'body{}'; },
     input => { input.sections[0].fields[1].value = 'SYNTHETIC_PRIVATE_PASSWORD'; },
+    input => { input.sections[0].fields[1].checked = true; },
     input => { input.form.action = '//external.example.test/credential'; },
     input => { input.sections[1].qr = { url: 'https://example.test/secret-qr' }; },
     input => { input.sections[1].qr.matrix[0][0] = '<svg>'; },
@@ -87,6 +88,47 @@ test('signed skills receive only the current host form module and executable, ne
   assert.equal(env.TRELIO_LOCAL_FORM_MODULE_URL, moduleUrl.href); assert.equal(env.TRELIO_LOCAL_FORM_NODE_EXECUTABLE, process.execPath);
   assert.equal(env.TRELIO_BROWSER_MAIL_MODULE_URL, new URL('../host-runtime/scripts/trelio-browser-session.mjs', import.meta.url).href);
   for (const name of ['TRELIO_LOCAL_FORM_MODULE_URL', 'TRELIO_LOCAL_FORM_NODE_EXECUTABLE', 'TRELIO_BROWSER_MAIL_MODULE_URL']) assert.throws(() => buildAgentSkillRuntimeEnvironment({ ...base, grantedEnvironment: { [name]: 'SYNTHETIC_OVERRIDE' } }));
+});
+
+test('profile scope form switches mode, preserves choices and saves on desktop and mobile', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120000,
+}, async t => {
+  const deps = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+  const browser = await deps.chromium.launch({ executablePath: await ensureVisualChromium(deps), headless: true, chromiumSandbox: true });
+  t.after(() => browser.close());
+  for (const width of [1440, 390, 320]) {
+    const page = await browser.newPage({ viewport: { width, height: 850 } });
+    const companies = ['Восток', 'Запад'].map((name, index) => ({ name, slug: 'test-' + index, companyId: String(index) }));
+    const saved = [];
+    const controller = new AbortController();
+    const completion = editPersonalAccountScope({
+      origin: 'https://example.test', companies, snapshot: { name: 'Личная почта', mode: 'selected', revision: 5, companyIds: ['0'] },
+      save: async choice => saved.push(choice),
+    }, { openBrowserFn: url => page.goto(url), signal: controller.signal });
+    completion.catch(() => {});
+    try {
+      const mode = page.getByRole('combobox', { name: 'В каких компаниях использовать профиль' });
+      await mode.waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      const east = page.getByRole('checkbox', { name: /Восток/ });
+      assert.equal(await east.isChecked(), true);
+      await mode.selectOption('all');
+      assert.equal(await east.isVisible(), false);
+      await mode.selectOption('selected');
+      assert.equal(await east.isChecked(), true);
+      await east.uncheck();
+      await page.getByRole('button', { name: 'Сохранить' }).click();
+      await page.getByRole('alert').waitFor();
+      assert.equal(await east.isChecked(), false);
+      await page.getByRole('checkbox', { name: /Запад/ }).check();
+      await page.getByRole('button', { name: 'Сохранить' }).click();
+      await completion;
+      assert.deepEqual(saved, [{ mode: 'selected', companyIds: ['1'], expectedRevision: 5 }]);
+    } finally {
+      controller.abort();
+      await page.close();
+    }
+  }
 });
 
 test('native local form stays keyboard accessible at 1440, 390 and 320px; POST preserves decision and clears secret on error', { skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120000 }, async () => {

@@ -63,6 +63,7 @@ const ACCOUNT_COMMANDS = {
   create: 'account create --name NAME [--id UUID] [--comment TEXT] --expected-revision N',
   update: 'account update --id UUID [--name NAME] [--comment TEXT] --expected-revision N',
   bind: 'account bind --id UUID --expected-revision N',
+  scope: 'account scope --id UUID [--edit | --mode all --expected-revision N | --mode selected --companies UUID[,UUID...] --expected-revision N]',
   unbind: 'account unbind --id UUID --expected-revision N',
   remove: 'account remove --id UUID --expected-revision N --confirm [--all-companies]',
   default: 'account default --id UUID --expected-revision N',
@@ -74,7 +75,8 @@ const accountCommandHelp = operation => ({
   help: 'account help [OPERATION] | account [OPERATION] --help',
   notes: [
     'Перед изменением выполните account list (alias accounts) и возьмите revision для --expected-revision.',
-    'update требует хотя бы один из --name/--comment; unbind сохраняет сессию, default действует в текущей компании.',
+    'update требует --name или --comment. unbind сохраняет сессию, default действует в текущей компании.',
+    'scope без флагов читает выбор, --edit открывает форму. Меняйте область только по поручению владельца. all включает будущие компании. selected заменяет весь список UUID из list_companies.',
   ],
 });
 
@@ -121,10 +123,11 @@ export function parseAccountCommand(args) {
     return { operation };
   }
   const options = {};
-  const allowed = ['--id', '--expected-revision', ...(['create', 'update'].includes(operation) ? ['--name', '--comment'] : [])];
+  const allowed = ['--id', '--expected-revision', ...(['create', 'update'].includes(operation) ? ['--name', '--comment'] : []),
+    ...(operation === 'scope' ? ['--mode', '--companies'] : [])];
   for (let index = 2; index < args.length; index += 2) {
     const key = args[index], value = args[index + 1];
-    if (operation === 'remove' && ['--confirm', '--all-companies'].includes(key)) {
+    if (operation === 'remove' && ['--confirm', '--all-companies'].includes(key) || operation === 'scope' && key === '--edit') {
       check(!Object.hasOwn(options, key), 'ACCOUNT_ARGUMENTS_INVALID', operation);
       options[key] = true; index--; continue;
     }
@@ -133,6 +136,21 @@ export function parseAccountCommand(args) {
     options[key] = value;
   }
   const revision = options['--expected-revision'];
+  if (operation === 'scope') {
+    const id = options['--id'], mode = options['--mode'];
+    check(UUID.test(id ?? ''), 'ACCOUNT_ARGUMENTS_INVALID', operation);
+    // A human editor captures the revision when it renders the choices. Only
+    // a direct agent write must supply a revision with its complete selection.
+    if (mode === undefined) {
+      check(revision === undefined && options['--companies'] === undefined, 'ACCOUNT_ARGUMENTS_INVALID', operation);
+      return { operation, id, edit: options['--edit'] === true };
+    }
+    const companyIds = options['--companies']?.split(',');
+    check(!options['--edit'] && (mode === 'all' && !companyIds
+      || mode === 'selected' && companyIds?.every(value => UUID.test(value))), 'ACCOUNT_ARGUMENTS_INVALID', operation);
+    check(/^\d+$/u.test(revision || '') && Number.isSafeInteger(Number(revision)), 'ACCOUNT_REVISION_REQUIRED', operation);
+    return { operation, id, mode, companyIds, expectedRevision: Number(revision) };
+  }
   check(/^\d+$/u.test(revision || '') && Number.isSafeInteger(Number(revision)), 'ACCOUNT_REVISION_REQUIRED', operation);
   const id = options['--id'];
   check(operation === 'create' && id === undefined || UUID.test(id || ''), 'ACCOUNT_ARGUMENTS_INVALID', operation);
@@ -181,13 +199,16 @@ export function accountText(value, maximum, { empty = false } = {}) {
   return result;
 }
 
-export function accountScope({ origin, skillId, companyId, memberId, connectionId = null }) {
+export function accountScope({ origin, skillId, companyId, memberId, connectionId = null, userId = null }) {
   let parsedOrigin;
   try { parsedOrigin = new URL(origin).origin; } catch { /* Invalid input remains a typed scope refusal. */ }
   requireThat(typeof origin === 'string' && parsedOrigin === origin &&
     /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(skillId) && UUID.test(companyId) && UUID.test(memberId) &&
-    (connectionId === null || UUID.test(connectionId)), 'ACCOUNT_SCOPE_INVALID');
+    (connectionId === null || UUID.test(connectionId)) && (userId === null || UUID.test(userId)), 'ACCOUNT_SCOPE_INVALID');
   return { catalogue: hash([origin, skillId]), company: hash([origin, companyId, memberId]),
+    // This value comes only from authenticated human runtime admission, never
+    // from command arguments, company names, or provider-supplied metadata.
+    ...(userId && { owner: hash([origin, userId]) }),
     importScope: hash([origin, companyId, memberId, connectionId]), skillId };
 }
 
@@ -196,7 +217,7 @@ const validRef = ref => ref === null || typeof ref === 'string' && ref.length > 
   Buffer.byteLength(ref, 'utf8') <= 4096 && !/[\u0000-\u001f\u007f]/u.test(ref);
 
 function validateState(value) {
-  requireThat(object(value) && value.schemaVersion === 1 && Number.isSafeInteger(value.revision) &&
+  requireThat(object(value) && [1, 2].includes(value.schemaVersion) && Number.isSafeInteger(value.revision) &&
     value.revision >= 0 && Array.isArray(value.accounts) && value.accounts.length <= ACCOUNT_LIMIT &&
     object(value.bindings) && object(value.imports) &&
     Object.keys(value.bindings).length <= 512 && Object.keys(value.imports).length <= 2048,
@@ -209,6 +230,19 @@ function validateState(value) {
       accountText(account.comment, 2000, { empty: true }) === account.comment, 'ACCOUNT_CATALOGUE_INVALID');
     ids.add(account.id);
   }
+  // Only an explicit scope change upgrades the catalogue. An older writer
+  // cannot safely erase an account used by future companies or replace its
+  // selection with a stale list of bindings, so it must reject that version.
+  if (value.schemaVersion === 2) {
+    requireThat(object(value.scopes), 'ACCOUNT_CATALOGUE_INVALID');
+    for (const [id, owners] of Object.entries(value.scopes)) {
+      requireThat(ids.has(id) && object(owners), 'ACCOUNT_CATALOGUE_INVALID');
+      for (const [owner, choice] of Object.entries(owners)) {
+        requireThat(HASH.test(owner) && (choice === 'all' || Array.isArray(choice)
+          && choice.every(key => HASH.test(key)) && new Set(choice).size === choice.length), 'ACCOUNT_CATALOGUE_INVALID');
+      }
+    }
+  } else requireThat(value.scopes === undefined, 'ACCOUNT_CATALOGUE_INVALID');
   if (value.migratedClientProfiles !== undefined) {
     requireThat(Array.isArray(value.migratedClientProfiles)
       && new Set(value.migratedClientProfiles).size === value.migratedClientProfiles.length
@@ -244,6 +278,7 @@ function validateState(value) {
   }
   for (const [scope, binding] of Object.entries(value.bindings)) {
     requireThat(HASH.test(scope) && object(binding) && Array.isArray(binding.accountIds) &&
+      (binding.observedOwner === undefined || HASH.test(binding.observedOwner)) &&
       new Set(binding.accountIds).size === binding.accountIds.length &&
       binding.accountIds.every(id => ids.has(id)) && (binding.defaultAccountId === null ||
       binding.accountIds.includes(binding.defaultAccountId)), 'ACCOUNT_CATALOGUE_INVALID');
@@ -261,6 +296,10 @@ function validateState(value) {
  * A marker is written with the data, so a later unbind/remove cannot be undone
  * by an older client's retained copy. Old runtimes never see the shared file. */
 function mergeClientCatalogue(state, source, profile) {
+  if (source.scopes) {
+    state.schemaVersion = 2;
+    state.scopes = { ...state.scopes, ...source.scopes };
+  }
   const ids = new Set(state.accounts.map(account => account.id));
   for (const account of source.accounts) {
     requireThat(!ids.has(account.id), 'ACCOUNT_ID_CONFLICT');
@@ -418,7 +457,38 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       }
     }
   }
-  const binding = state => state.bindings[scope.company] || { accountIds: [], defaultAccountId: null };
+  // Bindings keep legacy choices and company-specific defaults. A saved
+  // per-user choice supersedes legacy rows, including memberships hidden at
+  // edit time that may become active again. Never persist an expansion of
+  // "all" during a read, import or unrelated edit in a new company.
+  const storedBinding = state => state.bindings[scope.company] ?? { accountIds: [], defaultAccountId: null };
+  const choiceFor = (state, id, owner = scope.owner) => state.scopes?.[id]?.[owner];
+  const includesAccount = (state, id, key, owner = scope.owner) => {
+    // An older server cannot attest the owner. In particular, a historic
+    // default cannot bypass a later narrowing of that profile's scope.
+    if (!owner && state.scopes?.[id]) return false;
+    const choice = choiceFor(state, id, owner);
+    return choice === 'all' || (choice ? choice.includes(key) : Boolean(state.bindings[key]?.accountIds.includes(id)));
+  };
+  const binding = (state, owner = scope.owner) => {
+    const saved = storedBinding(state);
+    if (!state.scopes) return saved;
+    const accountIds = state.accounts.filter(({ id }) => includesAccount(state, id, scope.company, owner)).map(({ id }) => id);
+    return { accountIds, defaultAccountId: accountIds.includes(saved.defaultAccountId) ? saved.defaultAccountId : null };
+  };
+  const dropBinding = (row, id) => {
+    row.accountIds = row.accountIds.filter(value => value !== id);
+    if (row.defaultAccountId === id) row.defaultAccountId = null;
+  };
+  // Only the host can supply this directory, from the authenticated resolution
+  // of the same skill. The caller selects company UUIDs, never membership keys.
+  const scopeSnapshot = (state, id, companies) => {
+    requireThat(scope.owner && !boundMutationsOnly, 'ACCOUNT_SCOPE_UNAVAILABLE');
+    const account = find(state, id);
+    const all = choiceFor(state, id) === 'all';
+    return { id, name: account.name, revision: state.revision, mode: all ? 'all' : 'selected',
+      companyIds: all ? [] : companies.filter(row => includesAccount(state, id, row.key)).map(row => row.companyId) };
+  };
   const find = (state, id) => {
     const item = state.accounts.find(a => a.id === id);
     requireThat(item, 'ACCOUNT_NOT_FOUND'); return item;
@@ -467,7 +537,13 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       const state = await importClientCatalogues(existing ?? emptyState());
       if (!existing && !state.migratedClientProfiles?.length)
         return { state: 'not_checked', reason: 'catalogue_not_observed' };
-      const current = binding(state);
+      // A startup hint has company/member coordinates but no user ID. Use
+      // the last authenticated observation only for this read-only summary.
+      // select() and every mutation still require their own admitted owner.
+      const observedOwner = scope.owner ?? storedBinding(state).observedOwner;
+      if (!observedOwner && Object.keys(state.scopes ?? {}).length)
+        return { state: 'not_checked', reason: 'scope_not_observed' };
+      const current = binding(state, observedOwner);
       const count = current.accountIds.length;
       if (!count) {
         const observed = Object.hasOwn(state.bindings, scope.company)
@@ -485,12 +561,42 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       // describes local selection only and never inspects credentials or login.
       const accounts = state.accounts.map(({ id, name, comment }) => ({
         id, name, comment, bound: current.accountIds.includes(id), default: current.defaultAccountId === id,
+        ...(scope.owner && { scope: choiceFor(state, id) === 'all' ? 'all' : 'selected' }),
       }));
       return {
         revision: state.revision,
         ...(includeSelection ? { accountSelection: describeAccountSelection(current, accounts.length, allowUnboundGuest) } : {}),
         accounts,
       };
+    },
+    async readScope({ id, companies }) {
+      return scopeSnapshot(await read(), id, companies);
+    },
+    async setScope({ id, companies, mode, companyIds, expectedRevision }) {
+      requireThat(scope.owner && !boundMutationsOnly, 'ACCOUNT_SCOPE_UNAVAILABLE');
+      const selected = new Set(companyIds);
+      const keys = companies.filter(row => selected.has(row.companyId)).map(row => row.key).sort();
+      requireThat(mode === 'all' && !selected.size || mode === 'selected' && selected.size && keys.length === selected.size,
+        'ACCOUNT_SCOPE_INVALID');
+      const committed = await transaction(state => {
+        requireThat(expectedRevision === state.revision, 'ACCOUNT_CATALOGUE_CONFLICT');
+        find(state, id);
+        state.schemaVersion = 2;
+        state.scopes ??= {};
+        (state.scopes[id] ??= {})[scope.owner] = mode === 'all' ? 'all' : keys;
+        // Retain defaults for included memberships only. A later switch back
+        // to all must not restore an excluded company's old default silently.
+        for (const { key } of companies) {
+          const row = state.bindings[key];
+          if (!row) continue;
+          row.observedOwner = scope.owner;
+          if (mode === 'selected' && !keys.includes(key)) dropBinding(row, id);
+        }
+        // transaction() advances this isolated snapshot's revision only when
+        // something changed, and verifies it on disk before releasing it.
+        return state;
+      });
+      return scopeSnapshot(committed, id, companies);
     },
     async remove({ id, expectedRevision, confirmed, allCompanies = false, cleanup }) {
       requireThat(confirmed === true && typeof cleanup === 'function', 'ACCOUNT_REMOVAL_CONFIRMATION_REQUIRED');
@@ -509,15 +615,19 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
         const bindings = bindingEntries.map(([, binding]) => binding);
         // A local account can serve several companies. Never silently turn a
         // request made in one company into loss of every company's login.
-        requireThat(!bindingEntries.some(([company]) => company !== scope.company) || allCompanies === true, 'ACCOUNT_USED_BY_OTHER_COMPANIES');
+        // Count explicit memberships once, even if a local default and a
+        // selection describe the same binding. "All" has no finite row count.
+        const choices = Object.values(state.scopes?.[id] ?? {});
+        const explicitKeys = new Set(bindingEntries.map(([key]) => key));
+        for (const choice of choices) if (Array.isArray(choice)) for (const key of choice) explicitKeys.add(key);
+        requireThat(allCompanies === true || !choices.includes('all') && [...explicitKeys].every(key => key === scope.company),
+          'ACCOUNT_USED_BY_OTHER_COMPANIES');
         await cleanup(providerAccount(state, account));
         // Cleanup must return a verified provider receipt BEFORE metadata is
         // committed. A failed/unknown cleanup retains the account for recovery.
         state.accounts = state.accounts.filter(item => item.id !== id);
-        for (const binding of bindings) {
-          binding.accountIds = binding.accountIds.filter(value => value !== id);
-          if (binding.defaultAccountId === id) binding.defaultAccountId = null;
-        }
+        for (const binding of bindings) dropBinding(binding, id);
+        delete state.scopes?.[id];
         delete state.creations?.[id];
         delete state.storageProfiles?.[id];
         for (const [request, receipt] of Object.entries(state.bindingIntents ?? {}))
@@ -525,7 +635,7 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
         // Retain opaque import tombstones so an old on-disk locator cannot
         // recreate the removed identity in another company's first discovery.
         for (const [source, imported] of Object.entries(state.imports)) if (imported === id) state.imports[source] = null;
-        return { id, removed: true, localSessionRemoved: true, bindingsRemoved: bindings.length };
+        return { id, removed: true, localSessionRemoved: true, bindingsRemoved: explicitKeys.size };
       });
     },
     async change({ operation, id, name, comment, expectedRevision, creationRequestId = null, bindingRequestId = null, bindingOriginScope = null }) {
@@ -539,7 +649,11 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
       const creation = creationRequestId === null ? null : {requestId:creationRequestId,scope:scope.company,
         intentHash:hash([id,accountText(name,120),accountText(comment??'',2000,{empty:true})])};
       return transaction(state => {
-        const current = binding(state);
+        const current = binding(state), stored = storedBinding(state);
+        // Without a verified owner a bind/unbind would only touch the old
+        // fallback row and falsely report changing the active selection.
+        if ((operation === 'bind' || operation === 'unbind') && state.scopes?.[id] && !scope.owner)
+          throw new SkillAccountCommandError('ACCOUNT_SCOPE_UNAVAILABLE', 'scope');
         if (boundMutationsOnly && operation !== 'create')
           requireThat(operation !== 'bind' && current.accountIds.includes(id), 'ACCOUNT_NOT_BOUND');
         if(bindingIntent){
@@ -579,24 +693,34 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
           state.accounts.push({ id, name: accountText(name, 120), comment: accountText(comment ?? '', 2000, { empty: true }), providerRef: null });
           if(creation){state.creations??={};state.creations[id]=creation;}
           state.imports[source] = id;
-          current.accountIds.push(id);
-          if (current.accountIds.length === 1) current.defaultAccountId = id;
+          const first = !current.accountIds.length;
+          stored.accountIds.push(id);
+          if (first) stored.defaultAccountId = id;
         } else {
           const item = find(state, id);
           if (operation === 'update') {
             if (name !== undefined) item.name = accountText(name, 120);
             if (comment !== undefined) item.comment = accountText(comment, 2000, { empty: true });
           } else if (operation === 'bind') {
-            if (!current.accountIds.includes(id)) current.accountIds.push(id);
+            const choice = choiceFor(state, id);
+            if (Array.isArray(choice) && !choice.includes(scope.company)) choice.push(scope.company);
+            if (!choice && !stored.accountIds.includes(id)) stored.accountIds.push(id);
             if(bindingIntent){state.bindingIntents??={};state.bindingIntents[bindingRequestId]=bindingIntent;}
           } else if (operation === 'unbind') {
-            current.accountIds = current.accountIds.filter(v => v !== id);
-            if (current.defaultAccountId === id) current.defaultAccountId = null;
+            const choice = choiceFor(state, id);
+            // Excluding one company would introduce a third, implicit policy
+            // or silently opt out of every future company. Require an exact
+            // replacement instead, just like the editor.
+            if (choice === 'all') throw new SkillAccountCommandError('ACCOUNT_SCOPE_ALL', 'scope');
+            if (choice) state.scopes[id][scope.owner] = choice.filter(key => key !== scope.company);
+            dropBinding(stored, id);
           } else if (operation === 'default') {
-            requireThat(current.accountIds.includes(id), 'ACCOUNT_NOT_BOUND'); current.defaultAccountId = id;
+            requireThat(current.accountIds.includes(id), 'ACCOUNT_NOT_BOUND');
+            if (!stored.accountIds.includes(id)) stored.accountIds.push(id);
+            stored.defaultAccountId = id;
           } else throw new SkillAccountError('ACCOUNT_OPERATION_INVALID');
         }
-        state.bindings[scope.company] = current;
+        state.bindings[scope.company] = stored;
         return { id, ...(creation||bindingIntent?{replayed:false}:{}) };
       });
     },
@@ -624,10 +748,11 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
         // Store a durable empty result as well. Unbinding must not re-import an
         // old account on the next call, and a failed probe must not mark success.
         const marker = hash([scope.importScope, 'completed']);
+        const current = storedBinding(state);
+        if (state.scopes && scope.owner) current.observedOwner = scope.owner;
         if (Object.hasOwn(state.imports, marker)) return;
         const entries = await discover();
         requireThat(Array.isArray(entries) && entries.length <= ACCOUNT_LIMIT, 'ACCOUNT_IMPORT_INVALID');
-        const current = binding(state);
         for (const entry of entries) {
           requireThat(object(entry) && typeof entry.sourceKey === 'string' && entry.sourceKey.length > 0 &&
             entry.sourceKey.length <= 1024 && validRef(entry.providerRef) && entry.providerRef !== null &&
@@ -647,8 +772,11 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
           // must only offer the same account, never silently activate it there.
           if ((newlyImported || entry.scope === 'company') && !current.accountIds.includes(id)) current.accountIds.push(id);
         }
-        if (current.accountIds.length === 1) current.defaultAccountId = current.accountIds[0];
         state.bindings[scope.company] = current;
+        // An implicit global account must not become a permanent default
+        // just because this company performed its first provider import.
+        if (current.accountIds.length === 1 && binding(state).accountIds.length === 1)
+          current.defaultAccountId = current.accountIds[0];
         state.imports[marker] = null;
       });
     },

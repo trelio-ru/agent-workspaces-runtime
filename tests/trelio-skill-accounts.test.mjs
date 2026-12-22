@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { accountScope, accountText, createAccountCatalogue, splitAccountArguments, SkillAccountImportError } from '../host-runtime/scripts/trelio-skill-accounts.mjs';
-import { prepareSkillAccount, runMaterializedAgentSkill, assertPrivatePathKind, ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, buildAgentSkillRuntimeEnvironment, formatBridgeCommandError } from '../host-runtime/scripts/trelio-workspace.mjs';
+import { editPersonalAccountScope, prepareSkillAccount, runMaterializedAgentSkill, assertPrivatePathKind, ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, buildAgentSkillRuntimeEnvironment, formatBridgeCommandError } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { ProcessDiagnosticError } from '../host-runtime/scripts/trelio-process-diagnostics.mjs';
 import { visualSessionBinding } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { PLAYWRIGHT_VERSION } from '../host-runtime/scripts/trelio-browser-session.mjs';
@@ -282,6 +282,105 @@ test('shared personal catalogue requires an explicit company binding; defaults r
   assert.equal((await first.select()).id, id);
 });
 
+test('personal scope follows the admitted owner into future companies and can be replaced atomically', async t => {
+  const { directory, make } = await fixture(t);
+  const userId = crypto.randomUUID(), id = crypto.randomUUID(), secondId = crypto.randomUUID();
+  const first = { companyId: company, memberId: member, name: 'Восток', slug: 'east' };
+  const second = { companyId: crypto.randomUUID(), memberId: crypto.randomUUID(), name: 'Запад', slug: 'west' };
+  const companies = [first, second];
+  const original = make({ userId }), sibling = make({ userId, ...second });
+  await original.change({ operation: 'create', id, name: 'Личный', expectedRevision: 0 });
+  await sibling.change({ operation: 'create', id: secondId, name: 'Рабочий', expectedRevision: 1 });
+  const invoke = async (args, overrides) => {
+    let receipt;
+    await prepareSkillAccount({ origin: identity.origin, artifact: { skillId: identity.skillId },
+      catalogueDirectory: directory, personalAccount: { userId, companies },
+      executionContext: { companyId: company, localIdentity: { memberId: member, connectionId: connection } },
+      runtimeArguments: ['account', 'scope', '--id', id, ...args],
+      discover: () => assert.fail('editing scope must not start the provider'),
+      output: value => { receipt = value; }, ...overrides });
+    return receipt;
+  };
+  assert.deepEqual(await invoke([]), { ok: true, id, revision: 2, mode: 'selected', companyIds: [company] });
+  await assert.rejects(invoke([], { personalAccount: undefined }), { code: 'ACCOUNT_SCOPE_UNAVAILABLE' });
+  const all = await invoke(['--mode', 'all', '--expected-revision', '2']);
+  assert.deepEqual(all, { ok: true, id, revision: 3, mode: 'all' });
+  assert.equal((await make().observe()).state, 'account_saved', 'hints use only the exact membership observation');
+  await assert.rejects(make().select(id), { code: 'ACCOUNT_NOT_BOUND' });
+  await assert.rejects(make().change({ operation: 'bind', id, expectedRevision: 3 }), { code: 'ACCOUNT_SCOPE_UNAVAILABLE' });
+  assert.equal((await sibling.select()).id, secondId, 'company default remains local');
+  assert.equal((await sibling.select(id)).id, id);
+  assert.equal((await sibling.list()).accounts[0].scope, 'all');
+  const future = { companyId: crypto.randomUUID(), memberId: crypto.randomUUID() };
+  const next = make({ userId, ...future });
+  assert.equal((await next.observe()).state, 'account_saved');
+  assert.equal((await next.select()).id, id);
+  assert.equal((await make(future).observe()).state, 'not_checked');
+  assert.equal((await original.list()).revision, 3, 'no fan-out or write on lookup');
+  await assert.rejects(make({ userId: crypto.randomUUID(), ...future }).select(id), { code: 'ACCOUNT_NOT_BOUND' });
+  await assert.rejects(make(future).select(id), { code: 'ACCOUNT_NOT_BOUND' });
+  await assert.rejects(original.change({ operation: 'unbind', id, expectedRevision: 3 }), { code: 'ACCOUNT_SCOPE_ALL' });
+  await assert.rejects(original.remove({ id, confirmed: true, expectedRevision: 3, cleanup: assert.fail }),
+    { code: 'ACCOUNT_USED_BY_OTHER_COMPANIES' });
+  const set = (...ids) => invoke(['--mode', 'selected', '--companies', ids.join(','), '--expected-revision', '3']);
+  await assert.rejects(set(company, future.companyId), { code: 'ACCOUNT_SCOPE_INVALID' });
+  assert.deepEqual((await set(company, second.companyId)).companyIds, [company, second.companyId]);
+  await assert.rejects(set(company), { code: 'ACCOUNT_CATALOGUE_CONFLICT' });
+  await assert.rejects(next.select(id), { code: 'ACCOUNT_NOT_BOUND' });
+  await next.importOnce(async () => [{ scope: 'device', sourceKey: id, name: 'Личный', providerRef: 'ref' }]);
+  await assert.rejects(next.select(id), { code: 'ACCOUNT_NOT_BOUND' });
+  const changed = await invoke(['--edit'], { openScopeForm: async ({ snapshot, save }) => {
+    assert.equal(snapshot.revision, 5);
+    await save({ mode: 'selected', companyIds: [second.companyId], expectedRevision: snapshot.revision });
+    // A second chat acquires the lock before the form closes. The first
+    // receipt must retain its own revision, even though a later read differs.
+    await sibling.change({ operation: 'update', id, name: 'Новое имя', expectedRevision: 6 });
+  } });
+  assert.deepEqual(changed.companyIds, [second.companyId]);
+  assert.equal(changed.revision, 6);
+  await assert.rejects(original.select(id), { code: 'ACCOUNT_NOT_BOUND' });
+  assert.equal((await sibling.select(id)).name, 'Новое имя');
+  const current = await invoke([]);
+  assert.equal(current.revision, 7);
+  await original.change({ operation: 'bind', id, expectedRevision: current.revision });
+  assert.equal((await original.select()).id, id);
+  await sibling.change({ operation: 'unbind', id, expectedRevision: current.revision + 1 });
+  assert.deepEqual((await invoke([])).companyIds, [company]);
+  const removed = await original.remove({ id, expectedRevision: current.revision + 2, confirmed: true, cleanup: async () => {} });
+  assert.equal(removed.bindingsRemoved, 1);
+  assert.equal((await sibling.select()).id, secondId);
+});
+
+test('protected profile picker preselects memberships, retries empty input, saves once and supports cancellation', async () => {
+  const companies = [{ companyId: company, name: 'Компания <A>', slug: 'east' },
+    { companyId: crypto.randomUUID(), name: 'Б', slug: 'west' }];
+  const snapshot = { name: 'Почта', mode: 'selected', companyIds: [company], revision: 9 };
+  const saved = [];
+  const edit = (mode, decision) => editPersonalAccountScope({ origin: identity.origin, companies,
+    snapshot: { ...snapshot, mode }, save: async choice => saved.push(choice) }, {
+    browserPlatform: 'linux', setupTimeoutMs: 3000,
+    openBrowserFn: async url => {
+      const { origin, searchParams } = new URL(url);
+      const html = await (await fetch(url)).text();
+      assert.match(html, /Компания &lt;A&gt;/u);
+      assert.match(html, /name="membership_0"[^>]* checked/u);
+      assert.doesNotMatch(html, /name="membership_1"[^>]* checked/u);
+      assert.equal(html.includes(company), false);
+      const submit = fields => fetch(origin + '/credential', { method: 'POST', headers: { origin },
+        body: new URLSearchParams({ nonce: searchParams.get('nonce'), decision, ...fields }) });
+      if (decision === 'save') {
+        const invalid = await submit({ accountScope: 'selected' });
+        assert.equal(invalid.status, 400);
+        assert.match(await invalid.text(), /Выберите хотя бы одну компанию/u);
+      }
+      assert.equal((await submit({ accountScope: 'selected', membership_1: 'on' })).status, 200);
+    },
+  });
+  await edit('selected', 'save');
+  await assert.rejects(edit('all', 'cancel'), { code: 'PROTECTED_FORM_CANCELLED' });
+  assert.deepEqual(saved, [{ mode: 'selected', companyIds: [companies[1].companyId], expectedRevision: 9 }]);
+});
+
 test('device imports reuse the same account; company imports never merge by label', async t => {
   const { make } = await fixture(t), first = make(), second = make({ companyId: crypto.randomUUID() });
   const entries = [{ sourceKey: 'mailbox-one', scope: 'device', name: 'Одинаково', comment: '', providerRef: 'mailbox-one' },
@@ -527,7 +626,7 @@ test('signed guest browser opens with an empty binding and preserves the normal 
 
 test('account help is static and never imports, creates a catalogue or reads an existing path', async t => {
   const { directory } = await fixture(t), outputs = [];
-  const operations = ['list', 'create', 'update', 'bind', 'unbind', 'default', 'remove'];
+  const operations = ['list', 'create', 'update', 'bind', 'unbind', 'default', 'remove', 'scope'];
   const commands = [['account'], ['account', '--help'], ['account', '-h'], ['account', 'help'],
     ...operations.flatMap(operation => [['account', operation, '--help'], ['account', operation, '-h'], ['account', 'help', operation]])];
   const base = { origin: identity.origin, artifact: { skillId: identity.skillId }, runtimeDirectory: directory,
@@ -577,6 +676,11 @@ test('invalid account commands fail before import with precise codes and static 
     [['account', 'create', '--name', 'A', '--id', 'PRIVATE_CANARY', ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
     [['account', 'update', '--id', id, ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
     [['account', 'update', '--name', 'A', ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
+    [['account', 'scope', '--id', id, '--mode', 'all'], 'ACCOUNT_REVISION_REQUIRED'],
+    [['account', 'scope', '--id', id, '--edit', '--mode', 'all', ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
+    [['account', 'scope', '--id', id, '--mode', 'all', '--companies', company, ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
+    [['account', 'scope', '--id', id, '--mode', 'selected', ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
+    [['account', 'scope', '--id', id, '--mode', 'selected', '--companies', 'private', ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
     ...['bind', 'unbind', 'default'].flatMap(operation => [
       [['account', operation, ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
       [['account', operation, '--id', id, '--name', 'PRIVATE_CANARY', ...revision], 'ACCOUNT_ARGUMENTS_INVALID'],
