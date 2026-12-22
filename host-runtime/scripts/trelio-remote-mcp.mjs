@@ -9199,6 +9199,25 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     };
   };
 
+  // Codex sees a local stdio server. Forwarding the upstream HTTP challenge
+  // would offer a Reconnect button whose OAuth login can only target HTTP.
+  // Keep the original error and unrelated App/diagnostic metadata intact.
+  // The fixed server's clientFallbacks and prose also advertise HTTP login,
+  // so both forms of this refusal need the same local consent instructions.
+  const codexScopeRefusal = (result, scopes) => {
+    const { _meta, structuredContent, ...rest } = result;
+    const { "mcp/www_authenticate": _challenge, ...metadata } = _meta ?? {};
+    const { clientFallbacks: _httpClients, ...details } = structuredContent ?? {};
+    const message = `MCP_REAUTHORIZATION_REQUIRED. Нужны права Fippo (${scopes.join(" ")}). `
+      + "Вызовите trelio_connect с reauthorize=true. После подтверждения в браузере повторите исходный вызов один раз.";
+    return {
+      ...rest, content: [{ type: "text", text: message }],
+      ...(Object.keys(metadata).length && { _meta: metadata }),
+      // Do not invent a structured error for a success-only output schema.
+      ...(structuredContent && { structuredContent: { ...details, message } }),
+    };
+  };
+
   /** Fixed-origin OAuth and MCP transport. Dependency injection is source-test
    * only; no model-facing field selects a URL, bearer, executable or auth store.
    * A proven pre-dispatch session rejection can renew the session. In unified
@@ -9387,9 +9406,14 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           // The server keeps its typed Bearer challenge in _meta in that case.
           const detail = result.structuredContent;
           const headers = result._meta?.["mcp/www_authenticate"];
-          if (detail?.code === "MCP_REAUTHORIZATION_REQUIRED") rememberChallenge(accessToken, detail.requestedScopes);
-          else if (Array.isArray(headers) && typeof headers[0] === "string") {
-            rememberChallenge(accessToken, bearerScopes(parseRemoteMcpBearerChallenge(headers[0])));
+          const header = Array.isArray(headers) ? headers[0] : headers;
+          const requested = detail?.code === "MCP_REAUTHORIZATION_REQUIRED" ? detail.requestedScopes
+            : typeof header === "string" ? bearerScopes(parseRemoteMcpBearerChallenge(header)) : null;
+          // Bind the requested rights to the rejected grant before adapting
+          // the reply. Only an explicit connect can start browser consent and
+          // verify the replacement grant. Never replay the business call here.
+          if (rememberChallenge(accessToken, requested) && isCodex) {
+            return { response, result: codexScopeRefusal(result, requested) };
           }
         }
         return { response, result };
@@ -11551,7 +11575,7 @@ const fippoPayload = (payload, name) => {
   // A missing login or a rejected grant can be returned by any native
   // method, including the first list_companies call before the user signs in.
   if (typeof payload.code === "string" && (/^TRELIO_[A-Z_]+_AUTH_REQUIRED$/u.test(payload.code)
-      || ["REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE"].includes(payload.code))) {
+      || ["REMOTE_MCP_AUTH_REJECTED", "REMOTE_MCP_INSUFFICIENT_SCOPE", "MCP_REAUTHORIZATION_REQUIRED"].includes(payload.code))) {
     result = { ...payload, ...(payload.message && { message: fippoCopy(payload.message) }),
       ...(payload.nextAction && { nextAction: fippoCopy(payload.nextAction) }) };
   }

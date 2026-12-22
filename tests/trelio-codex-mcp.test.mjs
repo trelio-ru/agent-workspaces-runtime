@@ -300,7 +300,7 @@ test("cancelling one standalone reader leaves the shared handshake available to 
 // These are independent native connections. The only shared state is the
 // simulated OS vault and its real on-disk writer lock, as in separate chats.
 // Like Fippo, the peer refuses a session opened with a different bearer.
-const parallelCodex = async (t, { grantScopes, authorize, transport } = {}) => {
+const parallelCodex = async (t, { grantScopes, authorize, transport, scopeRefusal } = {}) => {
   const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "codex-consent-"));
   const issuer = "https://fippo.to", resource = issuer + "/mcp";
   const requested = ["mcp:read", "mcp:meetings:read", "mcp:messenger:read"];
@@ -338,14 +338,16 @@ const parallelCodex = async (t, { grantScopes, authorize, transport } = {}) => {
           stats.mismatches++;
           throw new RemoteMcpHostError("REMOTE_MCP_INSUFFICIENT_SCOPE", "session mismatch");
         }
-        if (payload.method === "tools/list") return retryFixtureResult(payload, sessionId, { tools: [] });
+        if (payload.method === "tools/list") return retryFixtureResult(payload, sessionId, {
+          tools: [{ name: "read_messenger", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }],
+        });
         if (payload.method !== "tools/call") return retryFixtureResult(payload, sessionId, {});
         const name = payload.params.name;
         calls.push(name);
         const scopes = credential === "old" ? original : grantScopes ?? requested;
         const result = name === "get_my_context" ? { structuredContent: { scopes, companies: ["private"] } }
           : name === "read_messenger" && !scopes.includes("mcp:messenger:read")
-            ? { isError: true, structuredContent: { code: "MCP_REAUTHORIZATION_REQUIRED", requestedScopes: requested } }
+            ? scopeRefusal ?? { isError: true, structuredContent: { code: "MCP_REAUTHORIZATION_REQUIRED", requestedScopes: requested } }
             : { content: [{ type: "text", text: "ok" }] };
         return retryFixtureResult(payload, sessionId, result);
       },
@@ -359,6 +361,50 @@ const parallelCodex = async (t, { grantScopes, authorize, transport } = {}) => {
   });
   return { create, replace, stats, calls, sessions, requested };
 };
+
+test("Codex stdio keeps scope consent inside the runtime without triggering HTTP login", async t => {
+  // Exercise the actual OAuth client as well as both stdio layouts. A successful
+  // get_my_context after explicit consent proves the hidden challenge survived.
+  for (const [createHandler, connectTool, structured] of [
+    [createCodexMcpHandler, "trelio_connect", true],
+    [createCodexUnifiedMcpHandler, "trelio_connect", false],
+    [options => withFippoMcpNames(createCodexUnifiedMcpHandler(options)), "fippo_connect", true],
+  ]) {
+    const code = "MCP_REAUTHORIZATION_REQUIRED";
+    const scopes = ["mcp:read", "mcp:meetings:read", "mcp:messenger:read"];
+    const challenge = `Bearer error="insufficient_scope", scope="${scopes.join(" ")}"`;
+    const flags = { code, requestedScopes: scopes, preserveExistingConnection: true, userConsentRequired: true };
+    const scopeRefusal = {
+      isError: true, content: [{ type: "text", text: "Run codex mcp login SERVER_NAME" }],
+      ...(structured && { structuredContent: { ...flags, clientFallbacks: { codex: { commandTemplate: "codex mcp login SERVER_NAME" } } } }),
+      _meta: { "mcp/www_authenticate": [challenge], "trelio/diagnosticCode": code, ui: { resourceUri: "ui://fixture" } },
+    };
+    const { create, calls, stats } = await parallelCodex(t, { scopeRefusal });
+    const reported = [];
+    const context = { clientInfo, recordDiagnostic: (name, _args, code) => reported.push([name, code]) };
+    const handler = createHandler({ connect: create, prepare: async ({ input }) => input });
+    await handler(frame("initialize"), context);
+    const call = async (name, args = {}) => (await handler(frame("tools/call", { name, arguments: args }), context)).result;
+    const refusal = await call("read_messenger");
+    assert.equal(refusal.isError, true);
+    assert.deepEqual(refusal._meta, { "trelio/diagnosticCode": code, ui: { resourceUri: "ui://fixture" } });
+    assert.deepEqual(scopeRefusal._meta["mcp/www_authenticate"], [challenge]);
+    assert.doesNotMatch(JSON.stringify(refusal), /codex mcp login|SERVER_NAME/u);
+    assert.match(refusal.content[0].text, new RegExp(connectTool));
+    assert.match(refusal.content[0].text, /reauthorize.*true/u);
+    assert.match(refusal.content[0].text, /mcp:messenger:read/u);
+    if (structured) {
+      assert.deepEqual(refusal.structuredContent, { ...flags, message: refusal.content[0].text });
+    } else assert.equal(Object.hasOwn(refusal, "structuredContent"), false, "respect success-only schemas");
+    assert.deepEqual(reported, [["read_messenger", code]]);
+    assert.equal(stats.opens, 0);
+    const connected = readResult({ result: await call(connectTool, { reauthorize: true }) });
+    assert.equal(connected.connected, true);
+    assert.equal(stats.opens, 1);
+    assert.deepEqual(calls, ["read_messenger", "get_my_context"], "no automatic replay");
+    assert.equal((await call("read_messenger")).content[0].text, "ok");
+  }
+});
 
 test("Codex rotates the session before a peer's grant reaches a write, list or resource", async t => {
   const { create, replace, stats, calls, sessions } = await parallelCodex(t);
@@ -430,7 +476,9 @@ test("other native profiles bind every request to their own current grant and sh
     });
     const clients = [create(), create(), create()];
     try {
-      await Promise.all(clients.map(client => client.call("read_messenger", {})));
+      for (const result of await Promise.all(clients.map(client => client.call("read_messenger", {})))) {
+        assert.ok(result._meta["mcp/www_authenticate"], "other client profiles retain their own authentication UI");
+      }
       await Promise.all(clients.slice(0, 2).map(client => client.connect(undefined, true)));
       await clients[2].call("get_meeting", {});
       assert.deepEqual({ opens, verified }, { opens: 1, verified: 2 }, nativeClient);
