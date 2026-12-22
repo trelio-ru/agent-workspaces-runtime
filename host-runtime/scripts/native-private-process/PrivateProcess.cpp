@@ -309,6 +309,36 @@ int codexPackagePath() {
   write(encoded.value); write("\"}\n"); return 0;
 }
 
+// Both Desktop discovery and Restart Manager act on processes owned by the
+// calling Windows user. Keep the SID buffers alive until EqualSid returns.
+bool sameProcessUser(HANDLE parent) {
+  HANDLE rawCurrent = nullptr, rawParent = nullptr;
+  require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawCurrent) != FALSE);
+  Handle currentToken(rawCurrent);
+  require(OpenProcessToken(parent, TOKEN_QUERY, &rawParent) != FALSE);
+  Handle parentToken(rawParent);
+  auto user = [](HANDLE token, Bytes& bytes) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    require(size > 0 && size < 65536); bytes.value.resize(size);
+    require(GetTokenInformation(token, TokenUser, bytes.value.data(), size, &size) != FALSE);
+    return reinterpret_cast<TOKEN_USER*>(bytes.value.data())->User.Sid;
+  };
+  Bytes currentUser, parentUser;
+  return EqualSid(user(currentToken.value, currentUser), user(parentToken.value, parentUser)) != FALSE;
+}
+
+// Resolve Restart Manager from the loaded system library. The typed pointer
+// preserves the SDK calling convention for x86 as well as x64 and ARM64.
+template<class T> T restartManagerFunction(HMODULE module, const char* name) {
+  const auto address = GetProcAddress(module, name);
+  require(address != nullptr);
+  T result = nullptr;
+  static_assert(sizeof(result) == sizeof(address));
+  std::memcpy(&result, &address, sizeof(result));
+  return result;
+}
+
 struct DesktopIdentity { DWORD pid; FILETIME created; };
 std::optional<DesktopIdentity> currentCodexDesktop() {
   const auto root=currentCodexPackagePath();require(!root.empty());
@@ -329,7 +359,7 @@ std::optional<DesktopIdentity> currentCodexDesktop() {
     require(QueryFullProcessImageNameW(process.value,0,image,&length)!=FALSE);
     if(_wcsicmp(image,(root+L"\\app\\ChatGPT.exe").c_str())!=0
       && _wcsicmp(image,(root+L"\\app\\Codex.exe").c_str())!=0)continue;
-    if(!samePresentationUser(process.value))continue;
+    if(!sameProcessUser(process.value))continue;
     FILETIME created{},exited{},kernel{},user{};
     require(GetProcessTimes(process.value,&created,&exited,&kernel,&user)!=FALSE);
     require(items.values.size()<256);
@@ -380,7 +410,7 @@ int closeCodexDesktop(std::string_view generation) {
   if (!process.value && GetLastError() == ERROR_INVALID_PARAMETER) {
     write("{\"schemaVersion\":1,\"state\":\"stopped\",\"generation\":null}\n"); return 0;
   }
-  require(process.value && samePresentationUser(process.value));
+  require(process.value && sameProcessUser(process.value));
   const auto app=currentCodexDesktop();require(app.has_value() && app->pid==pid);
   DWORD ownSession=0,targetSession=0;
   require(ProcessIdToSessionId(GetCurrentProcessId(),&ownSession) && ProcessIdToSessionId(static_cast<DWORD>(pid),&targetSession)
@@ -399,11 +429,11 @@ int closeCodexDesktop(std::string_view generation) {
   // pulled into the resource list. The original handle also excludes PID reuse.
   HMODULE library=LoadLibraryExW(L"rstrtmgr.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);require(library);
   try {
-    const auto start=presentationFunction<decltype(&RmStartSession)>(library,"RmStartSession");
-    const auto add=presentationFunction<decltype(&RmRegisterResources)>(library,"RmRegisterResources");
-    const auto list=presentationFunction<decltype(&RmGetList)>(library,"RmGetList");
-    const auto shutdown=presentationFunction<decltype(&RmShutdown)>(library,"RmShutdown");
-    const auto end=presentationFunction<decltype(&RmEndSession)>(library,"RmEndSession");
+    const auto start=restartManagerFunction<decltype(&RmStartSession)>(library,"RmStartSession");
+    const auto add=restartManagerFunction<decltype(&RmRegisterResources)>(library,"RmRegisterResources");
+    const auto list=restartManagerFunction<decltype(&RmGetList)>(library,"RmGetList");
+    const auto shutdown=restartManagerFunction<decltype(&RmShutdown)>(library,"RmShutdown");
+    const auto end=restartManagerFunction<decltype(&RmEndSession)>(library,"RmEndSession");
     DWORD session=0;WCHAR key[CCH_RM_SESSION_KEY+1]{};require(start(&session,0,key)==ERROR_SUCCESS);
     try {
       RM_UNIQUE_PROCESS target{static_cast<DWORD>(pid),created};
@@ -514,10 +544,10 @@ struct PackageServiceImage {
     library=LoadLibraryExW(L"rstrtmgr.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     requireServiceObservation(library!=nullptr,"rm_library",library?0:GetLastError());
     try {
-      start=presentationFunction<decltype(&RmStartSession)>(library,"RmStartSession");
-      add=presentationFunction<decltype(&RmRegisterResources)>(library,"RmRegisterResources");
-      list=presentationFunction<decltype(&RmGetList)>(library,"RmGetList");
-      end=presentationFunction<decltype(&RmEndSession)>(library,"RmEndSession");
+      start=restartManagerFunction<decltype(&RmStartSession)>(library,"RmStartSession");
+      add=restartManagerFunction<decltype(&RmRegisterResources)>(library,"RmRegisterResources");
+      list=restartManagerFunction<decltype(&RmGetList)>(library,"RmGetList");
+      end=restartManagerFunction<decltype(&RmEndSession)>(library,"RmEndSession");
     } catch (...) { FreeLibrary(library);library=nullptr;throw; }
   }
   ~PackageServiceImage(){if(library)FreeLibrary(library);}
