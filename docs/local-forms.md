@@ -105,7 +105,7 @@ draft persistence. Renderer не читает inputs и не включает ap
 autosave, repeat submit или browser credential storage. Новый presentation
 callback не создаёт ещё одну точку сохранения.
 
-Форма [выбора компаний профиля](agent-workspace-runtime.md#personal-account-scope)
+Форма [«Компании аккаунта»](agent-workspace-runtime.md#personal-account-scope)
 использует тот же защищённый loopback. Select `accountScope` переключает список
 checkbox `membership_*` без скриптов и потери отметок. Действует выбранный
 режим, скрытые отметки не отправляются в каталог. Клиент отправляет индексы

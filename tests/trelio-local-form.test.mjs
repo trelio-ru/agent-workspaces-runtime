@@ -90,7 +90,7 @@ test('signed skills receive only the current host form module and executable, ne
   for (const name of ['TRELIO_LOCAL_FORM_MODULE_URL', 'TRELIO_LOCAL_FORM_NODE_EXECUTABLE', 'TRELIO_BROWSER_MAIL_MODULE_URL']) assert.throws(() => buildAgentSkillRuntimeEnvironment({ ...base, grantedEnvironment: { [name]: 'SYNTHETIC_OVERRIDE' } }));
 });
 
-test('profile scope form switches mode, preserves choices and saves on desktop and mobile', {
+test('account scope form switches mode, preserves choices and saves on desktop and mobile', {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 120000,
 }, async t => {
   const deps = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
@@ -107,7 +107,7 @@ test('profile scope form switches mode, preserves choices and saves on desktop a
     }, { openBrowserFn: url => page.goto(url), signal: controller.signal });
     completion.catch(() => {});
     try {
-      const mode = page.getByRole('combobox', { name: 'В каких компаниях использовать профиль' });
+      const mode = page.getByRole('combobox', { name: 'В каких компаниях использовать аккаунт' });
       await mode.waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       const east = page.getByRole('checkbox', { name: /Восток/ });

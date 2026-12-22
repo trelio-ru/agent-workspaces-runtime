@@ -351,7 +351,7 @@ test('personal scope follows the admitted owner into future companies and can be
   assert.equal((await sibling.select()).id, secondId);
 });
 
-test('protected profile picker preselects memberships, retries empty input, saves once and supports cancellation', async () => {
+test('protected account scope picker preselects memberships, retries empty input, saves once and supports cancellation', async () => {
   const companies = [{ companyId: company, name: 'Компания <A>', slug: 'east' },
     { companyId: crypto.randomUUID(), name: 'Б', slug: 'west' }];
   const snapshot = { name: 'Почта', mode: 'selected', companyIds: [company], revision: 9 };
@@ -362,6 +362,7 @@ test('protected profile picker preselects memberships, retries empty input, save
     openBrowserFn: async url => {
       const { origin, searchParams } = new URL(url);
       const html = await (await fetch(url)).text();
+      assert.match(html, /Компании аккаунта/u);
       assert.match(html, /Компания &lt;A&gt;/u);
       assert.match(html, /name="membership_0"[^>]* checked/u);
       assert.doesNotMatch(html, /name="membership_1"[^>]* checked/u);
@@ -373,7 +374,9 @@ test('protected profile picker preselects memberships, retries empty input, save
         assert.equal(invalid.status, 400);
         assert.match(await invalid.text(), /Выберите хотя бы одну компанию/u);
       }
-      assert.equal((await submit({ accountScope: 'selected', membership_1: 'on' })).status, 200);
+      const response = await submit({ accountScope: 'selected', membership_1: 'on' });
+      assert.equal(response.status, 200);
+      if (decision === 'save') assert.match(await response.text(), /Настройки аккаунта сохранены/u);
     },
   });
   await edit('selected', 'save');

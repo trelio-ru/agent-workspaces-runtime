@@ -10601,7 +10601,7 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   const resolution = buildConnectionFreeRuntimeResolutionPayload();
   const { companyId, skillId } = resolution.localIdentity;
   const sourceCompanyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-  let supportsProfileScope = false;
+  let supportsAccountScope = false;
   const scopeResolves = [];
   const packageBytes = await buildAgentSkillPackage({
     skillId, runtimeVersion: resolution.artifact.runtimeVersion, sourceDirectory: source,
@@ -10619,7 +10619,7 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     if (respondToPlainTestBridgeRouting(request, response)) return;
     response.setHeader("content-type", "application/json");
     if (request.url === "/api/agent-workspaces/bridge-compatibility") {
-      response.end(JSON.stringify({ ...buildTestBridgeCompatibility(request), ...(supportsProfileScope && { skillRuntimeResolveVersion: 2 }) }));
+      response.end(JSON.stringify({ ...buildTestBridgeCompatibility(request), ...(supportsAccountScope && { skillRuntimeResolveVersion: 2 }) }));
       return;
     } else if (request.url === resolution.packageUrl) {
       response.end(packageBytes);
@@ -10640,9 +10640,9 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
       }));
     } else {
       const directory = request.headers["x-trelio-account-scope"] === "v1";
-      if (supportsProfileScope) scopeResolves.push([request.url, directory]);
+      if (supportsAccountScope) scopeResolves.push([request.url, directory]);
       response.end(JSON.stringify({ ...resolution, localIdentity: { ...resolution.localIdentity, companyId: target },
-        ...(supportsProfileScope && { personalAccount: { userId: "11111111-1111-4111-8111-111111111111",
+        ...(supportsAccountScope && { personalAccount: { userId: "11111111-1111-4111-8111-111111111111",
           ...(directory && { companies: [companyId, sourceCompanyId].map(companyId =>
             ({ companyId, memberId: resolution.localIdentity.memberId, name: "Test", slug: "test" })) }) } }) }));
     }
@@ -10719,7 +10719,7 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   });
   // Reuse the same legacy file through a real signed CLI invocation.
   // Normal reads see only the mode, never another company's identifier.
-  supportsProfileScope = true;
+  supportsAccountScope = true;
   const read = async (...args) => JSON.parse((await runSkill(companyId, "account", "scope", "--id", saved.id, ...args)).stdout);
   const prior = await read();
   assert.equal(prior.mode, "selected");

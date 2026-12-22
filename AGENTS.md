@@ -1701,7 +1701,8 @@ publication tooling также остаются вне этого публичн
   Exact slug queries разрешаются после scope ACL общим matcher, original intent
   сохраняется. Контракт – [routing](docs/agent-workspace-runtime.md#skill-awareness).
 
-- Для личных аккаунтов, их миграции и гонок блокировок читай
+- В интерфейсе и инструкциях различай аккаунт навыка и профиль браузера Fippo.
+  Для личных аккаунтов, их миграции и гонок блокировок читай
   [общий контракт](docs/agent-workspace-runtime.md#личные-аккаунты-навыков);
   [выбор компаний](docs/agent-workspace-runtime.md#personal-account-scope)
   берёт владельца из допуска и применяет одну ревизию для формы и агента.

@@ -465,7 +465,7 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
   const choiceFor = (state, id, owner = scope.owner) => state.scopes?.[id]?.[owner];
   const includesAccount = (state, id, key, owner = scope.owner) => {
     // An older server cannot attest the owner. In particular, a historic
-    // default cannot bypass a later narrowing of that profile's scope.
+    // default cannot bypass a later narrowing of that account's scope.
     if (!owner && state.scopes?.[id]) return false;
     const choice = choiceFor(state, id, owner);
     return choice === 'all' || (choice ? choice.includes(key) : Boolean(state.bindings[key]?.accountIds.includes(id)));

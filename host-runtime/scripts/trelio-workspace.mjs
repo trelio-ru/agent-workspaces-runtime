@@ -10808,7 +10808,7 @@ export async function editPersonalAccountScope({ origin, companies, snapshot, sa
     renderForm: ({ nonce, errorMessage }) => {
       // Keep the renderer's normal per-section limit for long directories.
       const sections = [{ heading: snapshot.name, fields: [
-        { type: 'select', name: 'accountScope', label: 'В каких компаниях использовать профиль',
+        { type: 'select', name: 'accountScope', label: 'В каких компаниях использовать аккаунт',
           options: options[0].value === mode ? options : [...options].reverse(),
           help: 'Настройка действует на этом устройстве в компаниях, где вам доступен навык.' },
       ], ...(errorMessage && { notice: { tone: 'error', text: 'Выберите хотя бы одну компанию.' } }) }];
@@ -10816,7 +10816,7 @@ export async function editPersonalAccountScope({ origin, companies, snapshot, sa
         sections.push({ ...(start === 0 && { heading: 'Выбранные компании' }),
           fields: fields.slice(start, start + 64).map(({ field, companyId }) => ({ ...field, checked: chosen.has(companyId) })) });
       }
-      return renderLocalFormPage({ title: 'Компании профиля', sections,
+      return renderLocalFormPage({ title: 'Компании аккаунта', sections,
         form: { action: '/credential', nonce, actions: [
           { label: 'Сохранить', name: 'decision', value: 'save' },
           { label: 'Отмена', name: 'decision', value: 'cancel', variant: 'secondary', formNoValidate: true },
@@ -10833,7 +10833,7 @@ export async function editPersonalAccountScope({ origin, companies, snapshot, sa
     },
     doctorCredential: async () => {},
     persistCredential: async (_origin, _resolved, choice) => save(choice),
-    successTitle: 'Настройки профиля сохранены',
+    successTitle: 'Настройки аккаунта сохранены',
     successMessage: 'Выбор применится при следующем обращении к навыку. Эту вкладку можно закрыть.',
   });
 }
