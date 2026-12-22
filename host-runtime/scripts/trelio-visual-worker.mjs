@@ -4,7 +4,7 @@ import { writePrivateJsonFile } from './trelio-workspace.mjs';
 import { loadVisualDependencies, windowsVisualLaunchRoot } from './trelio-visual-bootstrap.mjs';
 import { ProtectedVisualStore } from './trelio-visual-store.mjs';
 import { createVisualOriginPolicy } from './trelio-visual-browser.mjs';
-import { ExtensionVisualBrowser, visualNavigationFixturePhase, visualStartupFixturePhase } from './trelio-visual-extension-browser.mjs';
+import { ExtensionVisualBrowser, visualNavigationFixturePhase, visualProfileFailureReason, visualStartupFixturePhase } from './trelio-visual-extension-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, visualStartupPhase, visualStatus } from './trelio-visual-result.mjs';
 import { BROWSER_PROFILE_LIMIT_ERROR } from './trelio-browser-session.mjs';
 import { createVisualControlServer, retireVisualWorkerOwner, readVisualOwner,
@@ -117,7 +117,7 @@ async function stop() {
       await startup?.catch(() => {});
       return (await engine?.close()) ?? visualStatus('closed');
     } catch (error) {
-      return visualStatus('error', error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large' : 'operation_failed');
+      return visualStatus('error', visualProfileFailureReason(error));
     }
   })();
   void closeResult.then(async outcome => {

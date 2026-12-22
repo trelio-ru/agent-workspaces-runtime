@@ -295,7 +295,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   let socket, frame, pendingLink, manual = config.manual === true, tail = Promise.resolve();
   // The host may miss the private acknowledgement after work guards are
   // restored. Reissue that local receipt without replaying the transition.
-  let publicSearchResumed = false;
+  let manualResumeReceipt;
   // The failed GET and its one explicit recovery stay inside this worker.
   // Only the native failure for the exact submitted URL can arm recovery.
   let publicSearchAttempt;
@@ -2588,14 +2588,16 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (applying && result?.result?.value?.outcome === 'succeeded') binding.fieldOnlySucceeded = true;
       return { state: 'accepted', result };
     }
-    if (op === 'manual-completion-probe') {
-      if (!config.manualCompletion || authenticating || Object.keys(args).length) throw Error('invalid_input');
-      if (!manual && publicSearchResumed) return { state: 'search_ready' };
+    if (op === 'manual-completion-probe' || op === 'authentication-resume') {
+      const login = op === 'authentication-resume';
+      const permitted = login ? config.authentication && config.profileAuthentication && !config.manualCompletion : config.manualCompletion;
+      if (!permitted || authenticating || Object.keys(args).length) throw Error('invalid_input');
+      if (!manual && manualResumeReceipt?.operation === op) return { state: manualResumeReceipt.state };
       if (!manual) throw Error('invalid_input');
       await guardUpdate;
       if (guardFailed) throw documentBlocked(guardDiagnostic);
       const tab = await selected(), generation = navigationGeneration(tab.id);
-      const publicSearch = Boolean(config.manualSearchParameter);
+      const publicSearch = !login && Boolean(config.manualSearchParameter);
       if (documentFailures.has(tab.id) || !publicSearch && httpFailures.has(tab.id))
         throw documentBlocked(documentFailures.get(tab.id));
       const query = publicSearch ? new URL(config.initialUrl).searchParams.get(config.manualSearchParameter) : undefined;
@@ -2603,7 +2605,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       const sameDocument = async () => {
         const after = await selected();
         return generation === navigationGeneration(tab.id) && after.id === tab.id && after.url === tab.url
-          && !guardFailed && !documentFailures.has(tab.id);
+          && !guardFailed && !documentFailures.has(tab.id) && !stopping && Date.now() < config.deadlineAt;
       };
       const evidence = await probe();
       if (!await sameDocument() || !/^[a-f0-9-]{36}$/u.test(evidence?.documentId || '')) return { state: 'unknown' };
@@ -2611,9 +2613,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // challenge can be reported, but an HTTP failure cannot resume search.
       if (publicSearch && evidence.state === 'captcha') return { state: 'captcha' };
       if (evidence.state !== 'success' || httpFailures.has(tab.id)) return { state: 'unknown' };
-      if (!publicSearch) return { state: 'success', documentId: evidence.documentId };
+      if (!publicSearch && !login) return { state: 'success', documentId: evidence.documentId };
 
-      // Public results can stay in their actual tab. Restore the work guards
+      // Both live handoffs keep the actual tab. Restore the work guards
       // and confirm the same document after that asynchronous change before
       // resuming. No second request or synthetic click is sent to the site.
       manual = false;
@@ -2624,9 +2626,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const confirmed = await probe();
         if (confirmed?.state === 'success' && confirmed.documentId === evidence.documentId
           && await sameDocument() && !httpFailures.has(tab.id)) {
-          requestPacing.resumeResults();
-          resumed = publicSearchResumed = true;
-          return { state: 'search_ready' };
+          if (publicSearch) requestPacing.resumeResults();
+          manualResumeReceipt = { operation: op, state: login ? 'document_ready' : 'search_ready' };
+          resumed = true;
+          return { state: manualResumeReceipt.state };
         }
       } finally {
         // A race or rule failure leaves the window under human control. The
@@ -2681,7 +2684,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     if (op === 'manual') {
       clearCopiedText();
-      publicSearchResumed = false;
+      manualResumeReceipt = undefined;
       manual = true; frame = undefined;
       if (config.profileAuthentication === true) await installRules();
       for (const tabId of attached) await chrome.debugger.detach({ tabId }).catch(() => {});
@@ -2729,7 +2732,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (window.id !== tab.windowId || !ownedWindows.has(tab.windowId)) throw Error('session_closed');
       return { state: 'manual_input_required', manualWindowPresentation: 'attention_requested' };
     }
-    if (op === 'ready') { manual = false; frame = undefined; await installRules(); return { state: 'saved_unverified' }; }
+    if (op === 'ready') {
+      // The legacy private transition has no document proof. A profile
+      // login must go through the guarded resume or the host's normal stop.
+      if (config.authentication && config.profileAuthentication) throw Error('invalid_input');
+      manual = false; frame = undefined; await installRules(); return { state: 'saved_unverified' };
+    }
     if (op === 'close-windows' || (op === 'fixture-close-windows' && config.fixtureOnly)) {
       clearCopiedText();
       stopping = true;

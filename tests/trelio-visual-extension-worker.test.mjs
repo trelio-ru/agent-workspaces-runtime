@@ -1361,6 +1361,38 @@ test('manual handoff falls back to attention when focus is refused and keeps the
   assert.deepEqual(worker.windowUpdates, [...attempt, ...attempt]);
 });
 
+test('profile handoff rechecks the signed document after restoring guards and never replays login', async () => {
+  const success = { state: 'success', documentId: '00000000-0000-4000-8000-000000000001' };
+  let evidence = [{ state: 'unknown' }];
+  const worker = await dialogWorker({ manual: true, profileAuthentication: true, authenticationMessage(message, target) {
+    assert.equal(message.kind, 'authentication-resume');
+    assert.equal(target.frameId, 0);
+    return evidence.shift();
+  } });
+  await worker.dispatch('manual');
+  const resume = () => worker.dispatch('authentication-resume');
+  const original = worker.navigation.slice();
+  assert.equal((await worker.dispatch('ready')).reason, 'invalid_input');
+  assert.equal((await resume()).state, 'unknown');
+  for (const changed of [{ state: 'unknown' }, { ...success, documentId: '00000000-0000-4000-8000-000000000002' }]) {
+    evidence = [success, changed];
+    assert.deepEqual(await resume(), { state: 'unknown' });
+    assert.equal((await worker.dispatch('screenshot')).reason, 'manual_control_active');
+    assert.deepEqual(worker.networkRules.at(-1).addRules, [], 'human SSO policy restored on refusal');
+  }
+  evidence = [success, success];
+  assert.deepEqual(await resume(), { state: 'document_ready' });
+  assert.ok(worker.networkRules.at(-1).addRules.length > 0);
+  assert.deepEqual(await resume(), { state: 'document_ready' }, 'lost acknowledgement reads the local receipt');
+  assert.equal((await worker.dispatch('screenshot')).state, 'ready');
+  assert.ok(worker.nativeCommands.some(c => c.method === 'Fetch.enable'));
+  assert.deepEqual(worker.navigation, original);
+  assert.deepEqual(worker.answers, [], 'no confirmation of a site dialog');
+  await worker.dispatch('manual');
+  evidence = [{ state: 'unknown' }];
+  assert.equal((await resume()).state, 'unknown', 'a new handoff retires the old receipt');
+});
+
 test('a public search resumes only a confirmed document and retains the actual tab and pacing', async () => {
   const documentId = '00000000-0000-4000-8000-000000000001';
   let evidence = [{ state: 'unknown' }];

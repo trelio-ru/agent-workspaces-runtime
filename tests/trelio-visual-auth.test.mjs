@@ -981,6 +981,63 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
   }
 });
 
+test('native manual ready hands the live signed document back without closing or replaying it', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 90000,
+}, async t => {
+  const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-live-handoff-')));
+  let visits = 0, writes = 0, windowController, browser;
+  const listener = http.createServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (req.url !== '/work/') return res.end('');
+    visits++;
+    // This application has state only in the open document. A new request,
+    // even with the same cookies, cannot reproduce the human's workspace.
+    res.end(visits === 2 ? '<!doctype html><h1 id="account">Workspace</h1><script>onbeforeunload=e=>e.preventDefault()</script>'
+      : '<!doctype html><p>Start</p>');
+  });
+  const server = ownFixtureHttpServer(listener, t.signal);
+  try {
+    await server.listen();
+    const origin = `http://127.0.0.1:${listener.address().port}`, url = origin + '/work/';
+    const authentication = normalizeVisualAuthentication({
+      steps: [{ ...recipe(origin).steps[0], documentPath: '/work/login', protectedPasswordPost: true }],
+      success: [{ origin, documentPath: '/work/', selector: '#account' }],
+    }, { origins: [origin], fixtureOnly: true });
+    const store = memoryStore(authentication), save = store.write;
+    store.directory = directory;
+    store.write = async value => { writes++; await save(value); };
+    browser = new ExtensionVisualBrowser({ dependencies, store, authentication, origins: [origin],
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), profileAuthentication: true,
+      presentation: 'hidden', testWindowController: controller => { windowController = controller; },
+      lease: { deadlineAt: Date.now() + 75000 } });
+    const initial = await browser.call('navigate', { url });
+    assert.equal(initial.state, 'ready', initial.reason);
+    const setup = await browser.call('setup', { url });
+    assert.equal(setup.state, 'manual_input_required', setup.reason);
+    const pid = windowController.processId();
+    assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
+    assert.equal(writes, 1, 'only the initial hidden profile has stopped');
+    const ready = await browser.call('ready');
+    assert.equal(ready.state, 'ready', ready.reason);
+    assert.equal((await browser.call('status')).state, 'ready');
+    assert.equal((await browser.call('ready')).state, 'ready');
+    const view = await browser.call('screenshot');
+    assert.equal(view.state, 'ready', view.reason);
+    assert.equal(view.sessionId, initial.sessionId);
+    assert.equal(windowController.processId(), pid);
+    assert.equal(visits, 2);
+    assert.equal(writes, 1, 'no snapshot of a live browser');
+    await browser.close();
+    assert.equal(writes, 2, 'normal shutdown persists the final profile once');
+  } finally {
+    try { await browser?.close(); } finally {
+      await server.stop();
+      if (!windowController?.running()) await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    }
+  }
+});
+
 test('manual completion accepts only bounded signed exact-origin conditions before identity/storage I/O', async () => {
   const origin = 'https://app.example.test';
   const value = { success: [{ origin, pathPrefix: '/calendar/', selectors: ['#account', '#calendar'], blocked: ['#challenge'] }] };
@@ -1025,6 +1082,33 @@ test('manual completion isolated probe returns only scalar evidence and refuses 
   nodes.set('#calendar', [new Element(), new Element()]); assert.deepEqual(probe(), { state: 'unknown' }); nodes.set('#calendar', [new Element()]);
   location.origin = 'https://foreign.test'; assert.deepEqual(probe(), { state: 'unknown' }); location.origin = origin;
   location.pathname = '/login'; assert.deepEqual(probe(), { state: 'unknown' });
+
+  // The live login handshake uses the credential recipe, never the broader
+  // path prefix of manual completion. No value getter should run here.
+  const auth = normalizeVisualAuthentication({
+    steps: [{ ...recipe(origin).steps[0], documentPath: '/login', manual: ['#second-factor'] }],
+    success: [{ origin, documentPath: '/calendar/day', selector: '#account' }],
+  }, { origins: [origin] });
+  vm.runInNewContext(`(${installVisualAuthentication.toString()})(${JSON.stringify(auth)},null)`, scope);
+  const resume = () => {
+    let result;
+    listener({ kind: 'authentication-resume' }, { id: 'fixture' }, value => { result = value; });
+    return JSON.parse(JSON.stringify(result));
+  };
+  for (const pathname of ['/calendar/day/other', '/other/day', '/login']) {
+    location.pathname = pathname;
+    assert.deepEqual(resume(), { state: 'unknown' });
+  }
+  location.pathname = '/calendar/day';
+  for (const selector of ['#password-form', '#second-factor', 'input[type="password"],input[autocomplete="one-time-code" i]']) {
+    nodes.set(selector, [new Element()]);
+    assert.deepEqual(resume(), { state: 'unknown' });
+    nodes.delete(selector);
+  }
+  nodes.set('#account', [new Element(), new Element()]);
+  assert.deepEqual(resume(), { state: 'unknown' });
+  nodes.set('#account', [new Element()]);
+  assert.deepEqual(resume(), { state: 'success', documentId: '00000000-0000-4000-8000-000000000001' });
 });
 
 test('public search manual recovery requires the exact query and only reports a visible site challenge', () => {

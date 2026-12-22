@@ -1554,6 +1554,16 @@ export function installVisualAuthentication(definition, manualCompletion, select
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     try {
+      if (message?.kind === 'authentication-resume') {
+        // Only the signed application document can end this handoff. A form
+        // or a second-factor overlay may still cover a mounted workspace.
+        // Emit the isolated document nonce only on success, never form data.
+        const ready = document.readyState === 'complete' && !sensitive()
+          && definition?.success.some(item => item.documentPath && onDocument(item) && unique(item.selector))
+          && !definition.steps.some(step => step.origin === location.origin
+            && [step.challenge, ...step.manual].some(selector => [...document.querySelectorAll(selector)].some(visible)));
+        respond(ready ? { state: 'success', documentId } : { state: 'unknown' }); return;
+      }
       if (message?.kind === 'manual-completion-probe') {
         // Scalar-only private evidence. Do not expose selectors, page text,
         // identity/credential values or a general DOM reader while manual.

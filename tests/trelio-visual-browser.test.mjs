@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { loadVisualDependencies, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
 import { validateVisualStartupDiagnostic } from '../host-runtime/scripts/trelio-visual-result.mjs';
-import { ExtensionVisualBrowser, visualBrowserHeadless, visualExtensionManifest, visualNativeLogEvidence, visualNativeStartupEvidence, waitVisualBrowserStopped, spawnVisualBrowserProcess, visualNativePresentationSwitches } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
+import { ExtensionVisualBrowser, visualBrowserHeadless, visualExtensionManifest, visualNativeLogEvidence, visualNativeStartupEvidence, waitVisualBrowserStopped, spawnVisualBrowserProcess, visualNativePresentationSwitches, visualProfileFailureReason } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
@@ -157,7 +157,11 @@ test('stopped browser joins native stdio closure after main exit without extendi
     const pending = waitVisualBrowserStopped(child, () => observed, deadline).then(() => { settled = true; });
     await Promise.resolve(); assert.equal(settled, false);
     observed = true; await pending; assert.equal(settled, true);
-    await assert.rejects(waitVisualBrowserStopped(child, () => false, Date.now()), { code: 'operation_failed' });
+    await assert.rejects(waitVisualBrowserStopped(child, () => false, Date.now()), error => {
+      assert.equal(error.code, 'operation_failed');
+      assert.equal(visualProfileFailureReason(error), 'operation_failed', 'a stop timeout is not a failed disk write');
+      return true;
+    });
   } finally { child.stderr.destroy(); if (child.exitCode === null) child.kill(); }
 });
 
@@ -301,12 +305,20 @@ test('startup stage and closed native cause survive status without retrying stor
   }
 });
 
+test('manual completion and worker shutdown retain the same closed profile failure', () => {
+  for (const [code, expected] of [
+    ['VISUAL_PROFILE_TOO_LARGE', 'profile_too_large'], ['browser_process_lost', 'browser_process_lost'],
+    ['VISUAL_STORAGE_CONFLICT', 'storage_unavailable'], ['storage_unavailable', 'storage_unavailable'],
+    ['operation_failed', 'operation_failed'], ['unexpected', 'operation_failed'],
+  ]) assert.equal(visualProfileFailureReason({ code }), expected);
+});
+
 test('public visual API rejects private transport commands and extra fields before storage or browser I/O', async () => {
   let reads = 0;
   const browser = new ExtensionVisualBrowser({ origins: ['https://example.test'], dependencies: {}, store: { async read() { reads++; }, close() {} }, policy: createVisualOriginPolicy({ origins: ['https://example.test'] }), lease: { deadlineAt: Date.now() + 60_000 } });
   try {
     assert.equal((await browser.call('download-audio', { frameId: 'fresh', x: 10, y: 20 })).reason, 'invalid_input', 'existing signed file/browser opt-ins never grant audio');
-    for (const operation of ['evaluate', 'manual', 'heartbeat', 'close-windows', 'fixture-close-windows', 'restore-session-auth', 'snapshot-session-auth', 'Runtime.evaluate']) assert.equal((await browser.call(operation)).reason, 'invalid_input');
+    for (const operation of ['evaluate', 'manual', 'authentication-resume', 'heartbeat', 'close-windows', 'fixture-close-windows', 'restore-session-auth', 'snapshot-session-auth', 'Runtime.evaluate']) assert.equal((await browser.call(operation)).reason, 'invalid_input');
     assert.equal((await browser.call('status', { script: 'not-executed' })).reason, 'invalid_input');
     assert.equal((await browser.call('click', { frameId: 'x', x: 1, y: 1, selector: '#unsafe' })).reason, 'invalid_input');
     assert.equal(reads, 0);

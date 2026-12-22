@@ -1079,7 +1079,10 @@ publication tooling также остаются вне этого публичн
   браузера: ID сеанса и кадра совпадают со снимком, сайт совпадает с запросом,
   адрес после редиректа передаётся только как HTTPS origin. Late bootstrap отменяется до browser launch; main-frame
   navigation отзывает старый frame token; browser load metadata ожидается bounded
-  без DOM/selector polling. Window close/ready сохраняют попытку до снятия gate;
+  без DOM/selector polling. При [возврате из ручного входа](docs/visual-browser.md#live-login-handoff)
+  проверь один и тот же документ по подписанным условиям до и после
+  восстановления защиты. Проверь отказ, повторный `ready`, снимок
+  и однократное сохранение при остановке. Ошибку остановки отличай от ошибки записи.
   Windows/Linux startup использует внутреннюю new-tab вкладку без URL в argv;
   background-only lifetime без окна применяется только к macOS.
   Видимый Windows Chromium получает `SW_SHOWNOACTIVATE` от signed worker.

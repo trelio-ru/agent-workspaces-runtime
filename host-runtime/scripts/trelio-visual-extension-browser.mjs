@@ -52,8 +52,14 @@ export const visualLifecycleFailureEvidence = error => {
 const PUBLIC_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwKPrbp7ylW5XVUNtVR2PDaIA2kv25iXiGrP/MmoU5T0j1+cg9wUHghUL9XFTe/XlADHXIQHovydsKcNrUvI2NzWfoQhdmfADfhRrBebR7vOsF551zdKLY5Kc8G9tjmJ5SqXNsiqZthvuoTD9WrjI9sypTG9bCiYPwZJ44PfJpKk7L7/ei4pQgkrO19+5/09ofA90Yn/fA1YAG8peUWcwFHqH5hE0q/U/ktWQJCAuahMXvGv2IloMoJ0zS9lqkfI01fn3lWkA48Hl/qcx6UKzUud5r6SHAUcR9XrCTXs5n/rY9b8SLCGOHz/ltKVhah9M4U1ALm17bvZRzRO8Cl+ESwIDAQAB';
 const EXTENSION_ID = [...crypto.createHash('sha256').update(Buffer.from(PUBLIC_KEY, 'base64')).digest('hex').slice(0, 32)].map(c => String.fromCharCode(97 + parseInt(c, 16))).join('');
 const fault = code => Object.assign(new Error(code), { code });
-const failedProfileSave = error => error.code === BROWSER_PROFILE_LIMIT_ERROR ? 'profile_too_large'
-  : error.code === 'browser_process_lost' ? error.code : 'storage_unavailable';
+// A native stop timeout happens before profile I/O. Preserve that result on
+// status/wait too, even if the account happens to have an older snapshot.
+export function visualProfileFailureReason(error) {
+  if (error.code === BROWSER_PROFILE_LIMIT_ERROR) return 'profile_too_large';
+  if (error.code === 'browser_process_lost') return error.code;
+  if (error.code === 'storage_unavailable' || String(error.code).startsWith('VISUAL_STORAGE_')) return 'storage_unavailable';
+  return 'operation_failed';
+}
 const navigationFixturePhases = new Set(['received', 'dequeued', 'policy_queue', 'navigate_tab', 'navigate_attach',
   'navigate_update', 'navigate_settle', 'observe_tab', 'document_load', 'observe_attach', 'frame_tree',
   'credential_guard', 'layout', 'compositor_capture', 'credential_recheck', 'text_read', 'frame_recheck', 'result_ready',
@@ -1226,7 +1232,10 @@ export class ExtensionVisualBrowser {
         : relative.startsWith('profile/') ? 'profile_other'
         : relative.startsWith('extension/') ? 'extension' : 'other';
       this.testDiagnostics?.({ stage: `stopped_profile_${phase}_failed`, target, ...visualLifecycleFailureEvidence(error) });
-      throw error;
+      // This is the actual storage boundary. Classify raw filesystem errors
+      // here so a later worker shutdown reports the same failure as ready.
+      if (error.code === BROWSER_PROFILE_LIMIT_ERROR) throw error;
+      throw fault('storage_unavailable');
     }
   }
   async #presentManualWindow() {
@@ -1249,6 +1258,30 @@ export class ExtensionVisualBrowser {
     if (this.#state !== 'manual_input_required') this.#watchManualCompletion();
     this.#manualWindowPresentation = reply.manualWindowPresentation;
     this.#state = 'manual_input_required';
+    this.#setupReason = undefined;
+    return this.#status();
+  }
+  async #completeManualInput() {
+    if (!this.#manual) return this.#status();
+    // A visible profile login with exact signed success documents can hand
+    // back the live tab. Closing it would lose in-memory application state
+    // and can open a beforeunload dialog. A headless authentication refusal
+    // is not a human handoff. Other profiles keep their stop/save contract.
+    if (this.#windowsClosed || this.#child?.exitCode === 0 || this.#headless
+        || !this.profileAuthentication || this.manualCompletion
+        || !this.authentication?.success.every(item => item.documentPath)) return this.#finishBrowser();
+    if (!this.#manualWindowPresentation) return this.#status();
+
+    const result = await this.#send('authentication-resume');
+    // A racing native quit owns its usual single save on the command queue.
+    // Missing evidence must never trigger a close, reload or new login.
+    if (this.#closed || this.#terminal) return this.#status();
+    if (this.#windowsClosed || this.#child?.exitCode === 0) return this.#finishBrowser();
+    if (result.state === 'error') return visualStatus('error', result.reason, { sessionId: this.sessionId, hasStoredSession: this.#saved });
+    if (result.state !== 'document_ready') return this.#status('manual_control_active');
+    this.#manual = false;
+    this.#manualWindowPresentation = undefined;
+    this.#state = 'ready';
     this.#setupReason = undefined;
     return this.#status();
   }
@@ -1328,8 +1361,9 @@ export class ExtensionVisualBrowser {
       return this.#status();
     } catch (error) {
       this.testDiagnostics?.({ stage: 'manual_finish_failed', ...visualLifecycleFailureEvidence(error) });
-      this.#state = 'error'; this.#terminal = failedProfileSave(error);
-      throw error;
+      // Report the same closed reason here and on subsequent status/wait.
+      this.#state = 'error'; this.#terminal = visualProfileFailureReason(error);
+      return this.#status();
     } finally { this.#starting = false; }
   }
   call(operation, args = {}, signal) {
@@ -1551,7 +1585,7 @@ export class ExtensionVisualBrowser {
         }).finally(() => { this.#authenticationTask = undefined; });
         return this.#status();
       }
-      if (operation === 'ready') return this.#manual ? this.#finishBrowser() : this.#status();
+      if (operation === 'ready') return this.#completeManualInput();
       if (operation === 'show-login') {
         // A protected auth failure can gate a headless browser without ever
         // opening a manual window. Re-show can only present a real handoff.
@@ -1574,15 +1608,8 @@ export class ExtensionVisualBrowser {
         // if the previous recovery left the work browser running visibly.
         // No screenshot/input crosses the human gate, and no original action
         // is replayed. Uncertain business writes must be reconciled beforehand.
-        this.#starting = true;
-        this.#manual = false; // Owned window-close must not race manual finish.
-        try { await this.#stopBrowser(); await this.#saveStopped(); }
-        catch (error) {
-          this.#state = 'error';
-          this.#terminal = failedProfileSave(error);
-          throw error;
-        }
-        finally { this.#starting = false; }
+        const stopped = await this.#finishBrowser();
+        if (stopped.state === 'error') return stopped;
         await this.#start(args.url, true);
         return this.#status();
       }
