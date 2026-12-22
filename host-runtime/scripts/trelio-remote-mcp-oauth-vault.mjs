@@ -220,5 +220,8 @@ export const createRemoteMcpOAuthVault = ({
     throw new Error("OAuth Remote MCP не поддерживает хранилище секретов этой ОС.");
   };
 
-  return { read, write, remove };
+  // Each native profile has one private directory per resource shared
+  // by independent hosts. Keep the mutex stable across grant replacement.
+  // Skills use a distinct account key that includes the managed namespace.
+  return { read, write, remove, ...(nativeClient && { consentDirectory: path.dirname(file) }) };
 };

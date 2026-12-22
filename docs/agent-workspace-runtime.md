@@ -1033,6 +1033,19 @@ metadata/registration, OS handoff и ручной переход. Повторн
 срок не продлевает. Подтверждение может прийти раньше завершения OS helper;
 тогда callback выигрывает, helper останавливается и устаревшая ссылка не выдаётся.
 
+Чаты одного native-профиля используют общее хранилище OAuth для конкретного
+ресурса. Каждая MCP-сессия остаётся привязана к токену своего `initialize`.
+Если другой процесс сменил токен, клиент открывает новую сессию перед первой
+командой с этим токеном. Уже отправленная команда автоматически не повторяется.
+
+При одновременном входе только один процесс открывает браузер. Остальные ждут
+освобождения блокировки профиля и перечитывают системное хранилище. При
+`MCP_REAUTHORIZATION_REQUIRED` или Bearer `insufficient_scope` клиент сверяет
+запрошенные права с `get_my_context` на новой сессии до ответа `connected:true`.
+При неполном доступе ошибка `REMOTE_MCP_OAUTH_SCOPE_MISMATCH` перечисляет
+недостающие права. Ответ HTTP 403 без запроса прав даёт
+`REMOTE_MCP_ACCESS_DENIED`. Повторять вход в этих случаях автоматически нельзя.
+
 В shared native connection (`fippo_connect`, ранее `trelio_connect`, в Codex, Kimi Work, MultiTool и
 DeepSeek Harness) ошибка opener возвращает обычный успешный tool result с
 `connected:false`, `status:awaiting_authorization`, `authorizationUrl`,

@@ -909,6 +909,28 @@ test("native OAuth uses the same S256 loopback with resource binding and explici
   assert.ok(session.expiresAt > Date.now() + 300 * 86400000);
 });
 
+test("partial token responses name only missing Fippo permissions and keep provider scopes private", async () => {
+  for (const resource of ["https://fippo.to/mcp", null]) {
+    await assert.rejects(connectRemoteMcpOAuth({ ...config, authentication: { scopes: ["mcp:read", "mcp:messenger:read"] } }, {
+      resource,
+      httpJson: createOAuthTransport(() => ({ body: { scope: "mcp:read private-response", access_token: "private-token" } })),
+      openBrowserFn: async url => {
+        const params = new URL(url).searchParams;
+        const callback = new URL(params.get("redirect_uri"));
+        callback.searchParams.set("state", params.get("state"));
+        callback.searchParams.set("code", "synthetic-code");
+        callback.searchParams.set("iss", issuer);
+        assert.equal(await requestCallback(callback), 200);
+      },
+    }), error => {
+      assert.equal(error.code, "REMOTE_MCP_OAUTH_SCOPE_MISMATCH");
+      assert.equal(error.message.includes("mcp:messenger:read"), Boolean(resource));
+      assert.doesNotMatch(error.message, /mcp:read|private-/u);
+      return true;
+    });
+  }
+});
+
 test("native OAuth vault cannot borrow an external skill or another namespace", async () => {
   const items = new Map(), keychain = {
     read: async (service, account) => items.get(service + account) ?? null,

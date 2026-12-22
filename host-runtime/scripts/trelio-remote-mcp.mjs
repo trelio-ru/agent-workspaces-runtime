@@ -138,7 +138,7 @@ import {
   TrelioFolderOnboardingError,
 } from "./trelio-folder-onboarding.mjs";
 import {
-  RemoteMcpOAuthError,
+  RemoteMcpOAuthError, assertOAuthScopes, OAUTH_CALLBACK_TIMEOUT_MS,
   fippoClientId, TRELIO_NATIVE_OAUTH_CLIENT_IDS, TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE, FIPPO_MCP_METADATA_URL,
   connectRemoteMcpOAuth,
   oauthHttpJson,
@@ -1419,6 +1419,28 @@ const remoteOAuthStepUpAccount = (origin, resolved) => JSON.stringify([
 
 const oauthGrantObservation = (session) =>
   session ? crypto.createHash("sha256").update(session.accessToken).digest("hex") : null;
+
+// A desktop client can run separate chats in separate processes. Only the
+// private vault cell and its PID/nonce writer lock are shared. A contender
+// waits for the original browser attempt without seeing its URL or callback.
+const withOAuthConsent = async (directory, signal, operation) => {
+  // An in-memory adapter has no OS account. Native vaults supply their
+  // own account directory, independently of the chat's working directory.
+  if (!directory) return operation(false);
+  let entered = false;
+  const run = joined => withBrowserAccountState(directory, () => {
+    entered = true;
+    return operation(joined);
+  }, { signal, waitMs: joined ? OAUTH_CALLBACK_TIMEOUT_MS : 1 });
+  try {
+    return await run(false);
+  } catch (error) {
+    // Retry acquisition only. In particular, a failed token exchange
+    // or a lost vault write response must never repeat the callback.
+    if (entered || error?.code !== "BROWSER_SESSION_STATE_BUSY") throw error;
+    return run(true);
+  }
+};
 
 // All writers (refresh, connect and forget) share the exact same vault-cell
 // transaction. Otherwise a refresh could resurrect a credential removed in
@@ -9181,6 +9203,23 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     // usable for Workspaces. Only a browser consent can extend their scopes.
     const multiToolVaultScopes = ["mcp:read", "mcp:workspaces:read", "mcp:workspaces:write"];
     let scopes, activeRoute, session, initializing, sequence = 0;
+    // Fippo binds the session ID to the exact bearer used at initialize.
+    // Processes of the same native profile share a vault, not an MCP session.
+    // Keep only a private comparison key between requests. Neither the bearer
+    // nor its digest belongs in the public initialize result or diagnostics.
+    let sessionGrant, challenge;
+    const observeToken = token => oauthGrantObservation({ accessToken: token });
+    const rememberChallenge = (token, requested) => {
+      // Use only typed scope names from this fixed server. Its challenge
+      // contains the union of previous and missing rights, not the delta.
+      if (!Array.isArray(requested) || !requested.length || requested.length > 128
+        || requested.some(scope => typeof scope !== "string" || !/^mcp:[a-z0-9:-]+$/u.test(scope))) return false;
+      const grant = observeToken(token);
+      const previous = challenge?.grant === grant ? challenge.scopes : [];
+      challenge = { grant, scopes: [...new Set([...previous, ...requested])] };
+      return true;
+    };
+    const bearerScopes = header => header?.error === "insufficient_scope" ? header.scope?.trim().split(/\s+/u) : null;
     const nativeVault = (isLegacy) => vault ?? createRemoteMcpOAuthVault({ nativeClient,
       namespace: `native-trelio-${nativeClient}-v1${isLegacy ? "" : "-fippo"}`, credentialFile:
         path.join(resolveWorkspaceBridgeConfigDirectory(), "native-clients", nativeClient,
@@ -9258,6 +9297,17 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
           ...(request.payload.method === "tools/list" ? { acceptCatalogGzip: true, onCatalogPhase } : {}),
           ...(onServerRequest ? { onServerRequest } : {}) });
       } catch (error) {
+        if (remoteMcpHttpStatuses.get(error) === 403) {
+          // Fippo also returns 403 for an ACL refusal or a mismatched
+          // session. Neither is evidence that browser consent would help.
+          if (!rememberChallenge(request.credential, bearerScopes(remoteMcpOAuthChallenges.get(error)))) {
+            throw new RemoteMcpHostError("REMOTE_MCP_ACCESS_DENIED",
+              "Fippo отказал в доступе (HTTP 403). Запроса дополнительных прав OAuth нет.");
+          }
+        }
+        if (error?.code === "REMOTE_MCP_AUTH_REJECTED") {
+          challenge = { grant: observeToken(request.credential), scopes: [] };
+        }
         if (standaloneReadRecovery && !signal?.aborted && isTransientMcpTransportError(error)) {
           const failure = codexCatalogTransportFailure(error);
           throw new CodexMcpTransientTransportError(error.code, failure?.message ?? "Временный сетевой сбой соединения с Fippo.");
@@ -9265,9 +9315,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         throw error;
       }
     };
-    const rpcOnce = async (method, params, signal, token, targetSession = session, onStage, requestClient) => {
+    const rpcOnce = async (method, params, signal, accessToken, targetSession, onStage, requestClient) => {
       throwIfAborted(signal);
-      const accessToken = token ?? await credential(signal, onStage);
       if (method === "tools/list") onStage?.("catalog_headers");
       const canRelayForm = method === "tools/call" && DESKTOP_REVIEW_FORM_TOOLS.has(params?.name)
         && requestClient && supportsFormElicitation(clientCapabilities);
@@ -9303,15 +9352,33 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       try {
         const response = await requestTrelioMcp({ config: config(), credential: accessToken,
           sessionId: targetSession?.sessionId, payload: { jsonrpc: "2.0", id: ++sequence, method, ...(params ? { params } : {}) } }, signal, onStage, relayForm);
-        return { response, result: assertJsonRpcResult(response, method) };
+        const result = assertJsonRpcResult(response, method);
+        if (method === "tools/call" && result?.isError) {
+          // Success-only output schemas remove structuredContent on error.
+          // The server keeps its typed Bearer challenge in _meta in that case.
+          const detail = result.structuredContent;
+          const headers = result._meta?.["mcp/www_authenticate"];
+          if (detail?.code === "MCP_REAUTHORIZATION_REQUIRED") rememberChallenge(accessToken, detail.requestedScopes);
+          else if (Array.isArray(headers) && typeof headers[0] === "string") {
+            rememberChallenge(accessToken, bearerScopes(parseRemoteMcpBearerChallenge(headers[0])));
+          }
+        }
+        return { response, result };
       } finally {
         formLifetime?.abort();
       }
     };
     const sessionMissing = error => error instanceof RemoteMcpHostError && error.code === "REMOTE_MCP_SESSION_NOT_FOUND";
     const rpc = async (method, params, signal, onStage, requestClient) => {
-      const send = async targetSession => {
-        try { return await rpcOnce(method, params, signal, undefined, targetSession, onStage, requestClient); }
+      // Take ONE snapshot for both the handshake and the actual request.
+      // Another chat can finish OAuth in between. A second vault lookup here
+      // would send the new bearer with an old session, even on a write.
+      const prepare = async () => {
+        const token = await credential(signal, onStage);
+        return { token, targetSession: await initialize(signal, onStage, token) };
+      };
+      const send = async ({ token, targetSession }) => {
+        try { return await rpcOnce(method, params, signal, token, targetSession, onStage, requestClient); }
         catch (error) {
           // A failure from an older request must not clear a fresh connection
           // that another call has already established.
@@ -9321,8 +9388,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       };
       // Join a recovery already started between call()/catalogue setup and
       // dispatch instead of emitting a headerless request during that window.
-      const rejectedSession = await initialize(signal, onStage);
-      try { return await send(rejectedSession); }
+      const first = await prepare();
+      const rejectedSession = first.targetSession;
+      try { return await send(first); }
       catch (error) {
         if (!rejectedSession?.sessionId || !sessionMissing(error)) throw error;
         // Parallel requests may report the old rejection after another request
@@ -9330,8 +9398,9 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         // coalesces concurrent recovery and never reuses the retired header.
         if (session === rejectedSession) session = null;
         throwIfAborted(signal);
-        const recoveredSession = await initialize(signal, onStage);
-        try { return await send(recoveredSession); }
+        const recovered = await prepare();
+        const recoveredSession = recovered.targetSession;
+        try { return await send(recovered); }
         catch (retryError) {
           // One recovery per invocation. A second explicit rejection leaves the
           // next invocation free to negotiate, without looping or changing OAuth.
@@ -9340,10 +9409,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         }
       }
     };
-    const openSession = async (callerSignal, transportSignal, onStage) => {
-      // The vault read stays in its caller's private process scope. Only the
-      // remote handshake has an independent lifetime shared by its waiters.
-      const token = await credential(callerSignal, onStage);
+    const openSession = async (transportSignal, onStage, token) => {
       const handshake = async signal => {
         onStage?.("mcp_initialize");
         const { response, result } = await rpcOnce("initialize", { protocolVersion: PROTOCOL, capabilities: clientCapabilities,
@@ -9360,20 +9426,32 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         timeoutError: () => new CodexMcpTransientTransportError(), operation: handshake,
       }) : await handshake(transportSignal);
       throwIfAborted(transportSignal);
-      session = next;
       return next;
     };
-    const initialize = async (signal, onStage) => {
+    const initialize = async (signal, onStage, snapshot) => {
       throwIfAborted(signal);
-      if (session) return session;
-      let opening = initializing;
+      // The vault read stays in its caller's private process scope. Only
+      // readers of the same grant can share an in-flight negotiation.
+      const token = snapshot ?? await credential(signal, onStage);
+      const grant = observeToken(token);
+      if (session && sessionGrant === grant) return session;
+      let opening = initializing?.grant === grant ? initializing : null;
       if (opening) {
         onStage?.("session_init_wait");
       } else {
         const controller = standaloneReadRecovery ? new AbortController() : null;
-        opening = { controller, waiters: 0 };
+        opening = { controller, waiters: 0, grant };
         initializing = opening;
-        opening.promise = openSession(signal, controller?.signal ?? signal, onStage).finally(() => {
+        opening.promise = openSession(controller?.signal ?? signal, onStage, token).then(next => {
+          // A slow handshake may finish after another chat has renewed the
+          // grant. Its own callers still have a consistent pair, but the
+          // late result must never replace the newer shared session.
+          if (initializing === opening) {
+            session = next;
+            sessionGrant = grant;
+          }
+          return next;
+        }).finally(() => {
           if (initializing === opening) initializing = null;
         });
       }
@@ -9385,44 +9463,82 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         // Leaving one request (including the short startup probe) cannot
         // abort the shared handshake while another live request awaits it.
         // Retire an orphan immediately so a late reply cannot publish it.
-        if (--opening.waiters === 0 && initializing === opening) {
-          initializing = null;
+        if (--opening.waiters === 0 && signal?.aborted) {
+          if (initializing === opening) initializing = null;
           opening.controller.abort(createCancellationError());
         }
       }
     };
-    const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
-      const { resource, store, target, current } = await selectGrant(signal);
+
+    const authorize = async ({ resource, store, target, current }, required, signal, onManualAuthorization, onAuthorizationReceived) => {
+      // The vault account key stays stable across the change. A pilot
+      // credential on the Fippo audience still renews at its original issuer.
+      const issuer = resource === FIPPO_MCP_RESOURCE && (!current || current.issuer === "https://fippo.to")
+        ? "https://fippo.to" : ORIGIN;
+      // A long-running chat may predate a newly published permission.
+      // Only fresh consent needs discovery. Other clients still key their
+      // saved vault entries by the original scope fingerprint.
+      if (isCodex) scopes = undefined;
+      await withOAuthTimeoutStage("metadata", () => readScopes(signal, issuer));
+      if (required.length) assertOAuthScopes(required, scopes, true);
+      const created = await connectOAuth(config(issuer), { signal, onManualAuthorization, onAuthorizationReceived,
+        resolveEndpoint: resolveFixedTrelioEndpoint,
+        clientName: publicProfile?.name ?? "Fippo – DeepSeek Harness", resource,
+        ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: issuer === ORIGIN
+          ? FIPPO_MCP_METADATA_URL : "https://fippo.to/.well-known/oauth-protected-resource" } : {}),
+        // Keep the original ID even on the Fippo audience for existing
+        // grants. A retired/unknown ID never selects a different family.
+        ...(publicProfile?.id ? { publicClientId: issuer === "https://fippo.to"
+          && (!current || current.clientId === fippoClientId(publicProfile.id))
+          ? fippoClientId(publicProfile.id) : publicProfile.id } : {}),
+        maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
       throwIfAborted(signal);
-      if (reauthorize || !current || current.expiresAt <= Date.now()) {
-        // The vault account key stays stable across the change. A pilot
-        // credential on the Fippo audience still renews at its original issuer.
-        const issuer = resource === FIPPO_MCP_RESOURCE && (!current || current.issuer === "https://fippo.to")
-          ? "https://fippo.to" : ORIGIN;
-        // Codex can look up a saved grant by client ID and resource before
-        // reading scopes. Other native vault keys already include the scope
-        // fingerprint, so use the metadata cached by selectGrant for them.
-        await withOAuthTimeoutStage("metadata", () => readScopes(signal, issuer));
-        const created = await connectOAuth(config(issuer), { signal, onManualAuthorization, onAuthorizationReceived,
-          resolveEndpoint: resolveFixedTrelioEndpoint,
-          clientName: publicProfile?.name ?? "Fippo – DeepSeek Harness", resource,
-          ...(resource === FIPPO_MCP_RESOURCE ? { resourceMetadataUrl: issuer === ORIGIN
-            ? FIPPO_MCP_METADATA_URL : "https://fippo.to/.well-known/oauth-protected-resource" } : {}),
-          // Keep the original ID even on the Fippo audience for existing
-          // grants. A retired/unknown ID never selects a different family.
-          ...(publicProfile?.id ? { publicClientId: issuer === "https://fippo.to"
-            && (!current || current.clientId === fippoClientId(publicProfile.id))
-            ? fippoClientId(publicProfile.id) : publicProfile.id } : {}),
-          maximumLifetimeSeconds: 365 * 24 * 60 * 60 });
-        throwIfAborted(signal);
-        await store.write(ORIGIN, grantIdentity(resource), { ...created, resource });
-        const saved = await store.read(ORIGIN, target, { signal });
-        if (!saved || saved.accessToken !== created.accessToken) throw fail("TRELIO_HARNESS_AUTH_STORE_FAILED", "OAuth не подтверждён системным хранилищем.");
+      // The token endpoint has checked the requested set. Retaining that
+      // set in the protected cell prevents a second consent for the same
+      // rights after a server-side refusal. It never grants access locally.
+      await store.write(ORIGIN, grantIdentity(resource), { ...created, resource, requestedScopes: scopes });
+      const saved = await store.read(ORIGIN, target, { signal });
+      if (!saved || saved.accessToken !== created.accessToken) throw fail("TRELIO_HARNESS_AUTH_STORE_FAILED", "OAuth не подтверждён системным хранилищем.");
+      return saved;
+    };
+
+    const establishConnection = (signal, reauthorize, onManualAuthorization, onAuthorizationReceived) => withPrivateProcessSession(async () => {
+      const route = await selectGrant(signal);
+      throwIfAborted(signal);
+      const valid = value => value?.expiresAt > Date.now();
+      const pending = reauthorize ? challenge : null;
+      const required = pending?.scopes ?? [];
+      const rejected = pending?.grant ?? sessionGrant;
+      const requestConsent = (current) => authorize({ ...route, current }, required, signal, onManualAuthorization, onAuthorizationReceived);
+      let current = route.current;
+      if (reauthorize || !valid(current)) {
+        // Re-read inside the OS-wide account mutex. The rejected token
+        // may have changed before connect was invoked, or while this chat
+        // waited. A failed owner must not start a queue of browser prompts.
+        const observed = rejected ?? (valid(current) ? oauthGrantObservation(current) : null);
+        current = await withOAuthConsent(route.store.consentDirectory, signal, async joined => {
+          const latest = await route.store.read(ORIGIN, route.target, { signal });
+          throwIfAborted(signal);
+          if (valid(latest) && (!reauthorize || oauthGrantObservation(latest) !== observed
+            || (required.length && required.every(scope => latest.requestedScopes?.includes(scope))))) return latest;
+          if (joined) throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_REJECTED",
+            "Другой чат завершил вход без обновления доступа. Новое окно не открывалось.");
+          return requestConsent(latest);
+        });
       }
-      // Explicit reconnect starts a new read-only MCP negotiation; it never
-      // repeats the prior business tool or revives a retired OAuth profile.
+      // A successful negotiation alone says nothing about additional
+      // scopes. Check the exact new session via the read-only discovery tool.
+      // Never replay the challenged operation or expose the account payload.
       session = null;
-      await initialize(signal);
+      const connected = await initialize(signal, undefined, current.accessToken);
+      if (required.length) {
+        const { result } = await rpcOnce("tools/call", { name: "get_my_context", arguments: {} },
+          signal, current.accessToken, connected);
+        const granted = result?.structuredContent?.scopes;
+        if (result?.isError || !Array.isArray(granted)) throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_SCOPE_UNVERIFIED",
+          "Не удалось проверить права Fippo через get_my_context. Не повторяйте вход автоматически.");
+        assertOAuthScopes(required, granted, true);
+      }
       return { connected: true, protectedRead: "not_checked", saving: "not_checked" };
     }, signal);
     let attempt = null, closed = false;
@@ -9438,7 +9554,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       if (attempt === current) attempt = null;
     };
     return {
-      initialize, close,
+      initialize: (signal, onStage) => initialize(signal, onStage), close,
       hasPendingOAuth: () => attempt !== null,
       async connect(signal, reauthorize = false) {
         throwIfAborted(signal);
@@ -9474,14 +9590,19 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
         }
         const row = attempt;
         await row.ready;
+        // A cancelled waiter owns its completed cancellation. Leaving that
+        // outcome in the slot would fail its next, independent connect even
+        // after the owner in the other process published a working grant.
+        // An aborted poll cannot discard a still-live manual handoff.
+        if (row.outcome && attempt === row && (!signal?.aborted || row.controller.signal.aborted)) attempt = null;
         throwIfAborted(signal);
         if (!row.outcome) return row.pending;
-        if (attempt === row) attempt = null;
         if (row.outcome.error) throw row.outcome.error;
         return row.outcome.value;
       },
       async listTools(signal, { onStage, toolNames, readRecovery } = {}) {
-        await initialize(signal, onStage);
+        // rpc() negotiates the first page and verifies the grant again
+        // before each subsequent page.
         const tools = [], cursors = new Set();
         // An older server may ignore the selector. Keep the existing size and
         // intersection guards. Codex requires a positive recovery marker from

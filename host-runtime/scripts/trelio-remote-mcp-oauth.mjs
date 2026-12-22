@@ -16,7 +16,7 @@ import { openBrowser, browserOpenDiagnostics, renderLocalFormMessage, LOCAL_FORM
 const MAX_OAUTH_RESPONSE_BYTES = 256 * 1024;
 const OAUTH_TIMEOUT_MS = 20_000;
 const OAUTH_METADATA_ATTEMPT_MS = 6_000;
-const CALLBACK_TIMEOUT_MS = 10 * 60 * 1_000;
+export const OAUTH_CALLBACK_TIMEOUT_MS = 10 * 60 * 1_000;
 // Identify the Node HTTP client as Node, just as Node's own fetch does.
 // Static-client providers can require a User-Agent on their public OAuth
 // routes. Keep the pinned https transport, including its DNS and redirect checks.
@@ -518,12 +518,18 @@ const tokenExchangeRequest = (authentication, metadata, formFields, credential, 
   };
 };
 
-const assertTokenScopes = (body, requestedScopes) => {
+// Only the fixed Fippo profile supplies validated public permission names.
+// Never echo provider response fields or third-party skill scopes in errors.
+export const assertOAuthScopes = (requested, granted, native = false) => {
+  const missing = requested.filter(scope => !granted.includes(scope));
+  if (missing.length) throw fail("REMOTE_MCP_OAUTH_SCOPE_MISMATCH", native
+    ? `Fippo не предоставил права ${missing.join(", ")}. Не повторяйте вход для того же набора прав.`
+    : "OAuth server не предоставил запрошенные scopes.");
+};
+
+const assertTokenScopes = (body, requestedScopes, native) => {
   if (typeof body?.scope !== "string") return; // RFC 6749 permits omission for an unchanged scope.
-  const granted = new Set(body.scope.split(/\s+/u));
-  if (requestedScopes.some((scope) => !granted.has(scope))) {
-    throw fail("REMOTE_MCP_OAUTH_SCOPE_MISMATCH", "OAuth server не предоставил запрошенные scopes.");
-  }
+  assertOAuthScopes(requestedScopes, body.scope.split(/\s+/u), native);
 };
 
 const tokenFromResponse = (body, previousRefreshToken = null, maximumLifetimeSeconds = 86_400) => {
@@ -666,7 +672,7 @@ export const connectRemoteMcpOAuth = async (
     previousSession, additionalScopes = [],
     publicClientId = null, onManualAuthorization, onAuthorizationReceived } = {},
 ) => {
-  const expiresAt = Date.now() + CALLBACK_TIMEOUT_MS;
+  const expiresAt = Date.now() + OAUTH_CALLBACK_TIMEOUT_MS;
   const usesStaticClient = config.authentication.clientRegistration === "static";
   // The native Trelio shortcut remains a separate host-owned profile. The
   // external preregistered client ID comes from the validated provider release.
@@ -761,7 +767,7 @@ export const connectRemoteMcpOAuth = async (
       code_verifier: verifier,
       ...(oauthResource === null ? {} : { resource: oauthResource }),
     }, clientCredential, signal), { resolveEndpoint, identifyNodeClient: usesStaticClient }));
-  assertTokenScopes(tokenResponse.body, requestedScopes);
+  assertTokenScopes(tokenResponse.body, requestedScopes, [TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE].includes(resource));
   return {
     issuer: metadata.issuer,
     ...(metadata.resource ? { resource: metadata.resource } : {}),

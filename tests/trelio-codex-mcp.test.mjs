@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { PassThrough } from "node:stream";
 import { gzipSync } from "node:zlib";
@@ -295,6 +295,249 @@ test("cancelling one standalone reader leaves the shared handshake available to 
   complete.resolve(retryFixtureResult({}, "session-2", {}));
   assert.equal((await read).result.content[0].text, "task loaded");
   assert.equal(generation, 2, "cancellation does not trigger a retry");
+});
+
+// These are independent native connections. The only shared state is the
+// simulated OS vault and its real on-disk writer lock, as in separate chats.
+// Like Fippo, the peer refuses a session opened with a different bearer.
+const parallelCodex = async (t, { grantScopes, authorize, transport } = {}) => {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "codex-consent-"));
+  const issuer = "https://fippo.to", resource = issuer + "/mcp";
+  const requested = ["mcp:read", "mcp:meetings:read", "mcp:messenger:read"];
+  const original = requested.slice(0, 2);
+  const sessions = new Map(), cells = new Map(), calls = [], clients = [];
+  const stats = { opens: 0, writes: 0, mismatches: 0 };
+  const vault = () => createRemoteMcpOAuthVault({
+    nativeClient: "codex", platform: "darwin", credentialFile: path.join(root, "credential.json"),
+    keychain: {
+      read: async (_service, account) => cells.get(account),
+      write: async (_service, account, serialized) => { stats.writes++; cells.set(account, serialized); },
+    },
+  });
+  const grant = accessToken => ({ accessToken, resource, issuer, clientId: "trelio_agent_workspaces_v1",
+    expiresAt: Date.now() + 3600_000 });
+  const replace = value => vault().write("https://trelio.ru", { remoteMcp: { configFingerprint: "fixture" } }, grant(value));
+  await replace("old");
+  stats.writes = 0;
+  const create = () => {
+    const client = createHarnessConnection({ nativeClient: "codex", standaloneReadRecovery: true, vault: vault(),
+      httpJson: async () => ({ body: { issuer, scopes_supported: requested } }),
+      connectOAuth: async (config, options) => {
+        stats.opens++;
+        await authorize?.(options);
+        return grant("new-" + stats.opens);
+      },
+      httpRequest: async ({ payload, credential, sessionId }, options) => {
+        if (payload.method === "initialize") {
+          const id = "session-" + sessions.size;
+          sessions.set(id, credential);
+          await transport?.(payload, id, options);
+          return retryFixtureResult(payload, id, { protocolVersion: "2025-03-26" });
+        }
+        if (sessions.get(sessionId) !== credential) {
+          stats.mismatches++;
+          throw new RemoteMcpHostError("REMOTE_MCP_INSUFFICIENT_SCOPE", "session mismatch");
+        }
+        if (payload.method === "tools/list") return retryFixtureResult(payload, sessionId, { tools: [] });
+        if (payload.method !== "tools/call") return retryFixtureResult(payload, sessionId, {});
+        const name = payload.params.name;
+        calls.push(name);
+        const scopes = credential === "old" ? original : grantScopes ?? requested;
+        const result = name === "get_my_context" ? { structuredContent: { scopes, companies: ["private"] } }
+          : name === "read_messenger" && !scopes.includes("mcp:messenger:read")
+            ? { isError: true, structuredContent: { code: "MCP_REAUTHORIZATION_REQUIRED", requestedScopes: requested } }
+            : { content: [{ type: "text", text: "ok" }] };
+        return retryFixtureResult(payload, sessionId, result);
+      },
+    });
+    clients.push(client);
+    return client;
+  };
+  t.after(async () => {
+    await Promise.all(clients.map(client => client.close()));
+    await rm(root, { recursive: true, force: true });
+  });
+  return { create, replace, stats, calls, sessions, requested };
+};
+
+test("Codex rotates the session before a peer's grant reaches a write, list or resource", async t => {
+  const { create, replace, stats, calls, sessions } = await parallelCodex(t);
+  const clients = [create(), create(), create()];
+  await Promise.all(clients.map(c => c.initialize()));
+  await replace("peer");
+  await Promise.all([clients[0].call("update_task_title", {}), clients[1].listTools(), clients[2].readResource("ui://test")]);
+  assert.equal(stats.mismatches, 0);
+  assert.equal(sessions.size, 6);
+  assert.deepEqual(calls, ["update_task_title"]);
+  assert.equal(stats.opens, 0);
+});
+
+test("five Codex chats share one browser consent and verify its scopes, including a delayed reconnect", async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const { create, stats, calls, requested } = await parallelCodex(t, { authorize: async () => {
+    started.resolve();
+    await finish.promise;
+  } });
+  const clients = Array.from({ length: 5 }, create);
+  for (const client of clients) assert.equal((await client.call("read_messenger", {})).isError, true);
+  const reconnect = client => client.connect(undefined, true);
+  const first = reconnect(clients[0]);
+  await started.promise;
+  const waiting = clients.slice(1, 4).map(reconnect);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  finish.resolve();
+  for (const reply of await Promise.all([first, ...waiting])) assert.equal(reply.connected, true);
+  assert.equal((await reconnect(clients[4])).connected, true);
+  assert.deepEqual(stats, { opens: 1, writes: 1, mismatches: 0 });
+  assert.equal(calls.filter(n => n === "read_messenger").length, 5, "no automatic business replay");
+  for (const client of clients) {
+    assert.deepEqual((await client.call("get_my_context", {})).structuredContent.scopes, requested);
+    assert.equal((await client.call("get_meeting", {})).content[0].text, "ok");
+    assert.equal((await client.call("read_messenger", {})).content[0].text, "ok");
+  }
+});
+
+test("other native profiles bind every request to their own current grant and share one consent", async t => {
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), "native-consent-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const nativeClient of ["claude-code", "cursor", "antigravity", "generic", "kimi-work", "multitool",
+    "mimo-desktop", "minimax-code", "opencode-desktop", "deepseek-harness"]) {
+    const issuer = nativeClient === "opencode-desktop" ? "https://fippo.to" : "https://trelio.ru";
+    const grant = accessToken => ({ issuer, accessToken, expiresAt: Date.now() + 60_000 });
+    let current = grant("first"), opens = 0, verified = 0;
+    const sessions = new Map();
+    const create = () => createHarnessConnection({ nativeClient,
+      vault: { consentDirectory: path.join(root, nativeClient),
+        read: async () => current, write: async (_origin, _target, next) => { current = next; } },
+      httpJson: async () => ({ body: { issuer, scopes_supported: ["mcp:read", "mcp:messenger:read"] } }),
+      connectOAuth: async () => { opens++; return grant("next"); },
+      httpRequest: async ({ payload, credential, sessionId }) => {
+        if (payload.method === "initialize") {
+          const id = String(sessions.size);
+          sessions.set(id, credential);
+          return retryFixtureResult(payload, id, { protocolVersion: "2025-03-26" });
+        }
+        assert.equal(sessions.get(sessionId), credential, nativeClient);
+        if (payload.params?.name === "get_my_context") {
+          verified++;
+          return retryFixtureResult(payload, sessionId, { structuredContent: { scopes: ["mcp:read", "mcp:messenger:read"] } });
+        }
+        // A success-only schema leaves only the typed challenge in _meta.
+        return retryFixtureResult(payload, sessionId, payload.params?.name === "read_messenger"
+          ? { isError: true, _meta: { "mcp/www_authenticate": ['Bearer error="insufficient_scope", scope="mcp:read mcp:messenger:read"'] } }
+          : {});
+      },
+    });
+    const clients = [create(), create(), create()];
+    try {
+      await Promise.all(clients.map(client => client.call("read_messenger", {})));
+      await Promise.all(clients.slice(0, 2).map(client => client.connect(undefined, true)));
+      await clients[2].call("get_meeting", {});
+      assert.deepEqual({ opens, verified }, { opens: 1, verified: 2 }, nativeClient);
+    } finally { await Promise.all(clients.map(client => client.close())); }
+  }
+});
+
+test("Codex reports only the missing permission after consent and stops the loop", async t => {
+  const { create, stats } = await parallelCodex(t, { grantScopes: ["mcp:read", "mcp:meetings:read"] });
+  const client = create();
+  for (let i = 0; i < 2; ++i) {
+    await client.call("read_messenger", {});
+    await assert.rejects(client.connect(undefined, true), error => {
+      assert.equal(error.code, "REMOTE_MCP_OAUTH_SCOPE_MISMATCH");
+      assert.match(error.message, /mcp:messenger:read/u);
+      assert.doesNotMatch(error.message, /mcp:meetings:read|private|new-1/u);
+      return true;
+    });
+  }
+  assert.equal(stats.opens, 1);
+});
+
+test("Codex waiter cancellation leaves the owner's browser and vault write alone", async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const { create, stats } = await parallelCodex(t, { authorize: async () => {
+    started.resolve();
+    await finish.promise;
+  } });
+  const owner = create(), waiter = create();
+  await Promise.all([owner, waiter].map(c => c.call("read_messenger", {})));
+  const first = owner.connect(undefined, true);
+  await started.promise;
+  const controller = new AbortController();
+  const second = waiter.connect(controller.signal, true);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 60));
+    controller.abort();
+    await assert.rejects(second, { name: "AbortError" });
+    assert.equal(stats.writes, 0);
+  } finally { finish.resolve(); }
+  assert.equal((await first).connected, true);
+  assert.equal((await waiter.connect(undefined, true)).connected, true);
+  assert.deepEqual(stats, { opens: 1, writes: 1, mismatches: 0 });
+});
+
+test("Codex grant changes during initialize isolate overlapping sessions and retire late handshakes", async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const { create, replace, stats, sessions, calls } = await parallelCodex(t, { transport: async (_payload, id) => {
+    if (id !== "session-0") return;
+    started.resolve();
+    await finish.promise;
+  } });
+  const client = create();
+  const old = client.listTools();
+  await started.promise;
+  await replace("peer");
+  try { await Promise.all([client.call("get_meeting", {}), client.listTools()]); }
+  finally { finish.resolve(); }
+  await old;
+  await client.call("update_task_title", {});
+  assert.deepEqual(calls, ["get_meeting", "update_task_title"]);
+  assert.equal(sessions.size, 2, "new readers joined, old handshake did not replace them");
+  assert.equal(stats.mismatches, 0);
+});
+
+test("Codex 403 without a Bearer scope challenge never suggests OAuth or replays the write", async t => {
+  let writes = 0, challenged = false;
+  const server = http.createServer(async (request, response) => {
+    let data = "";
+    for await (const chunk of request) data += chunk;
+    const { id, method } = JSON.parse(data);
+    if (method === "tools/call") {
+      writes++;
+      if (challenged) response.setHeader("WWW-Authenticate",
+        'Bearer error="insufficient_scope", scope="mcp:read mcp:messenger:read"');
+      response.writeHead(403).end("private refusal");
+      return;
+    }
+    const result = method === "initialize" ? { protocolVersion: "2025-03-26" }
+      : { tools: [{ name: "update_task_title", inputSchema: { type: "object" } }] };
+    response.writeHead(200, { "content-type": "application/json", "mcp-session-id": "fixture" });
+    response.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const handler = createCodexMcpHandler({
+    prepare: async ({ input }) => input,
+    connect: () => createHarnessConnection({ nativeClient: "codex",
+      vault: { read: async () => ({ accessToken: "synthetic-grant", expiresAt: Date.now() + 60_000 }) },
+      connectOAuth: () => assert.fail("no implicit login"),
+      httpRequest: (args, options) => remoteMcpHttpRequest(args, { ...options, resolveEndpoint: async () => ({
+        endpoint: new URL(`http://mcp.test:${server.address().port}/mcp`), address: "127.0.0.1", family: 4,
+      }) }),
+    }),
+  });
+  t.after(() => handler.close());
+  await handler(frame("initialize"), { clientInfo });
+  const call = async () => readResult(await handler(frame("tools/call", { name: "update_task_title", arguments: {} })));
+  const refusal = await call();
+  assert.equal(refusal.code, "REMOTE_MCP_ACCESS_DENIED");
+  assert.doesNotMatch(JSON.stringify(refusal), /reauthorize|trelio_connect|private refusal|synthetic-grant/u);
+  assert.equal(writes, 1);
+  challenged = true;
+  const scope = await call();
+  assert.equal(scope.code, "REMOTE_MCP_INSUFFICIENT_SCOPE");
+  assert.match(scope.message, /reauthorize=true/u);
+  assert.equal(writes, 2);
 });
 
 test("standalone and split Codex reuse the same saved grant without OAuth metadata", async () => {
@@ -701,7 +944,7 @@ test("Codex first sign-in joins the same cold Keychain build after its initial c
   timeout: 10_000,
 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const cacheDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-codex-keychain-build-"));
+  const cacheDirectory = await mkdtemp(path.join(await realpath(os.tmpdir()), "trelio-codex-keychain-build-"));
   const compilerStarted = Promise.withResolvers(), completeBuild = Promise.withResolvers();
   const catalogueWaiting = Promise.withResolvers(), connectWaiting = Promise.withResolvers();
   let compiles = 0, waits = 0, keychainReads = 0, oauthStarts = 0, saved = null;
