@@ -90,6 +90,12 @@ Stale input, неизвестный результат mutation и непров�
    запусти `node fippo.mjs bridge cloud <grantId>` с аргументами из ответа.
    Публичный UUID выбирает каталог. Право на работу даёт сессия bridge,
    источник которой сервер подтверждает в `bridge-compatibility`.
+   Для ChatGPT Dot передавай указанное в `cloudRuntime.environment`
+   значение `TRELIO_ORIGIN=https://fippo.to` только процессу запуска.
+   Загрузчик и bridge используют этот адрес. Прежние подключения без
+   этого параметра сохраняют свой адрес и доступ к прежней сессии.
+   Доступ через MCP и сетевой доступ терминала проверяются независимо.
+   Облачная команда не запускает браузерные навыки.
 2. Для каждого действия передавай один JSON через stdin. Начни с
    `{"schemaVersion":1,"operation":"setup","parameters":{"companySlug":"acme"}}`,
    подставив нужную компанию. При `pairing_required` передай только полученные
@@ -119,8 +125,11 @@ Stale input, неизвестный результат mutation и непров�
 `FIPPO_CLOUD_RUNTIME_ROOT` с абсолютным путём к этому репозиторию и выполни
 `npm run test:mcp-content-mutations:integration`. Тест использует
 временные профили, PostgreSQL и локальный сервер, проверяет отзыв доступа
-и сверяет файл с заново загруженной принятой версией. Доступ к терминалу
-в реальном Duet и сохранность его диска проверяются в самом сервисе.
+и сверяет файл с заново загруженной принятой версией. Для черновика
+и принятой версии профиль подписи берётся из проверенной конфигурации
+компании. Используй один и тот же манифест при подписи и сверке результата.
+Доступ к терминалу в реальных Duet и Dot и сохранность диска проверяются
+в каждом сервисе отдельно.
 
 <a id="self-device-enrollment"></a>
 
@@ -1599,7 +1608,8 @@ remote, tracked/staged-файлами, parent worktree или неоднозна
 не изменяется и требует отдельной папки. Standalone Git нужен
 bridge для его временных и Run-репозиториев, а не самой папке онбординга.
 
-Production bridge использует `https://trelio.ru` как canonical control plane.
+Production bridge использует `https://trelio.ru` для прежних подключений
+и `https://fippo.to` для облачного профиля с этим точным адресом загрузчика.
 После compatibility он делает один authenticated content-free routing lookup по
 exact company slug либо Workspace UUID. Ответ переводит data requests на
 `https://e2ee.trelio.ru` только для live state `encrypted`; plain, transition и

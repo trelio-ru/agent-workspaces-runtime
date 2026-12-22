@@ -360,7 +360,6 @@ const BENIGN_WORKSPACE_FILE_NAMES = new Set([
   "desktop.ini",
 ]);
 const MAX_BENIGN_WORKSPACE_FILE_BYTES = 1024 * 1024;
-const DEFAULT_ORIGIN = "https://trelio.ru";
 const PRODUCTION_ENCRYPTED_DATA_PLANE_ORIGIN = "https://e2ee.trelio.ru";
 const PLUGIN_VERSION_HEADER = "x-trelio-agent-workspaces-version";
 const HOST_RUNTIME_VERSION_HEADER = "x-trelio-host-runtime-version";
@@ -395,6 +394,13 @@ export const workspaceBridgeClientProfile = (environment = process.env) => {
 };
 const WORKSPACE_CLIENT_PROFILE = workspaceBridgeClientProfile();
 const CLOUD_GRANT_ID = WORKSPACE_CLIENT_PROFILE?.startsWith("cloud-") ? WORKSPACE_CLIENT_PROFILE.slice(6) : null;
+// The public loader selects the Fippo origin for new ChatGPT cloud
+// profiles. Keep its choice through pairing, compatibility and device
+// approval. Only that exact production origin can replace the legacy
+// default, never a hostname supplied by a tool call. Existing clients and
+// cloud invocations without the selector retain their current credentials.
+const DEFAULT_ORIGIN = CLOUD_GRANT_ID && process.env.TRELIO_ORIGIN === "https://fippo.to"
+  ? "https://fippo.to" : "https://trelio.ru";
 export const workspaceBridgeClientEnvironment = () => WORKSPACE_CLIENT_PROFILE
   ? { TRELIO_WORKSPACE_CLIENT_PROFILE: WORKSPACE_CLIENT_PROFILE } : {};
 export const workspaceBridgeCredentialAccount = (origin, environment) => {
@@ -18464,6 +18470,13 @@ const uploadEncryptedAgentWorkspaceBrowserProjection = async (input) => {
   return uploadIncrementalEncryptedWorkspaceProjection({ ...input, storage });
 };
 
+// The upload body does not carry the encryption suite. Both the initial
+// signature and a read-back after an uncertain publish must use the same
+// device and scope from the opened Run. Omitting the suite on just one
+// path selects the historical v1 default even in a v2 company.
+export const buildWorkspaceUploadManifest = (binding, revisionKind, record) =>
+  buildEncryptedAgentWorkspaceRevisionRecord({ ...record, ...binding, revisionKind });
+
 const uploadEncryptedAgentWorkspaceRevision = async ({
   metadata,
   metadataPath,
@@ -18510,14 +18523,13 @@ const uploadEncryptedAgentWorkspaceRevision = async ({
         ...(derivedArtifactsSha256 ? { derivedArtifactsSha256 } : {}) };
       return { ...record, leaseId: metadata.leaseId, uploadId: file.uploadId,
         signature: await signCompanyEncryptionRecord(companyEncryption.device.privateKeys.signingPrivateKey,
-          buildEncryptedAgentWorkspaceRevisionRecord({ ...record, companyId: binding.companyId,
-            workspaceId: binding.workspaceId, runId: binding.runId, revisionKind })) };
+          buildWorkspaceUploadManifest(binding, revisionKind, record)) };
     },
   });
   reportFinishProgress("publishing");
   return publishEncryptedWorkspaceRecord({ metadata, kind: revisionKind, api,
     retry: withEncryptedWorkspaceRequestRetry,
-    record: buildEncryptedAgentWorkspaceRevisionRecord({ ...body, ...binding, revisionKind }), signature: body.signature,
+    record: buildWorkspaceUploadManifest(binding, revisionKind, body), signature: body.signature,
     publish: async () => (await api(
     `/api/agent-workspaces/runs/${metadata.runId}/encrypted-storage/${revisionKind === "draft" ? "draft" : "candidate"}`,
     { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },

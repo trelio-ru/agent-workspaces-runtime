@@ -94,6 +94,29 @@ test("cloud bridge uses a separate public grant profile before loading credentia
   }
 });
 
+test("only the cloud profile uses the loader's exact Fippo origin for control and encrypted routing", async () => {
+  // Import afresh for every launcher profile. A previous import in this
+  // process would have already selected the credential store and origin.
+  const workspace = new URL("../host-runtime/scripts/trelio-workspace.mjs", import.meta.url);
+  const code = `
+    const api = await import(${JSON.stringify(workspace.href)});
+    const origin = api.normalizeOrigin();
+    const encrypted = api.resolveEncryptedDataPlaneOrigin(origin, "https://e2ee.trelio.ru");
+    process.stdout.write(JSON.stringify({ origin, encrypted }));
+  `;
+  const cloud = "cloud-" + randomUUID();
+  for (const [profile, requested, expected] of [
+    [cloud, "https://fippo.to", "https://fippo.to"],
+    [cloud, "", "https://trelio.ru"],
+    ["generic", "https://fippo.to", "https://trelio.ru"],
+    [cloud, "https://fippo.to.example", "https://trelio.ru"],
+  ]) {
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "--eval", code],
+      { env: { ...process.env, TRELIO_WORKSPACE_CLIENT_PROFILE: profile, TRELIO_ORIGIN: requested } });
+    assert.deepEqual(JSON.parse(stdout), { origin: expected, encrypted: "https://e2ee.trelio.ru" });
+  }
+});
+
 test("cloud bridge reveals only the public pairing and rejects a different source grant", async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "fippo-cloud-"));
   t.after(() => fs.rm(home, { force: true, recursive: true }));

@@ -165,6 +165,7 @@ import {
   resolveBridgeDataPlaneRoutingResponse,
   resolveCompanyEncryptionRequestOrigin,
   resolveEncryptedDataPlaneOrigin,
+  buildWorkspaceUploadManifest,
   resolveReusableEncryptedDraftRevision,
   shouldFallbackFromEncryptedDraftPromotion,
   shouldUploadEncryptedDerivedArtifactPayloads,
@@ -189,6 +190,9 @@ import {
 } from "../host-runtime/scripts/trelio-workspace-directory.mjs";
 import {
   COMPANY_ENCRYPTION_SUITE,
+  COMPANY_ENCRYPTION_PQ_SUITE,
+  signCompanyEncryptionRecord,
+  verifyCompanyEncryptionRecord,
   createAgentEncryptionDevice,
   decryptFileFromCompanyContainer,
   encryptCompanyPayload,
@@ -313,6 +317,23 @@ test("working-folder binding lookup walks ancestors and rejects lookalike instru
     );
   } finally {
     await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+});
+
+test("encrypted cloud uploads sign the same company suite during draft, acceptance and read-back", async () => {
+  for (const suite of [COMPANY_ENCRYPTION_SUITE, COMPANY_ENCRYPTION_PQ_SUITE]) {
+    const device = await createAgentEncryptionDevice(suite);
+    const binding = { suite, companyId: "company", workspaceId: "folder", runId: "run", baseHead: "a".repeat(40),
+      scopeId: "scope", scopeEpoch: 1, writerDeviceId: "device", fencingToken: 4 };
+    const record = { workspaceHead: "b".repeat(40), ciphertextSha256: "c".repeat(64), ciphertextSizeBytes: 120 };
+    for (const kind of ["draft", "accepted"]) {
+      const manifest = buildWorkspaceUploadManifest(binding, kind, record);
+      assert.equal(manifest.suite, suite);
+      const signature = await signCompanyEncryptionRecord(device.privateKeys.signingPrivateKey, manifest);
+      const published = buildWorkspaceUploadManifest(binding, kind, { ...record, signature, uploadId: "upload", leaseId: "lease" });
+      assert.deepEqual(published, manifest);
+      assert.equal(await verifyCompanyEncryptionRecord(device.publicSigningJwk, published, signature), true);
+    }
   }
 });
 
