@@ -1427,19 +1427,35 @@ const withOAuthConsent = async (directory, signal, operation) => {
   // An in-memory adapter has no OS account. Native vaults supply their
   // own account directory, independently of the chat's working directory.
   if (!directory) return operation(false);
-  let entered = false;
-  const run = joined => withBrowserAccountState(directory, () => {
+  let entered = false, operationError;
+  const run = joined => withBrowserAccountState(directory, async () => {
     entered = true;
-    return operation(joined);
+    try { return await operation(joined); }
+    catch (error) { operationError = error; throw error; }
   }, { signal, waitMs: joined ? OAUTH_CALLBACK_TIMEOUT_MS : 1 });
   try {
-    return await run(false);
+    try { return await run(false); }
+    catch (error) {
+      // Retry acquisition only. In particular, a failed token exchange
+      // or a lost vault write response must never repeat the callback.
+      if (entered || error?.code !== "BROWSER_SESSION_STATE_BUSY") throw error;
+      return await run(true);
+    }
   } catch (error) {
-    // Retry acquisition only. In particular, a failed token exchange
-    // or a lost vault write response must never repeat the callback.
-    if (entered || error?.code !== "BROWSER_SESSION_STATE_BUSY") throw error;
-    return run(true);
+    if (error === operationError || signal?.aborted || error?.name === "AbortError") throw error;
+    // Private path/lock diagnostics must not escape through a provider tool.
+    if (error?.code === "BROWSER_SESSION_STATE_BUSY") throw new RemoteMcpOAuthError(
+      "REMOTE_MCP_OAUTH_BUSY", "В другом чате ещё идёт вход. Новое окно не открывалось.");
+    throw new RemoteMcpOAuthError("REMOTE_MCP_OAUTH_STORE_UNAVAILABLE", "Локальное хранилище OAuth недоступно.");
   }
+};
+
+// Keep one identity grammar for the short vault transaction and the longer
+// consent. Forget and refresh must remain possible with a browser still open.
+const oauthStateDirectory = (origin, resolved) => {
+  const namespace = currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null;
+  return path.join(path.dirname(resolveRemoteMcpCredentialFile(resolved.localIdentity)),
+    "oauth-state", remoteMcpOAuthSessionAccount(origin, resolved, namespace));
 };
 
 // All writers (refresh, connect and forget) share the exact same vault-cell
@@ -1448,9 +1464,7 @@ const withOAuthConsent = async (directory, signal, operation) => {
 const withOAuthCredentialState = async (origin, resolved, operation, {
   signal, withCredentialState = withBrowserAccountState,
 } = {}) => {
-  const namespace = currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null;
-  const directory = path.join(path.dirname(resolveRemoteMcpCredentialFile(resolved.localIdentity)),
-    "oauth-state", remoteMcpOAuthSessionAccount(origin, resolved, namespace));
+  const directory = oauthStateDirectory(origin, resolved);
   let operationError;
   try {
     return await withCredentialState(directory, async () => {
@@ -1542,7 +1556,9 @@ const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, cre
     if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") throw error;
     const vault = createOAuthVault(resolved);
     const session = await useOAuthVault(() => vault.read(origin, resolved));
-    if (!session || session.refreshInProgress) throw error;
+    // A delayed 403 belongs to the credential sent on that request. It
+    // cannot authorize asking for more rights on a replacement account.
+    if (!session || session.refreshInProgress || oauthGrantObservation(session) !== challenge.grant) throw error;
     const prior = new Set(session.requestedScopes ?? authentication.scopes);
     const missing = [...new Set(requested.filter(scope => !prior.has(scope)))];
     if (missing.length === 0) throw error;
@@ -2102,7 +2118,13 @@ export const remoteMcpHttpRequest = ({
           remoteMcpHttpStatuses.set(httpError, statusCode);
           if (statusCode === 401 || statusCode === 403) {
             const challenge = parseRemoteMcpBearerChallenge(incoming.headers["www-authenticate"]);
-            if (challenge) remoteMcpOAuthChallenges.set(httpError, challenge);
+            if (challenge) remoteMcpOAuthChallenges.set(httpError, {
+              ...challenge,
+              // Only an optional-scope continuation needs the original
+              // bearer identity. The private WeakMap never reaches the wire.
+              ...(statusCode === 403 && config.authentication?.optionalScopes && credential
+                ? { grant: oauthGrantObservation({ accessToken: credential }) } : {}),
+            });
           }
           if (isTransientGatewayStatus(statusCode)) transientRemoteHttpFailures.add(httpError);
           // Only this complete, bounded JSON-RPC rejection proves that the
@@ -7514,88 +7536,95 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
       return buildTextResult(compactRemoteDoctorPayload(await doctorRemoteMcp(origin, resolved, { signal, httpRequest }), rawArguments));
     }
     if (oauth) {
-      const { authentication } = resolved.remoteMcp.config;
-      const vault = createOAuthVault(resolved);
-      let stepUp;
-      let previousSession;
-      let resourceMetadataUrl;
       if (setupDecision === "no_access") {
         await writeRemoteOAuthSetupPreference(origin, resolved, "no_access", signal);
         return buildTextResult({ skillId: resolved.skill.id, oauthSetup: { state: "no_access" } });
       }
-      // Re-enable prompting only through an explicit user request. Recording
-      // this before handoff lets a later denial win even while the browser is open.
+      // Record an explicit retry before waiting. A later refusal must win
+      // even if another host is already waiting on a browser callback.
       if (setupDecision === "retry") await writeRemoteOAuthSetupPreference(origin, resolved, "allow", signal);
-      if (stepUpId !== undefined) {
-        const account = remoteOAuthStepUpAccount(origin, resolved);
-        stepUp = remoteOAuthStepUps().get(account);
-        if (stepUp?.id !== stepUpId || stepUp.expiresAt <= Date.now()) {
-          throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Продолжение входа устарело. Повторно проверьте доступ к операции.");
-        }
-        remoteOAuthStepUps().delete(account);
-        previousSession = await useOAuthVault(() => vault.read(origin, resolved));
-        if (!previousSession || previousSession.refreshInProgress || oauthGrantObservation(previousSession) !== stepUp.grant) {
-          throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Подключение изменилось. Повторно проверьте доступ к операции.");
-        }
-        resourceMetadataUrl = stepUp.resourceMetadataUrl;
-      } else {
-        try {
-          const currentToken = await loadCredential(origin, resolved, { signal });
-          await doctorWithCredential(resolved, currentToken, { signal, httpRequest });
-          return buildTextResult({
-            connected: true,
-            alreadyConnected: true,
-            skillId: resolved.skill.id,
-            configFingerprint: resolved.remoteMcp.configFingerprint,
-            credentialStored: "os_protected_local_device",
-          });
-        } catch (error) {
-          if (![
-            "REMOTE_MCP_OAUTH_RECONNECT_REQUIRED",
-            "REMOTE_MCP_OAUTH_REJECTED",
-            "REMOTE_MCP_AUTH_REJECTED",
-          ].includes(error?.code)) throw error;
-          resourceMetadataUrl = remoteMcpOAuthChallenges.get(error)?.resource_metadata;
-        }
-      }
-      if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
-        throw remoteOAuthSetupRequired(resolved, true);
-      }
-      let clientCredential;
-      if (authentication.tokenEndpointAuthMethod) {
-        const saved = previousSession ?? await useOAuthVault(() => vault.read(origin, resolved));
-        clientCredential = saved?.clientCredential;
-        if (!clientCredential) {
-          clientCredential = await collectConfidentialOAuthCredential(origin, resolved, signal);
-        }
-      }
-      const session = await authorizeOAuth(resolved.remoteMcp.config, {
-        resolveEndpoint: resolveSafeRemoteMcpEndpoint,
-        resourceDiscovery: true,
-        resourceMetadataUrl,
-        clientCredential,
-        previousSession,
-        additionalScopes: stepUp?.additionalScopes,
-        probeResourceMetadata: (probeSignal) => probeRemoteMcpOAuthResource(resolved.remoteMcp.config, probeSignal),
-        signal,
-      });
-      await doctorWithCredential(resolved, session.accessToken, { signal, httpRequest });
-      throwIfAborted(signal);
-      await currentWorkspaceExecutionProfile()?.assertRemoteMcpCurrent?.(signal);
-      await withOAuthCredentialState(origin, resolved, async () => {
-        if (stepUp) {
-          const current = await useOAuthVault(() => vault.read(origin, resolved));
-          if (current?.refreshInProgress || oauthGrantObservation(current) !== stepUp.grant) {
-            throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Подключение изменилось во время входа. Повторно проверьте доступ к операции.");
+      const directory = path.join(oauthStateDirectory(origin, resolved), "consent");
+      return withOAuthConsent(directory, signal, async joined => {
+        await currentWorkspaceExecutionProfile()?.assertRemoteMcpCurrent?.(signal);
+        throwIfAborted(signal);
+        const { authentication } = resolved.remoteMcp.config;
+        const vault = createOAuthVault(resolved);
+        const read = () => useOAuthVault(() => vault.read(origin, resolved));
+        const changed = () => new RemoteMcpHostError(
+          stepUpId ? "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" : "REMOTE_MCP_OAUTH_CONNECTION_CHANGED",
+          "Подключение изменилось во время входа. Повторно проверьте доступ к операции.");
+        const connected = alreadyConnected => buildTextResult({
+          connected: true,
+          ...(alreadyConnected && { alreadyConnected: true }),
+          skillId: resolved.skill.id,
+          configFingerprint: resolved.remoteMcp.configFingerprint,
+          credentialStored: "os_protected_local_device",
+        });
+        let stepUp, resourceMetadataUrl, saved;
+        if (stepUpId !== undefined) {
+          // The continuation is single-use and can expire while waiting for
+          // the account. Only its original caller can supply this consent.
+          const account = remoteOAuthStepUpAccount(origin, resolved);
+          stepUp = remoteOAuthStepUps().get(account);
+          if (stepUp?.id !== stepUpId || stepUp.expiresAt <= Date.now()) {
+            throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Продолжение входа устарело. Повторно проверьте доступ к операции.");
+          }
+          remoteOAuthStepUps().delete(account);
+          saved = await read();
+          if (!saved || saved.refreshInProgress || oauthGrantObservation(saved) !== stepUp.grant) throw changed();
+          resourceMetadataUrl = stepUp.resourceMetadataUrl;
+        } else {
+          // Every waiter validates its own credential and live declaration.
+          // Never pass an in-memory token or a doctor's result to a peer.
+          let token;
+          try {
+            token = await loadCredential(origin, resolved, { signal });
+            await doctorWithCredential(resolved, token, { signal, httpRequest });
+            return connected(true);
+          } catch (error) {
+            if (!["REMOTE_MCP_OAUTH_RECONNECT_REQUIRED", "REMOTE_MCP_OAUTH_REJECTED",
+              "REMOTE_MCP_AUTH_REJECTED"].includes(error?.code)) throw error;
+            resourceMetadataUrl = remoteMcpOAuthChallenges.get(error)?.resource_metadata;
+            saved = await read();
+            // Forget or rotation can also race a provider's 401 response.
+            if (token && token !== saved?.accessToken) throw changed();
           }
         }
-        await useOAuthVault(() => vault.write(origin, resolved, session));
-      }, { signal });
-      return buildTextResult({
-        connected: true,
-        skillId: resolved.skill.id,
-        configFingerprint: resolved.remoteMcp.configFingerprint,
-        credentialStored: "os_protected_local_device",
+        if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
+          throw remoteOAuthSetupRequired(resolved, true);
+        }
+        if (joined) throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_REJECTED",
+          "В другом чате не удалось подтвердить доступ. Новое окно не открывалось.");
+        let clientCredential;
+        if (authentication.tokenEndpointAuthMethod) {
+          clientCredential = saved?.clientCredential ?? await collectConfidentialOAuthCredential(origin, resolved, signal);
+        }
+        const session = await authorizeOAuth(resolved.remoteMcp.config, {
+          resolveEndpoint: resolveSafeRemoteMcpEndpoint,
+          resourceDiscovery: true,
+          resourceMetadataUrl,
+          clientCredential,
+          previousSession: stepUp ? saved : undefined,
+          additionalScopes: stepUp?.additionalScopes,
+          probeResourceMetadata: (probeSignal) => probeRemoteMcpOAuthResource(resolved.remoteMcp.config, probeSignal),
+          signal,
+        });
+        await doctorWithCredential(resolved, session.accessToken, { signal, httpRequest });
+        // Hold the writer lock only for the final comparison and save. A
+        // browser callback has no right to reverse a newer refusal, forget
+        // or refresh. Keep an uncertain refresh fence until explicit recovery.
+        await withOAuthCredentialState(origin, resolved, async () => {
+          if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
+            throw remoteOAuthSetupRequired(resolved, true);
+          }
+          const current = await read();
+          if (current?.accessToken !== saved?.accessToken || current?.refreshInProgress !== saved?.refreshInProgress) {
+            throw changed();
+          }
+          throwIfAborted(signal);
+          await useOAuthVault(() => vault.write(origin, resolved, session));
+        }, { signal });
+        return connected(false);
       });
     }
     await collectCredentialThroughLoopback(origin, resolved, { signal });
