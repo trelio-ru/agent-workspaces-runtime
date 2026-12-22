@@ -136,6 +136,7 @@ import {
   decryptFileFromCompanyContainer,
   encryptFileToCompanyContainer,
   encryptCompanyPayload,
+  openDotBrowserDevice,
   openScopePrivateKey,
   signCompanyEncryptionRecord,
   unlockRememberedAgentEncryptionDevice,
@@ -7362,6 +7363,61 @@ export const waitForCompanyDeviceSelfEnrollment = async ({
   } finally { clearTimeout(deadlineTimer); }
 };
 
+// This result contains only the page URL and a digest of the public request.
+class DotBrowserRequired extends Error {
+  constructor(url, comparisonCode) {
+    super("FIPPO_DOT_BROWSER_REQUIRED");
+    this.url = url;
+    this.comparisonCode = comparisonCode;
+  }
+}
+
+// A fresh Dot machine has no persistent HOME. Generate one short-lived
+// recipient in its owner-only config, never in a Run folder or the checkout.
+// This recipient is not registered and cannot read company data. A new setup
+// process on this machine can poll without creating another agent identity.
+const receiveDotBrowserDevice = async ({ origin, token, runtime, paths, signal }) => {
+  const { company, viewer, suite } = runtime;
+  const digest = value => crypto.createHash("sha256").update(canonicalJson(value)).digest("hex");
+  const slot = digest({ companyId: company.id, userId: viewer.userId, grantId: CLOUD_GRANT_ID, suite });
+  const file = path.join(paths.companyDirectory, "dot-recipient.json");
+  const url = new URL("/" + encodeURIComponent(company.slug) + "/?dotDevice=1", origin).href;
+  const post = async (action, data) => readJsonResponse(await request(
+    origin, token, "/api/agent-workspaces/encryption/dot-browser/" + action, {
+      method: "POST", signal, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ companySlug: company.slug, ...data }),
+    },
+  ));
+  // Compute the code from our own recipient, never echo a code or a target
+  // public key supplied by the relay. This also binds the browser slot to
+  // the expected user, grant, company and suite across a new PKCE pairing.
+  const challengeFor = (id, publicEncryptionJwk) => ({
+    purpose: "dot-device-v1", suite, slot, id, publicEncryptionJwk,
+  });
+  const pending = await readPrivateJsonFile(file);
+  if (pending.slot === slot && UUID_PATTERN.test(pending.id)) {
+    const recipient = await unlockRememberedAgentEncryptionDevice(pending);
+    const challenge = challengeFor(pending.id, recipient.publicEncryptionJwk);
+    const code = digest(challenge).slice(0, 32);
+    const result = await post("poll", { code });
+    if (result.status === "waiting") throw new DotBrowserRequired(url, code);
+    // An expired or collected response cannot be reused. Drop the temporary
+    // key even if the ciphertext is malformed. Never enroll a fallback key.
+    await fs.rm(file);
+    if (result.status === "sealed") return openDotBrowserDevice(recipient, challenge, result.envelope);
+    if (result.status !== "expired") throw new Error("FIPPO_DOT_DEVICE_INVALID");
+  }
+
+  const recipient = await createAgentEncryptionDevice(suite);
+  const wrapped = await wrapAndRememberAgentEncryptionDevice({
+    device: recipient, encryptionSecret: crypto.randomBytes(32).toString("base64url"), companyId: company.id,
+  });
+  const { id } = await post("start", { publicEncryptionJwk: recipient.publicEncryptionJwk });
+  if (!UUID_PATTERN.test(id)) throw new Error("FIPPO_DOT_DEVICE_INVALID");
+  await writePrivateJsonFile(file, { ...wrapped, slot, id });
+  throw new DotBrowserRequired(url, digest(challengeFor(id, recipient.publicEncryptionJwk)).slice(0, 32));
+};
+
 /**
  * Open the company scope for the local bridge without ever placing a private
  * key or the user's phrase in argv, stdout, a Workspace, or an API request.
@@ -7372,6 +7428,7 @@ export const ensureCompanyEncryptionContext = async ({
   token,
   company,
   collectEncryptionKey = collectCompanyEncryptionKeyThroughLoopback,
+  dotBrowser = false,
   existingOnly = false,
   signal,
 }) => {
@@ -7428,7 +7485,9 @@ export const ensureCompanyEncryptionContext = async ({
     let encryptionSecret = initialRuntime.selfEnrollmentSupported === true
       ? crypto.randomBytes(32).toString("base64url")
       : await collectEncryptionKey({ companyName: initialRuntime.company.name });
-    const generatedDevice = await createAgentEncryptionDevice(initialRuntime.suite);
+    const generatedDevice = CLOUD_GRANT_ID && dotBrowser
+      ? await receiveDotBrowserDevice({ origin, token, runtime: initialRuntime, paths, signal })
+      : await createAgentEncryptionDevice(initialRuntime.suite);
     const wrapped = await wrapAndRememberAgentEncryptionDevice({
       device: generatedDevice,
       encryptionSecret,
@@ -7641,6 +7700,7 @@ const setupCompanyEncryption = async (origin, options) => {
     requestOrigin: routing.requestOrigin,
     token,
     company: { slug: companySlug },
+    dotBrowser: options.dotBrowser === true,
   });
   const result = companyEncryption
     ? {
@@ -22228,7 +22288,8 @@ const runCloudAction = async (origin, grantId) => {
     if (input?.schemaVersion !== 1) throw new Error("FIPPO_CLOUD_INPUT_INVALID");
     if (input.operation === "setup") {
       await requireGitRuntime();
-      await setupCompanyEncryption(origin, { company: input.parameters?.companySlug, json: true });
+      await setupCompanyEncryption(origin, { company: input.parameters?.companySlug, json: true,
+        dotBrowser: input.parameters?.deviceStorage === "dot_browser" });
       return;
     }
     if (input.route) {
@@ -22246,6 +22307,8 @@ const runCloudAction = async (origin, grantId) => {
     if (error instanceof BridgePairingRequiredError) {
       const { pairingId, deviceName } = error.pairing;
       emit({ status: "pairing_required", pairingId, deviceName });
+    } else if (error instanceof DotBrowserRequired) {
+      emit({ status: "browser_required", url: error.url, comparisonCode: error.comparisonCode });
     } else if (error instanceof CloudDeviceApprovalRequired) {
       emit({ status: "approval_required", url: error.url, fingerprint: error.fingerprint });
     } else if (error instanceof BridgePluginUpgradeRequiredError) {

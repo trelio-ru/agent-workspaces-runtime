@@ -463,6 +463,59 @@ export const wrapAndRememberAgentEncryptionDevice = async ({
   }
 };
 
+// Browser delivery and local unlock must compute exactly the same agent
+// identity. Browser and disk metadata never select the active public keys.
+const importAgentDeviceBundle = async (privateBundle, suite) => {
+  const publicKeyFromPrivate = (key, purpose) => {
+    if (suite === COMPANY_ENCRYPTION_SUITE) return publicJwkFromPrivate(key, purpose);
+    const { priv: _priv, ...publicKey } = key;
+    return normalizeCompanyPqPublicKey(publicKey, purpose);
+  };
+  const publicEncryptionJwk = publicKeyFromPrivate(
+    privateBundle.encryptionPrivateJwk,
+    "encryption",
+  );
+  const publicSigningJwk = publicKeyFromPrivate(
+    privateBundle.signingPrivateJwk,
+    "signing",
+  );
+
+  // Plugin 1.14.2 included JWK `key_ops` in its fingerprint while the
+  // browser and backend protocol deliberately exclude export metadata.
+  // Keep the persisted fingerprint only for authenticating the legacy AAD
+  // above, then rebuild the live identity from the decrypted private keys so
+  // an existing device can register without replacing its key pair.
+  return {
+    suite,
+    publicEncryptionJwk,
+    publicSigningJwk,
+    fingerprint: calculateKeyFingerprint({ suite, publicEncryptionJwk, publicSigningJwk }),
+    privateBundle,
+    privateKeys: await importPrivateKeys(privateBundle, suite),
+  };
+};
+
+// Only an ephemeral terminal recipient can open the browser's response.
+// The signed setup command constructed the AAD locally before the exchange.
+// Return an ordinary agent device so registration, revocation and scope
+// access use precisely the existing protocol.
+export const openDotBrowserDevice = async (recipient, challenge, envelope) => {
+  const plaintext = await hpkeOpen({
+    recipientPrivateKey: recipient.privateKeys.encryptionPrivateKey,
+    recipientPrivateJwk: recipient.privateBundle.encryptionPrivateJwk,
+    envelope, aad: challenge,
+  });
+  try {
+    const { privateBundle, fingerprint } = JSON.parse(textDecoder.decode(plaintext));
+    if (privateBundle?.suite !== challenge.suite) throw new Error("FIPPO_DOT_DEVICE_INVALID");
+    const device = await importAgentDeviceBundle(privateBundle, challenge.suite);
+    if (device.fingerprint !== fingerprint) throw new Error("FIPPO_DOT_DEVICE_INVALID");
+    return device;
+  } finally {
+    plaintext.fill(0);
+  }
+};
+
 export const unlockRememberedAgentEncryptionDevice = async ({ record, trustedUnlockKey }) => {
   if (
     record?.format !== "trelio-agent-encryption-device"
@@ -513,33 +566,7 @@ export const unlockRememberedAgentEncryptionDevice = async ({ record, trustedUnl
       )),
     ));
     const privateBundle = JSON.parse(textDecoder.decode(plaintext));
-    const publicKeyFromPrivate = (key, purpose) => {
-      if (suite === COMPANY_ENCRYPTION_SUITE) return publicJwkFromPrivate(key, purpose);
-      const { priv: _priv, ...publicKey } = key;
-      return normalizeCompanyPqPublicKey(publicKey, purpose);
-    };
-    const publicEncryptionJwk = publicKeyFromPrivate(
-      privateBundle.encryptionPrivateJwk,
-      "encryption",
-    );
-    const publicSigningJwk = publicKeyFromPrivate(
-      privateBundle.signingPrivateJwk,
-      "signing",
-    );
-
-    // Plugin 1.14.2 included JWK `key_ops` in its fingerprint while the
-    // browser and backend protocol deliberately exclude export metadata.
-    // Keep the persisted fingerprint only for authenticating the legacy AAD
-    // above, then rebuild the live identity from the decrypted private keys so
-    // an existing device can register without replacing its key pair.
-    return {
-      ...record,
-      publicEncryptionJwk,
-      publicSigningJwk,
-      fingerprint: calculateKeyFingerprint({ suite, publicEncryptionJwk, publicSigningJwk }),
-      privateBundle,
-      privateKeys: await importPrivateKeys(privateBundle, suite),
-    };
+    return { ...record, ...await importAgentDeviceBundle(privateBundle, suite) };
   } catch (error) {
     throw new Error("Не удалось открыть локальный ключ агента.", { cause: error });
   } finally {

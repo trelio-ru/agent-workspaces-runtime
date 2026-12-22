@@ -21,6 +21,7 @@ import {
   encryptFileToCompanyContainer,
   hpkeOpen,
   hpkeSeal,
+  openDotBrowserDevice,
   readExact,
   signCompanyEncryptionRecord,
   verifyCompanyEncryptionRecord,
@@ -28,6 +29,33 @@ import {
   writeAll,
   wrapAndRememberAgentEncryptionDevice,
 } from "../host-runtime/scripts/trelio-company-encryption.mjs";
+
+for (const suite of [COMPANY_ENCRYPTION_SUITE, COMPANY_ENCRYPTION_PQ_SUITE]) {
+  test("Dot restores one device only for the bound terminal and grant " + suite, async () => {
+    const device = await createAgentEncryptionDevice(suite);
+    const { privateBundle, fingerprint } = device;
+    const slot = randomBytes(32).toString("hex");
+    const first = await createAgentEncryptionDevice(suite);
+    const second = await createAgentEncryptionDevice(suite);
+    for (const recipient of [first, second]) {
+      const aad = { suite, purpose: "dot-device-v1", id: crypto.randomUUID(), slot,
+        publicEncryptionJwk: recipient.publicEncryptionJwk };
+      const seal = data => hpkeSeal({ recipientPublicEncryptionJwk: recipient.publicEncryptionJwk,
+        plaintext: Buffer.from(JSON.stringify(data)), aad });
+      const envelope = await seal({ suite, fingerprint, privateBundle });
+      const restored = await openDotBrowserDevice(recipient, aad, envelope);
+      assert.equal(restored.fingerprint, fingerprint);
+      const signature = await signCompanyEncryptionRecord(restored.privateKeys.signingPrivateKey, aad);
+      assert.equal(await verifyCompanyEncryptionRecord(device.publicSigningJwk, aad, signature), true);
+      await assert.rejects(openDotBrowserDevice(recipient === first ? second : first, aad, envelope));
+      for (const field of ["slot", "id", "purpose"]) {
+        await assert.rejects(openDotBrowserDevice(recipient, { ...aad, [field]: "other" }, envelope));
+      }
+      await assert.rejects(openDotBrowserDevice(recipient, aad,
+        await seal({ suite, fingerprint: recipient.fingerprint, privateBundle })), /FIPPO_DOT_DEVICE_INVALID/u);
+    }
+  });
+}
 
 test("encrypted file helpers complete short reads and writes", async () => {
   const source = Buffer.from("short IO must not truncate encrypted frames", "utf8");
