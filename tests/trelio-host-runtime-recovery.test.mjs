@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import {
   HostRuntimeRecoveryError, parseHostRuntimeRecoveryError,
@@ -252,11 +252,11 @@ test("MCP observes an early initialize write rejection and keeps private process
       if (args.at(-1) === "__update") queueMicrotask(() => child.emit("close", 0));
       else {
         child.stdout = new PassThrough();
-        child.stdin = { write: (_frame, callback) => {
+        child.stdin = new Writable({ write(_frame, _encoding, callback) {
           const error = new Error("PRIVATE_CANARY");
           child.emit("error", error);
           callback(error);
-        } };
+        } });
       }
       return child;
     },

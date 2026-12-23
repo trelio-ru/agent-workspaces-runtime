@@ -2565,6 +2565,78 @@ test("Codex switches an idle MCP to the installed runtime without resending tool
   assert.equal(closed, true);
 });
 
+test("a lost upgraded host is reopened once for fresh calls, even after a failed replacement", async () => {
+  const delivered = [];
+  let alive = true, starts = 0, oldCalls = 0;
+  const harness = createStdioHarness(async () => {
+    oldCalls++;
+    throw new TrelioApiError(409, "Update required", null, "AGENT_WORKSPACE_HOST_RUNTIME_UPGRADE_REQUIRED");
+  }, {
+    startRuntimeDelegate: async ({ existingInitializeResult, enqueueResponse }) => {
+      const generation = ++starts;
+      if (generation > 1) assert.equal(existingInitializeResult.protocolVersion, "2025-06-18");
+      // A transient failure must not route subsequent work through the
+      // disallowed version, or retain a permanently rejected launch promise.
+      if (generation === 2) throw new Error("Unavailable");
+      return {
+        isReady: () => generation !== 1 || alive,
+        close: async () => {},
+        forward: async message => {
+          delivered.push([generation, message.id]);
+          await enqueueResponse({ jsonrpc: "2.0", id: message.id, result: {} });
+        },
+      };
+    },
+  });
+  const invoke = id => harness.send({ jsonrpc: "2.0", method: "tools/call", id,
+    params: { name: "continue_trelio_local_action", arguments: {} } });
+  try {
+    harness.send({ jsonrpc: "2.0", id: 0, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {} } });
+    await harness.waitForFrame(f => f.id === 0);
+    invoke(1);
+    await harness.waitForFrame(f => f.id === 1);
+    alive = false;
+    invoke(2);
+    assert.equal((await harness.waitForFrame(f => f.id === 2)).error.data.code, "TRELIO_HOST_RUNTIME_HANDOFF_FAILED");
+    invoke(3);
+    invoke(4);
+    await harness.waitForFrame(f => f.id === 4);
+    assert.equal(oldCalls, 1);
+    assert.equal(starts, 3);
+    assert.deepEqual(delivered, [[1, 1], [3, 3], [3, 4]]);
+  } finally { await harness.close(); }
+});
+
+test("delegate EPIPE settles a write once even when exit and a late answer follow", async () => {
+  const responses = [];
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.kill = () => queueMicrotask(() => child.emit("exit", 1, null));
+  const hello = { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "test", version: "3.0.4" } };
+  child.stdin.on("data", line => {
+    const frame = JSON.parse(line);
+    if (frame.method === "initialize") {
+      child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: hello }) + "\n");
+    }
+  });
+  const delegate = await startHostRuntimeMcpDelegate({
+    environment: { TRELIO_PLUGIN_ROOT: path.resolve("fixture"), TRELIO_HOST_RUNTIME_VERSION: "3.0.3" },
+    initializeParams: { protocolVersion: hello.protocolVersion }, existingInitializeResult: hello,
+    enqueueResponse: async frame => { responses.push(frame); }, spawnProcess: () => child,
+    accessFile: async () => {}, statFile: async () => ({ isFile: () => true, isSymbolicLink: () => false }),
+  });
+  await delegate.forward({ jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "finish" } });
+  child.stdin.emit("error", Object.assign(new Error("private details"), { code: "EPIPE" }));
+  child.stdout.write('{"jsonrpc":"2.0","id":23,"result":{}}\n');
+  await delegate.close();
+  assert.equal(delegate.isReady(), false);
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].error.data.code, "TRELIO_HOST_RUNTIME_DELEGATE_CLOSED");
+  assert.doesNotMatch(JSON.stringify(responses), /private details/);
+});
+
 test("runtime gate delegates the rejected call and the rest of the MCP session", async () => {
   const forwarded = [];
   let delegateClosed = false;

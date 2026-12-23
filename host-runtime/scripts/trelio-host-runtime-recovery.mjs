@@ -1,13 +1,22 @@
 /**
  * Единый recovery-контракт bridge, hook и MCP. Проверка подписи и выбор пакета
- * остаются в stable shell: этот модуль проверяет только доступность exact
- * загрузчика и переводит его отказ в безопасную диагностику. Он не ищет другую
- * установленную версию, не восстанавливает cache и не повторяет рабочую операцию.
+ * остаются в stable shell. Здесь проверяем совместимость новой сессии MCP,
+ * доступность загрузчика и переводим его отказ в безопасную диагностику.
+ * Модуль не ищет другую установленную версию, не восстанавливает cache
+ * и не повторяет рабочую операцию.
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+// Both a replacement broker and a signed runtime handoff must honour what
+// Codex already negotiated. The implementation version may legitimately change.
+export const compatibleMcpSession = (previous, next) =>
+  next?.protocolVersion === previous.protocolVersion
+  && next?.serverInfo?.name === previous.serverInfo?.name
+  && isDeepStrictEqual(next?.capabilities, previous.capabilities);
 
 export const HOST_RUNTIME_UPGRADE_REQUIRED_CODES = new Set([
   "AGENT_WORKSPACE_HOST_RUNTIME_UPGRADE_REQUIRED",

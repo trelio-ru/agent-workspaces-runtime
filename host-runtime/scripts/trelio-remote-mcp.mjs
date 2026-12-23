@@ -36,7 +36,7 @@ import { bridgeHttpDiagnosticCode, nativeMcpDiagnosticCode, projectRuntimeAdmiss
 import { LOCAL_PROPOSAL_FILES, addProposalPreviewRefs, resolveProposalPreview } from "./trelio-proposal-local-files.mjs";
 import { STANDALONE_BROWSER_OPERATIONS, visualMcpResult } from './trelio-visual-result.mjs';
 import {
-  HOST_RUNTIME_UPGRADE_REQUIRED_CODES, HostRuntimeRecoveryError,
+  HOST_RUNTIME_UPGRADE_REQUIRED_CODES, HostRuntimeRecoveryError, compatibleMcpSession,
   prepareHostRuntimeUpgrade, resolveHostRuntimeLoader, classifyHostRuntimeRecoveryFailure,
 } from "./trelio-host-runtime-recovery.mjs";
 import { readDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
@@ -7813,7 +7813,7 @@ export const startHostRuntimeMcpDelegate = async ({
   // its rejection observed while preserving the failure for the normal await.
   initializeResult.catch(() => undefined);
 
-  const failPendingRequests = (error) => {
+  const failPendingRequests = () => {
     if (closing) {
       pendingRequestIds.clear();
       delegatedClientRequestIds.clear();
@@ -7826,19 +7826,37 @@ export const startHostRuntimeMcpDelegate = async ({
         id,
         error: {
           code: -32000,
-          message: error.message,
+          message: "Fippo MCP disconnected. The result is unknown. Check state before repeating a write.",
           data: { code: "TRELIO_HOST_RUNTIME_DELEGATE_CLOSED" },
         },
       });
     }
+    for (const requestId of delegatedClientRequestIds.keys()) {
+      void enqueueResponse({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } });
+    }
     delegatedClientRequestIds.clear();
   };
 
+  // Pipe errors and process exit are independent Node events. Observe both
+  // streams so an EPIPE cannot take down every chat in the shared broker.
+  // Settle each in-flight request once, before a new child can own its id.
+  const disconnected = error => {
+    if (terminalError) return;
+    terminalError = error;
+    if (!ready) rejectInitialize(error);
+    failPendingRequests();
+  };
+  const pipeClosed = () => {
+    if (closing || terminalError) return;
+    disconnected(new Error("Fippo MCP disconnected. Check the result before repeating a write."));
+    child.kill?.();
+  };
+  child.stdin.on("error", pipeClosed);
+  child.stdout.on("error", pipeClosed);
+  child.stdout.once("end", pipeClosed);
   const childExit = new Promise((resolve, reject) => {
     child.once("error", (error) => {
-      terminalError = error;
-      rejectInitialize(error);
-      failPendingRequests(error);
+      disconnected(error);
       reject(error);
     });
     child.once("exit", (exitCode, signal) => {
@@ -7847,9 +7865,7 @@ export const startHostRuntimeMcpDelegate = async ({
         : (exitCode ?? 1) === 0
           ? null
           : new Error(`Обновлённый Fippo MCP завершён с кодом ${exitCode ?? 1}.`);
-      terminalError = error || new Error("Обновлённый Fippo MCP transport закрыт.");
-      if (!ready) rejectInitialize(terminalError);
-      failPendingRequests(terminalError);
+      disconnected(error || new Error("Обновлённый Fippo MCP transport закрыт."));
       if (error) reject(error);
       else resolve(exitCode ?? 0);
     });
@@ -7863,15 +7879,15 @@ export const startHostRuntimeMcpDelegate = async ({
     crlfDelay: Infinity,
     terminal: false,
   });
+  // readline also re-emits errors from its input stream.
+  childOutput.on("error", pipeClosed);
   childOutput.on("line", (line) => {
-    if (!line.trim()) return;
+    if (terminalError || closing || !line.trim()) return;
     let frame;
     try {
       frame = JSON.parse(line);
     } catch {
-      terminalError = new Error("Обновлённый Fippo MCP вернул повреждённый JSON-RPC frame.");
-      rejectInitialize(terminalError);
-      failPendingRequests(terminalError);
+      disconnected(new Error("Обновлённый Fippo MCP вернул повреждённый JSON-RPC frame."));
       child.kill?.();
       return;
     }
@@ -7900,7 +7916,7 @@ export const startHostRuntimeMcpDelegate = async ({
       && frame?.id !== undefined
       && frame?.id !== null
     ) {
-      pendingRequestIds.delete(frame.id);
+      if (!pendingRequestIds.delete(frame.id)) return;
     }
     if (
       frame?.method !== undefined
@@ -7923,9 +7939,11 @@ export const startHostRuntimeMcpDelegate = async ({
   const writeFrame = async (frame) => {
     if (terminalError) throw terminalError;
     outputQueue = outputQueue.then(() => new Promise((resolve, reject) => {
+      // A previous write can have closed the stream while this one waited.
+      if (terminalError) return reject(terminalError);
       child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
         if (error) {
-          terminalError = error;
+          pipeClosed();
           reject(error);
           return;
         }
@@ -7968,11 +7986,7 @@ export const startHostRuntimeMcpDelegate = async ({
       + `${currentRuntimeVersion} -> ${nextRuntimeVersion || "unknown"}.`,
     );
   }
-  if (existingInitializeResult && (
-    nestedInitialize.protocolVersion !== existingInitializeResult.protocolVersion
-    || nestedInitialize.serverInfo.name !== existingInitializeResult.serverInfo.name
-    || !isDeepStrictEqual(nestedInitialize.capabilities, existingInitializeResult.capabilities)
-  )) {
+  if (existingInitializeResult && !compatibleMcpSession(existingInitializeResult, nestedInitialize)) {
     closing = true;
     childOutput.close();
     child.kill?.();
@@ -7990,15 +8004,13 @@ export const startHostRuntimeMcpDelegate = async ({
 
   return {
     runtimeVersion: nextRuntimeVersion,
+    initializeResult: nestedInitialize,
     isReady: () => !closing && !terminalError,
     forward: async (message) => {
       let forwardedMessage = message;
-      if (
-        message?.method === undefined
-        && message?.id !== undefined
-        && message?.id !== null
-        && delegatedClientRequestIds.has(message.id)
-      ) {
+      if (message?.method === undefined) {
+        // A reply to an old form must not cross into a new runtime.
+        if (!delegatedClientRequestIds.has(message?.id)) return;
         const childRequestId = delegatedClientRequestIds.get(message.id);
         delegatedClientRequestIds.delete(message.id);
         forwardedMessage = { ...message, id: childRequestId };
@@ -8035,7 +8047,10 @@ export const startHostRuntimeMcpDelegate = async ({
       try {
         await writeFrame(forwardedMessage);
       } catch (error) {
-        pendingRequestIds.delete(forwardedMessage?.id);
+        // An error event can settle this id before the write callback.
+        // The outer dispatcher must not emit another JSON-RPC response.
+        if (forwardedMessage?.method && forwardedMessage.id != null
+          && !pendingRequestIds.delete(forwardedMessage.id)) return;
         throw error;
       }
     },
@@ -8665,6 +8680,7 @@ export const runStdioHost = async ({
   let outputQueue = Promise.resolve();
   let runtimeDelegate = null;
   let runtimeDelegatePromise = null;
+  let reconnectInitializeResult = null;
   let pluginPreservation = null;
   let transportClosed = false;
 
@@ -8693,9 +8709,19 @@ export const runStdioHost = async ({
   };
 
   const activateRuntimeDelegate = async () => {
+    if (runtimeDelegate?.isReady?.() === false) {
+      // The outer host is still serving the original chat after an upgrade.
+      // Forget the dead child, never the fact that we adopted a newer runtime.
+      // Re-open the signed installed package once for concurrent NEW calls.
+      reconnectInitializeResult = runtimeDelegate.initializeResult ?? existingInitializeResult;
+      void runtimeDelegate.close().catch(() => {});
+      runtimeDelegate = null;
+      runtimeDelegatePromise = null;
+    }
     if (!runtimeDelegatePromise) {
       runtimeDelegatePromise = startRuntimeDelegate({
         environment,
+        existingInitializeResult: reconnectInitializeResult,
         initializeParams: clientInitializeParams,
         runtimeArguments,
         enqueueResponse,
@@ -8704,6 +8730,7 @@ export const runStdioHost = async ({
         currentRuntimeVersion,
       }).then((delegate) => {
         runtimeDelegate = delegate;
+        reconnectInitializeResult = null;
         clearInterval(runtimeRefreshTimer);
         return delegate;
       }).catch((error) => {
@@ -8723,6 +8750,9 @@ export const runStdioHost = async ({
   ) => {
     try {
       if (signal?.aborted) throw createCancellationError();
+      // Late form answers and cancellations belong to the lost process.
+      // Only an actual request needs a replacement.
+      if (runtimeDelegate?.isReady?.() === false && (message?.method === undefined || message?.id == null)) return false;
       const delegate = await activateRuntimeDelegate();
       if (signal?.aborted) throw createCancellationError();
       await delegate.forward(message);
@@ -8786,7 +8816,7 @@ export const runStdioHost = async ({
   };
 
   const isIdleForRefresh = () => !transportClosed && clientInitialized
-    && existingInitializeResult && !runtimeDelegatePromise
+    && existingInitializeResult && !runtimeDelegatePromise && !reconnectInitializeResult
     && !inFlightDispatches.size && !pendingClientRequests.size
     && !handleMessage.hasPendingOAuth?.()
     && (runtimeArguments[1] !== "local" || !hasLocalMcpContinuations(browserConnectionId));
@@ -8881,7 +8911,7 @@ export const runStdioHost = async ({
       return;
     }
 
-    if (runtimeDelegatePromise) {
+    if (runtimeDelegatePromise || reconnectInitializeResult) {
       await forwardToRuntimeDelegate(message);
       return;
     }

@@ -12,13 +12,15 @@ import { fork, spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getTextDesktopProfile, isClaudeLocalMcpInvocation, isDesktopOAuthInvocation, isGenericMcpInvocation,
   requireTrelioComponentVersions, resolveTextDesktopClient } from "./trelio-component-versions.mjs";
 import { isDirectModuleInvocation } from "./trelio-local-path.mjs";
+import { compatibleMcpSession } from "./trelio-host-runtime-recovery.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
 import { RUNTIME_HOOK_START_TIME_ENV, resolveRuntimeHookStartedAt } from "./trelio-runtime-session-limits.mjs";
 
@@ -389,17 +391,211 @@ const connectSharedCodex = async args => {
   });
 };
 
-const relayStdio = socket => new Promise(resolve => {
-  // This is the irreversible transport boundary. Never reconnect or replay
-  // after piping starts, even if the broker exits before the first response.
-  socket.on("error", () => socket.destroy());
-  socket.once("close", () => {
-    process.stdin.unpipe(socket);
-    process.stdin.pause();
-    resolve(process.stdin.readableEnded ? 0 : 1);
+const isRequest = frame => frame.id != null && frame.method !== undefined;
+const initialized = { jsonrpc: "2.0", method: "notifications/initialized" };
+const encode = frame => JSON.stringify(frame) + "\n";
+
+/**
+ * The chat owns stdio. A broker owns just one generation of the inner stream.
+ * Reconnect through the same authenticated election, never through a guessed
+ * PID, a cached pipe key, another profile or an authorization fallback.
+ *
+ * There are two disjoint sets of calls. While connecting we hold only NEW,
+ * unsent frames. Immediately before socket.write we forget the payload and
+ * retain only the id. Even a failed write can have reached the other side.
+ */
+export const relayCodexStdio = (firstSocket, connect, {
+  input = process.stdin, output = process.stdout, initializeTimeoutMs = 10_000,
+} = {}) => new Promise(resolve => {
+  const client = createInterface({ input, terminal: false, crlfDelay: Infinity });
+  const waiting = new Map();
+  let current;
+  let handshake;
+  let clientReady = false;
+  let ended = false;
+
+  const send = line => {
+    if (!output.write(line)) current?.socket?.pause();
+  };
+  const drain = () => current?.socket?.resume();
+  output.on("drain", drain);
+  const finish = () => {
+    output.off("drain", drain);
+    resolve(0);
+  };
+  const refuse = (id, sent) => send(encode({ jsonrpc: "2.0", id, error: {
+    code: -32000,
+    message: sent
+      ? "Fippo MCP disconnected. The result is unknown. Check state before repeating a write."
+      : "Fippo MCP could not reconnect. The request was not sent. The next call will reconnect.",
+    data: { code: sent ? "TRELIO_MCP_RESULT_UNKNOWN" : "TRELIO_MCP_RECONNECT_FAILED" },
+  } }));
+
+  const write = (session, line) => {
+    if (!session.socket.write(line) && !ended) client.pause();
+  };
+
+  const lost = session => {
+    // error/end/close may all fire for the same socket. A late event must
+    // never cancel a newer connection or settle the same request twice.
+    if (session !== current) return;
+    current = undefined;
+    clearTimeout(session.timer);
+    session.socket?.destroy();
+    if (ended) return finish();
+    for (const id of session.pending) refuse(id, true);
+    for (const id of session.questions.keys()) {
+      send(encode({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } }));
+    }
+    // One immediate attempt per active connection. If election/initialize
+    // fails, leave stdio open and let new demand try again without a spin.
+    if (session.active) reconnect();
+    else {
+      for (const id of waiting.keys()) refuse(id, false);
+      waiting.clear();
+    }
+    client.resume();
+  };
+
+  const receive = (session, line) => {
+    let frame;
+    try { frame = JSON.parse(line); } catch { return lost(session); }
+    if (session.initializing) {
+      if (frame?.id !== session.initializing || !frame.result
+        || !compatibleMcpSession(handshake.result, frame.result)) return lost(session);
+      clearTimeout(session.timer);
+      session.initializing = null;
+      if (clientReady) write(session, encode(initialized));
+      // The replacement's initialize is private. Codex retains the original
+      // server identity and can rediscover the live tool catalogue normally.
+      flush(session);
+      if (handshake.result.capabilities?.tools?.listChanged && clientReady) {
+        send(encode({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }));
+      }
+      return;
+    }
+    if (frame?.method === undefined && frame?.id != null) {
+      if (!session.pending.delete(frame.id)) return;
+      if (frame.id === session.initializeId) {
+        session.initializeId = undefined;
+        if (frame.result) {
+          const { protocolVersion, serverInfo, capabilities } = frame.result;
+          handshake = { params: session.params, result: { protocolVersion, serverInfo, capabilities } };
+        }
+      }
+    } else if (frame && isRequest(frame)) {
+      // A fresh broker may reuse 'trelio-client-request-1'. A delayed answer
+      // from a discarded form must never authorize a different operation.
+      const id = "fippo-relay-" + randomUUID();
+      session.questions.set(id, frame.id);
+      return send(encode({ ...frame, id }));
+    } else if (frame?.method === "notifications/cancelled") {
+      for (const [id, inner] of session.questions) {
+        if (inner !== frame.params?.requestId) continue;
+        session.questions.delete(id);
+        return send(encode({ ...frame, params: { ...frame.params, requestId: id } }));
+      }
+      return;
+    }
+    send(line);
+  };
+
+  const attach = (session, socket) => {
+    if (session !== current || ended || socket.destroyed) {
+      socket.destroy();
+      return lost(session);
+    }
+    session.socket = socket;
+    socket.on("error", () => lost(session));
+    socket.once("end", () => lost(session));
+    socket.once("close", () => lost(session));
+    socket.on("drain", () => { if (session === current && !ended) client.resume(); });
+
+    // Stdio JSON-RPC uses LF framing. Never forward the tail of a torn
+    // response: it would corrupt the first complete frame after recovery.
+    let tail = "";
+    socket.setEncoding("utf8");
+    socket.on("data", chunk => {
+      const lines = chunk.split("\n");
+      lines[0] = tail + lines[0];
+      tail = lines.pop();
+      for (const line of lines) {
+        if (session !== current) break;
+        if (line.trim()) receive(session, line + "\n");
+      }
+    });
+    if (!handshake) {
+      clearTimeout(session.timer);
+      flush(session);
+    } else {
+      session.initializing = randomUUID();
+      write(session, encode({ jsonrpc: "2.0", id: session.initializing, method: "initialize", params: handshake.params }));
+    }
+  };
+
+  const createSession = () => ({ pending: new Set(), questions: new Map(), active: false });
+  const reconnect = () => {
+    const session = createSession();
+    current = session;
+    session.timer = setTimeout(() => lost(session), initializeTimeoutMs);
+    connect().then(socket => attach(session, socket), () => lost(session));
+  };
+  const flush = session => {
+    for (const [id, line] of waiting) {
+      waiting.delete(id);
+      forward(session, JSON.parse(line), line);
+    }
+  };
+  const forward = (session, frame, line) => {
+    if (frame.method === "initialize") {
+      // Keep only MCP negotiation fields, never per-call metadata or proofs.
+      const { protocolVersion, clientInfo, capabilities } = frame.params ?? {};
+      session.params = { protocolVersion, clientInfo, capabilities };
+      session.initializeId = frame.id;
+    }
+    session.active = true;
+    session.pending.add(frame.id);
+    write(session, line);
+  };
+
+  client.on("line", line => {
+    if (!line.trim()) return;
+    let frame;
+    try { frame = JSON.parse(line); }
+    catch { return send(encode({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })); }
+    if (frame?.jsonrpc !== "2.0") return;
+    if (current?.socket?.destroyed || current?.socket?.readableEnded) lost(current);
+    if (frame.method === "notifications/initialized") clientReady = true;
+    if (frame.method === "notifications/cancelled" || frame.method === "$/cancelRequest") {
+      const id = frame.method === "$/cancelRequest" ? frame.params?.id : frame.params?.requestId;
+      if (waiting.delete(id) || !current?.pending.has(id)) return;
+    }
+    if (isRequest(frame)) {
+      if (!current) reconnect();
+      if (!current.socket || current.initializing) waiting.set(frame.id, line + "\n");
+      else forward(current, frame, line + "\n");
+      return;
+    }
+    if (!current?.socket || current.initializing) return;
+    if (frame.method === undefined) {
+      const id = current.questions.get(frame.id);
+      if (!current.questions.delete(frame.id)) return;
+      return write(current, encode({ ...frame, id }));
+    }
+    write(current, line + "\n");
   });
-  socket.pipe(process.stdout, { end: false });
-  process.stdin.pipe(socket);
+
+  client.once("close", () => {
+    ended = true;
+    waiting.clear();
+    // A genuine Codex EOF ends this chat. Drain its final responses and
+    // never start a broker to replace one shut down by the client itself.
+    if (!current) return finish();
+    if (!current.socket || current.initializing) return lost(current);
+    current.socket.end();
+  });
+  current = createSession();
+  attach(current, firstSocket);
 });
 
 // The launcher has already verified this immutable tree. Use the same
@@ -424,7 +620,9 @@ const serveMcp = async (args, { env, cwd }) => {
     // Only connection establishment is optional. No failed MCP call, ACL
     // refusal or unknown mutation result can ever select the dedicated path.
     const socket = await connectSharedCodex(args).catch(() => null);
-    if (socket) return relayStdio(socket);
+    // Keep the chat's stdio alive across broker loss. Each new session
+    // repeats owner discovery and authentication for this exact profile.
+    if (socket) return relayCodexStdio(socket, () => connectSharedCodex(args));
   }
   const { startMirrorCacheMaintenance } = await import("./trelio-mirror-retention.mjs");
   startMirrorCacheMaintenance();

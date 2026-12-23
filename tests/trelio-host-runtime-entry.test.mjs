@@ -5,6 +5,7 @@ import { EventEmitter, once } from "node:events";
 import path from "node:path";
 import fs from "node:fs/promises";
 import os from "node:os";
+import { Duplex, PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { execFile, fork, spawn, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -72,6 +73,7 @@ import { RUNTIME_HOOK_START_TIME_ENV } from "../host-runtime/scripts/trelio-runt
 
 import {
   resolveHostRuntimeInvocation,
+  relayCodexStdio,
   runHostRuntime,
   codexPoolDirectory, connectPrivatePipe, privatePipeServer, windowsPipeRecord,
 } from "../host-runtime/scripts/trelio-host-runtime-entry.mjs";
@@ -369,38 +371,178 @@ test("shared Codex host elects one private PID, handles overlapping IDs and reti
   assert.fail("Shared broker did not stop after final EOF");
 });
 
-test("lost remote host closes its pipe without reconnect and a new client recovers the stale claim", {
-  timeout: 30_000,
-}, async t => {
-  const { env, pool, start } = await sharedClients(t, "remote");
-  // Own the test process directly. Never signal a PID learned from a file.
-  const fixture = fork(sharedEntry, ["mcp", "--codex", "remote"], {
-    env: { ...env, TRELIO_INTERNAL_MCP_BROKER: "1" }, execArgv: [],
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
+for (const lane of ["remote", "local"]) {
+  test(`the same ${lane} stdio client recovers the lost broker without a new chat`, {
+    timeout: 30_000,
+  }, async t => {
+    const { env, pool, start } = await sharedClients(t, lane);
+    // Own the test process directly. Never signal a PID learned from a file.
+    const fixture = fork(sharedEntry, ["mcp", "--codex", lane], {
+      env: { ...env, TRELIO_INTERNAL_MCP_BROKER: "1" }, execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    const stopped = once(fixture, "exit");
+    t.after(() => { if (fixture.exitCode === null && !fixture.signalCode) fixture.kill(); });
+    const [status] = await once(fixture, "message");
+    assert.equal(status, "ready");
+    fixture.disconnect();
+    const directory = await pool();
+    const claim = path.join(directory, "owner");
+    const client = start();
+    if (lane === "local") {
+      // Exercise the full handshake without loading a real OAuth credential.
+      const hello = await client.call("initialize", "2025-06-18");
+      assert.equal(hello.result.protocolVersion, "2025-06-18");
+      client.child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    }
+    assert.deepEqual((await client.call("ping")).result, {});
+    assert.deepEqual(await fs.readdir(claim), [String(fixture.pid)]);
+    fixture.kill("SIGKILL");
+    await stopped;
+    // Keep the original stdio process. No CLI reload, new launcher, or
+    // second client is allowed to clear the stale owner on its behalf.
+    // Wait for election itself. The OS can reap the dead process before
+    // the launcher receives EOF. No client call may trigger this election.
+    const deadline = Date.now() + 15_000;
+    let newOwner;
+    while (Date.now() < deadline) {
+      try { [newOwner] = await fs.readdir(claim); }
+      catch (error) { if (error.code !== "ENOENT") throw error; }
+      if (newOwner && newOwner !== String(fixture.pid)) break;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.ok(newOwner && newOwner !== String(fixture.pid));
+    assert.deepEqual((await client.call("ping")).result, {});
+    if (process.platform !== "win32") {
+      await assert.rejects(fs.lstat(path.join(directory, fixture.pid + ".sock")), { code: "ENOENT" });
+    }
+    client.child.stdin.end();
+    assert.deepEqual(await client.closed, [0, null]);
   });
-  const stopped = once(fixture, "exit");
-  t.after(() => { if (fixture.exitCode === null && !fixture.signalCode) fixture.kill(); });
-  const [status] = await once(fixture, "message");
-  assert.equal(status, "ready");
-  fixture.disconnect();
-  const directory = await pool();
-  const claim = path.join(directory, "owner");
-  const client = start();
-  assert.deepEqual((await client.call("ping")).result, {});
-  assert.deepEqual(await fs.readdir(claim), [String(fixture.pid)]);
-  fixture.kill("SIGKILL");
-  await stopped;
-  assert.deepEqual(await client.closed, [1, null]);
-  assert.deepEqual(await fs.readdir(claim), [String(fixture.pid)]);
-  const replacement = start();
-  assert.deepEqual((await replacement.call("ping")).result, {});
-  const [newOwner] = await fs.readdir(claim);
-  assert.notEqual(newOwner, String(fixture.pid));
-  if (process.platform !== "win32") {
-    await assert.rejects(fs.lstat(path.join(directory, fixture.pid + ".sock")), { code: "ENOENT" });
-  }
-  replacement.child.stdin.end();
-  assert.deepEqual(await replacement.closed, [0, null]);
+}
+
+// Script the two sides independently: closing a socket halfway through a
+// response must not close the outer stream or prepend bytes to a later frame.
+const relayFixture = async (t, options = {}) => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const responses = [];
+  createInterface({ input: output }).on("line", line => responses.push(JSON.parse(line)));
+  const brokers = [];
+  const open = () => {
+    const received = [];
+    const socket = new Duplex({
+      read() {},
+      write(chunk, _encoding, done) { received.push(JSON.parse(chunk)); done(); },
+      final(done) { this.push(null); done(); },
+    });
+    brokers.push({ socket, received, send: frame => socket.push(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n") });
+    return socket;
+  };
+  const done = relayCodexStdio(open(), async () => open(), { input, output, ...options });
+  const send = frame => input.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const hello = { protocolVersion: "2025-06-18", serverInfo: { name: "test" }, capabilities: { tools: { listChanged: true } } };
+  const accept = (broker, result = hello) => broker.send({ id: broker.received[0].id, result });
+  t.after(async () => { input.end(); assert.equal(await done, 0); output.end(); });
+  send({ method: "initialize", id: 0, params: { protocolVersion: hello.protocolVersion,
+    clientInfo: { name: "codex-mcp-client" }, capabilities: {}, _meta: { note: "not retained" } } });
+  await tick();
+  accept(brokers[0]);
+  await tick();
+  send({ method: "notifications/initialized" });
+  return { input, send, brokers, responses, tick, accept, hello, done };
+};
+
+test("a torn reply fails only outstanding calls, queues fresh calls once and isolates old forms", async t => {
+  const { send, brokers, responses, tick, accept } = await relayFixture(t);
+  const first = brokers[0];
+  const tool = (id, name) => send({ method: "tools/call", id, params: { name } });
+  tool("1", "create_comment");
+  tool(1, "get_task");
+  tool(2, "finish");
+  first.send({ id: 1, result: { ok: true } });
+  first.send({ id: "form", method: "elicitation/create" });
+  first.socket.push('{"jsonrpc":"2.0","id":2,"result":');
+  await tick();
+  const oldForm = responses.at(-1).id;
+  first.socket.destroy(new Error("synthetic private failure"));
+  await tick();
+  tool(3, "get_task");
+  tool(4, "create_comment");
+  send({ method: "notifications/cancelled", params: { requestId: 4 } });
+  tool(5, "get_fippo_guide");
+  const next = brokers[1];
+  assert.equal(brokers.length, 2);
+  assert.deepEqual(next.received.map(f => f.method), ["initialize"]);
+  assert.equal(next.received[0].params.clientInfo.name, "codex-mcp-client");
+  assert.equal(next.received[0].params._meta, undefined);
+  accept(next);
+  await tick();
+  assert.deepEqual(next.received.map(f => f.params?.name ?? f.method),
+    ["initialize", "notifications/initialized", "get_task", "get_fippo_guide"]);
+  assert.deepEqual(responses.filter(f => f.error).map(f => [f.id, f.error.data.code]),
+    [["1", "TRELIO_MCP_RESULT_UNKNOWN"], [2, "TRELIO_MCP_RESULT_UNKNOWN"]]);
+  assert.equal(responses.filter(f => f.id === 1).length, 1);
+  assert.equal(responses.some(f => f.method === "notifications/tools/list_changed"), true);
+  assert.equal(responses.some(f => f.method === "notifications/cancelled" && f.params.requestId === oldForm), true);
+  assert.doesNotMatch(JSON.stringify(responses), /synthetic private/);
+  next.send({ id: "form", method: "elicitation/create" });
+  await tick();
+  const newForm = responses.at(-1).id;
+  assert.notEqual(oldForm, newForm);
+  send({ id: oldForm, result: { action: "accept" } });
+  send({ id: newForm, result: { action: "decline" } });
+  assert.deepEqual(next.received.filter(f => f.result).map(f => [f.id, f.result.action]), [["form", "decline"]]);
+  next.send({ id: 5, result: { ok: true } });
+  next.send({ id: 3, result: { ok: true } });
+  await tick();
+  assert.deepEqual(responses.slice(-2).map(f => f.id), [5, 3]);
+  // A successful recovery must not exhaust the next independent outage.
+  next.socket.destroy();
+  await tick();
+  tool(6, "get_task");
+  accept(brokers[2]);
+  await tick();
+  assert.deepEqual(brokers[2].received.map(f => f.params?.name ?? f.method),
+    ["initialize", "notifications/initialized", "get_task"]);
+});
+
+test("a failed handshake never receives work or spins, a fresh call reconnects and client EOF retires it", async t => {
+  const { send, brokers, responses, tick, accept, hello, input, done } = await relayFixture(t);
+  brokers[0].socket.destroy();
+  await tick();
+  send({ id: 1, method: "tools/call", params: { name: "finish" } });
+  accept(brokers[1], { ...hello, capabilities: {} });
+  await tick();
+  assert.equal(responses.at(-1).error.data.code, "TRELIO_MCP_RECONNECT_FAILED");
+  assert.equal(brokers[1].received.length, 1);
+  assert.equal(brokers.length, 2);
+  send({ id: 2, method: "ping" });
+  await tick();
+  accept(brokers[2]);
+  await tick();
+  assert.equal(brokers[2].received.at(-1).id, 2);
+  brokers[2].send({ id: 2, result: {} });
+  await tick();
+  input.end();
+  assert.equal(await done, 0);
+  assert.equal(brokers.length, 3);
+});
+
+test("a stalled replacement is bounded and EOF during the next handshake suppresses restart", async t => {
+  const { send, brokers, responses, tick, input, done } = await relayFixture(t, { initializeTimeoutMs: 40 });
+  brokers[0].socket.destroy();
+  await tick();
+  send({ id: 9, method: "ping" });
+  await once(brokers[1].socket, "close");
+  assert.equal(responses.at(-1).error.data.code, "TRELIO_MCP_RECONNECT_FAILED");
+  send({ id: 10, method: "ping" });
+  await tick();
+  input.end();
+  assert.equal(await done, 0);
+  assert.equal(brokers[2].socket.destroyed, true);
+  assert.equal(brokers.length, 3);
 });
 
 test("signed MCP keeps both Codex lanes in the entry process through EOF", async () => {
