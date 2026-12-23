@@ -571,6 +571,11 @@ export class RemoteMcpHostError extends Error {
 // preparing a session, registering a folder, or submitting another challenge.
 const CODEX_BROWSER_DEVICE_SETUP_REQUIRED_MESSAGE = "Сначала завершите настройку Codex на этом компьютере.";
 const CODEX_BROWSER_PERSONAL_PROFILE_REQUIRED_MESSAGE = "A paired human desktop connection is required.";
+// Older servers shared this message between Claude and DeepSeek. It only
+// identifies the missing Desktop evidence for a Claude challenge, and only
+// while the response has no explicit machine-readable cause.
+const CLAUDE_LEGACY_SETUP_MESSAGE = "Сначала завершите настройку рабочей папки в приложении.";
+const CLAUDE_DESKTOP_SESSION_REQUIRED = "CLAUDE_DESKTOP_SESSION_REQUIRED";
 const isDesktopBrowserChallengeRefusal = (error, message) => error instanceof TrelioApiError
   && readDesktopBrowserFailureStage(error) === "create_challenge"
   && error.statusCode === 403 && error.payload?.message === message;
@@ -608,8 +613,20 @@ const browserConfirmationAccessMessages = new Map([
   ["Привязка браузера больше не действует.", "Fippo обнаружил, что сохранённая привязка браузера больше не действует."],
 ]);
 
-const browserConfirmationFailure = (error, fallbackStage) => {
+const browserConfirmationFailure = (error, fallbackStage, clientKind) => {
   const stage = readDesktopBrowserFailureStage(error) ?? fallbackStage;
+  // A valid CLI can complete OAuth and read rules. A refused challenge
+  // cannot tell CLI apart from an unrecognized Desktop tab. Give both a
+  // recovery path without disclosing response text or replaying the POST.
+  if (clientKind === "claude-code" && stage === "create_challenge"
+    && error instanceof TrelioApiError && error.statusCode === 403
+    && (error.code === CLAUDE_DESKTOP_SESSION_REQUIRED
+      || (error.code === null && error.payload?.message === CLAUDE_LEGACY_SETUP_MESSAGE))) {
+    return new RemoteMcpHostError(CLAUDE_DESKTOP_SESSION_REQUIRED,
+      "Fippo не распознал Claude Desktop на этом компьютере. В терминале (CLI) можно работать без привязки браузера. "
+      + "Для привязки откройте ту же папку в Claude Desktop → Code → Local, выполните get_agent_instructions и повторите привязку браузера.",
+      { stage, statusCode: 403 });
+  }
   if (isCodexBrowserDeviceSetupRequired(error)) return new RemoteMcpHostError(
     "CODEX_BROWSER_DEVICE_SETUP_REQUIRED",
     "Fippo ещё не видит рабочую папку Codex на этом устройстве. Повторите привязку из чата настроенной папки этой компании.",
@@ -7320,7 +7337,7 @@ const handleToolCallWithoutSkillHints = async (
             + "Если диагностика вернёт TRELIO_FOLDER_ONBOARDING_BINDING_REQUIRED, "
             + "завершите настройку папки через intent=folder_onboarding и повторите исходный вызов.");
         }
-        throw browserConfirmationFailure(error, preparesFolder ? "prepare_folder" : "prepare_browser");
+        throw browserConfirmationFailure(error, preparesFolder ? "prepare_folder" : "prepare_browser", clientKind);
       }
     }
     const folderOnboardingIntent = rawArguments?.intent === "folder_onboarding";

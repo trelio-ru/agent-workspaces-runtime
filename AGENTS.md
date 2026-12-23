@@ -2216,6 +2216,9 @@ namespace команд и URI карточек доступны старым к�
 - Диагностика Claude Code Local возвращает точную проверку статуса OAuth и
   штатный запуск браузера агентом при подтверждённом запросе на подключение.
   [Контракт](docs/agent-workspace-runtime.md#readiness-diagnostics).
+  Для [привязки браузера Claude Desktop](docs/agent-workspace-runtime.md#claude-desktop-local-navigation)
+  проверяй отказ до открытия браузера на текущем и прежнем ответах сервера.
+  Защищённое чтение CLI само по себе не подтверждает Desktop.
 - Сетевой отказ Codex tools/list сохраняет host-owned recovery и закрытый код
   причины. `trelio_retry_catalog` проверяет каталог без OAuth и replay действий.
   Фиксированные native connections Trelio запрашивают gzip для tools/list,

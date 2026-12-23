@@ -857,6 +857,53 @@ test("Codex recovers the browser-only 403 in the same call by verifying its boun
   assert.equal(await fs.readFile(instructions, "utf8"), canonical);
 });
 
+test("Claude browser confirmation explains only the exact Desktop refusal without opening or retrying", async t => {
+  const legacy = "Сначала завершите настройку рабочей папки в приложении.";
+  const required = "CLAUDE_DESKTOP_SESSION_REQUIRED";
+  const privateMessage = "private-backend-diagnostic";
+  // The same legacy text can come from DeepSeek. An unknown newer code
+  // also takes precedence over that text and must stay private.
+  for (const [clientKind, status, code, message, expected] of [
+    ["claude-code", 403, required, privateMessage, required],
+    ["claude-code", 403, null, legacy, required],
+    ["claude-code", 403, null, privateMessage, "TRELIO_BACKEND_HTTP_403"],
+    ["claude-code", 403, "UNKNOWN_PRIVATE_REASON", legacy, "TRELIO_BACKEND_HTTP_403"],
+    ["claude-code", 401, required, privateMessage, "TRELIO_BACKEND_HTTP_401"],
+    ["deepseek-harness", 403, null, legacy, "TRELIO_BACKEND_HTTP_403"],
+  ]) await t.test(`${clientKind} ${status} ${code ?? message}`, async () => {
+    const calls = [];
+    const bridge = {
+      loadToken: async () => "twb_fixture",
+      request: async (_origin, _token, endpoint, options) => {
+        calls.push([options.method, endpoint, JSON.parse(options.body).provider]);
+        throw new TrelioApiError(status, message, null, code, { message, code });
+      },
+      openBrowser: () => assert.fail("A refused challenge cannot open a page"),
+    };
+    const { result } = await handleLocalMcpMessage({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+        name: "diagnose_trelio_installation", arguments: { clientKind, intent: "onboarding",
+          folderOnboarding: { companySlug: "company-a", confirmBrowser: true } },
+      },
+    }, {
+      origin: "https://trelio.example",
+      callTool: (origin, name, args, context) => handleToolCall(origin, name, args, {
+        ...context, confirmDesktopBrowserOperation: (source, scope, execution) =>
+          confirmDesktopBrowser(source, scope, { ...execution, bridge }),
+      }),
+    });
+    assert.deepEqual(calls, [["POST", "/api/agent-workspaces/companies/company-a/desktop-connections/challenges",
+      clientKind === "claude-code" ? "claude" : "deepseek"]]);
+    assert.equal(result.isError, true);
+    const failure = JSON.parse(result.content[0].text);
+    assert.equal(failure.code, expected);
+    assert.deepEqual(failure.details, { stage: "create_challenge", statusCode: status });
+    assert.doesNotMatch(JSON.stringify(result), /private-backend-diagnostic|UNKNOWN_PRIVATE_REASON|twb_fixture/u);
+    if (expected === required) assert.match(failure.message, /CLI.*Claude Desktop → Code → Local.*get_agent_instructions/u);
+    else assert.doesNotMatch(failure.message, /Claude Desktop/u);
+  });
+});
+
 test("Codex reports challenge, system opener and browser receipt failures without leaking their private inputs", async t => {
   for (const phase of ["create_challenge", "open_browser", "finish_challenge"]) await t.test(phase, async t => {
     const fixture = await wizardFixture(t, true, { openWizard: false });
