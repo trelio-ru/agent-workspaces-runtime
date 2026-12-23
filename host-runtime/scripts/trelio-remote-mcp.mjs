@@ -7373,6 +7373,9 @@ const handleToolCallWithoutSkillHints = async (
     const inspectLocal = (stageSignal) => localPrerequisiteDiagnosis({
       origin,
       clientKind: rawArguments.clientKind,
+      // Probe from this app's MCP only. A bootstrap doctor launched in a
+      // separate terminal would measure the terminal's permission instead.
+      includeBrowserAccessibility: diagnostics,
       includeHookStartup: diagnostics
         && !codexMcpRuntime
         && !["cursor", "antigravity", "deepseek-harness", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(rawArguments.clientKind),

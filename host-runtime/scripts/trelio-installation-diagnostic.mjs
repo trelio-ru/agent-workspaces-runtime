@@ -419,6 +419,12 @@ const buildLocalSummary = (local, clientKind) => ({
     loadedVersion: local.hostRuntime?.loadedVersion ?? null,
   },
   ...(local.hookStartup ? { hookStartup: local.hookStartup } : {}),
+  // Keep the actionable text once, in warnings, next to its exact effect.
+  ...(local.secretBrowserAccessibility ? { secretBrowserAccessibility: {
+    status: local.secretBrowserAccessibility.status,
+    application: local.secretBrowserAccessibility.application,
+    reasonCode: local.secretBrowserAccessibility.reasonCode,
+  } } : {}),
   runtimeSessions: {
     status: local.runtimeSessions?.status ?? "unknown",
     ...(local.runtimeSessions?.status === "not_applicable" ? {} : local.runtimeSessions?.status === "not_checked"
@@ -562,6 +568,16 @@ export const buildTrelioInstallationDiagnostic = ({
   }
 
   const warnings = [];
+  // This permission belongs to the launching app. It is not a prerequisite
+  // for OAuth, pairing, ordinary browser use or any unrelated live read.
+  const accessibility = local.secretBrowserAccessibility;
+  if (accessibility?.status === "access_required") {
+    warnings.push({
+      code: "SECRET_BROWSER_ACCESS_REQUIRED",
+      effect: "blocks_native_browser_fill_only",
+      nextStep: accessibility.nextStep,
+    });
+  }
   const lastHttps = local.hookStartup?.publicHttps?.at(-1);
   if (lastHttps && (lastHttps.status !== "http_response" || lastHttps.httpStatus >= 400)) {
     warnings.push({
@@ -656,6 +672,7 @@ export const buildTrelioInstallationDiagnostic = ({
         state: "not_confirmed",
         checks: {
           workingFolder: folder.status,
+          ...(accessibility ? { secretBrowserAccessibility: accessibility.status } : {}),
           localComponents: requiredActions.length > 0 ? "action_required" : localEvidence.status ?? "unknown",
           ...(publicService || timedOutStages.has("public_service")
             ? { publicService: publicService?.state ?? "not_checked" } : {}),

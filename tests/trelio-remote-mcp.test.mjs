@@ -72,7 +72,8 @@ import {
   connectRemoteMcpOAuth,
   refreshRemoteMcpOAuth,
 } from "../host-runtime/scripts/trelio-remote-mcp-oauth.mjs";
-import { BridgeTransportError, TrelioApiError, readJsonResponse, request, createBridgeTransferClock, withBridgeTransferProgress, withRateLimitRetry, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { BridgeTransportError, TrelioApiError, diagnoseLocalPrerequisites, readJsonResponse, request, createBridgeTransferClock, withBridgeTransferProgress, withRateLimitRetry, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { diagnoseSecretBrowserAccessibility } from "../host-runtime/scripts/trelio-secret-browser-native.mjs";
 import { TRELIO_CALL_BUDGET_MS, TrelioCallTimeoutError, parseTrelioCallTimeout, readTrelioTimeoutEvidence,
   withTrelioCallBudget, withTrelioCallPhase } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
 
@@ -4766,6 +4767,61 @@ test("generic diagnostics return independent live checks and never claim write r
   }
   assert.match(payload.liveVerification.instructionRefresh.instructions, /unless the user forbids changes/u);
   assert.match(payload.liveVerification.instructionRefresh.instructions, /unchanged templates are a no-op/u);
+});
+
+test("macOS browser permission is a separate MCP check and never blocks the next protected read", async t => {
+  const configDirectory = await mkdtemp(path.join(os.tmpdir(), "fippo-ax-diagnostics-"));
+  t.after(() => rm(configDirectory, { recursive: true, force: true }));
+  for (const [clientKind, intent, platform, expected] of [
+    ["codex", "diagnostics", "darwin", "access_required"],
+    ["claude-code", "diagnostics", "darwin", "granted"],
+    ["codex", "diagnostics", "darwin", "not_checked"],
+    ["codex", "onboarding", "darwin", undefined],
+    ["cursor", "diagnostics", "darwin", undefined],
+    ["codex", "diagnostics", "linux", undefined],
+  ]) {
+    let probes = 0;
+    const result = await handleToolCall("https://trelio.example", "diagnose_trelio_installation", { clientKind, intent }, {
+      codexMcpRuntime: clientKind === "codex",
+      folderDiagnosticPrepare: async () => ({ status: "ready" }),
+      localPrerequisiteDiagnosis: async options => {
+        // Exercise selection and projection through the actual handler. Keep
+        // unrelated Git/plugin readiness independent of the host running CI.
+        const local = await diagnoseLocalPrerequisites({
+          ...options, platform, configDirectory, pluginDirectory,
+          browserAccessibilityDiagnosis: async input => {
+            probes++;
+            assert.equal(input.directory, path.join(configDirectory, "secret-browser", "native"));
+            return diagnoseSecretBrowserAccessibility({
+              ...input,
+              buildHelper: async () => { if (expected === "not_checked") throw Error("PRIVATE-CANARY"); return "fixture"; },
+              openChannel: () => ({
+                request: async () => expected === "granted" ? { status: "granted", accessOwner: "claude" }
+                  : { status: "unavailable", reasonCode: "access_required", accessOwner: "chatgpt" },
+                close: async () => {},
+              }),
+            });
+          },
+        });
+        return { ...readyLocalInstallationDiagnosis, platform, secretBrowserAccessibility: local.secretBrowserAccessibility };
+      },
+    });
+    const payload = JSON.parse(result.content[0].text);
+    assert.equal(probes, expected ? 1 : 0);
+    assert.equal(payload.local.secretBrowserAccessibility?.status, expected);
+    assert.equal(payload.readiness?.checks.secretBrowserAccessibility, expected);
+    const warning = payload.warnings.find(item => item.code === "SECRET_BROWSER_ACCESS_REQUIRED");
+    if (expected === "access_required") {
+      assert.match(warning.nextStep, /Универсальный доступ.*«ChatGPT»/u);
+      assert.equal(payload.local.secretBrowserAccessibility.application, "ChatGPT");
+    } else assert.equal(warning, undefined);
+    if (intent === "diagnostics") {
+      assert.deepEqual(payload.requiredActions, []);
+      assert.equal(payload.liveVerification.read.state, "client_read_required");
+      assert.equal(payload.liveVerification.read.nextCall.toolName, "list_companies");
+    }
+    assert.doesNotMatch(result.content[0].text, /PRIVATE-CANARY/u);
+  }
 });
 
 test("diagnostics prepare an exact native read despite an independent folder blocker", async () => {

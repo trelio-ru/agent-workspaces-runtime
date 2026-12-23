@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
   assertBrowserFillBindingUnchanged, browserFillBinding, buildNativeSecretBrowserHelper,
-  describeBackgroundSecretBrowserContinuation, EmbeddedBrowserUnavailable,
+  describeBackgroundSecretBrowserContinuation, diagnoseSecretBrowserAccessibility, EmbeddedBrowserUnavailable,
   nativeIdFromSecretSelector, openNativeSecretBrowserChannel,
   prepareSecretBrowserSession, nativeFieldFromSecretSelector, isNamedSecretBrowserSelector,
   withSecretBrowserPreflight,
@@ -23,7 +23,7 @@ import {
   prepareSecretBrowserControllerForExistingTab, prepareSecretBrowserControllerViaDevTools, prepareSecretBrowserFill,
   SecretBrowserFillError,
 } from "../host-runtime/scripts/trelio-secret-browser.mjs";
-import { ensurePrivateDirectory } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { ensurePrivateDirectory, formatBridgeCommandError } from "../host-runtime/scripts/trelio-workspace.mjs";
 
 const targetUrl = "https://login.example.test/account?flow=1";
 const context = {
@@ -933,6 +933,65 @@ for (const reasonCode of ["field_ambiguous", "adapter_error", "timeout"]) {
     assert.equal(f.requests.length, 1);
   });
 }
+test("macOS permission diagnosis and the original two-field private tab give the same app-specific guidance", async () => {
+  for (const [accessOwner, label] of [["codex", "Codex"], ["chatgpt", "ChatGPT"], ["claude", "Claude"],
+    ["terminal", "Терминал (Terminal)"], [undefined, null]]) {
+    const reply = { status: "unavailable", reasonCode: "access_required", accessOwner };
+    const calls = [];
+    const diagnosis = await diagnoseSecretBrowserAccessibility({
+      buildHelper: async () => "synthetic",
+      openChannel: () => ({
+        request: async request => { calls.push(request); return reply; },
+        close: async () => calls.push("closed"),
+      }),
+    });
+    assert.deepEqual(calls, [{ command: "check_accessibility" }, "closed"]);
+    assert.equal(diagnosis.status, "access_required");
+    assert.equal(diagnosis.application, label);
+    assert.match(diagnosis.nextStep, /Системные настройки.*Конфиденциальность и безопасность.*Универсальный доступ/u);
+    if (label) assert.ok(diagnosis.nextStep.includes(`Включите доступ для «${label}»`));
+    else assert.doesNotMatch(diagnosis.nextStep, /Включите|Codex|ChatGPT|Claude|Terminal/u);
+
+    // The native permission owner may differ from the Run client. No grant,
+    // retry or fallback can be inferred from obtaining a readable warning.
+    const f = fixture(reply);
+    const step = f.args.context.browserSteps[0];
+    step.privateTarget = true;
+    delete step.submitSelector;
+    await assert.rejects(prepareSecretBrowserSession({ ...f.args, mode: "embedded", targetUrl: undefined }), error => {
+      const frame = JSON.parse(formatBridgeCommandError(error));
+      assert.equal(frame.code, "SECRET_BROWSER_PREFLIGHT_FAILED");
+      assert.equal(frame.reasonCode, "browser_unavailable");
+      assert.equal(frame.stage, "preflight");
+      assert.equal(frame.secretRequested, false);
+      assert.equal(frame.grantConsumedByAttempt, false);
+      assert.ok(frame.message.includes(diagnosis.nextStep));
+      assert.match(frame.message, /access_required/u);
+      return true;
+    });
+    assert.deepEqual(f.requests.map(request => request.command), ["prepare"]);
+    assert.equal(f.requests[0].steps[0].fields.length, 2);
+    assert.equal(f.chromePreflights, 0);
+    assert.ok(f.closed);
+  }
+});
+
+test("macOS accessibility diagnostics distinguish a grant from an unavailable probe and respect cancellation", async () => {
+  for (const [reply, expected] of [
+    [{ status: "granted", accessOwner: "chatgpt" }, { status: "granted", application: "ChatGPT" }],
+    [{ status: "unavailable", reasonCode: "accessibility_unavailable" }, { status: "not_checked", reasonCode: "helper_unavailable" }],
+    [null, { status: "not_checked", reasonCode: "helper_unavailable" }],
+  ]) {
+    const result = await diagnoseSecretBrowserAccessibility({
+      buildHelper: async () => { if (!reply) throw Error("CANARY-compiler-path"); return "fixture"; },
+      openChannel: () => ({ request: async () => reply, close: async () => {} }),
+    });
+    assert.deepEqual(result, expected);
+  }
+  const signal = AbortSignal.abort();
+  await assert.rejects(diagnoseSecretBrowserAccessibility({ signal }), { name: "AbortError" });
+});
+
 test("embedded-only forbids fallback; explicit Chrome does not inspect other apps", async () => {
   const f = fixture({ status: "unavailable", reasonCode: "access_required" });
   await assert.rejects(prepareSecretBrowserSession({ ...f.args, mode: "embedded" }), EmbeddedBrowserUnavailable);
@@ -1141,6 +1200,9 @@ while let line = readLine() {
   else if line.contains("client") { reply("ready", application: "client") }
   else if line.contains("bad-app") { reply("ready", application: "CANARY-private-app") }
   else if line.contains("failed-app") { reply("failed", "timeout", application: "chrome") }
+  else if line.contains("bad-owner") { reply("unavailable", "access_required", accessOwner: "CANARY-owner") }
+  else if line.contains("wrong-status") { reply("ready", accessOwner: "codex") }
+  else if line.contains("denied") { reply("unavailable", "access_required", accessOwner: "chatgpt") }
   else if line.contains("valid") { reply("failed", "timeout", WalkDiagnostic(stage: .documentDiscovery, limit: .nodeCount)) }
   else { let raw = #"{"status":"failed","reasonCode":"timeout","diagnostic":{"stage":"document_discovery","limit":"deadline","url":"CANARY-private-detail"}}"#; FileHandle.standardOutput.write(Data(raw.utf8)); FileHandle.standardOutput.write(Data([10])) }
 }
@@ -1148,11 +1210,14 @@ while let line = readLine() {
     const main = path.join(directory, "main.swift"), executable = path.join(directory, "fixture");
     await fs.writeFile(main, code);
     await promisify(execFile)("/usr/bin/swiftc", [main, "-o", executable], { timeout: 20_000 });
-    for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app"]) {
+    for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app", "bad-owner", "wrong-status", "denied"]) {
       const channel = openNativeSecretBrowserChannel({ executable });
       try {
         if (command === "valid") assert.deepEqual(await channel.request({ command }), {
           status: "failed", reasonCode: "timeout", diagnostic: { stage: "document_discovery", limit: "node_count" },
+        });
+        else if (command === "denied") assert.deepEqual(await channel.request({ command }), {
+          status: "unavailable", reasonCode: "access_required", accessOwner: "chatgpt",
         });
         else if (["chrome", "client"].includes(command)) assert.deepEqual(await channel.request({ command }), {
           status: "ready", application: command,
@@ -1177,6 +1242,13 @@ test("native helper compiles locally, caches exact bytes and rejects an unprepar
   try {
     const executable = await buildNativeSecretBrowserHelper({ directory, ensurePrivateDirectory });
     assert.equal(await buildNativeSecretBrowserHelper({ directory, ensurePrivateDirectory }), executable);
+    if (process.platform === "darwin") {
+      // Test the actual signed-host process context without assuming a CI
+      // runner has any GUI permission. No AX document or fill lease is needed.
+      const access = await diagnoseSecretBrowserAccessibility({ directory, ensurePrivateDirectory });
+      assert.ok(["granted", "access_required"].includes(access.status));
+      assert.ok(!(await fs.readdir(directory)).includes("active.lock"));
+    }
     channel = openNativeSecretBrowserChannel({ executable });
     // No "prepare": the adapter must reject this command without enumerating,
     // selecting or inspecting Codex, Claude or any other application.

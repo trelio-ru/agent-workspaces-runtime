@@ -114,6 +114,7 @@ import {
 import { SecretBrowserFillError } from "./trelio-secret-browser.mjs";
 import {
   assertBrowserFillBindingUnchanged,
+  diagnoseSecretBrowserAccessibility,
   normalizeSecretBrowserMode,
   prepareSecretBrowserSession,
   secretBrowserPreflightTimeoutMessage,
@@ -511,7 +512,9 @@ const AUTOMATIC_CLEANUP_STATE_FILE = path.join(CONFIG_DIRECTORY, "automatic-clea
 const AGENT_RULES_CACHE_FILE = path.join(CONFIG_DIRECTORY, "agent-rules.json");
 const WORKSPACE_OPEN_LOCK_DIRECTORY = path.join(CONFIG_DIRECTORY, "workspace-open-locks");
 const WORKSPACE_OPEN_LOCK_INITIALIZATION_STALE_MS = 5 * 60 * 1000;
-const SECRET_BROWSER_DIRECTORY = path.join(CONFIG_DIRECTORY, "secret-browser");
+const secretBrowserDirectory = (configDirectory) => path.join(configDirectory, "secret-browser");
+const SECRET_BROWSER_DIRECTORY = secretBrowserDirectory(CONFIG_DIRECTORY);
+const nativeSecretBrowserDirectory = (configDirectory) => path.join(secretBrowserDirectory(configDirectory), "native");
 const MACOS_BRIDGE_KEYCHAIN_SOURCE = fileURLToPath(
   new URL("./native-bridge-keychain/BridgeKeychain.swift", import.meta.url),
 );
@@ -1488,6 +1491,8 @@ export const diagnoseLocalPrerequisites = async (options = {}) => {
     nodeVersion = process.version,
     nowMilliseconds = Date.now(),
     includeHookStartup = false,
+    includeBrowserAccessibility = false,
+    browserAccessibilityDiagnosis = diagnoseSecretBrowserAccessibility,
     clientKind = null,
     signal,
     hookStartupDiagnosis = diagnoseWindowsHookStartup,
@@ -1503,12 +1508,18 @@ export const diagnoseLocalPrerequisites = async (options = {}) => {
   }) : null;
   const skipPrivateInspection = hookStartup?.status === "attention" || signal?.aborted;
   const skippedPrivateState = { status: "not_checked", issue: "WINDOWS_HOOK_STARTUP_NOT_READY" };
-  const [git, plugin, runtimeSessions, connection] = await withPrivateProcessSession(() => Promise.all([
+  const platform = gitOptions.platform || process.platform;
+  const [git, plugin, runtimeSessions, connection, secretBrowserAccessibility] = await withPrivateProcessSession(() => Promise.all([
     verifyGitRuntime(gitOptions),
     inspectBundledPlugin({ pluginDirectory, loadedPluginVersion, clientKind }),
     ["cursor", "antigravity", "kimi-work", "multitool", "mimo-desktop", "minimax-code", "opencode-desktop"].includes(clientKind) ? { status: "not_applicable" }
       : skipPrivateInspection ? skippedPrivateState : inspectLocalRuntimeSessions({ configDirectory, nowMilliseconds }),
     skipPrivateInspection ? skippedPrivateState : inspectLocalBridgeConnection({ origin, configDirectory, nowMilliseconds }),
+    // Only these two clients support the macOS native transport. A refusal
+    // affects embedded input alone, so it must not block MCP reads or setup.
+    includeBrowserAccessibility && platform === "darwin" && ["codex", "claude-code"].includes(clientKind)
+      ? browserAccessibilityDiagnosis({ directory: nativeSecretBrowserDirectory(configDirectory), ensurePrivateDirectory, signal })
+      : null,
   ]), signal);
   const nodeMajorVersion = Number.parseInt(
     String(nodeVersion).replace(/^v/u, "").split(".")[0],
@@ -1532,10 +1543,11 @@ export const diagnoseLocalPrerequisites = async (options = {}) => {
   return {
     schemaVersion: 1,
     status: issues.length === 0 ? "ready" : "action_required",
-    platform: gitOptions.platform || process.platform,
+    platform,
     node,
     git,
     plugin,
+    ...(secretBrowserAccessibility ? { secretBrowserAccessibility } : {}),
     // This is the immutable runtime that launched this bridge or MCP process.
     // Session records intentionally contain no release identity and may outlive
     // a loader update, so their counters cannot establish this version.
@@ -20237,7 +20249,7 @@ const prepareSecretBrowserFillAction = async (options, positional, onPreflightPh
         observation: standalone.observation, context });
     },
   } : profile ? await profile.resolveSecretBrowserStorage({configDirectory:CONFIG_DIRECTORY,grantId,runId:metadata.runId})
-    : {directory:path.join(SECRET_BROWSER_DIRECTORY,'native'),profileDirectory:SECRET_BROWSER_PROFILE_DIRECTORY};
+    : {directory:nativeSecretBrowserDirectory(CONFIG_DIRECTORY),profileDirectory:SECRET_BROWSER_PROFILE_DIRECTORY};
   const browserMode = normalizeSecretBrowserMode(options.browser);
   const privateTarget = !profile && !standalone && browserMode === "embedded" && targetUrl === undefined;
   // Both the value-free context and the one-use claim must match the

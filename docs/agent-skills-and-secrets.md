@@ -698,6 +698,11 @@ Accessibility-разрешение; Windows – системный .NET Framewor
 Установщик/компилятор не скачивается, elevation и автоматической выдачи
 Accessibility permission нет. Правила browser tool, site approvals и запреты
 клиента продолжают действовать: native helper нельзя использовать для их обхода.
+При `access_required` помощник указывает подтверждённое приложение и путь к
+«Универсальному доступу» в macOS. Для проверки без открытия формы доступна
+[диагностика из того же приложения](agent-workspace-runtime.md#readiness-diagnostics).
+Ошибка сохраняет признаки `secretRequested=false` и `grantConsumedByAttempt=false`.
+Разрешение в macOS само по себе не подтверждает доступность вкладки или вход на сайт.
 
 Chrome fallback выбирается runtime только до consume, если нет native platform/client,
 компилятора, разрешения Accessibility, доступного приложения/accessibility tree

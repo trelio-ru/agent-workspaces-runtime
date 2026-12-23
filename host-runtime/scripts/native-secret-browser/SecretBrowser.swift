@@ -56,10 +56,12 @@ struct Request: Decodable {
     let steps: [Step]?
     let values: [String: String]?
 }
-func reply(_ status: String, _ reason: String? = nil, _ diagnostic: WalkDiagnostic? = nil, application: String? = nil) {
+func reply(_ status: String, _ reason: String? = nil, _ diagnostic: WalkDiagnostic? = nil,
+           application: String? = nil, accessOwner: String? = nil) {
     var object: [String: Any] = ["status": status]
     if let reason = reason { object["reasonCode"] = reason }
     if let application = application { object["application"] = application }
+    if let accessOwner = accessOwner { object["accessOwner"] = accessOwner }
     if let diagnostic = diagnostic {
         object["diagnostic"] = ["stage": diagnostic.stage.rawValue, "limit": diagnostic.limit.rawValue]
     }
@@ -495,7 +497,7 @@ final class Session {
     }
     init(_ request: Request) throws {
         lease = try NativeLease()
-        guard AXIsProcessTrusted() else { throw Stop.unavailable("access_required") }
+        try requireAccessibility()
         let identities = try Session.applicationIdentities(request.clientFamily)
         guard let steps = request.steps, !steps.isEmpty, steps.count <= 10,
               steps.allSatisfy({ !$0.fields.isEmpty && $0.fields.count <= 50 }) else { throw Stop.failed("adapter_error") }
@@ -610,6 +612,47 @@ final class Session {
     }
 }
 
+func requireAccessibility() throws {
+    guard AXIsProcessTrusted() else { throw Stop.unavailable("access_required") }
+}
+
+// The process responsible for a CLI child can be a desktop client or the
+// terminal that launched it. It need not be the browser holding the form.
+// macOS does not expose this lookup in every SDK. Resolve it opportunistically
+// for the wording only: failure must never change AX trust or admit a browser.
+// Keep paths, arbitrary app names and process identifiers inside the helper.
+func accessibilityOwner() -> String? {
+    guard let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+    defer { dlclose(handle) }
+    guard let symbol = dlsym(handle, "responsibility_get_pid_responsible_for_pid") else { return nil }
+    let responsiblePID = unsafeBitCast(symbol, to: (@convention(c) (pid_t) -> pid_t).self)
+    guard let app = NSRunningApplication(processIdentifier: responsiblePID(getpid())) else { return nil }
+    if app.bundleIdentifier == "com.apple.Terminal" {
+        var requirement: SecRequirement?
+        let rule = "anchor apple and identifier \"com.apple.Terminal\""
+        guard SecRequirementCreateWithString(rule as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+              let requirement, Session.trust(app, requirement) else { return nil }
+        return "terminal"
+    }
+    // Reuse the signed desktop identities but never suggest granting access
+    // to a browser just because it is an eligible destination for a fill.
+    let family: String
+    switch app.bundleIdentifier {
+    case "com.openai.codex": family = "codex"
+    case "com.anthropic.claudefordesktop": family = "claude-code"
+    default: return nil
+    }
+    guard (try? Session.verifiedApplications([app], identities: Session.applicationIdentities(family))) != nil
+        else { return nil }
+    if family == "claude-code" { return "claude" }
+    // Both desktop names ship under the same signed bundle identifier.
+    switch app.localizedName {
+    case "ChatGPT": return "chatgpt"
+    case "Codex": return "codex"
+    default: return nil
+    }
+}
+
 // A fixed wall-clock lifetime limits an abandoned stdin session. Unexpected
 // errors are always replaced with safe reason codes, never localized OS text.
 let lifetime = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
@@ -623,7 +666,13 @@ while let line = readLine(strippingNewline: true) {
         guard line.utf8.count <= 8 * 1024 * 1024, requestCount < 2 else { throw Stop.failed("adapter_error") }
         requestCount += 1
         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
-        if request.command == "prepare", session == nil {
+        if request.command == "check_accessibility", requestCount == 1 {
+            // A standalone, non-prompting probe. No lease, window enumeration,
+            // field access or prepared session. A later fill checks trust anew.
+            try requireAccessibility()
+            reply("granted", accessOwner: accessibilityOwner())
+            break
+        } else if request.command == "prepare", session == nil {
             session = try Session(request)
             reply("ready", application: session?.applicationKind)
         } else if request.command == "fill", let current = session, let values = request.values {
@@ -631,7 +680,10 @@ while let line = readLine(strippingNewline: true) {
             reply("succeeded")
             break
         } else { throw Stop.failed("adapter_error") }
-    } catch Stop.unavailable(let reason) { reply("unavailable", reason); break }
+    } catch Stop.unavailable(let reason) {
+        reply("unavailable", reason, accessOwner: reason == "access_required" ? accessibilityOwner() : nil)
+        break
+    }
       catch Stop.bounded(let diagnostic) { reply("failed", "timeout", diagnostic); break }
       catch Stop.failed(let reason) { reply("failed", reason); break }
       catch { reply("failed", "adapter_error"); break }

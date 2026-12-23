@@ -79,6 +79,20 @@ const nativeApplicationKind = (reply) => {
   return reply.application;
 };
 
+// The responsible macOS app is independent of the destination window. Only
+// translate the helper's closed vocabulary, never its process name or path.
+const ACCESS_OWNERS = new Map([
+  ["codex", "Codex"], ["chatgpt", "ChatGPT"], ["claude", "Claude"], ["terminal", "Терминал (Terminal)"],
+]);
+const accessRequiredHint = (owner) => {
+  const application = ACCESS_OWNERS.get(owner);
+  const guidance = application
+    ? `Включите доступ для «${application}». Если приложения нет в списке, добавьте его кнопкой «+».`
+    : "Определить приложение не удалось. Сверьте его имя с запросом macOS на доступ. Если запроса нет, не выдавайте доступ наугад.";
+  return "Для защищённого заполнения полей не хватает разрешения macOS. Откройте «Системные настройки» → «Конфиденциальность и безопасность» → «Универсальный доступ». "
+    + guidance + " После изменения повторите диагностику Fippo из того же приложения.";
+};
+
 const NATIVE_TRAVERSAL_STAGES = new Set(["document_discovery", "frame_discovery", "field_resolution", "activation_resolution"]);
 const NATIVE_TRAVERSAL_LIMITS = new Set(["node_count", "deadline"]);
 // Native diagnostics are an optional closed pair, never exception text, an AX
@@ -110,7 +124,7 @@ const nativeDocumentRecoveryHint = (canRetrySameTab) => {
 };
 
 export class EmbeddedBrowserUnavailable extends SecretBrowserFillError {
-  constructor(nativeReason, { canRetrySameTab = false } = {}) {
+  constructor(nativeReason, { canRetrySameTab = false, accessOwner } = {}) {
     const reason = NATIVE_UNAVAILABLE.has(nativeReason) ? nativeReason : "helper_unavailable";
     // These value-free explanations distinguish missing Run provenance from
     // an unsupported browser. Never copy native diagnostics, URLs or DOM data.
@@ -121,7 +135,10 @@ export class EmbeddedBrowserUnavailable extends SecretBrowserFillError {
           + "Секрет ещё не запрошен, grant не израсходован этой попыткой. "
           + nativeDocumentRecoveryHint(canRetrySameTab)
         : "";
-    super("Встроенный browser transport недоступен: " + reason + "." + hint, "browser_unavailable");
+    const message = reason === "access_required"
+      ? accessRequiredHint(accessOwner) + " Секрет не запрошен (access_required)."
+      : "Встроенный browser transport недоступен: " + reason + "." + hint;
+    super(message, "browser_unavailable");
     this.nativeReason = reason;
   }
 }
@@ -421,10 +438,12 @@ export const openNativeSecretBrowserChannel = ({ executable, platform = process.
     if (!pending || buffer.length) return fail();
     let reply;
     try { reply = JSON.parse(line); } catch { return fail(); }
-    // Only fixed status/reason, a ready-only application class and an optional
-    // closed traversal diagnostic.
+    // The permission owner is only meaningful for the dedicated probe or
+    // an explicit AX refusal. Never accept it as the chosen browser.
     // No arbitrary child detail is reflected into a tool error or audit event.
-    if (!reply || Object.keys(reply).some((key) => !["status", "reasonCode", "diagnostic", "application"].includes(key))) return fail();
+    if (!reply || Object.keys(reply).some((key) => !["status", "reasonCode", "diagnostic", "application", "accessOwner"].includes(key))) return fail();
+    if (reply.accessOwner !== undefined && (!ACCESS_OWNERS.has(reply.accessOwner)
+      || !(reply.status === "granted" || (reply.status === "unavailable" && reply.reasonCode === "access_required")))) return fail();
     try { nativeTraversalDiagnostic(reply); nativeApplicationKind(reply); } catch { return fail(); }
     const { resolve, timer } = pending;
     pending = null;
@@ -442,6 +461,37 @@ export const openNativeSecretBrowserChannel = ({ executable, platform = process.
     }),
     close: () => { fail(); return exited; },
   };
+};
+
+// Run the exact same helper as the fill. A probe in another executable or
+// outside the launching app can have different macOS privacy permissions.
+// It receives no browser target, Run, grant or fields. Build failures and
+// interrupted replies cannot establish that the user denied permission.
+export const diagnoseSecretBrowserAccessibility = async ({
+  directory, ensurePrivateDirectory, signal,
+  buildHelper = buildNativeSecretBrowserHelper, openChannel = openNativeSecretBrowserChannel,
+}) => {
+  const unchecked = { status: "not_checked", reasonCode: "helper_unavailable" };
+  try {
+    return await withTrelioCallBudget(async () => {
+      const executable = await buildHelper({ directory, ensurePrivateDirectory, platform: "darwin" });
+      const channel = openChannel({ executable, platform: "darwin" });
+      try {
+        const reply = await channel.request({ command: "check_accessibility" });
+        const application = ACCESS_OWNERS.get(reply.accessOwner) ?? null;
+        if (reply.status === "granted") return { status: "granted", application };
+        if (reply.status === "unavailable" && reply.reasonCode === "access_required") {
+          return { status: "access_required", application, nextStep: accessRequiredHint(reply.accessOwner) };
+        }
+        return unchecked;
+      } finally {
+        await channel.close();
+      }
+    }, { signal, timeoutMs: BROWSER_PREFLIGHT_TIMEOUT_MS });
+  } catch {
+    trelioCallSignal(signal)?.throwIfAborted();
+    return unchecked;
+  }
 };
 
 const prepareSecretBrowserSessionInternal = async ({
@@ -576,7 +626,7 @@ const prepareSecretBrowserSessionInternal = async ({
     }
     const traversalDiagnostic = nativeTraversalDiagnostic(ready);
     if (ready.status === "unavailable" && NATIVE_UNAVAILABLE.has(ready.reasonCode)) {
-      throw new EmbeddedBrowserUnavailable(ready.reasonCode, { canRetrySameTab });
+      throw new EmbeddedBrowserUnavailable(ready.reasonCode, { canRetrySameTab, accessOwner: ready.accessOwner });
     }
     if (ready.status !== "ready") {
       // Preserve the public/audit reason and the existing auto-mode fallback.
