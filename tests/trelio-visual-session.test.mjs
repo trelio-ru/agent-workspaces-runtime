@@ -1012,7 +1012,15 @@ test('standalone browser exercises every MCP operation against real pages and ch
   const restored = await call('navigate', { url: origin + '/restored' });
   assert.equal(restored.state, 'ready', restored.reason);
   assert.equal(restoredCookie, 'browser_fixture=kept');
-  const coordinates = { frameId: restored.frameId, x: 24, y: 16 };
+  const link = { frameId: restored.frameId, x: 24, y: 16 };
+  assert.equal((await call('attachment-size', link, sibling)).reason, 'session_closed');
+  const metadata = await call('attachment-size', link);
+  assert.equal(metadata.state, 'ready', metadata.reason);
+  assert.equal(metadata.downloadSize.sizeBytes, original.length);
+  assert.equal(metadata.filePath, undefined);
+  assert.equal(downloadCount, 1, 'only the requested authenticated preview');
+  assert.equal((await call('download-attachment', link)).reason, 'stale_frame');
+  const coordinates = { ...link, frameId: (await call('screenshot')).frameId };
   assert.equal((await call('download-attachment', coordinates, sibling)).reason, 'session_closed');
   const downloaded = await call('download-attachment', coordinates);
   assert.equal(downloaded.state, 'ready', downloaded.reason);
@@ -1023,7 +1031,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.equal(path.dirname(downloaded.filePath), path.join(path.dirname(active), 'attachments'));
   assert.equal(downloaded.image, undefined);
   assert.equal((await call('download-attachment', coordinates)).reason, 'stale_frame');
-  assert.equal(downloadCount, 1);
+  assert.equal(downloadCount, 2, 'the preview and the separate fresh download each use one GET');
   const rendered = await call('read-text', { controlQuery: 'Download opaque original' });
   assert.match(rendered.text, /Download opaque original/u);
   const [opaqueLink] = rendered.controls;

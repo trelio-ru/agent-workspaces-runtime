@@ -622,10 +622,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const documentResponses = { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] };
   // A cross-site frame may render in another Chromium process. Arm its
   // document guard before resuming that target. Same-process frames keep
-  // using the parent session. No worker, popup or other tab is attached here.
+  // using the parent session. Chromium also pauses newly spawned dedicated
+  // workers when waitForDebuggerOnStart is set, even with an iframe-only
+  // filter. Include them explicitly so we receive the session to resume.
+  // Without it a player can fetch the first HLS segment but never demux it.
   const embeddedFrames = {
     autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
-    filter: [{ type: 'iframe' }, { exclude: true }],
+    filter: [{ type: 'iframe' }, { type: 'worker' }, { exclude: true }],
   };
   chrome.debugger.onDetach.addListener(source => {
     attached.delete(source.tabId); renderingTabs.delete(source.tabId); guardedTabs.delete(source.tabId);
@@ -644,6 +647,35 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
   });
   const attachmentByteLimit = 20 * 1024 * 1024;
+  // Only the host can grant a disk budget. Bind it to the exact private
+  // command signal, including revocation on socket close. A web page cannot
+  // select a transfer id or turn a signed inline read into a retained file.
+  const transfers = new WeakMap();
+  function attachmentLimit(sizeBytes, limitBytes, receivedBytes) {
+    return Object.assign(Error('attachment_too_large'), {
+      downloadSize: { sizeBytes, limitBytes, ...(receivedBytes !== undefined && { receivedBytes }) },
+    });
+  }
+  async function writeBlock(transfer, download, offset, data, length, extension) {
+    const { signal } = download;
+    signal.throwIfAborted();
+    // Stop-and-wait also bounds pending WebSocket data on slow disks. The
+    // original idle deadline remains in force while the host writes a block.
+    let timer, cancel;
+    try {
+      await new Promise((resolve, reject) => {
+        cancel = () => reject(Error('operation_failed'));
+        timer = setTimeout(cancel, Math.max(1, download.until - Date.now()));
+        signal.addEventListener('abort', cancel, { once: true });
+        transfer.ack = next => next === offset + length ? resolve() : reject(Error('storage_unavailable'));
+        send({ kind: 'attachment-chunk', id: transfer.id, offset, data, ...(offset === 0 && extension && { extension }) });
+      });
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+      delete transfer.ack;
+    }
+  }
   function encodeAttachmentBase64(bytes) {
     // Each nonfinal segment is a multiple of three bytes, so concatenation
     // preserves canonical base64 without an unbounded spread/call stack.
@@ -797,7 +829,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     chrome.downloads.onCreated.addListener(item => {
       const pending = pendingFileLink;
       if (!pending?.inputAt || pending.pdfFormPath || !nativeAttachmentUrl(item.url, pending.origin)
-        || Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > attachmentByteLimit) {
+        || Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > (pending.transfer?.available ?? attachmentByteLimit)) {
         void chrome.downloads.cancel(item.id).catch(() => {});
       }
     });
@@ -808,6 +840,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       return;
     }
     if (source.sessionId && frameSessions.get(source.sessionId) !== source.tabId) return;
+    if (method === 'Target.attachedToTarget' && attached.has(source.tabId) && params.targetInfo?.type === 'worker') {
+      // A dedicated worker has no Document. Only release our own startup
+      // pause, without observing its script, network, messages or state.
+      // A short-lived worker can terminate before the command arrives.
+      if (params.waitingForDebugger) void command(source.tabId, 'Runtime.runIfWaitingForDebugger', {}, params.sessionId).catch(() => {});
+      return;
+    }
     if (method === 'Target.attachedToTarget' && attached.has(source.tabId) && params.targetInfo?.type === 'iframe') {
       const { sessionId } = params;
       frameSessions.set(sessionId, source.tabId);
@@ -1033,7 +1072,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // it normally and return a fresh observation, never HTML bytes or
             // a counterfeit file receipt. Signed providers own any subsequent
             // read-only download-menu workflow in that viewer.
-            if (!download.audioOnly && !downloadOnly && !download.explicitRequired && params.responseStatusCode === 200 && decision === 'html') {
+            if (!download.transfer?.preview && !download.audioOnly && !downloadOnly && !download.explicitRequired && params.responseStatusCode === 200 && decision === 'html') {
               await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
               download.resolve({ viewer: true }); return;
             }
@@ -1254,7 +1293,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // The only body-reading path belongs to one explicit coordinate-selected
     // incoming attachment. It cannot read an HTML page/source, take a URL from
     // the model, intercept XHR/subresources, or continue into native Save As.
-    const maximum = attachmentByteLimit, headers = new Map();
+    const headers = new Map();
     // Preserve the original refusal and all transfer bounds. Diagnostics name
     // only a fixed observation stage/family, never raw headers or a URL/body.
     // In particular, observing 206 does NOT permit a partial original export.
@@ -1288,7 +1327,27 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       throw refuse('unsupported_mime', { format });
     }
     const length = headers.get('content-length');
-    if (length !== undefined && (!/^\d{1,10}$/u.test(length) || Number(length) > maximum)) throw Error('attachment_too_large');
+    const identity = !headers.get('content-encoding') || headers.get('content-encoding') === 'identity';
+    if (length !== undefined && (!/^\d+$/u.test(length) || !Number.isSafeInteger(Number(length)))) throw refuse('invalid_headers');
+    const sizeBytes = identity && length !== undefined ? Number(length) : null;
+    // Larger originals are inert only under the explicit attachment policy.
+    // A URL alone never promotes an inline resource to an opaque download.
+    const transfer = download.transfer;
+    const maximum = transfer && explicitFile ? transfer.available
+      : Math.min(transfer?.available ?? attachmentByteLimit, attachmentByteLimit);
+    if (transfer?.preview) {
+      // The signed link can require GET and redirect. Inspect that exact
+      // response in Chromium and discard it before opening a body stream.
+      await command(download.tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 204,
+        responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' });
+      download.resolve({ state: 'ready', downloadSize: { sizeBytes, limitBytes: maximum } });
+      return;
+    }
+    if ((transfer ? sizeBytes : Number(length)) > maximum)
+      throw attachmentLimit(sizeBytes, maximum);
+    const suggestedName = dispositionFilename(headers.get('content-disposition')) || download.suggestedName;
+    const sourceExtension = !download.pdfFormPath && !download.audioOnly
+      && (suggestedName ? downloadSuffix(suggestedName) : urlDownloadSuffix(params.request.url));
     const check = download.check ?? (() => {
       download.signal?.throwIfAborted();
       if (pendingAttachment !== download || Date.now() >= download.until || Date.now() >= config.deadlineAt) throw Error('operation_failed');
@@ -1298,7 +1357,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // The signed session expiry remains immutable, including on slow links.
     download.advance();
     const { stream } = await command(download.tabId, 'Fetch.takeResponseBodyAsStream', { requestId: params.requestId });
-    let total = 0; const chunks = [];
+    let total = 0, written = 0;
+    const chunks = [];
+    const blockSize = explicitFile && transfer ? 256 * 1024 : 65536;
     try {
       for (;;) {
         check();
@@ -1308,19 +1369,37 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           abort = () => reject(download.signal.reason);
           download.signal?.addEventListener('abort', abort, { once: true });
         });
-        const item = await Promise.race([command(download.tabId, 'IO.read', { handle: stream, size: 65536 }), stalled])
+        const item = await Promise.race([command(download.tabId, 'IO.read', { handle: stream, size: blockSize }), stalled])
           .finally(() => {
             clearTimeout(timer);
             download.signal?.removeEventListener('abort', abort);
           });
         check();
-        if (typeof item.data !== 'string' || item.data.length > 131072) throw Error('attachment_too_large');
-        const chunk = item.base64Encoded ? Uint8Array.from(atob(item.data), c => c.charCodeAt(0)) : new TextEncoder().encode(item.data);
-        if ((total += chunk.length) > maximum) throw Error('attachment_too_large');
-        chunks.push(chunk);
-        if (chunk.length) download.advance();
+        if (typeof item.data !== 'string' || item.data.length > 2 * blockSize) throw refuse('invalid_body');
+        // Chromium already encodes binary CDP blocks. Forward them directly
+        // once streaming, with the host independently checking canonical
+        // base64 and the exact byte offset before acknowledging the write.
+        const plain = item.base64Encoded ? undefined : new TextEncoder().encode(item.data);
+        const count = plain?.length ?? (item.data.length / 4 * 3
+          - (item.data.endsWith('==') ? 2 : item.data.endsWith('=') ? 1 : 0));
+        if ((total += count) > maximum) throw attachmentLimit(sizeBytes, maximum, total);
+        if (count) {
+          download.advance();
+          if (transfer && explicitFile && (sizeBytes > attachmentByteLimit || total > attachmentByteLimit)) {
+            // Chunked responses may cross the in-memory limit late. Flush
+            // their bounded prefix exactly once without another browser GET.
+            for (const chunk of chunks) {
+              await writeBlock(transfer, download, written, encodeAttachmentBase64(chunk), chunk.length, sourceExtension);
+              written += chunk.length;
+              chunk.fill(0);
+            }
+            chunks.length = 0;
+            await writeBlock(transfer, download, written, plain ? encodeAttachmentBase64(plain) : item.data, count, sourceExtension);
+            written += count;
+          } else chunks.push(plain ?? Uint8Array.from(atob(item.data), c => c.charCodeAt(0)));
+        }
         if (item.eof) break;
-        if (!chunk.length) throw Error('operation_failed');
+        if (!count) throw Error('operation_failed');
       }
       check();
       // Content-Length may describe the encoded transfer; IO reads decoded
@@ -1329,16 +1408,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Blank sheets and documents may export empty delimited text and Markdown.
       // Require an explicit successful empty attachment with an identity transfer.
       // An empty/truncated stream with any other metadata still fails closed.
-      const identity = !headers.get('content-encoding') || headers.get('content-encoding') === 'identity';
       const emptyFile = (['text/csv', 'text/tab-separated-values', 'text/markdown', 'text/x-markdown'].includes(mimeType) || explicitFile)
         && length === '0' && identity && explicit;
       if ((!total && !emptyFile) || (identity && length !== undefined && Number(length) !== total)) throw refuse('invalid_body');
-      const bytes = new Uint8Array(total); let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; chunk.fill(0); }
-      let dataBase64;
-      try {
-        dataBase64 = encodeAttachmentBase64(bytes);
-      } finally { bytes.fill(0); }
+      let file;
+      if (written) {
+        if (total !== written) throw refuse('invalid_body');
+        file = { streamedBytes: written };
+      } else {
+        const bytes = new Uint8Array(total); let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; chunk.fill(0); }
+        try {
+          file = { mimeType, dataBase64: encodeAttachmentBase64(bytes), ...(explicitFile ? { explicitFile: true } : {}),
+            ...(sourceExtension ? { sourceExtension } : {}) };
+        } finally { bytes.fill(0); }
+      }
       check();
       // 204 cancels document replacement while preserving the current chat.
       // This intercepted response never reaches Chromium’s native download path.
@@ -1347,11 +1431,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(download.tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 204,
         responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' });
       check();
-      const suggestedName = dispositionFilename(headers.get('content-disposition')) || download.suggestedName;
-      const sourceExtension = !download.pdfFormPath && !download.audioOnly
-        && (suggestedName ? downloadSuffix(suggestedName) : urlDownloadSuffix(params.request.url));
-      download.resolve({ state: 'ready', file: { mimeType, dataBase64, ...(explicitFile ? { explicitFile: true } : {}),
-        ...(sourceExtension ? { sourceExtension } : {}) } });
+      download.resolve({ state: 'ready', file });
     } finally {
       for (const chunk of chunks) chunk.fill(0);
       await command(download.tabId, 'IO.close', { handle: stream }).catch(() => {});
@@ -1383,8 +1463,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           itemId = item.id;
           if (!nativeAttachmentUrl(item.url, pending.origin) || item.finalUrl && !nativeAttachmentUrl(item.finalUrl, pending.origin))
             throw Error('attachment_unsupported');
-          if (Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > attachmentByteLimit)
-            throw Error('attachment_too_large');
+          const maximum = pending.transfer?.available ?? attachmentByteLimit;
+          if (Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > maximum)
+            throw attachmentLimit(item.totalBytes > 0 ? item.totalBytes : item.fileSize > 0 ? item.fileSize : null,
+              maximum, item.bytesReceived);
           if (item.state === 'interrupted') throw Error('operation_failed');
           if (item.state === 'complete') {
             if (!item.exists || !Number.isSafeInteger(item.fileSize) || item.fileSize < 0) throw Error('attachment_unsupported');
@@ -1437,7 +1519,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     let timer, abort;
     const promise = new Promise((resolve, reject) => {
       const download = { tabId: f.tabId, mainFrameId: f.mainFrameId, audioOnly, until, resolve, reject, signal,
-        expectedUrl: url.href, explicitRequired, downloadOnlyUrl, redirectCount: 0, suggestedName };
+        transfer: transfers.get(signal), expectedUrl: url.href, explicitRequired, downloadOnlyUrl, redirectCount: 0, suggestedName };
       const arm = () => {
         clearTimeout(timer);
         timer = setTimeout(() => reject(Error('operation_failed')), Math.max(1, download.until - Date.now()));
@@ -2420,7 +2502,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Retain the original operation on pendingExecution; use precisely the
     // normal native download, origin checks and one reviewed click below.
     const temporaryDownload = op === 'read-temporary-attachment';
-    if (internalDownloads.includes(op)) op = 'download-attachment';
+    if (op === 'attachment-size' && !transfers.get(signal)?.preview) throw Error('invalid_input');
+    if (internalDownloads.includes(op) || op === 'attachment-size') op = 'download-attachment';
     // Cleanup remains available after the lease; it can only close this owned
     // profile's windows, never send new input or navigate an external page.
     if (Date.now() >= config.deadlineAt && !['close-windows', 'snapshot-session-auth', 'secret-browser-release'].includes(op)) throw Error('lease_expired');
@@ -3124,6 +3207,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Let the exact requested click start the native browser transfer.
       let candidate = link?.url;
       if (candidate?.startsWith('blob:') && nativeAttachmentUrl(candidate, origin)) candidate = undefined;
+      const transfer = transfers.get(signal);
+      // Buttons can issue POSTs or create one-use exports. Never simulate
+      // a click just to learn a size, nor replay it as an ordinary GET.
+      if (!candidate && transfer?.preview) return { state: 'ready',
+        downloadSize: { sizeBytes: null, limitBytes: transfer.available } };
       if (!candidate) {
         // Some attachment cards are buttons calling window.open, without an
         // anchor href. A fixed one-click MAIN router captures that destination
@@ -3137,7 +3225,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const destination = new Promise((resolve, reject) => {
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
-          pendingFileLink = { tabId: f.tabId, mainFrameId: f.mainFrameId,
+          pendingFileLink = { transfer, tabId: f.tabId, mainFrameId: f.mainFrameId,
             generation, nonce, resolve, reject, claimed: false, until, origin, preparation, suggestedName: link?.suggestedName,
             nativeExtensions: new Map(), responseExtensions: new Map() };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
@@ -3418,16 +3506,26 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
       if (!message || typeof message.id !== 'string') return;
+      if (message.kind === 'attachment-ack') {
+        transfers.get(downloads.get(message.id)?.signal)?.ack?.(message.offset);
+        return;
+      }
       if (message.kind === 'cancel-download') {
         downloads.get(message.id)?.abort(Error('operation_failed'));
         return;
       }
       if (typeof message.operation !== 'string' || (bootstrapState !== 'ready' && !['close-windows', 'restore-session-auth'].includes(message.operation))) return;
-      const download = (['download-attachment', 'download-audio', 'fit-png-image', 'fit-svg-image'].includes(message.operation) || internalDownloads.includes(message.operation))
+      const download = (['attachment-size', 'download-attachment', 'download-audio', 'fit-png-image', 'fit-svg-image'].includes(message.operation) || internalDownloads.includes(message.operation))
         ? new AbortController() : null;
       if (download) {
         if (downloads.has(message.id)) return;
         downloads.set(message.id, download);
+        if (config.standaloneBrowser && config.attachmentFilePolicy
+          && ['attachment-size', 'download-attachment'].includes(message.operation)
+          && Number.isSafeInteger(message.available) && message.available >= 0) {
+          transfers.set(download.signal, { id: message.id, available: message.available,
+            preview: message.operation === 'attachment-size' });
+        }
       }
       // Closed, synthetic-only witnesses for the exact original command.
       // Emit before the await: a stuck browser API cannot publish its outcome.
@@ -3452,12 +3550,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         catch (error) {
           if (download?.signal.aborted) return;
           const pacingReason = { BROWSER_REQUEST_PREVIOUS_RESULT_NOT_REVIEWED: 'request_not_reviewed', BROWSER_REQUEST_NO_RESULT_TO_REVIEW: 'request_not_ready' }[error.message];
-          const reason = pacingReason || (['invalid_input', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'select_option_unavailable', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
+          const reason = pacingReason || (['storage_unavailable', 'invalid_input', 'stale_frame', 'panel_input_not_dispatched', 'navigation_blocked', 'navigation_origin_mismatch', 'document_blocked', 'manual_control_active', 'credential_form_visible', 'session_closed', 'lease_expired', 'tab_limit_reached', 'attachment_unsupported', 'attachment_too_large', 'attachment_link_required', 'upload_control_required', 'select_option_unavailable', 'clipboard_selection_required', 'clipboard_insert_refused', 'clipboard_empty'].includes(error.message) ? error.message : 'operation_failed');
           const searchDiagnostic = publicSearchDiagnostic();
           const documentDiagnostic = reason === 'document_blocked'
             ? (error.documentDiagnostic === publicSearchAttempt?.failure ? searchDiagnostic : undefined) ?? error.documentDiagnostic
             : reason === 'request_not_reviewed' ? searchDiagnostic : undefined;
           send({ kind: 'result', id: message.id, result: { state: 'error', reason,
+            ...(reason === 'attachment_too_large' && transfers.has(download?.signal) && error.downloadSize
+              ? { downloadSize: error.downloadSize } : {}),
             ...(reason === 'manual_control_active' && error.authenticationDiagnostic === 'credential_form_visible'
               ? { authenticationDiagnostic: error.authenticationDiagnostic } : {}),
             ...(documentDiagnostic ? { documentDiagnostic } : {}),

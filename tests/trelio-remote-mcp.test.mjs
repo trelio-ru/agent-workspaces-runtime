@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { standaloneBrowserCommand } from "../host-runtime/scripts/trelio-visual-result.mjs";
+import { standaloneBrowserCommand, visualStatus } from "../host-runtime/scripts/trelio-visual-result.mjs";
 import { runVisualSession } from "../host-runtime/scripts/trelio-visual-session.mjs";
 
 import {
@@ -480,6 +480,7 @@ test("each standalone browser command refuses malformed input before any profile
     scroll: [{ ...point, deltaY: 1601 }, { ...point, deltaX: 0.5, deltaY: 10 }],
     "type-text": [{ frameId, text: "" }, { frameId, text: "x".repeat(4001) }],
     key: [{ frameId, key: "" }, { frameId: "stale", key: "Enter" }],
+    "attachment-size": [{ ...point, url: "https://example.test/file" }, { ...point, x: -1 }],
     "download-attachment": [{ ...point, inlineMimeType: "text/csv" }, { ...point, filePath: "/tmp/private" }],
     "download-audio": [{ ...point, url: "https://example.test/audio" }],
     "upload-files": [{ ...point, files: [] }, { ...point, files: ["relative.pdf"] }],
@@ -502,6 +503,7 @@ test("each standalone browser command refuses malformed input before any profile
     scroll: /Required fields are frameId, x, y, deltaY\. Optional fields are deltaX\..*-1600 to 1600/u,
     "type-text": /Required fields are frameId, text\..*4000.*Never type secrets/u,
     key: /Required fields are frameId, key\..*Enter.*ArrowDown.*Shift\+Tab/u,
+    "attachment-size": /Required fields are frameId, x, y\..*visible reusable download link/u,
     "download-attachment": /Required fields are frameId, x, y\..*visible download control/u,
     "download-audio": /Required fields are frameId, x, y\..*visible audio player/u,
     "upload-files": /Required fields are frameId, x, y, files\..*absolute local paths/u,
@@ -633,6 +635,15 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal(calls[3].attachmentDownloads, true);
   assert.deepEqual(calls[3].args, download.args);
   assert.deepEqual(calls[1].args, click.args);
+  const size = { sizeBytes: 450_000_000, limitBytes: 700_000_000 };
+  const preview = await dispatch(threadId, { operation: "attachment-size", args: click.args }, {
+    runBrowser: async ({ operation, args }) => {
+      assert.equal(operation, "attachment-size");
+      assert.deepEqual(args, click.args);
+      return visualStatus("ready", "none", { sessionId: frameId, downloadSize: size });
+    },
+  });
+  assert.deepEqual(JSON.parse(preview.result.content[0].text).downloadSize, size);
   const sessionId = "66666666-6666-4666-8666-666666666666";
   // Recovery is an instruction to the agent. The tool must never retry or
   // switch accounts after an access failure, especially on a submitted form.

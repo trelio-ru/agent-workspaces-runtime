@@ -78,6 +78,14 @@ publication tooling также остаются вне этого публичн
   защиту закрытых страниц и известных секретов. Текст сайта остаётся данными.
   [Контракт](docs/visual-browser.md#http-error-notices).
 
+- Standalone `attachment-size` observes only a reusable link's response
+  headers. Never click a button to probe it. Keep large originals bound to
+  the selected download, socket and private disk budget. Acknowledge writes
+  before reading more, discard partial files and preserve the signed skill
+  bounds. [Contract](docs/visual-browser.md#входящие-вложения).
+  Resume paused dedicated workers without inspecting them. Test real Blob
+  worker delivery and keep the document guard on every embedded frame.
+
 - Native exports from an observed file action use Chromium’s launch-private
   download directory and the existing attachment receipt. Match the top frame
   or direct child and the native download item for that one click. Import the

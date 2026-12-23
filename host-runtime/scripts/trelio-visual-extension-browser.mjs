@@ -14,7 +14,7 @@ import { visualCookieState, visualCookieStateSource } from './trelio-visual-cook
 import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
-import { validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualErrorPage, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
+import { STANDALONE_ATTACHMENT_CACHE_BYTES, validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualErrorPage, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
 import { visualAttachmentFormat, visualAudioFormat, normalizeVisualAttachmentFilePolicy, normalizeVisualAttachmentRedirectDomains, normalizeVisualPickerPaths, MAX_ATTACHMENT_BYTES } from './trelio-visual-browser.mjs';
 import { assertPrivatePathKind } from './trelio-workspace.mjs';
 import { snapshotVisualProfile, restoreVisualProfile, prepareVisualProfileStartup } from './trelio-visual-profile.mjs';
@@ -266,12 +266,104 @@ async function deriveVisualPng(bytes, originalBase64, maxEdge, renderPng, vector
   }
 }
 
+const attachmentTtl = 24 * 60 * 60 * 1000;
+
+// The profile's single command queue serializes the sweep and the incoming
+// file. Scan once before handing a standalone transfer its remaining budget.
+// A full file count differs from zero bytes remaining (empty exports exist).
+async function attachmentSpace(directory, cacheBytes) {
+  const typedRoot = path.join(directory, 'attachments');
+  const opaqueRoot = path.join(directory, 'opaque-attachments');
+  const namedRoot = path.join(directory, 'attachments-by-extension');
+  let count = 0, total = 0;
+  const now = Date.now();
+  // Legacy hosts only recognize the old fixed suffixes. Keep newly named
+  // leaves separate for rollback, whilst applying one TTL and quota.
+  for (const cache of [typedRoot, opaqueRoot, namedRoot]) {
+    try { await assertPrivatePathKind(cache, 'directory'); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    const entries = await fs.readdir(cache);
+    if (entries.length > 128) throw fault('attachment_limit_reached');
+    for (const entry of entries) {
+      const knownName = cache === opaqueRoot ? /^[0-9a-f-]{36}\.bin$/u
+        : /^[0-9a-f-]{36}\.(?:pdf|png|jpg|gif|webp|tiff|bmp|doc|xls|ppt|docx|xlsx|pptx|odt|ods|odp|zip|txt|csv|rtf|wav|mp3|ogg|opus|m4a|aac|flac)$/u;
+      const named = /^[0-9a-f-]{36}\.(.+)$/u.exec(entry);
+      if (cache === namedRoot ? !retainedDownloadExtension(named?.[1]) : !knownName.test(entry)) throw fault('storage_unavailable');
+      const target = path.join(cache, entry); await assertPrivatePathKind(target, 'file');
+      const stat = await fs.lstat(target);
+      if (!stat.isFile() || stat.nlink !== 1) throw fault('storage_unavailable');
+      if (stat.mtimeMs + attachmentTtl <= now) await fs.unlink(target);
+      else { count++; total += stat.size; }
+    }
+  }
+  return count >= 32 ? -1 : Math.max(0, cacheBytes - total);
+}
+
+/** Only the standalone browser can retain an explicitly selected large
+ * original as inert data. Never trust a site MIME as proof of its format.
+ * An ACK follows each disk write, so neither the socket nor the browser
+ * needs to keep a second copy of a whole recording. A partial file has no
+ * receipt. Its random name also remains recognizable by normal TTL cleanup
+ * if the host is killed before the command's finally block can run.
+ */
+export function createVisualAttachmentStream(directory, sessionId, available, check) {
+  const hash = crypto.createHash('sha256');
+  let handle, filePath, sizeBytes = 0, writing, delivered = false;
+  async function append(bytes, extension) {
+    check();
+    if (!bytes.length || bytes.length > 512 * 1024 || sizeBytes + bytes.length > available)
+      throw fault('attachment_too_large');
+    if (!handle) {
+      const root = path.join(directory, 'attachments-by-extension');
+      await prepareVisualPrivateDirectory(root);
+      const target = path.join(root, crypto.randomUUID() + '.' + (retainedDownloadExtension(extension) ?? 'bin'));
+      handle = await fs.open(target, 'wx', 0o600);
+      filePath = target;
+    }
+    await handle.writeFile(bytes);
+    hash.update(bytes);
+    sizeBytes += bytes.length;
+    check();
+    return sizeBytes;
+  }
+  return {
+    available,
+    async write(bytes, offset, extension) {
+      if (writing || offset !== sizeBytes) throw fault('attachment_unsupported');
+      writing = append(bytes, extension);
+      try { return await writing; } finally { writing = undefined; }
+    },
+    async finish(expected) {
+      if (writing || !handle || sizeBytes !== expected || sizeBytes <= MAX_ATTACHMENT_BYTES)
+        throw fault('attachment_unsupported');
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      await assertPrivatePathKind(filePath, 'file');
+      check();
+      const receipt = validateVisualResult({ kind: BROWSER_FILE_KIND, state: 'ready', reason: 'none',
+        filePath, sessionId, sizeBytes, sha256: hash.digest('hex'), mimeType: 'application/octet-stream',
+        expiresAt: Date.now() + attachmentTtl });
+      delivered = true;
+      return receipt;
+    },
+    async dispose() {
+      // Cancellation can race the very first open, including on Windows
+      // where an open handle would otherwise prevent reliable deletion.
+      await writing?.catch(() => {});
+      try { await handle?.close(); }
+      finally { if (!delivered && filePath) await fs.unlink(filePath); }
+    },
+  };
+}
+
 /** Private bounded delivery, independent of auth snapshots and browser close.
  * No server filename/path, raw HTTP header or URL becomes a local path. Fresh
- * files last 24h, at most 32/200 MiB per personal account; cleanup never follows
+ * files last 24h. Skills retain the 32-file/200 MiB budget. The standalone
+ * controller supplies the profile's remaining bytes. Cleanup never follows
  * links, deletes unknown entries, or evicts a fresh file another tool may read.
  */
-export async function saveVisualAttachment(directory, file, sessionId, { audioOnly = false, allowOpaque = false, inlineMimeType, temporaryMimeType, pngThumbnail, svgThumbnail, resizePng } = {}) {
+export async function saveVisualAttachment(directory, file, sessionId, { available, audioOnly = false, allowOpaque = false, inlineMimeType, temporaryMimeType, pngThumbnail, svgThumbnail, resizePng } = {}) {
   const opaque = allowOpaque && !audioOnly && file?.explicitFile === true;
   const expectedFields = opaque ? 'dataBase64,explicitFile,mimeType' : 'dataBase64,mimeType';
   if (!file || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== expectedFields || typeof file.dataBase64 !== 'string' || file.dataBase64.length > Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 || file.dataBase64.length % 4) throw fault('attachment_unsupported');
@@ -332,33 +424,14 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
     const root = extension !== format.extension || ['md', 'tsv', 'epub'].includes(format.extension)
       ? namedRoot : format.extension === 'bin' ? opaqueRoot : typedRoot;
     await prepareVisualPrivateDirectory(root);
-    let count = 0, total = 0;
-    const now = Date.now(), ttl = 24 * 60 * 60 * 1000;
-    // Legacy hosts only recognize the old fixed suffixes. Keep newly named
-    // leaves separate for rollback, whilst applying one TTL and quota.
-    for (const cache of [typedRoot, opaqueRoot, namedRoot]) {
-      try { await assertPrivatePathKind(cache, 'directory'); }
-      catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-      const entries = await fs.readdir(cache);
-      if (entries.length > 128) throw fault('attachment_limit_reached');
-      for (const entry of entries) {
-        const knownName = cache === opaqueRoot ? /^[0-9a-f-]{36}\.bin$/u
-          : /^[0-9a-f-]{36}\.(?:pdf|png|jpg|gif|webp|tiff|bmp|doc|xls|ppt|docx|xlsx|pptx|odt|ods|odp|zip|txt|csv|rtf|wav|mp3|ogg|opus|m4a|aac|flac)$/u;
-        const named = /^[0-9a-f-]{36}\.(.+)$/u.exec(entry);
-        if (cache === namedRoot ? !retainedDownloadExtension(named?.[1]) : !knownName.test(entry)) throw fault('storage_unavailable');
-        const target = path.join(cache, entry); await assertPrivatePathKind(target, 'file');
-        const stat = await fs.lstat(target);
-        if (!stat.isFile() || stat.nlink !== 1) throw fault('storage_unavailable');
-        if (stat.mtimeMs + ttl <= now) await fs.unlink(target);
-        else { count++; total += stat.size; }
-      }
-    }
-    if (count >= 32 || total + retainedBytes.length > 200 * 1024 * 1024) throw fault('attachment_limit_reached');
+    const budget = available ?? await attachmentSpace(directory, 200 * 1024 * 1024);
+    if (budget < retainedBytes.length) throw fault('attachment_limit_reached');
+    const now = Date.now();
     const filePath = path.join(root, `${crypto.randomUUID()}.${extension}`);
     const receipt = validateVisualResult({ kind: derivative ? BROWSER_PNG_DERIVATIVE_KIND : BROWSER_FILE_KIND,
       state: 'ready', reason: 'none', sessionId, filePath, sizeBytes: retainedBytes.length,
       sha256: crypto.createHash('sha256').update(retainedBytes).digest('hex'), mimeType: format.mimeType,
-      expiresAt: now + ttl, ...derivative });
+      expiresAt: now + attachmentTtl, ...derivative });
     let created = false;
     try {
       const handle = await fs.open(filePath, 'wx', 0o600); created = true;
@@ -373,10 +446,10 @@ export async function saveVisualAttachment(directory, file, sessionId, { audioOn
  * numeric Chrome ID, never a site filename or a path into the user's files.
  * The same attachment validator checks the recovered bytes and makes a receipt.
  */
-async function readNativeVisualAttachment(launchDirectory, file, allowed, allowOpaque) {
+async function readNativeVisualAttachment(launchDirectory, file, allowed, allowOpaque, stream) {
   if (!allowed || Object.keys(file).filter(key => key !== 'sourceExtension' && key !== 'browserExtension').sort().join() !== 'mimeType,nativeDownloadId,sizeBytes'
     || !Number.isSafeInteger(file.nativeDownloadId) || file.nativeDownloadId < 0
-    || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 || file.sizeBytes > MAX_ATTACHMENT_BYTES
+    || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 || file.sizeBytes > (stream?.available ?? MAX_ATTACHMENT_BYTES)
     || typeof file.mimeType !== 'string') throw fault('attachment_unsupported');
   const nativeDirectory = path.join(launchDirectory, 'native-downloads');
   const target = path.join(nativeDirectory, `native-${file.nativeDownloadId}`);
@@ -385,10 +458,24 @@ async function readNativeVisualAttachment(launchDirectory, file, allowed, allowO
   // the existing receipt writer creates a new owner-only file.
   if (!(await fs.lstat(target)).isFile()) throw fault('attachment_unsupported');
   const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
-  const bytes = Buffer.alloc(file.sizeBytes + 1);
+  const large = file.sizeBytes > MAX_ATTACHMENT_BYTES;
+  const bytes = Buffer.alloc(large ? 512 * 1024 : file.sizeBytes + 1);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.nlink !== 1 || stat.size !== file.sizeBytes) throw fault('attachment_unsupported');
+    if (large) {
+      // Chromium already performed this GET or Blob export. Import it in
+      // bounded blocks from the same opened file, without a second request.
+      let offset = 0;
+      for (;;) {
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+        if (!bytesRead) break;
+        if (offset + bytesRead > stat.size) throw fault('attachment_unsupported');
+        offset = await stream.write(bytes.subarray(0, bytesRead), offset, file.sourceExtension ?? file.browserExtension);
+      }
+      if (offset !== stat.size) throw fault('attachment_unsupported');
+      return { streamedBytes: offset };
+    }
     // Read through the open descriptor, with room for one extra byte to catch
     // growth without reading an unbounded file or following a changed path.
     let size = 0;
@@ -877,6 +964,24 @@ export class ExtensionVisualBrowser {
             if (phase && pending?.socket === ws) pending.recordNavigationPhase?.(phase);
             return;
           }
+          if (value.kind === 'attachment-chunk') {
+            // The authenticated connection AND original command own this
+            // sink. Page messages cannot select a path, handle or command.
+            const pending = this.#pending.get(value.id);
+            if (pending?.socket !== ws || !pending.stream) return;
+            const reply = offset => {
+              if (this.#pending.get(value.id) === pending && ws.readyState === 1)
+                ws.send(JSON.stringify({ kind: 'attachment-ack', id: value.id, offset }));
+            };
+            if (typeof value.data !== 'string' || value.data.length > Math.ceil(512 * 1024 / 3) * 4) {
+              reply(null); return;
+            }
+            const bytes = Buffer.from(value.data, 'base64');
+            if (bytes.toString('base64') !== value.data) { reply(null); return; }
+            void pending.stream.write(bytes, value.offset, value.extension)
+              .then(reply, () => reply(null)).finally(() => bytes.fill(0));
+            return;
+          }
           if (value.kind !== 'result' || typeof value.id !== 'string') return;
           const pending = this.#pending.get(value.id); if (pending?.socket !== ws) return;
           pending.reportNavigation?.(value.result?.state === 'error' ? 'extension_error' : 'reply_received');
@@ -1061,7 +1166,7 @@ export class ExtensionVisualBrowser {
     if (manual) await this.#presentManualWindow();
     else this.#state = 'saved_unverified';
   }
-  #send(operation, args = {}, signal) {
+  #send(operation, args = {}, signal, transfer) {
     // The detached native fixture needs the outcome of this exact request.
     // A timeout, closed socket and an extension refusal all have the same
     // public error on some paths. Keep only the fixed stage, never args or ids.
@@ -1085,14 +1190,14 @@ export class ExtensionVisualBrowser {
       const id = crypto.randomUUID();
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
-      const download = ['download-attachment', 'download-audio', 'read-inline-attachment', 'read-temporary-attachment', 'fit-png-image', 'fit-svg-image'].includes(operation);
+      const download = ['attachment-size', 'download-attachment', 'download-audio', 'read-inline-attachment', 'read-temporary-attachment', 'fit-png-image', 'fit-svg-image'].includes(operation);
       const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reportNavigation?.('response_timeout');
         reject(fault('operation_failed'));
       }, waitMs);
-      this.#pending.set(id, { socket, resolve, reject, timer, ...(reportNavigation ? { reportNavigation, recordNavigationPhase: phase => { lastPhase = phase; } } : {}) });
+      this.#pending.set(id, { socket, resolve, reject, timer, stream: transfer?.stream, ...(reportNavigation ? { reportNavigation, recordNavigationPhase: phase => { lastPhase = phase; } } : {}) });
       if (download && signal) {
         cancelDownload = () => {
           if (!this.#pending.delete(id)) return;
@@ -1104,7 +1209,8 @@ export class ExtensionVisualBrowser {
         };
         signal.addEventListener('abort', cancelDownload, { once: true });
       }
-      socket.send(JSON.stringify({ id, operation, args }));
+      socket.send(JSON.stringify({ id, operation, args,
+        ...(transfer && { available: Math.max(0, transfer.available) }) }));
       reportNavigation?.('sent');
     });
     const result = cancelDownload ? pending.finally(() => signal.removeEventListener('abort', cancelDownload)) : pending;
@@ -1389,6 +1495,8 @@ export class ExtensionVisualBrowser {
     if (operation === 'click' && Object.hasOwn(args || {}, 'expectedButtonLabel')
       && (!this.semanticControls || this.standaloneBrowser)) return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (this.observationMode !== 'text' && ['read-text', 'submit', 'request-ready'].includes(operation)) return Promise.resolve(visualStatus('error', 'invalid_input'));
+    if (operation === 'attachment-size' && (!this.standaloneBrowser || !this.attachmentDownloads))
+      return Promise.resolve(visualStatus('error', 'invalid_input'));
     if (operation === 'download-attachment' && (!this.attachmentDownloads
       || (Object.hasOwn(args, 'temporaryMimeType') || args.pngThumbnail || args.svgThumbnail) && this.standaloneBrowser
       || args.svgThumbnail && !this.attachmentFilePolicy))
@@ -1662,8 +1770,37 @@ export class ExtensionVisualBrowser {
       if ((operation === 'navigate' || operation === 'submit' && args.action === 'navigate')
         && this.#publicSearchParameter(args.url))
         wireArgs.publicSearchNavigation = true;
-      const value = await this.#send(wireOperation, wireArgs, signal);
-      signal?.throwIfAborted();
+      // No path, quota or option to raise it is accepted from the caller.
+      // Only this standalone command's socket may append to its local file.
+      const original = this.standaloneBrowser && this.attachmentFilePolicy
+        && ['attachment-size', 'download-attachment'].includes(operation) && !args.inlineMimeType;
+      const available = original || this.standaloneBrowser && operation === 'download-audio'
+        ? await attachmentSpace(this.store.directory, STANDALONE_ATTACHMENT_CACHE_BYTES) : undefined;
+      if (available < 0 && operation !== 'attachment-size')
+        return visualStatus('error', 'attachment_limit_reached', { sessionId: this.sessionId });
+      // A size query has no writable destination, even if the remote site
+      // responds with an unexpected content type or starts a native download.
+      const stream = original && operation === 'download-attachment'
+        ? createVisualAttachmentStream(this.store.directory, this.sessionId, available, () => {
+          signal?.throwIfAborted();
+          if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
+        }) : undefined;
+      let value;
+      try {
+        value = await this.#send(wireOperation, wireArgs, signal, original ? { available, stream } : undefined);
+        signal?.throwIfAborted();
+        if (original && value.downloadSize)
+          return visualStatus(value.state, value.reason, { sessionId: this.sessionId, downloadSize: value.downloadSize });
+        if (stream && value.state === 'ready' && value.file) {
+          if (Object.keys(value).sort().join() !== 'file,state') throw fault('attachment_unsupported');
+          if (Object.hasOwn(value.file, 'nativeDownloadId'))
+            value.file = await readNativeVisualAttachment(this.#directory, value.file, true, true, stream);
+          if (Object.hasOwn(value.file, 'streamedBytes')) {
+            if (Object.keys(value.file).length !== 1) throw fault('attachment_unsupported');
+            return await stream.finish(value.file.streamedBytes);
+          }
+        }
+      } finally { await stream?.dispose(); }
       // The form guard can refuse any ordinary observation or framed input.
       // Password outcome evidence remains private to the protected screenshot.
       if (value.authenticationDiagnostic !== undefined
@@ -1745,7 +1882,7 @@ export class ExtensionVisualBrowser {
           if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
           return rendered;
         };
-        return await saveVisualAttachment(directory, file, this.sessionId, { audioOnly, allowOpaque,
+        return await saveVisualAttachment(directory, file, this.sessionId, { available, audioOnly, allowOpaque,
           inlineMimeType: args.inlineMimeType, temporaryMimeType: args.temporaryMimeType,
           pngThumbnail, svgThumbnail, resizePng });
       }

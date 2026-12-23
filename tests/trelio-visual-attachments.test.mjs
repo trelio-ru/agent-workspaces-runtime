@@ -6,7 +6,7 @@ import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { createVisualOriginPolicy, normalizeVisualAttachmentFilePolicy, visualAttachmentFormat, visualAudioFormat, MAX_ATTACHMENT_BYTES } from '../host-runtime/scripts/trelio-visual-browser.mjs';
-import { saveVisualAttachment, freezeVisualUploads } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
+import { createVisualAttachmentStream, saveVisualAttachment, freezeVisualUploads } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { validateVisualCommandResult, validateVisualResult, parseVisualSkillOutput, visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { validVisualArguments, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { syntheticEpub, syntheticStoredZip } from './fixtures/visual-original-zips.mjs';
@@ -582,4 +582,49 @@ test('a source changed during streaming is never handed to the browser and its p
     assert.equal(changed, true);
     assert.deepEqual(await fs.readdir(owned), []);
   } finally { fs.open = open; }
+});
+
+test('partial originals are discarded on cancellation, excess bytes, bad offsets and premature EOF', async () => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-partial-')));
+  const root = path.join(directory, 'attachments-by-extension');
+  try {
+    const controller = new AbortController();
+    const stream = createVisualAttachmentStream(directory, randomUUID(), 8, () => controller.signal.throwIfAborted());
+    try {
+      assert.equal(await stream.write(Buffer.from('test'), 0, 'exe'), 4);
+      const [name] = await fs.readdir(root);
+      assert.equal(path.extname(name), '.bin');
+      await assert.rejects(stream.write(Buffer.from('test'), 0), { code: 'attachment_unsupported' });
+      await assert.rejects(stream.write(Buffer.from('extra'), 4), { code: 'attachment_too_large' });
+      await assert.rejects(stream.finish(8), { code: 'attachment_unsupported' });
+      controller.abort();
+      await assert.rejects(stream.write(Buffer.from('next'), 4), { name: 'AbortError' });
+    } finally { await stream.dispose(); }
+    assert.deepEqual(await fs.readdir(root), []);
+    // The host must wait for an in-flight exclusive open even if the client
+    // goes away before receiving the first block acknowledgement.
+    const pending = createVisualAttachmentStream(directory, randomUUID(), 8, () => {});
+    await Promise.all([pending.write(Buffer.from('part'), 0, 'mp4'), pending.dispose()]);
+    assert.deepEqual(await fs.readdir(root), []);
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
+});
+
+test('standalone size receipts separate unknown length and bytes received without leaking response headers', () => {
+  const info = { sizeBytes: null, limitBytes: 65536, receivedBytes: 65537 };
+  const sessionId = randomUUID();
+  const result = visualStatus('error', 'attachment_too_large', { sessionId, downloadSize: info });
+  const reply = visualMcpResult(result, { standaloneOperation: 'download-attachment' });
+  assert.equal(reply.isError, true);
+  assert.deepEqual(JSON.parse(reply.content[0].text).downloadSize, info);
+  for (const extra of [{ url: 'x' }, { headers: {} }, { limitBytes: -1 }, { sizeBytes: '123' }]) {
+    assert.throws(() => validateVisualResult({ ...result, downloadSize: { ...info, ...extra } }));
+  }
+  assert.throws(() => validateVisualCommandResult(result, 'read-text', {}));
+  assert.throws(() => parseVisualSkillOutput(JSON.stringify(result)));
+  const receipt = { kind: 'trelio.browser-file/v1', state: 'ready', reason: 'none', sessionId,
+    mimeType: 'application/octet-stream', sizeBytes: MAX_ATTACHMENT_BYTES + 1, filePath: path.resolve('large.bin'),
+    expiresAt: Date.now() + 10000, sha256: '0'.repeat(64) };
+  assert.equal(validateVisualCommandResult(receipt, 'download-attachment', {}).sizeBytes, receipt.sizeBytes);
+  assert.throws(() => parseVisualSkillOutput(JSON.stringify(receipt)));
+  assert.throws(() => visualStatus('ready', 'none', { sessionId, downloadSize: info }));
 });

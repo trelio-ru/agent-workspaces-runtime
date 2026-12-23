@@ -42,7 +42,7 @@ export function createVisualIdleSupervisor({ onIdle, now = () => performance.now
   let timer, stopped = false, pending = 0, lastActivity = now();
   const working = new Set(['setup', 'ready', 'navigate', 'screenshot', 'read-text', 'read-dom', 'read-error-text',
     'click', 'select-option', 'follow-link', 'type-text', 'paste-table', 'key', 'scroll', 'submit', 'request-ready', 'resume-browser', 'show-login',
-    'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'authenticate', 'authenticate-mail',
+    'attachment-size', 'download-attachment', 'download-audio', 'upload-files', 'upload-files-with-receipt', 'authenticate', 'authenticate-mail',
     'credentials-setup', 'credentials-forget']);
   const arm = () => {
     cancel(timer);
@@ -222,7 +222,7 @@ async function request(owner, operation, args, signal) {
   const headers = { authorization: 'Bearer ' + owner.token, 'content-type': 'application/json',
     [startupDiagnosticsHeader]: startupDiagnosticsVersion, [profileLimitHeader]: '1' };
   const body = JSON.stringify({ operation, args });
-  const download = ['download-attachment', 'download-audio'].includes(operation);
+  const download = ['attachment-size', 'download-attachment', 'download-audio'].includes(operation);
   const localLimit = AbortSignal.timeout(download ? Math.max(1, owner.deadlineAt - Date.now()) : 50_000);
   const requestSignal = signal ? AbortSignal.any([signal, localLimit]) : localLimit;
   let text;
@@ -701,7 +701,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   catch { return visualStatus('error', 'invalid_input'); }
   if (fieldCheckPolicy && !semanticControls || !validBusinessFieldChecks(args?.checks, fieldCheckPolicy)) return visualStatus('error', 'invalid_input');
   if (!['windowed', 'hidden'].includes(presentation)) return visualStatus('error', 'invalid_input');
-  if (typeof externalNavigation !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean' || (operation === 'download-attachment' && !attachmentDownloads) || (operation === 'download-audio' && !audioDownloads) || (operation === 'upload-files' && !fileUploads)) return visualStatus('error', 'invalid_input');
+  if (typeof externalNavigation !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean' || (operation === 'download-attachment' && !attachmentDownloads) || (operation === 'attachment-size' && (!standaloneScope || !attachmentDownloads)) || (operation === 'download-audio' && !audioDownloads) || (operation === 'upload-files' && !fileUploads)) return visualStatus('error', 'invalid_input');
   if (operation === 'upload-files-with-receipt' && (!fileUploads || standaloneScope)) return visualStatus('error', 'invalid_input');
   let policy;
   try {
@@ -1044,7 +1044,7 @@ export function createVisualControlServer({ token, dispatch, mailDispatch, secre
       if (!value || Object.keys(value).sort().join() !== 'args,operation' || typeof value.operation !== 'string') throw new Error('invalid_input');
       // Only a file operation follows its exact authenticated caller's
       // disconnect. A lost reply must never cancel or replay ordinary input.
-      const transfer = ['download-attachment', 'download-audio'].includes(value.operation) ? new AbortController() : null;
+      const transfer = ['attachment-size', 'download-attachment', 'download-audio'].includes(value.operation) ? new AbortController() : null;
       const abort = () => { if (!res.writableFinished) transfer.abort(); };
       if (transfer) res.once('close', abort);
       let result;

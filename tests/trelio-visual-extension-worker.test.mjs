@@ -2485,6 +2485,16 @@ test('owned embedded targets install the same response policy before resuming th
   const child = 'fixture-child-session';
   const emit = (method, params, sessionId) => worker.frameEvent(method, params, 1, sessionId);
   const yieldToWorker = () => new Promise(resolve => setImmediate(resolve));
+  // The worker session can only resume its own startup pause. It must
+  // never enter the document map or receive a command to read a response.
+  for (const waitingForDebugger of [false, true]) {
+    const sessionId = 'dedicated-' + waitingForDebugger;
+    emit('Target.attachedToTarget', { sessionId, targetInfo: { type: 'worker' }, waitingForDebugger });
+    emit('Fetch.requestPaused', { requestId: 'unrelated' }, sessionId);
+    await yieldToWorker();
+    assert.deepEqual(worker.nativeCommands.filter(command => command.sessionId === sessionId).map(command => command.method),
+      waitingForDebugger ? ['Runtime.runIfWaitingForDebugger'] : []);
+  }
   emit('Target.attachedToTarget', { sessionId: child, targetInfo: { type: 'iframe' }, waitingForDebugger: true });
   await yieldToWorker();
   assert.deepEqual(worker.nativeCommands.filter(command => command.sessionId === child).map(command => command.method),

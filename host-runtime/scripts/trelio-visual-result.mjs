@@ -24,6 +24,10 @@ export function validVisualUploadFiles(files) {
 // text result. This boundary is provider-neutral and accepts no page prose,
 // paths, HTML, URLs, headers, selectors or arbitrary structured payloads.
 export const VISUAL_RESULT_KIND = 'trelio.visual-browser/v1';
+// A standalone profile has one retained-original budget across all suffixes.
+// This disk allowance (10 GiB, like the local object cache) never increases
+// the memory, decoder, signed provider, audio or WebSocket payload limits.
+export const STANDALONE_ATTACHMENT_CACHE_BYTES = 10 * 1024 ** 3;
 export const BROWSER_FILE_KIND = 'trelio.browser-file/v1';
 export const BROWSER_PNG_DERIVATIVE_KIND = 'trelio.browser-png-file/v1';
 export const MAX_VISUAL_THUMBNAIL_EDGE = 2048;
@@ -111,6 +115,7 @@ const standaloneCommands = new Map([
     required: ['frameId', 'key'],
     hint: 'Use one of Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Control+A, Meta+A, Shift+Tab, Alt+Shift+S or a clipboard shortcut (Control+C, Control+V, Meta+C, Meta+V). In site dialogs use Escape or an offered Enter action.',
   }],
+  ['attachment-size', { required: point, hint: 'Target a visible reusable download link. Reads response headers only. Skip for single-use links and buttons.' }],
   ['download-attachment', { required: point, hint: 'Target the visible download control. Omit URLs and paths.' }],
   ['download-audio', { required: point, hint: 'Target the visible audio player. Omit URLs and paths.' }],
   ['upload-files', {
@@ -373,7 +378,7 @@ export function normalizeVisualThumbnailPng(bytes, width, height) {
 }
 
 function validateResult(value, discardBrowserColorProfile) {
-  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'errorPage', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'submitPoint', 'authenticationDiagnostic', 'manualWindowPresentation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
+  if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'frameId', 'width', 'height', 'scroll', 'image', 'hasStoredSession', 'httpStatus', 'origin', 'errorPage', 'diagnostic', 'audioDiagnostic', 'documentDiagnostic', 'attachmentDiagnostic', 'downloadSize', 'submitPoint', 'authenticationDiagnostic', 'manualWindowPresentation']) || value.kind !== VISUAL_RESULT_KIND || !states.has(value.state) || !reasons.has(value.reason)) fail();
   // The host can report the outcome of an explicit handoff without returning
   // window identifiers or page content alongside the protected form.
   if (value.manualWindowPresentation !== undefined && (value.state !== 'manual_input_required' || value.reason !== 'none'
@@ -407,6 +412,20 @@ function validateResult(value, discardBrowserColorProfile) {
     || !uuid.test(value.sessionId ?? '')
     || Object.keys(value).sort().join(',') !== 'authenticationDiagnostic,kind,reason,sessionId,state'
     || !['credential_form_visible', 'password_form_visible', 'verification_code_visible'].includes(value.authenticationDiagnostic))) fail();
+  // Missing Content-Length is a legitimate unknown. A stopped transfer
+  // reports a measured lower bound separately, never as the full file size.
+  if (value.downloadSize !== undefined) {
+    const info = value.downloadSize;
+    if (!exact(value, ['kind', 'state', 'reason', 'sessionId', 'downloadSize']) || !uuid.test(value.sessionId)
+      || !(value.state === 'ready' && value.reason === 'none'
+        || value.state === 'error' && ['attachment_too_large', 'attachment_limit_reached'].includes(value.reason))
+      || !exact(info, ['sizeBytes', 'limitBytes', 'receivedBytes'])
+      || !(info.sizeBytes === null || Number.isSafeInteger(info.sizeBytes) && info.sizeBytes >= 0)
+      || !Number.isSafeInteger(info.limitBytes) || info.limitBytes < 0 || info.limitBytes > STANDALONE_ATTACHMENT_CACHE_BYTES
+      || info.receivedBytes !== undefined && (value.state !== 'error'
+        || !Number.isSafeInteger(info.receivedBytes) || info.receivedBytes < 0)) fail();
+    return value;
+  }
   if (value.attachmentDiagnostic !== undefined) {
     if (value.state !== 'error' || value.reason !== 'navigation_blocked') fail();
     validateVisualAttachmentDiagnostic(value.attachmentDiagnostic);
@@ -449,6 +468,8 @@ function validateResult(value, discardBrowserColorProfile) {
 // The authenticated worker and its requesting skill may exchange the original
 // CSV in memory. The public MCP validator never accepts this private envelope.
 export function validateVisualCommandResult(value, operation, args) {
+  if (value?.downloadSize && operation !== 'attachment-size' && operation !== 'download-attachment') fail();
+  if (operation === 'attachment-size' && value?.state === 'ready' && !value.downloadSize) fail();
   if (operation === 'read-dom' && value?.kind === TEXT_KIND) return validateTextResult(value, undefined, true);
   if (value?.authenticationDiagnostic !== undefined
     && value.authenticationDiagnostic !== 'credential_form_visible' && operation !== 'screenshot') fail();
@@ -507,7 +528,7 @@ export function validateVisualResult(value) {
     if (!exact(value, fields) || value.state !== 'ready' || value.reason !== 'none' || !uuid.test(value.sessionId)
       || typeof value.filePath !== 'string' || value.filePath.length > 4096 || !path.isAbsolute(value.filePath) || /[\x00-\x1f]/u.test(value.filePath)
       || !Number.isInteger(value.sizeBytes) || value.sizeBytes < 0 || (value.sizeBytes === 0 && !['text/csv', 'text/tab-separated-values', 'text/markdown', 'application/octet-stream'].includes(value.mimeType))
-      || value.sizeBytes > 20 * 1024 * 1024 || !/^[0-9a-f]{64}$/u.test(value.sha256)
+      || value.sizeBytes > (value.mimeType === 'application/octet-stream' ? STANDALONE_ATTACHMENT_CACHE_BYTES : 20 * 1024 * 1024) || !/^[0-9a-f]{64}$/u.test(value.sha256)
       || !validVisualFileMimeType(value.mimeType)
       || derivative && (value.mimeType !== 'image/png' || typeof value.sourceSha256 !== 'string'
         || typeof value.sha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(value.sourceSha256)
@@ -562,6 +583,9 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
   let standaloneInstruction;
   if (standaloneOperation) {
     standaloneInstruction = standaloneRecoveryInstructions.get(metadata.reason);
+    if (metadata.downloadSize) standaloneInstruction = value.state === 'ready'
+      ? 'Show the size before downloading. null sizeBytes means unknown. No file was saved. Use a fresh frame for download-attachment.'
+      : 'Report the size and available limit in bytes. receivedBytes is only a lower bound. Do not retry the same full transfer.';
     // Invalid coordinates, unsupported keys and changed options can be
     // detected inside Chromium only. Preserve the native code and metadata.
     if (['invalid_input', 'select_option_unavailable', 'navigation_link_missing', 'attachment_link_required',
@@ -665,12 +689,16 @@ export function parseVisualSkillOutput(stdout) {
   // Ordinary provider data may mention the protocol in prose. Only its exact
   // top-level marker opts into closed browser projection; legacy JSON stays unchanged.
   if (!kinds.includes(value?.kind)) return null;
+  // Large originals and previews are private to an observed standalone
+  // action. A provider's stdout cannot opt into its disk budget.
+  if (value?.downloadSize !== undefined || value.kind === BROWSER_FILE_KIND && value.sizeBytes > 20 * 1024 * 1024) fail();
   return validateVisualResult(value);
 }
 
 // Value-free command schemas shared by the public controller and browser.
 // Reject unknown fields BEFORE private owner state or worker creation.
 const fields = { status: [], ready: [], 'show-login': [], screenshot: [], 'read-text': ['query', 'offset', 'includeControls', 'controlQuery', 'controlOffset', 'controlView', 'checks', 'expectedDocumentUrl'], submit: ['action', 'frameId', 'x', 'y', 'key', 'url'], 'request-ready': ['frameId'], setup: ['url'], navigate: ['url', 'expectedDocumentUrl'], click: ['frameId', 'x', 'y'], 'download-attachment': ['frameId', 'x', 'y', 'inlineMimeType'], 'download-audio': ['frameId', 'x', 'y'], scroll: ['frameId', 'x', 'y', 'deltaY', 'deltaX'], 'type-text': ['frameId', 'text'], key: ['frameId', 'key'] };
+fields['attachment-size'] = fields.click;
 fields['read-error-text'] = ['offset'];
 fields['read-dom'] = ['selector', 'offset'];
 fields['upload-files'] = ['frameId', 'x', 'y', 'files'];
@@ -763,7 +791,7 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
   && (!Object.hasOwn(args, 'pdfFormDownload') || args.pdfFormDownload === true
     && uuid.test(args.frameId ?? '') && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0
     && !['inlineMimeType', 'preparedAttachment'].some(key => Object.hasOwn(args, key)))
-  && (operation !== 'download-audio' || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
+  && (!['attachment-size', 'download-audio'].includes(operation) || typeof args.frameId === 'string' && args.frameId.length > 0 && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0)
   && (operation !== 'authenticate-mail' || Object.keys(args).length === 1 && typeof args.mailAccountId === 'string' && uuid.test(args.mailAccountId))
   && (operation !== 'select-option' || typeof args.frameId === 'string'
     && Number.isSafeInteger(args.x) && Number.isSafeInteger(args.y)

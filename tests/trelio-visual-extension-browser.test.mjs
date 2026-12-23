@@ -2752,3 +2752,112 @@ test('signed manual completion closes only a stable authenticated document, save
     phase, phaseRequests, writesBeforeCleanup, runningBeforeCleanup, writes, restored, diagnostics,
   }); throw failure; }
 });
+
+test('standalone Chromium runs a media worker and streams original attachments with an optional size check', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 150_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-stream-')));
+  const bytes = Buffer.alloc(21 * 1024 * 1024 + 17);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push(req.url);
+    if (req.url === '/') {
+      // The first media segment must reach a real Blob worker. With the old
+      // iframe-only filter it stayed paused before even the first message.
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><p id="status">Starting</p>
+        <a href="/redirect" download>Size</a><br><a href="/known">Known</a><br>
+        <a href="/chunked">Chunked</a><br><a href="/large">Over limit</a><br>
+        <button onclick="document.title='Unexpected'">Button</button>
+        <button onclick="saveBlob()">Blob</button>
+        <script>
+          function saveBlob() {
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(new Blob([new Uint8Array(21 * 1024 * 1024)], {type:'video/mp4'}));
+            a.download = 'PRIVATE.mp4';
+            a.click();
+          }
+          const worker = new Worker(URL.createObjectURL(new Blob(
+            ['onmessage = e => postMessage(e.data.byteLength)'], {type:'text/javascript'})));
+          worker.onmessage = e => document.querySelector('p').textContent = 'Processed ' + e.data + ' bytes';
+          const segment = new ArrayBuffer(188);
+          worker.postMessage(segment, [segment]);
+        </script>`);
+      return;
+    }
+    if (req.url === '/redirect') { res.writeHead(302, { location: '/size' }).end(); return; }
+    if (!['/known', '/size', '/chunked', '/large'].includes(req.url)) { res.writeHead(404).end(); return; }
+    res.writeHead(200, { 'content-disposition': 'attachment; filename="PRIVATE.mp4"',
+      'content-type': 'video/mp4', 'cache-control': 'no-store',
+      ...(req.url !== '/chunked' && { 'content-length': req.url === '/large' ? 12 * 1024 ** 3 : bytes.length }) });
+    // The preview and the over-budget response must resolve from the headers
+    // alone. No body is sent on either route, even if the client waits.
+    if (req.url === '/size' || req.url === '/large') { res.flushHeaders(); return; }
+    res.write(bytes.subarray(0, 1051));
+    res.end(bytes.subarray(1051));
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const dependencies = await loadVisualDependencies({ install: false });
+    browser = new ExtensionVisualBrowser({ dependencies, origins: [origin], standaloneBrowser: true,
+      store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} },
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }),
+      presentation: 'hidden', observationMode: 'text', semanticControls: true, attachmentDownloads: true,
+      attachmentFilePolicy: { origins: [] }, lease: { deadlineAt: Date.now() + 130_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    assert.equal((await browser.call('navigate', { url: origin })).state, 'ready');
+    const action = async (operation, label) => {
+      const frame = await browser.call('read-text', { includeControls: true });
+      assert.equal(frame.state, 'ready', frame.reason);
+      assert.match(frame.text, /Processed 188 bytes/u);
+      const { x, y } = frame.controls.find(item => item.label === label);
+      return browser.call(operation, { frameId: frame.frameId, x, y });
+    };
+    // Native Windows runners can schedule the dedicated worker after the
+    // first page snapshot. Wait for the fixture's original message only.
+    const deadline = Date.now() + 10_000;
+    while (!(await browser.call('read-text')).text?.includes('Processed 188 bytes')) {
+      assert.ok(Date.now() < deadline, 'media worker stayed paused');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const probe = await action('attachment-size', 'Size');
+    assert.equal(probe.state, 'ready', probe.reason);
+    assert.equal(probe.downloadSize.sizeBytes, bytes.length);
+    assert.equal(probe.filePath, undefined);
+    assert.equal(requests.filter(url => url === '/size').length, 1);
+    assert.equal((await action('attachment-size', 'Button')).downloadSize.sizeBytes, null);
+    assert.equal((await action('attachment-size', 'Chunked')).downloadSize.sizeBytes, null);
+    const large = await action('download-attachment', 'Over limit');
+    assert.equal(large.reason, 'attachment_too_large');
+    assert.deepEqual(large.downloadSize, { sizeBytes: 12 * 1024 ** 3, limitBytes: probe.downloadSize.limitBytes });
+    assert.equal(large.filePath, undefined);
+    for (const label of ['Known', 'Chunked']) {
+      const receipt = await action('download-attachment', label);
+      assert.equal(receipt.state, 'ready', receipt.reason);
+      assert.equal(receipt.sizeBytes, bytes.length);
+      assert.equal(receipt.sha256, digest);
+      assert.equal(path.extname(receipt.filePath), '.mp4');
+      assert.equal(receipt.mimeType, 'application/octet-stream');
+      assert.equal((await fs.readFile(receipt.filePath)).equals(bytes), true);
+      assert.doesNotMatch(JSON.stringify(receipt), /PRIVATE|dataBase64|127\.0\.0\.1/u);
+    }
+    assert.equal(requests.filter(url => url === '/known').length, 1);
+    assert.equal(requests.filter(url => url === '/chunked').length, 2);
+    assert.equal((await fs.readdir(path.join(directory, 'attachments-by-extension'))).length, 2);
+    const after = await action('attachment-size', 'Size');
+    assert.equal(after.downloadSize.limitBytes, probe.downloadSize.limitBytes - 2 * bytes.length);
+    const blob = await action('download-attachment', 'Blob');
+    assert.equal(blob.state, 'ready', blob.reason);
+    assert.equal(blob.sizeBytes, 21 * 1024 * 1024);
+    assert.equal(blob.sha256, createHash('sha256').update(Buffer.alloc(blob.sizeBytes)).digest('hex'));
+  } finally {
+    await listener.stop();
+    await browser?.close().catch(() => browser.abort());
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});

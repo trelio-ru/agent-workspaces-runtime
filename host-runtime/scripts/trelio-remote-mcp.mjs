@@ -5055,7 +5055,7 @@ const TRELIO_BROWSER_TOOL = {
         properties: {
           name: { type: "string" }, url: { type: "string" }, frameId: { type: "string" },
           sessionId: { type: "string" },
-          mode: { type: "string", enum: ["normal", "protected"] }, selector: { type: "string" },
+          mode: { enum: ["normal", "protected"] }, selector: { type: "string" },
           x: { type: "integer" }, y: { type: "integer" },
           deltaY: { type: "integer" }, deltaX: { type: "integer" },
           text: { type: "string" }, key: { type: "string" },
