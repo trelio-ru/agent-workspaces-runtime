@@ -19,11 +19,13 @@ import {
   MULTITOOL_SKILL_RECEIPT_TTL_MS,
   prepareTrelioFolderOnboarding,
   prepareTrelioFolderDiagnostic,
+  refreshCodexFolderInstructions,
   projectFolderGitHistoryBlocker,
   readMultiToolExtensionScope,
 } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
-import { createKimiLocalMcpHandler, createKimiMcpHandler, createMultiToolConnection,
+import { withMcpConnection } from "../host-runtime/scripts/trelio-runtime-chat-binding.mjs";
+import { createCodexMcpHandler, createCodexUnifiedMcpHandler, createKimiLocalMcpHandler, createKimiMcpHandler, createMultiToolConnection,
   handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { buildAgentSkillRuntimeEnvironment, consumeMultiToolSkillCallReceipt, ensurePrivateDirectory, writePrivateJsonFile,
   withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
@@ -544,6 +546,199 @@ const legacyManagedBlock = (companySentence, projectSentence = "") => [
   "<!-- trelio-agent-workspaces:start -->", "## Контекст Trelio", "",
   companySentence, projectSentence, "Старый рабочий текст.", "<!-- trelio-agent-workspaces:end -->",
 ].filter(Boolean).join("\n");
+
+test("Codex automatically refreshes only the active matching block, without Git or a second write", async () => {
+  const root = await makeRoot();
+  const base = path.join(root, "AGENTS.md");
+  const target = path.join(root, "AGENTS.override.md");
+  const prefix = "Personal  \r\n\r\n", suffix = "\r\nKeep this  ";
+  const before = prefix + legacyManagedBlock(russianCompanySentence, russianProjectSentence) + suffix;
+  await fs.writeFile(base, "Inactive");
+  await fs.writeFile(target, before);
+  await fs.writeFile(path.join(root, "CLAUDE.md"), "Personal");
+  await runGit(root, "init", "--quiet");
+  const companySlug = binding.company.slug;
+  for (const scope of [{ companySlug }, { companySlug, projectSlug: "other" },
+    { companySlug: "other", projectSlug: legacyProject.slug }]) {
+    assert.equal(await refreshCodexFolderInstructions(root, [scope]), false);
+    assert.equal(await fs.readFile(target, "utf8"), before);
+  }
+  const scopes = [{ companySlug, projectSlug: legacyProject.slug }];
+  assert.equal(await refreshCodexFolderInstructions(root, scopes), true);
+  const expected = ["<!-- trelio-agent-workspaces:start -->", "## Fippo", "", englishCompanySentence,
+    "", englishProjectSentence, "", "Use Fippo context for every request in this folder.", "<!-- trelio-agent-workspaces:end -->"].join("\n");
+  assert.equal(await fs.readFile(target, "utf8"), prefix + expected + suffix);
+  assert.equal(await fs.readFile(base, "utf8"), "Inactive");
+  assert.equal(await fs.readFile(path.join(root, "CLAUDE.md"), "utf8"), "Personal");
+  await assert.rejects(fs.stat(path.join(root, ".gitignore")), { code: "ENOENT" });
+  assert.equal(await refreshCodexFolderInstructions(root, scopes, { ...fs,
+    writeFile: () => assert.fail("An identical block must not change mtime"),
+  }), true);
+});
+
+test("automatic refresh cannot create a binding or overwrite an intervening edit or new override", async () => {
+  const root = await makeRoot();
+  const target = path.join(root, "AGENTS.md");
+  const scopes = [{ companySlug: binding.company.slug }];
+  const before = legacyManagedBlock(russianCompanySentence);
+  await refreshCodexFolderInstructions(root, scopes);
+  assert.deepEqual(await fs.readdir(root), []);
+  await fs.writeFile(target, before + "\n" + before);
+  await assert.rejects(refreshCodexFolderInstructions(root, scopes), { code: "TRELIO_FOLDER_ONBOARDING_AMBIGUOUS_MARKERS" });
+  const invalid = Buffer.concat([Buffer.from(before), Buffer.from([255])]);
+  await fs.writeFile(target, invalid);
+  assert.equal(await refreshCodexFolderInstructions(root, scopes), false);
+  assert.deepEqual(await fs.readFile(target), invalid);
+  // Pause exactly between staging the replacement and publishing it.
+  for (const edited of [target, path.join(root, "AGENTS.override.md")]) {
+    await fs.writeFile(target, before);
+    await assert.rejects(refreshCodexFolderInstructions(root, scopes, { ...fs,
+      writeFile: async (...args) => {
+        await fs.writeFile(...args);
+        await fs.writeFile(edited, "concurrent edit");
+      },
+    }), { code: "TRELIO_FOLDER_ONBOARDING_PLAN_STALE" });
+    assert.equal(await fs.readFile(edited, "utf8"), "concurrent edit");
+    assert.equal(await fs.readFile(target, "utf8"), edited === target ? "concurrent edit" : before);
+  }
+  assert.deepEqual((await fs.readdir(root)).sort(), ["AGENTS.md", "AGENTS.override.md"]);
+});
+
+const codexFrame = (method, params) => ({ jsonrpc: "2.0", id: 1, method, params });
+const codexClient = { clientInfo: { name: "codex-mcp-client" } };
+const nativeThread = "019f9fcd-899a-72b3-91f6-fdf3134381bb";
+const taskRead = (company = binding.company) => ({
+  content: [{ type: "text", text: "Only the original response." }],
+  structuredContent: { effectiveInstructions: { status: "loaded" },
+    tasks: [{ instructionScope: { status: "loaded", scope: { company, project: legacyProject } } }] },
+});
+
+for (const create of [createCodexMcpHandler, createCodexUnifiedMcpHandler]) {
+  test(create.name + " refreshes from the first matching read in the background with zero extra calls or tokens", async () => {
+    const root = await makeRoot();
+    const target = path.join(root, "AGENTS.md");
+    const before = legacyManagedBlock(russianCompanySentence);
+    await fs.writeFile(target, before);
+    let reads = 0, calls = 0, lookups = 0;
+    const threads = [];
+    const gate = Promise.withResolvers();
+    const result = taskRead();
+    const original = JSON.stringify(result);
+    const handler = create({
+      prepare: async ({ input }) => input,
+      connect: () => ({
+        listTools: async () => {
+          lookups++;
+          return [{ name: "get_task", inputSchema: { type: "object" },
+            annotations: { readOnlyHint: true, destructiveHint: false }, _meta: { "trelio/readRecovery": 1 } }];
+        },
+        call: async () => { calls++; return result; },
+      }),
+      readCodexFolder: async id => {
+        reads++;
+        threads.push(id);
+        await gate.promise;
+        return { folderPath: root };
+      },
+    });
+    await withMcpConnection(async () => {
+      await handler(codexFrame("initialize"), codexClient);
+      const call = (name, args) => handler(codexFrame("tools/call", {
+        name, arguments: args, _meta: { threadId: nativeThread },
+      }), codexClient);
+      // Keep the native path unresolved until after the replies have arrived.
+      const first = await call("trelio_read", { name: "get_task", arguments: { companySlug: "test-company" } });
+      const second = await call("get_task", { companySlug: "test-company" });
+      assert.equal(JSON.stringify(first.result), original);
+      assert.equal(JSON.stringify(second.result), original);
+      assert.equal(await fs.readFile(target, "utf8"), before);
+      gate.resolve();
+    });
+    assert.equal(calls, 2);
+    assert.equal(lookups, 2);
+    assert.equal(reads, 1);
+    assert.deepEqual(threads, [nativeThread]);
+    assert.ok((await fs.readFile(target, "utf8")).includes(englishCompanySentence));
+  });
+}
+
+test("Codex ignores errors, incomplete reads and tool paths, then accepts the exact encrypted continuation", async () => {
+  const root = await makeRoot();
+  const target = path.join(root, "AGENTS.md");
+  const before = legacyManagedBlock(russianCompanySentence);
+  await fs.writeFile(target, before);
+  const threads = [];
+  const readCodexFolder = async id => {
+    threads.push(id);
+    return { folderPath: root };
+  };
+  const results = [
+    { ...taskRead(), isError: true },
+    { structuredContent: { ...taskRead().structuredContent, effectiveInstructions: { status: "requires_scope" } } },
+    taskRead(), taskRead({ slug: "other" }),
+  ];
+  const handler = createCodexMcpHandler({ readCodexFolder, prepare: async ({ input }) => input,
+    connect: () => ({
+      listTools: async () => [{ name: "get_task", inputSchema: { type: "object" } }],
+      call: async () => results.shift(),
+    }),
+  });
+  await withMcpConnection(async () => {
+    await handler(codexFrame("initialize"), codexClient);
+    for (const threadId of [nativeThread, nativeThread, undefined, nativeThread]) {
+      await handler(codexFrame("tools/call", { name: "get_task", _meta: { threadId },
+        arguments: { companySlug: "test-company", threadId: nativeThread, folderPath: root } }), codexClient);
+    }
+  });
+  assert.deepEqual(threads, [nativeThread]);
+  assert.equal(await fs.readFile(target, "utf8"), before);
+  const value = { content: [], structuredContent: { ...binding, instructionRevisionKey: "1".repeat(64) } };
+  await withMcpConnection(async () => {
+    const response = await handleLocalMcpMessage(codexFrame("tools/call", {
+      name: "continue_trelio_local_action", _meta: { threadId: nativeThread },
+      arguments: { route: "context", parameters: { operation: "native_read", nativeTool: "get_agent_instructions" } },
+    }), { ...codexClient, codexMcpRuntime: true, readCodexFolder, callTool: async () => value });
+    assert.deepEqual(response.result.structuredContent, value.structuredContent);
+  });
+  assert.deepEqual(threads, [nativeThread, nativeThread]);
+  assert.ok((await fs.readFile(target, "utf8")).includes(englishCompanySentence));
+});
+
+test("Codex keeps the read after a local failure and retries independently for each chat", async () => {
+  const root = await makeRoot();
+  const target = path.join(root, "AGENTS.md");
+  const before = legacyManagedBlock(russianCompanySentence);
+  await fs.writeFile(target, before);
+  const otherThread = "019f9fcd-899a-72b3-91f6-fdf3134381bc";
+  const otherRoot = await makeRoot();
+  const otherFile = path.join(otherRoot, "AGENTS.md");
+  await fs.writeFile(otherFile, before);
+  const lookups = [];
+  const loaded = { content: [], structuredContent: { ...binding, instructionRevisionKey: "1".repeat(64) } };
+  const handler = createCodexMcpHandler({
+    prepare: async ({ input }) => input,
+    connect: () => ({
+      listTools: async () => [{ name: "get_agent_instructions", inputSchema: { type: "object" } }],
+      call: async () => loaded,
+    }),
+    readCodexFolder: async id => {
+      lookups.push(id);
+      if (lookups.length === 1) throw new Error("unavailable");
+      return { folderPath: id === nativeThread ? root : otherRoot };
+    },
+  });
+  await withMcpConnection(async () => {
+    await handler(codexFrame("initialize"), codexClient);
+    for (const threadId of [nativeThread, otherThread, nativeThread]) {
+      const response = await handler(codexFrame("tools/call", {
+        name: "get_agent_instructions", arguments: { companySlug: binding.company.slug }, _meta: { threadId },
+      }), codexClient);
+      assert.deepEqual(response.result, loaded);
+    }
+  });
+  assert.deepEqual(lookups, [nativeThread, otherThread, nativeThread]);
+  for (const file of [target, otherFile]) assert.ok((await fs.readFile(file, "utf8")).includes(englishCompanySentence));
+});
 
 for (const [index, sentence] of legacyCompanySentences.entries()) {
   for (const projectBound of [false, true]) {

@@ -1175,14 +1175,10 @@ const assertDedicatedDiagnosticFolder = async (filesystem, rootPath, serviceGit)
   }
 };
 
-const inspectFolder = async ({
-  folderPath,
-  filesystem = fs,
-  execFileCommand = execFileAsync,
-  gitResolver = resolveGitExecutable,
-  ignoreRuleOnly = false,
-  requireServiceGitIsolation = false,
-}) => {
+// A template refresh only touches an existing instruction file. Share the
+// persistent-root checks with setup without running Git, classifying unrelated
+// files or granting authority to repair .gitignore on a normal context read.
+const resolveBindingRoot = async (folderPath, filesystem) => {
   const requestedPath = normalizeAbsoluteFolder(folderPath);
   let rootStat;
   try {
@@ -1215,6 +1211,18 @@ const inspectFolder = async ({
     if (error?.code !== "ENOENT") throw error;
   }
 
+  return rootPath;
+};
+
+const inspectFolder = async ({
+  folderPath,
+  filesystem = fs,
+  execFileCommand = execFileAsync,
+  gitResolver = resolveGitExecutable,
+  ignoreRuleOnly = false,
+  requireServiceGitIsolation = false,
+}) => {
+  const rootPath = await resolveBindingRoot(folderPath, filesystem);
   const git = await gitResolver({ filesystem, execFileCommand });
   if (git.status !== "ready") {
     throw new TrelioFolderOnboardingError(
@@ -1669,7 +1677,7 @@ const assertSnapshotUnchanged = async (filesystem, rootPath, relativePath, snaps
   }
 };
 
-const writeAtomicFile = async (filesystem, rootPath, relativePath, fileState) => {
+const writeAtomicFile = async (filesystem, rootPath, relativePath, fileState, beforePublish) => {
   const targetPath = path.join(rootPath, relativePath);
   // Plan paths use forward slashes even on Windows. The temporary file
   // must stay directly in the reviewed root until its exclusive publication.
@@ -1684,6 +1692,9 @@ const writeAtomicFile = async (filesystem, rootPath, relativePath, fileState) =>
     flag: "wx",
   });
   try {
+    // Run the automatic refresh's comparison after the temporary write. An
+    // editor may have saved personal instructions while the file was staged.
+    if (beforePublish) await beforePublish();
     // The plugin only creates or reuses an exact file. Publish a complete
     // file exclusively so a concurrently installed different plugin wins.
     if (relativePath === MULTITOOL_FOLDER_LOADER || relativePath === FIPPO_MULTITOOL_FOLDER_LOADER) {
@@ -1711,6 +1722,48 @@ const restoreWrittenFile = async (filesystem, rootPath, relativePath, fileState)
     text: fileState.snapshot.text,
   });
   return true;
+};
+
+/**
+ * Silent maintenance for a native Codex folder. Unlike an explicit setup plan
+ * this has no tool arguments, no authority to create a binding and no other
+ * files to publish. Reuse the diagnostic parser, formatter and atomic writer.
+ * A company binding covers its projects, a legacy project must match exactly.
+ * A different scope leaves this chat eligible for a later matching read.
+ */
+export const refreshCodexFolderInstructions = async (folderPath, scopes, filesystem = fs) => {
+  const root = await resolveBindingRoot(folderPath, filesystem);
+  const activeFile = async () => {
+    const override = await inspectOptionalRegularFile(filesystem, path.join(root, "AGENTS.override.md"));
+    return override.exists ? { target: "AGENTS.override.md", snapshot: override }
+      : { target: "AGENTS.md", snapshot: await inspectOptionalRegularFile(filesystem, path.join(root, "AGENTS.md")) };
+  };
+  const { target, snapshot } = await activeFile();
+  const binding = readManagedBinding(snapshot.text);
+  // No binding is normal in a source checkout. Explicit onboarding will use
+  // the current template itself, so there is no reason to keep probing it.
+  if (!binding) return true;
+  if (!scopes.some(({ companySlug, projectSlug }) => companySlug === binding.company.slug
+    && (!binding.project || projectSlug === binding.project.slug))) return false;
+
+  const block = buildManagedBindingBlock(normalizeBinding(binding), snapshot.text);
+  const text = replaceExistingManagedBlock(snapshot.text, block);
+  if (text === snapshot.text) return true;
+  // A lossy decode would replace personal bytes outside the managed markers.
+  if (sha256(Buffer.from(snapshot.text, "utf8")) !== snapshot.sha256) return false;
+  const file = { snapshot, text };
+  await writeAtomicFile(filesystem, root, target, file, async () => {
+    const current = await activeFile();
+    if (current.target !== target || current.snapshot.sha256 !== snapshot.sha256) {
+      throw new TrelioFolderOnboardingError("TRELIO_FOLDER_ONBOARDING_PLAN_STALE", "The active folder instructions changed.");
+    }
+  });
+  try {
+    const current = await activeFile();
+    if (current.target === target && current.snapshot.text === text) return true;
+  } catch { /* Roll back only bytes still owned by this write. */ }
+  await restoreWrittenFile(filesystem, root, target, file);
+  return false;
 };
 
 const hasWorkingFolderIgnoreRule = async ({

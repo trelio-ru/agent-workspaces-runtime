@@ -303,10 +303,10 @@ const readCodexConversationMetadata = async (conversationId, projection, {
               const title = typeof thread.name === "string" ? thread.name.trim() : "";
               return finish(title && title.length <= 500 ? title : null);
             }
-            if (projection === "browser-binding" && thread.projectId === null) {
+            if (projection === "existing-binding" && thread.projectId === null) {
               // Codex can open a persistent chat in a local directory without
-              // a project ID. The browser-only repair will accept this exact
-              // directory only if its existing managed binding matches.
+              // a project ID. Browser recovery and instruction maintenance
+              // may use this exact directory only with an existing binding.
               const cwd = codexLocalThreadDirectory(thread);
               return finish(cwd ? { folderPath: path.resolve(cwd) } : null);
             }
@@ -331,8 +331,8 @@ export const readCodexConversationTitle = (conversationId, options) =>
 export const readCodexProjectFolder = (conversationId, options) =>
   readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "project", options);
 
-export const readCodexBrowserBindingFolder = (conversationId, options) =>
-  readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "browser-binding", options);
+export const readCodexBindingFolder = (conversationId, options) =>
+  readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "existing-binding", options);
 
 export const listCodexProjectFolders = options => readCodexConversationMetadata(null, "project-list", options);
 

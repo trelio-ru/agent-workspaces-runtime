@@ -16,7 +16,7 @@ import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-s
  * bytes stay in a private local file and are sent only to the exact validated
  * HTTPS endpoint. Remote content is always returned as untrusted tool data.
  */
-import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmFolderChatBrowser, inspectCodexLaunchFolder, readCodexBrowserBindingFolder, readDesktopBrowserFailureStage, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
+import { CODEX_CONNECTION_ACTION, CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_RESOURCE, CodexConnectionExpiredError, codexConnectionAppResource, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, normalizeCodexNavigationThreadId, hasLiveCodexConnectionWizard, createDeepseekDesktopNavigation, isDeepseekDesktopHost, confirmDesktopBrowser, confirmManualCodexBrowser, confirmFolderChatBrowser, inspectCodexLaunchFolder, readCodexBindingFolder, readDesktopBrowserFailureStage, registerAndVerifyCodexLaunchFolder } from "./trelio-codex-conversation.mjs";
 import crypto from "node:crypto";
 import { boundMcpReadResult, MCP_RESULT_PAGE_TOOLS } from "./trelio-agent-response-projection.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -128,6 +128,7 @@ import {
 import {
   prepareTrelioFolderOnboarding,
   prepareTrelioFolderDiagnostic,
+  refreshCodexFolderInstructions,
   projectFolderGitHistoryBlocker,
   multiToolScopeMatches,
   readMultiToolScopeContinuation,
@@ -6904,7 +6905,7 @@ const handleToolCallWithoutSkillHints = async (
     codexFolderSetupClient = false,
     confirmDesktopBrowserOperation = confirmDesktopBrowser,
     confirmCodexFolderBrowser = confirmManualCodexBrowser,
-    readCodexBrowserFolder = readCodexBrowserBindingFolder,
+    readCodexBrowserFolder = readCodexBindingFolder,
     prepareCodexBrowserSession = null,
     confirmHarnessBrowser = null,
     proposalOperation = handleTrelioLocalProposalOperation,
@@ -8190,6 +8191,65 @@ const startBridgeTransfer = async (scope, name, args, signal, execute) => {
   }));
 };
 
+// Extract only slugs from a completed native read. A request's arguments,
+// search hits, a routing challenge and a requires_scope response are not
+// evidence of access. The encrypted route supplies the same shapes only
+// after local hydration. Never retain an instruction, task or profile here.
+const readFolderScopes = (name, result) => {
+  const data = result?.structuredContent;
+  if (!data || result.isError || data.code) return [];
+  const scopes = [];
+  const include = scope => {
+    const companySlug = scope?.company?.slug;
+    if (typeof companySlug === "string") scopes.push({ companySlug, projectSlug: scope.project?.slug });
+  };
+  if (name === "get_agent_instructions" && data.instructionRevisionKey) {
+    include(data);
+  } else if (name === "list_my_tasks" || name === "list_project_tasks") {
+    // A list filter is not a resolved project. Only a returned project
+    // grants a match for an older project-specific folder.
+    include(data);
+  } else if (data.effectiveInstructions?.status === "loaded") {
+    if ((name === "get_task" || name === "get_tasks") && Array.isArray(data.tasks)) {
+      for (const task of data.tasks) {
+        if (task?.instructionScope?.status === "loaded") include(task.instructionScope.scope);
+      }
+    } else if (["get_project_meta", "get_task_create_meta", "get_workspace", "get_registry", "fetch"].includes(name)) {
+      include(data.effectiveInstructions.scope);
+    }
+  }
+  return scopes;
+};
+
+// The hosted module can serve multiple connections and multiple native chats.
+// Queue concurrent first reads per thread: if one belongs to another company,
+// the matching one still gets a chance. Keep only a completion bit on success.
+// EOF drains pending file publication, but an ordinary MCP response never waits
+// for the App Server, carries a refresh receipt or spends a second model turn.
+const codexFolderChecks = connectionResource(() => new Map(), checks => Promise.allSettled(checks.values()));
+const scheduleCodexFolderCheck = (threadId, name, result, readFolder = readCodexBindingFolder) => {
+  if (!threadId) return;
+  const checks = codexFolderChecks();
+  const previous = checks.get(threadId);
+  if (previous === true) return;
+  const scopes = readFolderScopes(name, result);
+  if (!scopes.length) return;
+  const check = async done => {
+    if (done) return true;
+    // This is the same exact persistent thread/project lookup used for the
+    // browser binding. No inherited cwd, tool-provided path or parent search.
+    const folder = await readFolder(threadId);
+    return folder ? refreshCodexFolderInstructions(folder.folderPath, scopes) : false;
+  };
+  const pending = Promise.resolve(previous).then(check).catch(() => false);
+  checks.set(threadId, pending);
+  pending.then(done => {
+    if (checks.get(threadId) !== pending) return;
+    if (done) checks.set(threadId, true);
+    else checks.delete(threadId);
+  });
+};
+
 export const handleLocalMcpMessage = async (
   message,
   {
@@ -8202,6 +8262,7 @@ export const handleLocalMcpMessage = async (
     clientCapabilities = null,
     clientInfo = null,
     prepareCodexBrowserArguments = prepareCodexMcpToolArguments,
+    readCodexFolder,
     claudeLocalMcp = false,
     codexMcpRuntime = false,
     codexMcpUnified = false,
@@ -8499,6 +8560,9 @@ export const handleLocalMcpMessage = async (
       const localAction = message.params?.name === "continue_trelio_local_action";
       const nativeTool = localAction ? message.params?.arguments?.parameters?.nativeTool ?? ""
         : String(message.params?.name || "");
+      if (codexMcpRuntime && localAction && (args?.route === "context" || args?.route === "action")) {
+        scheduleCodexFolderCheck(nativeThreadId, nativeTool, value, readCodexFolder);
+      }
       const secretAdmission = codexMcpRuntime && localAction && value?.isError === true
         && ["save_known_agent_secret", "generate_agent_secret"].includes(nativeTool)
         ? codexRuntimeAdmissionPayload(value.structuredContent) : null;
@@ -11003,6 +11067,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   prepare = claudeLocal ? prepareClaudeLocalMcpToolArguments : prepareCodexMcpToolArguments,
   unified = false,
   previewOptions = {},
+  readCodexFolder,
 } = {}) => {
   const previewContext = { ...previewOptions, origin: DEFAULT_ORIGIN, encrypted: false,
     loadKey: () => loadLocalProposalAppSigningKey(previewOptions.configDirectory) };
@@ -11412,6 +11477,11 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         return standaloneReadRecovery && !nativeSetupTool && (recoveryRead || isRetryableCodexReadTool(listedTool))
           ? retryCodexMcpRead(run, callSignal) : run();
       }, callSignal), { signal, ...nativeTrelioToolBudget(schemaOnly ? undefined : name) });
+      // Recovery tools have already resolved the exact native name here.
+      // Admission failures and schema-only reads cannot trigger a refresh.
+      if (isCodex && !schemaOnly && clientInfo?.name === "codex-mcp-client") {
+        scheduleCodexFolderCheck(normalizeCodexNavigationThreadId(metadata?.threadId), name, result, readCodexFolder);
+      }
       return result === null ? null : reply(result);
     } catch (error) {
       if (startupStage) return { jsonrpc: "2.0", id: message.id, error: codexStartupError(error, startupStage) };

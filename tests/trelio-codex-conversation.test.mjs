@@ -10,7 +10,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readCodexConversationTitle, readCodexProjectFolder, readCodexBrowserBindingFolder, listCodexProjectFolders, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
+import { readCodexConversationTitle, readCodexProjectFolder, readCodexBindingFolder, listCodexProjectFolders, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import { protectLocalActionArguments } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createAgentEncryptionDevice, decryptCompanyPayload } from "../host-runtime/scripts/trelio-company-encryption.mjs";
 import { synchronizeRunCodexTitle, retainLoadedCodexPluginInstallation, migrateHumanCodexHookComponent,
@@ -798,7 +798,7 @@ test("browser-only repair reads the stored directory of a persistent local chat 
       if (request.id === 1) reply(output, { id: 1, result: {} });
       if (request.id === 2) reply(output, { id: 2, result: { thread: { ...thread, ...overrides } } });
     });
-    assert.deepEqual(await readCodexBrowserBindingFolder(id, { executable: "/exact/codex", spawnProcess: server.spawnProcess }), expected);
+    assert.deepEqual(await readCodexBindingFolder(id, { executable: "/exact/codex", spawnProcess: server.spawnProcess }), expected);
     assert.deepEqual(server.requests.map(request => request.method), ["initialize", "initialized", "thread/read"]);
     assert.deepEqual(server.requests[2].params, { threadId: id, includeTurns: false });
   }
