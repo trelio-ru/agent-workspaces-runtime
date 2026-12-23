@@ -9,6 +9,7 @@
 #include <wincrypt.h>
 #include <tlhelp32.h>
 #include <appmodel.h>
+#include <userenv.h>
 #include <restartmanager.h>
 #include <shellapi.h>
 #include <propsys.h>
@@ -24,6 +25,7 @@
 #include <cstdint>
 
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "userenv.lib")
 
 namespace {
 constexpr size_t MaxValue = 1024 * 1024;
@@ -123,7 +125,47 @@ bool privateDescriptorMatches(PSECURITY_DESCRIPTOR descriptor, PSID owner,
   return IsValidSid(aceSid) && EqualSid(aceSid, sid);
 }
 
-void harden(std::string_view id, std::string_view kind, std::string_view encodedPath) {
+// Claude creates these files with inherited profile permissions. Replacing
+// their DACL with Fippo's own private-state ACL could lock the package out.
+// Accept only the owner, normal Windows profile administrators and the exact
+// Claude package. Never grant rights, change ownership or resolve names.
+void readClaudeRecord(std::string_view id, HANDLE file, const BY_HANDLE_FILE_INFORMATION& info,
+    PSID owner, PACL acl, PSID sid) {
+  phase(id, "dacl_verify");
+  require(EqualSid(owner, sid) && acl && IsValidAcl(acl));
+  struct PackageSid {
+    PSID value = nullptr;
+    ~PackageSid() { if (value) FreeSid(value); }
+  } package;
+  for (DWORD i = 0; i < acl->AceCount; ++i) {
+    void* raw = nullptr;
+    require(GetAce(acl, i, &raw) != FALSE);
+    const auto* header = static_cast<const ACE_HEADER*>(raw);
+    if ((header->AceFlags & INHERIT_ONLY_ACE) || header->AceType == ACCESS_DENIED_ACE_TYPE) continue;
+    require(header->AceType == ACCESS_ALLOWED_ACE_TYPE && header->AceSize >= sizeof(ACCESS_ALLOWED_ACE));
+    PSID trustee = &static_cast<ACCESS_ALLOWED_ACE*>(raw)->SidStart;
+    require(IsValidSid(trustee) != FALSE);
+    if (EqualSid(trustee, sid) || IsWellKnownSid(trustee, WinLocalSystemSid)
+        || IsWellKnownSid(trustee, WinBuiltinAdministratorsSid)) continue;
+    if (!package.value) {
+      require(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(L"Claude_pzs8sxrjxfjjc", &package.value)));
+    }
+    require(EqualSid(trustee, package.value) != FALSE);
+  }
+
+  // Read the very object whose descriptor was checked. A partially written
+  // or oversized index must not supply navigation evidence. No path or
+  // native error is returned to the caller on failure.
+  require(info.nFileSizeHigh == 0 && info.nFileSizeLow > 0 && info.nFileSizeLow <= MaxValue);
+  Bytes bytes(info.nFileSizeLow);
+  DWORD count = 0;
+  require(ReadFile(file, bytes.value.data(), info.nFileSizeLow, &count, nullptr) && count == info.nFileSizeLow);
+  Text encoded;
+  encode(bytes.value.data(), count, encoded);
+  write("{\"id\":\""); write(id); write("\",\"ok\":true,\"value\":\""); write(encoded.value); write("\"}\n");
+}
+
+void privatePathRequest(std::string_view id, std::string_view kind, std::string_view encodedPath) {
   phase(id, "path_decode");
   Bytes pathBytes;
   decode(encodedPath, pathBytes, 12000);
@@ -135,6 +177,25 @@ void harden(std::string_view id, std::string_view kind, std::string_view encoded
   require(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8,
     static_cast<int>(pathBytes.value.size()), path.data(), length) == length);
   require(path.find(L'\0') == std::wstring::npos);
+  const bool claude = kind == "claude-record";
+  if (claude) {
+    // The trusted resolver selects the account, organization and tab.
+    // Keep the new pipe operation restricted to that index layout.
+    constexpr std::wstring_view prefix = L"\\Claude\\claude-code-sessions\\";
+    const size_t start = path.rfind(prefix);
+    require(start != std::wstring::npos);
+    auto tail = std::wstring_view(path).substr(start + prefix.size());
+    const auto consumeId = [&tail](std::wstring_view delimiter) {
+      constexpr size_t width = 36;
+      require(tail.size() >= width && tail.substr(width, delimiter.size()) == delimiter);
+      require(tail.substr(0, width).find_first_not_of(L"0123456789abcdefABCDEF-") == std::wstring_view::npos);
+      tail.remove_prefix(width + delimiter.size());
+    };
+    consumeId(L"\\");       // account
+    consumeId(L"\\local_"); // organization
+    consumeId(L".json");    // host tab
+    require(tail.empty());
+  }
 
   phase(id, "identity");
   HANDLE rawToken = nullptr;
@@ -152,8 +213,8 @@ void harden(std::string_view id, std::string_view kind, std::string_view encoded
   // final reparse point itself and rejecting it prevents following a junction
   // or symlink. No SACL access, privilege adjustment or administrator token is
   // requested. WRITE_OWNER is requested only for an actual owner correction.
-  Handle target(CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC,
-    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+  Handle target(CreateFileW(path.c_str(), claude ? GENERIC_READ : READ_CONTROL | WRITE_DAC,
+    FILE_SHARE_READ | FILE_SHARE_DELETE | (claude ? 0 : FILE_SHARE_WRITE), nullptr, OPEN_EXISTING,
     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
   require(target.value != INVALID_HANDLE_VALUE);
   BY_HANDLE_FILE_INFORMATION info{};
@@ -168,6 +229,10 @@ void harden(std::string_view id, std::string_view kind, std::string_view encoded
   require(GetSecurityInfo(target.value, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
     &owner, nullptr, &currentAcl, nullptr, &ownerDescriptor.value) == ERROR_SUCCESS);
   require(owner && IsValidSid(owner));
+  if (claude) {
+    readClaudeRecord(id, target.value, info, owner, currentAcl, sid);
+    return;
+  }
   DWORD inheritance = kind == "directory" ? CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE : 0;
   if (privateDescriptorMatches(ownerDescriptor.value, owner, currentAcl, sid, inheritance)) {
     // Reapplying an unchanged inheritable DACL makes Windows walk an expanding
@@ -249,10 +314,12 @@ void request(std::string_view line) {
   for (char c : fields[0]) require(c >= '0' && c <= '9');
   const auto id = fields[0], kind = fields[1];
   try {
-    if (kind == "file" || kind == "directory") {
+    if (kind == "file" || kind == "directory" || kind == "claude-record") {
       require(fields.size() == 3 && line.size() <= 16384);
-      harden(id, kind, fields[2]);
-      write("{\"id\":\""); write(id); write("\",\"ok\":true}\n");
+      privatePathRequest(id, kind, fields[2]);
+      if (kind != "claude-record") {
+        write("{\"id\":\""); write(id); write("\",\"ok\":true}\n");
+      }
     } else {
       require((kind == "protect" || kind == "unprotect") && fields.size() == 4);
       dpapi(id, kind, fields[2], fields[3]);

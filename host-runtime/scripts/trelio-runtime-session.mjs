@@ -10,7 +10,7 @@
  */
 import crypto from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { saveRuntimeChatBinding, runtimeChatBindingPath, saveNativeCodexBridge } from "./trelio-runtime-chat-binding.mjs";
+import { normalizeRuntimeChatId, saveRuntimeChatBinding, runtimeChatBindingPath, saveNativeCodexBridge } from "./trelio-runtime-chat-binding.mjs";
 import { saveRuntimeProofBinding, runtimeProofBindingPath } from "./trelio-runtime-proof-preparation.mjs";
 import { buildDiagnosticObservation, observationCode } from "./trelio-diagnostic-observation.mjs";
 import { writeDiagnosticJournal } from "./trelio-diagnostic-journal.mjs";
@@ -80,6 +80,7 @@ import {
 
 import {
   assertRuntimeHookBudget, runtimeHookSignal, withRuntimeHookPrivateSession, withRuntimeHookStage, withPrivateProcessSession,
+  createPrivateAclWorker, windowsPrivateWorkerOptions,
 } from "./trelio-hook-private-session.mjs";
 
 const DISCOVERY_TOOLS = new Set([
@@ -117,27 +118,59 @@ const claudeHostLocator = (environment, platform) => {
   return CLAUDE_LOCAL_SESSION_ID.test(id || "") ? id : null;
 };
 
-// Check the same exact private Desktop record for initial navigation and
-// title refresh. The latter uses the short-lived, verified hook binding.
+// Windows normally hardens Fippo state on read. Claude owns its index, so
+// never request a DACL change there. A refused optional read must not poison
+// the scoped worker that still has to sign the protected MCP call.
+const readWindowsClaudeRecord = async (file, { maximumBytes }) => {
+  const stat = await fs.lstat(file);
+  if (!stat.isFile() || stat.size > maximumBytes) return null;
+  const worker = createPrivateAclWorker({ ...windowsPrivateWorkerOptions(), signal: runtimeHookSignal() });
+  let bytes;
+  try {
+    bytes = await worker.readClaudeRecord(path.toNamespacedPath(file));
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } finally {
+    bytes?.fill(0);
+    await worker.close();
+  }
+};
+
+// Registration and title refresh must resolve the same native tab. The
+// current MCP observation and the short-lived chat binding accept UUIDs
+// through v8. The older private-state UUID pattern is for Fippo IDs only.
 const readClaudeDesktopRecord = async ({ clientSessionId, claudeDesktopSessionId: locator, account, organization },
   { environment = process.env, platform = process.platform, home = os.homedir(), read }) => {
-  if (!CLAUDE_LOCAL_SESSION_ID.test(locator) || !UUID_PATTERN.test(clientSessionId || "")
-    || !UUID_PATTERN.test(account || "") || !UUID_PATTERN.test(organization || "")) return null;
-  const userData = platform === "darwin" ? path.join(home, "Library", "Application Support")
-    : environment.APPDATA;
-  if (!userData || !path.isAbsolute(userData)) return null;
-  const readRecord = read ?? (await loadWorkspaceBridgeModule()).readPrivateJsonFile;
-  const recordPath = path.join(userData, "Claude", "claude-code-sessions", account, organization, locator + ".json");
-  try {
-    const record = await readRecord(recordPath, { maximumBytes: 1024 * 1024 });
-    return record?.sessionId === locator && record.cliSessionId === clientSessionId
-      && !record.isArchived && !record.remoteTarget && !record.backend?.remoteTarget
-      && typeof record.cwd === "string" && path.isAbsolute(record.cwd) ? record : null;
-  } catch {
-    // Native app variants can have a different storage location. Optional
-    // navigation evidence must never change the original hook admission.
-    return null;
+  if (!CLAUDE_LOCAL_SESSION_ID.test(locator)
+    || ![clientSessionId, account, organization].every(id => typeof id === "string" && normalizeRuntimeChatId(id))) return null;
+  const windows = platform === "win32";
+  const paths = windows ? path.win32 : path;
+  const roots = [];
+  if (platform === "darwin" && paths.isAbsolute(home)) roots.push(paths.join(home, "Library", "Application Support"));
+  if (windows) {
+    // A pre-existing installation keeps its roaming index. A clean MSIX
+    // install can redirect that same file into the per-user package cache.
+    // Never enumerate other package families, accounts or organizations.
+    if (paths.isAbsolute(environment.APPDATA || "")) roots.push(environment.APPDATA);
+    if (paths.isAbsolute(environment.LOCALAPPDATA || "")) {
+      roots.push(paths.join(environment.LOCALAPPDATA, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming"));
+    }
   }
+  if (!roots.length) return null;
+  const readRecord = read ?? (windows ? readWindowsClaudeRecord : (await loadWorkspaceBridgeModule()).readPrivateJsonFile);
+  for (const root of roots) {
+    const file = paths.join(root, "Claude", "claude-code-sessions", account, organization, locator + ".json");
+    try {
+      const record = await readRecord(file, { maximumBytes: 1024 * 1024 });
+      return record?.sessionId === locator && record.cliSessionId === clientSessionId
+        && !record.isArchived && !record.remoteTarget && !record.backend?.remoteTarget
+        && typeof record.cwd === "string" && paths.isAbsolute(record.cwd) ? record : null;
+    } catch (error) {
+      // Only a missing file can select the other storage location. In
+      // particular, do not route around an ACL failure or malformed JSON.
+      if (error?.code !== "ENOENT") return null;
+    }
+  }
+  return null;
 };
 
 export const observeClaudeDesktopLocalSession = async (clientSessionId, options = {}) => {

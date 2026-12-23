@@ -15,6 +15,7 @@ import { hardenWindowsPrivatePath, protectWindowsBridgeSessionToken, unprotectWi
   buildWindowsBridgeDpapiInvocation, resolveWindowsPowerShellExecutable } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { validateWindowsPrivateWorker } from '../scripts/validate-windows-private-worker.mjs';
 import { createEncryptedSearchFileCache } from '../host-runtime/scripts/trelio-local-context.mjs';
+import { observeClaudeDesktopLocalSession, readClaudeDesktopTitle } from '../host-runtime/scripts/trelio-runtime-session.mjs';
 
 const windows = {skip: process.platform !== 'win32'};
 // Installed-path fixtures need the selector's real static dependency closure.
@@ -359,6 +360,51 @@ $item.SetAccessControl($acl)`;
   assert.equal(result.code,0,'synthetic ACL mutation completed');
   assert.equal(result.stdout,'');
 };
+
+test('Claude MSIX tab is read without changing its ACL or accepting a shared record', windows, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fippo-claude-msix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const account = crypto.randomUUID(), organization = crypto.randomUUID();
+  const clientSessionId = crypto.randomUUID(), claudeDesktopSessionId = 'local_' + crypto.randomUUID();
+  const environment = {
+    APPDATA: path.join(root, 'Roaming'), LOCALAPPDATA: path.join(root, 'Local'),
+    CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_DESKTOP_APP_VERSION: '19.56994.1',
+    CLAUDE_CODE_HOST_SESSION_ID: claudeDesktopSessionId, CLAUDE_CODE_ACCOUNT_UUID: account,
+    CLAUDE_CODE_ORGANIZATION_UUID: organization, CLAUDE_CODE_SESSION_ID: clientSessionId,
+  };
+  const directory = path.join(environment.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc',
+    'LocalCache', 'Roaming', 'Claude', 'claude-code-sessions', account, organization);
+  await mkdir(directory, { recursive: true });
+  // The three IDs and package name can exceed MAX_PATH under a CI profile.
+  // The independent .NET ACL checks need the extended path too.
+  const file = path.toNamespacedPath(path.join(directory, claudeDesktopSessionId + '.json'));
+  const binding = { account, organization, clientSessionId, claudeDesktopSessionId };
+  const record = JSON.stringify({ cliSessionId: clientSessionId, sessionId: claudeDesktopSessionId,
+    cwd: root, title: 'Рабочая вкладка' });
+  await writeFile(file, record);
+  // Establish the test account as owner even on elevated CI. A read-only
+  // grant must survive both calls. The normal Fippo writer would replace it.
+  await hardenWindowsPrivatePath(file, 'file');
+  try {
+    await changeSyntheticAcl(file, 'partial');
+    assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, { environment }), claudeDesktopSessionId);
+    assert.equal(await readClaudeDesktopTitle(binding, { environment }), 'Рабочая вкладка');
+    const check = `$ErrorActionPreference='Stop'
+$acl=[IO.FileInfo]::new($env:TRELIO_TEST_FILE).GetAccessControl()
+$rules=$acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+if($rules.Count -ne 1 -or ($rules[0].FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)){exit 2}`;
+    const result = await run(resolveWindowsPowerShellExecutable(), ['-NoProfile', '-NonInteractive',
+      '-EncodedCommand', Buffer.from(check, 'utf16le').toString('base64')], '', { ...process.env, TRELIO_TEST_FILE: file });
+    assert.equal(result.code, 0, 'the owner has no WriteData grant after observation');
+    await changeSyntheticAcl(file, 'foreign');
+    assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, { environment }), null);
+    assert.equal(await readClaudeDesktopTitle(binding, { environment }), null);
+    assert.equal(await readFile(file, 'utf8'), record);
+  } finally {
+    // Restore the disposable fixture's permissions only, to allow cleanup.
+    await hardenWindowsPrivatePath(file, 'file');
+  }
+});
 
 // x64 also exercises the shipped ia32 worker. ARM64 runs this exact fixture in
 // its existing native gate; no VM compilation or source/binary mismatch.

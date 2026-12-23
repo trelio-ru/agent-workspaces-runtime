@@ -5352,15 +5352,31 @@ Browser кнопка и выбор другого компьютера/папк�
 
 ### Claude Desktop Code Local: native tab и папка
 
-Protected hook распознаёт локальный Claude Desktop по native host entrypoint,
+Прямой MCP и прежний hook распознают Claude Desktop по native host entrypoint,
 версии и `local_<uuid>`; SSH, WSL и remote markers не подходят. Runtime сверяет
 только exact owner-private запись в `claude-code-sessions` текущих account/org
-с отдельным engine UUID из hook. При отсутствии подтверждения admission не
+с отдельным UUID сессии Claude Code текущего вызова. При отсутствии подтверждения admission не
 меняется; transcript UUID, title, cwd и содержимое записи не передаются как
 locator. Bridge передаёт только подтверждённый `claudeDesktopSessionId` в
 runtime registration/refresh. Существующий engine UUID по-прежнему задаёт
 lifecycle и ключ. Старый backend не обязан возвращать native locator:
 без exact server acknowledgment runtime не регистрирует папку Claude.
+
+На Windows при регистрации и обновлении заголовка сначала читается точный
+файл в `%APPDATA%\Claude\claude-code-sessions`. Если файла нет, проверяется
+тот же относительный путь для текущих аккаунта, организации и вкладки под
+`%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming`.
+Перенаправление зависит от истории установки
+([описание MSIX](https://learn.microsoft.com/en-us/windows/msix/msix-troubleshooting-guide),
+[пример для Claude Desktop](https://github.com/anthropics/claude-code/issues/85209)).
+Отказ в доступе, повреждённый JSON или несовпадение сессии прекращают поиск.
+
+Операция `claude-record` подписанного Windows worker открывает файл только для
+чтения. На одном дескрипторе она проверяет тип, владельца и права доступа,
+затем читает до 1 МиБ. Допустимы унаследованные права пользователя, SYSTEM,
+локальных администраторов и пакета Claude. Права на файл сохраняются.
+Запись передаётся по локальному каналу только на время проверки. Ошибка
+чтения не прерывает работу с основной сессией MCP.
 
 При подтверждении тот же optional managed-root workflow использует
 `claude-folders`, отдельный HMAC namespace и прежний E2EE personal path adapter.

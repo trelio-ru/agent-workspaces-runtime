@@ -38,6 +38,12 @@ lines.on('line', line => {
   const [id, kind, path] = line.split('\\t');
   const request = {id, kind, path};
   const mode = Buffer.from(request.path, 'base64').toString('utf8');
+  if (kind === 'claude-record' && mode === 'desktop-index') {
+    // Exercise binary framing beyond the small value-free ACL reply budget.
+    const value = Buffer.from('Ж'.repeat(512)).toString('base64');
+    console.log(JSON.stringify({ id, ok: true, value }));
+    return;
+  }
   if (mode === 'stall') return;
   if (mode === 'phase-stall') {
     console.log(JSON.stringify({id: request.id, phase: 'dacl_verify'}));
@@ -74,6 +80,21 @@ const assertStopped = async (state) => {
     assert.ok(child.exitCode !== null || child.signalCode !== null);
   }
 };
+
+test("Claude index uses a separate read operation and requires a bounded byte reply", async () => {
+  const state = { starts: 0, children: [] };
+  const worker = createPrivateAclWorker(fixtureOptions(state));
+  try {
+    const bytes = await worker.readClaudeRecord("desktop-index");
+    assert.equal(bytes.toString(), "Ж".repeat(512));
+    await assert.rejects(worker.readClaudeRecord("value-free"), {
+      code: "TRELIO_RUNTIME_HOOK_FAILED", diagnosticCode: "TRELIO_WINDOWS_PRIVATE_PROCESS_PROTOCOL_INVALID",
+    });
+  } finally {
+    await worker.close();
+  }
+  await assertStopped(state);
+});
 
 test("MCP deadline cancels and reaps the real private helper", async () => {
   const state = { starts: 0, children: [] };

@@ -34,6 +34,9 @@ export const windowsPrivateWorkerOptions = (arch = process.arch) => {
 };
 const MAX_PRIVATE_VALUE_BYTES = 1024 * 1024;
 const MAX_PRIVATE_REPLY_BYTES = 1_400_000;
+// Only the two DPAPI operations and the read-only Desktop index lookup
+// return bytes. ACL hardening still accepts a value-free receipt only.
+const returnsBytes = kind => kind === "protect" || kind === "unprotect" || kind === "claude-record";
 
 const HOOK_STAGES = new Set([
   "local_state", "hook_setup", "runtime_state_read", "state_lock",
@@ -254,11 +257,12 @@ export const createPrivateAclWorker = ({
       entry.phase = reply.phase; return;
     }
     const dpapi = entry.kind === "protect" || entry.kind === "unprotect";
-    if (typeof reply.ok !== "boolean" || Object.keys(reply).length !== (dpapi && reply.ok ? 3 : 2)
-        || (dpapi && reply.ok && (typeof reply.value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/u.test(reply.value)))) {
+    const hasBytes = returnsBytes(entry.kind) && reply.ok;
+    if (typeof reply.ok !== "boolean" || Object.keys(reply).length !== (hasBytes ? 3 : 2)
+        || (hasBytes && (typeof reply.value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/u.test(reply.value)))) {
       fail(); return;
     }
-    if (!dpapi && Object.hasOwn(reply, "value")) { fail(); return; }
+    if (!hasBytes && Object.hasOwn(reply, "value")) { fail(); return; }
     if (!reply.ok) {
       failure = new ProcessDiagnosticError(dpapi ? "TRELIO_WINDOWS_PRIVATE_DPAPI_FAILED" : "TRELIO_WINDOWS_PRIVATE_ACL_FAILED",
         dpapi ? `Windows DPAPI не выполнил операцию ${entry.kind}.`
@@ -267,7 +271,7 @@ export const createPrivateAclWorker = ({
       fail(); return;
     }
     let value;
-    if (dpapi) {
+    if (hasBytes) {
       value = Buffer.from(reply.value, "base64");
       if (!value.length || value.length > MAX_PRIVATE_VALUE_BYTES || value.toString("base64") !== reply.value) {
         value.fill(0); fail(); return;
@@ -302,7 +306,7 @@ export const createPrivateAclWorker = ({
     child.stdin.on("error", error => fail(error, "TRELIO_WINDOWS_PRIVATE_PROCESS_IO_FAILED"));
     child.stdout.on("data", (chunk) => {
       if (failure || closing) { chunk.fill(0); return; }
-      const limit = [...pending.values()].some(e => e.kind === "protect" || e.kind === "unprotect")
+      const limit = [...pending.values()].some(e => returnsBytes(e.kind))
         ? MAX_PRIVATE_REPLY_BYTES : 256;
       // Bound each unterminated frame, including before JSON parsing. A
       // plaintext reply buffer is wiped after consumption, never logged.
@@ -333,6 +337,11 @@ export const createPrivateAclWorker = ({
     });
   };
   return {
+    // Only the internal resolver constructs this exact path. It reaches
+    // the signed worker over the same anonymous pipe as other private data.
+    async readClaudeRecord(targetPath) {
+      return request("claude-record", Buffer.from(targetPath, "utf8").toString("base64"));
+    },
     async harden(targetPath, targetKind) {
       if (typeof targetPath !== "string" || !targetPath.length || !["file", "directory"].includes(targetKind)) {
         throw new Error("Invalid private path request.");

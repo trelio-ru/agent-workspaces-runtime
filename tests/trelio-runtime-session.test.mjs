@@ -230,6 +230,58 @@ test("only an exact private Claude Desktop Code Local record supplies a continua
   }), null);
 });
 
+test("Claude Desktop Local on Windows resolves the same tab in roaming or MSIX storage without scanning profiles", async () => {
+  const clientSessionId = crypto.randomUUID();
+  const claudeDesktopSessionId = "local_" + crypto.randomUUID();
+  const account = crypto.randomUUID(), organization = crypto.randomUUID();
+  const binding = { clientSessionId, claudeDesktopSessionId, account, organization };
+  const environment = {
+    APPDATA: "C:\\Users\\Тест\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\Тест\\AppData\\Local",
+    CLAUDE_CODE_ENTRYPOINT: "claude-desktop", CLAUDE_CODE_DESKTOP_APP_VERSION: "19.56994.1",
+    CLAUDE_CODE_HOST_SESSION_ID: claudeDesktopSessionId, CLAUDE_CODE_ACCOUNT_UUID: account,
+    CLAUDE_CODE_ORGANIZATION_UUID: organization, CLAUDE_CODE_SESSION_ID: clientSessionId,
+  };
+  const tail = ["Claude", "claude-code-sessions", account, organization, claudeDesktopSessionId + ".json"];
+  const roaming = path.win32.join(environment.APPDATA, ...tail);
+  const msix = path.win32.join(environment.LOCALAPPDATA, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", ...tail);
+  const record = { sessionId: claudeDesktopSessionId, cliSessionId: clientSessionId, cwd: "D:\\Проект", title: "Local" };
+  const calls = [];
+  const options = { platform: "win32", environment, read: async (file, limits) => {
+    calls.push([file, limits.maximumBytes]);
+    if (file === roaming) throw Object.assign(new Error(), { code: "ENOENT" });
+    return file === msix ? record : null;
+  } };
+  assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, options), claudeDesktopSessionId);
+  assert.deepEqual(calls, [[roaming, 1048576], [msix, 1048576]]);
+  assert.equal(await readClaudeDesktopTitle(binding, options), "Local");
+  // A UUIDv7 accepted at MCP admission must still match the engine in the tab.
+  const v7 = "019b2fac-bc71-7c19-b61d-fb5d54218338";
+  assert.equal(await observeClaudeDesktopLocalSession(v7, {
+    ...options, environment: { ...environment, CLAUDE_CODE_SESSION_ID: v7 },
+    read: async () => ({ ...record, cliSessionId: v7 }),
+  }), claudeDesktopSessionId);
+  // A stale package copy cannot undo a denial or replace a conflicting active record.
+  for (const first of [record, {}, { ...record, cliSessionId: crypto.randomUUID() }, { ...record, isArchived: true },
+    { ...record, backend: { remoteTarget: "ssh" } }, { ...record, cwd: "relative" }, new Error("denied")]) {
+    const attempted = [];
+    const read = async file => {
+      attempted.push(file);
+      if (first instanceof Error) throw first;
+      return file === roaming ? first : record;
+    };
+    assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, { ...options, read }),
+      first === record ? claudeDesktopSessionId : null);
+    assert.deepEqual(attempted, [roaming]);
+  }
+  for (const invalid of [{ CLAUDE_CODE_ENTRYPOINT: "cli" }, { CLAUDE_CODE_ACCOUNT_UUID: "../other" },
+    { CLAUDE_CODE_HOST_SESSION_ID: "remote_" + clientSessionId }]) {
+    calls.length = 0;
+    assert.equal(await observeClaudeDesktopLocalSession(clientSessionId,
+      { ...options, environment: { ...environment, ...invalid } }), null);
+    assert.deepEqual(calls, []);
+  }
+});
+
 test("chat binding is private exact session UI context with original expiry, never a guessed fallback", async () => {
   const configDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-chat-binding-"));
   const options = { configDirectory, origin: "https://binding.invalid",

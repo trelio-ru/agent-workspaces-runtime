@@ -2231,6 +2231,9 @@ namespace команд и URI карточек доступны старым к�
   Для [привязки браузера Claude Desktop](docs/agent-workspace-runtime.md#claude-desktop-local-navigation)
   проверяй отказ до открытия браузера на текущем и прежнем ответах сервера.
   Защищённое чтение CLI само по себе не подтверждает Desktop.
+  На Windows проверяй оба расположения записи вкладки, включая MSIX.
+  Файл принадлежит Claude. Читай его через подписанный worker без изменения
+  владельца и DACL. Проверяй это в нативном тесте с правами только на чтение.
 - Сетевой отказ Codex tools/list сохраняет host-owned recovery и закрытый код
   причины. `trelio_retry_catalog` проверяет каталог без OAuth и replay действий.
   Фиксированные native connections Trelio запрашивают gzip для tools/list,
