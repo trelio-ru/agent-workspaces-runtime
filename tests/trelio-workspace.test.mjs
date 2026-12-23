@@ -10736,23 +10736,12 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     [true, true, false, true, false]);
 });
 
-test("the admitted skill bridge handles resume-browser without invoking a provider or importing accounts", async t => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-resume-browser-"));
-  const home = path.join(root, "home"), source = path.join(root, "source");
-  const providerMarker = path.join(root, "provider-started");
-  t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(source);
-  await writeFile(path.join(source, "main.mjs"), `import { writeFileSync } from "node:fs";
-    writeFileSync(${JSON.stringify(providerMarker)}, "unexpected provider invocation");`);
-  await writeFile(path.join(source, "trelio-visual-guest-profile.json"), '{"schemaVersion":1}');
-  const resolution = buildConnectionFreeRuntimeResolutionPayload();
-  const { companyId, skillId } = resolution.localIdentity;
-  const browserSession = { apiVersion: 1, sessionClass: "protected-snapshot", leaseMs: 120000, manualAssist: true };
-  const capabilities = ["browser", "local-session", "local-accounts-v1"];
-  const packageBytes = await buildAgentSkillPackage({ skillId, runtimeVersion: resolution.artifact.runtimeVersion,
-    sourceDirectory: source, entrypointPath: "main.mjs", interpreter: "node", capabilities, browserSession });
+// Run the actual one-shot bridge against a disposable signed package. No
+// provider receives a live account, credential or access to a remote service.
+const serveSignedSkill = async (t, root, home, resolution, packageBytes, manifest) => {
+  const { companyId } = resolution.localIdentity;
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  Object.assign(resolution.artifact, { manifest: { capabilities, browserSession },
+  Object.assign(resolution.artifact, { manifest,
     packageSha256: createHash("sha256").update(packageBytes).digest("hex"), packageSizeBytes: packageBytes.byteLength,
     packageSignature: sign(null, packageBytes, privateKey).toString("base64"),
     signingPublicKeySpki: publicKey.export({ format: "der", type: "spki" }).toString("base64") });
@@ -10774,6 +10763,94 @@ test("the admitted skill bridge handles resume-browser without invoking a provid
   const origin = `http://127.0.0.1:${server.address().port}`;
   const env = { ...workspaceFixtureEnvironment(home), TRELIO_CACHE_HOME: path.join(root, "cache") };
   await writeTestCredential(home, origin, env);
+  return { origin, env };
+};
+
+test("POSIX cancellation joins the signed session owner before returning and never replays a write", {
+  skip: process.platform === "win32", timeout: 30_000,
+}, async t => {
+  const { handleTrelioWorkspaceActionOperation, runLocalProcess, buildWorkspaceBridgeProcessArguments } =
+    await import("../host-runtime/scripts/trelio-local-context.mjs");
+  const { TrelioCallTimeoutError } = await import("../host-runtime/scripts/trelio-hook-private-session.mjs");
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-session-cancel-")));
+  const home = path.join(root, "home"), source = path.join(root, "source");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(source);
+  await writeFile(path.join(source, "trelio-execution-resource.json"), '{"schemaVersion":1,"scope":"account"}');
+  await writeFile(path.join(source, "main.py"), `
+import fcntl, pathlib, signal, sys, time
+home = pathlib.Path.home()
+command = sys.argv[1]
+with (home / "session.lock").open("a+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if command == "probe":
+        print("available")
+    else:
+        def terminate(*_):
+            (home / "term").touch()
+            if command == "read":
+                time.sleep(0.1)
+                sys.exit(0)  # Even a clean late exit is not an action receipt.
+        signal.signal(signal.SIGTERM, terminate)
+        with (home / "calls").open("a") as calls:
+            print(command, file=calls)
+        (home / command).touch()
+        time.sleep(12)  # The simulated write ignores TERM and needs KILL.
+        (home / "expired-without-kill").touch()
+`);
+  const resolution = buildConnectionFreeRuntimeResolutionPayload();
+  const { companyId, skillId } = resolution.localIdentity;
+  const capabilities = ["local-session"];
+  const bytes = await buildAgentSkillPackage({ skillId, runtimeVersion: resolution.artifact.runtimeVersion,
+    sourceDirectory: source, entrypointPath: "main.py", interpreter: "python", capabilities });
+  const { origin, env } = await serveSignedSkill(t, root, home, resolution, bytes, { capabilities });
+  // Only substitute the disposable HOME and cwd. The action dispatcher
+  // chooses the cancellation policy and builds the actual bridge argv.
+  const run = (command, signal) => handleTrelioWorkspaceActionOperation(origin, {
+    schemaVersion: 1, operation: "skill_run",
+    parameters: { companyId, skillId, releaseId: resolution.releaseId, arguments: [command] },
+  }, { signal, runBridge: (target, argv, options) => runLocalProcess(process.execPath,
+    buildWorkspaceBridgeProcessArguments(target, argv), { ...options, cwd: root, env }) });
+  for (const command of ["read", "send"]) {
+    const controller = new AbortController();
+    const timeout = new TrelioCallTimeoutError();
+    const pending = run(command, controller.signal);
+    const cancelled = assert.rejects(pending, error => error === timeout);
+    try {
+      const deadline = performance.now() + 8_000;
+      while (!await stat(path.join(home, command)).catch(() => null)) {
+        assert.ok(performance.now() < deadline, "signed child did not acquire the session");
+        await Promise.race([pending, new Promise(resolve => setTimeout(resolve, 20))]);
+      }
+    } finally {
+      controller.abort(timeout);
+      await cancelled;
+    }
+    await rm(path.join(home, "term"));
+    // A new open of the same inode must succeed immediately. File existence,
+    // a sent signal and the intermediate process's exit prove no such thing.
+    assert.equal((await run("probe")).stdout, "available\n");
+    await assert.rejects(stat(path.join(home, "expired-without-kill")), { code: "ENOENT" });
+  }
+  assert.equal(await readFile(path.join(home, "calls"), "utf8"), "read\nsend\n");
+});
+
+test("the admitted skill bridge handles resume-browser without invoking a provider or importing accounts", async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "trelio-resume-browser-"));
+  const home = path.join(root, "home"), source = path.join(root, "source");
+  const providerMarker = path.join(root, "provider-started");
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(source);
+  await writeFile(path.join(source, "main.mjs"), `import { writeFileSync } from "node:fs";
+    writeFileSync(${JSON.stringify(providerMarker)}, "unexpected provider invocation");`);
+  await writeFile(path.join(source, "trelio-visual-guest-profile.json"), '{"schemaVersion":1}');
+  const resolution = buildConnectionFreeRuntimeResolutionPayload();
+  const { companyId, skillId } = resolution.localIdentity;
+  const browserSession = { apiVersion: 1, sessionClass: "protected-snapshot", leaseMs: 120000, manualAssist: true };
+  const capabilities = ["browser", "local-session", "local-accounts-v1"];
+  const packageBytes = await buildAgentSkillPackage({ skillId, runtimeVersion: resolution.artifact.runtimeVersion,
+    sourceDirectory: source, entrypointPath: "main.mjs", interpreter: "node", capabilities, browserSession });
+  const { origin, env } = await serveSignedSkill(t, root, home, resolution, packageBytes, { capabilities, browserSession });
   const resume = (...args) => execFileAsync(process.execPath, [bridgePath, "skill", "run", "--origin", origin,
     "--company", companyId, "--skill", skillId, "--release", resolution.releaseId, "--", "resume-browser", ...args],
   { cwd: root, env, encoding: "utf8", timeout: 10_000 });

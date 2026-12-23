@@ -1443,8 +1443,10 @@ publication tooling также остаются вне этого публичн
   Seed the startup preference in new profiles and repair stopped owned messenger
   profiles before launch. The first page still starts blank after provider guards.
   Indivisible SDK/device work uses the signed resource policy/common queue and
-  logical leases, without replay or
-  deadline renewal. See [parallel sessions](docs/visual-browser.md#parallel-skill-sessions).
+  logical leases, without replay or deadline renewal. On POSIX, join the
+  cancelled foreground owner before releasing the resource. Test actual
+  lock reacquisition after both cooperative and forced shutdown.
+  See [parallel sessions](docs/visual-browser.md#parallel-skill-sessions).
   Fixture navigation traces retain only the last closed phase of the exact
   failed request, without changing native execution, deadlines or replay rules.
   Owned headed Windows Chromium disables native compositor occlusion and

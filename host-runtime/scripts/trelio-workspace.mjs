@@ -9859,7 +9859,7 @@ export const runMaterializedAgentSkill = async options => {
     ? ['account', context.account.id] : ['legacy', context.companyId, context.localIdentity?.memberId, context.localIdentity?.connectionId];
   const key = crypto.createHash('sha256').update(JSON.stringify([context.origin || DEFAULT_ORIGIN, options.artifact.skillId, scope])).digest('hex');
   return withBrowserAccountState(path.join(root, 'skill-execution-resources', key),
-    () => runMaterializedAgentSkillUnqueued(options, clock),
+    () => runMaterializedAgentSkillUnqueued(options, clock, resource),
     { waitMs: Math.max(1, Math.min(30000, options.timeoutMs ?? 60000)) });
 };
 
@@ -9877,7 +9877,7 @@ const runMaterializedAgentSkillUnqueued = async ({
   captureMode = 'monitor',
   timeoutMs = 60_000,
   signal = null,
-}, clock) => {
+}, clock, resource = null) => {
   // The absolute browser lease covers setup/credential preparation too. A
   // slow owner handoff must consume the same signed budget instead of starting
   // a fresh window only after the setup step returns.
@@ -10049,35 +10049,58 @@ const runMaterializedAgentSkillUnqueued = async ({
     let deadlineTimer = null;
     let forceTimer = null;
     let deadlineExceeded = false;
+    let cancelled = false;
+    // A one-shot bridge has exactly one foreground resource owner. A signal
+    // sent to this bridge is not broadcast to its children on POSIX. Never
+    // install process-wide handlers in an imported, multi-call MCP host.
+    const ownsSignals = resource && process.platform !== "win32" && isDirectModuleInvocation(import.meta.url);
+    const stopChild = () => {
+      if (forceTimer) return;
+      child.kill("SIGTERM");
+      // Give a cooperative provider the existing browser shutdown grace.
+      // ChildProcess.kill targets only this spawn, including a POSIX execve
+      // into a venv. Never select a session owner from a lock path or PID list.
+      forceTimer = setTimeout(() => child.kill("SIGKILL"), 5_000);
+      forceTimer.unref();
+    };
+    const cancel = () => {
+      cancelled = true;
+      stopChild();
+    };
+    if (ownsSignals) process.on("SIGTERM", cancel);
     const clearSupervision = () => {
-      if (deadlineTimer) clearTimeout(deadlineTimer);
-      if (forceTimer) clearTimeout(forceTimer);
+      if (ownsSignals) process.off("SIGTERM", cancel);
+      clearTimeout(deadlineTimer);
+      clearTimeout(forceTimer);
     };
     if (Number.isSafeInteger(browserSessionDeadlineAt) && browserSessionDeadlineAt > 0) {
       deadlineTimer = setTimeout(() => {
         deadlineExceeded = true;
-        child.kill("SIGTERM");
-        // Browser-session runtimes receive SIGTERM first so the shared layer
-        // can close Playwright and release the exact profile. A bounded hard
-        // stop keeps a broken adapter from extending its signed lease.
-        forceTimer = setTimeout(() => child.kill("SIGKILL"), 5_000);
-        forceTimer.unref?.();
+        stopChild();
       }, Math.max(1, browserSessionDeadlineAt - Date.now()));
       deadlineTimer.unref?.();
     }
-    child.once("error", (error) => {
-      clearSupervision();
-      refusal?.fill(0);
-      reject(new ProcessDiagnosticError("TRELIO_SKILL_RUNTIME_START_FAILED",
-        "Не удалось запустить runtime навыка.",
-        { operation: "skill_run", causeCode: processDiagnosticCauseCode(error) }));
-    });
+    // An error can also report a failed kill. Only close proves that the
+    // owned process has exited and dropped its non-inherited session handles.
+    let processError = null;
+    child.on("error", error => { processError = error; });
     // A successful exit cannot attest to input delivery when the child closed
     // its stdin early. Handle EPIPE and await close before interpreting exit.
     let inputError = null;
     child.stdin?.on("error", error => { inputError = error; });
-    child.once(captureRefusal || grantedStdin !== null ? "close" : "exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       clearSupervision();
+      if (cancelled || processError) {
+        refusal?.fill(0);
+        reject(cancelled
+          ? new ProcessDiagnosticError("TRELIO_SKILL_RUNTIME_TERMINATED",
+            "Вызов навыка прерван. Перед повтором записи проверьте результат исходной операции.",
+            { operation: "skill_run", causeCode: "ABORT_ERR" })
+          : new ProcessDiagnosticError("TRELIO_SKILL_RUNTIME_START_FAILED",
+            "Не удалось запустить runtime навыка.",
+            { operation: "skill_run", causeCode: processDiagnosticCauseCode(processError) }));
+        return;
+      }
       const failure = code === 0 ? null : completeRefusal && !deadlineExceeded && !signal
         ? exactRead ? skillExactReadExitError(code, refusal.subarray(0, refusalBytes))
           : skillSetupExitError(code, { skillId: artifact.skillId, stderr: refusal.subarray(0, refusalBytes) })

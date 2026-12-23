@@ -10916,7 +10916,9 @@ const normalizeGitHead = (value, fieldName) => {
   return head;
 };
 
-export const runLocalProcess = async (executable, argumentsList, { cwd, signal, input, onProgress, env } = {}) => {
+export const runLocalProcess = async (executable, argumentsList, {
+  cwd, signal, input, onProgress, env, joinSkill = false,
+} = {}) => {
   // Resolve the invocation signal here as well as at HTTP dispatch: a late
   // filesystem continuation must not spawn a writer after its MCP timeout.
   signal = trelioCallSignal(signal);
@@ -10935,6 +10937,25 @@ export const runLocalProcess = async (executable, argumentsList, { cwd, signal, 
   // Supplied content stays in this pipe and never enters argv or the environment.
   pending.child.stdin.on("error", () => {}); // Early exit is reported by the process result.
   pending.child.stdin.end(input);
+  // On POSIX execFile emits AbortError as soon as it sends SIGTERM. The
+  // one-shot skill bridge still owns the session until it reaps its child
+  // and leaves the account queue. Join the bridge, not inherited output
+  // pipes: another process can keep a pipe open after its owner exits.
+  if (joinSkill && signal && process.platform !== "win32") {
+    try {
+      return await pending;
+    } finally {
+      if (signal.aborted) {
+        const child = pending.child;
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          await new Promise(resolve => child.once("exit", resolve));
+        }
+        // Never promote a late exit (including zero) or incomplete output
+        // to a receipt. Preserve the original deadline/cancellation.
+        signal.throwIfAborted();
+      }
+    }
+  }
   return pending;
 };
 
@@ -12387,6 +12408,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     const result = await runBridge(origin, bridgeArguments, {
       ...(workingDirectory ? { cwd: workingDirectory } : {}),
       signal,
+      ...(["skill_run", "secret_skill_run"].includes(invocation.operation) && { joinSkill: true }),
       ...(onProgress ? { onProgress } : {}),
       ...(input !== undefined ? { input } : {}),
       // The transport already bound this owner to the exact signed call.
