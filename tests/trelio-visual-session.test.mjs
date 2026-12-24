@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import vm from 'node:vm';
 import { runVisualSession, runStandaloneVisualBrowser, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, retireVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
-  VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions,
+  VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, acquireVisualAccountSession,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
   createVisualControlServer, } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { BROWSER_PROFILE_LIMIT_ERROR, browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
@@ -20,6 +20,8 @@ import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnosti
   processDiagnosticCauseCode } from '../host-runtime/scripts/trelio-process-diagnostics.mjs';
 import { readPrivateJsonFile, writePrivateJsonFile } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
+import { ExtensionVisualBrowser } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
+import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { handleLocalMcpMessage } from '../host-runtime/scripts/trelio-remote-mcp.mjs';
 
 test('exact text capture validates a canonical signed-origin HTTPS address before session or account I/O', async () => {
@@ -285,6 +287,55 @@ test('working commands reset only their own idle clock after completion; explici
   advance(VISUAL_IDLE_TIMEOUT_MS - 1); assert.equal(closed, 0);
   own.stop(); other.stop(); advance(VISUAL_IDLE_TIMEOUT_MS); assert.equal(closed, 0);
   assert.equal(timers.size, 0);
+});
+
+test('one application seat spans commands and only its owner releases it', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-seat-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const acquire = signal => acquireVisualAccountSession(directory, signal);
+  const results = await Promise.all(Array.from({ length: 5 }, () => acquire()));
+  const owners = results.filter(Boolean);
+  assert.equal(owners.length, 1);
+  // Abandoning a wait has no effect on the original lock, and the same
+  // application on a second saved account remains usable in parallel.
+  const controller = new AbortController();
+  const pending = acquire(controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  const other = await acquireVisualAccountSession(path.join(directory, 'other'));
+  await other();
+  assert.equal(await acquire(), null);
+  await owners[0]();
+  const next = await acquire();
+  await owners[0]();
+  assert.equal(await acquire(), null);
+  await next();
+});
+
+test('a failed restore or cancellation during startup releases only the original application seat', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-stop-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const origins = ['https://example.test'];
+  for (const cancel of [false, true]) {
+    const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+    const store = { directory, close() {}, async read() {
+      reading.resolve();
+      await resume.promise;
+      throw Object.assign(new Error('synthetic'), { code: 'VISUAL_STORAGE_UNAVAILABLE' });
+    } };
+    const browser = new ExtensionVisualBrowser({ store, origins, policy: createVisualOriginPolicy({ origins }),
+      singleAccountSession: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 60_000 } });
+    const launching = browser.call('navigate', { url: origins[0] + '/' });
+    await reading.promise;
+    const closing = cancel ? browser.close() : undefined;
+    resume.resolve();
+    assert.equal((await launching).state, 'error');
+    await closing;
+    const next = await acquireVisualAccountSession(directory);
+    assert.equal(typeof next, 'function');
+    await browser.close();
+    await next();
+  }
 });
 
 test('two chats on one visual account address different workers and close only their own session', async t => {
@@ -1372,6 +1423,77 @@ test('detached worker keeps its original lease and encrypted storage across shor
   }
 });
 
+
+test('five native owners share one application seat without sharing control or reopening the entry page', {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-single-')));
+  let visits = 0;
+  const server = http.createServer((request, response) => {
+    if (request.url === '/app') visits++;
+    response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+    response.end('<!doctype html><body style="background:#45cc77;height:2000px">Synthetic application</body>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  await listener.listen();
+  const origin = 'http://127.0.0.1:' + server.address().port, url = origin + '/app', started = Date.now();
+  const account = { TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'synthetic-single',
+    TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }), TRELIO_SKILL_COMPANY_ID: randomUUID(),
+    TRELIO_SKILL_MEMBER_ID: randomUUID(), TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({
+      apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 150000 }),
+    TRELIO_BROWSER_SESSION_STARTED_AT: String(started), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(started + 150000) };
+  const owners = Array.from({ length: 5 }, () => ({ ...account, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() }));
+  const call = (env, operation, args = {}) => runVisualSession({ origins: [origin], operation, args, env,
+    singleAccountSession: true, presentation: 'hidden', fixture: { directory, headless: true } });
+  const { AsyncEntry } = await loadVisualDependencies();
+  const store = new ProtectedVisualStore({ directory, scope: visualSessionBinding(account).scope, AsyncEntry });
+  async function close(env) {
+    const outcome = await call(env, 'close');
+    assert.notEqual(outcome.state, 'error', outcome.reason);
+    // The control reply drains before the detached owner retires its claim.
+    const active = path.join(browserExecutionDirectory(store.directory, env), 'active');
+    for (let i = 0; i < 160; i++) {
+      if (!await fs.stat(active).catch(error => { if (error.code !== 'ENOENT') throw error; })) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert.fail('worker still active');
+  }
+  try {
+    const outcomes = await Promise.all(owners.map(async env => {
+      let result = await call(env, 'navigate', { url });
+      while (result.state === 'preparing' && !t.signal.aborted) result = await call(env, 'wait');
+      return result;
+    }));
+    const winner = owners[outcomes.findIndex(value => value.state === 'ready')];
+    assert.ok(winner, JSON.stringify(outcomes.map(({ state, reason, diagnostic }) => ({ state, reason, diagnostic }))));
+    assert.equal(outcomes.filter(value => value.reason === 'session_busy').length, 4);
+    const waiting = owners.filter(env => env !== winner);
+    await close(waiting[0]);
+    const resumed = await call(winner, 'navigate', { url });
+    assert.equal(resumed.state, 'ready', resumed.reason);
+    assert.equal(resumed.sessionId, outcomes[owners.indexOf(winner)].sessionId);
+    // The owner cannot downgrade a live browser to a parallel profile by
+    // omitting the signed option. Other skills keep their existing default.
+    const changed = await runVisualSession({ origins: [origin], operation: 'navigate', args: { url }, env: winner,
+      presentation: 'hidden', fixture: { directory, headless: true } });
+    assert.equal(changed.reason, 'observation_mode_mismatch');
+    assert.equal((await call(winner, 'navigate', { url: origin + '/other' })).reason, 'observation_mode_mismatch');
+    assert.equal(visits, 1);
+    await close(winner);
+    // A denied owner can explicitly open a fresh page after the save. An
+    // unsuccessful start never queues a hidden login for later execution.
+    const next = await call(waiting[1], 'navigate', { url });
+    assert.equal(next.state, 'ready', next.reason);
+    assert.equal(visits, 2);
+  } finally {
+    await listener.stop();
+    const closed = await Promise.allSettled(owners.map(close));
+    const failure = closed.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    try { await store.remove(); } finally { store.close(); }
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
 
 // Independent fresh accounts exercise concurrent cold init more than once;
 // these are separate synthetic lifecycles, never retries of a failed action.

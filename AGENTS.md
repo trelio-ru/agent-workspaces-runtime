@@ -931,6 +931,9 @@ publication tooling также остаются вне этого публичн
   lifecycle и profile lock. Provider-specific navigation, selectors, read
   guards и mutation authority в generic host не переносятся; профили разных
   навыков не объединяются.
+- Для [одного веб-клиента на аккаунт](docs/visual-browser.md#single-account-session)
+  сохраняй изоляцию чатов. Проверяй пять владельцев, повторный вход без
+  перезагрузки и освобождение после остановки. Прежние навыки работают параллельно.
 - Caller-owned Playwright использует общий [controller](docs/agent-workspace-runtime.md#caller-browser-controller),
   signed opt-in и SAME admitted skill/account path. Terminal stdin не является
   межходовым протоколом; новый канал не подключается к старому denied terminal.

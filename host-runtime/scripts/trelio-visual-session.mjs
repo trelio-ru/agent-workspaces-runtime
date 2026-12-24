@@ -27,6 +27,31 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const busy = () => visualStatus('error', 'session_busy');
 
+// A signed provider can open a single interactive application per saved
+// account. A chat may resume its own page, never the other owner's browser.
+export const VISUAL_SINGLE_ACCOUNT_SESSION_API = 'trelio.visual-single-account-session/v1';
+
+/** Hold a separate process-owned lock for the browser lifetime. Locking
+ * state-control here would deadlock restore/save, and locking only the
+ * invocation would let the next chat open a duplicate between two actions.
+ * No owner descriptor, profile or cookie is read from the competing chat.
+ * The existing PID/nonce lock handles a dead worker. A live one is never
+ * evicted on a timer. The caller releases after the original stop/save. */
+export async function acquireVisualAccountSession(accountDirectory, signal) {
+  const root = path.join(accountDirectory, 'browser-occupancy');
+  await prepareVisualLockRoot(root);
+  const entered = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  const held = withMirrorRetentionLock(root, () => {
+    entered.resolve(true);
+    return stopped.promise;
+  }, { waitMs: 1000, signal });
+  // A busy contender never enters the callback. A failed initialization
+  // rejects the caller, while release errors remain visible to close().
+  if (!await Promise.race([entered.promise, held.then(() => false)])) return null;
+  return () => { stopped.resolve(); return held; };
+}
+
 export const VISUAL_IDLE_TIMEOUT_MS = 10 * 60_000;
 
 /** A host-owned idle clock, independent of the signed absolute browser lease.
@@ -665,7 +690,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
  * Its random bearer token is written only through host-private storage and is
  * never returned to MCP, placed in argv, inherited by Chromium or logged.
  */
-export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, env = process.env, fixture, standaloneScope, standaloneOwnerScope, standaloneAccess, discoverStandaloneProfiles = false, signal }) {
+export async function runVisualSession({ origins, domains = [], externalNavigation: requestedExternalNavigation, profileAuthentication: requestedProfileAuthentication, singleAccountSession = false, operation, args = {}, observationMode = 'image', presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, env = process.env, fixture, standaloneScope, standaloneOwnerScope, standaloneAccess, discoverStandaloneProfiles = false, signal }) {
   if (operation === 'read-dom' && !standaloneScope) return visualStatus('error', 'invalid_input');
   // New browser owners use the existing full web mode, including ordinary
   // links, redirects and the browser's attachment commands. An explicit
@@ -751,6 +776,10 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   const binding = standaloneScope
     ? standaloneBinding(standaloneScope, standaloneOwnerScope)
     : visualSessionBinding(env);
+  // The opt-in changes repeated navigate into an observation of the live
+  // application. Only an account-bound image provider can request it.
+  if (typeof singleAccountSession !== 'boolean' || singleAccountSession && (!binding.accountId || observationMode !== 'image'))
+    return visualStatus('error', 'invalid_input');
   const profileAuthentication = requestedProfileAuthentication ?? false;
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
   const authenticationFingerprint = visualAuthenticationPolicyFingerprint(authentication);
@@ -834,7 +863,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       const navigationChanged = requestedExternalNavigation !== undefined
         && (owner.externalNavigation === true) !== externalNavigation;
       const profileAuthenticationChanged = (owner.profileAuthentication === true) !== profileAuthentication;
-      if ((navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
+      if (((owner.singleAccountSession === true) !== singleAccountSession || navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !['status', 'wait', 'close', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
       if (owner.deadlineAt <= Date.now()) return visualStatus('error', 'lease_expired');
@@ -933,6 +962,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         ...(binding.executionOwner ? { executionOwner: binding.executionOwner } : {}),
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
         origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, authentication, authenticationFingerprint, manualCompletion,
+        ...(singleAccountSession ? { singleAccountSession } : {}),
         ...(sharedMacVaultRead ? { sharedMacVaultRead: true } : {}),
         ...(standaloneScope ? { standaloneBrowser: true, standaloneMode } : {
           mailIdentity: { origin: binding.origin, companyId: binding.companyId, memberId: binding.memberId, scope: binding.scope },

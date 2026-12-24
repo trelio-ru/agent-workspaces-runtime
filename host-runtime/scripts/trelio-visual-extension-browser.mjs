@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from './trelio-visual-extension-worker.mjs';
 import { visualLinkRouter, visualAttachmentRouter, visualCopyLinkRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
 import { visualCookieState, visualCookieStateSource } from './trelio-visual-cookie-state.mjs';
-import { installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
+import { acquireVisualAccountSession, installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
 import { STANDALONE_ATTACHMENT_CACHE_BYTES, validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualErrorPage, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
@@ -614,9 +614,10 @@ export class ExtensionVisualBrowser {
   #manualCompletionTimer; #manualCompletionPending = false; #manualCompletionEvidence; #manualSearchParameter;
   #publicSearchFailureSeen = false;
   #uploadBytes = 0; #uploadFiles = 0;
+  #releaseAccountSession; #entryUrl;
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, singleAccountSession = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || typeof externalNavigation !== 'boolean' || typeof profileAuthentication !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean') throw fault('invalid_input');
     try {
@@ -641,7 +642,7 @@ export class ExtensionVisualBrowser {
     attachmentRedirectDomains = normalizeVisualAttachmentRedirectDomains(attachmentRedirectDomains, attachmentDownloads);
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins, policy);
-    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
+    Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, singleAccountSession, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
     // Only the standalone host can opt into structural reads. Neither a
     // provider's text mode nor a previous-generation owner implies DOM access.
     this.domAccess = standaloneBrowser && standaloneMode === 'normal' && observationMode === 'text';
@@ -835,6 +836,15 @@ export class ExtensionVisualBrowser {
   }
   async #start(url, manual) {
     if (this.#child) return;
+    if (this.singleAccountSession) this.#entryUrl = url;
+    try { await this.#launchBrowser(url, manual); }
+    finally {
+      // The vault or bootstrap can fail before a child exists. Preserve
+      // that diagnostic without holding the account until idle expiry.
+      if (!this.#child && this.#releaseAccountSession) await this.#releaseBrowserSlot();
+    }
+  }
+  async #launchBrowser(url, manual) {
     this.#manualWindowPresentation = undefined;
     this.#publicSearchFailureSeen = false;
     this.#manualSearchParameter = manual ? this.#publicSearchParameter(url) : undefined;
@@ -1456,7 +1466,13 @@ export class ExtensionVisualBrowser {
       if (this.#child === child) return this.#finishBrowser();
     }).catch(() => {});
   }
-  async #finishBrowser() {
+  async #releaseBrowserSlot() {
+    const release = this.#releaseAccountSession;
+    this.#releaseAccountSession = undefined;
+    this.#entryUrl = undefined;
+    await release?.();
+  }
+  async #finishBrowser({ relaunch = false } = {}) {
     // All callers run on #tail. A second close event observes the completed
     // result and cannot race another write or a new profile mount.
     if (!this.#child || this.#terminal) return this.#status();
@@ -1470,7 +1486,12 @@ export class ExtensionVisualBrowser {
       // Report the same closed reason here and on subsequent status/wait.
       this.#state = 'error'; this.#terminal = visualProfileFailureReason(error);
       return this.#status();
-    } finally { this.#starting = false; }
+    } finally {
+      this.#starting = false;
+      // Native Quit can finish before the worker exits. A deliberate switch
+      // to the visible window, however, continues this same sign-in.
+      if (!this.#child && (!relaunch || this.#terminal)) await this.#releaseBrowserSlot();
+    }
   }
   call(operation, args = {}, signal) {
     // The browser API stays closed even when called by another signed provider
@@ -1703,6 +1724,25 @@ export class ExtensionVisualBrowser {
         return this.#presentManualWindow();
       }
       if (operation === 'setup' || operation === 'navigate') this.policy.navigate(args.url);
+      // Reserve only when about to open Chromium. Credential probes and
+      // account metadata must not consume a seat. The command queue orders
+      // concurrent opens in this worker, and the process lock orders chats.
+      // Keep it through headless -> manual and back, including profile save.
+      if (this.singleAccountSession && (operation === 'navigate' || operation === 'setup')) {
+        if (!this.#releaseAccountSession) {
+          this.#releaseAccountSession = await acquireVisualAccountSession(this.store.directory, this.#launchAbort.signal);
+          if (!this.#releaseAccountSession) {
+            // setup may be the first detached command. Its caller receives
+            // preparing, then observes the refusal through status or wait.
+            this.#state = 'error'; this.#setupReason = 'session_busy';
+            return this.#status();
+          }
+        }
+        // Reloading the entry point could open another server session or
+        // discard edits. A different target needs its own explicit workflow.
+        if (this.#child && operation === 'navigate' && this.#entryUrl !== args.url)
+          return visualStatus('error', 'observation_mode_mismatch');
+      }
       // A fixture may render even the manual window headlessly. Preserve
       // the work-to-login transition there too, so setup opens its own URL
       // with a fresh observer that cannot inspect the DOM during sign-in.
@@ -1716,7 +1756,7 @@ export class ExtensionVisualBrowser {
         // if the previous recovery left the work browser running visibly.
         // No screenshot/input crosses the human gate, and no original action
         // is replayed. Uncertain business writes must be reconciled beforehand.
-        const stopped = await this.#finishBrowser();
+        const stopped = await this.#finishBrowser({ relaunch: true });
         if (stopped.state === 'error') return stopped;
         await this.#start(args.url, true);
         return this.#status();
@@ -1755,7 +1795,7 @@ export class ExtensionVisualBrowser {
       let wireOperation = operation;
       if (args.inlineMimeType) wireOperation = 'read-inline-attachment';
       if (Object.hasOwn(args, 'temporaryMimeType')) wireOperation = 'read-temporary-attachment';
-      if (fresh && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
+      if ((fresh || this.singleAccountSession) && operation === 'navigate') wireOperation = this.observationMode === 'text' && !this.standaloneBrowser ? 'read-text' : 'screenshot';
       const { pngThumbnail, svgThumbnail, ...wireArgs } = args;
       // Use the same frame, navigation and form guards as read-text.
       // domSelector is private to this wire hop. It is not a read-text
@@ -1965,6 +2005,9 @@ export class ExtensionVisualBrowser {
       // overwrites the last durable auth snapshot with a crash replacement.
       if (this.#child && this.#child.exitCode === null && this.#child.signalCode === null) this.abort();
       clearInterval(this.#heartbeat); this.#sessionCookies = []; this.store.close(); this.#state = 'closed';
+      // Close, idle expiry, cancellation and profile failures all settle
+      // here. A competing worker cannot restore before the save finishes.
+      await this.#releaseBrowserSlot();
     }
   }
   abort() {
