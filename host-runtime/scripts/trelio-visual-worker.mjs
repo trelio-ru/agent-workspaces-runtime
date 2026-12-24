@@ -149,6 +149,9 @@ try {
   idle = createVisualIdleSupervisor({ onIdle: () => { void stop(); } });
   const pendingKeyRead = () => store?.waitingForMacKeychain && visualStatus('preparing', 'keychain_read_pending', { sessionId: engine.sessionId });
   let keyReadReported = false;
+  // The initial open may have returned "preparing" before the worker knew
+  // its place. Do not retain URL/arguments once this receipt has been sent.
+  const reportedTickets = new WeakSet();
   async function dispatch(operation, args, signal) {
     if (operation === 'close') return stop();
     // A concurrent poll sees the same commit (or refusal) as explicit close.
@@ -163,6 +166,26 @@ try {
       let observation;
       do {
         if (stopping) return closeResult;
+        const pending = engine?.queuedOpen;
+        if (pending) {
+          // Only a live wait may advance a pending open. No detached timer
+          // logs in on behalf of an abandoned chat. A queued wait is work
+          // until admission; passive polls on a running browser stay passive.
+          if (signal?.aborted) return stop();
+          // A detached first navigate/setup returns preparing before the
+          // admission decision. Report its place immediately on first wait.
+          if (!reportedTickets.has(pending)) {
+            reportedTickets.add(pending);
+            return engine.call('status');
+          }
+          const previous = pending.position;
+          observation = await idle.run(pending.operation, pending.args,
+            () => engine.call(pending.operation, pending.args, signal, pending));
+          if (signal?.aborted && engine.queuedOpen === pending) return stop();
+          if (observation.reason !== 'session_queued' || observation.queuePosition !== previous) return observation;
+          await sleep(1000);
+          continue;
+        }
         observation = pendingKeyRead() || initialRead.observe('wait', current)
           || (engine && !startupFailed ? await engine.call('status') : current);
         // Surface a possible system dialog promptly. Subsequent waits block
@@ -182,7 +205,9 @@ try {
     const observation = pendingKeyRead() || initialRead.observe(operation, current);
     if (observation?.reason === 'keychain_read_pending') keyReadReported = true;
     if (observation) return observation;
-    return idle.run(operation, args, () => engine.call(operation, args, signal));
+    const result = await idle.run(operation, args, () => engine.call(operation, args, signal));
+    if (result.reason === 'session_queued' && engine.queuedOpen) reportedTickets.add(engine.queuedOpen);
+    return result;
   }
   startupPhase = 'control_server';
   // Only first-party browser workers expose the private checkout channel.
@@ -218,7 +243,7 @@ try {
   const windowsLaunchRoot = process.platform === 'win32'
     ? windowsVisualLaunchRoot({ fixtureDirectory: fixtureOnly ? owner.directory : undefined })
     : undefined;
-  engine = new ExtensionVisualBrowser({ workerOwnsDeadline: true, dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, singleAccountSession: owner.singleAccountSession === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true,
+  engine = new ExtensionVisualBrowser({ workerOwnsDeadline: true, dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, singleAccountSession: owner.singleAccountSession ?? false, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true,
     standaloneMode: owner.standaloneMode, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, linkedItemPolicy: owner.linkedItemPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, tablePaste: owner.tablePaste === true, captureCopyLink: owner.captureCopyLink === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
   if (secretDelivery) engine.enableBrowserSecrets();
   current = await idle.run(owner.operation, owner.args, () => engine.call(owner.operation, owner.args));

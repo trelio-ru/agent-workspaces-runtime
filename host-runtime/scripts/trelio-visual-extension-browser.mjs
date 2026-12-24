@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from './trelio-visual-extension-worker.mjs';
 import { visualLinkRouter, visualAttachmentRouter, visualCopyLinkRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
 import { visualCookieState, visualCookieStateSource } from './trelio-visual-cookie-state.mjs';
-import { acquireVisualAccountSession, installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
+import { acquireVisualAccountSession, updateVisualAccountQueue, installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
 import { STANDALONE_ATTACHMENT_CACHE_BYTES, validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualErrorPage, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
@@ -614,7 +614,9 @@ export class ExtensionVisualBrowser {
   #manualCompletionTimer; #manualCompletionPending = false; #manualCompletionEvidence; #manualSearchParameter;
   #publicSearchFailureSeen = false;
   #uploadBytes = 0; #uploadFiles = 0;
-  #releaseAccountSession; #entryUrl;
+  #releaseAccountSession; #entryUrl; #queuedOpen;
+  get queuedOpen() { return this.#queuedOpen; }
+  get #accountTicket() { return { id: this.sessionId, deadlineAt: this.lease.deadlineAt }; }
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
   constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, singleAccountSession = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
@@ -664,6 +666,8 @@ export class ExtensionVisualBrowser {
     }
   }
   #status(reason = 'none') {
+    if (this.#queuedOpen && !this.#closed && !this.#terminal)
+      return visualStatus('preparing', 'session_queued', { sessionId: this.sessionId, queuePosition: this.#queuedOpen.position });
     if (this.#mailAttempt && !this.#terminal && !this.#closed) return validateVisualResult(this.#mailAttempt.publicStatus());
     // A denied command reports the active gate without consuming the reason
     // kept for status/wait. Terminal failures still override both receipts.
@@ -1495,7 +1499,7 @@ export class ExtensionVisualBrowser {
       if (!this.#child && (!relaunch || this.#terminal)) await this.#releaseBrowserSlot();
     }
   }
-  call(operation, args = {}, signal) {
+  call(operation, args = {}, signal, expectedOpen) {
     // The browser API stays closed even when called by another signed provider
     // or an authenticated local client. Private transport commands are never
     // public aliases for model-selected debugger methods.
@@ -1561,6 +1565,10 @@ export class ExtensionVisualBrowser {
       if (this.#secretReservation) return this.#status('manual_control_active');
       if (this.#authenticationTask) return this.#status();
       if (this.#terminal) return this.#status();
+      // Two long polls can observe the same ticket. Only one can consume
+      // it. Once admitted, the second poll must never relaunch a setup or
+      // repeat a navigation after a native quit or failed startup.
+      if (expectedOpen && this.#queuedOpen !== expectedOpen) return this.#status();
       if (operation === 'resume-browser') {
         // A live owner can be replaced while its account stays bound. Match
         // the failed browser's session before sending anything to Chromium.
@@ -1732,7 +1740,25 @@ export class ExtensionVisualBrowser {
       // concurrent opens in this worker, and the process lock orders chats.
       // Keep it through headless -> manual and back, including profile save.
       if (this.singleAccountSession && (operation === 'navigate' || operation === 'setup')) {
-        if (!this.#releaseAccountSession) {
+        if (!this.#releaseAccountSession && this.singleAccountSession === 'queue') {
+          if (this.#queuedOpen && (this.#queuedOpen.operation !== operation || this.#queuedOpen.args.url !== args.url))
+            return visualStatus('error', 'observation_mode_mismatch');
+          const waiting = signal ? AbortSignal.any([signal, this.#launchAbort.signal]) : this.#launchAbort.signal;
+          const { position, release } = await updateVisualAccountQueue(this.store.directory, this.#accountTicket, { signal: waiting });
+          if (!release) {
+            this.#queuedOpen ??= { operation, args };
+            this.#queuedOpen.position = position;
+            return this.#status();
+          }
+          this.#queuedOpen = undefined;
+          this.#releaseAccountSession = release;
+          // A disconnect during the last filesystem write must not start
+          // a browser after the waiting caller has gone away.
+          if (waiting.aborted || Date.now() >= this.lease.deadlineAt) {
+            await this.#releaseBrowserSlot();
+            return visualStatus('error', waiting.aborted ? 'session_closed' : 'lease_expired');
+          }
+        } else if (!this.#releaseAccountSession) {
           this.#releaseAccountSession = await acquireVisualAccountSession(this.store.directory, this.#launchAbort.signal);
           if (!this.#releaseAccountSession) {
             // setup may be the first detached command. Its caller receives
@@ -2011,6 +2037,12 @@ export class ExtensionVisualBrowser {
       // Close, idle expiry, cancellation and profile failures all settle
       // here. A competing worker cannot restore before the save finishes.
       await this.#releaseBrowserSlot();
+      if (this.#queuedOpen) {
+        // Shutdown has already aborted startup. Withdrawal uses its own
+        // short filesystem operation and cannot release the active browser.
+        await updateVisualAccountQueue(this.store.directory, this.#accountTicket, { cancel: true });
+        this.#queuedOpen = undefined;
+      }
     }
   }
   abort() {

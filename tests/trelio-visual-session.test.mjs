@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import { runVisualSession, runStandaloneVisualBrowser, resumeVisualBrowserSession, withVisualOwnerFileLock, readVisualOwner,
   publishVisualWorkerOwner, retireVisualWorkerOwner, visualSessionBinding, createVisualIdleSupervisor, createVisualStartupRead,
-  VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, acquireVisualAccountSession,
+  VISUAL_IDLE_TIMEOUT_MS, closeVisualExecutionSessions, acquireVisualAccountSession, updateVisualAccountQueue,
   normalizeVisualAuthentication, visualAuthenticationFingerprint,
   createVisualControlServer, } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { BROWSER_PROFILE_LIMIT_ERROR, browserExecutionDirectory } from '../host-runtime/scripts/trelio-browser-session.mjs';
@@ -312,7 +313,77 @@ test('one application seat spans commands and only its owner releases it', async
   await next();
 });
 
-test('a failed restore or cancellation during startup releases only the original application seat', async t => {
+test('FIFO admission preserves place across polls, withdrawal, lease expiry and release', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-order-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const ticket = () => ({ id: randomUUID(), deadlineAt: Date.now() + 60_000 });
+  const [a, b, c, d, e] = Array.from({ length: 5 }, ticket);
+  const enter = (item, options) => updateVisualAccountQueue(directory, item, options);
+  const active = await enter(a);
+  assert.equal(typeof active.release, 'function');
+  for (const [index, item] of [b, c, d, e].entries())
+    assert.equal((await enter(item)).position, index + 1);
+  await enter(c, { cancel: true });
+  await enter(c, { cancel: true });
+  assert.equal((await enter(d)).position, 2);
+  await active.release();
+  // Even when the slot is free, a faster poll from the tail cannot steal it.
+  assert.equal((await enter(e)).position, 3);
+  for (const item of [b, d, e]) {
+    const admitted = await enter(item);
+    assert.equal(typeof admitted.release, 'function');
+    await admitted.release();
+  }
+  const file = path.join(directory, 'browser-queue', 'waiting.json');
+  assert.deepEqual((await readPrivateJsonFile(file)).waiting, []);
+  // A killed worker cannot withdraw. Use a real exited child rather than
+  // assuming a high PID means "absent" on every supported desktop.
+  const departed = Number(execFileSync(process.execPath, ['-p', 'process.pid']));
+  await writePrivateJsonFile(file, { waiting: [
+    { ...ticket(), deadlineAt: Date.now() - 1, pid: process.pid },
+    { ...ticket(), pid: departed },
+  ] });
+  const fresh = await enter(ticket());
+  await fresh.release();
+  // Queue metadata cannot carry a profile or page. The MCP projection
+  // discloses only this worker's own session and its place among waiters.
+  const receipt = visualStatus('preparing', 'session_queued', { queuePosition: 2, sessionId: b.id });
+  assert.equal(JSON.parse(visualMcpResult(receipt).content[0].text).queuePosition, 2);
+  for (const change of [{ queuePosition: 0 }, { queuePosition: 1.1 }, { reason: 'none' },
+    { state: 'ready' }, { hasStoredSession: true }]) assert.throws(() => visualMcpResult({ ...receipt, ...change }));
+});
+
+test('closing a middle waiter does not open the site, drop the owner or strand the next chat', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-withdraw-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const origins = ['https://example.test'];
+  const release = await acquireVisualAccountSession(directory);
+  const reads = [];
+  const clients = [0, 1, 2].map(index => new ExtensionVisualBrowser({
+    store: { directory, close() {}, async read() {
+      reads.push(index);
+      throw Object.assign(new Error('synthetic'), { code: 'VISUAL_STORAGE_UNAVAILABLE' });
+    } },
+    origins, policy: createVisualOriginPolicy({ origins }), singleAccountSession: 'queue',
+    presentation: 'hidden', lease: { deadlineAt: Date.now() + 60_000 },
+  }));
+  t.after(async () => { await release(); await Promise.all(clients.map(client => client.close())); });
+  const enter = client => client.call('navigate', { url: origins[0] + '/' });
+  for (const [index, client] of clients.entries()) assert.equal((await enter(client)).queuePosition, index + 1);
+  const [first, middle, last] = clients;
+  await middle.close();
+  assert.equal((await enter(last)).queuePosition, 2);
+  assert.equal((await enter(first)).queuePosition, 1);
+  assert.deepEqual(reads, []);
+  await release();
+  // A failed profile restore after admission frees the reservation without
+  // the previous chat having to explicitly close a failed browser.
+  assert.equal((await enter(first)).state, 'error');
+  assert.equal((await enter(last)).state, 'error');
+  assert.deepEqual(reads, [0, 2]);
+});
+
+for (const singleAccountSession of [true, 'queue']) test('a failed restore or cancellation during startup releases only the original application seat: ' + singleAccountSession, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-stop-')));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const origins = ['https://example.test'];
@@ -324,7 +395,7 @@ test('a failed restore or cancellation during startup releases only the original
       throw Object.assign(new Error('synthetic'), { code: 'VISUAL_STORAGE_UNAVAILABLE' });
     } };
     const browser = new ExtensionVisualBrowser({ store, origins, policy: createVisualOriginPolicy({ origins }),
-      singleAccountSession: true, presentation: 'hidden', lease: { deadlineAt: Date.now() + 60_000 } });
+      singleAccountSession, presentation: 'hidden', lease: { deadlineAt: Date.now() + 60_000 } });
     const launching = browser.call('navigate', { url: origins[0] + '/' });
     await reading.promise;
     const closing = cancel ? browser.close() : undefined;
@@ -1435,7 +1506,7 @@ test('detached worker keeps its original lease and encrypted storage across shor
 });
 
 
-test('five native owners share one application seat without sharing control or reopening the entry page', {
+for (const mode of [true, 'queue']) test('five native owners share one application seat without sharing control: ' + mode, {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-single-')));
@@ -1455,7 +1526,7 @@ test('five native owners share one application seat without sharing control or r
     TRELIO_BROWSER_SESSION_STARTED_AT: String(started), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(started + 150000) };
   const owners = Array.from({ length: 5 }, () => ({ ...account, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() }));
   const call = (env, operation, args = {}) => runVisualSession({ origins: [origin], operation, args, env,
-    singleAccountSession: true, presentation: 'hidden', fixture: { directory, headless: true } });
+    singleAccountSession: mode, presentation: 'hidden', fixture: { directory, headless: true } });
   const { AsyncEntry } = await loadVisualDependencies();
   const store = new ProtectedVisualStore({ directory, scope: visualSessionBinding(account).scope, AsyncEntry });
   async function close(env) {
@@ -1472,11 +1543,40 @@ test('five native owners share one application seat without sharing control or r
   try {
     const outcomes = await Promise.all(owners.map(async env => {
       let result = await call(env, 'navigate', { url });
-      while (result.state === 'preparing' && !t.signal.aborted) result = await call(env, 'wait');
+      while (result.state === 'preparing' && result.reason !== 'session_queued' && !t.signal.aborted) result = await call(env, 'wait');
       return result;
     }));
     const winner = owners[outcomes.findIndex(value => value.state === 'ready')];
     assert.ok(winner, JSON.stringify(outcomes.map(({ state, reason, diagnostic }) => ({ state, reason, diagnostic }))));
+    if (mode === 'queue') {
+      const line = outcomes.map((value, index) => ({ value, env: owners[index] }))
+        .filter(item => item.value.reason === 'session_queued')
+        .sort((a, b) => a.value.queuePosition - b.value.queuePosition);
+      assert.deepEqual(line.map(item => item.value.queuePosition), [1, 2, 3, 4]);
+      assert.equal(visits, 1);
+      const last = line.at(-1).env;
+      assert.equal((await call(last, 'navigate', { url })).queuePosition, 4);
+      assert.equal((await call(last, 'setup', { url })).reason, 'observation_mode_mismatch');
+      assert.equal((await call(winner, 'navigate', { url })).state, 'ready');
+      await close(winner);
+      // No passive status or faster duplicate request from the tail may
+      // open the page. A live wait promotes exactly one worker per save.
+      assert.equal((await call(line[0].env, 'status')).reason, 'session_queued');
+      const incompatible = await runVisualSession({ origins: [origin], operation: 'wait', args: {}, env: line[0].env,
+        singleAccountSession: true, presentation: 'hidden', fixture: { directory, headless: true } });
+      assert.equal(incompatible.reason, 'observation_mode_mismatch');
+      assert.equal((await call(last, 'navigate', { url })).queuePosition, 4);
+      assert.equal(visits, 1);
+      for (const [index, { env, value }] of line.entries()) {
+        let next = await call(env, 'wait');
+        while (next.state === 'preparing' && !t.signal.aborted) next = await call(env, 'wait');
+        assert.equal(next.state, 'ready', next.reason);
+        assert.equal(next.sessionId, value.sessionId);
+        assert.equal(visits, index + 2);
+        await close(env);
+      }
+      return;
+    }
     assert.equal(outcomes.filter(value => value.reason === 'session_busy').length, 4);
     const waiting = owners.filter(env => env !== winner);
     await close(waiting[0]);

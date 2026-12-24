@@ -30,6 +30,7 @@ const busy = () => visualStatus('error', 'session_busy');
 // A signed provider can open a single interactive application per saved
 // account. A chat may resume its own page, never the other owner's browser.
 export const VISUAL_SINGLE_ACCOUNT_SESSION_API = 'trelio.visual-single-account-session/v1';
+export const VISUAL_ACCOUNT_QUEUE_API = 'trelio.visual-account-queue/v1';
 
 /** Hold a separate process-owned lock for the browser lifetime. Locking
  * state-control here would deadlock restore/save, and locking only the
@@ -37,7 +38,7 @@ export const VISUAL_SINGLE_ACCOUNT_SESSION_API = 'trelio.visual-single-account-s
  * No owner descriptor, profile or cookie is read from the competing chat.
  * The existing PID/nonce lock handles a dead worker. A live one is never
  * evicted on a timer. The caller releases after the original stop/save. */
-export async function acquireVisualAccountSession(accountDirectory, signal) {
+export async function acquireVisualAccountSession(accountDirectory, signal, waitMs = 1000) {
   const root = path.join(accountDirectory, 'browser-occupancy');
   await prepareVisualLockRoot(root);
   const entered = Promise.withResolvers();
@@ -45,7 +46,7 @@ export async function acquireVisualAccountSession(accountDirectory, signal) {
   const held = withMirrorRetentionLock(root, () => {
     entered.resolve(true);
     return stopped.promise;
-  }, { waitMs: 1000, signal });
+  }, { waitMs, signal });
   // A busy contender never enters the callback. A failed initialization
   // rejects the caller, while release errors remain visible to close().
   if (!await Promise.race([entered.promise, held.then(() => false)])) return null;
@@ -53,6 +54,65 @@ export async function acquireVisualAccountSession(accountDirectory, signal) {
 }
 
 export const VISUAL_IDLE_TIMEOUT_MS = 10 * 60_000;
+
+/** The queue orders admission only. A worker keeps its entry command in RAM,
+ * never another chat's form, account secret or control address. The same
+ * occupancy lock as the original immediate mode still protects the browser,
+ * including when a previous version is running during an upgrade.
+ *
+ * Enqueue, cancel and promote share one short critical section. An arriving
+ * client cannot overtake the first waiter between release and its next wait.
+ * The worker calls this only from its serialized command or shutdown path. */
+export async function updateVisualAccountQueue(directory, ticket, { cancel = false, signal } = {}) {
+  const root = path.join(directory, 'browser-queue');
+  const file = path.join(root, 'waiting.json');
+  await prepareVisualLockRoot(root);
+  let release;
+  try {
+    const result = await withMirrorRetentionLock(root, async () => {
+      const { waiting = [] } = await readPrivateJsonFile(file);
+      const now = Date.now();
+      const live = waiting.filter(item => {
+        // The absolute lease never extends. Only a definitely dead process
+        // can be removed early. A suspended live browser owns an independent
+        // lock which is never evicted by this queue.
+        if (item.deadlineAt <= now || (cancel && item.id === ticket.id)) return false;
+        if (item.pid !== process.pid) {
+          try { process.kill(item.pid, 0); } catch (error) {
+            if (error.code === 'ESRCH') return false;
+            throw error;
+          }
+        }
+        return true;
+      });
+      let changed = live.length !== waiting.length;
+      let position = live.findIndex(item => item.id === ticket.id) + 1;
+      if (!cancel) {
+        signal?.throwIfAborted();
+        if (now >= ticket.deadlineAt) throw Object.assign(Error('lease_expired'), { code: 'lease_expired' });
+        if (!position) {
+          position = live.push({ id: ticket.id, pid: process.pid, deadlineAt: ticket.deadlineAt });
+          changed = true;
+        }
+        if (position === 1) {
+          // One nonblocking attempt under the queue lock. Any longer wait
+          // runs outside both locks, so a close can withdraw another ticket.
+          release = await acquireVisualAccountSession(directory, signal, 0);
+          if (release) { live.shift(); changed = true; }
+        }
+      }
+      if (changed) await writePrivateJsonFile(file, { waiting: live });
+      return { position, release };
+    }, { signal });
+    if (result.skipped) throw new Error('VISUAL_QUEUE_BUSY');
+    return result;
+  } catch (error) {
+    // Admission may have succeeded before persisting the shorter queue
+    // failed. No browser exists yet and nobody else can release this claim.
+    await release?.();
+    throw error;
+  }
+}
 
 /** A host-owned idle clock, independent of the signed absolute browser lease.
  * Status/wait and extension heartbeats cannot keep an abandoned window alive.
@@ -778,7 +838,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     : visualSessionBinding(env);
   // The opt-in changes repeated navigate into an observation of the live
   // application. Only an account-bound image provider can request it.
-  if (typeof singleAccountSession !== 'boolean' || singleAccountSession && (!binding.accountId || observationMode !== 'image'))
+  if (![false, true, 'queue'].includes(singleAccountSession) || singleAccountSession && (!binding.accountId || observationMode !== 'image'))
     return visualStatus('error', 'invalid_input');
   const profileAuthentication = requestedProfileAuthentication ?? false;
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
@@ -866,8 +926,13 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       const navigationChanged = requestedExternalNavigation !== undefined
         && (owner.externalNavigation === true) !== externalNavigation;
       const profileAuthenticationChanged = (owner.profileAuthentication === true) !== profileAuthentication;
-      if (((owner.singleAccountSession === true) !== singleAccountSession || navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !['status', 'wait', 'close', 'ready', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
-      if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !['status', 'wait', 'close', 'disconnect'].includes(operation)) return visualStatus('error', 'observation_mode_mismatch');
+      // A queue-aware wait can start the recorded navigation. Unlike a
+      // passive wait on an older worker it requires the original policy and
+      // authentication recipe. Status and cleanup always remain available.
+      const passive = ['status', 'close', 'disconnect'].includes(operation)
+        || (operation === 'wait' && owner.singleAccountSession !== 'queue');
+      if (((owner.singleAccountSession ?? false) !== singleAccountSession || navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !passive && operation !== 'ready') return visualStatus('error', 'observation_mode_mismatch');
+      if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !passive) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
       if (owner.deadlineAt <= Date.now()) return visualStatus('error', 'lease_expired');
       if (Number.isInteger(owner.port) && owner.port > 0 && owner.port < 65536) {
@@ -1075,9 +1140,9 @@ export function createVisualControlServer({ token, dispatch, mailDispatch, secre
         res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'cache-control': 'no-store' }); res.end(body); return;
       }
       if (!value || Object.keys(value).sort().join() !== 'args,operation' || typeof value.operation !== 'string') throw new Error('invalid_input');
-      // Only a file operation follows its exact authenticated caller's
-      // disconnect. A lost reply must never cancel or replay ordinary input.
-      const transfer = ['attachment-size', 'download-attachment', 'download-audio'].includes(value.operation) ? new AbortController() : null;
+      // A detached queue waiter may advance only while its caller is waiting.
+      // A lost reply still cannot cancel or replay ordinary browser input.
+      const transfer = ['wait', 'attachment-size', 'download-attachment', 'download-audio'].includes(value.operation) ? new AbortController() : null;
       const abort = () => { if (!res.writableFinished) transfer.abort(); };
       if (transfer) res.once('close', abort);
       let result;
