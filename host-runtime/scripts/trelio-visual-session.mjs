@@ -836,10 +836,12 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
   const binding = standaloneScope
     ? standaloneBinding(standaloneScope, standaloneOwnerScope)
     : visualSessionBinding(env);
-  // The opt-in changes repeated navigate into an observation of the live
-  // application. Only an account-bound image provider can request it.
+  // The signed single-application option pins the entry URL. Account
+  // ordering is independent: even an older skill with no option must wait
+  // before mounting the same reusable profile. A guest has no such account.
   if (![false, true, 'queue'].includes(singleAccountSession) || singleAccountSession && (!binding.accountId || observationMode !== 'image'))
     return visualStatus('error', 'invalid_input');
+  const queueAccount = Boolean(binding.accountId) && singleAccountSession !== true;
   const profileAuthentication = requestedProfileAuthentication ?? false;
   authentication = normalizeVisualAuthentication(authentication, { origins, fixtureOnly: policy.fixtureOnly });
   const authenticationFingerprint = visualAuthenticationPolicyFingerprint(authentication);
@@ -930,7 +932,7 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
       // passive wait on an older worker it requires the original policy and
       // authentication recipe. Status and cleanup always remain available.
       const passive = ['status', 'close', 'disconnect'].includes(operation)
-        || (operation === 'wait' && owner.singleAccountSession !== 'queue');
+        || (operation === 'wait' && !owner.queueAccount && owner.singleAccountSession !== 'queue');
       if (((owner.singleAccountSession ?? false) !== singleAccountSession || navigationChanged || profileAuthenticationChanged || (owner.observationMode || 'image') !== observationMode || (owner.presentation || 'windowed') !== presentation || (owner.semanticControls === true) !== semanticControls || JSON.stringify(owner.fieldCheckPolicy || null) !== JSON.stringify(fieldCheckPolicy) || JSON.stringify(owner.linkedItemPolicy || null) !== JSON.stringify(linkedItemPolicy) || JSON.stringify(owner.referenceRoutes || []) !== JSON.stringify(referenceRoutes) || JSON.stringify(owner.manualCompletion || null) !== JSON.stringify(manualCompletion) || (owner.attachmentDownloads === true) !== attachmentDownloads || JSON.stringify(owner.attachmentRedirectDomains || []) !== JSON.stringify(attachmentRedirectDomains) || JSON.stringify(owner.attachmentFilePolicy ?? null) !== JSON.stringify(attachmentFilePolicy) || (owner.audioDownloads === true) !== audioDownloads || (owner.tablePaste === true) !== tablePaste || (owner.captureCopyLink === true) !== captureCopyLink || (owner.fileUploads === true) !== fileUploads || JSON.stringify(owner.fileUploadPickerPaths || []) !== JSON.stringify(fileUploadPickerPaths)) && !passive && operation !== 'ready') return visualStatus('error', 'observation_mode_mismatch');
       if ((owner.authenticationFingerprint || null) !== authenticationFingerprint && !passive) return visualStatus('error', 'observation_mode_mismatch');
       // Do not slide the original deadline when another CLI invocation arrives.
@@ -1030,6 +1032,9 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
         ...(binding.executionOwner ? { executionOwner: binding.executionOwner } : {}),
         pid: process.pid, token: crypto.randomBytes(32).toString('hex'),
         origins, domains, externalNavigation, profileAuthentication, directory: configDirectory, operation, args, observationMode, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, authentication, authenticationFingerprint, manualCompletion,
+        // Persist the host decision on the worker. A call after an upgrade
+        // must not reinterpret a live legacy wait as a launch permission.
+        ...(queueAccount && { queueAccount: true }),
         ...(singleAccountSession ? { singleAccountSession } : {}),
         ...(sharedMacVaultRead ? { sharedMacVaultRead: true } : {}),
         ...(standaloneScope ? { standaloneBrowser: true, standaloneMode } : {

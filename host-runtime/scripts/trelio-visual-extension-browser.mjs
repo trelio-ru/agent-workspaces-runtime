@@ -619,7 +619,7 @@ export class ExtensionVisualBrowser {
   get #accountTicket() { return { id: this.sessionId, deadlineAt: this.lease.deadlineAt }; }
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, singleAccountSession = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, singleAccountSession = false, queueAccount = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || typeof externalNavigation !== 'boolean' || typeof profileAuthentication !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean') throw fault('invalid_input');
     try {
@@ -645,6 +645,10 @@ export class ExtensionVisualBrowser {
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins, policy);
     Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, singleAccountSession, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
+    // Only the explicit single-application protocol changes navigation.
+    // Generic account holders can still move between documents in one
+    // session. The queue protects the shared snapshot, not the current URL.
+    this.queueAccount = queueAccount || singleAccountSession === 'queue';
     // Only the standalone host can opt into structural reads. Neither a
     // provider's text mode nor a previous-generation owner implies DOM access.
     this.domAccess = standaloneBrowser && standaloneMode === 'normal' && observationMode === 'text';
@@ -1569,6 +1573,9 @@ export class ExtensionVisualBrowser {
       // it. Once admitted, the second poll must never relaunch a setup or
       // repeat a navigation after a native quit or failed startup.
       if (expectedOpen && this.#queuedOpen !== expectedOpen) return this.#status();
+      // A caller may poll through its ordinary read or authentication path.
+      // No page exists yet. Keep the queue receipt and never defer that input.
+      if (this.#queuedOpen && !['navigate', 'setup'].includes(operation)) return this.#status();
       if (operation === 'resume-browser') {
         // A live owner can be replaced while its account stays bound. Match
         // the failed browser's session before sending anything to Chromium.
@@ -1739,8 +1746,12 @@ export class ExtensionVisualBrowser {
       // account metadata must not consume a seat. The command queue orders
       // concurrent opens in this worker, and the process lock orders chats.
       // Keep it through headless -> manual and back, including profile save.
-      if (this.singleAccountSession && (operation === 'navigate' || operation === 'setup')) {
-        if (!this.#releaseAccountSession && this.singleAccountSession === 'queue') {
+      if ((this.queueAccount || this.singleAccountSession) && (operation === 'navigate' || operation === 'setup')) {
+        // Status is served independently of the command tail. Once admission
+        // starts, a concurrent setup poll must see preparation even before
+        // the first lock acquisition resolves. No profile has been read yet.
+        if (!this.#releaseAccountSession) this.#state = 'preparing';
+        if (!this.#releaseAccountSession && this.queueAccount) {
           if (this.#queuedOpen && (this.#queuedOpen.operation !== operation || this.#queuedOpen.args.url !== args.url))
             return visualStatus('error', 'observation_mode_mismatch');
           const waiting = signal ? AbortSignal.any([signal, this.#launchAbort.signal]) : this.#launchAbort.signal;
@@ -1769,7 +1780,7 @@ export class ExtensionVisualBrowser {
         }
         // Reloading the entry point could open another server session or
         // discard edits. A different target needs its own explicit workflow.
-        if (this.#child && operation === 'navigate' && this.#entryUrl !== args.url)
+        if (this.singleAccountSession && this.#child && operation === 'navigate' && this.#entryUrl !== args.url)
           return visualStatus('error', 'observation_mode_mismatch');
       }
       // A fixture may render even the manual window headlessly. Preserve

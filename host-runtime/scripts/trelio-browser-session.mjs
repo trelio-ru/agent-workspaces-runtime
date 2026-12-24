@@ -335,6 +335,43 @@ export async function saveBrowserAccountSnapshot({ accountDirectory, revision, b
   });
 }
 
+/** A foreground browser owns one uninterrupted turn, from BEFORE it reads
+ * the saved profile through the final stopped snapshot. The detached visual
+ * worker advances the very same queue on explicit wait instead. The short
+ * account metadata lock remains available to each owner for reads and CAS.
+ * No request payload or browser action is queued or retried here. */
+export async function acquireBrowserProfileTurn(directory, { deadlineAt, signal, onQueued }) {
+  // Detached callers supply their own lease. A missing deadline would leave
+  // a live process blocking every subsequent caller without an expiry.
+  if (!Number.isSafeInteger(deadlineAt)) fail('BROWSER_SESSION_STATE_INVALID', 'A browser deadline is required.');
+  const { updateVisualAccountQueue } = await import('./trelio-visual-session.mjs');
+  const { setTimeout: delay } = await import('node:timers/promises');
+  const ticket = { id: randomUUID(), deadlineAt };
+  let release, notified = false;
+  try {
+    for (;;) {
+      const turn = await updateVisualAccountQueue(directory, ticket, { signal });
+      release = turn.release;
+      signal?.throwIfAborted();
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) fail('BROWSER_SESSION_LEASE_EXPIRED', 'Browser-session lease has expired.');
+      if (release) return release;
+      if (!notified) {
+        notified = true;
+        await onQueued?.(turn.position);
+      }
+      // Waiting spends the original lease. The next check is outside both
+      // mutexes, so the owner can save and any other waiter can withdraw.
+      await delay(Math.min(remaining, 250), undefined, { signal });
+    }
+  } catch (error) {
+    if (release) await release();
+    else await updateVisualAccountQueue(directory, ticket, { cancel: true });
+    if (error.code === 'lease_expired') fail('BROWSER_SESSION_LEASE_EXPIRED', 'Browser-session lease has expired.');
+    throw error;
+  }
+}
+
 /** Persistent messenger profiles contain native IndexedDB CryptoKeys, so a
  * storageState/cookie export is not an equivalent fork. Reuse the bounded
  * native auth-store archive used by visual sessions, excluding history,
@@ -347,18 +384,20 @@ export async function saveBrowserAccountSnapshot({ accountDirectory, revision, b
  * this API must never be used as a protected-snapshot plaintext fallback. */
 export async function prepareParallelBrowserProfile({ profileDirectory, lockPath, environment = process.env }) {
   const owner = browserExecutionOwner(environment);
-  if (!owner) return { profileDirectory, lockPath, publish: async () => {} };
-  readBrowserSessionBinding({ environment, expectedSessionClass: 'messenger-profile' });
+  if (owner) readBrowserSessionBinding({ environment, expectedSessionClass: 'messenger-profile' });
   if (![profileDirectory, lockPath].every(value => typeof value === 'string' && path.isAbsolute(value))) {
     fail('BROWSER_SESSION_STATE_INVALID', 'The persistent profile is invalid.');
   }
+  // Both identified and legacy invocations address this same account.
+  // Compute the queue key from the canonical profile, never a chat fork.
+  const root = path.join(path.dirname(profileDirectory), 'parallel-profiles', createHash('sha256').update(profileDirectory).digest('hex'));
+  if (!owner) return { accountDirectory: root, profileDirectory, lockPath, publish: async () => {} };
   const { prepareVisualPrivateDirectory, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } = await import('./trelio-visual-bootstrap.mjs');
   const { privateJsonFileByteLength, readPrivateJsonFile, writePrivateJsonFile } = await import('./trelio-workspace.mjs');
   const { MAX_ENCODED_BROWSER_PROFILE_BYTES, snapshotVisualProfile, restoreVisualProfile, profileJsonError } = await import('./trelio-visual-profile.mjs');
   const emptyRecord = { schemaVersion: 1, snapshot: { schemaVersion: 2, profile: '' } };
   // The private journal adds only its fixed JSON framing to the shared archive.
   const recordBounds = { maximumBytes: MAX_ENCODED_BROWSER_PROFILE_BYTES + privateJsonFileByteLength(emptyRecord) };
-  const root = path.join(path.dirname(profileDirectory), 'parallel-profiles', createHash('sha256').update(profileDirectory).digest('hex'));
   await prepareVisualPrivateDirectory(root);
   const own = path.join(root, 'sessions', owner);
   let profile = path.join(own, 'profile');
@@ -419,13 +458,14 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   // before acquiring that lock could stage stale state while another operation
   // was still closing, even though its login had been saved by launch time.
   return {
+    accountDirectory: root,
     profileDirectory: profile,
     lockPath: path.join(own, 'browser.lock'),
     initialize,
     publish: async () => {
       // Caller must have joined BrowserContext.close/native process shutdown.
       // Capture stays outside the account metadata mutex; only this chat can
-      // hold its own profile lock, and other chats continue their browser work.
+      // hold its own profile lock. The account turn still covers this save.
       const candidate = { schemaVersion: 1, snapshot: await snapshotVisualProfile(profile) };
       await withBrowserAccountState(root, async () => {
         const expected = await readPrivateJsonFile(base, { maximumBytes: 1024 });
@@ -1262,7 +1302,11 @@ export const withPersistentBrowserSession = async ({
   const execution = await prepareParallelBrowserProfile({ profileDirectory, lockPath });
   profileDirectory = execution.profileDirectory;
   lockPath = execution.lockPath;
-  return withExclusiveProfileLock(lockPath, label, async () => {
+  // Keep the reservation until the per-chat lock itself has drained. A
+  // second invocation must not fork a profile while its predecessor is
+  // flushing a new login, an automatic refresh, or an explicit logout.
+  const release = await acquireBrowserProfileTurn(execution.accountDirectory, binding);
+  const run = () => withExclusiveProfileLock(lockPath, label, async () => {
     // Load the shared head only after any previous owner has finished closing
     // its stopped profile. The lock also protects a recovered local directory.
     await execution.initialize?.();
@@ -1371,6 +1415,8 @@ export const withPersistentBrowserSession = async ({
       if (browserPid !== undefined) await execution.publish();
     }
   });
+  try { return await run(); }
+  finally { await release(); }
 };
 
 // Protected mail authentication shares the generic browser session owner.

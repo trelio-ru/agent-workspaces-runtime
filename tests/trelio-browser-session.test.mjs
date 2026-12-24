@@ -32,7 +32,7 @@ import {
   withPersistentBrowserSession,
   browserExecutionOwner, browserExecutionDirectory, browserSnapshotRevision,
   withBrowserAccountState, saveBrowserAccountSnapshot,
-  prepareParallelBrowserProfile,
+  prepareParallelBrowserProfile, acquireBrowserProfileTurn,
   withSharedAccountService, skillResourcePolicy,
 } from "../host-runtime/scripts/trelio-browser-session.mjs";
 import { restoreVisualProfile } from "../host-runtime/scripts/trelio-visual-profile.mjs";
@@ -316,10 +316,33 @@ test("inactive persistent launch suppresses the initial foreground page without 
   }
 });
 
+test("profile turn orders foreground clients and withdraws a cancelled or expired wait", async t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-profile-turn-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const deadlineAt = Date.now() + 15000;
+  const acquire = options => acquireBrowserProfileTurn(root, { deadlineAt, ...options });
+  const first = await acquire();
+  t.after(first);
+  const controller = new AbortController();
+  const queued = Promise.withResolvers();
+  const next = acquire({ signal: controller.signal, onQueued: queued.resolve });
+  assert.equal(await queued.promise, 1);
+  controller.abort();
+  await assert.rejects(next, { name: 'AbortError' });
+  await assert.rejects(acquire({ deadlineAt: Date.now() + 150 }), { code: 'BROWSER_SESSION_LEASE_EXPIRED' });
+  const last = Promise.withResolvers();
+  const pending = acquire({ onQueued: last.resolve });
+  assert.equal(await last.promise, 1);
+  const independent = await acquireBrowserProfileTurn(path.join(root, 'other'), { deadlineAt });
+  await independent();
+  await first();
+  await (await pending)();
+});
+
 test("native browser login survives window close and Quit, and existing chats reuse it", {
   skip: process.env.TRELIO_BROWSER_AUTH_SMOKE !== "1" && process.env.TRELIO_VISUAL_NATIVE_TEST !== "1",
   timeout: 90_000,
-}, async () => {
+}, async t => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-persistent-auth-")));
   const fixture = {
     profileDirectory: path.join(root, "profile"), downloadsDirectory: path.join(root, "downloads"),
@@ -366,7 +389,22 @@ test("native browser login survives window close and Quit, and existing chats re
       await page.close();
     });
     assert.equal(await run(owners[0], false, read), true);
-    await run(owners[0], false, page => read(page, "/logout"));
+    // The second chat starts while the first still holds the pre-logout
+    // profile. Wait for its actual ticket, then log out. It must restore
+    // only after the stopped browser has published the new account head.
+    let waiting;
+    await run(owners[0], false, async page => {
+      const { accountDirectory } = await prepareParallelBrowserProfile(fixture);
+      const file = path.join(accountDirectory, "browser-queue", "waiting.json");
+      waiting = run(owners[1], false, read);
+      const early = waiting.then(() => assert.fail('opened before logout'));
+      while (!JSON.parse(fs.readFileSync(file, 'utf8')).waiting.length) {
+        t.signal.throwIfAborted();
+        await Promise.race([early, new Promise(resolve => setTimeout(resolve, 50))]);
+      }
+      await read(page, "/logout");
+    });
+    assert.equal(await waiting, false);
     assert.equal(await run(owners[0], false, read), false);
 
     // A native Quit disconnects DevTools before the next browser starts.

@@ -348,7 +348,9 @@ test('FIFO admission preserves place across polls, withdrawal, lease expiry and 
   // Queue metadata cannot carry a profile or page. The MCP projection
   // discloses only this worker's own session and its place among waiters.
   const receipt = visualStatus('preparing', 'session_queued', { queuePosition: 2, sessionId: b.id });
-  assert.equal(JSON.parse(visualMcpResult(receipt).content[0].text).queuePosition, 2);
+  const metadata = JSON.parse(visualMcpResult(receipt).content[0].text);
+  assert.equal(metadata.queuePosition, 2);
+  assert.match(metadata.instruction, /wait.*close/);
   for (const change of [{ queuePosition: 0 }, { queuePosition: 1.1 }, { reason: 'none' },
     { state: 'ready' }, { hasStoredSession: true }]) assert.throws(() => visualMcpResult({ ...receipt, ...change }));
 });
@@ -1583,8 +1585,7 @@ for (const mode of [true, 'queue']) test('five native owners share one applicati
     const resumed = await call(winner, 'navigate', { url });
     assert.equal(resumed.state, 'ready', resumed.reason);
     assert.equal(resumed.sessionId, outcomes[owners.indexOf(winner)].sessionId);
-    // The owner cannot downgrade a live browser to a parallel profile by
-    // omitting the signed option. Other skills keep their existing default.
+    // Omitting the signed option cannot unpin a running application.
     const changed = await runVisualSession({ origins: [origin], operation: 'navigate', args: { url }, env: winner,
       presentation: 'hidden', fixture: { directory, headless: true } });
     assert.equal(changed.reason, 'observation_mode_mismatch');
@@ -1606,9 +1607,98 @@ for (const mode of [true, 'queue']) test('five native owners share one applicati
   }
 });
 
+// These are ordinary signed skill options, with no request for a
+// single-page application. The site changes the login on a work page,
+// not in setup. A pre-mounted copy cannot observe the change. Verify the
+// server's observations rather than assuming a successful close means login.
+for (const observationMode of ['text', 'image']) test('ordinary account queue restores refresh, manual login and logout across chats: ' + observationMode, {
+  skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-account-turn-')));
+  const visits = [];
+  const server = http.createServer((request, response) => {
+    const route = request.url;
+    if (['/login', '/refresh', '/document', '/logout', '/check'].includes(route)) {
+      const current = request.headers.cookie || '';
+      visits.push([route, current.includes('fixture=refreshed') ? 'refreshed' : current.includes('fixture=initial') ? 'initial' : 'empty']);
+      if (route === '/login') response.setHeader('Set-Cookie', 'fixture=initial; HttpOnly; Path=/');
+      if (route === '/refresh') response.setHeader('Set-Cookie', 'fixture=refreshed; HttpOnly; Path=/');
+      if (route === '/logout') response.setHeader('Set-Cookie', 'fixture=; Max-Age=0; Path=/');
+    }
+    response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+    response.end('<!doctype html><body style="background:#45cc77">Synthetic document</body>');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  await listener.listen();
+  const origin = 'http://127.0.0.1:' + server.address().port, start = Date.now();
+  const base = { TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'ordinary-browser',
+    TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }), TRELIO_SKILL_COMPANY_ID: randomUUID(),
+    TRELIO_SKILL_MEMBER_ID: randomUUID(), TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({
+      apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 150000 }),
+    TRELIO_BROWSER_SESSION_STARTED_AT: String(start), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(start + 150000) };
+  const chats = Array.from({ length: 3 }, () => ({ ...base, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() }));
+  const call = (index, operation, route, mode = observationMode) => runVisualSession({
+    origins: [origin], observationMode: mode, operation, args: route ? { url: origin + route } : {},
+    env: chats[index], presentation: 'hidden', fixture: { directory, headless: true },
+  });
+  const settle = async (index, operation, route) => {
+    let result = await call(index, operation, route);
+    while (result.state === 'preparing' && result.reason !== 'session_queued' && !t.signal.aborted) {
+      // Manual setup may stay open indefinitely. Poll its receipt without
+      // consuming the long wait intended for a pending page launch.
+      if (operation === 'setup') await new Promise(resolve => setTimeout(resolve, 100));
+      result = await call(index, operation === 'setup' ? 'status' : 'wait');
+    }
+    return result;
+  };
+  const { AsyncEntry } = await loadVisualDependencies();
+  const store = new ProtectedVisualStore({ directory, scope: visualSessionBinding(base).scope, AsyncEntry });
+  try {
+    assert.equal((await settle(0, 'setup', '/login')).state, 'manual_input_required');
+    const pending = await settle(1, 'navigate', '/refresh');
+    assert.equal(pending.reason, 'session_queued');
+    assert.equal(pending.queuePosition, 1);
+    assert.equal((await call(1, 'ready')).reason, 'session_queued');
+    // Closing a waiter first must neither publish a profile nor cancel
+    // someone else's pending navigation. The live owner can still sign in.
+    assert.equal((await settle(2, 'navigate', '/document')).queuePosition, 2);
+    assert.equal((await call(2, 'close')).state, 'closed');
+    assert.equal((await call(0, 'ready')).state, 'saved_unverified');
+    assert.equal((await call(1, 'status')).reason, 'session_queued');
+    assert.equal((await call(1, 'wait', undefined, observationMode === 'text' ? 'image' : 'text')).reason, 'observation_mode_mismatch');
+    assert.deepEqual(visits, [['/login', 'empty']]);
+    const opened = await settle(1, 'wait');
+    assert.equal(opened.state, 'ready', opened.reason);
+    assert.equal(opened.sessionId, pending.sessionId);
+    // Changing documents in an active account must navigate. The separate
+    // single-application contract would have refused or reused the first URL.
+    assert.equal((await call(1, 'navigate', '/document')).state, 'ready');
+    assert.equal((await call(0, 'navigate', '/logout')).reason, 'session_queued');
+    assert.equal((await call(1, 'close')).state, 'closed');
+    assert.equal((await settle(0, 'wait')).state, 'ready');
+    assert.equal((await call(0, 'close')).state, 'closed');
+    assert.equal((await settle(2, 'navigate', '/check')).state, 'ready');
+    assert.deepEqual(visits, [['/login', 'empty'], ['/refresh', 'initial'], ['/document', 'refreshed'],
+      ['/logout', 'refreshed'], ['/check', 'empty']]);
+  } finally {
+    await listener.stop();
+    await Promise.all(chats.map(async (env, index) => {
+      await call(index, 'close');
+      const active = path.join(browserExecutionDirectory(store.directory, env), 'active');
+      for (let i = 0; i < 160; i++) {
+        if (!await fs.stat(active).catch(error => { if (error.code !== 'ENOENT') throw error; })) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.fail('worker still active');
+    }));
+    try { await store.remove(); } finally { store.close(); }
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 // Independent fresh accounts exercise concurrent cold init more than once;
 // these are separate synthetic lifecycles, never retries of a failed action.
-for (const repetition of [1, 2, 3]) test(`native browser workers of two chats keep separate contexts, frames and shutdown on one saved account (fresh ${repetition})`, {
+for (const repetition of [1, 2, 3]) test(`native browser workers of two chats keep separate contexts, frames and shutdown on different saved accounts (fresh ${repetition})`, {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-native-two-chats-')));
@@ -1620,21 +1710,21 @@ for (const repetition of [1, 2, 3]) test(`native browser workers of two chats ke
   await ownedServer.listen();
   const origin = `http://127.0.0.1:${server.address().port}`, started = Date.now();
   const base = { TRELIO_ORIGIN: 'https://example.test', TRELIO_SKILL_ID: 'synthetic-parallel-native',
-    TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }), TRELIO_SKILL_COMPANY_ID: randomUUID(),
+    TRELIO_SKILL_COMPANY_ID: randomUUID(),
     TRELIO_SKILL_MEMBER_ID: randomUUID(), TRELIO_BROWSER_SESSION_POLICY_JSON: JSON.stringify({
       apiVersion: 1, sessionClass: 'protected-snapshot', manualAssist: true, leaseMs: 150000 }),
     TRELIO_BROWSER_SESSION_STARTED_AT: String(started), TRELIO_BROWSER_SESSION_DEADLINE_AT: String(started + 150000) };
   // Exercise both attested session ownership and the MultiTool-only path
   // through real workers, with no additional browser startup per matrix.
-  const owners = [0, 1].map(() => repetition === 2
-    ? { ...base, TRELIO_SKILL_BROWSER_CHAT_OWNER: createHash('sha256').update(randomUUID()).digest('hex') }
-    : { ...base, TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() });
+  const owners = [0, 1].map(() => ({ ...base, TRELIO_SKILL_ACCOUNT_JSON: JSON.stringify({ id: randomUUID() }),
+    ...(repetition === 2 ? { TRELIO_SKILL_BROWSER_CHAT_OWNER: createHash('sha256').update(randomUUID()).digest('hex') }
+      : { TRELIO_SKILL_RUNTIME_SESSION_ID: randomUUID() }) }));
   const call = (index, operation, args = {}) => runVisualSession({ origins: [origin], operation, args,
     env: owners[index], fixture: { directory, headless: process.env.TRELIO_VISUAL_FIXTURE_HEADLESS === '1' } });
-  const binding = visualSessionBinding(owners[0]);
+  const bindings = owners.map(visualSessionBinding);
   const evidence = index => fs.readFile(path.join(directory,
     `fixture-diagnostic-${visualSessionBinding(owners[index]).executionOwner}.json`), 'utf8').catch(() => 'unavailable');
-  const active = index => path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', binding.scope), owners[index]), 'active');
+  const active = index => path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', bindings[index].scope), owners[index]), 'active');
   const closed = async index => {
     for (let attempt = 0; attempt < 160; attempt++) {
       const exists = await fs.lstat(active(index)).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
@@ -1716,8 +1806,10 @@ for (const repetition of [1, 2, 3]) test(`native browser workers of two chats ke
       }
       if (allClosed) {
         const { AsyncEntry } = await loadVisualDependencies();
-        const store = new ProtectedVisualStore({ directory, scope: binding.scope, AsyncEntry });
-        try { await store.remove(); } finally { store.close(); }
+        for (const binding of bindings) {
+          const store = new ProtectedVisualStore({ directory, scope: binding.scope, AsyncEntry });
+          try { await store.remove(); } finally { store.close(); }
+        }
         cleanupComplete = true;
       }
     } catch (error) { failure ||= error; }
