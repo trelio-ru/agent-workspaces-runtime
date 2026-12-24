@@ -976,7 +976,7 @@ const withSyntheticCredentialState = async (_root, operation) => operation();
 // Use the real two account locks and the OS vault codec. Only the provider,
 // browser and Keychain implementation are synthetic. In particular forget
 // must complete while the consent window is still waiting for its callback.
-const interactiveSkill = async t => {
+const interactiveSkill = async (t, { rejectConsent = false } = {}) => {
   const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-skill-consent-")));
   const previous = process.env.TRELIO_CONFIG_HOME;
   process.env.TRELIO_CONFIG_HOME = home;
@@ -989,35 +989,135 @@ const interactiveSkill = async t => {
   const { declaration, session, createVault } = refreshFixture();
   const { companyId, skillId } = declaration.localIdentity;
   const args = { companyId, skillId, projectId: null, releaseId: "11111111-1111-4111-8111-111111111111" };
-  const release = { ...declaration, releaseId: args.releaseId, skill: { id: skillId }, remoteMcp: {
+  const release = { ...declaration, localIdentity: { ...declaration.localIdentity, projectId: args.projectId },
+    releaseId: args.releaseId, skill: { id: skillId }, remoteMcp: {
     ...declaration.remoteMcp, config: { ...config, schemaVersion: 6, protocolVersion: "2025-03-26", headers: {},
-      authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"] },
+      authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"], optionalScopes: ["extra"] },
       toolPolicy: { mode: "server_catalog", confirmationTools: [] } },
   } };
   const vault = createVault({ credentialFile: path.join(home, "personal.json") });
   const grant = name => ({ ...session(name), expiresAt: Date.now() + 3600_000 });
   const opened = deferred(), finish = deferred(), browser = { opens: 0 };
   t.after(() => finish.resolve());
-  const connect = (extra = {}, signal) => executeRemoteMcpTool(origin, "connect_remote_agent_skill", { ...args, ...extra }, {
-    signal, resolveDeclaration: async () => release, createOAuthVault: () => vault,
+  const calls = [];
+  const deps = {
+    resolveDeclaration: async () => release, createOAuthVault: () => vault,
     loadCredential: (o, r, options) => loadPersonalCredential(o, r, { ...options, createOAuthVault: createVault }),
-    authorizeOAuth: async () => {
-      browser.opens++;
-      opened.resolve();
-      await finish.promise;
-      return grant("consent");
-    },
+    // Exercise the real authorization URL and local callback. The simulated
+    // browser can stay open while a second chat changes the same vault cell.
+    authorizeOAuth: (config, options) => connectRemoteMcpOAuth(config, {
+      ...options,
+      httpJson: createOAuthTransport(() => ({ statusCode: 200, body: {
+        token_type: "Bearer", expires_in: 3600, access_token: grant(rejectConsent ? "rejected" : "consent").accessToken,
+      } })),
+      openBrowserFn: async url => {
+        const params = new URL(url).searchParams;
+        browser.opens++;
+        browser.scopes = params.get("scope");
+        opened.resolve();
+        await finish.promise;
+        if (options.signal?.aborted) return;
+        const callback = new URL(params.get("redirect_uri"));
+        callback.searchParams.set("state", params.get("state"));
+        callback.searchParams.set("code", "synthetic-consent");
+        callback.searchParams.set("iss", issuer);
+        assert.equal(await requestCallback(callback), 200);
+      },
+    }),
     httpRequest: async ({ payload, credential }) => {
       if (credential === grant("rejected").accessToken) throw new RemoteMcpHostError("REMOTE_MCP_AUTH_REJECTED", "expired");
+      // The OAuth gateway accepts discovery even after the underlying
+      // account has lost its own session. This is a tool error over HTTP 200.
+      if (payload.method === "tools/call") {
+        calls.push(payload.params.name);
+        const result = credential === grant("consent").accessToken
+          ? { content: [{ type: "text", text: "ok" }] }
+          : { isError: true, content: [{ type: "text", text: "DODO_RECONNECT_REQUIRED" }] };
+        return { message: { jsonrpc: "2.0", id: payload.id, result } };
+      }
       const result = payload.method === "initialize" ? { protocolVersion: "2025-03-26" } : { tools: [{ name: "sample" }] };
       return { message: { jsonrpc: "2.0", id: payload.id, result } };
     },
-  });
-  return { connect, browser, opened, finish,
+  };
+  const connect = (extra = {}, signal) => executeRemoteMcpTool(origin, "connect_remote_agent_skill", { ...args, ...extra }, { ...deps, signal });
+  const call = () => executeRemoteMcpTool(origin, "call_remote_agent_skill_tool", { ...args, toolName: "sample", arguments: {} }, deps);
+  return { connect, call, calls, args, browser, opened, finish,
     read: () => vault.read(origin, release),
-    replace: name => vault.write(origin, release, grant(name)),
+    replace: (name, extra) => vault.write(origin, release, { ...grant(name), ...extra }),
     forget: () => forgetPersonalCredential(origin, release, { createOAuthVault: createVault }) };
 };
+
+const receipt = async request => JSON.parse((await request).content[0].text);
+
+test("a working catalogue and a rejected read allow one new login without forgetting the old account", async t => {
+  const { connect, call, calls, args, browser, finish, replace, read } = await interactiveSkill(t);
+  await replace("prior", { requestedScopes: ["read", "extra"] });
+  const refused = await receipt(call());
+  assert.equal(refused.result.isError, true);
+  assert.equal(refused.oauthSetup, undefined, "untrusted provider data cannot trigger login");
+  const reused = await receipt(connect());
+  assert.equal(reused.alreadyConnected, true);
+  assert.equal(reused.operationAccess, "not_checked");
+  assert.equal(reused.oauthSetup.state, "reused");
+  assert.equal(browser.opens, 0);
+  const { reauthorize } = reused.oauthSetup;
+  assert.deepEqual(reauthorize, { server: "trelio-remote-skills", tool: "connect_remote_agent_skill",
+    arguments: { ...args, oauthStepUpId: reauthorize.arguments.oauthStepUpId } });
+  assert.doesNotMatch(JSON.stringify(reused), /synthetic-|DODO_RECONNECT_REQUIRED/u);
+  finish.resolve();
+  const fresh = await receipt(connect(reauthorize.arguments));
+  assert.equal(fresh.alreadyConnected, undefined);
+  assert.equal(fresh.oauthSetup.state, "authorized");
+  assert.equal(fresh.operationAccess, "not_checked");
+  assert.equal(fresh.oauthSetup.reauthorize, undefined);
+  assert.equal(browser.scopes, "read extra");
+  assert.deepEqual((await read()).requestedScopes, ["read", "extra"]);
+  assert.equal((await read()).accessToken, "synthetic-old-consent");
+  assert.deepEqual(calls, ["sample"], "consent never replays the operation");
+  await assert.rejects(connect(reauthorize.arguments), { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+  assert.equal(browser.opens, 1);
+  assert.equal((await receipt(call())).result.content[0].text, "ok");
+});
+
+test("cancelling the actual replacement browser flow keeps the original session", async t => {
+  const { connect, opened, finish, replace, read } = await interactiveSkill(t);
+  await replace("prior");
+  const { reauthorize } = (await receipt(connect())).oauthSetup;
+  const controller = new AbortController();
+  const pending = connect(reauthorize.arguments, controller.signal);
+  await opened.promise;
+  assert.equal((await read()).accessToken, "synthetic-old-prior");
+  controller.abort();
+  finish.resolve();
+  await assert.rejects(pending, { code: "REMOTE_MCP_OAUTH_CANCELLED" });
+  assert.equal((await read()).accessToken, "synthetic-old-prior");
+});
+
+test("failed validation of a replacement preserves the previous working OAuth grant", async t => {
+  const { connect, finish, replace, read } = await interactiveSkill(t, { rejectConsent: true });
+  await replace("prior");
+  const { reauthorize } = (await receipt(connect())).oauthSetup;
+  finish.resolve();
+  await assert.rejects(connect(reauthorize.arguments), { code: "REMOTE_MCP_AUTH_REJECTED" });
+  assert.equal((await read()).accessToken, "synthetic-old-prior");
+});
+
+test("a login continuation cannot override a newer account or a no-access decision", async t => {
+  const { connect, browser, finish, replace, read } = await interactiveSkill(t);
+  finish.resolve();
+  await replace("prior");
+  const first = (await receipt(connect())).oauthSetup.reauthorize;
+  await replace("peer");
+  await assert.rejects(connect(first.arguments), { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+  const second = (await receipt(connect())).oauthSetup.reauthorize;
+  await connect({ oauthSetupDecision: "no_access" });
+  await assert.rejects(connect(second.arguments), error => error.details.oauthSetup.state === "no_access");
+  const reused = await receipt(connect());
+  assert.equal(reused.alreadyConnected, true);
+  assert.equal(reused.oauthSetup.reauthorize, undefined);
+  assert.equal((await read()).accessToken, "synthetic-old-peer");
+  assert.equal(browser.opens, 0);
+});
 
 test("parallel skill connections open one browser and independently verify the saved grant", async t => {
   const { connect, browser, opened, finish } = await interactiveSkill(t);
@@ -1072,7 +1172,20 @@ for (const action of ["forget", "replace", "no_access"]) {
   });
 }
 
-test("step-up follows the exact published scope challenge and does not resend the operation", async (t) => {
+// Real HTTP distinguishes a transport rejection from provider-supplied JSON.
+// The v3 gateway accepts the catalogue for both grants and rejects the read.
+// The live v6 catalogue has no published read list and can only request
+// additional scopes through a validated 403 challenge.
+for (const scenario of [{
+  name: "HTTP 401 on a declared read allows one same-scope login even when the catalogue works",
+  schemaVersion: 3, toolPolicy: { mode: "exact_with_confirmed_writes", readTools: ["sample"], writeTools: [] },
+  status: 401, refusal: "REMOTE_MCP_AUTH_REJECTED", code: "REMOTE_MCP_AUTH_REJECTED", state: "rejected",
+}, {
+  name: "step-up follows the exact published scope challenge and does not resend the operation",
+  schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+  status: 403, refusal: "REMOTE_MCP_INSUFFICIENT_SCOPE", code: "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED", state: "step_up",
+  optionalScopes: ["extra"], requestedScopes: ["read", "extra"],
+}]) test(scenario.name, async (t) => {
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-oauth-step-up-")));
   const previousHome = process.env.TRELIO_CONFIG_HOME;
   process.env.TRELIO_CONFIG_HOME = directory;
@@ -1089,16 +1202,17 @@ test("step-up follows the exact published scope challenge and does not resend th
     ...declaration, releaseId: identity.releaseId, skill: { id: identity.skillId },
     remoteMcp: {
       ...declaration.remoteMcp, config: {
-        ...config, schemaVersion: 6, protocolVersion: "2025-03-26", headers: {},
-        authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"], optionalScopes: ["extra"] },
-        toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+        ...config, schemaVersion: scenario.schemaVersion, protocolVersion: "2025-03-26", headers: {},
+        authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"],
+          optionalScopes: scenario.optionalScopes },
+        toolPolicy: scenario.toolPolicy,
       },
     },
   };
   const vault = createVault({ credentialFile: path.join(directory, "personal.json") });
   const old = session("prior");
   await vault.write(origin, release, old);
-  let required = "outside-release", replaceDuringCall = false;
+  let required = "outside-release", replaceDuringCall = false, status = 403;
   let calls = 0;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -1108,10 +1222,11 @@ test("step-up follows the exact published scope challenge and does not resend th
     if (body.method === "tools/call") {
       calls++;
       if (replaceDuringCall) await vault.write(origin, release, session("different-account"));
+      if (status === 401) return res.writeHead(401).end();
       return res.writeHead(403, { "www-authenticate": `Bearer error="insufficient_scope", scope="${required}"` }).end();
     }
     const result = body.method === "initialize" ? { protocolVersion: "2025-03-26" }
-      : { tools: [{ name: "sample" }] };
+      : { tools: [{ name: "sample", annotations: { readOnlyHint: true, destructiveHint: false } }] };
     res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -1128,32 +1243,43 @@ test("step-up follows the exact published scope challenge and does not resend th
     }),
     authorizeOAuth: async (_config, options) => {
       opened++;
-      assert.deepEqual(options.additionalScopes, ["extra"]);
+      assert.deepEqual(options.additionalScopes, scenario.optionalScopes);
       assert.equal(options.previousSession.accessToken, old.accessToken);
-      return { ...session("next"), requestedScopes: ["read", "extra"] };
+      return { ...session("next"), requestedScopes: scenario.requestedScopes };
     },
   };
   const call = () => executeRemoteMcpTool(origin, "call_remote_agent_skill_tool",
     { ...identity, toolName: "sample", arguments: {} }, deps);
   await assert.rejects(call(), { code: "REMOTE_MCP_INSUFFICIENT_SCOPE" });
+  if (scenario.schemaVersion === 6) {
+    status = 401;
+    await assert.rejects(call(), error => error.code === "REMOTE_MCP_AUTH_REJECTED" && !error.details);
+  }
+  status = scenario.status;
   required = "extra";
   // A challenge for the original account must not authorize consent on a
   // different grant saved before the HTTP response reached the host.
   replaceDuringCall = true;
-  await assert.rejects(call(), { code: "REMOTE_MCP_INSUFFICIENT_SCOPE" });
+  await assert.rejects(call(), error => !error.details && error.code === scenario.refusal);
   replaceDuringCall = false;
   await vault.write(origin, release, old);
   let nextCall;
   await assert.rejects(call(), (error) => {
-    assert.equal(error.code, "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED");
+    assert.equal(error.code, scenario.code);
+    assert.equal(error.details.oauthSetup.state, scenario.state);
     nextCall = error.details.oauthSetup.nextCall;
     return true;
   });
   assert.equal(opened, 0);
+  if (scenario.state === "step_up") {
+    const reused = await receipt(executeRemoteMcpTool(origin, "connect_remote_agent_skill", identity, deps));
+    assert.notEqual(reused.oauthSetup.reauthorize.arguments.oauthStepUpId, nextCall.arguments.oauthStepUpId);
+  }
+  const beforeLogin = calls;
   await executeRemoteMcpTool(origin, nextCall.tool, nextCall.arguments, deps);
   assert.equal(opened, 1);
-  assert.equal(calls, 3, "finishing OAuth does not resend the original call");
-  assert.deepEqual((await vault.read(origin, release)).requestedScopes, ["read", "extra"]);
+  assert.equal(calls, beforeLogin, "finishing OAuth does not resend the original call");
+  assert.deepEqual((await vault.read(origin, release)).requestedScopes, scenario.requestedScopes);
   await assert.rejects(executeRemoteMcpTool(origin, nextCall.tool, nextCall.arguments, deps),
     { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
 });

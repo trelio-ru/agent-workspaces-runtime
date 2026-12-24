@@ -198,7 +198,7 @@ import {
 const remoteAdmissionSessionId = connectionResource(() => crypto.randomUUID());
 const remoteAdmissions = connectionResource(() => new Map());
 const oauthRefreshes = connectionResource(() => new Map());
-const remoteOAuthStepUps = connectionResource(() => new Map());
+const remoteOAuthContinuations = connectionResource(() => new Map());
 
 const DEFAULT_ORIGIN = "https://trelio.ru";
 const REMOTE_MCP_EXACT_CONFIG_SCHEMA_VERSION = 1;
@@ -1430,9 +1430,9 @@ const createSkillOAuthVault = (resolved) => createRemoteMcpOAuthVault({
   credentialFile: resolveRemoteMcpCredentialFile(resolved.localIdentity),
 });
 
-const remoteOAuthStepUpAccount = (origin, resolved) => JSON.stringify([
+const remoteOAuthContinuationAccount = (origin, resolved) => JSON.stringify([
   remoteMcpOAuthSessionAccount(origin, resolved, currentWorkspaceExecutionProfile()?.remoteMcpCredentialNamespace ?? null),
-  resolved.releaseId, resolved.remoteMcp.configFingerprint,
+  resolved.localIdentity.projectId, resolved.releaseId, resolved.remoteMcp.configFingerprint,
 ]);
 
 const oauthGrantObservation = (session) =>
@@ -1534,22 +1534,75 @@ const writeRemoteOAuthSetupPreference = async (origin, resolved, decision, signa
     }
   }, { signal });
 
-const remoteOAuthSetupRequired = (resolved, noAccess) => {
+const remoteOAuthConnectCall = (resolved, options = {}) => {
   const { companyId, projectId, skillId } = resolved.localIdentity;
-  const connectCall = (oauthSetupDecision) => ({
+  return {
     server: "trelio-remote-skills",
     tool: "connect_remote_agent_skill",
-    arguments: { companyId, projectId, skillId, releaseId: resolved.releaseId,
-      ...(oauthSetupDecision ? { oauthSetupDecision } : {}) },
-  });
+    arguments: { companyId, projectId, skillId, releaseId: resolved.releaseId, ...options },
+  };
+};
+
+// Keep the existing opaque oauthStepUpId on the wire. The host alone decides
+// whether the browser can ask for more scopes. A catalogue check must not
+// invalidate a pending scope challenge, or turn re-login into a scope upgrade.
+const issueRemoteOAuthContinuation = (origin, resolved, purpose, binding) => {
+  const pending = remoteOAuthContinuations();
+  const account = remoteOAuthContinuationAccount(origin, resolved);
+  const entries = pending.get(account) ?? {};
+  const id = crypto.randomUUID();
+  entries[purpose] = { id, expiresAt: Date.now() + 10 * 60_000, ...binding };
+  pending.delete(account);
+  while (pending.size >= SKILL_ADMISSION_MAX_ENTRIES) pending.delete(pending.keys().next().value);
+  pending.set(account, entries);
+  return remoteOAuthConnectCall(resolved, { oauthStepUpId: id });
+};
+
+// Consume under the consent lock before any await. The original access token
+// is checked separately against the vault, which other processes can change.
+const takeRemoteOAuthContinuation = (origin, resolved, id) => {
+  const pending = remoteOAuthContinuations();
+  const account = remoteOAuthContinuationAccount(origin, resolved);
+  const entries = pending.get(account);
+  for (const purpose of ["stepUp", "reauthorize"]) {
+    const entry = entries?.[purpose];
+    if (entry?.id !== id) continue;
+    delete entries[purpose];
+    if (!entries.stepUp && !entries.reauthorize) pending.delete(account);
+    if (entry.expiresAt > Date.now()) return entry;
+    break;
+  }
+  throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Продолжение входа устарело. Повторно проверьте доступ к операции.");
+};
+
+// Discovery can succeed while the provider's separate account session has
+// expired. Offer an explicit, grant-bound browser path without deleting the
+// local credential. A suppressed login still permits using that credential.
+const reusedRemoteOAuthSetup = async (origin, resolved, token) => {
+  if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") {
+    return {
+      state: "reused", retry: remoteOAuthConnectCall(resolved, { oauthSetupDecision: "retry" }),
+      instruction: "Окно не открывалось. Пользователь отключил вход. Только по прямой просьбе возобновить его выполните retry.",
+    };
+  }
+  return {
+    state: "reused",
+    reauthorize: issueRemoteOAuthContinuation(origin, resolved, "reauthorize", {
+      grant: oauthGrantObservation({ accessToken: token }),
+    }),
+    instruction: "Окно не открывалось. Проверен только каталог. В интерактивном чате выполните reauthorize один раз без сброса, если пользователь просил повторный вход или навык подтвердил потерю сессии при чтении. При нехватке прав, сетевом сбое или диагностике вход не повторяйте.",
+  };
+};
+
+const remoteOAuthSetupRequired = (resolved, noAccess) => {
   const oauthSetup = noAccess ? {
     state: "no_access",
-    retry: connectCall("retry"),
+    retry: remoteOAuthConnectCall(resolved, { oauthSetupDecision: "retry" }),
     instruction: "Открывайте окно входа только по прямой просьбе пользователя повторить подключение.",
   } : {
     state: "required",
-    nextCall: connectCall(),
-    recordNoAccess: connectCall("no_access"),
+    nextCall: remoteOAuthConnectCall(resolved),
+    recordNoAccess: remoteOAuthConnectCall(resolved, { oauthSetupDecision: "no_access" }),
     instruction: "В интерактивном чате выполните nextCall один раз до выбора другого навыка, без вопроса об открытии окна. Пользователь сам входит и подтверждает доступ. Если он прямо сообщил об отсутствии доступа или попросил больше не открывать окно, выполните recordNoAccess. При диагностике, фоновой работе или неизвестном исходе записи окно не открывайте.",
   };
   return new RemoteMcpHostError("REMOTE_MCP_OAUTH_RECONNECT_REQUIRED", noAccess
@@ -1566,39 +1619,42 @@ const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, cre
     }
     const challenge = remoteMcpOAuthChallenges.get(error);
     const { authentication } = resolved.remoteMcp.config;
-    if (error?.code !== "REMOTE_MCP_INSUFFICIENT_SCOPE" || challenge?.error !== "insufficient_scope" || !challenge.scope
-      || authentication.type !== "oauth2_pkce" || !authentication.optionalScopes) throw error;
-    const allowed = new Set([...authentication.scopes, ...authentication.optionalScopes]);
-    const requested = challenge.scope.trim().split(/\s+/u);
-    if (requested.some(scope => !allowed.has(scope))) throw error;
+    if (authentication.type !== "oauth2_pkce" || !challenge?.grant) throw error;
+    const rejectedRead = remoteMcpHttpStatuses.get(error) === 401;
+    let requested;
+    if (!rejectedRead) {
+      if (error?.code !== "REMOTE_MCP_INSUFFICIENT_SCOPE" || challenge.error !== "insufficient_scope"
+        || !challenge.scope || !authentication.optionalScopes) throw error;
+      const allowed = new Set([...authentication.scopes, ...authentication.optionalScopes]);
+      requested = challenge.scope.trim().split(/\s+/u);
+      if (requested.some(scope => !allowed.has(scope))) throw error;
+    }
     if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") throw error;
     const vault = createOAuthVault(resolved);
     const session = await useOAuthVault(() => vault.read(origin, resolved));
-    // A delayed 403 belongs to the credential sent on that request. It
-    // cannot authorize asking for more rights on a replacement account.
+    // A delayed rejection belongs to the credential sent on that request.
+    // It cannot authorize a new login or wider rights on a replacement account.
     if (!session || session.refreshInProgress || oauthGrantObservation(session) !== challenge.grant) throw error;
+    if (rejectedRead) {
+      // Discovery already passed for this read. Repeating connect's catalogue
+      // probe would accept the very same grant without opening the browser.
+      const nextCall = issueRemoteOAuthContinuation(origin, resolved, "reauthorize", { grant: challenge.grant });
+      throw new RemoteMcpHostError(error.code, error.message, { oauthSetup: {
+        state: "rejected", nextCall,
+        instruction: "При чтении сервис отклонил сессию. В интерактивном чате выполните nextCall один раз без сброса. При повторном отказе остановитесь. При диагностике и в фоне вход не открывайте.",
+      } });
+    }
     const prior = new Set(session.requestedScopes ?? authentication.scopes);
     const missing = [...new Set(requested.filter(scope => !prior.has(scope)))];
     if (missing.length === 0) throw error;
-    const oauthStepUpId = crypto.randomUUID();
-    const { companyId, projectId, skillId } = resolved.localIdentity;
-    const account = remoteOAuthStepUpAccount(origin, resolved);
-    // Keep at most one continuation per exact skill and never expose access
-    // tokens to the caller. A new consent cannot replace an unrelated grant.
-    remoteOAuthStepUps().delete(account);
-    while (remoteOAuthStepUps().size >= SKILL_ADMISSION_MAX_ENTRIES) {
-      remoteOAuthStepUps().delete(remoteOAuthStepUps().keys().next().value);
-    }
-    remoteOAuthStepUps().set(account, {
-      id: oauthStepUpId, expiresAt: Date.now() + 10 * 60_000, grant: oauthGrantObservation(session),
+    const nextCall = issueRemoteOAuthContinuation(origin, resolved, "stepUp", {
+      grant: challenge.grant,
       additionalScopes: [...new Set([...prior, ...missing])].filter(scope => !authentication.scopes.includes(scope)),
       resourceMetadataUrl: challenge.resource_metadata,
     });
     throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_REQUIRED", "Remote MCP запросил дополнительные разрешения.", {
       oauthSetup: {
-        state: "step_up", scopes: missing,
-        nextCall: { server: "trelio-remote-skills", tool: "connect_remote_agent_skill",
-          arguments: { companyId, projectId, skillId, releaseId: resolved.releaseId, oauthStepUpId } },
+        state: "step_up", scopes: missing, nextCall,
         instruction: "Откройте nextCall один раз для подтверждения дополнительных прав человеком. После входа заново оцените исходную операцию. Не повторяйте запись с неизвестным результатом.",
       },
     });
@@ -2136,11 +2192,15 @@ export const remoteMcpHttpRequest = ({
           remoteMcpHttpStatuses.set(httpError, statusCode);
           if (statusCode === 401 || statusCode === 403) {
             const challenge = parseRemoteMcpBearerChallenge(incoming.headers["www-authenticate"]);
-            if (challenge) remoteMcpOAuthChallenges.set(httpError, {
+            // Only a transport 401 on a declared read is evidence for a new
+            // login. Provider content (including isError and nested status
+            // fields), a write, or a live catalogue hint cannot authorize it.
+            const rejectedRead = statusCode === 401 && config.authentication?.type === "oauth2_pkce"
+              && payload?.method === "tools/call" && isPublishedRemoteRead(config, payload.params.name);
+            if (challenge || rejectedRead) remoteMcpOAuthChallenges.set(httpError, {
               ...challenge,
-              // Only an optional-scope continuation needs the original
-              // bearer identity. The private WeakMap never reaches the wire.
-              ...(statusCode === 403 && config.authentication?.optionalScopes && credential
+              // Keep the bearer observation private even on a bare 401.
+              ...((rejectedRead || statusCode === 403 && config.authentication?.optionalScopes) && credential
                 ? { grant: oauthGrantObservation({ accessToken: credential }) } : {}),
             });
           }
@@ -5299,7 +5359,7 @@ const LOCAL_TOOLS = [
   {
     name: "connect_remote_agent_skill",
     title: "Connect personal Remote MCP credential",
-    description: "Open protected PAT or OAuth sign-in. Follow the host's OAuth continuation for interactive work.",
+    description: "Connect PAT/OAuth. Reused OAuth opens no window. For requested re-login use oauthSetup.reauthorize.",
     inputSchema: {
       ...localToolBaseSchema,
       properties: {
@@ -7539,7 +7599,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
   }
   if (stepUpId !== undefined && (setupDecision !== undefined
     || typeof stepUpId !== "string" || !UUID_PATTERN.test(stepUpId))) {
-    throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Для дополнительных прав используйте точное продолжение интерактивного входа.");
+    throw new RemoteMcpHostError("REMOTE_MCP_INVALID_INPUT", "Используйте точное продолжение интерактивного входа.");
   }
   const resolved = await resolveDeclaration(
     origin,
@@ -7574,26 +7634,22 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
         const changed = () => new RemoteMcpHostError(
           stepUpId ? "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" : "REMOTE_MCP_OAUTH_CONNECTION_CHANGED",
           "Подключение изменилось во время входа. Повторно проверьте доступ к операции.");
-        const connected = alreadyConnected => buildTextResult({
+        const connected = oauthSetup => buildTextResult({
           connected: true,
-          ...(alreadyConnected && { alreadyConnected: true }),
+          ...(oauthSetup.state === "reused" && { alreadyConnected: true }),
+          operationAccess: "not_checked", oauthSetup,
           skillId: resolved.skill.id,
           configFingerprint: resolved.remoteMcp.configFingerprint,
           credentialStored: "os_protected_local_device",
         });
-        let stepUp, resourceMetadataUrl, saved;
+        let continuation, resourceMetadataUrl, saved;
         if (stepUpId !== undefined) {
           // The continuation is single-use and can expire while waiting for
           // the account. Only its original caller can supply this consent.
-          const account = remoteOAuthStepUpAccount(origin, resolved);
-          stepUp = remoteOAuthStepUps().get(account);
-          if (stepUp?.id !== stepUpId || stepUp.expiresAt <= Date.now()) {
-            throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_EXPIRED", "Продолжение входа устарело. Повторно проверьте доступ к операции.");
-          }
-          remoteOAuthStepUps().delete(account);
+          continuation = takeRemoteOAuthContinuation(origin, resolved, stepUpId);
           saved = await read();
-          if (!saved || saved.refreshInProgress || oauthGrantObservation(saved) !== stepUp.grant) throw changed();
-          resourceMetadataUrl = stepUp.resourceMetadataUrl;
+          if (!saved || saved.refreshInProgress || oauthGrantObservation(saved) !== continuation.grant) throw changed();
+          resourceMetadataUrl = continuation.resourceMetadataUrl;
         } else {
           // Every waiter validates its own credential and live declaration.
           // Never pass an in-memory token or a doctor's result to a peer.
@@ -7601,7 +7657,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
           try {
             token = await loadCredential(origin, resolved, { signal });
             await doctorWithCredential(resolved, token, { signal, httpRequest });
-            return connected(true);
+            return connected(await reusedRemoteOAuthSetup(origin, resolved, token));
           } catch (error) {
             if (!["REMOTE_MCP_OAUTH_RECONNECT_REQUIRED", "REMOTE_MCP_OAUTH_REJECTED",
               "REMOTE_MCP_AUTH_REJECTED"].includes(error?.code)) throw error;
@@ -7625,8 +7681,11 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
           resourceDiscovery: true,
           resourceMetadataUrl,
           clientCredential,
-          previousSession: stepUp ? saved : undefined,
-          additionalScopes: stepUp?.additionalScopes,
+          previousSession: continuation ? saved : undefined,
+          // Ordinary renewal keeps exactly the prior optional scopes. Only
+          // the validated Bearer challenge above can add another permission.
+          additionalScopes: continuation && (continuation.additionalScopes
+            ?? saved.requestedScopes?.filter(scope => !authentication.scopes.includes(scope))),
           probeResourceMetadata: (probeSignal) => probeRemoteMcpOAuthResource(resolved.remoteMcp.config, probeSignal),
           signal,
         });
@@ -7645,7 +7704,8 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
           throwIfAborted(signal);
           await useOAuthVault(() => vault.write(origin, resolved, session));
         }, { signal });
-        return connected(false);
+        return connected({ state: "authorized",
+          instruction: "Вход завершён. Проверьте доступ исходным чтением. При повторном отказе сообщите причину без нового входа. Не повторяйте запись с неизвестным результатом." });
       });
     }
     await collectCredentialThroughLoopback(origin, resolved, { signal });

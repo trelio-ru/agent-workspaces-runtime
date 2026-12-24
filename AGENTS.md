@@ -2680,6 +2680,9 @@ after the browser closes. Keep browser operations and assertions single-run.
   offers the exact connection continuation only for a missing binding. The
   human grants provider consent. Persist an explicit no-access decision
   locally for that connection and block automatic prompts until explicit retry.
+  [Повторный вход](docs/agent-skills-and-secrets.md#remote-mcp-reauthorization)
+  сохраняет прежнюю сессию до проверки новой. Успех каталога не подтверждает
+  доступ к операции. Отдельно проверяй HTTP 401 чтения и ошибку внутри ответа.
   Remote MCP v4 binds a registered public OAuth client ID to the same issuer,
   resource and protected PKCE flow. Only names present in both the reviewed
   read-only allowlist and live catalogue can be called. A missing tool does
