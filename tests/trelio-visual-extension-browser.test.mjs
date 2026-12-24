@@ -281,6 +281,74 @@ test('standalone headless Chromium selects a native discount option and saves th
   }
 });
 
+test('normal standalone Chromium reads rendered text documents from the first navigation', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 150_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-text-documents-')));
+  const manifest = JSON.stringify({ version: '1.2.3', title: 'two  spaces', note: 'данные🦛'.repeat(1200) }, null, 2);
+  const documents = new Map([
+    ['/current', ['application/json; charset=utf-8', manifest]],
+    ['/robots.txt', ['text/plain', 'User-agent: *\n\nDisallow: /internal']],
+    ['/feed.xml', ['application/xml', '<feed><item>Visible entry</item></feed>']],
+    ['/version.json', ['application/vnd.test+json', '{"detail":"available  now"}']],
+    ['/file', ['application/json', '{"attachment":"unavailable"}']],
+  ]);
+  const requests = [];
+  const listenerServer = http.createServer((request, response) => {
+    const entry = documents.get(request.url);
+    if (!entry) return response.writeHead(404).end();
+    requests.push(request.url);
+    response.setHeader('Content-Type', entry[0]);
+    if (request.url === '/file') response.setHeader('Content-Disposition', 'attachment; filename=export.json');
+    response.end(entry[1]);
+  });
+  const listener = ownFixtureHttpServer(listenerServer, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${listenerServer.address().port}`;
+    const dependencies = await loadVisualDependencies({
+      root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false,
+    });
+    const store = { directory, async read() {}, async prepare() {}, async write() {}, close() {} };
+    browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], standaloneBrowser: true,
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), standaloneMode: 'normal',
+      presentation: 'hidden', observationMode: 'text', semanticControls: true, lease: { deadlineAt: Date.now() + 135_000 } });
+    t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+    const navigate = suffix => browser.call('navigate', { url: origin + suffix });
+    const ready = value => {
+      assert.equal(value.state, 'ready', JSON.stringify({ reason: value.reason, diagnostic: value.documentDiagnostic }));
+      return value;
+    };
+    // No landing HTML page precedes the manifest. The same renderer supplies
+    // the navigation screenshot, DOM view and every page of the JSON text.
+    assert.ok(ready(await navigate('/current')).image);
+    assert.ok(ready(await browser.call('read-dom', { selector: 'pre' })).dom.length);
+    const first = ready(await browser.call('read-text'));
+    assert.ok(first.nextOffset > 0);
+    const last = ready(await browser.call('read-text', { offset: first.nextOffset }));
+    assert.equal(last.nextOffset, null);
+    assert.equal(first.text + last.text, manifest);
+    ready(await navigate('/robots.txt'));
+    assert.equal(ready(await browser.call('read-text')).text, documents.get('/robots.txt')[1]);
+    ready(await navigate('/feed.xml'));
+    assert.match(ready(await browser.call('read-text')).text, /Visible entry/u);
+    ready(await navigate('/version.json'));
+    assert.equal(ready(await browser.call('read-text')).text, documents.get('/version.json')[1]);
+    const file = await navigate('/file');
+    assert.equal(file.reason, 'document_blocked');
+    assert.equal(file.text, undefined);
+    assert.equal(file.image, undefined);
+    assert.deepEqual(requests, [...documents.keys()]);
+  } finally {
+    try { await browser?.close(); }
+    finally {
+      await listener.stop();
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    }
+  }
+});
+
 test('a blocked redirect leaves the browser open for a permitted read', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000,
 }, async t => {

@@ -666,6 +666,21 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     assert.equal(result.instruction.includes("args.mode=protected"), fallback);
     if (fallback) assert.match(result.instruction, /same profile.*never replay writes/u);
   }
+  // A 200 rejected before document commit was misreported as an access
+  // problem, prompting the agent to repeat it in a more restricted browser.
+  for (const documentDiagnostic of [
+    { stage: "response_rejected", frame: "unresolved", httpStatus: 200 },
+    { stage: "rendered_mime" },
+  ]) {
+    const response = await dispatch(threadId, { operation: "wait" }, { runBrowser: async options => {
+      options.standaloneAccess.observe("normal");
+      return visualStatus("error", "document_blocked", { documentDiagnostic, sessionId });
+    } });
+    const result = JSON.parse(response.result.content[0].text);
+    assert.deepEqual(result.documentDiagnostic, documentDiagnostic);
+    assert.match(result.instruction, /download-attachment.*visible link/u);
+    assert.doesNotMatch(result.instruction, /args.mode=protected|reopen/u);
+  }
   for (const [operation, reason, state] of [
     ["read-text", "credential_form_visible", "error"],
     ["read-text", "manual_control_active", "error"],

@@ -1039,7 +1039,9 @@ export class ExtensionVisualBrowser {
     const privateClipboard = this.tablePaste && this.#headless && !manual && !this.standaloneBrowser;
     const captureCopyLink = this.captureCopyLink && this.#headless && !manual && !this.standaloneBrowser;
     const config = { privateClipboard, captureCopyLink, endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#browserSecrets ? { browserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
-      semanticControls: this.semanticControls, redactCredentialForms,
+      // The response guard and the isolated reader must agree about the
+      // current launch. A protected launch of a normal profile stays protected.
+      domAccess: this.domAccess && !manual, semanticControls: this.semanticControls, redactCredentialForms,
       ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
       ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
     const vectorThumbnails = !this.standaloneBrowser && this.attachmentFilePolicy !== null;
@@ -1076,7 +1078,7 @@ export class ExtensionVisualBrowser {
     // privacy filter, while their ordinary documents stay in image mode.
     await fs.writeFile(path.join(extension, textObserver ? 'text-observer.js' : 'error-text-observer.js'),
       textObserver ? buildTextObserverScript(this.externalNavigation === true, this.semanticControls, this.fieldCheckPolicy,
-        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy, false, this.domAccess && !manual)
+        redactCredentialForms, this.standaloneBrowser, this.linkedItemPolicy, false, config.domAccess)
         : buildTextObserverScript(false, false, null, false, false, null, true), { mode: 0o600 });
     this.#startupStage = 'browser_install';
     const executable = await ensureVisualChromium(this.dependencies, { signal: this.#launchAbort.signal });
@@ -1723,7 +1725,8 @@ export class ExtensionVisualBrowser {
         }
         return this.#presentManualWindow();
       }
-      if (operation === 'setup' || operation === 'navigate') this.policy.navigate(args.url);
+      if (operation === 'setup' || operation === 'navigate')
+        this.policy.navigate(args.url, { checkResponseType: this.domAccess && operation === 'navigate' });
       // Reserve only when about to open Chromium. Credential probes and
       // account metadata must not consume a seat. The command queue orders
       // concurrent opens in this worker, and the process lock orders chats.

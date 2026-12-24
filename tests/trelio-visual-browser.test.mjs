@@ -188,6 +188,11 @@ test('extension transport has an exact loopback CSP without expanding page navig
 test('origin policy rejects source resources, credentials, schemes and sibling origins', () => {
   const policy = createVisualOriginPolicy({ origins: ['https://example.test'] });
   assert.equal(policy.navigate('https://example.test/listing/123'), 'https://example.test/listing/123');
+  const options = { checkResponseType: true };
+  const manifest = 'https://example.test/app%2Ejson';
+  assert.equal(policy.navigate(manifest, options), manifest);
+  for (const url of ['file:///private/data.json', 'https://user:secret@example.test/app.json', 'https://other.test/app.json'])
+    assert.throws(() => policy.navigate(url, options), { code: 'navigation_blocked' });
   for (const url of ['view-source:https://example.test', 'file:///private/data', 'https://user:secret@example.test', 'https://example.test/app%2Ejs', 'https://example.test/app.json', 'https://other.test']) assert.throws(() => policy.navigate(url), { code: 'navigation_blocked' });
   assert.equal(policy.allowsCookie('.example.test'), true);
   assert.equal(policy.allowsCookie('.other.test'), false);

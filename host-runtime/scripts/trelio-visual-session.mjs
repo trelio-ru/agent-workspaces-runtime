@@ -790,7 +790,10 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
     || operation === 'paste-table' && !tablePaste) return visualStatus('error', 'invalid_input');
   if (operation === 'navigate' || operation === 'setup') {
     if (typeof args.url !== 'string' || args.url.length > 4096) return visualStatus('error', 'invalid_input');
-    try { policy.navigate(args.url); } catch { return visualStatus('error', 'navigation_blocked'); }
+    // At this point the actual profile may still be unknown. Validate the
+    // destination now and let the owner apply the live mode before navigation.
+    try { policy.navigate(args.url, { checkResponseType: Boolean(standaloneScope) && operation === 'navigate' }); }
+    catch { return visualStatus('error', 'navigation_blocked'); }
   }
   if (fixture && !policy.fixtureOnly) throw new Error('VISUAL_IDENTITY_INVALID');
   // Native tests use an isolated directory and synthetic localhost. A signed

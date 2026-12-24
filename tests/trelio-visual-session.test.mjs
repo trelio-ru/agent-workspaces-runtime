@@ -783,9 +783,15 @@ test('standalone browser exercises every MCP operation against real pages and ch
   voice.writeUInt32LE(8000, 24); voice.writeUInt32LE(16000, 28); voice.writeUInt16LE(2, 32);
   voice.writeUInt16LE(16, 34); voice.write('data', 36); voice.writeUInt32LE(voice.length - 44, 40);
   const uploads = [], formSubmissions = [];
+  let manifestRequests = 0;
   let restoredCookie;
   let downloadCount = 0;
   const server = http.createServer((req, res) => {
+    if (req.url === '/fixture.json') {
+      manifestRequests++;
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end('{"version":"1.0.0"}');
+      return;
+    }
     if (req.url === '/fixture-upload' && req.method === 'POST') {
       const upload = { cookie: req.headers.cookie };
       uploads.push(upload);
@@ -942,12 +948,17 @@ test('standalone browser exercises every MCP operation against real pages and ch
     claims.push(claim);
     return { profile, claim };
   };
-  const started = await call('navigate', { url: origin });
+  // The host checks the URL before resolving the active mode. Exercise a
+  // resource suffix there as well as in the actual worker's initial tab.
+  const started = await call('navigate', { url: origin + '/fixture.json' });
   assert.equal(started.mode, 'normal');
   assert.equal(started.state, 'preparing', JSON.stringify({ reason: started.reason, diagnostic: started.diagnostic }));
   const ready = await call('wait');
   assert.equal(ready.state, 'ready', JSON.stringify({ reason: ready.reason, diagnostic: ready.diagnostic }));
   assert.equal((await readVisualOwner(path.join(active, 'owner.json'))).presentation, 'hidden');
+  assert.equal((await call('read-text')).text, '{"version":"1.0.0"}');
+  assert.equal(manifestRequests, 1);
+  assert.equal((await call('navigate', { url: origin })).state, 'ready');
   // A live mode mismatch cannot initiate a second navigation or invalidate
   // the existing account. A fresh launch below can choose protected instead.
   assert.equal((await call('navigate', { url: origin + '/proof', mode: 'protected' })).reason, 'observation_mode_mismatch');

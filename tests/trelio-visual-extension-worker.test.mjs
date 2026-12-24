@@ -27,7 +27,7 @@ const startWorker = (config, context, pageAddress = 'undefined') => {
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, browserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, browserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, domAccess = false, renderedMime = 'text/html', manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -72,7 +72,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
             const address = new URL(currentUrl);
             const urlFragment = splitFrameFragment ? address.hash : '';
             if (urlFragment) address.hash = '';
-            return { frameTree: { frame: { id: 'main', loaderId, mimeType: 'text/html', url: address.href, ...(urlFragment ? { urlFragment } : {}) },
+            return { frameTree: { frame: { id: 'main', loaderId, mimeType: renderedMime, url: address.href, ...(urlFragment ? { urlFragment } : {}) },
               ...(uploadChooser?.url ? { childFrames: [{ frame: { id: 'picker', parentId: 'main', loaderId: 'picker-loader', url: uploadChooser.url } }] } : {}) } };
           }
           if (method === 'Page.getLayoutMetrics') {
@@ -190,7 +190,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     initialUrl: manualSearchProbe ? 'https://example.test/search?q=exact+query' : 'https://example.test/',
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
-    observationMode: image ? 'image' : 'text', standaloneBrowser, redactCredentialForms: !image && !browserSecrets,
+    observationMode: image ? 'image' : 'text', standaloneBrowser, domAccess, redactCredentialForms: !image && !browserSecrets,
     attachmentDownloads: Boolean(pngCodec || svgWire),
     semanticControls: !image,
     browserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
@@ -203,7 +203,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     throw Error('synthetic_command_timeout');
   };
   if (!policyFailure && !deferAuthentication) await dispatch('restore-session-auth', { cookies: [], replace: false });
-  const pauseDocument = async (frameId, contentType, tabId) => {
+  const pauseDocument = async (frameId, contentType, tabId = 1) => {
     nativeEvent({ tabId }, 'Fetch.requestPaused', { frameId, requestId: frameId, resourceType: 'Document',
       responseStatusCode: 200, responseHeaders: [{ name: 'Content-Type', value: contentType }] });
     await tick();
@@ -227,6 +227,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     reportRedirect(redirectUrl) { beforeRedirect({ tabId: 1, url: currentUrl, redirectUrl }); },
     reportDocumentRequest(url, requestId) { beforeRequest({ tabId: 1, url, requestId }); },
     reportHttpError(statusCode, requestId) { headersReceived({ tabId: 1, url: currentUrl, statusCode, requestId }); },
+    pauseDocument,
     rejectDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html-invalid', tabId),
     allowDocument: (frameId, tabId = 1) => pauseDocument(frameId, 'text/html', tabId),
     detach: () => detached({ tabId: 1 }),
@@ -1093,6 +1094,52 @@ test('a blocked document in another attached tab leaves the active frame usable'
   worker.selectTab(2);
   assert.deepEqual(await worker.dispatch('read-text'), { state: 'error', reason: 'document_blocked',
     documentDiagnostic: { stage: 'response_rejected', frame: 'unresolved', httpStatus: 200 } });
+});
+
+test('only normal main documents admit rendered text, including new vendor types, before commit', async () => {
+  const normal = { standaloneBrowser: true, domAccess: true };
+  const worker = await dialogWorker(normal);
+  const decision = async (target, frame, mime) => {
+    await target.pauseDocument(frame, mime);
+    return target.nativeCommands.at(-1).method;
+  };
+  for (const mime of ['Application/JSON; charset=UTF-8', 'application/ld+json', 'text/x-new-format',
+    'text/markdown', 'text/xml', 'application/rss+xml', 'application/xhtml+xml']) {
+    assert.equal(await decision(worker, 'main', mime), 'Fetch.continueRequest', mime);
+  }
+  // Never query the renderer while Fetch holds its own navigation.
+  assert.equal(worker.counts().reads, 1);
+  worker.frameEvent('Page.frameAttached', { frameId: 'embedded', parentFrameId: 'main' });
+  assert.equal(await decision(worker, 'embedded', 'application/json'), 'Fetch.failRequest');
+  assert.equal((await worker.dispatch('read-text')).state, 'ready');
+  assert.equal(await decision(worker, 'unknown', 'application/json'), 'Fetch.failRequest');
+  for (const mime of ['text/csv', 'text/calendar', 'text/rtf', 'text/vcard', 'text/tab-separated-values',
+    'application/custom+xml', 'application/octet-stream', 'application/json-invalid', 'text/plain, text/html']) {
+    assert.equal(await decision(worker, 'main', mime), 'Fetch.failRequest', mime);
+  }
+  // Even a confirmed main frame does not expand the protected profile or
+  // a signed skill's document policy. Neither one exposes native bodies.
+  for (const standaloneBrowser of [false, true]) {
+    const restricted = await dialogWorker({ standaloneBrowser });
+    restricted.frameEvent('Page.frameNavigated', { frame: { id: 'main' } });
+    assert.equal(await decision(restricted, 'main', 'application/json'), 'Fetch.failRequest');
+    assert.equal((await restricted.dispatch('read-text')).reason, 'document_blocked');
+  }
+});
+
+test('a normal JSON error keeps its HTTPS status and visible text without a second request', async () => {
+  const worker = await dialogWorker({ standaloneBrowser: true, domAccess: true, renderedMime: 'application/problem+json',
+    pageAddress: buildReadablePageUrlScript(),
+    textObservation: message => {
+      assert.equal(message.kind, 'read_rendered_http_error');
+      return { text: '{"title":"Not found"}' };
+    } });
+  worker.reportHttpError(404);
+  const result = await worker.dispatch('read-text');
+  assert.equal(result.reason, 'http_document_failure');
+  assert.equal(result.httpStatus, 404);
+  assert.equal(result.errorPage.text, '{"title":"Not found"}');
+  assert.equal(worker.navigation.length, 1);
 });
 
 test('a confirmed main document 403 has the same diagnostic for text and screenshots', async () => {

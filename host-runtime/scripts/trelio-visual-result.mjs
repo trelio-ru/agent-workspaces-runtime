@@ -599,7 +599,7 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
     if (standaloneOperation === 'navigate' && metadata.state === 'preparing' && standaloneMode) {
       standaloneInstruction = 'Call wait with the same profileId. Navigate is headless. Use read-text or screenshot for frameId. For select-option use frameId, x, y and both optionIndex and optionLabel from the same option in read-text. Upload absolute paths.'
         + (standaloneMode === 'normal'
-          ? ' read-dom accepts an optional CSS selector (tag, #id, .class, descendant or >) and offset. For site access problems, safely close and reopen this profile with args.mode=protected. Never replay writes.'
+          ? ' Use read-text for rendered documents including JSON. read-dom accepts an optional CSS selector (tag, #id, .class, descendant or >) and offset. Never replay writes.'
           : ' This launch is visual only.');
     }
     // The headless browser did not hand its window to anyone. Its legacy
@@ -639,10 +639,14 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
     metadata.message = 'Chromium ended the intercepted request before Fippo could finish blocking it. The frame could not be identified, so the current document is unavailable.';
     retirementInstruction = 'For an unfinished read, try one fresh navigation to the intended page with the same account. Verify any previous submission before repeating an action. If still blocked, include the browser explanation and document_blocked in the user-facing update.';
   }
-  // A failed document read can justify narrowing the next launch. Never
-  // turn an HTTP error into an automatic retry, login or profile change.
-  if (standaloneMode === 'normal' && ['navigate', 'wait', 'read-dom', 'read-text'].includes(standaloneOperation)
-    && ['http_document_failure', 'document_blocked'].includes(metadata.reason) && !retirementInstruction) {
+  // A rejected document is not evidence that a site refused access. The
+  // protected renderer accepts fewer formats. Never guess a specific MIME
+  // from the HTTP status, or ask the caller to reopen a profile for a file.
+  if (standaloneOperation && metadata.reason === 'document_blocked'
+    && (document?.stage === 'response_rejected' || document?.stage === 'rendered_mime')) {
+    standaloneInstruction = 'Fippo could not display this document. Protected mode does not add formats. For a file, use download-attachment from its visible link. Verify any previous submission before repeating it.';
+  } else if (standaloneMode === 'normal' && ['navigate', 'wait', 'read-dom', 'read-text'].includes(standaloneOperation)
+    && metadata.reason === 'http_document_failure' && [401, 403].includes(metadata.httpStatus)) {
     standaloneInstruction = 'For a site access problem, check pending actions and unsaved input. When safe, close and reopen the same profile with args.mode=protected. Respect site restrictions and never replay writes.';
   }
   const standaloneFallback = standaloneOperation && ['error', 'manual_input_required'].includes(value.state)

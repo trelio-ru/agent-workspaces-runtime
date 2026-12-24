@@ -359,10 +359,15 @@ export function createVisualOriginPolicy({ origins, domains = [], externalNaviga
     fixtureOnly: allowLoopback && domains.length === 0 && [...exact].every(value => new URL(value).hostname === '127.0.0.1'),
     allowsOrigin,
     allowsCookie(domain) { const host = domain.replace(/^\./u, ''); return domains.some(root => host === root || host.endsWith(`.${root}`)) || [...exact].some(value => new URL(value).hostname === host); },
-    navigate(raw) {
+    navigate(raw, { checkResponseType = false } = {}) {
       try {
         const url = new URL(raw);
-        if (!allowsOrigin(raw) || url.username || url.password || sourcePath.test(decodeURIComponent(url.pathname))) throw fault('navigation_blocked');
+        // A normal browser can display /current and /current.json equally.
+        // Its guarded renderer decides by the real response after redirects.
+        // All other callers retain the original resource URL policy.
+        const checkPath = !checkResponseType || !['http:', 'https:'].includes(url.protocol);
+        if (!allowsOrigin(raw) || url.username || url.password
+          || checkPath && sourcePath.test(decodeURIComponent(url.pathname))) throw fault('navigation_blocked');
         return url.href;
       } catch { throw fault('navigation_blocked'); }
     },

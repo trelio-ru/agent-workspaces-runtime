@@ -4,7 +4,7 @@
  * Fixed isolated adapters route links and, only on signed opt-in, read rendered text.
  * Only the closed host command vocabulary below can reach chrome.debugger.
  */
-export function visualDocumentResponsePolicy(status, headers) {
+export function visualDocumentResponsePolicy(status, headers, readableText) {
   // Response metadata stays inside the trusted adapter. A redirect is not a
   // document: valid 301/302/303/307/308 responses may omit Content-Type entirely.
   // A Location on a 200 must NOT exempt a binary/download response from checks.
@@ -21,7 +21,11 @@ export function visualDocumentResponsePolicy(status, headers) {
   }
   if (/\battachment\b/i.test(fields.get('content-disposition') || '')) return 'block';
   if ([301, 302, 303, 307, 308].includes(status) && fields.get('location')?.trim()) return 'redirect';
-  return (fields.get('content-type') || '').split(';', 1)[0].trim().toLowerCase() === 'text/html' ? 'html' : 'block';
+  const mime = (fields.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+  if (mime === 'text/html') return 'html';
+  // Only a known top frame can supply this predicate. File operations,
+  // redirects and the embedded frame policy never gain a new viewer path.
+  return readableText?.(mime) ? 'text' : 'block';
 }
 
 /** Copy only the final suffix from a browser name. A UUID plus the dot leaves
@@ -337,6 +341,29 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const guardedTabs = new Set(), documentFailures = new Map(), childFrames = new Map();
   const frameSessions = new Map();
   const rootFrames = new Map();
+  // Blink downloads these text subtypes even without Content-Disposition.
+  // Keep the exceptions aligned with kUnsupportedTextTypes in Chromium's
+  // third_party/blink/common/mime_util/mime_util.cc when updating the pin.
+  // Other text/* documents (including vendor types) use the native renderer.
+  const textDownloads = new Set([
+    'calendar', 'x-calendar', 'vcalendar', 'x-vcalendar', 'vcard', 'x-vcard', 'x-vcf',
+    'directory', 'ldif', 'qif', 'x-qif', 'ofx', 'rtf', 'csv', 'x-csv', 'comma-separated-values',
+    'tsv', 'tab-separated-values', 'vnd.sun.j2me.app-descriptor', 'x-ms-iqy', 'x-ms-odc',
+    'x-ms-rqy', 'x-ms-contact',
+  ]);
+  function readableText(mime) {
+    if (!config.domAccess || manual) return false;
+    // A JSON suffix is renderable across application subtypes. Arbitrary
+    // +xml subtypes, in contrast, can start a native download. Only the XML
+    // viewers supported by Chromium belong alongside its script text viewer.
+    const type = /^(text|application)\/([a-z0-9!#$%&'*+.^_`|~-]+)$/u.exec(mime);
+    if (!type) return false;
+    const [, family, subtype] = type;
+    if (family === 'text') return !textDownloads.has(subtype);
+    return subtype.endsWith('+json') || ['json', 'xml', 'rss+xml', 'atom+xml', 'xhtml+xml',
+      'javascript', 'ecmascript', 'x-javascript', 'x-ecmascript'].includes(subtype);
+  }
+  const readableMainDocument = mime => mime === 'text/html' || readableText(mime);
   function rememberChildFrame(tabId, id, parent) {
     if (typeof id !== 'string' || !id || typeof parent !== 'string' || !parent || id === parent) return;
     const known = childFrames.get(tabId) ?? new Map();
@@ -414,7 +441,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   const allowedNavigation = raw => {
     const u = new URL(raw);
-    if (!allowed(raw) || /\.(?:js|mjs|css|json|map|xml|txt|pdf|wasm|zip|exe|dmg)$/iu.test(decodeURIComponent(u.pathname))) throw Error('navigation_blocked');
+    // Apply the same rule to the destination after redirects and link clicks.
+    // The response guard remains authoritative for normal web documents.
+    const checkResponseType = config.domAccess && !manual && ['http:', 'https:'].includes(u.protocol);
+    if (!allowed(raw) || !checkResponseType && /\.(?:js|mjs|css|json|map|xml|txt|pdf|wasm|zip|exe|dmg)$/iu.test(decodeURIComponent(u.pathname))) throw Error('navigation_blocked');
     return u.href;
   };
   const send = value => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(value)); };
@@ -1089,10 +1119,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           return;
         }
         const document = params.resourceType === 'Document';
-        const decision = document ? documentPolicy(params.responseStatusCode, params.responseHeaders) : 'block';
         const child = document && (source.sessionId || childFrames.get(source.tabId)?.has(params.frameId));
         const documentFrame = child ? 'child' : document && !source.sessionId && typeof params.frameId === 'string'
           && rootFrames.get(source.tabId) === params.frameId ? 'main' : 'unresolved';
+        const decision = document ? documentPolicy(params.responseStatusCode, params.responseHeaders,
+          documentFrame === 'main' ? readableText : undefined) : 'block';
         if (decision === 'block') {
           invalidateDocumentFrame(source.tabId);
           // Both top-level and embedded Documents use the same response guard.
@@ -1559,6 +1590,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Do not enable Runtime/Debugger/Network or inspect a page's source. The
     // only page reads are layout metrics, MIME type and raster screenshot.
     await command(tabId, 'Page.enable');
+    // Page.enable does not replay the committed about:blank. Record its root
+    // before enabling Fetch so a first navigation directly to JSON is known.
+    // Waiting for the frame tree inside requestPaused can deadlock that request.
+    if (config.domAccess) {
+      const { frameTree } = await command(tabId, 'Page.getFrameTree');
+      rootFrames.set(tabId, frameTree.frame.id);
+    }
     // Retain interception for the work phase so a delayed/unsolicited chooser
     // cannot activate a native file dialog after a timed-out call. Manual
     // handoff detaches the debugger, restoring the human browser's own chooser.
@@ -1940,7 +1978,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Reuse the already owned renderer. A refused response may have left
       // the previous page or Chromium's own error document on the screen.
       const { frameTree: { frame: before } } = await command(tabId, 'Page.getFrameTree');
-      if (!current() || before.mimeType !== 'text/html' || before.url.split('#')[0] !== evidence.url
+      if (!current() || !readableMainDocument(before.mimeType) || before.url.split('#')[0] !== evidence.url
         || isSecretDocumentMasked(tabId, before.loaderId)) return result;
       const address = committedBrowserFrameUrl(before);
       if (expectedDocumentUrl && address !== expectedDocumentUrl
@@ -2001,7 +2039,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     navigationStage?.('frame_tree');
     const tree = await command(tab.id, 'Page.getFrameTree');
     if (tree.frameTree.frame.url?.startsWith('chrome-error://')) throw metadataFailure('browser_error_page');
-    if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
+    if (!readableMainDocument(tree.frameTree.frame.mimeType)) throw metadataFailure('rendered_mime');
     // Return redacted text from the same document when pixels are protected.
     // A switch of tab or document must not redirect this observation.
     const readForm = () => captureTextValue({}, navigationStage, { tabId: tab.id, generation,
@@ -2337,7 +2375,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || tree.frameTree.frame.id !== originalDocument.mainFrameId
       || tree.frameTree.frame.loaderId !== originalDocument.loaderId)) throw Error('stale_frame');
     if (tree.frameTree.frame.url?.startsWith('chrome-error://')) throw metadataFailure('browser_error_page');
-    if (tree.frameTree.frame.mimeType !== 'text/html') throw metadataFailure('rendered_mime');
+    if (!readableMainDocument(tree.frameTree.frame.mimeType)) throw metadataFailure('rendered_mime');
     const privateDocument = isSecretDocumentMasked(tab.id, tree.frameTree.frame.loaderId);
     if (privateDocument && !config.redactCredentialForms) throw Error('manual_control_active');
     navigationStage?.('layout');

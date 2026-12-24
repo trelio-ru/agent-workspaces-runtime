@@ -1723,6 +1723,29 @@ test('isolated observer pages and metadata keep emoji whole using the packaged c
   for (const key of ['title', 'text']) assert.throws(() => validateTextResult({ ...sample(), [key]: '\uD83D' }), /VISUAL_RESULT_INVALID/);
 });
 
+test('the normal reader joins split JSON without inserting breaks or exposing a reflected private value', () => {
+  let handler;
+  const parent = { localName: 'pre', parentElement: null, closest: () => null, getAttribute: () => null, getClientRects: () => [{}] };
+  const chunks = ['{\n\t"key":"left  frag', 'ment"\n}'];
+  const context = vm.createContext({ URL, URLSearchParams, TextEncoder,
+    NodeFilter: { SHOW_TEXT: 4 }, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    chrome: { runtime: { id: 'fixture', onMessage: { addListener(value) { handler = value; } } } },
+    document: { title: '', contentType: 'application/json', body: {}, querySelectorAll: () => [],
+      createTreeWalker() {
+        const nodes = chunks.map(textContent => ({ textContent, parentElement: parent }));
+        return { nextNode: () => nodes.shift() };
+      } } });
+  vm.runInContext(buildTextObserverScript(true, true, null, true, true, null, false, true), context);
+  const read = privateValues => {
+    let result;
+    handler({ kind: 'read_rendered_text', privateValues, includeControls: false },
+      { id: 'fixture' }, value => { result = value; });
+    return result.text;
+  };
+  assert.equal(read([]), chunks.join(''));
+  assert.equal(read(['fragment']), '');
+});
+
 test('the isolated HTTP error reader pages every visible line and refuses protected documents', () => {
   let handler, hasPassword = false;
   const parent = { parentElement: null, closest: () => null, getAttribute: () => null,

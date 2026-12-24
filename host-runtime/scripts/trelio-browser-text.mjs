@@ -369,7 +369,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     if (!panelHandles.has(node)) panelHandles.set(node, crypto.randomUUID());
     return panelHandles.get(node);
   };
-  const normalize = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '').replace(/\s+/gu, ' ').trim();
+  const cleanText = value => String(value || '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/gu, '');
+  const normalize = value => cleanText(value).replace(/\s+/gu, ' ').trim();
   const clean = (value, limit) => sliceUtf16CodePoints(normalize(value), 0, limit);
   const compact = value => value.replace(/\s+/gu, '');
   const hidden = (element, transparentNativeControl = false, allowVisibilityOverride = false) => {
@@ -882,6 +883,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         privatePanel: { document: panelHandle(source), controls: [{ ...control, id: panelHandle(element) }] } });
     }
     let lines = [];
+    // Chromium wraps text documents in a visible PRE. HTML whitespace
+    // normalization would change JSON strings, indentation and blank lines.
+    // Keep the existing visibility, secret filtering and pagination below.
+    const textDocument = readDom && source.contentType !== 'text/html';
+    let previousPre;
     const needle = query.toLocaleLowerCase();
     let visited = 0, characters = 0, scanLimited = protectedContent;
     const walker = source.createTreeWalker(source.body || source.documentElement, NodeFilter.SHOW_TEXT);
@@ -892,18 +898,24 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // Keep long rendered nodes pageable; cap only the total scan, not an
       // arbitrary per-node prefix that would silently lose an ad description.
       const remaining = 100_000 - characters;
-      const normalized = normalize(node.textContent);
+      const pre = textDocument && parent.localName === 'pre' ? parent : null;
+      const normalized = pre ? cleanText(node.textContent) : normalize(node.textContent);
       if (containsPrivateValue(normalized)) continue;
       const rendered = sliceUtf16CodePoints(normalized, 0, remaining + 1);
       if (rendered.length > remaining) scanLimited = true;
       const value = sliceUtf16CodePoints(rendered, 0, remaining);
       if (!value) continue;
-      characters += value.length + 1;
-      lines.push(value);
+      // The parser can split a long value between adjacent text nodes.
+      // Inserting a newline at such a boundary would corrupt the document.
+      if (pre && pre === previousPre) lines[lines.length - 1] += value;
+      else lines.push(value);
+      characters += value.length + (pre ? 0 : 1);
+      previousPre = pre;
     }
-    if (omittedValues.length && lines.length > 1) {
+    if (omittedValues.length) {
       // Rendered copies can span adjacent text nodes, for example when a site
-      // styles the digits of a code individually. Search the bounded, joined
+      // styles the digits of a code individually or a single PRE was split
+      // into several nodes by Chromium. Search the bounded, joined
       // text and remove the source lines before a query or cursor can expose
       // the fragments. Field values and the matching offsets stay local.
       const starts = [];
@@ -935,7 +947,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     catch { return respond({ error: 'invalid_input' }); }
     // Error content is data only. It never includes a control, link target,
     // title from an authorization surface or a frame that could be clicked.
-    if (errorPage) return respond({ ...page, scanLimited });
+    // Error receipts allow LF only. Keep the same UTF-16 offsets when a
+    // preformatted error document uses tabs for indentation.
+    if (errorPage) return respond({ ...page, text: page.text.replace(/[\t\r]/gu, ' '), scanLimited });
     const { text, nextOffset } = page;
     const controls = [];
     const panelActions = message.panelInput === true && embeddedControls !== undefined && !protectedContent ? [] : null;

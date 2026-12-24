@@ -1223,8 +1223,13 @@ publication tooling также остаются вне этого публичн
   отдельный reviewed file-button click временно маршрутизирует native Document
   GET на Request stage по [контракту вложений](docs/visual-browser.md#входящие-вложения),
   без чтения request headers/body, XHR или POST replay. В остальном guard остаётся response-only,
-  без чтения body/headers в MCP. Headerless HTTP redirects разрешаются по status;
-  конечный main document требует HTML и не может стать download. MIME exception
+  без чтения body/headers в MCP. Headerless HTTP redirects разрешаются по status.
+  Основной документ в обычном режиме `use_trelio_browser` допускает также
+  [текстовые документы](docs/visual-browser.md#standalone-text-documents).
+  Используй фактический тип ответа и отрисованный текст. Проверяй первый
+  переход с пустой вкладки и сохранность пробелов в JSON при чтении частями.
+  Защищённый режим, навыки и вложенные фреймы по-прежнему требуют HTML.
+  Загрузка файла остаётся отдельной операцией. MIME exception
   DNR даётся exact tab только после включения Fetch и auto-attach вложенных
   фреймов. Новые popups сохраняют строгий DNR default. Вложенная страница
   проходит тот же status-aware Fetch guard, включая отдельный Chromium target
