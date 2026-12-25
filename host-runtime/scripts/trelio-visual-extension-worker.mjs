@@ -2720,21 +2720,29 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     if (op === 'manual-completion-probe' || op === 'authentication-resume') {
       const login = op === 'authentication-resume';
-      const permitted = login ? config.authentication && config.profileAuthentication && !config.manualCompletion : config.manualCompletion;
+      const standalone = login && config.standaloneBrowser && !config.authentication;
+      const permitted = login ? (standalone || config.authentication) && config.profileAuthentication && !config.manualCompletion : config.manualCompletion;
       if (!permitted || authenticating || Object.keys(args).length) throw Error('invalid_input');
       if (!manual && manualResumeReceipt?.operation === op) return { state: manualResumeReceipt.state };
       if (!manual) throw Error('invalid_input');
       await guardUpdate;
       if (guardFailed) throw documentBlocked(guardDiagnostic);
       const tab = await selected(), generation = navigationGeneration(tab.id);
+      // Only the active HTTPS document can take over from a visible login.
+      // Preserve the previous stop/save path for HTTP. An uncertain HTTPS
+      // document must never trigger that destructive path.
+      if (standalone && (!tab.active || tab.status === 'loading')) return { state: 'unknown' };
+      if (standalone && new URL(tab.url).protocol === 'http:') return { state: 'save_profile' };
       const publicSearch = !login && Boolean(config.manualSearchParameter);
       if (documentFailures.has(tab.id) || !publicSearch && httpFailures.has(tab.id))
         throw documentBlocked(documentFailures.get(tab.id));
       const query = publicSearch ? new URL(config.initialUrl).searchParams.get(config.manualSearchParameter) : undefined;
-      const probe = () => chrome.tabs.sendMessage(tab.id, { kind: op, ...(publicSearch ? { query } : {}) }, { frameId: 0 });
+      const probe = () => chrome.tabs.sendMessage(tab.id, { kind: op, ...(publicSearch ? { query } : {}),
+        ...(standalone ? { standalone: true } : {}) }, { frameId: 0 });
       const sameDocument = async () => {
         const after = await selected();
         return generation === navigationGeneration(tab.id) && after.id === tab.id && after.url === tab.url
+          && (!standalone || after.active && after.status !== 'loading')
           && !guardFailed && !documentFailures.has(tab.id) && !stopping && Date.now() < config.deadlineAt;
       };
       const evidence = await probe();
@@ -2865,7 +2873,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (op === 'ready') {
       // The legacy private transition has no document proof. A profile
       // login must go through the guarded resume or the host's normal stop.
-      if (config.authentication && config.profileAuthentication) throw Error('invalid_input');
+      if ((config.authentication || config.standaloneBrowser) && config.profileAuthentication) throw Error('invalid_input');
       manual = false; frame = undefined; await installRules(); return { state: 'saved_unverified' };
     }
     if (op === 'close-windows' || (op === 'fixture-close-windows' && config.fixtureOnly)) {

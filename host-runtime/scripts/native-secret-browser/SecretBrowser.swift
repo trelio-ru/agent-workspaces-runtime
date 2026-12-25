@@ -32,11 +32,13 @@ final class NativeLease {
 
 enum Stop: Error {
     case failed(String)
+    case ambiguous(AmbiguousTarget)
     case unavailable(String)
     case bounded(WalkDiagnostic)
 }
 // Only these closed structural dimensions may leave the native process. They
 // contain no app/page identity, DOM attributes, URLs, paths or field values.
+enum AmbiguousTarget: String { case tab, frame, field, button }
 enum WalkStage: String { case documentDiscovery = "document_discovery", frameDiscovery = "frame_discovery", fieldResolution = "field_resolution", activationResolution = "activation_resolution" }
 enum WalkLimit: String { case nodeCount = "node_count", deadline }
 struct WalkDiagnostic { let stage: WalkStage; let limit: WalkLimit }
@@ -57,11 +59,12 @@ struct Request: Decodable {
     let values: [String: String]?
 }
 func reply(_ status: String, _ reason: String? = nil, _ diagnostic: WalkDiagnostic? = nil,
-           application: String? = nil, accessOwner: String? = nil) {
+           application: String? = nil, accessOwner: String? = nil, ambiguity: AmbiguousTarget? = nil) {
     var object: [String: Any] = ["status": status]
     if let reason = reason { object["reasonCode"] = reason }
     if let application = application { object["application"] = application }
     if let accessOwner = accessOwner { object["accessOwner"] = accessOwner }
+    if let ambiguity = ambiguity { object["diagnostic"] = ["stage": ambiguity.rawValue] }
     if let diagnostic = diagnostic {
         object["diagnostic"] = ["stage": diagnostic.stage.rawValue, "limit": diagnostic.limit.rawValue]
     }
@@ -288,7 +291,7 @@ final class Session {
                 let documents = try applicationDocuments(source.ax, chrome: source.chrome)
                 exposed = exposed || !documents.isEmpty
                 for document in documents where matches(documentURL(document), step) {
-                    guard found == nil else { throw Stop.failed("field_ambiguous") }
+                    guard found == nil else { throw Stop.ambiguous(.tab) }
                     found = (index, document)
                 }
             }
@@ -344,7 +347,7 @@ final class Session {
                 !CFEqual($0, current) && text($0, kAXRoleAttribute) == "AXWebArea"
             }
             let exact = candidates.filter { matches(documentURL($0), target) }
-            guard exact.count <= 1 else { throw Stop.failed("field_ambiguous") }
+            guard exact.count <= 1 else { throw Stop.ambiguous(.frame) }
             guard let next = exact.first else {
                 if candidates.isEmpty || candidates.allSatisfy({ documentURL($0) == nil || documentURL($0) == "about:blank" }) {
                     throw Stop.failed("field_not_found")
@@ -384,7 +387,7 @@ final class Session {
             // Inspect boundary visibility only on a miss, so a ready form's
             // repeated pre-setter checks perform no extra native AX requests.
             guard !found.isEmpty else { throw Stop.failed(missingControlReason(document, nodes)) }
-            guard found.count == 1 else { throw Stop.failed("field_ambiguous") }
+            guard found.count == 1 else { throw Stop.ambiguous(button ? .button : .field) }
             let target = found[0]
             guard (attribute(target, kAXEnabledAttribute) as? Bool) == true, visible(target, in: document) else {
                 throw Stop.failed("field_not_found")
@@ -406,7 +409,7 @@ final class Session {
         }
         let fields = try step.fields.map { try find($0, button: false) }
         for index in fields.indices {
-            guard !fields[..<index].contains(where: { CFEqual($0, fields[index]) }) else { throw Stop.failed("field_ambiguous") }
+            guard !fields[..<index].contains(where: { CFEqual($0, fields[index]) }) else { throw Stop.ambiguous(.field) }
         }
         let button = try step.submitId.map { try find(Field(fieldKey: "", id: $0, passwordInput: nil), button: true) }
         return (fields, button)
@@ -428,7 +431,7 @@ final class Session {
                     let matches = nodes.filter {
                         text($0, "AXDOMIdentifier") == activationId && belongs($0, to: document)
                     }
-                    guard matches.count <= 1 else { throw Stop.failed("field_ambiguous") }
+                    guard matches.count <= 1 else { throw Stop.ambiguous(.button) }
                     guard let action = matches.first,
                           (attribute(action, kAXEnabledAttribute) as? Bool) == true,
                           visible(action, in: document) else {
@@ -552,7 +555,7 @@ final class Session {
                 var found: AXUIElement?
                 while Date() < deadline {
                     let docs = try Session.documents(container)
-                    if docs.count > 1 { throw Stop.failed("field_ambiguous") }
+                    if docs.count > 1 { throw Stop.ambiguous(.tab) }
                     if let next = docs.first {
                         if !matches(documentURL(next), step) && !matches(documentURL(next), steps[index - 1]) {
                             throw Stop.failed("target_url_changed")
@@ -685,6 +688,7 @@ while let line = readLine(strippingNewline: true) {
         break
     }
       catch Stop.bounded(let diagnostic) { reply("failed", "timeout", diagnostic); break }
+      catch Stop.ambiguous(let target) { reply("failed", "field_ambiguous", ambiguity: target); break }
       catch Stop.failed(let reason) { reply("failed", reason); break }
       catch { reply("failed", "adapter_error"); break }
 }

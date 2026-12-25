@@ -241,6 +241,11 @@ func expect(_ reason: String, _ operation: () throws -> Void) {
     catch Stop.failed(let actual) { precondition(actual == reason, "Unexpected closed reason") }
     catch { preconditionFailure("Unexpected error") }
 }
+func expectAmbiguity(_ target: AmbiguousTarget, _ operation: () throws -> Void) {
+    do { try operation(); preconditionFailure("Expected ambiguous target") }
+    catch Stop.ambiguous(let actual) { precondition(actual == target, "Wrong ambiguous target") }
+    catch { preconditionFailure("Unexpected error") }
+}
 
 // Signed Chrome on macOS can start in a mode that exposes native windows
 // without any web document. No locator can bind until the web tree appears.
@@ -300,7 +305,7 @@ let duplicateChromeDocument = FixtureElement("AXWebArea"); duplicateChromeDocume
 coldWindow.nodes = []
 coldChrome.onEnhancedAccessibility = { coldWindow.append(chromeForm) }
 siblingChrome.onEnhancedAccessibility = { siblingChrome.append(duplicateChromeDocument) }
-expect("field_ambiguous") {
+expectAmbiguity(.tab) {
     _ = try Session.selectDocument([(coldChrome, true), (siblingChrome, true)], step: chromeStep, needsPress: true)
 }
 
@@ -330,9 +335,9 @@ precondition(!matchesField(phone, phoneField))
 phone.name = nil
 let duplicatePlaceholder = FixtureElement("AXTextField"); duplicatePlaceholder.placeholder = phone.placeholder
 duplicatePlaceholder.shown = false; login.append(duplicatePlaceholder)
-expect("field_ambiguous") { _ = try Session.controls(login, loginStep) }
+expectAmbiguity(.field) { _ = try Session.controls(login, loginStep) }
 duplicatePlaceholder.name = phone.placeholder // Explicit and placeholder matches must also conflict.
-expect("field_ambiguous") { _ = try Session.controls(login, loginStep) }
+expectAmbiguity(.field) { _ = try Session.controls(login, loginStep) }
 login.nodes.removeLast()
 phone.writable = false
 expect("field_value_unsettable") { _ = try Session.controls(login, loginStep) }
@@ -355,7 +360,7 @@ for id in ["floatingLabelInput11", "floatingLabelInput14"] {
         precondition(selected.0.count == 1 && selected.0[0] === input && selected.1 == nil)
         let duplicate = FixtureElement("AXTextField", id); duplicate.secure = true; duplicate.shown = false
         signup.append(duplicate)
-        expect("field_ambiguous") { _ = try Session.controls(signup, plan) }
+        expectAmbiguity(.field) { _ = try Session.controls(signup, plan) }
         signup.nodes.removeLast()
     }
 }
@@ -373,8 +378,14 @@ let resolved = try Session.controls(document, step)
 precondition(resolved.0.count == 2 && resolved.0[1] === password)
 let duplicate = FixtureElement("AXTextField", "password")
 document.append(duplicate)
-expect("field_ambiguous") { _ = try Session.controls(document, step) }
+expectAmbiguity(.field) { _ = try Session.controls(document, step) }
 document.nodes.removeLast()
+document.append(FixtureElement("AXButton", "submit"))
+document.append(FixtureElement("AXButton", "submit"))
+let duplicateSubmit = Step(targetOrigin: step.targetOrigin, targetUrlSha256: step.targetUrlSha256,
+                           fields: step.fields, activationId: nil, submitId: "submit")
+expectAmbiguity(.button) { _ = try Session.controls(document, duplicateSubmit) }
+document.nodes.removeLast(2)
 password.writable = false
 expect("field_value_unsettable") { _ = try Session.controls(document, step) }
 password.writable = true
@@ -417,12 +428,12 @@ let sameFields = try Session.controls(leaf, framed)
 precondition(sameFields.0.count == 2)
 let duplicateName = FixtureElement("AXTextField"); duplicateName.name = frameUser.name
 nested.append(duplicateName)
-expect("field_ambiguous") { _ = try Session.controls(leaf, framed) }
+expectAmbiguity(.field) { _ = try Session.controls(leaf, framed) }
 nested.nodes.removeLast()
 // Same URL in two immediate children is ambiguous, including a hidden one.
 let duplicateFrame = FixtureElement("AXWebArea"); duplicateFrame.url = frameURL; duplicateFrame.shown = false
 document.append(duplicateFrame)
-expect("field_ambiguous") { _ = try Session.boundDocument(document, framed) }
+expectAmbiguity(.frame) { _ = try Session.boundDocument(document, framed) }
 document.nodes.removeLast()
 nested.url = "https://other.example.test/form"
 expect("target_url_changed") { try Session.checkBoundDocument(document, leaf, pinned, framed) }

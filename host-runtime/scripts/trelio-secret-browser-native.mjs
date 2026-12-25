@@ -95,12 +95,18 @@ const accessRequiredHint = (owner) => {
 
 const NATIVE_TRAVERSAL_STAGES = new Set(["document_discovery", "frame_discovery", "field_resolution", "activation_resolution"]);
 const NATIVE_TRAVERSAL_LIMITS = new Set(["node_count", "deadline"]);
-// Native diagnostics are an optional closed pair, never exception text, an AX
-// attribute, a URL or an app identifier. Keep the backend outcome ABI as timeout
-// and reject malformed detail before it can become a model-visible message.
+// The same public reason covers several native targets. Only a fixed label,
+// never helper prose, a selector or an AX/UIA attribute, enters the error.
+const AMBIGUOUS_TARGETS = new Map([
+  ["tab", "вкладку"], ["frame", "вложенный фрейм"], ["field", "поле"], ["button", "кнопку"],
+]);
 const nativeTraversalDiagnostic = (reply) => {
   if (reply?.diagnostic === undefined) return null;
   const diagnostic = reply.diagnostic;
+  if (reply.status === "failed" && reply.reasonCode === "field_ambiguous"
+    && diagnostic && Object.keys(diagnostic).join(",") === "stage" && AMBIGUOUS_TARGETS.has(diagnostic.stage)) {
+    return diagnostic;
+  }
   if (reply.status !== "failed" || reply.reasonCode !== "timeout" || !diagnostic || Array.isArray(diagnostic)
     || typeof diagnostic !== "object" || Object.keys(diagnostic).sort().join(",") !== "limit,stage"
     || !NATIVE_TRAVERSAL_STAGES.has(diagnostic.stage) || !NATIVE_TRAVERSAL_LIMITS.has(diagnostic.limit)) {
@@ -673,6 +679,8 @@ const prepareSecretBrowserSessionInternal = async ({
       } else if (missingDocument) {
         message = "Не найден native документ с точным адресом исходной вкладки. Секрет не запрошен. "
           + nativeDocumentRecoveryHint(canRetrySameTab);
+      } else if (reasonCode === "field_ambiguous" && traversalDiagnostic) {
+        message = `Не удалось однозначно определить ${AMBIGUOUS_TARGETS.get(traversalDiagnostic.stage)}. Секрет не запрошен.`;
       } else if (traversalDiagnostic) {
         message = `Native обход остановлен: stage=${traversalDiagnostic.stage}; limit=${traversalDiagnostic.limit}. Секрет не запрошен этой попыткой для подстановки. Увеличение лимитов и повтор выдачи значения не разрешены этим отказом.`;
       } else if (ready.status === "failed" && ready.reasonCode === "field_not_found") {

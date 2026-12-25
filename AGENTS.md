@@ -2374,8 +2374,11 @@ namespace команд и URI карточек доступны старым к�
   subset, rendered nodes, frame checks and field exclusions. No DOM reader in
   protected sessions, manual sign-in or signed skills. Test both modes, legacy
   restoration, credential redaction and fallback with the same account.
-  Ordinary work is headless. Visible setup uses the same profile and
-  stops before `ready` saves it. File downloads consume one fresh coordinate
+  Ordinary work starts headless. After owner confirmation, `ready` resumes
+  the same visible HTTPS document under the work guards. Verify sign-in with
+  a fresh observation. Save the stopped profile on close. Test a blocked form,
+  a racing navigation and a tab-only export in both modes.
+  File downloads consume one fresh coordinate
   frame and reuse the private receipt, without accepting a URL, destination
   path or inline CSV. Test ordinary catalogue/call dispatch, cross-owner
   isolation, named profile selection/reuse, real manual handoff, restored
@@ -3081,6 +3084,8 @@ same runtime contract. Cover actual skill/import/bootstrap child processes.
 
 Agent Secrets используют приватный каталог для файлов. Для stdin проверяй
 полную запись и ранний выход реального процесса через одноразовый checkout.
+При неоднозначности нативной подстановки передавай только тип цели из
+закрытого списка. Сохраняй отказ до запроса секрета без повторного ввода.
 [Контракт выдачи](docs/agent-skills-and-secrets.md#agent-secrets).
 При [правке карточки](docs/agent-skills-and-secrets.md#secret-edit) сохраняй
 пропущенные поля и исходные ключи TOTP. Для метаданных checkout не нужен.

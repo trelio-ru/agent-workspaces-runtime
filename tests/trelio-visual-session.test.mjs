@@ -69,6 +69,17 @@ test('profile size failure crosses the local control boundary with a readable li
   assert.equal(legacy.diagnostic.code, 'storage_unavailable');
 });
 
+test('standalone login guidance waits for the owner and verifies the open tab before navigating', () => {
+  const instruction = (operation, result) =>
+    JSON.parse(visualMcpResult(result, { standaloneOperation: operation }).content[0].text).instruction;
+  const manual = visualStatus('manual_input_required', 'none', {
+    sessionId: randomUUID(), hasStoredSession: false, manualWindowPresentation: 'focused',
+  });
+  assert.match(instruction('wait', manual), /user confirms completion.*ready.*same profileId.*read-text/u);
+  assert.match(instruction('ready', visualStatus('ready')), /read-text.*without navigating/u);
+  assert.equal(instruction('ready', visualStatus('saved_unverified')), undefined);
+});
+
 test('standalone browser recovery checks the interrupted step after reopening', () => {
   for (const reason of ['session_closed', 'browser_process_lost', 'lease_expired']) {
     const failure = visualStatus('error', reason);
@@ -1212,8 +1223,8 @@ test('standalone browser exercises every MCP operation against real pages and ch
     assert.equal((await inProfile({ ...claim, owner: sibling }, 'close')).reason, 'session_busy');
     const saved = await inProfile(claim, 'ready');
     assert.equal(saved.state, 'saved_unverified', JSON.stringify(saved));
-    // Completing manual login saves and stops Chromium, but the worker still
-    // owns the session until close. Release it before a cold restore.
+    // This HTTP fixture still stops and saves. The HTTPS handoff is covered
+    // by the native extension suite. Release the worker before a cold restore.
     assert.equal((await inProfile(claim, 'close')).state, 'closed');
     await waitForRelease(claim.active);
   };

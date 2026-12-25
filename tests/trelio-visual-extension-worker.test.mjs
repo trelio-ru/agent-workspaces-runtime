@@ -194,7 +194,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     attachmentDownloads: Boolean(pngCodec || svgWire),
     semanticControls: !image,
     browserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
-    ...(authenticationMessage?{authentication:true}:{}), ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context, pageAddress);
+    ...(authenticationMessage && !standaloneBrowser ? { authentication: true } : {}),
+    ...(bootstrapUrl?{bootstrapUrl}:{}), deadlineAt: clock.now() + leaseMs }, context, pageAddress);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
   const dispatch = async (operation, args = {}) => {
@@ -1408,11 +1409,13 @@ test('manual handoff falls back to attention when focus is refused and keeps the
   assert.deepEqual(worker.windowUpdates, [...attempt, ...attempt]);
 });
 
-test('profile handoff rechecks the signed document after restoring guards and never replays login', async () => {
+for (const standaloneBrowser of [false, true]) test(
+  `profile handoff rechecks the same document without replaying login, standalone=${standaloneBrowser}`, async () => {
   const success = { state: 'success', documentId: '00000000-0000-4000-8000-000000000001' };
   let evidence = [{ state: 'unknown' }];
-  const worker = await dialogWorker({ manual: true, profileAuthentication: true, authenticationMessage(message, target) {
+  const worker = await dialogWorker({ manual: true, profileAuthentication: true, standaloneBrowser, authenticationMessage(message, target) {
     assert.equal(message.kind, 'authentication-resume');
+    assert.equal(message.standalone === true, standaloneBrowser);
     assert.equal(target.frameId, 0);
     return evidence.shift();
   } });

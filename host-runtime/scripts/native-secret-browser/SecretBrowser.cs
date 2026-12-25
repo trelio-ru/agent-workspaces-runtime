@@ -21,7 +21,13 @@ using System.Windows.Automation;
 internal sealed class Stop : Exception {
     internal readonly string Status;
     internal readonly string Reason;
-    internal Stop(string reason, bool unavailable = false) { Reason = reason; Status = unavailable ? "unavailable" : "failed"; }
+    // Keep UIA identity and values inside the process. Only the kind of
+    // ambiguous match is useful to the caller before a protected fill.
+    internal readonly string Ambiguity;
+    internal static Stop Ambiguous(string stage) { return new Stop("field_ambiguous", false, stage); }
+    internal Stop(string reason, bool unavailable = false, string ambiguity = null) {
+        Reason = reason; Status = unavailable ? "unavailable" : "failed"; Ambiguity = ambiguity;
+    }
 }
 internal sealed class NativeLease : IDisposable {
     private readonly Mutex mutex;
@@ -215,7 +221,7 @@ internal sealed class Session {
         var field = new Field { id = id, passwordInput = passwordInput, accessibleName = accessibleName };
         var candidates = nodes.Where(element => MatchesField(element, field) && Belongs(element, doc)).ToArray();
         if (candidates.Length == 0) throw new Stop("field_not_found");
-        if (candidates.Length != 1) throw new Stop("field_ambiguous");
+        if (candidates.Length != 1) throw Stop.Ambiguous(isButton ? "button" : "field");
         var target = candidates[0];
         var state = target.Current;
         if (!state.IsEnabled || state.IsOffscreen || state.BoundingRectangle.IsEmpty
@@ -242,7 +248,7 @@ internal sealed class Session {
             // with a matching field but a different URL never participates.
             var children = Walk(current, true).Where(node => !Equal(node, current) && IsDocument(node)).ToArray();
             var exact = children.Where(node => MatchesTarget(DocumentUrl(node), target.targetOrigin, target.targetUrlSha256)).ToArray();
-            if (exact.Length > 1) throw new Stop("field_ambiguous");
+            if (exact.Length > 1) throw Stop.Ambiguous("frame");
             if (exact.Length == 0) {
                 if (children.Length == 0 || children.All(node => DocumentUrl(node) == null || DocumentUrl(node) == "about:blank"))
                     throw new Stop("field_not_found");
@@ -274,7 +280,7 @@ internal sealed class Session {
         var nodes = Walk(doc, true);
         var result = step.fields.Select(field => Find(nodes, doc, field.id, false, field.passwordInput, field.accessibleName)).ToArray();
         if (result.Where((target, index) => result.Take(index).Any(previous => Equal(target, previous))).Any())
-            throw new Stop("field_ambiguous");
+            throw Stop.Ambiguous("field");
         button = step.submitId == null ? null : Find(nodes, doc, step.submitId, true);
         return result;
     }
@@ -286,7 +292,7 @@ internal sealed class Session {
                 var nodes = Walk(doc, true);
                 var matches = nodes.Where(element => element.Current.AutomationId == step.activationId
                     && Belongs(element, doc)).ToArray();
-                if (matches.Length > 1) throw new Stop("field_ambiguous");
+                if (matches.Length > 1) throw Stop.Ambiguous("button");
                 if (matches.Length == 0 || !matches[0].Current.IsEnabled || matches[0].Current.IsOffscreen
                     || matches[0].Current.BoundingRectangle.IsEmpty) {
                     Thread.Sleep(100);
@@ -357,7 +363,7 @@ internal sealed class Session {
             if (exposed == 0) throw new Stop("accessibility_unavailable", true);
             throw new Stop("target_url_changed");
         }
-        if (candidates.Count != 1) throw new Stop("field_ambiguous");
+        if (candidates.Count != 1) throw Stop.Ambiguous("tab");
         process = candidates[0].Item1;
         startedAt = process.StartTime;
         window = candidates[0].Item2;
@@ -386,7 +392,7 @@ internal sealed class Session {
                 AutomationElement next = null;
                 while (clock.Elapsed.TotalSeconds < 20) {
                     var documents = Documents(container).ToArray();
-                    if (documents.Length > 1) throw new Stop("field_ambiguous");
+                    if (documents.Length > 1) throw Stop.Ambiguous("tab");
                     if (documents.Length == 1) {
                         var candidate = documents[0];
                         if (!Matches(DocumentUrl(candidate), step) && !Matches(DocumentUrl(candidate), steps[index - 1]))
@@ -438,9 +444,10 @@ internal sealed class Session {
 }
 internal static class Program {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
-    private static void Reply(string status, string reason = null, string application = null) {
-        var reply = new Dictionary<string, string> { { "status", status } };
+    private static void Reply(string status, string reason = null, string application = null, string ambiguity = null) {
+        var reply = new Dictionary<string, object> { { "status", status } };
         if (reason != null) reply.Add("reasonCode", reason);
+        if (ambiguity != null) reply.Add("diagnostic", new { stage = ambiguity });
         if (application != null) reply.Add("application", application);
         Console.WriteLine(Json.Serialize(reply));
         Console.Out.Flush();
@@ -465,7 +472,7 @@ internal static class Program {
                         Reply("succeeded");
                         return 0;
                     } else throw new Stop("adapter_error");
-                } catch (Stop error) { Reply(error.Status, error.Reason); return 1; }
+                } catch (Stop error) { Reply(error.Status, error.Reason, ambiguity: error.Ambiguity); return 1; }
                   catch { Reply("failed", "adapter_error"); return 1; }
             }
         }

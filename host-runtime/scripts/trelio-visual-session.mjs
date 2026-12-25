@@ -1654,9 +1654,13 @@ export function installVisualAuthentication(definition, manualCompletion, select
     if (sender.id !== chrome.runtime.id) return;
     try {
       if (message?.kind === 'authentication-resume') {
-        // Only the signed application document can end this handoff. A form
-        // or a second-factor overlay may still cover a mounted workspace.
-        // Emit the isolated document nonce only on success, never form data.
+        // Standalone ready confirms the owner's handoff, not site login.
+        // The isolated nonce binds both probes to this same HTTPS document.
+        // Never send form data or let a signed skill skip its success checks.
+        if (message.standalone && !definition && !manualCompletion) {
+          const ready = location.protocol === 'https:' && document.readyState === 'complete' && !sensitive();
+          respond(ready ? { state: 'success', documentId } : { state: 'unknown' }); return;
+        }
         const ready = document.readyState === 'complete' && !sensitive()
           && definition?.success.some(item => item.documentPath && onDocument(item) && unique(item.selector))
           && !definition.steps.some(step => step.origin === location.origin

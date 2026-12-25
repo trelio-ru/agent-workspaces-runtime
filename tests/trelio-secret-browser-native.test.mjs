@@ -881,6 +881,27 @@ test("macOS production resolver binds explicit nested documents and rejects stal
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+for (const [stage, label] of [["tab", "вкладку"], ["frame", "вложенный фрейм"], ["field", "поле"], ["button", "кнопку"]]) {
+  test(`ambiguous native ${stage} explains the preflight refusal without retry or secret delivery`, async () => {
+    const f = fixture({ status: "failed", reasonCode: "field_ambiguous", diagnostic: { stage } });
+    await assert.rejects(prepareSecretBrowserSession(f.args), error => {
+      assert.equal(error.reasonCode, "field_ambiguous");
+      assert.equal(error.preflight, true);
+      assert.ok(error.message.includes(label));
+      return true;
+    });
+    assert.deepEqual(f.requests.map(request => request.command), ["prepare"]);
+    assert.equal(f.chromePreflights, 0);
+    assert.ok(f.closed);
+  });
+}
+test("native ambiguity cannot reflect arbitrary page data", async () => {
+  for (const diagnostic of [{ stage: "CANARY" }, { stage: "field", name: "CANARY" }]) {
+    const f = fixture({ status: "failed", reasonCode: "field_ambiguous", diagnostic });
+    await assert.rejects(prepareSecretBrowserSession(f.args), error =>
+      error.reasonCode === "adapter_error" && !error.message.includes("CANARY"));
+  }
+});
 // Timeout details remain local closed diagnostics; they cannot become another
 // browser selection or a value-consuming retry, even for an otherwise auto plan.
 for (const stage of ["document_discovery", "frame_discovery", "field_resolution", "activation_resolution"]) {
@@ -1203,6 +1224,7 @@ while let line = readLine() {
   else if line.contains("bad-owner") { reply("unavailable", "access_required", accessOwner: "CANARY-owner") }
   else if line.contains("wrong-status") { reply("ready", accessOwner: "codex") }
   else if line.contains("denied") { reply("unavailable", "access_required", accessOwner: "chatgpt") }
+  else if line.contains("ambiguous") { reply("failed", "field_ambiguous", ambiguity: .frame) }
   else if line.contains("valid") { reply("failed", "timeout", WalkDiagnostic(stage: .documentDiscovery, limit: .nodeCount)) }
   else { let raw = #"{"status":"failed","reasonCode":"timeout","diagnostic":{"stage":"document_discovery","limit":"deadline","url":"CANARY-private-detail"}}"#; FileHandle.standardOutput.write(Data(raw.utf8)); FileHandle.standardOutput.write(Data([10])) }
 }
@@ -1210,11 +1232,14 @@ while let line = readLine() {
     const main = path.join(directory, "main.swift"), executable = path.join(directory, "fixture");
     await fs.writeFile(main, code);
     await promisify(execFile)("/usr/bin/swiftc", [main, "-o", executable], { timeout: 20_000 });
-    for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app", "bad-owner", "wrong-status", "denied"]) {
+    for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app", "bad-owner", "wrong-status", "denied", "ambiguous"]) {
       const channel = openNativeSecretBrowserChannel({ executable });
       try {
         if (command === "valid") assert.deepEqual(await channel.request({ command }), {
           status: "failed", reasonCode: "timeout", diagnostic: { stage: "document_discovery", limit: "node_count" },
+        });
+        else if (command === "ambiguous") assert.deepEqual(await channel.request({ command }), {
+          status: "failed", reasonCode: "field_ambiguous", diagnostic: { stage: "frame" },
         });
         else if (command === "denied") assert.deepEqual(await channel.request({ command }), {
           status: "unavailable", reasonCode: "access_required", accessOwner: "chatgpt",

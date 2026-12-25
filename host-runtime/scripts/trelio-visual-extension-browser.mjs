@@ -1062,9 +1062,10 @@ export class ExtensionVisualBrowser {
     const privateClipboard = this.tablePaste && this.#headless && !manual && !this.standaloneBrowser;
     const captureCopyLink = this.captureCopyLink && this.#headless && !manual && !this.standaloneBrowser;
     const config = { privateClipboard, captureCopyLink, endpoint: `ws://127.0.0.1:${this.#server.address().port}/extension`, token, origins: this.origins, domains: this.domains, externalNavigation: this.externalNavigation, profileAuthentication: this.profileAuthentication, matches, initialUrl: url, ...(bootstrap ? { bootstrapUrl: bootstrap.url } : {}), manual, deadlineAt: this.lease.deadlineAt, observationMode: this.observationMode, standaloneBrowser: this.standaloneBrowser, referenceRoutes: this.referenceRoutes, attachmentDownloads: this.attachmentDownloads, attachmentRedirectDomains: this.attachmentRedirectDomains, attachmentFilePolicy: this.attachmentFilePolicy, audioDownloads: this.audioDownloads, fileUploads: this.fileUploads, fileUploadPickerPaths: this.fileUploadPickerPaths, authentication: Boolean(this.authentication), manualCompletion: Boolean(this.manualCompletion), ...(this.#browserSecrets ? { browserSecrets: true } : {}), fixtureOnly: this.policy.fixtureOnly,
-      // The response guard and the isolated reader must agree about the
-      // current launch. A protected launch of a normal profile stays protected.
-      domAccess: this.domAccess && !manual, semanticControls: this.semanticControls, redactCredentialForms,
+      // The extension also serves the work phase of this same visible tab.
+      // The host and worker block observations while manual. Installing the
+      // normal reader only after handoff would require reloading the document.
+      domAccess: this.domAccess, semanticControls: this.semanticControls, redactCredentialForms,
       ...(this.#manualSearchParameter ? { manualSearchParameter: this.#manualSearchParameter } : {}),
       ...(this.testHeadless ? { fixtureHeadless: true } : {}) };
     const vectorThumbnails = !this.standaloneBrowser && this.attachmentFilePolicy !== null;
@@ -1407,13 +1408,12 @@ export class ExtensionVisualBrowser {
   }
   async #completeManualInput() {
     if (!this.#manual) return this.#status();
-    // A visible profile login with exact signed success documents can hand
-    // back the live tab. Closing it would lose in-memory application state
-    // and can open a beforeunload dialog. A headless authentication refusal
-    // is not a human handoff. Other profiles keep their stop/save contract.
+    // Explicit ready hands a visible standalone tab back to its owner.
+    // Signed skills still require their own exact success documents. Closing
+    // the browser here would discard sessionStorage and in-memory sign-in.
     if (this.#windowsClosed || this.#child?.exitCode === 0 || this.#headless
         || !this.profileAuthentication || this.manualCompletion
-        || !this.authentication?.success.every(item => item.documentPath)) return this.#finishBrowser();
+        || (!this.standaloneBrowser && !this.authentication?.success.every(item => item.documentPath))) return this.#finishBrowser();
     if (!this.#manualWindowPresentation) return this.#status();
 
     const result = await this.#send('authentication-resume');
@@ -1421,6 +1421,7 @@ export class ExtensionVisualBrowser {
     // Missing evidence must never trigger a close, reload or new login.
     if (this.#closed || this.#terminal) return this.#status();
     if (this.#windowsClosed || this.#child?.exitCode === 0) return this.#finishBrowser();
+    if (result.state === 'save_profile') return this.#finishBrowser();
     if (result.state === 'error') return visualStatus('error', result.reason, { sessionId: this.sessionId, hasStoredSession: this.#saved });
     if (result.state !== 'document_ready') return this.#status('manual_control_active');
     this.#manual = false;
@@ -1809,15 +1810,16 @@ export class ExtensionVisualBrowser {
       }
       // A fixture may render even the manual window headlessly. Preserve
       // the work-to-login transition there too, so setup opens its own URL
-      // with a fresh observer that cannot inspect the DOM during sign-in.
+      // with observation blocked during sign-in.
       const needsManualLaunch = this.testHeadless ? visualBrowserHeadless(this.presentation, this.#manual) : this.#headless;
       if (operation === 'setup' && this.#child && (needsManualLaunch
-        || !this.#manual && this.#publicSearchParameter(args.url))) {
+        || !this.#manual && (this.standaloneBrowser || this.#publicSearchParameter(args.url)))) {
         // Explicit human setup is a navigation to the reviewed setup URL, not
         // recovery of a business submission. Persist the stopped auth profile
         // before one visible launch; keep this owner/session and original lease.
-        // A later search recovery also needs a fresh binding to its own term
-        // if the previous recovery left the work browser running visibly.
+        // A previous live handoff can leave the work browser visible. A new
+        // standalone setup must still open its requested URL, just as a new
+        // search recovery needs a fresh binding to its own term.
         // No screenshot/input crosses the human gate, and no original action
         // is replayed. Uncertain business writes must be reconciled beforehand.
         const stopped = await this.#finishBrowser({ relaunch: true });

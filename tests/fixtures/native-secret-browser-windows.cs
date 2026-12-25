@@ -93,9 +93,9 @@ internal static class Harness {
             return result;
         }
     }
-    static string Reason(Exception error) {
+    static string Reason(Exception error, string field = "Reason") {
         while (error is TargetInvocationException && error.InnerException != null) error = error.InnerException;
-        var reason = error.GetType().GetField("Reason", BindingFlags.Instance | BindingFlags.NonPublic);
+        var reason = error.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic);
         return reason == null ? error.GetType().Name : (string)reason.GetValue(error);
     }
     static object Prepared() {
@@ -220,7 +220,10 @@ internal static class Harness {
             TextBox duplicate = null;
             window.Dispatcher.Invoke(new Action(() => { password.IsReadOnly = false; duplicate = Input("username"); panel.Children.Insert(0, duplicate); window.UpdateLayout(); }));
             try { Prepared(); throw new Exception("duplicate id was accepted"); }
-            catch (Exception error) { Check(Reason(error) == "field_ambiguous", "ambiguous id must fail before fill"); }
+            catch (Exception error) {
+                Check(Reason(error) == "field_ambiguous", "ambiguous id must fail before fill");
+                Check(Reason(error, "Ambiguity") == "field", "report field scope only");
+            }
             window.Dispatcher.Invoke(new Action(() => { panel.Children.Remove(duplicate); window.UpdateLayout(); }));
             var session = Prepared();
             Fill(session);

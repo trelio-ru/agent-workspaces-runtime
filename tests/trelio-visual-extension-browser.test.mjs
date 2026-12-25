@@ -1499,6 +1499,83 @@ for (const presentation of ['windowed', 'hidden']) test(presentation === 'window
   }
 });
 
+for (const mode of ['normal', 'protected']) test(`standalone ready keeps the live HTTPS document and downloads its export once: ${mode}`, {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 150_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-live-login-')));
+  const keyFile = path.join(directory, 'fixture.key'), certFile = path.join(directory, 'fixture.pem');
+  let browser, listener, pages = 0, downloads = 0, saves = 0;
+  const csv = Buffer.from('item,count\nexample,42\n');
+  const completeLogin = Promise.withResolvers(), rendered = Promise.withResolvers();
+  t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
+  try {
+    // The test site models a human completing a form in the same document.
+    // There is no durable login. Even reloading this URL loses the export.
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', windowsHide: true });
+    const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+    const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
+    const server = https.createServer({ key, cert }, async (request, response) => {
+      if (request.url === '/finish') { await completeLogin.promise; return response.end(); }
+      if (request.url === '/rendered') { rendered.resolve(); return response.end(); }
+      if (request.url === '/export') {
+        downloads++;
+        return response.writeHead(200, { 'Content-Type': 'text/csv',
+          'Content-Disposition': 'attachment; filename="report.csv"' }).end(csv);
+      }
+      if (request.url !== '/login') return response.writeHead(404).end();
+      response.setHeader('Content-Type', 'text/html');
+      if (++pages > 1) return response.end('Signed out');
+      response.end(`<!doctype html><main><input type="password"></main><script>
+        fetch('/finish').then(() => {
+          document.querySelector('main').innerHTML = '<a href="/export">Download CSV</a>';
+          fetch('/rendered');
+        });
+      </script>`);
+    });
+    listener = ownFixtureHttpServer(server, t.signal); await listener.listen();
+    const origin = `https://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({
+      root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+    const store = { directory, async read() {}, async prepare() {}, async write() { saves++; }, close() {} };
+    browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], standaloneBrowser: true,
+      standaloneMode: mode, presentation: 'hidden', externalNavigation: true, profileAuthentication: true,
+      observationMode: 'text', semanticControls: true, attachmentDownloads: true, attachmentFilePolicy: { origins: [] },
+      policy: createVisualOriginPolicy({ origins: [origin], externalNavigation: true, allowLoopback: true }),
+      testTlsSpki: createHash('sha256').update(spki).digest('base64'), lease: { deadlineAt: Date.now() + 120_000 } });
+    const manual = await browser.call('setup', { url: origin + '/login' });
+    assert.equal(manual.state, 'manual_input_required', manual.reason);
+    assert.equal((await browser.call('ready')).reason, 'manual_control_active', 'password still visible');
+    for (const op of ['read-text', 'screenshot']) assert.equal((await browser.call(op)).reason, 'manual_control_active');
+    if (mode === 'normal') assert.equal((await browser.call('read-dom')).reason, 'manual_control_active');
+    completeLogin.resolve();
+    await rendered.promise;
+    for (let i = 0; i < 2; i++) {
+      const resumed = await browser.call('ready');
+      assert.equal(resumed.state, 'ready', resumed.reason);
+      assert.equal(resumed.sessionId, manual.sessionId);
+      assert.equal(saves, 0);
+    }
+    const page = await browser.call('read-text');
+    assert.equal(page.state, 'ready', page.reason);
+    assert.equal(page.sessionId, manual.sessionId);
+    const link = page.controls.find(control => control.label === 'Download CSV');
+    const file = await browser.call('download-attachment', { frameId: page.frameId, x: link.x, y: link.y });
+    assert.equal(file.state, 'ready', file.reason);
+    assert.deepEqual(await fs.readFile(file.filePath), csv);
+    assert.equal((await browser.call('read-dom')).state, mode === 'normal' ? 'ready' : 'error');
+    assert.equal(pages, 1);
+    assert.equal(downloads, 1);
+    await browser.close();
+    assert.equal(saves, 1);
+  } finally {
+    completeLogin.resolve();
+    await browser?.close().catch(() => browser.abort());
+    await listener?.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('signed hidden presentation preserves auth and original lease through visible setup and hidden resume', { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
   const dependencies = await loadVisualDependencies({ root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-hidden-setup-')));

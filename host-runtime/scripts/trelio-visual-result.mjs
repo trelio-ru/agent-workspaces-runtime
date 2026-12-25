@@ -623,7 +623,11 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
     const presentation = value.manualWindowPresentation === 'focused'
       ? 'The login window was brought forward for manual input.'
       : 'The login window is open. Foreground was not confirmed. Tell the user to select Chromium in the Dock or taskbar.';
-    handoffInstruction = presentation + ' Use the same session to observe completion and verify sign-in on the site. Do not start another setup.';
+    handoffInstruction = presentation + (standaloneOperation
+      ? ' Leave the HTTPS tab open. After the user confirms completion, call ready with the same profileId, then read-text to verify sign-in on the site.'
+      : ' Use the same session to observe completion and verify sign-in on the site. Do not start another setup.');
+  } else if (standaloneOperation === 'ready' && value.state === 'ready') {
+    handoffInstruction = 'Call read-text with the same profileId to verify sign-in in this tab without navigating. Close when finished to save the profile.';
   } else if (standaloneOperation === 'setup' && value.state === 'preparing') {
     handoffInstruction = 'Call wait with the same profileId. Wait for the window presentation result before asking for input.';
   } else if (value.reason === 'manual_window_not_open') {
