@@ -404,7 +404,7 @@ test('a blocked redirect leaves the browser open for a permitted read', {
   }
 });
 
-for (const afterPassword of ['signed-in', 'verification-code']) test(
+for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'device-approval']) test(
   'native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks: ' + afterPassword,
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-secret-')));
@@ -412,16 +412,19 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
     let browser, listener, redirectListener, controlListener;
     t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
     const value = 'fixture-value-' + randomUUID(), passwordValue = 'fixture-password-' + randomUUID(), received = [];
+    const device = afterPassword === 'device-approval';
+    const sameDocument = afterPassword === 'factor-choice' || device;
+    const approval = Promise.withResolvers(), arrived = Promise.withResolvers();
     // Both account selection paths reach the same form. Keep a hidden copy
     // and a different action in the fixture to exercise native targeting.
     const passwordForm = `<!doctype html><title>Fixture</title><p>${value}</p>
       <form method="post" action="/signed-in">
       <div hidden><input type="password" name="hidden-copy" value="untouched"></div>
       <input type="password" name="password" aria-label="Password">
-      <button type="submit" formaction="/wrong-continuation"
+      <button type="${sameDocument ? 'button' : 'submit'}" formaction="/wrong-continuation"
         style="position:absolute;left:30px;top:175px;width:170px;height:50px">Forgot password</button>
       <button type="submit" name="intent" value="continue"
-        style="position:absolute;left:30px;top:100px;width:170px;height:50px">Continue</button></form>`;
+        style="position:absolute;left:30px;top:100px;width:170px;height:50px">${sameDocument ? 'Continuar' : 'Continue'}</button></form>`;
     try {
       // A fresh loopback leaf per fixture, never a shared certificate,
       // trust-store mutation, public TLS exception or real credential.
@@ -431,6 +434,10 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
       const server = https.createServer({ key, cert }, (request, response) => {
         response.setHeader('Content-Type', 'text/html; charset=utf-8');
+        if (request.url === '/approval') return approval.promise.then(() => response.end());
+        if (request.url === '/account') return response.end(
+          '<!doctype html><main>Verified on device</main><script>fetch("/arrived")</script>');
+        if (request.url === '/arrived') { arrived.resolve(); return response.end(); }
         if (['/known-account', '/one-password'].includes(request.url) && request.method === 'GET') {
           // Model a same-document form update on protected input. Its own
           // mirrored value and title must stay private while the button moves.
@@ -452,6 +459,15 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
           request.on('end', () => {
             received.push(new URLSearchParams(body).get('account') === value);
             response.end(passwordForm);
+          });
+          return;
+        }
+        if (request.url === '/verify' && request.method === 'POST') {
+          let body = '';
+          request.on('data', part => { body += part; });
+          request.on('end', () => {
+            received.push(new URLSearchParams(body).get('code') === '654321');
+            response.end('<!doctype html><title>Fixture complete</title>');
           });
           return;
         }
@@ -487,7 +503,44 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
               const form = event.currentTarget;
               const response = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)) });
               const next = new DOMParser().parseFromString(await response.text(), 'text/html');
-              setTimeout(() => document.body.replaceChildren(...next.body.childNodes), 1500);
+              setTimeout(() => {
+                document.body.replaceChildren(...next.body.childNodes);
+                if (!${sameDocument}) return;
+                // Both credentials are submitted in one document. The next
+                // screen changes the URL via history and echoes the password.
+                // Its controls need independent observations even though
+                // Chromium retains the loader that received both values.
+                document.querySelector('form').onsubmit = async event => {
+                  event.preventDefault();
+                  const form = event.currentTarget;
+                  const data = new FormData(form, event.submitter);
+                  await fetch(form.action, { method: 'POST', body: new URLSearchParams(data) });
+                  history.pushState(null, '', '#challenge');
+                  if (${device}) {
+                    document.body.innerHTML = '<p>Check your phone</p><button type="button">Andere Option</button>';
+                    await fetch('/approval');
+                    location.replace('/account');
+                    return;
+                  }
+                  document.body.innerHTML = '<p></p><input autocomplete="one-time-code" aria-label="SMS">' +
+                    '<button type="button">Другой способ</button>' +
+                    '<form method="post" action="/wrong-continuation"><button><span role="button">Submit again</span></button></form>';
+                  document.querySelector('p').textContent = data.get('password');
+                  document.querySelector('button').onclick = () => {
+                    document.body.innerHTML = '<div role="button">認証アプリ</div>';
+                    document.querySelector('div').onclick = () => {
+                      document.body.innerHTML = '<input id="unrelated">' +
+                        '<input id="covered" autocomplete="one-time-code" style="opacity:0">' +
+                        '<form dir="rtl" method="post" action="/verify">' +
+                        '<input name="code" autocomplete="one-time-code" aria-label="رمز التحقق">' +
+                        '<button disabled>تأكيد</button></form>';
+                      document.querySelector('form').oninput = event => {
+                        document.querySelector('button').disabled = event.target.value.length !== 6;
+                      };
+                    };
+                  };
+                };
+              }, 1500);
             });
           </script>`);
       });
@@ -513,7 +566,10 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
         policy: createVisualOriginPolicy({ origins: [siteOrigin], externalNavigation: true, allowLoopback: true }),
         testTlsSpki: createHash('sha256').update(spki).digest('base64') };
       browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text',
-        lease: { deadlineAt: Date.now() + 100_000 } });
+        ...(sameDocument && { standaloneBrowser: true, standaloneMode: device ? 'normal' : 'protected', semanticControls: true }),
+        // The extra choices and verification each include the full native
+        // dispatch interval, up to 15 seconds per action on this one lease.
+        lease: { deadlineAt: Date.now() + (sameDocument ? 150_000 : 100_000) } });
       browser.enableBrowserSecrets();
       const token = createHash('sha256').update(randomUUID()).digest('hex');
       const control = createVisualControlServer({ token, dispatch: (...args) => browser.call(...args),
@@ -666,6 +722,74 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
       }
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
+      if (device) {
+        // A phone approval is external. Keep the pending browser document
+        // alive until the provider advances it, then read the result in
+        // that very session. A click from the old challenge is now stale.
+        const prompt = await browser.call('read-text');
+        const alternative = prompt.controls.find(control => control.label === 'Andere Option');
+        assert.ok(alternative);
+        approval.resolve();
+        await arrived.promise;
+        const old = { frameId: prompt.frameId, x: alternative.x, y: alternative.y };
+        assert.equal((await browser.call('click', old)).reason, 'stale_frame');
+        const account = await browser.call('read-text');
+        assert.equal(account.sessionId, prompt.sessionId);
+        assert.match(account.text, /Verified on device/u);
+        assert.deepEqual(received, [true, true]);
+      }
+      if (afterPassword === 'factor-choice') {
+        const clickOn = (view, label) => {
+          const point = view.controls.find(control => control.label === label);
+          assert.ok(point, label);
+          return { frameId: view.frameId, x: point.x, y: point.y };
+        };
+        const challenge = await browser.call('read-text');
+        const guide = JSON.parse(visualMcpResult(challenge, { standaloneOperation: 'read-text' }).content[0].text);
+        assert.match(guide.instruction, /secret-target.*visible sign-in choices.*device approval.*read-text.*offer manual sign-in/u);
+        assert.ok(challenge.controls.some(control => control.label === 'SMS'));
+        assert.doesNotMatch(JSON.stringify(challenge), /privateChoices|passwordStep|fixture-password|fixture-value/u);
+        assert.equal((await browser.call('click', clickOn(challenge, 'Submit again'))).reason, 'credential_form_visible');
+        assert.equal((await browser.call('key', { frameId: challenge.frameId, key: 'Enter' })).state, 'error');
+        const choose = clickOn(challenge, 'Другой способ');
+        const choices = await browser.call('click', choose);
+        assert.equal(choices.state, 'ready', choices.reason);
+        assert.equal(choices.credentialContentOmitted, true);
+        assert.equal((await browser.call('click', choose)).reason, 'stale_frame');
+        assert.equal((await request({ ...locator, frameId: choices.frameId }).then(r => r.json())).state, 'refused');
+        const code = await browser.call('click', clickOn(choices, '認証アプリ'));
+        assert.equal(code.state, 'ready', code.reason);
+        assert.equal(code.credentialContentOmitted, true);
+        assert.ok(code.controls.some(control => control.label === 'رمز التحقق'));
+        assert.doesNotMatch(JSON.stringify(code), /privateCode|passwordStep|fixture-password|fixture-value/u);
+        // This is a new grant against the new frame. A different target
+        // must fail before any code is supplied, even in the same document.
+        const codeObservation = { sessionId: code.sessionId, frameId: code.frameId };
+        const target = await request({ ...locator, ...codeObservation }).then(r => r.json());
+        assert.equal(target.state, 'observed', target.reasonCode);
+        const prepareCode = field => request({ operation: 'prepare', observation: codeObservation,
+          context: { ...context, fieldKeys: ['totp'], targetUrlSha256: target.targetUrlSha256,
+            browserSteps: [{ targetOrigin: origin, targetUrlSha256: target.targetUrlSha256,
+              observedFrameSha256: target.observedFrameSha256, fields: [{ fieldKey: 'totp', ...field }] }] },
+        }).then(r => r.json());
+        assert.equal((await prepareCode({ selector: '#unrelated' })).reasonCode, 'field_selector_invalid');
+        assert.equal((await prepareCode({ selector: '#covered' })).reasonCode, 'field_selector_invalid');
+        const preparedCode = await prepareCode({ accessibleName: 'رمز التحقق' });
+        assert.equal(preparedCode.state, 'ready', preparedCode.reasonCode);
+        const codeHandle = preparedCode.handle;
+        assert.deepEqual(await request({ operation: 'fill', handle: codeHandle,
+          secretValues: { totp: '654321' } }).then(r => r.json()), { outcome: 'succeeded' });
+        await request({ operation: 'release', handle: codeHandle }).then(r => r.json());
+        const filledCode = await browser.call('read-text');
+        assert.equal(filledCode.credentialContentOmitted, true);
+        assert.doesNotMatch(JSON.stringify(filledCode), /654321|privateCode|fixture-password|fixture-value/u);
+        assert.equal((await request({ ...locator, frameId: filledCode.frameId }).then(r => r.json())).state, 'refused');
+        assert.deepEqual(received, [true, true]);
+        const verify = clickOn(filledCode, 'تأكيد');
+        assert.equal((await browser.call('click', verify)).state, 'ready');
+        assert.equal((await browser.call('click', verify)).reason, 'stale_frame');
+        assert.deepEqual(received, [true, true, true]);
+      }
       if (afterPassword === 'signed-in') {
         // Exercise the standalone browser's image observation on a directly
         // opened password form, including its read after the protected fill.
@@ -769,6 +893,7 @@ for (const afterPassword of ['signed-in', 'verification-code']) test(
         }
       }
     } finally {
+      approval.resolve();
       await controlListener?.stop(); await redirectListener?.stop(); await listener?.stop(); await browser?.close().catch(() => browser.abort());
       await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
@@ -1504,7 +1629,7 @@ for (const mode of ['normal', 'protected']) test(`standalone ready keeps the liv
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-live-login-')));
   const keyFile = path.join(directory, 'fixture.key'), certFile = path.join(directory, 'fixture.pem');
-  let browser, listener, pages = 0, downloads = 0, saves = 0;
+  let browser, listener, pages = 0, downloads = 0, saves = 0, snapshot;
   const csv = Buffer.from('item,count\nexample,42\n');
   const completeLogin = Promise.withResolvers(), rendered = Promise.withResolvers();
   t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
@@ -1516,6 +1641,11 @@ for (const mode of ['normal', 'protected']) test(`standalone ready keeps the liv
     const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
     const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
     const server = https.createServer({ key, cert }, async (request, response) => {
+      if (request.url === '/background') {
+        response.setHeader('Set-Cookie', 'fixture_flow=started; Secure; HttpOnly; Path=/');
+        return response.writeHead(200, { 'Content-Type': 'text/html' })
+          .end('<!doctype html><input type="password"><p>Device verification</p>');
+      }
       if (request.url === '/finish') { await completeLogin.promise; return response.end(); }
       if (request.url === '/rendered') { rendered.resolve(); return response.end(); }
       if (request.url === '/export') {
@@ -1524,6 +1654,7 @@ for (const mode of ['normal', 'protected']) test(`standalone ready keeps the liv
           'Content-Disposition': 'attachment; filename="report.csv"' }).end(csv);
       }
       if (request.url !== '/login') return response.writeHead(404).end();
+      if (!request.headers.cookie?.includes('fixture_flow=started')) return response.writeHead(403).end();
       response.setHeader('Content-Type', 'text/html');
       if (++pages > 1) return response.end('Signed out');
       response.end(`<!doctype html><main><input type="password"></main><script>
@@ -1537,14 +1668,24 @@ for (const mode of ['normal', 'protected']) test(`standalone ready keeps the liv
     const origin = `https://127.0.0.1:${server.address().port}`;
     const dependencies = await loadVisualDependencies({
       root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
-    const store = { directory, async read() {}, async prepare() {}, async write() { saves++; }, close() {} };
+    const store = { directory, async read() { return snapshot; }, async prepare() {},
+      async write(value) { snapshot = value; saves++; }, close() {} };
     browser = new ExtensionVisualBrowser({ dependencies, store, origins: [origin], standaloneBrowser: true,
       standaloneMode: mode, presentation: 'hidden', externalNavigation: true, profileAuthentication: true,
       observationMode: 'text', semanticControls: true, attachmentDownloads: true, attachmentFilePolicy: { origins: [] },
       policy: createVisualOriginPolicy({ origins: [origin], externalNavigation: true, allowLoopback: true }),
       testTlsSpki: createHash('sha256').update(spki).digest('base64'), lease: { deadlineAt: Date.now() + 120_000 } });
+    // An authorized handoff from the hidden browser opens the login URL
+    // with its saved profile. Once manual input starts, show-login must
+    // only present that window. Reloading it would lose the site challenge.
+    browser.enableBrowserSecrets();
+    const background = await browser.call('navigate', { url: origin + '/background' });
+    assert.equal(background.credentialContentOmitted, true, background.reason);
     const manual = await browser.call('setup', { url: origin + '/login' });
     assert.equal(manual.state, 'manual_input_required', manual.reason);
+    assert.equal(manual.sessionId, background.sessionId);
+    assert.equal(saves, 1);
+    assert.equal((await browser.call('show-login')).state, 'manual_input_required');
     assert.equal((await browser.call('ready')).reason, 'manual_control_active', 'password still visible');
     for (const op of ['read-text', 'screenshot']) assert.equal((await browser.call(op)).reason, 'manual_control_active');
     if (mode === 'normal') assert.equal((await browser.call('read-dom')).reason, 'manual_control_active');
@@ -1554,7 +1695,7 @@ for (const mode of ['normal', 'protected']) test(`standalone ready keeps the liv
       const resumed = await browser.call('ready');
       assert.equal(resumed.state, 'ready', resumed.reason);
       assert.equal(resumed.sessionId, manual.sessionId);
-      assert.equal(saves, 0);
+      assert.equal(saves, 1);
     }
     const page = await browser.call('read-text');
     assert.equal(page.state, 'ready', page.reason);
@@ -1567,7 +1708,7 @@ for (const mode of ['normal', 'protected']) test(`standalone ready keeps the liv
     assert.equal(pages, 1);
     assert.equal(downloads, 1);
     await browser.close();
-    assert.equal(saves, 1);
+    assert.equal(saves, 2);
   } finally {
     completeLogin.resolve();
     await browser?.close().catch(() => browser.abort());

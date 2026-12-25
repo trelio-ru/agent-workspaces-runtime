@@ -177,7 +177,8 @@ const standaloneRecoveryInstructions = new Map([
   ['observation_mode_mismatch', 'Do not switch a live browser. Check the previous outcome and unsaved input. When safe, close and reopen the same profile with the intended mode. Never replay a write.'],
   ['credential_form_visible', 'Keep the current page open. Use the authorized sign-in route if access is needed. For authorized manual sign-in, call setup with the known sign-in URL and the same profileId before asking the user to enter anything. If manual sign-in needs consent, offer to open the login window. Verify any previous submission before repeating it.'],
   ['stale_frame', 'Read the current page with read-text or screenshot. Check any previous submission first. Use the new frameId and refresh any coordinates and option details from that observation. Continue independent work if this step remains blocked.'],
-  ['manual_control_active', 'Browser input or observation is blocked. Continue independent work. If the user already took control, leave that window with them. Otherwise leave this site pending and verify any previous submission before repeating it.'],
+  ['manual_control_active', 'Browser action blocked. If the user took control, leave the window with them. Otherwise check the previous submission with read-text. For device approval keep the page open and read again after confirmation. If sign-in is blocked, offer manual sign-in. Authorized setup with the known sign-in URL and same profileId may restart the step. Continue independent work.'],
+  ['protected_submit_dispatched', 'The click was sent. Check the result with read-text in this session. Do not repeat the submission. If blocked, offer manual sign-in and continue independent work.'],
   ['site_dialog_document_unverified', 'A website dialog opened before the page could be verified. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
   ['site_dialog_unsupported', 'This website dialog cannot be handled by the browser runtime. Leave that action pending and continue independent work. Verify the original site state before repeating an action.'],
   ['site_dialog_answer_unverified', 'The browser could not verify the dialog response. Continue independent work. Read the original site state after the dialog closes before repeating an action.'],
@@ -590,6 +591,11 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
   let standaloneInstruction;
   if (standaloneOperation) {
     standaloneInstruction = standaloneRecoveryInstructions.get(metadata.reason);
+    // A masked headless document can reject input with the very same
+    // reason. Only the manual state warrants resuming a human handoff.
+    if (metadata.state === 'manual_input_required' && metadata.reason === 'manual_control_active') {
+      standaloneInstruction = 'Leave manual input with the user. Use show-login to present the existing window if needed. After confirmation call ready, then read-text with the same profileId to verify sign-in. Continue independent work.';
+    }
     if (metadata.downloadSize) standaloneInstruction = value.state === 'ready'
       ? 'Show the size before downloading. null sizeBytes means unknown. No file was saved. Use a fresh frame for download-attachment.'
       : 'Report the size and available limit in bytes. receivedBytes is only a lower bound. Do not retry the same full transfer.';
@@ -628,6 +634,10 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
       : ' Use the same session to observe completion and verify sign-in on the site. Do not start another setup.');
   } else if (standaloneOperation === 'ready' && value.state === 'ready') {
     handoffInstruction = 'Call read-text with the same profileId to verify sign-in in this tab without navigating. Close when finished to save the profile.';
+  } else if (standaloneOperation === 'ready' && value.state === 'saved_unverified' && value.hasStoredSession) {
+    // A worker can report saved_unverified during startup too. Only the
+    // completed handoff with a stored profile calls for reopening the site.
+    handoffInstruction = 'The profile was saved. To continue, navigate to the intended page with the same profileId and verify sign-in with read-text. Check any prior submission before repeating it.';
   } else if (standaloneOperation === 'setup' && value.state === 'preparing') {
     handoffInstruction = 'Call wait with the same profileId. Wait for the window presentation result before asking for input.';
   } else if (value.reason === 'manual_window_not_open') {
@@ -679,7 +689,8 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
   if (instruction || errorPageInstruction) metadata.instruction = [errorPageInstruction, instruction].filter(Boolean).join(' ');
   if (standaloneOperation && (metadata.credentialContentOmitted || metadata.reason === 'protected_password_ready')) {
     metadata.instruction = 'For authorized Agent Secret entry use secret-target in the same profile with args.sessionId and args.frameId from this result and args.url set to the intended HTTPS origin only. '
-      + (metadata.passwordFields ? 'Use passwordFields unchanged as fields. ' : 'Protected field values are omitted. ')
+      + (metadata.passwordFields ? 'Use passwordFields unchanged as fields. '
+        : 'Protected field values are omitted. Use visible sign-in choices. Check which code the site requests. For device approval keep this page and read-text after confirmation. If blocked, offer manual sign-in. Authorized setup may restart this step. ')
       + 'Never send a secret through type-text.';
   }
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [

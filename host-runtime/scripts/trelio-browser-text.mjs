@@ -683,8 +683,38 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     return selectedId === undefined || checked.size !== ids.length || offset >= ids.length
       ? null : pageOrderedIds(ids, selectedId, offset);
   };
+  // A login flow can replace the password form without replacing its
+  // document. Remember the submitted control in the isolated renderer so
+  // removing the input or relabelling that button cannot earn a second
+  // submit. The worker activates this receipt only after native mouse-up.
+  // Use the reader's WeakMap identity, so a detached form and its values
+  // can be collected even while the next screen is still being reviewed.
+  const isChoice = (button, hit, submitted) =>
+    // A nested ARIA label still activates its enclosing native submit.
+    (hit.closest('button') || hit.closest('[role="button"],[role="link"],[role="menuitem"]')) === button
+      && !hit.closest('a,label,input,textarea,select') && !privateText(hit)
+      && (!button.form || button.type === 'button') && !button.matches(':disabled')
+      && panelHandle(button) !== submitted;
+  const credentialFields = 'input[type="password"],input[autocomplete="one-time-code" i]';
+  // Recognize a destination for an independent grant, never the factor
+  // itself. One field can accept different kinds of codes. Its DOM identity
+  // stays private, including when a site replaces it without changing URL.
+  const emptyCodeField = visible => {
+    const [field] = visible;
+    return visible.length === 1 && field.autocomplete === 'one-time-code'
+      && ['text', 'tel'].includes(field.type) && !field.disabled && !field.readOnly && !field.value
+      ? field : null;
+  };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
+    if (standaloneBrowser && message?.kind === 'check-code-field') {
+      const field = emptyCodeField([...document.querySelectorAll(credentialFields)].filter(field => !hidden(field)));
+      return respond(!!field && panelHandle(field) === message.id);
+    }
+    if (standaloneBrowser && message?.kind === 'remember-password-submit') {
+      const button = document.elementFromPoint(message.x, message.y)?.closest('button,input');
+      return respond(button ? panelHandle(button) : null);
+    }
     const errorPage = message?.kind === 'read_rendered_http_error';
     if (!errorPage && (errorOnly || message?.kind !== 'read_rendered_text')) return;
     if (errorPage) {
@@ -747,11 +777,17 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (!source || source.readyState === 'loading') return respond({ error: 'embedded_panel_unavailable' });
       sourceUrl = source.URL;
     }
-    const credentialFields = 'input[type="password"],input[autocomplete="one-time-code" i]';
     const fields = source === document ? document.querySelectorAll(credentialFields)
       : [...document.querySelectorAll(credentialFields), ...source.querySelectorAll(credentialFields)];
+    // The mask stays on the entire document. The previous password has to
+    // leave the screen. A site may already show empty SMS boxes next to its
+    // method selector, including one box per digit. They do not prevent
+    // choosing a different method or imply permission to fill any box.
+    const afterPassword = standaloneBrowser && message.privateDocument && message.passwordStep && source === document;
+    const visibleCredentials = [];
     for (const field of fields) {
       if (hidden(field)) continue;
+      if (afterPassword) visibleCredentials.push(field);
       // A business comparison needs the actual eligible controls. Returning
       // "missing" from a redacted view could be mistaken for an empty form.
       if (errorPage || !redactCredentialForms || message.checks || sourceFrame) return respond({ error: 'credential_form_visible' });
@@ -761,6 +797,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const value = compact(normalize(field.value));
       if (value) privateValues.add(value);
     }
+    const choices = afterPassword && visibleCredentials.every(field => field.type !== 'password' && !field.value) ? [] : null;
+    const code = afterPassword && emptyCodeField(visibleCredentials);
+    let privateCode;
     const omittedValues = [...privateValues];
     if (message.domSelector !== undefined) {
       if (!readDom) return respond({ error: 'invalid_input' });
@@ -1184,6 +1223,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // field value or arbitrary script crosses this boundary.
       if (semanticControls && (matchedControls++ < controlOffset || controls.length >= pageSize)) continue;
       const control = { role, label, x, y };
+      if (code === element && role === 'textbox') privateCode = { id: panelHandle(element), x, y };
+      if (choices && (role === 'button' || role === 'menuitem') && label && isChoice(element, hit, message.passwordStep))
+        choices.push({ id: panelHandle(element), label, x, y });
       if (controlMatch) matchedControlHandle = panelHandle(element);
       if (focused) control.focused = true;
       if (toggle) controlStats.projected++;
@@ -1268,6 +1310,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // This metadata stays in the extension worker. The public renderer
       // result contains only the ordinary labels, coordinates and enums.
       ...(panelActions ? { privatePanel: { document: panelHandle(source), controls: panelActions } } : {}),
+      ...(choices?.length ? { privateChoices: choices } : {}),
+      ...(privateCode ? { privateCode } : {}),
       ...(controlMatch && !scanLimited && matchedControls === 1 ? { privateControlMatch: matchedControlHandle } : {}),
       ...(itemViewport ? listItemsOnly ? { listViewport: itemViewport } : { rowViewport: itemViewport } : {}),
       ...(rowDetails && !protectedContent ? { rowDetails: true } : {}),

@@ -88,7 +88,9 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseWheel') await mouseWheel?.();
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mousePressed') dispatchTimes.push(['click', monotonicTime]);
           if (browserSecrets && method === 'Runtime.evaluate') {
-            if (args.expression.startsWith('globalThis.__trelioSecretBrowserApply(')) return { result: { value: { outcome: 'succeeded' } } };
+            if (args.expression.startsWith('globalThis.__trelioSecretBrowserApply(')) return { result: { value: {
+              outcome: 'succeeded', passwordFilled: protectedFormProbe?.('password-filled') === true,
+            } } };
             if (args.expression.startsWith('globalThis.__trelioSecretBrowserCheckFollowingClick')) return { result: { value: secretHit } };
           }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
@@ -168,7 +170,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
         async sendMessage(_id, message, target) {
           if (message.kind === 'manual-completion-probe') return manualSearchProbe?.(message, target);
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
-          if (message.kind.startsWith('protected-password-')) return protectedFormProbe?.(message.kind);
+          if (message.kind.startsWith('protected-password-') || message.kind === 'remember-password-submit'
+            || message.kind === 'check-code-field') return protectedFormProbe?.(message.kind, message);
           if (message.kind === 'arm_link_click') await armLink?.();
           if (message.kind === 'arm_link_copy') { copyNonce = message.nonce; return { ready: true }; }
           if (message.kind === 'cancel_link_copy') { copyNonce = undefined; return {}; }
@@ -190,7 +193,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     initialUrl: manualSearchProbe ? 'https://example.test/search?q=exact+query' : 'https://example.test/',
     ...(manualSearchProbe ? { manualCompletion: true, manualSearchParameter: 'q' } : {}),
     endpoint: 'ws://127.0.0.1/', token: 'synthetic', manual, profileAuthentication, externalNavigation: profileAuthentication, fixtureOnly,
-    observationMode: image ? 'image' : 'text', standaloneBrowser, domAccess, redactCredentialForms: !image && !browserSecrets,
+    observationMode: image ? 'image' : 'text', standaloneBrowser, domAccess, redactCredentialForms: !image && (!browserSecrets || standaloneBrowser),
     attachmentDownloads: Boolean(pngCodec || svgWire),
     semanticControls: !image,
     browserSecrets, referenceRoutes, captureCopyLink: Boolean(copiedLink), fileUploads: !!uploadChooser, fileUploadPickerPaths,
@@ -976,6 +979,70 @@ for (const scenario of ['password_form_visible', 'verification_code_visible', 'c
     assert.equal(worker.sent.some(item => JSON.stringify(item).includes('fixture-value')), false);
   });
 }
+
+test('a later password challenge spends only a fresh reviewed button, even after the password window', async () => {
+  let now = Date.now(), button = randomUUID(), field = randomUUID(), label = 'Choose another method';
+  const clock = class extends Date { static now() { return now; } };
+  const submit = randomUUID(), point = { x: 45, y: 30 };
+  const worker = await dialogWorker({
+    clock, leaseMs: 180_000, browserSecrets: true, standaloneBrowser: true, plainInput: true,
+    protectedFormProbe: (kind, message) => kind === 'remember-password-submit' ? submit
+      : kind === 'check-code-field' ? message.id === field : kind === 'password-filled',
+    textObservation: message => message.passwordStep === submit ? {
+      credentialContentOmitted: true, controls: [{ role: 'button', label, ...point }],
+      privateChoices: [{ id: button, label, ...point }],
+      privateCode: { id: field, x: 80, y: 30 },
+    } : undefined,
+  });
+  const initial = await worker.dispatch('read-text');
+  const handle = randomUUID(), targetUrl = 'https://example.test/';
+  await worker.dispatch('secret-browser-bind', { handle, targetUrl, expiry: now + 8000 });
+  await worker.dispatch('secret-browser-native', { handle, method: 'Runtime.evaluate', params: {
+    contextId: 9, returnByValue: true, expression: 'globalThis.__trelioSecretBrowserApply({"password":"fixture-value"})',
+  } });
+  await worker.dispatch('secret-browser-release', { handle, allowFollowingClick: true });
+  const input = { frameId: initial.frameId, x: 20, y: 25 };
+  const old = await worker.dispatch('click', input);
+  assert.equal(old.credentialContentOmitted, true);
+  now += 63_000;
+  assert.equal((await worker.dispatch('click', { frameId: old.frameId, ...point })).reason, 'stale_frame');
+  const current = await worker.dispatch('read-text');
+  // Same coordinates and label, but a different button after the read.
+  button = randomUUID();
+  assert.equal((await worker.dispatch('click', { frameId: current.frameId, ...point })).reason, 'stale_frame');
+  // The same element can change its meaning or move. A different selected
+  // tab and an in-document URL change also invalidate the reviewed action.
+  for (const change of [
+    () => { label = 'Autre méthode'; },
+    () => { point.y += 10; },
+    () => worker.replaceCommittedUrl(targetUrl + '#new'),
+    () => worker.selectTab(2),
+  ]) {
+    const view = await worker.dispatch('read-text');
+    const click = { frameId: view.frameId, ...point };
+    change();
+    assert.equal((await worker.dispatch('click', click)).reason, 'stale_frame');
+    worker.selectTab(1);
+  }
+  assert.equal(worker.counts().clicks, 1);
+  const next = await worker.dispatch('read-text');
+  const choice = { frameId: next.frameId, ...point };
+  const result = await worker.dispatch('click', choice);
+  assert.equal(result.credentialContentOmitted, true);
+  assert.equal((await worker.dispatch('click', choice)).reason, 'stale_frame');
+  assert.equal((await worker.dispatch('click', input)).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 2);
+  const observation = { frameId: result.frameId, expectedOrigin: 'https://example.test' };
+  assert.equal((await worker.dispatch('secret-browser-observe', observation)).state, 'observed');
+  field = randomUUID();
+  assert.equal((await worker.dispatch('secret-browser-observe', observation)).reason, 'stale_frame');
+  worker.restoreDocument('original');
+  const restored = await worker.dispatch('read-text');
+  assert.equal((await worker.dispatch('secret-browser-observe', { ...observation, frameId: restored.frameId })).reason, 'stale_frame');
+  assert.equal((await worker.dispatch('click', { frameId: restored.frameId, ...point })).state, 'error');
+  assert.equal(worker.counts().clicks, 2);
+  assert.doesNotMatch(JSON.stringify(worker.sent), /privateCode|privateChoices|passwordStep|fixture-value/u);
+});
 
 for (const [elapsedAfterRelease, admitted] of [[10_000, true], [60_001, false]]) {
   test('a managed submit uses the confirmed field-only release clock: ' + elapsedAfterRelease, async () => {

@@ -118,6 +118,12 @@ publication tooling также остаются вне этого публичн
   copies private. A fresh observation can supply coordinates for the original
   one-use submit, which checks the same form and native button. Preserve the
   attempt on lost replies. See [visual browser](docs/visual-browser.md#текстовый-режим).
+  For [same-document verification](docs/visual-browser.md#password-challenge)
+  keep the mask after the acknowledged password click. Recheck a fresh
+  non-submit button by renderer identity. A code needs a separate observed
+  grant. Test delayed choice, stale controls, translated forms, device
+  approval and one-use input. Keep device approval in the current tab.
+  Offer manual sign-in on blocked paths. Verify access after handoff.
 - Path-bound protected password forms may enable their own submit on input.
   Recheck the same button and POST destination while filling. Require native
   enablement before clicking, and keep the original attempt fence if it never
@@ -2398,8 +2404,8 @@ namespace команд и URI карточек доступны старым к�
   Other navigation and input still return images by default.
   A visible password/OTP field, empty or filled, permits redacted same-document
   reading. Return that text instead of pixels and keep the original page open.
-  Partial reads never authorize input or native dialogs from the protected
-  document. [Contract](docs/visual-browser.md#standalone-browser).
+  Partial reads alone never authorize input or native dialogs from the
+  protected document. [Contract](docs/visual-browser.md#standalone-browser).
   The shared worker paces agent navigation, link follow, clicks and Enter with
   one monotonic 2–15s interval across its tabs. Native file-action clicks share
   that interval. Explicit `submit` retains its existing result-review contract.

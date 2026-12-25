@@ -690,7 +690,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     } catch (error) {
       signal?.throwIfAborted();
       return standaloneProfileResult({ state: 'error', reason: error.reasonCode ?? 'browser_unavailable',
-        instruction: 'Check the intended HTTPS origin and get a fresh frame in the original Fippo browser. No secret was requested.' });
+        instruction: 'Check the intended HTTPS origin and get a fresh frame in the original Fippo browser. No secret was requested. If still blocked, offer manual sign-in on the intended site.' });
     }
   }
   // Only launch and profile creation allow mode in their public signature.

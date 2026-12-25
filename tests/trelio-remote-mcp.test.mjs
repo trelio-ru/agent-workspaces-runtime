@@ -684,6 +684,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   for (const [operation, reason, state] of [
     ["read-text", "credential_form_visible", "error"],
     ["read-text", "manual_control_active", "error"],
+    ["click", "manual_control_active", "error"],
     ["read-text", "session_closed", "error"],
     ["click", "stale_frame", "error"],
     ["read-text", "operation_failed", "error"],
@@ -701,6 +702,10 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     assert.equal(result.reason, reason);
     assert.match(result.instruction, reason === "credential_form_visible" ? /keep the current page open/iu : /continue independent work/iu);
     if (reason === "session_closed") assert.match(result.instruction, /with navigate in the same profile/u);
+    if (reason === "manual_control_active") {
+      assert.match(result.instruction, /read-text.*device approval.*offer manual sign-in.*setup.*same profileId/u);
+      assert.doesNotMatch(result.instruction, /show-login/u);
+    }
     if (reason === "stale_frame") assert.match(result.instruction, /read the current page.*new frameId.*coordinates/iu);
     assert.equal(result.instruction.includes("Call read-text on this page"), operation === "screenshot");
     if (reason === "credential_form_visible") {
@@ -708,6 +713,21 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
       assert.match(result.instruction, /If manual sign-in needs consent, offer to open the login window/u);
     }
   }
+  const handoff = await dispatch(threadId, { operation: "read-text" }, {
+    runBrowser: async () => visualStatus("manual_input_required", "manual_control_active", { sessionId }),
+  });
+  const pending = JSON.parse(handoff.result.content[0].text);
+  assert.equal(pending.state, "manual_input_required");
+  assert.match(pending.instruction, /show-login.*confirmation.*ready.*read-text.*same profileId/u);
+  assert.doesNotMatch(pending.instruction, /setup/u);
+  const saved = await dispatch(threadId, { operation: "ready" }, {
+    runBrowser: async () => visualStatus("saved_unverified", "none", { sessionId, hasStoredSession: true }),
+  });
+  assert.match(JSON.parse(saved.result.content[0].text).instruction, /navigate.*same profileId.*verify sign-in with read-text/u);
+  const submitted = await dispatch(threadId, click, {
+    runBrowser: async () => visualStatus("manual_input_required", "protected_submit_dispatched", { sessionId }),
+  });
+  assert.match(JSON.parse(submitted.result.content[0].text).instruction, /read-text.*Do not repeat.*offer manual sign-in/u);
   for (const [operation, manualWindowPresentation, expected] of [
     ["setup", "focused", /window was brought forward/u],
     ["wait", "attention_requested", /select Chromium in the Dock or taskbar/u],

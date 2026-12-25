@@ -482,6 +482,13 @@ const installSecretBrowserController = (
       && style.visibility !== "hidden";
   };
 
+  // A fresh grant must resolve to the code field itself, even if a different
+  // visible input also has a valid locator. Repeat the test in the setter's
+  // renderer turn, after any delay between private preflight and delivery.
+  const isEmptyCode = (target, point) => target instanceof HTMLInputElement
+    && target.autocomplete === 'one-time-code' && ['text', 'tel'].includes(target.type) && !target.value
+    && document.elementFromPoint(point.x, point.y) === target;
+
   const fieldSelectorMatches = (selector) => {
     const matches = document.querySelectorAll(selector);
     if (!observedPassword || selector !== 'input[type="password"]' || matches.length > 64) return matches;
@@ -582,6 +589,11 @@ const installSecretBrowserController = (
     for (const mapping of fieldMappings) {
       const target = mapping.nativeTarget ?? resolveUnique(mapping.selector);
       if (target === undefined || target === null) return;
+      if (mapping.observedCode && !isEmptyCode(target, mapping.observedCode)) {
+        state.status = "failed";
+        state.reasonCode = "field_selector_invalid";
+        return;
+      }
       if (mapping.nativeTarget && target.ownerDocument !== document
         || !isSupportedField(target) || !isVisible(target)
         || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')) return;
@@ -645,12 +657,14 @@ const installSecretBrowserController = (
           || matches[0] !== target
           || !isSupportedField(target)
           || !isVisible(target)
+          || mapping.observedCode && !isEmptyCode(target, mapping.observedCode)
           || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')
         ) {
           throw new Error("field_changed");
         }
       }
 
+      let passwordFilled = false;
       for (let index = 0; index < state.targets.length; index += 1) {
         const mapping = state.targets[index];
         const { fieldKey } = mapping;
@@ -670,6 +684,10 @@ const installSecretBrowserController = (
         const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
         if (typeof setter !== "function") throw new Error("setter_missing");
         const value = values[fieldKey];
+        // Record the actual target before the site's input handlers can
+        // replace it or change its type. Only a successful field-only
+        // delivery can return this fact to the private browser worker.
+        if (allowFollowingClick && !submitSelector && target.type === 'password') passwordFilled = true;
         setter.call(target, value);
         target.dispatchEvent(new InputEvent("input", {
           bubbles: true,
@@ -705,7 +723,7 @@ const installSecretBrowserController = (
       }
       state.targets = null;
       state.status = submitSelector ? "submit_ready" : "succeeded";
-      return { outcome: submitSelector ? "submit_ready" : "succeeded" };
+      return { outcome: submitSelector ? "submit_ready" : "succeeded", ...(passwordFilled && { passwordFilled }) };
     } catch {
       state.targets = null;
       state.status = "failed";
@@ -734,8 +752,11 @@ const installSecretBrowserController = (
         return result;
       }
       const buttons = document.querySelectorAll('button,input[type="submit"],input[type="button"]');
+      // OTP forms often enable the existing submit only on the last digit.
+      // Pin that same node now. The actual click still requires enablement.
+      const codeField = state.targets[0]?.observedCode;
       if (buttons.length <= 64) state.followingButtons = [...buttons].filter(
-        button => button.form === form && isSupportedSubmit(button) && !button.disabled && isVisible(button));
+        button => button.form === form && isSupportedSubmit(button) && (codeField || !button.disabled) && isVisible(button));
       return result;
     };
     globalThis.__trelioSecretBrowserCheckFollowingClick = (x, y) => {
@@ -955,7 +976,7 @@ const createControllerWorld = async ({
       functionDeclaration: `function (fields, origin, activation, submit, url, followClick, ...nodes) {
         let index = 0;
         const mappings = fields.map(field => field.accessibleName === undefined
-          ? field : {fieldKey: field.fieldKey, nativeTarget: nodes[index++]});
+          ? field : {fieldKey: field.fieldKey, nativeTarget: nodes[index++], observedCode: field.observedCode});
         (${installSecretBrowserController.toString()})(origin, mappings, activation, submit, url, followClick);
       }`,
       arguments: argumentsList,

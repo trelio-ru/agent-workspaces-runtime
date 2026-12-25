@@ -320,6 +320,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   let protectedSecretTab, followingSecretClick, submittedLogin, submittedPassword;
   const secretDocumentMasks = new Map();
   function maskSecretDocument(tabId, loaderId, values = []) {
+    // A restored document or new input (even with a lost reply) must not
+    // reuse the preceding challenge as permission for another interaction.
+    if (submittedPassword?.tabId === tabId) submittedPassword.step = undefined;
     const mask = secretDocumentMasks.get(tabId) ?? { loaders: new Set(), values: new Set(), closed: false };
     if (!loaderId || mask.loaders.size >= 32 && !mask.loaders.has(loaderId)) mask.closed = true;
     else if (!mask.closed) mask.loaders.add(loaderId);
@@ -2447,20 +2450,26 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // the masked document. The sequence reader must not disclose that ID.
     if (orderedTarget && privateValues.some(value => orderedTarget.documentId.includes(value)
       || orderedTarget.selectedId.includes(value))) throw credentialFormRefusal();
+    // The password click is spent. A later choice has its own fresh frame
+    // and does not reuse or extend the submit/diagnostic deadline. Only the
+    // original renderer can recognize this private receipt after an SPA step.
+    const passwordStep = privateDocument && submittedPassword?.tabId === tab.id
+      && submittedPassword.loaderId === tree.frameTree.frame.loaderId && !secretDocumentMasks.get(tab.id).closed
+      ? submittedPassword.step : undefined;
     const reply = await chrome.tabs.sendMessage(tab.id, { kind: 'read_rendered_text',
       ...(expectedDocumentUrl ? { offset: readerArgs.offset ?? 0, includeControls: false } : readerArgs),
       // Redact the complete document when it contains a protected input.
       // Keep stripping known copies after navigation as sites may echo them.
       ...(orderedTarget ? { orderedItemsPolicy: orderedTarget.route.orderedItems } : {}),
       ...(embeddedItemPolicy ? { embeddedItemPolicy } : {}),
-      privateDocument, privateValues, panelInput, ...(listFieldPolicy && { listFieldPolicy }),
+      privateDocument, privateValues, panelInput, ...(passwordStep && { passwordStep }), ...(listFieldPolicy && { listFieldPolicy }),
       ...(listSelection && { listSelection: { key: listSelection.key, offset: listSelection.offset } }) }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
     if (reply?.error === 'credential_form_visible') throw credentialFormRefusal();
     if (!reply || reply.error) throw Error(reply?.error === 'invalid_input' ? 'invalid_input'
       : reply?.error === 'embedded_panel_unavailable' ? 'stale_frame' : 'operation_failed');
-    const { privatePanel, privateListSelection, privateControlMatch, ...observation } = reply;
+    const { privatePanel, privateListSelection, privateControlMatch, privateChoices, privateCode, ...observation } = reply;
     // A navigation during extraction cannot mint a token for the old document.
     navigationStage?.('frame_recheck');
     const after = await command(tab.id, 'Page.getFrameTree');
@@ -2469,7 +2478,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       || after.frameTree.frame.loaderId !== tree.frameTree.frame.loaderId
       || expectedDocumentUrl && committedBrowserFrameUrl(after.frameTree.frame) !== expectedDocumentUrl) throw Error('stale_frame');
     const { credentialContentOmitted } = observation;
-    if ((controlMatch || showUnlabelledTextboxes) && committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress) throw Error('stale_frame');
+    if ((controlMatch || showUnlabelledTextboxes || privateChoices || privateCode)
+      && committedBrowserFrameUrl(after.frameTree.frame) !== parentAddress) throw Error('stale_frame');
     if (expectedPageUrl && (credentialContentOmitted
       || !matchesExpectedPage(committedBrowserFrameUrl(after.frameTree.frame), expectedPageUrl))) throw Error('stale_frame');
     const frameId = crypto.randomUUID(), width = viewport.clientWidth, height = viewport.clientHeight;
@@ -2500,6 +2510,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!orderedTarget && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, listSelection: observedSelection,
+      ...(passwordStep && privateChoices && { choices: privateChoices, choiceRead: readerArgs }),
+      ...(passwordStep && privateCode && { codeField: privateCode, passwordStep }),
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
         point: privateControlMatch ? observation.controls[0] : null, listSelection } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
@@ -2544,6 +2556,35 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       assertInputCurrent(live);
       return live.markedControl.point;
     } finally { frame = undefined; }
+  }
+  async function clickPasswordChoice(original, args, navigationStage, signal) {
+    // A redacted read never enables general input. Reuse its exact reader
+    // (including pagination) after pacing, then consume both frames before
+    // dispatch. A replacement with the same label and position gets a new
+    // renderer handle. Neither frame can be reused after a lost response.
+    const choice = original.choices.find(item => item.x === args.x && item.y === args.y);
+    if (!choice) throw credentialFormRefusal();
+    await waitForAgentDispatch(signal, original);
+    if (frame !== original) throw Error('stale_frame');
+    try {
+      await captureTextValue(original.choiceRead, navigationStage, original);
+      if (frame?.documentUrl !== original.documentUrl || !frame?.choices?.some(item =>
+        item.id === choice.id && item.label === choice.label && item.x === choice.x && item.y === choice.y))
+        throw Error('stale_frame');
+    } finally { frame = undefined; observedFrameId = undefined; }
+    signal?.throwIfAborted();
+    assertInputCurrent(original);
+    const point = { x: choice.x, y: choice.y, button: 'left', clickCount: 1 };
+    requestPacing.recordDispatch();
+    await command(original.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...point, buttons: 1 });
+    assertInputCurrent(original);
+    await command(original.tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, buttons: 0 });
+    await pause(500);
+    return captureDefault(navigationStage);
+  }
+  async function currentCodeField(observed) {
+    return observed.passwordStep === submittedPassword?.step && await chrome.tabs.sendMessage(observed.tabId,
+      { kind: 'check-code-field', id: observed.codeField.id }, { frameId: 0 }) === true;
   }
   async function execute(op, args, navigationStage, signal, recovery) {
     // Retain the original operation on pendingExecution; use precisely the
@@ -2643,7 +2684,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         && (!observed.documentUrl || observed.documentUrl === documentUrl)
         && Date.now() - observed.at <= 60_000
         && (observed.passwordPredecessor ? Date.now() < observed.passwordPredecessor.expiresAt
-          : !isSecretDocumentMasked(tab.id, main.loaderId))
+          : observed.codeField ? observed.passwordStep === submittedPassword?.step : !isSecretDocumentMasked(tab.id, main.loaderId))
         && observed.mainFrameId === main.id && observed.loaderId === main.loaderId;
       const keys = Object.keys(args).sort().join(',');
       const observing = op === 'secret-browser-observe';
@@ -2652,7 +2693,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (observing && keys !== 'expectedOrigin,frameId' || protectedSecretTab)
           throw Error('invalid_input');
         if (!currentObservation() || observed.frameId !== args.frameId
-          || observed.passwordPoint && !await currentPasswordReceipt(observed)) throw Error('stale_frame');
+          || observed.passwordPoint && !await currentPasswordReceipt(observed)
+          || observed.codeField && !await currentCodeField(observed)) throw Error('stale_frame');
         // Navigation policy alone does not choose a credential destination.
         // Compare the explicitly selected HTTPS origin, then hash the actual
         // committed URL in the native worker. Its path/query never leave it.
@@ -2675,13 +2717,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         if (targetUrlSha256 !== args.targetUrlSha256) throw Error('stale_frame');
       }
       if (op === 'secret-browser-bind') {
-        if (protectedSecretTab || !bindObserved && (keys !== 'expiry,handle,targetUrl' || args.targetUrl !== documentUrl || observed?.passwordPoint)
+        if (protectedSecretTab || !bindObserved && (keys !== 'expiry,handle,targetUrl' || args.targetUrl !== documentUrl || observed?.passwordPoint || observed?.codeField)
           || !Number.isSafeInteger(args.expiry) || args.expiry <= Date.now()
           || args.expiry > Math.min(Date.now() + 38_000, config.deadlineAt)
           || !currentObservation()) throw Error('stale_frame');
         protectedSecretTab = { handle: args.handle, tabId: tab.id, generation, frameId: main.id,
           loaderId: main.loaderId, url: documentUrl, observation: observed, expiry: args.expiry };
-        return { state: 'bound', ...(observed.passwordPoint ? { protectedPassword: true } : {}) };
+        return { state: 'bound', ...(observed.passwordPoint && { protectedPassword: true }),
+          ...(observed.codeField && { protectedCode: { x: observed.codeField.x, y: observed.codeField.y } }) };
       }
       const binding = protectedSecretTab;
       if (!binding || Object.keys(args).sort().join(',') !== 'handle,method,params'
@@ -2701,6 +2744,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         // Install the mask before the setter. A lost renderer response can
         // still mean that a value reached the page, so release retains it.
         if (binding.fieldAttempted) throw Error('invalid_input');
+        if (binding.observation.codeField && (!await currentCodeField(binding.observation)
+          || Date.now() >= binding.expiry || protectedSecretTab !== binding)) throw Error('stale_frame');
         if (binding.observation.passwordPoint) {
           if (!await currentPasswordReceipt(binding.observation) || Date.now() >= binding.expiry
             || protectedSecretTab !== binding) throw Error('stale_frame');
@@ -2715,7 +2760,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (args.method === 'Page.getFrameTree')
         return { state: 'accepted', result: { frameTree } };
       const result = await command(tab.id, args.method, args.params);
-      if (applying && result?.result?.value?.outcome === 'succeeded') binding.fieldOnlySucceeded = true;
+      if (applying && result?.result?.value?.outcome === 'succeeded') {
+        binding.fieldOnlySucceeded = true;
+        binding.passwordFilled = result.result.value.passwordFilled === true;
+      }
       return { state: 'accepted', result };
     }
     if (op === 'manual-completion-probe' || op === 'authentication-resume') {
@@ -2976,6 +3024,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           || !Number.isInteger(args.y) || args.y < 0 || args.y >= followingFrame.height)) throw Error('stale_frame');
       const x = original.passwordPoint ? args.x : args.x * followingFrame.cssWidth / followingFrame.width;
       const y = original.passwordPoint ? args.y : args.y * followingFrame.cssHeight / followingFrame.height;
+      // Record the old button before the final native hit check. This
+      // observation alone authorizes nothing, including on a failed click.
+      // Losing this optional receipt must not break the original submit.
+      const step = config.standaloneBrowser && binding.passwordFilled && await chrome.tabs.sendMessage(tab.id,
+        { kind: 'remember-password-submit', x, y }, { frameId: 0 }).catch(() => null);
       const hit = await command(tab.id, 'Runtime.evaluate', {
         contextId: binding.contextId, returnByValue: true,
         expression: `globalThis.__trelioSecretBrowserCheckFollowingClick?.(${x},${y})`,
@@ -2990,15 +3043,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
       const submitted = { tabId: tab.id, origin: new URL(binding.url).origin,
         expiresAt: Math.min(config.deadlineAt, Date.now() + 60_000) };
-      if (original.passwordPoint) submittedPassword = submitted;
-      else submittedLogin = submitted;
+      if (original.passwordPoint || step) submittedPassword = { ...submitted, loaderId: binding.loaderId, step };
+      else if (!original.codeField) submittedLogin = submitted;
       await pause(500);
       try {
         const observation = await captureDefault(navigationStage);
         if (observation.state !== 'manual_input_required' || observation.reason !== 'manual_control_active') {
           // A same-document username transition may still mount the exact
           // protected password continuation after the first redacted read.
-          return observation.credentialContentOmitted && !original.passwordPoint
+          return observation.credentialContentOmitted && submittedLogin === submitted
             ? await waitForProtectedPasswordReceipt() ?? observation
             : observation;
         }
@@ -3052,6 +3105,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     if (op === 'click-embedded-button') return clickEmbeddedButton(f, args.buttonId, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
+    if (op === 'click' && f.choices) return clickPasswordChoice(f, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
     if (op === 'click' || op === 'select-option' || op === 'paste-table' || op === 'capture-copy-link' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);

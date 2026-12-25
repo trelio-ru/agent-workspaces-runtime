@@ -78,6 +78,9 @@ test('standalone login guidance waits for the owner and verifies the open tab be
   assert.match(instruction('wait', manual), /user confirms completion.*ready.*same profileId.*read-text/u);
   assert.match(instruction('ready', visualStatus('ready')), /read-text.*without navigating/u);
   assert.equal(instruction('ready', visualStatus('saved_unverified')), undefined);
+  const saved = visualStatus('saved_unverified', 'none', { hasStoredSession: true });
+  assert.match(instruction('ready', saved), /navigate.*verify sign-in with read-text/u);
+  assert.equal(instruction('wait', saved), undefined);
 });
 
 test('standalone browser recovery checks the interrupted step after reopening', () => {
@@ -1121,6 +1124,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
     sessionId: masked.sessionId, frameId: masked.frameId, url: 'https://example.test',
   });
   assert.equal(refusedTarget.reason, 'target_origin_changed');
+  assert.match(refusedTarget.instruction, /intended HTTPS origin.*fresh frame.*offer manual sign-in/u);
   assert.doesNotMatch(JSON.stringify(refusedTarget), /PRIVATE_PASSWORD|example\.test/u);
   const tallPage = await call('navigate', { url: origin + '/fixture-edit' });
   const centered = { frameId: tallPage.frameId, x: Math.floor(tallPage.width / 2), y: Math.floor(tallPage.height / 2) };

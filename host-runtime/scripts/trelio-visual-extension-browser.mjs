@@ -758,16 +758,21 @@ export class ExtensionVisualBrowser {
         const bound = await this.#send('secret-browser-bind', { handle, ...target, expiry });
         if (bound?.state !== 'bound') return { state: 'refused', reasonCode: bound?.reasonCode === 'target_origin_changed'
           ? 'target_origin_changed' : 'target_url_changed' };
-        if (bound.protectedPassword === true) {
+        let steps = binding.browserSteps;
+        if (bound.protectedPassword === true || bound.protectedCode) {
           const step = binding.browserSteps[0];
-          // This value-free observation identifies one empty password box.
-          // Its button remains a separate explicit, one-use click.
+          // Both continuations need their own observed field-only grant.
+          // For a code field the site supplies its accessible name or exact
+          // selector. Check the actual target in the isolated writer too.
           if (!observedPlan || step.submitSelector || step.fields.length !== 1
-            || step.fields[0].fieldKey !== PROTECTED_PASSWORD_FIELD.fieldKey
-            || step.fields[0].selector !== PROTECTED_PASSWORD_FIELD.selector) {
+            || bound.protectedPassword && (step.fields[0].fieldKey !== PROTECTED_PASSWORD_FIELD.fieldKey
+              || step.fields[0].selector !== PROTECTED_PASSWORD_FIELD.selector)) {
             await this.#send('secret-browser-release', { handle, allowFollowingClick: false });
             return { state: 'refused', reasonCode: 'field_selector_invalid' };
           }
+          // Only the private worker can add this constraint. The grant's
+          // original key, locator and digest are never rewritten.
+          if (bound.protectedCode) steps = [{ ...step, fields: [{ ...step.fields[0], observedCode: bound.protectedCode }] }];
         }
         const current = { handle, expiry, used: false, fieldOnly: !binding.browserSteps[0].submitSelector };
         this.#secretReservation = current;
@@ -782,7 +787,7 @@ export class ExtensionVisualBrowser {
             return reply.result;
           } };
           current.controller = await prepareSecretBrowserControllerForExistingTab({
-            client, targetId: 'managed-tab', sessionId: 'managed-tab', steps: binding.browserSteps,
+            client, targetId: 'managed-tab', sessionId: 'managed-tab', steps,
             fillTimeoutMs: Math.max(1, expiry - Date.now()),
             // Only the private worker can attest to the value-free password
             // observation above. An ordinary grant retains exact CSS uniqueness.
