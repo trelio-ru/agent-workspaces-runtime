@@ -5766,6 +5766,27 @@ test("local MCP pages an oversized decoded read and rechecks the exact provider 
   assert.equal(reads, 4);
 });
 
+test("context diagnostics separate reader, poll and access failures without parsing the query or message", async () => {
+  const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+    name: "continue_trelio_local_action", arguments: { schemaVersion: 1, route: "context",
+      parameters: { companySlug: "synthetic", nativeTool: "search", operation: "native_read",
+        arguments: { queries: ["PRIVATE_QUERY"] } } },
+  } };
+  const observations = [];
+  for (const code of ["LOCAL_CONTEXT_SEARCH_FAILED", "LOCAL_CONTEXT_SEARCH_UNKNOWN",
+    "LOCAL_CONTEXT_SEARCH_IN_PROGRESS", "LOCAL_CONTEXT_SEARCH_ACCESS_CHANGED"]) {
+    const reply = await handleLocalMcpMessageProduction(request, {
+      origin: "https://fixture.invalid",
+      callTool: async () => { throw new TrelioLocalContextError(code, "PRIVATE_MESSAGE"); },
+      recordDiagnostic: (_name, _args, observed) => observations.push(observed),
+    });
+    assert.equal(reply.result.isError, true);
+    assert.equal(JSON.parse(reply.result.content[0].text).code, code);
+    assert.equal(observations.at(-1), code);
+  }
+  assert.equal(observations.length, 4);
+});
+
 test("human search preparation keeps its original query and exact poll through the real MCP dispatcher", async () => {
   const { createCompanySearchOperations } = await import("../host-runtime/scripts/trelio-workspace-finish-progress.mjs");
   let release, launches = 0;

@@ -839,7 +839,8 @@ test("a missing Codex wizard capability reaches telemetry as a typed recovery ou
 });
 
 test("native diagnostics preserve reviewed tools and collapse foreign identifiers", () => {
-  for (const tool of ["read_messenger", "search_fippo_docs", "request_user_approval", "render_task_creation_proposal"]) {
+  for (const tool of ["read_messenger", "search_fippo_docs", "request_user_approval", "render_task_creation_proposal",
+    "get_agent_skill_management", "plan_agent_skill_change", "apply_agent_skill_change", "complete_task_control"]) {
     assert.equal(buildDiagnosticObservation(tool, {}, "OK").tool, tool);
   }
   assert.equal(buildDiagnosticObservation("private_unregistered_tool", {}, "OK").tool, "unknown");
@@ -1046,9 +1047,17 @@ test("account selection detail survives negotiation only for a supported skill c
   }
 });
 
-test("native review completion refuses invalid and stale plans without losing the code", () => {
-  for (const code of ["TASK_REVIEW_COMPLETION_INVALID", "TASK_REVIEW_COMPLETION_STALE"]) {
-    const tool = "render_task_proposals";
+test("native review refusals keep the same closed code in structured and text-only responses", () => {
+  for (const [tool, code] of [
+    ["render_task_proposals", "TASK_REVIEW_COMPLETION_INVALID"],
+    ["render_task_proposals", "TASK_REVIEW_COMPLETION_STALE"],
+    ["create_task", "TASK_CREATION_REVIEW_CHANGED"],
+    ["work_review_action", "REVIEW_DECISION_MISMATCH"],
+    ["change_app_action", "CHANGE_REVIEW_CHANGED"],
+    ["update_task_status", "DELEGATION_UNAVAILABLE"],
+  ]) {
+    const textOnly = { isError: true, _meta: { "trelio/diagnosticCode": code } };
+    assert.equal(nativeMcpDiagnosticCode(textOnly, tool), code);
     const result = { isError: true, structuredContent: { code, retryable: false } };
     assert.equal(buildDiagnosticObservation(tool, {}, nativeMcpDiagnosticCode(result, tool)).outcomes[0].code, code);
   }

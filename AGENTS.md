@@ -1684,7 +1684,9 @@ publication tooling также остаются вне этого публичн
   The canonical vocabulary is backend-owned; see the same diagnostics contract.
   Preserve account_selection only for the reserved pre-dispatch skill_run
   refusal. Keep the child count, omit account data and never replay a call.
-  Retain typed invalid and stale task review codes through native MCP.
+  Retain typed review, decision and delegation refusals through native MCP.
+  Keep native tool names aligned with the backend catalogue.
+  Preserve local search lifecycle codes without poll IDs or queries.
   At most one collector retry waits for a bounded 429 Retry-After per frozen
   batch, within the original retry count. Shutdown journals the known refusal.
   Native Codex tools/call records one settlement, including preparation/login;
@@ -2235,7 +2237,8 @@ namespace команд и URI карточек доступны старым к�
   по [контракту](docs/agent-workspace-runtime.md#oauth-в-claude-cursor-и-antigravity).
   Claude Local подписывает exact remote tool внутри MCP. Legacy Claude сохраняет hook proof. Cursor и Antigravity
   сохраняют свои company policies. Form relay живёт только на исходном MCP
-  tool stream и не принимает URL/credential elicitation.
+  tool stream и не принимает URL/credential elicitation. Для согласованной формы
+  проверь оба срока ожидания, внешний вызов и HTTP. App и текст сохраняют обычный срок.
 - [Claude Code через MCP](docs/agent-workspace-runtime.md#claude-standalone-mcp)
   использует два stdio-сервера в Desktop Local и CLI. Cowork и Code Cloud
   отклоняются. Модель и effort читаются из записи exact текущего tool use,

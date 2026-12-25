@@ -252,7 +252,16 @@ const CAPTCHA_APPROVAL_TIMEOUT_MESSAGE = `Запрос одобрения CAPTCH
 // operation. The outer clock includes preparation and session recovery and
 // caps the HTTP call even if it starts late. Keep the approval limit explicit
 // so a change to the general runtime or Codex client budget cannot extend it.
-const nativeTrelioToolBudget = name => {
+const nativeTrelioToolBudget = (name, capabilities, requestClient) => {
+  // The backend can spend five minutes waiting for a human on this very
+  // tools/call stream. Both the outer signal and the HTTP deadline must
+  // cover that wait plus the ordinary minute for transport and preparation.
+  // An App takes priority over a form. Neither a tool argument nor a
+  // standalone URL elicitation can opt a call into this budget.
+  if (DESKTOP_REVIEW_FORM_TOOLS.has(name) && useProposalForm(capabilities, requestClient)) {
+    const timeoutMs = TRELIO_CALL_BUDGET_MS + 5 * 60_000;
+    return { timeoutMs, timeoutError: () => new TrelioCallTimeoutError({ timeoutMs }) };
+  }
   if (name === CAPTCHA_APPROVAL_TOOL) {
     return { timeoutMs: CAPTCHA_APPROVAL_BUDGET_MS, timeoutError: () => new TrelioCallTimeoutError({
       timeoutMs: CAPTCHA_APPROVAL_BUDGET_MS, message: CAPTCHA_APPROVAL_TIMEOUT_MESSAGE,
@@ -8679,13 +8688,11 @@ export const handleLocalMcpMessage = async (
       // Folder Git evidence stays in the local result. Retain the existing
       // host-error bucket in the backend-owned diagnostics vocabulary.
       else if (effectiveError instanceof TrelioFolderOnboardingError) diagnosticCode = "REMOTE_MCP_HOST_ERROR";
-      // These model-visible read-only lifecycle errors do not widen the
-      // backend-owned telemetry catalogue. Preserve its existing buckets;
-      // never pretend the search timeout was a failed/unknown mutation.
+      // Keep timeouts comparable across releases. The other typed local
+      // search outcomes now pass through the same negotiated vocabulary as
+      // the rest of the bridge. A busy reader is distinct from a failed one.
       else if (effectiveError instanceof TrelioLocalContextError && effectiveError.code === "LOCAL_CONTEXT_SEARCH_TIMEOUT")
         diagnosticCode = "REMOTE_MCP_TRELIO_TIMEOUT";
-      else if (effectiveError instanceof TrelioLocalContextError && ["LOCAL_CONTEXT_SEARCH_FAILED", "LOCAL_CONTEXT_SEARCH_UNKNOWN", "LOCAL_CONTEXT_SEARCH_IN_PROGRESS", "LOCAL_CONTEXT_SEARCH_ACCESS_CHANGED"].includes(effectiveError.code))
-        diagnosticCode = "REMOTE_MCP_HOST_ERROR";
       else if (effectiveError instanceof TrelioLocalContextError || effectiveError instanceof ProcessDiagnosticError)
         diagnosticCode = effectiveError.diagnosticCode ?? errorPayload.code;
       else if (effectiveError instanceof TrelioApiError) {
@@ -9565,7 +9572,8 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       try {
         return await httpRequest(request, { signal,
           resolveEndpoint: resolveFixedTrelioEndpoint,
-          timeoutMs: nativeTrelioToolBudget(request.payload.method === "tools/call" ? request.payload.params?.name : undefined).timeoutMs
+          timeoutMs: nativeTrelioToolBudget(request.payload.method === "tools/call" ? request.payload.params?.name : undefined,
+            clientCapabilities, onServerRequest).timeoutMs
             ?? TRELIO_CALL_BUDGET_MS,
           ...(request.payload.method === "tools/list" ? { acceptCatalogGzip: true, onCatalogPhase } : {}),
           ...(onServerRequest ? { onServerRequest } : {}) });
@@ -10210,6 +10218,7 @@ export const createKimiMcpHandler = ({
     ? createMultiToolConnection({ clientCapabilities }) : createHarnessConnection({ nativeClient, clientCapabilities }),
 } = {}) => {
   let connection = injected;
+  let reviewCapabilities;
   let apps = false;
   const textDesktopProfile = getTextDesktopProfile(nativeClient);
   const clientLabel = multiTool ? "Мультитул" : textDesktopProfile?.label ?? "Kimi Work";
@@ -10314,11 +10323,11 @@ export const createKimiMcpHandler = ({
     const reply = result => ({ jsonrpc: "2.0", id: message.id, result });
     try {
       if (message.method === "initialize") {
-        const capabilities = desktopReviewCapabilities(clientCapabilities ?? message.params?.capabilities, requestClient);
-        apps = Boolean(capabilities.extensions);
+        reviewCapabilities = desktopReviewCapabilities(clientCapabilities ?? message.params?.capabilities, requestClient);
+        apps = Boolean(reviewCapabilities.extensions);
         if (!injected) {
           await connection?.close?.();
-          connection = connect(capabilities);
+          connection = connect(reviewCapabilities);
         }
         return reply({ protocolVersion: message.params?.protocolVersion || REMOTE_MCP_PROTOCOL_VERSION,
           serverInfo: { name: multiTool ? "trelio-multitool" : "trelio-" + nativeClient, title: "Fippo", version: getHostRuntimeVersion() },
@@ -10417,7 +10426,7 @@ export const createKimiMcpHandler = ({
         }
         const direct = method !== callTool.name;
         return invokeNative(await nativeCatalogue(callSignal, [name], direct), name, args, callSignal, direct, requestClient);
-      }, callSignal), { signal, ...nativeTrelioToolBudget(isFind ? undefined : name) });
+      }, callSignal), { signal, ...nativeTrelioToolBudget(isFind ? undefined : name, reviewCapabilities, schemaOnly ? undefined : requestClient) });
       return reply(result);
     } catch (error) {
       const code = typeof error?.code === "string" && /^[A-Z][A-Z0-9_]{2,127}$/u.test(error.code) ? error.code : errorPrefix + "_CONNECTION_FAILED";
@@ -11214,6 +11223,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
     return desktopGuide(login + routing + (compactDesktop ? DESKTOP_DISCOVERY : ""), upstream);
   };
   let connection;
+  let reviewCapabilities;
   let toolsByName = null;
   let catalogGeneration = 0;
   let catalogListed = false;
@@ -11324,7 +11334,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         catalogGeneration++;
         catalogListed = false;
         await connection?.close?.();
-        connection = connect(desktopReviewCapabilities(clientCapabilities, requestClient), { standaloneReadRecovery });
+        reviewCapabilities = desktopReviewCapabilities(clientCapabilities, requestClient);
+        connection = connect(reviewCapabilities, { standaloneReadRecovery });
         // Leave most of the startup window to the signed loader and catalog.
         // An unavailable instruction bootstrap cannot hide the login tool.
         const bootstrapSignal = AbortSignal.any([AbortSignal.timeout(3_000), ...(signal ? [signal] : [])]);
@@ -11587,7 +11598,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // transport timeout does not establish whether either call ran.
         return standaloneReadRecovery && !nativeSetupTool && (recoveryRead || isRetryableCodexReadTool(listedTool))
           ? retryCodexMcpRead(run, callSignal) : run();
-      }, callSignal), { signal, ...nativeTrelioToolBudget(schemaOnly ? undefined : name) });
+      }, callSignal), { signal, ...nativeTrelioToolBudget(schemaOnly ? undefined : name, reviewCapabilities, requestClient) });
       // Recovery tools have already resolved the exact native name here.
       // Admission failures and schema-only reads cannot trigger a refresh.
       if (isCodex && !schemaOnly && clientInfo?.name === "codex-mcp-client") {

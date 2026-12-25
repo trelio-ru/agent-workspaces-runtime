@@ -588,6 +588,17 @@ code. Child MCP применяет ту же проекцию, что in-process
 code. Legacy text, неверный frame и provider lookalike перед финальной обычной
 ошибкой сохраняют generic category. Классификация не меняет retry policy.
 
+Для локального поиска передаются закрытые коды LOCAL_CONTEXT_SEARCH_FAILED,
+LOCAL_CONTEXT_SEARCH_IN_PROGRESS, LOCAL_CONTEXT_SEARCH_ACCESS_CHANGED и
+LOCAL_CONTEXT_SEARCH_UNKNOWN. Последний относится к идентификатору продолжения.
+Аргументы, адрес и идентификатор в диагностику не входят.
+
+Нативные отказы сохраняют коды TASK_CREATION_REVIEW_CHANGED и
+CHANGE_REVIEW_CHANGED при смене версии, REVIEW_DECISION_MISMATCH при
+несовпадении решения и DELEGATION_UNAVAILABLE при отказе в поручении.
+Имена методов управления навыками и завершения контроля берутся из того
+же списка, что и на сервере.
+
 GET diagnostics/capabilities согласует каталог (64 KiB/cache 5 минут).
 Неизвестный серверу код – DIAGNOSTICS_CODE_UNSUPPORTED с catalog_mismatch,
 остальной sample сохраняется. Каталоги tools/validationFields согласуются

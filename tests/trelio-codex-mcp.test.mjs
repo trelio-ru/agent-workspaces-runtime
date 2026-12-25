@@ -2347,8 +2347,53 @@ test("desktop OAuth leaves approvals, Apps and exact Claude hook proof with the 
   }
 });
 
+test("native review keeps the five-minute form inside one call deadline only on negotiated form routes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const form = { elicitation: { form: {} } };
+  const apps = { extensions: { "io.modelcontextprotocol/ui": {} } };
+  const tool = "render_task_comment_proposal";
+  for (const [capabilities, name, budget] of [
+    [form, tool, 360_000],
+    [{ elicitation: {} }, "render_task_proposals", 360_000],
+    [{ ...form, ...apps }, tool, 60_000],
+    [{ elicitation: { url: {} } }, tool, 60_000],
+    [{}, tool, 60_000],
+    [form, "create_task", 60_000],
+  ]) {
+    for (const desktop of ["claude", "kimi"]) {
+      // Hold the real tools/call open. A form response is a separate RPC on
+      // the same session, so timing out here would discard a valid decision.
+      const started = Promise.withResolvers();
+      let calls = 0;
+      const connection = {
+        listTools: async () => [{ name, inputSchema: { type: "object" } }],
+        call: async (method, _args, signal) => {
+          calls++;
+          started.resolve({ method, signal });
+          return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        },
+      };
+      const handler = desktop === "claude"
+        ? createDesktopOAuthMcpHandler("claude-code", { connect: () => connection })
+        : createKimiMcpHandler({ connection });
+      const context = { clientCapabilities: capabilities, requestClient: async () => ({ action: "cancel" }) };
+      await handler(frame("initialize"), context);
+      const pending = handler(frame("tools/call", { name, arguments: {} }), context);
+      const { method, signal } = await started.promise;
+      assert.equal(method, name);
+      t.mock.timers.tick(budget - 1);
+      assert.equal(signal.aborted, false, desktop + " " + name);
+      t.mock.timers.tick(1);
+      assert.equal((await pending).result.isError, true);
+      assert.equal(signal.reason.timeoutMs, budget);
+      assert.equal(calls, 1);
+    }
+  }
+});
+
 test("desktop OAuth transport preserves an exact form request on the original SSE tool stream", async t => {
   let pending;
+  const httpBudgets = [];
   let formMode = "form";
   const sessionId = "desktop-fixture";
   const decision = [];
@@ -2389,8 +2434,11 @@ test("desktop OAuth transport preserves an exact form request on the original SS
     connect: clientCapabilities => createHarnessConnection({ nativeClient: "claude-code", clientCapabilities,
       vault: { read: async () => ({ accessToken: "fixture-bearer", expiresAt: Date.now() + 10_000 }) },
       httpJson: async () => ({ body: { issuer: "https://trelio.ru", scopes_supported: ["mcp:read"] } }),
-      httpRequest: (request, options) => remoteMcpHttpRequest(request, { ...options,
-        resolveEndpoint: async () => ({ endpoint, address: "127.0.0.1", family: 4 }) }),
+      httpRequest: (request, options) => {
+        if (request.payload.method === "tools/call") httpBudgets.push(options.timeoutMs);
+        return remoteMcpHttpRequest(request, { ...options,
+          resolveEndpoint: async () => ({ endpoint, address: "127.0.0.1", family: 4 }) });
+      },
     }),
   });
   const context = { clientInfo: { name: "claude-code" }, clientCapabilities: { elicitation: {} },
@@ -2406,6 +2454,7 @@ test("desktop OAuth transport preserves an exact form request on the original SS
   assert.equal((await call()).content[0].text, "proposal fixture");
   formMode = "url";
   assert.equal((await call()).content[0].text, "proposal fixture");
+  assert.deepEqual(httpBudgets, [360_000, 360_000]);
   assert.deepEqual(decision, [
     { action: "accept", content: { decision: "dismiss" } },
     { code: -32601, message: "Only MCP form elicitation is supported." },
