@@ -28,7 +28,8 @@ test('external applications wait for an agent choice in real Chromium without re
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-app-request-')));
   const server = http.createServer((request, response) => {
     response.setHeader('content-type', 'text/html; charset=utf-8');
-    if (request.url === '/web') return response.end('<!doctype html><p>WEB_DESTINATION</p>');
+    if (request.url === '/web') return response.end(`<!doctype html><p>WEB_DESTINATION</p>
+      <button onclick="this.textContent += '!'; window.open('fippofixture://test/PRIVATE_POPUP')">Launch</button>`);
     if (request.url === '/redirect') {
       response.writeHead(302, { Location: 'fippofixture://app/PRIVATE_REDIRECT' });
       return response.end();
@@ -64,15 +65,17 @@ test('external applications wait for an agent choice in real Chromium without re
     };
     let view = await browser.call('navigate', { url: origin });
     let clicks = 0;
+    // Exercise every cancellation and the next trusted browser click before
+    // releasing a protocol to the desktop. On Linux even an unregistered
+    // scheme can leave a native chooser above the page. A successful handoff
+    // says nothing about whether the user has dismissed that chooser.
     for (const label of ['Anchor', 'Location', 'Popup', 'Frame', 'Form', 'Redirect']) {
       const card = await click(view, label);
       assert.equal(card.state, 'ready', card.reason);
       assert.match(card.text, /Protocol — fippofixture:/u, label);
       assert.ok(card.text.includes(origin));
       assert.doesNotMatch(JSON.stringify(card), /PRIVATE_/u);
-      // Only a synthetic, unregistered protocol may be released here. No
-      // installed mail/messenger client or real account participates.
-      view = await click(card, label === 'Popup' ? 'Open once' : 'Cancel (Escape)');
+      view = await click(card, 'Cancel (Escape)');
       if (label !== 'Anchor') clicks++;
       assert.match(view.text, new RegExp('Click count\\s+' + clicks), label);
       assert.equal((await click(card, 'Open once')).reason, 'stale_frame');
@@ -80,6 +83,18 @@ test('external applications wait for an agent choice in real Chromium without re
     }
     const web = await click(view, 'Web');
     assert.match(web.text, /WEB_DESTINATION/u);
+    // Still release a real scripted popup in Chromium, on a fresh document.
+    // The launcher marks each invocation so a replay is visible even if the
+    // OS has no handler. Do not send a click through a possible native prompt.
+    const launch = await click(web, 'Launch');
+    assert.match(launch.text, /Protocol — fippofixture:/u);
+    assert.ok(launch.text.includes(origin));
+    assert.doesNotMatch(JSON.stringify(launch), /PRIVATE_/u);
+    const returned = await click(launch, 'Open once');
+    assert.equal(returned.controls.find(item => item.role === 'button')?.label, 'Launch!');
+    assert.equal((await click(launch, 'Open once')).reason, 'stale_frame');
+    const after = await browser.call('read-text');
+    assert.equal(after.controls.find(item => item.role === 'button')?.label, 'Launch!');
   } finally {
     await browser?.close().catch(() => browser.abort());
     await listener.stop();
