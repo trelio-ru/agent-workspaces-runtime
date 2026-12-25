@@ -469,7 +469,7 @@ test('a blocked redirect leaves the browser open for a permitted read', {
   }
 });
 
-for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'device-approval']) test(
+for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'unmarked-code', 'device-approval']) test(
   'native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks: ' + afterPassword,
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-secret-')));
@@ -478,7 +478,10 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
     t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
     const value = 'fixture-value-' + randomUUID(), passwordValue = 'fixture-password-' + randomUUID(), received = [];
     const device = afterPassword === 'device-approval';
-    const sameDocument = afterPassword === 'factor-choice' || device;
+    const unmarked = afterPassword === 'unmarked-code';
+    const factorChoice = afterPassword === 'factor-choice' || unmarked;
+    const sameDocument = factorChoice || device;
+    const codeLabel = unmarked ? 'Введите код' : 'رمز التحقق';
     const approval = Promise.withResolvers(), arrived = Promise.withResolvers();
     // Both account selection paths reach the same form. Keep a hidden copy
     // and a different action in the fixture to exercise native targeting.
@@ -594,11 +597,26 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
                   document.querySelector('button').onclick = () => {
                     document.body.innerHTML = '<div role="button">認証アプリ</div>';
                     document.querySelector('div').onclick = () => {
-                      document.body.innerHTML = '<input id="unrelated">' +
+                      // The alternate challenge has no autocomplete hint. A
+                      // hidden template and an old password must not override
+                      // the visible textbox. The marked case also has a
+                      // visible unrelated input and must keep its priority.
+                      history.pushState(null, '', '#verify');
+                      document.body.innerHTML = '<input id="unrelated" ${unmarked ? 'hidden' : ''}>' +
+                        '<input type="password" hidden>' +
                         '<input id="covered" autocomplete="one-time-code" style="opacity:0">' +
                         '<form dir="rtl" method="post" action="/verify">' +
-                        '<input name="code" autocomplete="one-time-code" aria-label="رمز التحقق">' +
+                        '<input name="code" ${unmarked ? 'type="tel" autocomplete="off"' : 'autocomplete="one-time-code"'} aria-label="${codeLabel}">' +
                         '<button disabled>تأكيد</button></form>';
+                      if (${unmarked}) fetch('/approval').then(() => {
+                        // Translation and layout shift preserve this input.
+                        // An old label or click point is no longer reliable.
+                        const field = document.querySelector('[name=code]');
+                        field.setAttribute('aria-label', 'Codice di verifica');
+                        field.removeAttribute('autocomplete');
+                        field.style.marginTop = '80px';
+                        fetch('/arrived');
+                      });
                       document.querySelector('form').oninput = event => {
                         document.querySelector('button').disabled = event.target.value.length !== 6;
                       };
@@ -803,7 +821,7 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         assert.match(account.text, /Verified on device/u);
         assert.deepEqual(received, [true, true]);
       }
-      if (afterPassword === 'factor-choice') {
+      if (factorChoice) {
         const clickOn = (view, label) => {
           const point = view.controls.find(control => control.label === label);
           assert.ok(point, label);
@@ -821,11 +839,18 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         assert.equal(choices.state, 'ready', choices.reason);
         assert.equal(choices.credentialContentOmitted, true);
         assert.equal((await browser.call('click', choose)).reason, 'stale_frame');
-        assert.equal((await request({ ...locator, frameId: choices.frameId }).then(r => r.json())).state, 'refused');
-        const code = await browser.call('click', clickOn(choices, '認証アプリ'));
+        assert.deepEqual(await request({ ...locator, frameId: choices.frameId }).then(r => r.json()),
+          { state: 'refused', reasonCode: 'field_not_found' });
+        const firstCode = await browser.call('click', clickOn(choices, '認証アプリ'));
+        assert.equal(firstCode.state, 'ready', firstCode.reason);
+        // A new read replaces the choice result even on the same SPA URL.
+        // Use the new identity for both observation and protected delivery.
+        const code = await browser.call('read-text');
+        assert.notEqual(code.frameId, firstCode.frameId);
+        assert.equal((await request({ ...locator, frameId: firstCode.frameId }).then(r => r.json())).reasonCode, 'target_url_changed');
         assert.equal(code.state, 'ready', code.reason);
         assert.equal(code.credentialContentOmitted, true);
-        assert.ok(code.controls.some(control => control.label === 'رمز التحقق'));
+        assert.ok(code.controls.some(control => control.label === codeLabel));
         assert.doesNotMatch(JSON.stringify(code), /privateCode|passwordStep|fixture-password|fixture-value/u);
         // This is a new grant against the new frame. A different target
         // must fail before any code is supplied, even in the same document.
@@ -839,7 +864,19 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         }).then(r => r.json());
         assert.equal((await prepareCode({ selector: '#unrelated' })).reasonCode, 'field_selector_invalid');
         assert.equal((await prepareCode({ selector: '#covered' })).reasonCode, 'field_selector_invalid');
-        const preparedCode = await prepareCode({ accessibleName: 'رمز التحقق' });
+        if (unmarked) {
+          const named = await prepareCode({ accessibleName: codeLabel });
+          assert.equal(named.state, 'ready', named.reasonCode);
+          await request({ operation: 'release', handle: named.handle });
+          approval.resolve();
+          await arrived.promise;
+          // Either existing locator can bind the original node; a name
+          // need not also match the earlier renderer label or coordinates.
+          const bySelector = await prepareCode({ selector: 'input[name="code"]' });
+          assert.equal(bySelector.state, 'ready', bySelector.reasonCode);
+          await request({ operation: 'release', handle: bySelector.handle });
+        }
+        const preparedCode = await prepareCode({ accessibleName: unmarked ? 'Codice di verifica' : codeLabel });
         assert.equal(preparedCode.state, 'ready', preparedCode.reasonCode);
         const codeHandle = preparedCode.handle;
         assert.deepEqual(await request({ operation: 'fill', handle: codeHandle,
@@ -937,6 +974,7 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           assert.equal((await lookup({ ...args, url: siteOrigin })).reason, 'target_origin_changed');
           const result = await lookup(args);
           assert.equal(result.state, 'ready', result.reason);
+          assert.match(result.instruction, /authenticator code.*accessibleName.*without submitSelector.*automatic submission/u);
           assert.doesNotMatch(JSON.stringify(result), /known-account|fixture-password/u);
           const { targetOrigin, targetUrlSha256, ...observation } = result.fippoTarget;
           const step = { targetOrigin, targetUrlSha256, observedFrameSha256: observation.observedFrameSha256,

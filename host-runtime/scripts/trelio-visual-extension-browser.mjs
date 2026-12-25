@@ -729,7 +729,7 @@ export class ExtensionVisualBrowser {
           && result.targetOrigin === message.expectedOrigin && /^[a-f0-9]{64}$/u.test(result.targetUrlSha256 ?? ''))
           return { ...result, observedFrameSha256: secretBrowserObservationSha256(this.sessionId, message.frameId, result) };
         return { state: 'refused', reasonCode: result?.reason === 'stale_frame' ? 'target_url_changed'
-          : result?.reasonCode === 'target_origin_changed' ? 'target_origin_changed' : 'browser_unavailable' };
+          : ['target_origin_changed', 'field_not_found'].includes(result?.reasonCode) ? result.reasonCode : 'browser_unavailable' };
       }
       const observedPlan = keys === 'context,observation,operation';
       if (message.operation === 'prepare' && (keys === 'context,operation,targetUrl' || observedPlan)) {

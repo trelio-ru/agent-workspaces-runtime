@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { trelioCallSignal, waitWithinTrelioCall } from "./trelio-hook-private-session.mjs";
-import { committedBrowserFrameUrl, selectProtectedPasswordContinuation } from "./trelio-browser-policy.mjs";
+import { committedBrowserFrameUrl, selectProtectedPasswordContinuation, selectProtectedVerificationField } from "./trelio-browser-policy.mjs";
 import { systemChromiumHeadlessUserAgentSwitch, withBrowserAccountState } from "./trelio-browser-session.mjs";
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
@@ -442,6 +442,7 @@ const installSecretBrowserController = (
   allowFollowingClick = false,
   observedPassword = false,
   selectPasswordContinuation,
+  selectVerificationField,
 ) => {
   // A later step can reuse the same URL/document/isolated world (SPA login).
   // Replace the completed controller rather than retaining its old targets.
@@ -485,9 +486,7 @@ const installSecretBrowserController = (
   // A fresh grant must resolve to the code field itself, even if a different
   // visible input also has a valid locator. Repeat the test in the setter's
   // renderer turn, after any delay between private preflight and delivery.
-  const isEmptyCode = (target, point) => target instanceof HTMLInputElement
-    && target.autocomplete === 'one-time-code' && ['text', 'tel'].includes(target.type) && !target.value
-    && document.elementFromPoint(point.x, point.y) === target;
+  const isEmptyCode = target => target === selectVerificationField() && !target.value;
 
   const fieldSelectorMatches = (selector) => {
     const matches = document.querySelectorAll(selector);
@@ -589,7 +588,7 @@ const installSecretBrowserController = (
     for (const mapping of fieldMappings) {
       const target = mapping.nativeTarget ?? resolveUnique(mapping.selector);
       if (target === undefined || target === null) return;
-      if (mapping.observedCode && !isEmptyCode(target, mapping.observedCode)) {
+      if (mapping.observedCode && !isEmptyCode(target)) {
         state.status = "failed";
         state.reasonCode = "field_selector_invalid";
         return;
@@ -657,7 +656,7 @@ const installSecretBrowserController = (
           || matches[0] !== target
           || !isSupportedField(target)
           || !isVisible(target)
-          || mapping.observedCode && !isEmptyCode(target, mapping.observedCode)
+          || mapping.observedCode && !isEmptyCode(target)
           || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')
         ) {
           throw new Error("field_changed");
@@ -833,7 +832,7 @@ export const createSecretBrowserControllerExpression = (
   allowFollowingClick = false,
   observedPassword = false,
 ) => (
-  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword},${selectProtectedPasswordContinuation.toString()})`
+  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword},${selectProtectedPasswordContinuation.toString()},${selectProtectedVerificationField.toString()})`
 );
 
 const targetOriginFromUrl = (rawUrl) => {
@@ -977,7 +976,7 @@ const createControllerWorld = async ({
         let index = 0;
         const mappings = fields.map(field => field.accessibleName === undefined
           ? field : {fieldKey: field.fieldKey, nativeTarget: nodes[index++], observedCode: field.observedCode});
-        (${installSecretBrowserController.toString()})(origin, mappings, activation, submit, url, followClick);
+        (${installSecretBrowserController.toString()})(origin, mappings, activation, submit, url, followClick, false, null, ${selectProtectedVerificationField.toString()});
       }`,
       arguments: argumentsList,
       returnByValue: true,

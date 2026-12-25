@@ -121,7 +121,11 @@ publication tooling также остаются вне этого публичн
   For [same-document verification](docs/visual-browser.md#password-challenge)
   keep the mask after the acknowledged password click. Recheck a fresh
   non-submit button by renderer identity. A code needs a separate observed
-  grant. Test delayed choice, stale controls, translated forms, device
+  grant. When an OTP hint is absent, bind the single empty textbox by
+  the granted locator and live DOM identity across layout changes.
+  Never infer the factor from a label or report a missing target as a
+  changed URL on a current frame.
+  Test delayed choice, stale controls, translated forms, device
   approval and one-use input. Keep device approval in the current tab.
   Offer manual sign-in on blocked paths. Verify access after handoff.
 - Path-bound protected password forms may enable their own submit on input.

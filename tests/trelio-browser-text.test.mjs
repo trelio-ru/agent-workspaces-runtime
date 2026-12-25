@@ -1689,6 +1689,58 @@ test('the isolated text observer keeps unlabelled coordinates and button labels 
   assert.deepEqual(read(options), { error: 'invalid_input' });
 });
 
+test('only a reviewed password continuation can bind one named, unmarked challenge field', () => {
+  let handler;
+  const input = (overrides = {}) => ({ tagName: 'INPUT', type: 'text', value: '', autocomplete: '',
+    parentElement: null, closest: () => null, contains: () => false,
+    getAttribute: name => name === 'aria-label' ? '認証コード' : null,
+    getClientRects: () => [{}], getBoundingClientRect: () =>
+      ({ left: 10, top: 10, right: 110, bottom: 30, width: 100, height: 20 }), ...overrides });
+  let box = input(), other, covered = false;
+  const page = { title: 'Verification', body: {}, createTreeWalker: () => ({ nextNode: () => null }),
+    querySelectorAll: selector => [box, other].filter(field => field && (!selector.includes('input[type="password"]')
+      || field.type === 'password' || field.autocomplete === 'one-time-code')),
+    elementFromPoint: () => covered ? null : box };
+  const context = vm.createContext({ TextEncoder, crypto, innerWidth: 1440, innerHeight: 900,
+    NodeFilter: { SHOW_TEXT: 4 }, getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    chrome: { runtime: { id: 'fixture', onMessage: { addListener(value) { handler = value; } } } }, document: page });
+  vm.runInContext(buildTextObserverScript(false, true, null, true, true), context);
+  const send = message => {
+    let response;
+    handler(message, { id: 'fixture' }, value => { response = value; });
+    return response;
+  };
+  const read = { kind: 'read_rendered_text', privateDocument: true };
+  assert.equal(send(read).privateCode, undefined);
+  const challenge = () => send({ ...read, passwordStep: 'previous-button' });
+  const receipt = challenge().privateCode;
+  assert.ok(receipt.id);
+  const current = () => send({ kind: 'check-code-field', ...receipt });
+  assert.equal(current(), true);
+  // Cosmetic and compatible keyboard changes preserve the node. A password
+  // or replacement with the same label cannot inherit its binding.
+  box.type = 'tel';
+  assert.equal(current(), true);
+  box.type = 'password';
+  assert.equal(current(), false);
+  box = input();
+  assert.equal(current(), false);
+  for (const change of [{ disabled: true }, { readOnly: true }, { autocomplete: 'username' },
+    { type: 'password' }, { getAttribute: () => null }, { value: 'already-filled' }]) {
+    box = input(change);
+    assert.equal(challenge().privateCode, undefined);
+  }
+  box = input();
+  covered = true;
+  assert.equal(challenge().privateCode, undefined);
+  covered = false;
+  for (other of [input(), input({ type: 'password' }), input({ type: 'tel', value: 'filled' })]) {
+    assert.equal(challenge().privateCode, undefined);
+  }
+  other = input({ hidden: true });
+  assert.ok(challenge().privateCode.id);
+});
+
 test('isolated observer pages and metadata keep emoji whole using the packaged common policy', () => {
   let handler;
   const source = 'a'.repeat(5999) + '💗👍🏽👨‍👩‍👧‍👦🇷🇺' + 'z'.repeat(6100);

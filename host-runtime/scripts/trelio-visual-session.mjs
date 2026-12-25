@@ -686,9 +686,15 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
       const target = await observeVisualTarget({ owner: worker, selected: { sessionId, frameId, targetOrigin },
         deadline: signal ? AbortSignal.any([signal, deadline]) : deadline, unavailable: () => Error('VISUAL_WORKER_UNAVAILABLE') });
       return standaloneProfileResult({ state: 'ready', fippoTarget: { ...target, sessionId, frameId, ...named },
-        instruction: 'Use prepare_agent_secret_browser_fill with one step containing this exact fippoTarget and fields. Run bridge.action unchanged. Use the original frameId for the following click and verify sign-in.' });
+        instruction: 'Use prepare_agent_secret_browser_fill with one step containing this exact fippoTarget and fields. For a requested authenticator code use accessibleName or a known supported selector, without submitSelector. Run bridge.action unchanged. Check for automatic submission before clicking once with the original frameId. Verify sign-in.' });
     } catch (error) {
       signal?.throwIfAborted();
+      // Re-reading the same challenge cannot add missing field semantics.
+      // Keep phone approvals alive and distinguish them from local handoff.
+      if (error.reasonCode === 'field_not_found') return standaloneProfileResult({
+        state: 'error', reason: error.reasonCode,
+        instruction: 'No single eligible field on this screen. No secret was requested. For device approval keep this tab and read-text after confirmation. Otherwise choose the intended method or offer manual sign-in in this profile.',
+      });
       return standaloneProfileResult({ state: 'error', reason: error.reasonCode ?? 'browser_unavailable',
         instruction: 'Check the intended HTTPS origin and get a fresh frame in the original Fippo browser. No secret was requested. If still blocked, offer manual sign-in on the intended site.' });
     }

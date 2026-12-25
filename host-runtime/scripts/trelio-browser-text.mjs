@@ -1,3 +1,4 @@
+import { selectProtectedVerificationField } from "./trelio-browser-policy.mjs";
 import { createUtf16TextPolicy } from "./trelio-context-search-matching.mjs";
 
 export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:\/[A-Za-z0-9_-]{1,28}){1,4}$/u.test(value);
@@ -359,7 +360,7 @@ function readStandaloneDom(selector, offset, hidden, privateText, visibleControl
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
   standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null, controlMatchValid = validVisualControlMatch,
-  errorOnly = false, readDom = null) {
+  errorOnly = false, readDom = null, selectVerificationField = selectProtectedVerificationField) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   // Keep the live iframe document and controls in the isolated renderer.
   // A replaced node can have the same label and coordinates but must not
@@ -696,20 +697,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       && (!button.form || button.type === 'button') && !button.matches(':disabled')
       && panelHandle(button) !== submitted;
   const credentialFields = 'input[type="password"],input[autocomplete="one-time-code" i]';
-  // Recognize a destination for an independent grant, never the factor
-  // itself. One field can accept different kinds of codes. Its DOM identity
-  // stays private, including when a site replaces it without changing URL.
-  const emptyCodeField = visible => {
-    const [field] = visible;
-    return visible.length === 1 && field.autocomplete === 'one-time-code'
-      && ['text', 'tel'].includes(field.type) && !field.disabled && !field.readOnly && !field.value
-      ? field : null;
-  };
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     if (standaloneBrowser && message?.kind === 'check-code-field') {
-      const field = emptyCodeField([...document.querySelectorAll(credentialFields)].filter(field => !hidden(field)));
-      return respond(!!field && panelHandle(field) === message.id);
+      const field = selectVerificationField();
+      return respond(!!field && !field.value && panelHandle(field) === message.id);
     }
     if (standaloneBrowser && message?.kind === 'remember-password-submit') {
       const button = document.elementFromPoint(message.x, message.y)?.closest('button,input');
@@ -797,8 +789,16 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const value = compact(normalize(field.value));
       if (value) privateValues.add(value);
     }
+    const challenge = afterPassword && selectVerificationField();
+    // The site's echo of a pre-filled, unmarked field is private too. Never
+    // treat a populated challenge as a fresh destination or click permission.
+    if (challenge && !visibleCredentials.length) {
+      visibleCredentials.push(challenge);
+      const value = compact(normalize(challenge.value));
+      if (value) privateValues.add(value);
+    }
     const choices = afterPassword && visibleCredentials.every(field => field.type !== 'password' && !field.value) ? [] : null;
-    const code = afterPassword && emptyCodeField(visibleCredentials);
+    const code = challenge && !challenge.value ? challenge : null;
     let privateCode;
     const omittedValues = [...privateValues];
     if (message.domSelector !== undefined) {
@@ -1223,7 +1223,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // field value or arbitrary script crosses this boundary.
       if (semanticControls && (matchedControls++ < controlOffset || controls.length >= pageSize)) continue;
       const control = { role, label, x, y };
-      if (code === element && role === 'textbox') privateCode = { id: panelHandle(element), x, y };
+      // Pin the reviewed DOM node only. The exact locator in the grant is
+      // resolved separately and must reach that same input in the writer.
+      if (code === element && role === 'textbox') privateCode = { id: panelHandle(element) };
       if (choices && (role === 'button' || role === 'menuitem') && label && isChoice(element, hit, message.passwordStep))
         choices.push({ id: panelHandle(element), label, x, y });
       if (controlMatch) matchedControlHandle = panelHandle(element);
@@ -1591,4 +1593,4 @@ export function validateTextResult(v, referenceRoutes, allowDom = false) {
  */
 export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
   redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null, errorOnly = false, domAccess = false) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true},${standaloneBrowser && domAccess && !errorOnly ? readStandaloneDom.toString() : "null"});`;
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true},${standaloneBrowser && domAccess && !errorOnly ? readStandaloneDom.toString() : "null"},${standaloneBrowser ? selectProtectedVerificationField.toString() : "null"});`;

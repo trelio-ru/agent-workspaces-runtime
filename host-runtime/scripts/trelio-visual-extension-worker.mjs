@@ -2591,7 +2591,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, listSelection: observedSelection,
       ...(passwordStep && privateChoices && { choices: privateChoices, choiceRead: readerArgs }),
-      ...(passwordStep && privateCode && { codeField: privateCode, passwordStep }),
+      ...(passwordStep && { passwordStep, codeField: privateCode }),
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
         point: privateControlMatch ? observation.controls[0] : null, listSelection } } : {}) };
     const observedUrl = committedBrowserFrameUrl(after.frameTree.frame);
@@ -2758,20 +2758,27 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!main?.id || !main.loaderId || !documentUrl || generation !== navigationGeneration(tab.id)
         || new URL(tab.url).href !== documentUrl) throw Error('stale_frame');
       const observed = frame;
-      const currentObservation = () => observed && !observed.panel && frame === observed && observedFrameId === observed.frameId
+      const currentDocument = () => observed && !observed.panel && frame === observed && observedFrameId === observed.frameId
         && observed.tabId === tab.id && observed.generation === navigationGeneration(tab.id)
         // A history change can preserve both the loader and the tab.
         && (!observed.documentUrl || observed.documentUrl === documentUrl)
         && Date.now() - observed.at <= 60_000
-        && (observed.passwordPredecessor ? Date.now() < observed.passwordPredecessor.expiresAt
-          : observed.codeField ? observed.passwordStep === submittedPassword?.step : !isSecretDocumentMasked(tab.id, main.loaderId))
         && observed.mainFrameId === main.id && observed.loaderId === main.loaderId;
+      const currentObservation = () => currentDocument()
+        && (observed.passwordPredecessor ? Date.now() < observed.passwordPredecessor.expiresAt
+          : observed.codeField ? observed.passwordStep === submittedPassword?.step : !isSecretDocumentMasked(tab.id, main.loaderId));
       const keys = Object.keys(args).sort().join(',');
       const observing = op === 'secret-browser-observe';
       const bindObserved = op === 'secret-browser-bind' && keys === 'expiry,frameId,handle,targetOrigin,targetUrlSha256';
       if (observing || bindObserved) {
         if (observing && keys !== 'expectedOrigin,frameId' || protectedSecretTab)
           throw Error('invalid_input');
+        // A fresh masked screen with no eligible field is not a navigation.
+        // Distinguish it only on a value-free read of this exact challenge.
+        // Never convert a stale frame, a changed origin or a bind into a hint.
+        if (observing && currentDocument() && observed.frameId === args.frameId
+          && observed.passwordStep && observed.passwordStep === submittedPassword?.step && !observed.codeField
+          && args.expectedOrigin === new URL(documentUrl).origin) return { state: 'refused', reasonCode: 'field_not_found' };
         if (!currentObservation() || observed.frameId !== args.frameId
           || observed.passwordPoint && !await currentPasswordReceipt(observed)
           || observed.codeField && !await currentCodeField(observed)) throw Error('stale_frame');
@@ -2803,8 +2810,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           || !currentObservation()) throw Error('stale_frame');
         protectedSecretTab = { handle: args.handle, tabId: tab.id, generation, frameId: main.id,
           loaderId: main.loaderId, url: documentUrl, observation: observed, expiry: args.expiry };
+        // A writer independently resolves the granted locator. The handle
+        // belongs only to the reader; coordinates can change during layout.
         return { state: 'bound', ...(observed.passwordPoint && { protectedPassword: true }),
-          ...(observed.codeField && { protectedCode: { x: observed.codeField.x, y: observed.codeField.y } }) };
+          ...(observed.codeField && { protectedCode: true }) };
       }
       const binding = protectedSecretTab;
       if (!binding || Object.keys(args).sort().join(',') !== 'handle,method,params'

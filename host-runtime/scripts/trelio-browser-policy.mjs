@@ -25,6 +25,45 @@ export function committedBrowserFrameUrl(frame) {
 // The public plan hint and the private grant check share its fixed mapping.
 export const PROTECTED_PASSWORD_FIELD = Object.freeze({ fieldKey: 'password', selector: 'input[type="password"]' });
 
+/** Shared by the isolated reader and the writer after a password submission.
+ * The server grant selects the destination independently by name or selector.
+ * Recompute the actual candidate in both worlds, so a moving layout and an
+ * optional autofill hint cannot stand in for the identity of the input.
+ * A field does not identify a factor. Only the caller knows which method
+ * the user authorized and which method the site is currently requesting. */
+export function selectProtectedVerificationField() {
+  const visible = field => {
+    for (let node = field; node; node = node.parentElement) {
+      if (node.hidden || node.inert || node.getAttribute('aria-hidden') === 'true') return false;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+    }
+    return field.getClientRects().length > 0;
+  };
+  // An explicit code takes priority over unrelated inputs. A password or
+  // split code cannot fall through to an arbitrary ordinary text field.
+  const marked = [...document.querySelectorAll('input[type="password"],input[autocomplete~="one-time-code" i]')].filter(visible);
+  let field;
+  if (marked.length) {
+    if (marked.length !== 1) return null;
+    field = marked[0];
+  } else {
+    for (const input of document.querySelectorAll('input')) {
+      if (!['text', 'tel'].includes(input.type) || input.disabled || input.readOnly
+        || !['', 'off', 'on'].includes(input.autocomplete) || !visible(input)) continue;
+      if (field) return null;
+      field = input;
+    }
+  }
+  if (!field || !['text', 'tel'].includes(field.type) || field.disabled || field.readOnly) return null;
+  // Use the live viewport, not a point recorded before the site's transition
+  // or validation message. An overlay must not receive the protected input.
+  const r = field.getBoundingClientRect();
+  const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
+  const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
+  return document.elementFromPoint(x, y) === field ? field : null;
+}
+
 /** Runs in both isolated browser worlds. A login form can have a recovery
  * button that is also a native submit. Prefer the one explicit continuation
  * over that generic match. Multiple explicit continuations stay ambiguous. */
