@@ -1,7 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { visualLinkRouter, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+import { externalApplicationUrl, guardExternalNavigation, installExternalApplicationBridge, visualLinkRouter, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+
+test('mailto and custom protocols stop before dispatch and only the extension can release the exact URL', () => {
+  const requests = [], dispatched = [], listeners = {};
+  const location = { href: 'https://example.test/article', assign: url => navigate(url) };
+  const window = { location, navigation: { addEventListener(name, fn) { listeners[name] = fn; } },
+    addEventListener(name, fn) { listeners[name] = fn; } };
+  let answer;
+  const runtime = { id: 'fixture', onMessage: { addListener(fn) { answer = fn; } },
+    async sendMessage(request) { requests.push(request.url); } };
+  vm.runInNewContext(`(${installExternalApplicationBridge})(${externalApplicationUrl}, ${guardExternalNavigation})`,
+    { chrome: { runtime }, window, location, URL });
+  // The fake location emits the same synchronous navigation event but never
+  // invokes the OS. Use a real mailto URL shape without starting Mail in CI.
+  function navigate(url) {
+    let cancelled = false;
+    listeners.navigate({ isTrusted: true, cancelable: true, destination: { url },
+      preventDefault() { cancelled = true; }, stopImmediatePropagation() {} });
+    if (!cancelled) dispatched.push(url);
+  }
+  const mail = 'mailto:test@example.invalid?subject=Document&body=PRIVATE_TEXT';
+  const apps = [mail, 'tel:+123', 'tg://resolve?domain=example', 'whatsapp://send', 'zoommtg://join', 'other+app:test'];
+  for (const url of apps) navigate(url);
+  assert.deepEqual(requests, apps);
+  assert.deepEqual(dispatched, []);
+  const release = { kind: 'release_external_application', url: mail, source: location.href };
+  const extension = { id: 'fixture' };
+  answer(release, { ...extension, tab: { id: 1 } }, assert.fail);
+  answer(release, { id: 'another' }, assert.fail);
+  answer({ ...release, source: 'https://elsewhere.test/' }, extension, result => assert.equal(result, false));
+  answer({ ...release, url: 'javascript:alert(1)' }, extension, result => assert.equal(result, false));
+  assert.deepEqual(dispatched, []);
+  answer(release, extension, result => assert.equal(result, true));
+  navigate(mail);
+  assert.deepEqual(dispatched, [mail]);
+  assert.deepEqual(requests, [...apps, mail]);
+  for (const url of ['https://example.test/', 'http://example.test/', 'blob:https://example.test/abc']) navigate(url);
+  assert.equal(dispatched.length, 4);
+});
 
 test('one trusted Copy Link click returns only the URL path and restores normal clipboard handling', async () => {
   const listeners = new Map(), messages = [], writes = [];

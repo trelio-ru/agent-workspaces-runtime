@@ -22,6 +22,71 @@ import { syntheticDocx, syntheticEpub } from './fixtures/visual-original-zips.mj
 import { syntheticPng } from './fixtures/visual-test-png.mjs';
 import vm from 'node:vm';
 
+test('external applications wait for an agent choice in real Chromium without replaying the page', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 175_000,
+}, async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-app-request-')));
+  const server = http.createServer((request, response) => {
+    response.setHeader('content-type', 'text/html; charset=utf-8');
+    if (request.url === '/web') return response.end('<!doctype html><p>WEB_DESTINATION</p>');
+    if (request.url === '/redirect') {
+      response.writeHead(302, { Location: 'fippofixture://app/PRIVATE_REDIRECT' });
+      return response.end();
+    }
+    response.end(`<!doctype html><title>Launcher</title>
+      <a target="_blank" href="fippofixture://app/PRIVATE_TARGET">Anchor</a>
+      <button onclick="setTimeout(()=>location.href='fippofixture:PRIVATE_LOCATION',20)">Location</button>
+      <button onclick="window.open('fippofixture://test/PRIVATE_POPUP')">Popup</button>
+      <button onclick="const f=document.createElement('iframe');f.src='fippofixture:PRIVATE_FRAME';document.body.append(f)">Frame</button>
+      <form id="compose" target="_blank" action="fippofixture:PRIVATE_FORM"><input type="hidden" name="body" value="PRIVATE_BODY"></form>
+      <button onclick="document.getElementById('compose').submit()">Form</button>
+      <a href="/redirect">Redirect</a>
+      <a href="/web">Web</a>
+      <p>Click count <span id="count">0</span></p>
+      <script>document.addEventListener('click',()=>count.textContent=Number(count.textContent)+1)</script>`);
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  let browser;
+  try {
+    await listener.listen();
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const dependencies = await loadVisualDependencies({ install: false });
+    browser = new ExtensionVisualBrowser({ dependencies, store: { directory, async read() {},
+      async prepare() {}, async write() {}, close() {} }, origins: [origin],
+      policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), presentation: 'hidden',
+      observationMode: 'text', semanticControls: true, lease: { deadlineAt: Date.now() + 150_000 } });
+    t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
+    const click = async (frame, label) => {
+      assert.equal(frame.state, 'ready', frame.reason);
+      const control = frame.controls.find(control => control.label === label);
+      assert.ok(control, label);
+      return browser.call('click', { frameId: frame.frameId, x: control.x, y: control.y });
+    };
+    let view = await browser.call('navigate', { url: origin });
+    let clicks = 0;
+    for (const label of ['Anchor', 'Location', 'Popup', 'Frame', 'Form', 'Redirect']) {
+      const card = await click(view, label);
+      assert.equal(card.state, 'ready', card.reason);
+      assert.match(card.text, /Protocol — fippofixture:/u, label);
+      assert.ok(card.text.includes(origin));
+      assert.doesNotMatch(JSON.stringify(card), /PRIVATE_/u);
+      // Only a synthetic, unregistered protocol may be released here. No
+      // installed mail/messenger client or real account participates.
+      view = await click(card, label === 'Popup' ? 'Open once' : 'Cancel (Escape)');
+      if (label !== 'Anchor') clicks++;
+      assert.match(view.text, new RegExp('Click count\\s+' + clicks), label);
+      assert.equal((await click(card, 'Open once')).reason, 'stale_frame');
+      view = await browser.call('read-text');
+    }
+    const web = await click(view, 'Web');
+    assert.match(web.text, /WEB_DESTINATION/u);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+});
+
 test('signed hidden Chromium delivers a 680-row HTML table in one trusted paste', {
   skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 100_000,
 }, async t => {

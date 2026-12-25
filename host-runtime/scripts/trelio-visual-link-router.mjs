@@ -1,3 +1,116 @@
+/** One parser in both renderer worlds and the worker. A browser-owned scheme
+ * must never acquire a new route past the web, file or script policy by being
+ * presented as a desktop app. In particular, never approve javascript: or a
+ * Windows drive letter. Leave ordinary web and Blob links completely alone. */
+export function externalApplicationUrl(raw) {
+  if (typeof raw !== 'string') return;
+  let url;
+  try { url = new URL(raw); } catch { return; }
+  if (url.protocol.length <= 2 || /^(?:https?|wss?|about|blob|data|javascript|file|filesystem|chrome(?:-extension|-untrusted)?|devtools|view-source|edge|chrome-search):$/u.test(url.protocol)) return;
+  return url;
+}
+
+/** Navigation events cover location.assign/replace, including late callbacks
+ * without an anchor. A new browsing context has no such listener yet, so
+ * intercept links with a target and scripted popups before creating it.
+ * The page can suggest a destination. It never receives an approval token. */
+export function guardExternalNavigation(parse, request) {
+  let release;
+  const intercept = (event, raw) => {
+    const url = parse(raw);
+    if (!url || !event.cancelable || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    request(url.href);
+  };
+  window.navigation.addEventListener('navigate', event => {
+    if (release && event.isTrusted && event.destination.url === release) {
+      release = undefined;
+      return;
+    }
+    intercept(event, event.destination?.url);
+  }, true);
+  const link = event => {
+    const anchor = event.composedPath().find(node => node instanceof HTMLAnchorElement || node instanceof HTMLAreaElement);
+    if (anchor) intercept(event, anchor.href);
+  };
+  window.addEventListener('click', link, true);
+  window.addEventListener('auxclick', link, true);
+  window.addEventListener('submit', event => {
+    const action = event.submitter?.hasAttribute('formaction') ? event.submitter.formAction : event.target.action;
+    // Never serialize form fields into a proposed desktop address.
+    intercept(event, action);
+  }, true);
+  window.addEventListener('fippo-external-navigation', event => {
+    event.stopImmediatePropagation();
+    const url = parse(event.detail);
+    if (url) request(url.href);
+  }, true);
+  // Only the isolated adapter holds this closure. Chromium performs the
+  // handoff from the original document with its ordinary protocol policy.
+  // Never run an OS command or replay the originating button/form handler.
+  return raw => {
+    const url = parse(raw);
+    if (!url) return false;
+    release = url.href;
+    try { window.location.assign(release); }
+    finally { release = undefined; }
+    return true;
+  };
+}
+
+export function installExternalApplicationBridge(parse, guard) {
+  const release = guard(parse, url => {
+    // During explicit human login only, let the owner's own activation reach
+    // the browser's ordinary app chooser. A page cannot grant itself that
+    // mode. If the owner/extension disappears the request stays cancelled.
+    const source = location.href;
+    void chrome.runtime.sendMessage({ kind: 'external_application', url }).then(mode => {
+      if (mode === 'human' && navigator.userActivation.isActive && source === location.href) release(url);
+    }).catch(() => {});
+  });
+  chrome.runtime.onMessage.addListener((message, sender, respond) => {
+    if (sender.id !== chrome.runtime.id || sender.tab || message?.kind !== 'release_external_application') return;
+    respond(message.source === location.href && release(message.url));
+  });
+}
+
+/** These entry points live in the page world. Keep the receiver, arguments,
+ * return value and the normal popup policy for all non-app destinations.
+ * The isolated listener independently parses every candidate, including
+ * forged page events. There is deliberately no "allow" event in this world. */
+export function guardExternalPopups(parse) {
+  const propose = raw => {
+    const url = parse(String(raw));
+    if (!url) return false;
+    window.dispatchEvent(new CustomEvent('fippo-external-navigation', { detail: url.href }));
+    return true;
+  };
+  const open = window.open;
+  window.open = function (...args) {
+    if (propose(args[0])) return null;
+    return Reflect.apply(open, this, args);
+  };
+  // Direct submit() bypasses the DOM submit event. Do not copy any fields
+  // into a mail client even if the form has a separate target window.
+  const submit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function (...args) {
+    if (!propose(this.action)) return Reflect.apply(submit, this, args);
+  };
+  // Hidden launch frames have no previous document on which to cancel the
+  // initial navigation. Catch both common ways of assigning their source.
+  const proto = HTMLIFrameElement.prototype;
+  const src = Object.getOwnPropertyDescriptor(proto, 'src');
+  Object.defineProperty(proto, 'src', { ...src, set(value) {
+    if (!propose(value)) Reflect.apply(src.set, this, [value]);
+  } });
+  const setAttribute = proto.setAttribute;
+  Object.defineProperty(proto, 'setAttribute', { writable: true, configurable: true, value(...args) {
+    if (String(args[0]).toLowerCase() === 'src' && propose(args[1])) return;
+    return Reflect.apply(setAttribute, this, args);
+  } });
+}
+
 /** Fixed isolated-world adapter, never a model-selected script or DOM reader.
  * A single armed, trusted coordinate click may route an anchor's destination
  * locally. No element text, attributes, tree or source is returned to the host

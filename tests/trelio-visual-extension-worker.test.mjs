@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from '../host-runtime/scripts/trelio-visual-extension-worker.mjs';
-import { visualAttachmentRouter, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+import { externalApplicationUrl, visualAttachmentRouter, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 import { visualCookieStateSource } from '../host-runtime/scripts/trelio-visual-cookie-state.mjs';
 import { createHash, randomUUID, webcrypto } from 'node:crypto';
 import { authenticateVisualBrowser, normalizeVisualAuthentication, visualAuthenticationFingerprint } from '../host-runtime/scripts/trelio-visual-session.mjs';
@@ -21,7 +21,7 @@ const startWorker = (config, context, pageAddress = 'undefined') => {
   // Each test preserves its own timers for native replies, leases and cleanup.
   let time = 0;
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
-  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, ${visualCookieStateSource(config)}, () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, ${pageAddress}, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()});`, context);
+  return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, ${visualCookieStateSource(config)}, () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, ${pageAddress}, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()}, ${externalApplicationUrl.toString()});`, context);
 };
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the
@@ -31,6 +31,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
+  const handoffs = [];
+  let loseHandoffAck = false;
   const openTabs = new Set([1]);
   let windowCreated, windowRemoved, windowFocused, tabCreated, beforeRequest, beforeRedirect, headersReceived, detached, runtimeMessage, connections = 0, selectedTab = 1;
   let socket, nativeEvent, currentUrl = bootstrapUrl || 'about:blank', loaderId = 'original', clicks = 0, keys = 0, keyUps = 0, reads = 0, release, rejectInput, nextType = 'confirm', answerFails = false, nextDialog = false;
@@ -168,6 +170,11 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
           return { id: 1, url: currentUrl, status: 'complete' };
         },
         async sendMessage(_id, message, target) {
+          if (message.kind === 'release_external_application') {
+            handoffs.push(JSON.parse(JSON.stringify({ tabId: _id, message, target })));
+            if (loseHandoffAck) throw Error('private ACK lost');
+            return true;
+          }
           if (message.kind === 'manual-completion-probe') return manualSearchProbe?.(message, target);
           if (message.kind === 'authentication-guard') return { blocked: (await credentialCheck?.()) === true };
           if (message.kind.startsWith('protected-password-') || message.kind === 'remember-password-submit'
@@ -213,6 +220,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     await tick();
   };
   return { dispatch, dispatchTimes, open, sent, answers, policy, raster, navigation, transport, nativeCommands, windowUpdates, tabUpdates, networkRules, runtimeMessage,
+    handoffs, loseHandoffAck() { loseHandoffAck = true; },
     frameEvent: (method, params, tabId = 1, sessionId) =>
       nativeEvent(sessionId ? { tabId, sessionId } : { tabId }, method, params),
     restoreDocument(id) {
@@ -1856,6 +1864,103 @@ test('a confirm cancellation and a following alert retain their distinct one-use
   const result = await worker.dispatch('click', { frameId: alert.frameId, x: button.x, y: button.y });
   assert.equal(result.text, 'Original site result'); assert.equal(worker.counts().clicks, 1);
   assert.deepEqual(worker.answers, [{ accept: false }, { accept: true }]);
+});
+
+test('external app approval is one use, bound to the exact document and reveals no address', async () => {
+  const worker = await dialogWorker({ plainInput: true });
+  const source = 'https://example.test/PRIVATE_SOURCE';
+  const url = 'mailto:PRIVATE_RECIPIENT@example.test?subject=PRIVATE_SUBJECT&body=PRIVATE_TEXT';
+  const sender = { id: 'fixture', tab: { id: 1 }, frameId: 0, url: source, origin: 'https://example.test', documentId: 'original' };
+  const request = (destination = url, who = sender) =>
+    worker.runtimeMessage({ kind: 'external_application', url: destination }, who);
+  const choose = (card, index = 1) => {
+    const { x, y } = card.controls[index];
+    return worker.dispatch('click', { frameId: card.frameId, x, y });
+  };
+  await worker.dispatch('read-text');
+  for (const raw of ['https://example.test/', 'javascript:alert(1)', 'file:///local', 'blob:https://example.test/1',
+    'chrome://settings/', 'data:text/plain,abc', 'C:/local.exe']) request(raw);
+  request(url, { ...sender, id: 'foreign' });
+  request(url, { ...sender, origin: 'https://foreign.test' });
+  assert.equal((await worker.dispatch('read-text')).text, 'Original site result');
+  request();
+  const card = await worker.dispatch('read-text');
+  assert.match(card.text, /https:\/\/example.test[\s\S]+mailto:[\s\S]+Compose email/u);
+  assert.deepEqual(card.controls.map(item => item.label), ['Cancel (Escape)', 'Open once']);
+  request('tg://PRIVATE_REPLACEMENT');
+  assert.equal((await worker.dispatch('read-text')).frameId, card.frameId);
+  assert.equal((await worker.dispatch('key', { frameId: card.frameId, key: 'Enter' })).reason, 'invalid_input');
+  assert.equal(worker.handoffs.length, 0);
+  assert.equal((await choose(card)).text, 'Original site result');
+  assert.deepEqual(worker.handoffs, [{ tabId: 1, target: { documentId: 'original' },
+    message: { kind: 'release_external_application', url, source } }]);
+  assert.equal((await choose(card)).reason, 'stale_frame');
+  request('custom+scheme:PRIVATE_ACTION');
+  const cancelled = await worker.dispatch('read-text');
+  assert.match(cancelled.text, /custom\+scheme:/u);
+  await choose(cancelled, 0);
+  assert.equal((await choose(cancelled)).reason, 'stale_frame');
+  request();
+  const old = await worker.dispatch('read-text');
+  worker.restoreDocument('replacement');
+  assert.equal((await choose(old)).reason, 'stale_frame');
+  await worker.dispatch('read-text');
+  request();
+  const changed = await worker.dispatch('read-text');
+  worker.selectTab(2);
+  assert.equal((await choose(changed)).reason, 'stale_frame');
+  assert.equal(worker.handoffs.length, 1);
+  worker.selectTab(1);
+  await worker.dispatch('read-text');
+  request();
+  const uncertain = await worker.dispatch('read-text');
+  worker.loseHandoffAck();
+  assert.equal((await choose(uncertain)).state, 'error');
+  assert.equal((await choose(uncertain)).reason, 'stale_frame');
+  assert.equal(worker.handoffs.length, 2);
+  assert.equal(worker.counts().clicks, 0);
+  assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE_|original"|documentId/u);
+});
+
+test('image skills and standalone follow-link show the same private choice and Escape keeps the page', async () => {
+  const worker = await dialogWorker({ image: true, standaloneBrowser: true,
+    resolveNavigationLink: () => ({ url: 'tg://resolve?domain=PRIVATE_CHAT' }) });
+  const original = await worker.dispatch('screenshot');
+  const card = await worker.dispatch('follow-link', { frameId: original.frameId, x: 25, y: 30 });
+  assert.ok(card.image);
+  assert.equal(card.text, undefined);
+  assert.ok(worker.raster.includes('Protocol — tg:'));
+  assert.ok(worker.raster.includes('Open once'));
+  assert.doesNotMatch(JSON.stringify([worker.raster, worker.sent]), /PRIVATE_CHAT/);
+  const page = await worker.dispatch('key', { frameId: card.frameId, key: 'Escape' });
+  assert.ok(page.image);
+  assert.equal(worker.handoffs.length, 0);
+  assert.equal(worker.counts().keys, 0);
+});
+
+test('external requests preserve manual login and expire with the original input frame', async () => {
+  const sender = { id: 'fixture', tab: { id: 1 }, frameId: 0, url: 'https://example.test/',
+    origin: 'https://example.test', documentId: 'original' };
+  const message = { kind: 'external_application', url: 'tel:PRIVATE_PHONE' };
+  const manual = await dialogWorker({ manual: true });
+  let answer;
+  manual.runtimeMessage(message, sender, value => { answer = value; });
+  assert.equal(answer, 'human');
+  assert.doesNotMatch(JSON.stringify(manual.sent), /PRIVATE_PHONE/);
+
+  let now = Date.now();
+  const worker = await dialogWorker({ clock: { now: () => now }, leaseMs: 120_000 });
+  await worker.dispatch('read-text');
+  worker.runtimeMessage(message, sender, assert.fail);
+  const card = await worker.dispatch('read-text');
+  const { x, y } = card.controls[1];
+  now += 60_001;
+  assert.equal((await worker.dispatch('click', { frameId: card.frameId, x, y })).reason, 'stale_frame');
+  assert.equal(worker.handoffs.length, 0);
+  const fresh = await worker.dispatch('read-text');
+  assert.notEqual(fresh.frameId, card.frameId);
+  await worker.dispatch('key', { frameId: fresh.frameId, key: 'Escape' });
+  assert.equal(worker.handoffs.length, 0);
 });
 
 test('unknown answer outcome remains consumed; unsupported dialogs and manual phases stay private', async () => {

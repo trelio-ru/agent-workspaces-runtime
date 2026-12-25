@@ -960,6 +960,10 @@ publication tooling также остаются вне этого публичн
   Protected input новых company/private Secret использует тот же loopback и writer;
   после persist failure форма терминальна, exact native receipt читается без
   повторной записи. Открытие формы не является сохранением или входом.
+- [Открытие внешних приложений](docs/visual-browser.md#external-application)
+  согласует агент в общем браузере. Сохраняй адрес внутри расширения,
+  исходный документ и одноразовый кадр. Отмена, смена документа или потеря
+  ответа исключают повторный клик и повторную передачу ссылки.
 - Визуальные browser-навыки следуют [контракту](docs/visual-browser.md):
   Signed presentation по умолчанию windowed; hidden opt-in, owner pinning и
   видимый human setup сохраняют исходную lease и stop/save-before-relaunch.
