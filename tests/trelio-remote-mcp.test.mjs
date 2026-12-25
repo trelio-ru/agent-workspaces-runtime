@@ -8,7 +8,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { standaloneBrowserCommand, visualStatus } from "../host-runtime/scripts/trelio-visual-result.mjs";
 import { runVisualSession } from "../host-runtime/scripts/trelio-visual-session.mjs";
 
@@ -2495,6 +2495,95 @@ test("runtime handoff is limited to the two pre-operation compatibility gates", 
       "Forged local error.",
     ),
   ), false);
+});
+
+test("an open Codex connection reads the real shared pointer, adopts a new runtime and keeps checking after handoff", async t => {
+  // Use the real path resolver, bounded reader and nested stdio transport. A
+  // stubbed readInstalledVersion used to hide a rejected empty client profile.
+  // Only the clock, home and external shell are substituted. The fixture
+  // shell has no network access requirements or credentials.
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-idle-host-")));
+  t.after(() => rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  t.mock.method(os, "homedir", () => home);
+  const environment = {
+    HOME: home, USERPROFILE: home, LOCALAPPDATA: home,
+    ...(process.platform === "win32" && { SystemRoot: process.env.SystemRoot }),
+    TRELIO_PLUGIN_ROOT: home, TRELIO_HOST_RUNTIME_VERSION: "3.0.3",
+    // The launcher shares host-runtimes even when local data is isolated.
+    TRELIO_WORKSPACE_CLIENT_PROFILE: "generic",
+  };
+  const shared = path.join(home, ...(process.platform === "win32" ? ["Trelio"] : [".config", "trelio"]),
+    "workspace-bridge", "host-runtimes");
+  const shell = path.join(home, "scripts");
+  await mkdir(shared, { recursive: true });
+  await mkdir(shell);
+  const state = path.join(shared, "update-state.json");
+  const pointer = path.join(shared, "current.json");
+  const current = runtimeVersion => JSON.stringify({ runtimeVersion, packageSha256: "a".repeat(64) });
+  const defer = () => writeFile(state, JSON.stringify({ nextAttemptAt: new Date(Date.now() + 900_000).toISOString() }));
+  await defer();
+  await writeFile(pointer, current("3.0.3"));
+  await writeFile(path.join(shell, "trelio-host-runtime-loader.mjs"), `
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const pointer = ${JSON.stringify(pointer)};
+    const version = JSON.parse(readFileSync(pointer)).runtimeVersion;
+    if (process.argv[2] === '__update') {
+      if (process.env.TRELIO_HOST_RUNTIME_UPDATE_WAIT_FOR_LOCK === "1") process.exit(9);
+      writeFileSync(pointer, ${JSON.stringify(current("3.0.5"))});
+      process.exit(0);
+    }
+    if (process.argv.slice(2).join(' ') !== 'mcp --codex local') process.exit(2);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id == null) continue;
+      const result = method === 'initialize'
+        ? { protocolVersion: params.protocolVersion, serverInfo: { name: 'fixture', version },
+            capabilities: { tools: { listChanged: true } } }
+        : { version };
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }
+  `);
+  const nativeInterval = globalThis.setInterval;
+  let tick;
+  t.mock.method(globalThis, "setInterval", (callback, ms, ...args) => {
+    if (ms === 30_000) tick = callback;
+    return nativeInterval(callback, ms, ...args);
+  });
+  const sent = [];
+  const harness = createStdioHarness(() => assert.fail("unexpected tool call"), {
+    environment, codexMcpRuntime: true, runtimeArguments: ["--codex", "local"],
+    spawnProcess: (file, args, options) => {
+      sent.push(args[1]);
+      return spawn(file, args, options);
+    },
+    handleMessage: async message => message.method === "initialize" ? {
+      jsonrpc: "2.0", id: message.id, result: { protocolVersion: message.params.protocolVersion,
+        serverInfo: { name: "fixture", version: "3.0.3" }, capabilities: { tools: { listChanged: true } } },
+    } : null,
+  });
+  try {
+    harness.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {} } });
+    await harness.waitForFrame(frame => frame.id === 1);
+    harness.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    // The same transport stays open while a sibling installs a new package.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(typeof tick, "function");
+    await tick();
+    assert.deepEqual(sent, []);
+    await writeFile(pointer, current("3.0.4"));
+    await tick();
+    await harness.waitForFrame(frame => frame.method === "notifications/tools/list_changed", 5_000);
+    harness.send({ jsonrpc: "2.0", id: 2, method: "ping" });
+    assert.equal((await harness.waitForFrame(frame => frame.id === 2)).result.version, "3.0.4");
+    assert.deepEqual(sent, ["mcp"]);
+    // No new chat starts the launcher. The outer connection remains the
+    // scheduler, and only its exact loader can download the next release.
+    await writeFile(state, JSON.stringify({ nextAttemptAt: new Date(0).toISOString() }));
+    await Promise.all([tick(), tick()]);
+    assert.deepEqual(sent, ["mcp", "__update"]);
+    assert.equal(JSON.parse(await readFile(pointer)).runtimeVersion, "3.0.5");
+  } finally { await harness.close(); }
 });
 
 test("Codex switches an idle MCP to the installed runtime without resending tool calls", async () => {

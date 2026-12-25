@@ -8728,17 +8728,53 @@ export const handleLocalMcpMessage = async (
   };
 };
 
-// The pointer is a refresh hint only. Both profiles use the shell's shared
-// cache and still let the exact loader choose and verify the executable.
-const readInstalledRuntimeVersion = async (environment) => {
+// Both Codex lanes use the stable shell's common cache. The selector for
+// native-client data must be absent here. An empty string is an invalid
+// profile and would prevent even opening current.json on an idle connection.
+const readRuntimeHint = async (environment, name) => {
   const configDirectory = resolveWorkspaceBridgeConfigDirectory({
-    environment: { ...environment, TRELIO_WORKSPACE_CLIENT_PROFILE: "" },
+    environment: { ...environment, TRELIO_WORKSPACE_CLIENT_PROFILE: undefined },
   });
-  // This version check runs while idle, including on Windows. It must not
-  // start an ACL worker or write to the cache that the loader is publishing.
-  const pointerText = await readBoundedLocalTextFile(path.join(configDirectory, "host-runtimes", "current.json"), 4096);
-  const pointer = JSON.parse(pointerText);
+  // These are hints, never launch authority. In particular do not start an
+  // ACL worker or repair a file while another loader is replacing it.
+  const text = await readBoundedLocalTextFile(path.join(configDirectory, "host-runtimes", name), 4096);
+  return text && JSON.parse(text);
+};
+
+const readInstalledRuntimeVersion = async environment => {
+  const pointer = await readRuntimeHint(environment, "current.json");
   return SHA256_PATTERN.test(pointer?.packageSha256) ? pointer.runtimeVersion : null;
+};
+
+// A long-lived Codex connection can outlive every other launcher. Honour the
+// existing loader schedule even when no new chat, hook or bridge starts.
+// Connections in one broker share process.env and one pending check. Across
+// processes the loader itself owns the lock, retry schedule and signature
+// verification. Never queue another download behind a peer or a hard gate.
+const scheduledUpdates = new WeakMap();
+const updateRuntimeIfDue = (environment, spawnProcess, statFile) => {
+  if (environment.TRELIO_HOST_RUNTIME_DISABLE_AUTO_UPDATE === "1") return;
+  const pending = scheduledUpdates.get(environment);
+  if (pending) return pending;
+  const check = (async () => {
+    const state = await readRuntimeHint(environment, "update-state.json");
+    if (Date.parse(state?.nextAttemptAt) > Date.now()) return;
+    const loader = await resolveHostRuntimeLoader({ environment, statFile });
+    // Match detached launcher maintenance: no client streams or RPC payload,
+    // no interruption of atomic publication when this transport closes.
+    const code = await new Promise((resolve, reject) => {
+      const child = spawnProcess(process.execPath, [loader, "__update"], {
+        env: { ...environment, TRELIO_HOST_RUNTIME_UPDATE_WAIT_FOR_LOCK: "0" },
+        shell: false, detached: true, stdio: "ignore", windowsHide: true,
+      });
+      child.once("error", reject);
+      child.once("exit", resolve);
+      child.unref();
+    });
+    return code === 0;
+  })().finally(() => scheduledUpdates.delete(environment));
+  scheduledUpdates.set(environment, check);
+  return check;
 };
 
 const hasLocalMcpContinuations = (connectionId) => bridgeTransfers().hasRetainedOperations(transferOnConnection(connectionId))
@@ -8855,7 +8891,6 @@ export const runStdioHost = async ({
       }).then((delegate) => {
         runtimeDelegate = delegate;
         reconnectInitializeResult = null;
-        clearInterval(runtimeRefreshTimer);
         return delegate;
       }).catch((error) => {
         // A transport or update failure does not prove that the signed rollout
@@ -8943,10 +8978,13 @@ export const runStdioHost = async ({
     && existingInitializeResult && !runtimeDelegatePromise && !reconnectInitializeResult
     && !inFlightDispatches.size && !pendingClientRequests.size
     && !handleMessage.hasPendingOAuth?.()
-    && (runtimeArguments[1] !== "local" || !hasLocalMcpContinuations(browserConnectionId));
+    // Unified Codex and app-compat can also own local continuations.
+    // Only the dedicated remote lane has no local state to hand off.
+    && (runtimeArguments[1] === "remote" || !hasLocalMcpContinuations(browserConnectionId));
 
   const refreshInstalledRuntime = () => {
-    if (installedRuntimeRefresh || !isIdleForRefresh()) return;
+    if (installedRuntimeRefresh) return installedRuntimeRefresh;
+    if (!isIdleForRefresh()) return;
     installedRuntimeRefresh = (async () => {
       const version = await readInstalledVersion(environment);
       if (!STABLE_VERSION_PATTERN.test(version)
@@ -8979,20 +9017,33 @@ export const runStdioHost = async ({
       attached = true;
       runtimeDelegate = delegate;
       runtimeDelegatePromise = Promise.resolve(delegate);
-      clearInterval(runtimeRefreshTimer);
       if (existingInitializeResult.capabilities?.tools?.listChanged) {
         await enqueueResponse({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
       }
     })().catch(() => {}).finally(() => { installedRuntimeRefresh = null; });
+    return installedRuntimeRefresh;
+  };
+
+  const maintainRuntime = async () => {
+    // The delegate starts with automatic downloads disabled to avoid
+    // recursively updating during initialize. Keep the original scheduler
+    // alive after handoff. Only the leaf can adopt an installed package.
+    // A failed download never hides a version already installed by a peer.
+    const local = refreshInstalledRuntime();
+    let updated;
+    try { updated = await updateRuntimeIfDue(environment, spawnProcess, statFile); }
+    catch { /* Keep serving. Only the loader may select a replacement. */ }
+    await local;
+    if (updated) await refreshInstalledRuntime();
   };
 
   const dispatch = async (message) => {
     if (message?.jsonrpc === "2.0" && message.method === "notifications/initialized") {
       clientInitialized = true;
       if (canRefreshInstalledRuntime && !runtimeRefreshTimer) {
-        // A quiet client may have no incoming frames between releases. Observe
-        // the installed pointer in the background without polling the server.
-        runtimeRefreshTimer = setInterval(refreshInstalledRuntime, HOST_RUNTIME_MCP_IDLE_CHECK_MS);
+        // Observe local state every 30 s. The shell's nextAttemptAt, not
+        // this timer or an individual tool call, controls network frequency.
+        runtimeRefreshTimer = setInterval(maintainRuntime, HOST_RUNTIME_MCP_IDLE_CHECK_MS);
         runtimeRefreshTimer.unref();
       }
     }
