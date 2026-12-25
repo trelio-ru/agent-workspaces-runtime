@@ -605,6 +605,7 @@ export class ExtensionVisualBrowser {
   #manualWindowPresentation;
   #tail = Promise.resolve(); #deadline; #heartbeat; #terminal; #starting;
   #launchAbort = new AbortController(); #extensionReady = false;
+  #initialCookies; #nativeCookiesChanged = false;
   #cookies; #sessionCookies = []; #authHandshake = false; #authSnapshotSource;
   #replaceSessionCookies = false;
   #windowsClosed = false;
@@ -619,7 +620,7 @@ export class ExtensionVisualBrowser {
   get #accountTicket() { return { id: this.sessionId, deadlineAt: this.lease.deadlineAt }; }
   #nativeStartup = visualNativeStartupEvidence('');
   #startupStage; #startupDiagnostic; #headless = false;
-  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, singleAccountSession = false, queueAccount = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
+  constructor({ dependencies, store, windowsLaunchRoot, policy, origins, domains = [], externalNavigation = false, profileAuthentication = false, singleAccountSession = false, lease, workerOwnsDeadline = false, observationMode = 'image', standaloneBrowser = false, standaloneMode, presentation = 'windowed', semanticControls = false, fieldCheckPolicy = null, linkedItemPolicy = null, referenceRoutes = [], attachmentDownloads = false, attachmentRedirectDomains = [], attachmentFilePolicy = null, audioDownloads = false, fileUploads = false, fileUploadPickerPaths = [], tablePaste = false, captureCopyLink = false, authentication = null, manualCompletion = null, mailIdentity = null, testHeadless = false, testWindowController, testDiagnostics, testNativeLogging = false, testTlsSpki }) {
     visualBrowserHeadless(presentation, false);
     if (typeof semanticControls !== 'boolean' || semanticControls && observationMode !== 'text' || typeof externalNavigation !== 'boolean' || typeof profileAuthentication !== 'boolean' || !['image', 'text'].includes(observationMode) || typeof attachmentDownloads !== 'boolean' || typeof audioDownloads !== 'boolean' || typeof fileUploads !== 'boolean') throw fault('invalid_input');
     try {
@@ -645,10 +646,6 @@ export class ExtensionVisualBrowser {
     fileUploadPickerPaths = normalizeVisualPickerPaths(fileUploadPickerPaths, fileUploads, referenceRoutes);
     attachmentFilePolicy = normalizeVisualAttachmentFilePolicy(attachmentFilePolicy, attachmentDownloads, origins, policy);
     Object.assign(this, { dependencies, store, windowsLaunchRoot, policy, origins, domains, externalNavigation, profileAuthentication, singleAccountSession, lease, presentation, semanticControls, fieldCheckPolicy, linkedItemPolicy, referenceRoutes, testHeadless, testWindowController, testDiagnostics, observationMode, standaloneBrowser, attachmentDownloads, attachmentRedirectDomains, attachmentFilePolicy, audioDownloads, fileUploads, fileUploadPickerPaths, tablePaste, captureCopyLink, mailIdentity });
-    // Only the explicit single-application protocol changes navigation.
-    // Generic account holders can still move between documents in one
-    // session. The queue protects the shared snapshot, not the current URL.
-    this.queueAccount = queueAccount || singleAccountSession === 'queue';
     // Only the standalone host can opt into structural reads. Neither a
     // provider's text mode nor a previous-generation owner implies DOM access.
     this.domAccess = standaloneBrowser && standaloneMode === 'normal' && observationMode === 'text';
@@ -842,6 +839,13 @@ export class ExtensionVisualBrowser {
     const terms = target.searchParams.getAll(policy.parameter);
     return terms.length === 1 && terms[0] ? policy.parameter : undefined;
   }
+  // Chromium may enumerate identical cookies in a different order. Compare
+  // only this launch's private snapshots, never persist the digest or pass it
+  // to a provider. Native persistent-cookie changes arrive as a separate bit.
+  #cookieDigest() {
+    const values = this.#sessionCookies.map(cookie => JSON.stringify(cookie)).sort();
+    return crypto.createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  }
   async #start(url, manual) {
     if (this.#child) return;
     if (this.singleAccountSession) this.#entryUrl = url;
@@ -849,7 +853,10 @@ export class ExtensionVisualBrowser {
     finally {
       // The vault or bootstrap can fail before a child exists. Preserve
       // that diagnostic without holding the account until idle expiry.
-      if (!this.#child && this.#releaseAccountSession) await this.#releaseBrowserSlot();
+      if (!this.#child) {
+        try { await this.store.cancelPublication?.(); }
+        finally { await this.#releaseBrowserSlot(); }
+      }
     }
   }
   async #launchBrowser(url, manual) {
@@ -864,12 +871,16 @@ export class ExtensionVisualBrowser {
     const windowsLaunchRoot = this.windowsLaunchRoot === undefined ? undefined
       : validateWindowsVisualLaunchRoot(this.windowsLaunchRoot);
     this.#startupStage = 'storage_read';
-    const snapshot = await this.store.read();
+    const snapshot = await this.store.read({
+      deadlineAt: this.lease.deadlineAt, login: manual && !this.#manualSearchParameter,
+    });
     this.#startupStage = 'storage_prepare';
     await this.store.prepare?.(); this.#saved = Boolean(snapshot);
     this.#startupStage = 'profile_restore';
     this.#cookies = visualCookieState({ origins: this.origins, domains: this.domains, profileAuthentication: this.profileAuthentication });
     this.#sessionCookies = this.#cookies.validate(snapshot?.sessionCookies ?? []);
+    this.#initialCookies = this.#cookieDigest();
+    this.#nativeCookiesChanged = false;
     this.#replaceSessionCookies = Object.hasOwn(snapshot || {}, 'sessionCookies');
     if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
     this.#directory = await createVisualLaunchDirectory(this.store.directory, windowsLaunchRoot);
@@ -926,7 +937,11 @@ export class ExtensionVisualBrowser {
           }
           if (value.kind === 'session_auth') {
             startupTrace?.mark('auth_received');
-            try { this.#sessionCookies = this.#cookies.validate(value.cookies); this.#authSnapshotSource = ws; }
+            try {
+              this.#sessionCookies = this.#cookies.validate(value.cookies);
+              this.#nativeCookiesChanged ||= value.nativeCookiesChanged === true;
+              this.#authSnapshotSource = ws;
+            }
             catch {
               this.#startupDiagnostic ||= visualStartupDiagnostic('extension_auth', 'storage_corrupt');
               this.#terminal = 'storage_unavailable'; this.#state = 'error';
@@ -1336,7 +1351,10 @@ export class ExtensionVisualBrowser {
     try {
       const snapshot = await snapshotVisualProfile(this.#profile);
       snapshot.sessionCookies = this.#cookies.validate(this.#sessionCookies);
-      phase = 'persist'; await this.store.write(snapshot); this.#saved = true;
+      phase = 'persist';
+      const changed = this.#nativeCookiesChanged || this.#initialCookies !== this.#cookieDigest();
+      const saved = await this.store.write(snapshot, { changed });
+      this.#saved = saved?.hasStoredSession ?? true;
       // Only disposal of this exact stopped, already persisted private profile
       // may retry. Windows can release Chromium/AV file handles just after the
       // owned process exits. Node retries only its closed transient removal
@@ -1500,7 +1518,10 @@ export class ExtensionVisualBrowser {
       this.#starting = false;
       // Native Quit can finish before the worker exits. A deliberate switch
       // to the visible window, however, continues this same sign-in.
-      if (!this.#child && (!relaunch || this.#terminal)) await this.#releaseBrowserSlot();
+      if (!this.#child) {
+        try { await this.store.cancelPublication?.(); }
+        finally { if (!relaunch || this.#terminal) await this.#releaseBrowserSlot(); }
+      }
     }
   }
   call(operation, args = {}, signal, expectedOpen) {
@@ -1627,6 +1648,7 @@ export class ExtensionVisualBrowser {
           this.#mailAttempt = undefined;
         }
         const mailStep = this.authentication.steps.find(step => step.fields?.emailOtp);
+        await this.store.beginLogin?.();
         const mailGuard = await acquireBrowserMailLock({ mailSkillId: mailStep.mail.skillId,
           mailAccountId: args.mailAccountId, browserScope: this.mailIdentity.scope,
           origin: this.mailIdentity.origin,
@@ -1705,6 +1727,7 @@ export class ExtensionVisualBrowser {
       if (operation === 'authenticate') {
         if (!this.#child) return visualStatus('error', 'session_closed');
         if (this.#manual) return this.#status('manual_control_active');
+        await this.store.beginLogin?.();
         await this.#send('authentication-start');
         const authenticate = async () => {
           let result;
@@ -1742,16 +1765,17 @@ export class ExtensionVisualBrowser {
       }
       if (operation === 'setup' || operation === 'navigate')
         this.policy.navigate(args.url, { checkResponseType: this.domAccess && operation === 'navigate' });
+      // Only a signed single-session request can reserve the account.
       // Reserve only when about to open Chromium. Credential probes and
       // account metadata must not consume a seat. The command queue orders
       // concurrent opens in this worker, and the process lock orders chats.
       // Keep it through headless -> manual and back, including profile save.
-      if ((this.queueAccount || this.singleAccountSession) && (operation === 'navigate' || operation === 'setup')) {
+      if (this.singleAccountSession && (operation === 'navigate' || operation === 'setup')) {
         // Status is served independently of the command tail. Once admission
         // starts, a concurrent setup poll must see preparation even before
         // the first lock acquisition resolves. No profile has been read yet.
         if (!this.#releaseAccountSession) this.#state = 'preparing';
-        if (!this.#releaseAccountSession && this.queueAccount) {
+        if (!this.#releaseAccountSession && this.singleAccountSession === 'queue') {
           if (this.#queuedOpen && (this.#queuedOpen.operation !== operation || this.#queuedOpen.args.url !== args.url))
             return visualStatus('error', 'observation_mode_mismatch');
           const waiting = signal ? AbortSignal.any([signal, this.#launchAbort.signal]) : this.#launchAbort.signal;
@@ -1780,7 +1804,7 @@ export class ExtensionVisualBrowser {
         }
         // Reloading the entry point could open another server session or
         // discard edits. A different target needs its own explicit workflow.
-        if (this.singleAccountSession && this.#child && operation === 'navigate' && this.#entryUrl !== args.url)
+        if (this.#child && operation === 'navigate' && this.#entryUrl !== args.url)
           return visualStatus('error', 'observation_mode_mismatch');
       }
       // A fixture may render even the manual window headlessly. Preserve
@@ -1802,6 +1826,7 @@ export class ExtensionVisualBrowser {
         return this.#status();
       }
       if (operation === 'setup' && this.#child) {
+        if (!this.#manualSearchParameter) await this.store.beginLogin?.();
         this.#manual = true;
         return this.#presentManualWindow();
       }
@@ -2045,9 +2070,10 @@ export class ExtensionVisualBrowser {
       // overwrites the last durable auth snapshot with a crash replacement.
       if (this.#child && this.#child.exitCode === null && this.#child.signalCode === null) this.abort();
       clearInterval(this.#heartbeat); this.#sessionCookies = []; this.store.close(); this.#state = 'closed';
-      // Close, idle expiry, cancellation and profile failures all settle
-      // here. A competing worker cannot restore before the save finishes.
-      await this.#releaseBrowserSlot();
+      // A failed launch or save still retires its own publication marker.
+      // An explicit single-session reservation lasts through the save.
+      try { await this.store.cancelPublication?.(); }
+      finally { await this.#releaseBrowserSlot(); }
       if (this.#queuedOpen) {
         // Shutdown has already aborted startup. Withdrawal uses its own
         // short filesystem operation and cannot release the active browser.

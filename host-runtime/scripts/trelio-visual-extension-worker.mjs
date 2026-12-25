@@ -334,6 +334,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   let bootstrapState = 'pending', bootstrapStage = 'policy', stopping = false;
   let authReady, authStarted = false, authRestored = false, authChanges, authFrozen = false, authTimer;
   const authJar = new Map();
+  let nativeCookiesChanged = false;
   const ownedWindows = new Set(), windowChanges = [];
   let windowInventoryReady = false;
   const attached = new Set();
@@ -460,7 +461,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const activeStartup = () => { if (stopping || Date.now() >= config.deadlineAt) throw Error('lease_expired'); };
   const privateAuthSnapshot = () => cookieState.validate([...authJar.values()]);
-  const publishAuth = () => { clearTimeout(authTimer); authTimer = undefined; send({ kind: 'session_auth', cookies: privateAuthSnapshot() }); };
+  const publishAuth = () => { clearTimeout(authTimer); authTimer = undefined; send({ kind: 'session_auth', cookies: privateAuthSnapshot(), ...(nativeCookiesChanged && { nativeCookiesChanged }) }); };
   const authFailure = () => { clearTimeout(authTimer); send({ kind: 'auth_state_failed' }); };
   const applyAuthChange = change => { const id = cookieState.key(change.cookie); if (change.removed) authJar.delete(id); else authJar.set(id, change.cookie); };
   async function allSessionCookies(restoreOverlay) {
@@ -504,6 +505,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   chrome.cookies.onChanged.addListener(change => {
     if (!authRestored || authFrozen) return;
     try {
+      // Persistent cookies stay in Chromium's native store. Forward just
+      // the first scoped change after restore, including deletion. This bit
+      // is private to the host and survives the final session-cookie flush.
+      if (change.cookie.session === false && !nativeCookiesChanged && cookieState.inScope(change.cookie)) {
+        nativeCookiesChanged = true;
+        publishAuth();
+        return;
+      }
       const cookie = cookieState.fromChrome(change.cookie); if (!cookie) return;
       // Reconnect and final window removal both publish synchronously, even
       // if getAll never settles. Apply each event now AND replay it over the

@@ -115,7 +115,7 @@ test('persistent browser forks resume the shared login while retaining a conflic
   assert.equal(fs.existsSync(path.join(a.profileDirectory, 'Default', 'History')), false);
   fs.writeFileSync(state(a), 'synthetic-new-login');
   fs.writeFileSync(state(b), 'synthetic-stale-login');
-  await a.publish(); await b.publish();
+  await a.publish(true); await b.publish(true);
   const retained = JSON.parse(fs.readFileSync(path.join(path.dirname(b.lockPath), 'snapshot.json')));
   const recovery = path.join(root, 'retained-evidence');
   await restoreVisualProfile(retained.snapshot, recovery);
@@ -389,22 +389,17 @@ test("native browser login survives window close and Quit, and existing chats re
       await page.close();
     });
     assert.equal(await run(owners[0], false, read), true);
-    // The second chat starts while the first still holds the pre-logout
-    // profile. Wait for its actual ticket, then log out. It must restore
-    // only after the stopped browser has published the new account head.
-    let waiting;
+    // A forgotten window must not prevent another chat from reading and
+    // publishing a logout. Closing that older window last cannot undo it.
     await run(owners[0], false, async page => {
-      const { accountDirectory } = await prepareParallelBrowserProfile(fixture);
-      const file = path.join(accountDirectory, "browser-queue", "waiting.json");
-      waiting = run(owners[1], false, read);
-      const early = waiting.then(() => assert.fail('opened before logout'));
-      while (!JSON.parse(fs.readFileSync(file, 'utf8')).waiting.length) {
-        t.signal.throwIfAborted();
-        await Promise.race([early, new Promise(resolve => setTimeout(resolve, 50))]);
-      }
-      await read(page, "/logout");
+      assert.equal(await read(page), true);
+      await run(owners[1], false, async other => {
+        assert.equal(await read(other), true);
+        await read(other, "/logout");
+      });
+      assert.equal(await read(page), true);
+      assert.equal(await run(owners[1], false, read), false);
     });
-    assert.equal(await waiting, false);
     assert.equal(await run(owners[0], false, read), false);
 
     // A native Quit disconnects DevTools before the next browser starts.

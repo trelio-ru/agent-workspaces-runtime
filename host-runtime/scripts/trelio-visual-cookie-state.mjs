@@ -47,10 +47,11 @@ export function visualCookieState(config, maximumBytes = MAX_VISUAL_COOKIE_STATE
     for (const cookie of result) { const id = key(cookie); if (seen.has(id)) throw invalid(); seen.add(id); }
     return result;
   }
+  const inScope = cookie => allowedDomain(cookie.domain) && (!cookie.storeId || cookie.storeId === '0');
   function fromChrome(cookie) {
     // Legacy providers retain their declared auth scope; profile-auth providers
     // retain all session cookies in this dedicated non-incognito store.
-    if (!cookie.session || !allowedDomain(cookie.domain) || (cookie.storeId && cookie.storeId !== '0')) return null;
+    if (!cookie.session || !inScope(cookie)) return null;
     const result = {};
     for (const name of ['name', 'value', 'domain', 'path', 'hostOnly', 'httpOnly', 'secure', 'sameSite', 'partitionKey']) if (cookie[name] !== undefined) result[name] = cookie[name];
     return record(result);
@@ -66,7 +67,7 @@ export function visualCookieState(config, maximumBytes = MAX_VISUAL_COOKIE_STATE
       ...(!value.hostOnly ? { domain: value.domain } : {}), ...(value.partitionKey ? { partitionKey: value.partitionKey } : {}),
     };
   }
-  return { validate, fromChrome, forChrome, key };
+  return { validate, inScope, fromChrome, forChrome, key };
 }
 
 // The injected helper has no module scope. Supply the same bound used by

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, privateJsonFileByteLength, assertPrivatePathKind } from './trelio-workspace.mjs';
-import { withBrowserAccountState, browserSnapshotRevision, browserExecutionDirectories, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge } from './trelio-browser-session.mjs';
+import { browserProfilePublication, withBrowserAccountState, browserSnapshotRevision, browserExecutionDirectories, BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge } from './trelio-browser-session.mjs';
 import { base64Bytes, MAX_ENCODED_BROWSER_PROFILE_BYTES, profileJsonError } from './trelio-visual-profile.mjs';
 import { MAX_VISUAL_COOKIE_STATE_BYTES } from './trelio-visual-cookie-state.mjs';
 
@@ -190,6 +190,7 @@ export class ProtectedVisualStore {
   #sharedMacVaultRead;
   #waitingForMacKeychain = false;
   #revisions = new Map();
+  #publication;
   constructor({ directory, scope, executionOwner, AsyncEntry, sharedMacVaultRead }) {
     if (!/^[0-9a-f]{64}$/u.test(scope) || !path.isAbsolute(directory)) throw invalid('VISUAL_IDENTITY_INVALID');
     this.scope = scope;
@@ -198,6 +199,7 @@ export class ProtectedVisualStore {
     this.credentialsFile = path.join(this.directory, 'credentials.enc');
     if (executionOwner !== undefined && !/^[a-f0-9]{64}$/u.test(executionOwner)) throw invalid('VISUAL_IDENTITY_INVALID');
     this.executionOwner = executionOwner;
+    this.#publication = browserProfilePublication(this.directory);
     this.#sharedMacVaultRead = sharedMacVaultRead;
     this.#entry = new AsyncEntry('trelio.visual-browser.v1', scope, { linux: { store: 'secret-service' } });
   }
@@ -292,7 +294,18 @@ export class ProtectedVisualStore {
   // A new worker reads the account revision even if a previous worker for the
   // same chat retained a conflicting candidate. Restoring that candidate would
   // both hide a newer login and keep every later save on the obsolete base.
-  read() { return withBrowserAccountState(this.directory, () => this.#readRecord(this.file, FORMAT)); }
+  read({ deadlineAt, login = false } = {}) {
+    return withBrowserAccountState(this.directory, async () => {
+      const snapshot = await this.#readRecord(this.file, FORMAT);
+      // A metadata read never mounts a browser. Register only the launch,
+      // in the same transaction that pins its exact encrypted revision.
+      if (this.executionOwner && deadlineAt !== undefined)
+        await this.#publication.join(this.#revisions.get(this.file), deadlineAt, login);
+      return snapshot;
+    });
+  }
+  beginLogin() { return this.#publication.login(); }
+  cancelPublication() { return this.#publication.cancel(); }
   readCredentials() { return withBrowserAccountState(this.directory, () => this.#readRecord(this.credentialsFile, CREDENTIAL_FORMAT)); }
 
   async #hasEncryptedRecord() {
@@ -335,7 +348,7 @@ export class ProtectedVisualStore {
     return format === FORMAT ? read.catch(profileJsonError) : read;
   }
 
-  async #writeRecord(file, format, value) {
+  async #writeRecord(file, format, value, changed) {
     return withBrowserAccountState(this.directory, async () => {
       await this.#init();
       // A damaged/missing OS key must never be replaced merely because a caller
@@ -351,7 +364,12 @@ export class ProtectedVisualStore {
         const envelope = { format, scope: this.scope, iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: data.toString('base64') };
         const current = await this.#readEnvelope(file, format);
         const revision = envelopeRevision(current);
-        if ((this.#revisions.get(file) ?? null) !== revision) {
+        // Browser housekeeping also changes the encrypted bytes. Neither a
+        // passive close nor a background refresh during an explicit sign-in
+        // should consume the shared revision ahead of the other chat.
+        const signingIn = format === FORMAT && this.#publication.signingIn;
+        const publish = format !== FORMAT || await this.#publication.finish(changed);
+        if (!publish || (this.#revisions.get(file) ?? null) !== revision) {
           // Browser state is an opaque archive: merging it could resurrect an
           // explicit logout or corrupt IndexedDB. Retain this stopped session's
           // encrypted candidate without overwriting the newer account snapshot.
@@ -362,7 +380,10 @@ export class ProtectedVisualStore {
           await ensurePrivateDirectory(retained);
           await writePrivateJsonFile(path.join(retained, 'state.enc'), envelope);
           await writePrivateJsonFile(path.join(retained, 'state-base.json'), { revision: this.#revisions.get(file) ?? null });
-          return;
+          // A second explicit login from an obsolete base did not become
+          // reusable. Do not report that setup as a successful shared save.
+          if (signingIn) throw invalid('VISUAL_STORAGE_CONFLICT');
+          return { hasStoredSession: revision !== null };
         }
         await writePrivateJsonFile(file, envelope);
         this.#revisions.set(file, browserSnapshotRevision(JSON.stringify(envelope)));
@@ -370,7 +391,7 @@ export class ProtectedVisualStore {
     });
   }
 
-  write(value) { return this.#writeRecord(this.file, FORMAT, value); }
+  write(value, { changed = false } = {}) { return this.#writeRecord(this.file, FORMAT, value, changed); }
   writeCredentials(value) { return this.#writeRecord(this.credentialsFile, CREDENTIAL_FORMAT, value); }
   async forgetCredentials() {
     return withBrowserAccountState(this.directory, async () => {
@@ -402,6 +423,7 @@ export class ProtectedVisualStore {
       if (retire) await writePrivateJsonFile(removedAccountFile(this.directory), { schemaVersion: 1 });
       const signal = AbortSignal.timeout(VAULT_OPERATION_MS);
       await awaitVisualVault(() => this.#entry.deleteCredential(signal), signal);
+      await this.#publication.remove();
       await fs.rm(this.file, { force: true });
       await fs.rm(this.credentialsFile, { force: true });
       for (const directory of directories) {

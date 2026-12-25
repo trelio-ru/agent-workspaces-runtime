@@ -110,26 +110,32 @@ async function stop() {
   // cleanup and profile flush before the exact-child crash watchdog fires.
   const watchdog = setTimeout(() => { engine?.abort(); process.exit(1); }, 75_000);
   watchdog.unref();
-  // Explicit close joins the original flush. Returning "closed" before this
-  // promise settles would hide a size refusal and imply the login was saved.
+  // The next command in this chat may follow the close reply immediately.
+  // Settle the original save and retire its exact claim BEFORE that reply.
+  // Old authenticated connections can only observe this result. A new
+  // launch gets a separate token and cannot be removed by this worker.
   closeResult = (async () => {
+    let outcome;
     try {
       await startup?.catch(() => {});
-      return (await engine?.close()) ?? visualStatus('closed');
+      outcome = (await engine?.close()) ?? visualStatus('closed');
     } catch (error) {
-      return visualStatus('error', visualProfileFailureReason(error));
+      outcome = visualStatus('error', visualProfileFailureReason(error));
     }
-  })();
-  void closeResult.then(async outcome => {
-    // Let the authenticated control response drain before releasing the exact
-    // owner claim and exiting. The existing watchdog bounds shutdown.
-    if (server) await new Promise(resolve => server.close(resolve));
     fixtureDiagnostic({ stage: 'shutdown_claim' });
-    await retireVisualWorkerOwner(file, owner, outcome);
+    try { await retireVisualWorkerOwner(file, owner, outcome); }
+    catch {
+      // A failure to retire the claim must not mask a more specific refusal
+      // from the original profile save. The watchdog still bounds shutdown.
+      if (outcome.state !== 'error') outcome = visualStatus('error', 'operation_failed');
+    }
     fixtureDiagnostic({ stage: 'shutdown_complete' });
-    // Fixture-only evidence must settle before process.exit; production has
-    // no diagnostic writer and retains the same shutdown/watchdog budget.
     await fixtureWrites;
+    return outcome;
+  })();
+  void closeResult.then(async () => {
+    // Drain the in-flight response before exiting this detached process.
+    if (server) await new Promise(resolve => server.close(resolve));
     process.exit(0);
   }).catch(() => process.exit(1));
   return closeResult;
@@ -244,7 +250,7 @@ try {
     ? windowsVisualLaunchRoot({ fixtureDirectory: fixtureOnly ? owner.directory : undefined })
     : undefined;
   engine = new ExtensionVisualBrowser({ workerOwnsDeadline: true, dependencies, store, windowsLaunchRoot, policy, origins: owner.origins, domains: owner.domains, externalNavigation: owner.externalNavigation === true, profileAuthentication: owner.profileAuthentication === true, singleAccountSession: owner.singleAccountSession ?? false,
-    queueAccount: owner.queueAccount === true, authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true,
+    authentication: owner.authentication || null, manualCompletion: owner.manualCompletion || null, mailIdentity: owner.mailIdentity || null, observationMode: owner.observationMode || 'image', standaloneBrowser: owner.standaloneBrowser === true,
     standaloneMode: owner.standaloneMode, presentation: owner.presentation || 'windowed', semanticControls: owner.semanticControls === true, fieldCheckPolicy: owner.fieldCheckPolicy || null, linkedItemPolicy: owner.linkedItemPolicy || null, referenceRoutes: owner.referenceRoutes || [], attachmentDownloads: owner.attachmentDownloads === true, attachmentRedirectDomains: owner.attachmentRedirectDomains || [], attachmentFilePolicy: owner.attachmentFilePolicy ?? null, audioDownloads: owner.audioDownloads === true, fileUploads: owner.fileUploads === true, tablePaste: owner.tablePaste === true, captureCopyLink: owner.captureCopyLink === true, fileUploadPickerPaths: owner.fileUploadPickerPaths || [], lease: { deadlineAt: owner.deadlineAt }, testHeadless: owner.testHeadless === true, ...(fixtureOnly ? { testDiagnostics: fixtureDiagnostic, testNativeLogging: false } : {}) });
   if (secretDelivery) engine.enableBrowserSecrets();
   current = await idle.run(owner.operation, owner.args, () => engine.call(owner.operation, owner.args));

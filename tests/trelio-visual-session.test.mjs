@@ -1534,7 +1534,7 @@ for (const mode of [true, 'queue']) test('five native owners share one applicati
   async function close(env) {
     const outcome = await call(env, 'close');
     assert.notEqual(outcome.state, 'error', outcome.reason);
-    // The control reply drains before the detached owner retires its claim.
+    // A close during initial bootstrap may still be waiting for its worker.
     const active = path.join(browserExecutionDirectory(store.directory, env), 'active');
     for (let i = 0; i < 160; i++) {
       if (!await fs.stat(active).catch(error => { if (error.code !== 'ENOENT') throw error; })) return;
@@ -1611,18 +1611,20 @@ for (const mode of [true, 'queue']) test('five native owners share one applicati
 // single-page application. The site changes the login on a work page,
 // not in setup. A pre-mounted copy cannot observe the change. Verify the
 // server's observations rather than assuming a successful close means login.
-for (const observationMode of ['text', 'image']) test('ordinary account queue restores refresh, manual login and logout across chats: ' + observationMode, {
+for (const observationMode of ['text', 'image']) test('parallel account restores refresh, manual login and logout across chats: ' + observationMode, {
   skip: process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 180000,
 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-account-turn-')));
   const visits = [];
   const server = http.createServer((request, response) => {
     const route = request.url;
+    // Cover both the session overlay and persistent native Cookie DB.
+    const expiry = observationMode === 'image' ? '; Max-Age=3600' : '';
     if (['/login', '/refresh', '/document', '/logout', '/check'].includes(route)) {
       const current = request.headers.cookie || '';
       visits.push([route, current.includes('fixture=refreshed') ? 'refreshed' : current.includes('fixture=initial') ? 'initial' : 'empty']);
-      if (route === '/login') response.setHeader('Set-Cookie', 'fixture=initial; HttpOnly; Path=/');
-      if (route === '/refresh') response.setHeader('Set-Cookie', 'fixture=refreshed; HttpOnly; Path=/');
+      if (route === '/login') response.setHeader('Set-Cookie', 'fixture=initial; HttpOnly; Path=/' + expiry);
+      if (route === '/refresh') response.setHeader('Set-Cookie', 'fixture=refreshed; HttpOnly; Path=/' + expiry);
       if (route === '/logout') response.setHeader('Set-Cookie', 'fixture=; Max-Age=0; Path=/');
     }
     response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
@@ -1655,31 +1657,33 @@ for (const observationMode of ['text', 'image']) test('ordinary account queue re
   const store = new ProtectedVisualStore({ directory, scope: visualSessionBinding(base).scope, AsyncEntry });
   try {
     assert.equal((await settle(0, 'setup', '/login')).state, 'manual_input_required');
-    const pending = await settle(1, 'navigate', '/refresh');
-    assert.equal(pending.reason, 'session_queued');
-    assert.equal(pending.queuePosition, 1);
-    assert.equal((await call(1, 'ready')).reason, 'session_queued');
-    // Closing a waiter first must neither publish a profile nor cancel
-    // someone else's pending navigation. The live owner can still sign in.
-    assert.equal((await settle(2, 'navigate', '/document')).queuePosition, 2);
-    assert.equal((await call(2, 'close')).state, 'closed');
-    assert.equal((await call(0, 'ready')).state, 'saved_unverified');
-    assert.equal((await call(1, 'status')).reason, 'session_queued');
-    assert.equal((await call(1, 'wait', undefined, observationMode === 'text' ? 'image' : 'text')).reason, 'observation_mode_mismatch');
-    assert.deepEqual(visits, [['/login', 'empty']]);
-    const opened = await settle(1, 'wait');
-    assert.equal(opened.state, 'ready', opened.reason);
-    assert.equal(opened.sessionId, pending.sessionId);
-    // Changing documents in an active account must navigate. The separate
-    // single-application contract would have refused or reused the first URL.
-    assert.equal((await call(1, 'navigate', '/document')).state, 'ready');
-    assert.equal((await call(0, 'navigate', '/logout')).reason, 'session_queued');
+    // Login is still in progress. A second chat gets its own guest
+    // browser immediately. Closing that guest cannot consume the base.
+    const guest = await settle(1, 'navigate', '/document');
+    assert.equal(guest.state, 'ready', guest.reason);
     assert.equal((await call(1, 'close')).state, 'closed');
-    assert.equal((await settle(0, 'wait')).state, 'ready');
+    assert.equal((await call(0, 'ready')).state, 'saved_unverified');
+    const reader = await settle(0, 'navigate', '/document');
+    assert.equal(reader.state, 'ready', reader.reason);
+    const refresh = await settle(1, 'navigate', '/refresh');
+    assert.equal(refresh.state, 'ready', refresh.reason);
+    assert.notEqual(refresh.sessionId, reader.sessionId);
+    // Passive close first. Chromium housekeeping must not prevent the
+    // changed sibling from publishing its refresh for a third chat.
     assert.equal((await call(0, 'close')).state, 'closed');
-    assert.equal((await settle(2, 'navigate', '/check')).state, 'ready');
-    assert.deepEqual(visits, [['/login', 'empty'], ['/refresh', 'initial'], ['/document', 'refreshed'],
-      ['/logout', 'refreshed'], ['/check', 'empty']]);
+    assert.equal((await call(1, 'close')).state, 'closed');
+    const third = await settle(2, 'navigate', '/check');
+    assert.equal(third.state, 'ready', third.reason);
+    // Changed close first. The live reader retains its own context and
+    // navigation, but its eventual close must not resurrect the login.
+    assert.equal((await settle(1, 'navigate', '/logout')).state, 'ready');
+    assert.equal((await call(1, 'close')).state, 'closed');
+    assert.equal((await call(2, 'navigate', '/document')).sessionId, third.sessionId);
+    assert.equal((await call(2, 'close')).state, 'closed');
+    assert.equal((await settle(0, 'navigate', '/check')).state, 'ready');
+    assert.deepEqual(visits, [['/login', 'empty'], ['/document', 'empty'],
+      ['/document', 'initial'], ['/refresh', 'initial'], ['/check', 'refreshed'],
+      ['/logout', 'refreshed'], ['/document', 'refreshed'], ['/check', 'empty']]);
   } finally {
     await listener.stop();
     await Promise.all(chats.map(async (env, index) => {

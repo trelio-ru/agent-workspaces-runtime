@@ -141,6 +141,56 @@ test('AEAD snapshot survives a new instance; missing key/corruption never replac
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
+test('profile publication prefers sign-in, retires abandoned launches and never rebases a second sign-in', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-publication-')));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  let key = null;
+  class Entry {
+    async getSecret() { return key; }
+    async setSecret(bytes) { key = [...bytes]; }
+  }
+  const scope = visualStorageScope({ origin: 'https://example.test', skillId: 'fixture-browser', accountId: randomUUID() });
+  const [a, b, reader] = ['a', 'b', 'c'].map(owner => {
+    const store = new ProtectedVisualStore({ directory, scope, executionOwner: owner.repeat(64), AsyncEntry: Entry });
+    t.after(() => store.close());
+    return store;
+  });
+  const launch = { deadlineAt: Date.now() + 60_000 };
+  const journal = path.join(a.directory, 'state-control', 'profile-writers.json');
+  await a.read(launch);
+  await a.prepare();
+  await b.read(launch);
+  await a.beginLogin();
+  // A background cookie rotation can be a guest session. It must not
+  // supplant the user's ongoing setup, even on a previously empty account.
+  await b.write({ state: 'guest' }, { changed: true });
+  assert.equal(await reader.read(), null);
+  await a.write({ state: 'signed-in' });
+  assert.equal((await reader.read()).state, 'signed-in');
+  await assert.rejects(fs.stat(journal), { code: 'ENOENT' });
+
+  // Simultaneous explicit sign-ins are real competing changes. Preserve
+  // the first shared commit and surface the conflict to the second caller.
+  await a.read({ ...launch, login: true });
+  await b.read({ ...launch, login: true });
+  await b.write({ state: 'new-login' });
+  await assert.rejects(a.write({ state: 'stale-login' }), { code: 'VISUAL_STORAGE_CONFLICT' });
+  assert.equal((await reader.read()).state, 'new-login');
+
+  // A failed bootstrap or expired owner must not suppress a later native
+  // storage update even when there was no cookie change.
+  await a.read({ ...launch, login: true });
+  await b.read(launch);
+  await a.cancelPublication();
+  await b.write({ state: 'native' });
+  assert.equal((await reader.read()).state, 'native');
+  await a.read({ deadlineAt: Date.now() - 1, login: true });
+  await b.read(launch);
+  await b.write({ state: 'renewed' });
+  assert.equal((await reader.read()).state, 'renewed');
+  await assert.rejects(fs.stat(journal), { code: 'ENOENT' });
+});
+
 test('parallel visual sessions share one key, retain conflicting encrypted state and fence stale credentials', async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-parallel-store-')));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

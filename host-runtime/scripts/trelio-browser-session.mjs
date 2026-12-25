@@ -335,7 +335,7 @@ export async function saveBrowserAccountSnapshot({ accountDirectory, revision, b
   });
 }
 
-/** A foreground browser owns one uninterrupted turn, from BEFORE it reads
+/** A provider can request one uninterrupted turn, from BEFORE it reads
  * the saved profile through the final stopped snapshot. The detached visual
  * worker advances the very same queue on explicit wait instead. The short
  * account metadata lock remains available to each owner for reads and CAS.
@@ -372,6 +372,74 @@ export async function acquireBrowserProfileTurn(directory, { deadlineAt, signal,
   }
 }
 
+/** Multiple browsers can read one saved version. Even a read-only visit
+ * changes Chromium's files. A passive close must leave the base available to
+ * a sibling that may still refresh credentials, sign in, or sign out.
+ *
+ * The account mutex protects only the book-keeping and the existing snapshot
+ * CAS. This is not a launch lock. No browser, form, token, or website request
+ * passes between owners. The last passive owner may publish if no change was
+ * observed. Two independent auth changes still require the original revision:
+ * never merge native stores or rebase a stale logout/login over a newer one.
+ *
+ * Call join/finish under withBrowserAccountState together with mount/save.
+ * A random launch id distinguishes overlapping clients even within one PID.
+ * An interrupted browser cannot keep a claim past its original lease. */
+export function browserProfilePublication(directory) {
+  const file = path.join(directory, 'state-control', 'profile-writers.json');
+  let own;
+  async function peers() {
+    const { readPrivateJsonFile } = await import('./trelio-workspace.mjs');
+    const { writers = [] } = await readPrivateJsonFile(file);
+    return writers.filter(writer => {
+      if (writer.id === own?.id || writer.deadlineAt <= Date.now()) return false;
+      if (writer.pid !== process.pid) {
+        try { process.kill(writer.pid, 0); }
+        catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+      }
+      return true;
+    });
+  }
+  async function persist(writers) {
+    if (!writers.length) return fsp.rm(file, { force: true });
+    const { writePrivateJsonFile } = await import('./trelio-workspace.mjs');
+    await writePrivateJsonFile(file, { writers });
+  }
+  async function finish(changed = false) {
+    if (!own) return true;
+    const others = await peers();
+    const competing = others.filter(writer => writer.revision === own.revision);
+    const publish = own.login || !competing.length || (changed && !competing.some(writer => writer.login));
+    await persist(others);
+    own = undefined;
+    return publish;
+  }
+  return {
+    async join(revision, deadlineAt, login) {
+      const others = await peers();
+      own = { id: randomUUID(), pid: process.pid, revision, deadlineAt, login };
+      await persist([...others, own]);
+    },
+    // An ordinary visit can turn into an explicit sign-in on the same page.
+    // Register the intent before input, never during an outstanding OS prompt.
+    async login() {
+      if (!own || own.login) return;
+      await withBrowserAccountState(directory, async () => {
+        if (!own) return;
+        own.login = true;
+        await persist([...await peers(), own]);
+      });
+    },
+    get signingIn() { return own?.login === true; },
+    finish,
+    async cancel() {
+      if (own) await withBrowserAccountState(directory, () => finish());
+    },
+    // Only account removal with all owners excluded may retire all markers.
+    remove: () => fsp.rm(file, { force: true }),
+  };
+}
+
 /** Persistent messenger profiles contain native IndexedDB CryptoKeys, so a
  * storageState/cookie export is not an equivalent fork. Reuse the bounded
  * native auth-store archive used by visual sessions, excluding history,
@@ -382,14 +450,14 @@ export async function acquireBrowserProfileTurn(directory, { deadlineAt, signal,
  * chat to an expired login or resurrect a sign-in after the account logged out.
  * Messenger profiles already have a private, plaintext native-store contract;
  * this API must never be used as a protected-snapshot plaintext fallback. */
-export async function prepareParallelBrowserProfile({ profileDirectory, lockPath, environment = process.env }) {
+export async function prepareParallelBrowserProfile({ profileDirectory, lockPath, environment = process.env, command }) {
   const owner = browserExecutionOwner(environment);
-  if (owner) readBrowserSessionBinding({ environment, expectedSessionClass: 'messenger-profile' });
+  const binding = owner && readBrowserSessionBinding({ environment, expectedSessionClass: 'messenger-profile' });
   if (![profileDirectory, lockPath].every(value => typeof value === 'string' && path.isAbsolute(value))) {
     fail('BROWSER_SESSION_STATE_INVALID', 'The persistent profile is invalid.');
   }
   // Both identified and legacy invocations address this same account.
-  // Compute the queue key from the canonical profile, never a chat fork.
+  // Derive the journal key from the canonical profile, never a chat fork.
   const root = path.join(path.dirname(profileDirectory), 'parallel-profiles', createHash('sha256').update(profileDirectory).digest('hex'));
   if (!owner) return { accountDirectory: root, profileDirectory, lockPath, publish: async () => {} };
   const { prepareVisualPrivateDirectory, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } = await import('./trelio-visual-bootstrap.mjs');
@@ -415,6 +483,10 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
   // Validate the private parent before the outer browser lock uses it. The
   // account mutex also serializes Windows ACL hardening for concurrent callers.
   await withBrowserAccountState(root, () => prepareVisualPrivateDirectory(own));
+  const publication = browserProfilePublication(root);
+  // A signed CLI may use native IndexedDB keys rather than website cookies.
+  // Its explicit command is meaningful even if the user closed the window.
+  const login = ['login', 'setup', 'logout'].includes(command);
   const head = path.join(root, 'current.json'), base = path.join(own, 'base.json');
   const readHead = async () => {
     const value = await readPrivateJsonFile(head, recordBounds).catch(profileJsonError);
@@ -433,6 +505,7 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
       if (!Object.hasOwn(previous, 'revision') || previous.revision !== null && !/^[a-f0-9]{64}$/u.test(previous.revision)) {
         fail('BROWSER_SESSION_STATE_INVALID', 'The profile fork is incomplete.');
       }
+      await publication.join(previous.revision, binding.deadlineAt, login);
       return;
     }
     const current = await readHead();
@@ -451,8 +524,10 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     await restoreVisualProfile(snapshot, staging);
     // Pin the exact source before making the working profile visible. A
     // stopped conflicting candidate is evidence only and never a launch base.
-    await writePrivateJsonFile(base, { revision: current ? browserSnapshotRevision(JSON.stringify(current)) : null });
+    const revision = current ? browserSnapshotRevision(JSON.stringify(current)) : null;
+    await writePrivateJsonFile(base, { revision });
     await fsp.rename(staging, profile);
+    await publication.join(revision, binding.deadlineAt, login);
   });
   // The actual browser lock covers both restore and publish. Taking the head
   // before acquiring that lock could stage stale state while another operation
@@ -462,16 +537,18 @@ export async function prepareParallelBrowserProfile({ profileDirectory, lockPath
     profileDirectory: profile,
     lockPath: path.join(own, 'browser.lock'),
     initialize,
-    publish: async () => {
+    cancel: publication.cancel,
+    publish: async (changed = false) => {
       // Caller must have joined BrowserContext.close/native process shutdown.
       // Capture stays outside the account metadata mutex; only this chat can
-      // hold its own profile lock. The account turn still covers this save.
+      // hold its own profile lock.
       const candidate = { schemaVersion: 1, snapshot: await snapshotVisualProfile(profile) };
       await withBrowserAccountState(root, async () => {
         const expected = await readPrivateJsonFile(base, { maximumBytes: 1024 });
         const current = await readHead();
         const revision = current ? browserSnapshotRevision(JSON.stringify(current)) : null;
-        const destination = expected.revision === revision ? head : path.join(own, 'snapshot.json');
+        const publish = await publication.finish(changed);
+        const destination = publish && expected.revision === revision ? head : path.join(own, 'snapshot.json');
         await writePrivateJsonFile(destination, candidate, recordBounds).catch(profileJsonError);
       });
       // Only the stopped, durably saved private working copy is disposable.
@@ -1285,6 +1362,7 @@ const waitForPersistentBrowserExit = async pid => {
  * lets MAX install its WebSocket and manual-control gates before navigation.
  */
 export const withPersistentBrowserSession = async ({
+  command = process.argv[2] ?? "",
   chromeExecutable,
   profileDirectory,
   downloadsDirectory,
@@ -1299,16 +1377,12 @@ export const withPersistentBrowserSession = async ({
 }, callback) => {
   if (typeof startInBackground !== "boolean") fail("BROWSER_SESSION_BACKGROUND_ARGUMENT_INVALID", "startInBackground must be an explicit boolean.");
   const binding = readBrowserSessionBinding({ expectedSessionClass: "messenger-profile" });
-  const execution = await prepareParallelBrowserProfile({ profileDirectory, lockPath });
+  const execution = await prepareParallelBrowserProfile({ profileDirectory, lockPath, command });
   profileDirectory = execution.profileDirectory;
   lockPath = execution.lockPath;
-  // Keep the reservation until the per-chat lock itself has drained. A
-  // second invocation must not fork a profile while its predecessor is
-  // flushing a new login, an automatic refresh, or an explicit logout.
-  const release = await acquireBrowserProfileTurn(execution.accountDirectory, binding);
   const run = () => withExclusiveProfileLock(lockPath, label, async () => {
-    // Load the shared head only after any previous owner has finished closing
-    // its stopped profile. The lock also protects a recovered local directory.
+    // This lock protects this chat’s recovered directory. The account head
+    // may advance independently while this browser is open.
     await execution.initialize?.();
     privateDirectory(profileDirectory);
     privateDirectory(downloadsDirectory);
@@ -1394,9 +1468,19 @@ export const withPersistentBrowserSession = async ({
     leaseTimer.unref?.();
     process.once("SIGTERM", close);
     process.once("SIGINT", close);
-    let browserPid;
+    // Only compare two observations from this owned context in memory.
+    // Cookie values never enter the journal, errors, or public results.
+    // A native Quit can disconnect Playwright before the second observation.
+    const cookieState = async () => {
+      try {
+        const cookies = await context.cookies();
+        return browserSnapshotRevision(JSON.stringify(cookies.map(cookie => JSON.stringify(cookie)).sort()));
+      } catch { return undefined; }
+    };
+    let browserPid, initialCookies;
     try {
       browserPid = await persistentBrowserPid(context);
+      if (execution.initialize) initialCookies = await cookieState();
       const contextValue = prepareContext ? await prepareContext(context, binding) : undefined;
       const page = headed && startInBackground
         ? await createBackgroundPersistentPage(context, { initial: true })
@@ -1407,16 +1491,17 @@ export const withPersistentBrowserSession = async ({
       if (preparePage) await preparePage(page, contextValue, binding);
       return await callback(page, contextValue, binding);
     } finally {
+      const finalCookies = !closed && initialCookies ? await cookieState() : undefined;
       clearTimeout(leaseTimer);
       process.removeListener("SIGTERM", close);
       process.removeListener("SIGINT", close);
       if (!closed) await context.close();
       else if (browserPid !== undefined) await waitForPersistentBrowserExit(browserPid);
-      if (browserPid !== undefined) await execution.publish();
+      if (browserPid !== undefined) await execution.publish(Boolean(finalCookies && finalCookies !== initialCookies));
     }
   });
   try { return await run(); }
-  finally { await release(); }
+  finally { await execution.cancel?.(); }
 };
 
 // Protected mail authentication shares the generic browser session owner.
