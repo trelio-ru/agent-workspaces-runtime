@@ -84,6 +84,28 @@ test("native selectors preserve CSS id meaning and reject compound, type and pse
   }
 });
 
+test("native document and controls share the full preflight allowance on the original pipe", async () => {
+  for (const platform of ["darwin", "win32"]) {
+    const f = fixture();
+    const budgets = [];
+    const session = await prepareSecretBrowserSession({
+      ...f.args, platform,
+      openChannel: options => {
+        budgets.push(options.timeoutMs);
+        return f.args.openChannel(options);
+      },
+    });
+    try {
+      // The two native readiness loops are sequential. Readiness must not
+      // spend the grant or open a second channel while the first is pending.
+      assert.deepEqual(budgets, [45_000 + 45_000]);
+      assert.deepEqual(f.requests.map(request => request.command), ["prepare"]);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
 test("parallel Secret Browser preflights share one cold launch per profile", { timeout: 120_000 }, async (t) => {
   const profileDirectory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "trelio-secret-launch-")));
   const sockets = new Set();
@@ -839,8 +861,14 @@ for (const mode of ["auto", "embedded"]) {
   });
 }
 
+// Keep all production waits in the synthetic tree. Its last missing field
+// consumes the full readiness interval *after* four Chrome accessibility
+// rescans. Compilation and fixture execution are sequential child processes,
+// so the test must also leave time to stage sources and remove the binary.
+const axCompileMs = 120_000;
+const axFixtureMs = 45_000 + 4 * 2_500 + 30_000;
 test("macOS production resolver binds explicit nested documents and rejects stale native objects", {
-  skip: process.platform !== "darwin", timeout: 90_000,
+  skip: process.platform !== "darwin", timeout: axCompileMs + axFixtureMs + 30_000,
 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-native-ax-tree-test-"));
   try {
@@ -871,10 +899,8 @@ test("macOS production resolver binds explicit nested documents and rejects stal
     const executable = path.join(directory, "fixture");
     await fs.writeFile(main, code);
     const exec = promisify(execFile);
-    await exec("/usr/bin/swiftc", [main, "-o", executable], { timeout: 45_000 });
-    // This fixture covers both the production missing-field grace and four
-    // debounced Chrome discovery passes. Keep the native waits in the fixture.
-    const result = await exec(executable, [], { timeout: 40_000 });
+    await exec("/usr/bin/swiftc", [main, "-o", executable], { timeout: axCompileMs });
+    const result = await exec(executable, [], { timeout: axFixtureMs });
     assert.equal(result.stdout.trim(), "Native AX nested-document diagnostics passed");
     assert.equal(result.stderr, "");
   } finally {
@@ -1256,7 +1282,10 @@ while let line = readLine() {
 });
 
 test("native helper compiles locally, caches exact bytes and rejects an unprepared value without UI access", {
-  skip: !["darwin", "win32"].includes(process.platform), timeout: 90_000,
+  // macOS can try both fixed system compilers (60s each) before the access
+  // probe and the independent pipe request. The last allowance covers cleanup.
+  // Windows has a single build and two pipe requests within this same bound.
+  skip: !["darwin", "win32"].includes(process.platform), timeout: 2 * 60_000 + 90_000 + 60_000 + 30_000,
 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-native-helper-test-"));
   const ensurePrivateDirectory = async (directory) => {
@@ -1301,7 +1330,9 @@ test("native helper compiles locally, caches exact bytes and rejects an unprepar
 });
 
 test("Windows UIA core fills a real synthetic document without keyboard focus and rejects stale bindings", {
-  skip: process.platform !== "win32", timeout: 300_000,
+  // Build the native helper first, then compile and execute its UIA fixture.
+  // Do not let their outer deadline consume the cleanup window on slow CI.
+  skip: process.platform !== "win32", timeout: 60_000 + 30_000 + 240_000 + 30_000,
 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-native-uia-test-"));
   try {

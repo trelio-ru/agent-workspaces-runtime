@@ -887,7 +887,10 @@ publication tooling также остаются вне этого публичн
   Helper сам не переключает приложение и не рекомендует повтор activation.
   Preflight receipt не разрешает replay consume/fill: [контракт](docs/agent-workspace-runtime.md#protected-browser-fields).
   Exact browser fill получает 120 секунд на весь вызов и 90 на подготовку до
-  consume. Native и Chrome делят срок. Опоздавшая готовность закрывает свой
+  consume. Native и Chrome делят срок. Для канала подготовки AX/UIA учитывай
+  последовательное ожидание документа и полей по 45 секунд. Внешние часы
+  не перезапускаются после сборки или при повторе поиска.
+  Опоздавшая готовность закрывает свой
   helper/controller. MCP возвращает закрытую фазу из финального кадра дочерней
   команды без разрешения на повтор. На macOS холодная сборка использует
   системный Swift без оптимизации и отдельный digest приватного кэша.
@@ -902,6 +905,10 @@ publication tooling также остаются вне этого публичн
   любых действий формы. Повторное наблюдение всех разрешённых поверхностей
   проверяет exact URL, уникальность и прежнюю идентичность найденного объекта.
   Закрытые stage/limit не разрешают fill retry.
+  В тесте дерева AX на macOS сохраняй реальные ожидания Swift. Время запуска
+  фикстуры должно покрывать четыре паузы Chrome по 2,5 секунды и ожидание
+  отсутствующего поля 45 секунд. Компиляцию и уборку учитывай отдельно
+  во внешнем таймере теста.
   Native UIA fixture reports fixed startup stages only; its window timeout is
   not permission to relax production admission, deadlines or Windows assertions.
 - Hook/bridge/MCP используют общий recovery exact stable loader по

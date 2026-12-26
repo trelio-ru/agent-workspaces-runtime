@@ -611,7 +611,12 @@ const prepareSecretBrowserSessionInternal = async ({
     const canRetrySameTab = !steps.some((step) => step.activationId);
     let ready;
     for (let attempt = 0; attempt < NATIVE_PREFLIGHT_ATTEMPTS; attempt++) {
-      channel = openChannel({ executable, platform });
+      // A nested document and its controls can each take 45 seconds to
+      // appear on AX/UIA. Do not cut their single preparation short at the
+      // generic pipe limit. The original preflight clock still includes the
+      // build and earlier attempts. The native lifetime and the outer call
+      // continue to bound the one allowed fill on this same channel.
+      channel = openChannel({ executable, platform, timeoutMs: BROWSER_PREFLIGHT_TIMEOUT_MS });
       ready = await channel.request({ command: "prepare", clientFamily: binding.clientFamily, steps });
       const discoveryPending = (ready.status === "unavailable" && ready.reasonCode === "accessibility_unavailable")
         || (ready.status === "failed" && ready.reasonCode === "target_document_unavailable");
