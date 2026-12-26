@@ -113,6 +113,15 @@ test('file-only destinations and diagnostic stages have a closed signed contract
     }), { code: 'VISUAL_RESULT_INVALID' });
     assert.throws(() => visualStatus('error', 'attachment_unsupported', { attachmentDiagnostic }), { code: 'VISUAL_RESULT_INVALID' });
   }
+  for (const code of ['request_not_allowed', 'response_not_allowed', 'address_mismatch',
+    'navigation_unconfirmed', 'navigation_replaced', 'request_unconfirmed']) {
+    const attachmentDiagnostic = { stage: 'response_url', code };
+    const status = visualStatus('error', 'navigation_blocked', { attachmentDiagnostic });
+    assert.deepEqual(JSON.parse(visualMcpResult(status).content[0].text).attachmentDiagnostic, attachmentDiagnostic);
+    assert.throws(() => visualStatus('error', 'navigation_blocked', {
+      attachmentDiagnostic: { ...attachmentDiagnostic, requestId: 'PRIVATE' },
+    }), { code: 'VISUAL_RESULT_INVALID' });
+  }
   const attachmentDiagnostic = { stage: 'redirect', code: 'origin_not_allowed', originSha256: 'a'.repeat(64) };
   const refusal = visualStatus('error', 'navigation_blocked', { attachmentDiagnostic });
   assert.deepEqual(JSON.parse(visualMcpResult(parseVisualSkillOutput(JSON.stringify(refusal))).content[0].text).attachmentDiagnostic, attachmentDiagnostic);

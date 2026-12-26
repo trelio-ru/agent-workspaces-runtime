@@ -3043,6 +3043,104 @@ test('an existing child can open a delegated download but cannot spend shared ac
     }
   });
 
+test('a service worker redirect delivers the original download once and preserves the controlled document',
+  { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-worker-download-')));
+    const original = syntheticPng(640, 480);
+    const requests = [];
+    const server = http.createServer((request, response) => {
+      if (request.url === '/') {
+        requests.push([request.method, request.url]);
+        response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
+        response.end(`<!doctype html><body>Original conversation
+          <span id="state">Registering</span>
+          <a href="/original" style="position:absolute;left:10px;top:55px;width:150px;height:48px">Download</a>
+          <button id="export" style="position:absolute;left:10px;top:140px;width:150px;height:48px">Export</button>
+          <iframe hidden src="/relay"></iframe>
+          <script>
+            // The first hop of this export is a normal HTTP redirect on
+            // another origin. Only the next hop is handled by the worker.
+            document.getElementById('export').onclick = () => frames[0].postMessage('export', location.origin);
+            // Registration alone does not put this first page under control.
+            // claim() can finish either before or after ready resolves.
+            (async () => {
+              const worker = navigator.serviceWorker;
+              await worker.register('/fixture.js');
+              await worker.ready;
+              if (!worker.controller) await new Promise(resolve =>
+                worker.addEventListener('controllerchange', resolve, { once: true }));
+              if (worker.controller) document.getElementById('state').textContent = 'Worker controls page';
+            })();
+          </script>`);
+      } else if (request.url === '/relay') {
+        response.writeHead(200, { 'Content-Type': 'text/html' });
+        response.end(`<!doctype html><script>onmessage = event => {
+          if (event.source === parent && event.data === 'export')
+            window.open('http://localhost:${server.address().port}/step', '_blank');
+        }</script>`);
+      } else if (request.url === '/step') {
+        requests.push([request.method, request.url]);
+        response.writeHead(302, { Location: 'http://127.0.0.1:' + server.address().port + '/original' }).end();
+      } else if (request.url === '/fixture.js') {
+        // Chromium can pause the final response without a preceding HTTP
+        // redirect event. Only the service worker sees the original URL.
+        response.writeHead(200, { 'Content-Type': 'application/javascript' });
+        response.end(`
+          self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+          self.addEventListener('fetch', event => {
+            if (new URL(event.request.url).pathname === '/original')
+              event.respondWith(Response.redirect(new URL('/fileSW', event.request.url), 302));
+          });`);
+      } else if (request.url === '/favicon.ico') {
+        response.writeHead(204).end();
+      } else {
+        requests.push([request.method, request.url]);
+        if (request.url !== '/fileSW') return response.writeHead(404).end();
+        response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': original.length,
+          'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="original.png"' });
+        response.end(original);
+      }
+    });
+    const fixture = ownFixtureHttpServer(server, t.signal);
+    let browser;
+    try {
+      await fixture.listen();
+      const origin = 'http://127.0.0.1:' + server.address().port;
+      browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+        store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} },
+        origins: [origin], externalNavigation: true, standaloneBrowser: true, presentation: 'hidden',
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true, externalNavigation: true }),
+        observationMode: 'text', attachmentDownloads: true, attachmentFilePolicy: { origins: [] },
+        lease: { deadlineAt: Date.now() + 105_000 } });
+      t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+      let frame = await browser.call('navigate', { url: origin });
+      const deadline = Date.now() + 10_000;
+      while (!frame.text?.includes('Worker controls page')) {
+        assert.equal(frame.state, 'ready', frame.reason);
+        assert.ok(Date.now() < deadline, 'service worker never controlled the original document');
+        await new Promise(resolve => setTimeout(resolve, 100));
+        frame = await browser.call('read-text');
+      }
+      const selected = await browser.call('download-attachment', { frameId: frame.frameId, x: 75, y: 75 });
+      assert.equal(selected.kind, 'trelio.browser-file/v1', selected.attachmentDiagnostic?.stage ?? selected.reason);
+      assert.equal(selected.mimeType, 'image/png');
+      assert.deepEqual(await fs.readFile(selected.filePath), original);
+      frame = await browser.call('read-text');
+      assert.match(frame.text, /Original conversation\s+Worker controls page/u);
+      assert.deepEqual(requests, [['GET', '/'], ['GET', '/fileSW']], 'no origin replay, second download or document reload');
+      requests.length = 0;
+      const delegated = await browser.call('download-attachment', { frameId: frame.frameId, x: 75, y: 160 });
+      assert.equal(delegated.kind, 'trelio.browser-file/v1', JSON.stringify(delegated.attachmentDiagnostic ?? delegated.reason));
+      assert.deepEqual(await fs.readFile(delegated.filePath), original);
+      assert.deepEqual(requests, [['GET', '/step'], ['GET', '/fileSW']]);
+      assert.match((await browser.call('read-text')).text, /Original conversation\s+Worker controls page/u);
+    } finally {
+      await browser?.close().catch(() => browser.abort());
+      await fixture.stop();
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    }
+  });
+
 test('a native export from a hidden child frame returns the exact downloaded original',
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-native-original-')));

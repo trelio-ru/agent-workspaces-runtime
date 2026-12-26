@@ -835,6 +835,51 @@ test('a refused redirect takes priority over an old allowed tab URL before captu
   assert.equal((await worker.dispatch('navigate', { url: recovery })).state, 'ready');
 });
 
+test('Fetch stops a forbidden main-document redirect before Chromium can request its destination', async () => {
+  for (const [status, location] of [[302, 'https://outside.test/PRIVATE'], [307, 'http://example.test/PRIVATE']]) {
+    const worker = await dialogWorker({ image: true });
+    // The first response can precede the first committed page. No browser
+    // onBeforeRedirect event is expected when Fetch ends that response here.
+    worker.frameEvent('Fetch.requestPaused', {
+      frameId: 'main', requestId: 'redirect', resourceType: 'Document',
+      request: { method: 'GET', url: 'https://example.test/' },
+      responseStatusCode: status, responseHeaders: [{ name: 'Location', value: location }],
+    });
+    const blocked = await worker.dispatch('screenshot');
+    assert.deepEqual(worker.nativeCommands.filter(command => command.args.requestId === 'redirect'), [
+      { method: 'Fetch.fulfillRequest', args: { requestId: 'redirect', responseCode: 204,
+        responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' } },
+    ]);
+    assert.deepEqual(blocked, { state: 'error', reason: 'navigation_origin_mismatch' });
+    assert.ok(worker.nativeCommands.every(({ method }) => method !== 'Page.captureScreenshot'));
+    assert.doesNotMatch(JSON.stringify(worker.sent), /PRIVATE/u);
+
+    // The same worker must recover on the next permitted navigation.
+    worker.navigateDocument = url => worker.reportDocumentRequest(url);
+    assert.equal((await worker.dispatch('navigate', { url: 'https://example.test/home' })).state, 'ready');
+  }
+});
+
+test('Fetch continues permitted main-document redirects and leaves embedded redirects to the child guard', async () => {
+  const worker = await dialogWorker({ image: true, origins: ['https://example.test', 'https://allowed.test'] });
+  worker.frameEvent('Page.frameAttached', { frameId: 'child', parentFrameId: 'main' });
+  // A permitted top-level hop can change origin. Child documents have
+  // their own response checks even when their origin cannot be opened as top.
+  for (const [frameId, status, location] of [
+    ['main', 301, 'https://allowed.test/next'], ['main', 303, '../next'], ['child', 308, 'https://outside.test/next'],
+  ]) {
+    const requestId = String(status);
+    worker.frameEvent('Fetch.requestPaused', {
+      frameId, requestId, resourceType: 'Document', request: { method: 'GET', url: 'https://example.test/start/' },
+      responseStatusCode: status, responseHeaders: [{ name: 'Location', value: location }],
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(worker.nativeCommands.filter(command => command.args.requestId === requestId),
+      [{ method: 'Fetch.continueRequest', args: { requestId } }]);
+  }
+  assert.equal((await worker.dispatch('screenshot')).state, 'ready');
+});
+
 test('exact read binds the canonical main document before and after extraction without a second navigation', async () => {
   const url = 'https://example.test/public/synthetic123';
   const other = 'https://example.test/public/other123';
@@ -2488,6 +2533,33 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
           }
           if (currentUrl === 'https://example.test/original') {
             routed.push(currentUrl);
+            if (mode.startsWith('local-redirect')) {
+              // The service worker changes the URL before HTTP. WebRequest
+              // has one ID for the navigation. Fetch sees only its final job.
+              const url = mode === 'local-redirect-origin' ? 'https://outside.test/PRIVATE'
+                : 'https://example.test/file?key=PRIVATE';
+              const start = () => nativeEvent({ tabId: 1 }, 'Page.frameStartedNavigating', {
+                frameId: mode === 'local-redirect-child' ? 'child' : 'main',
+                url: mode === 'local-redirect-source' ? currentUrl + '?other' : currentUrl,
+              });
+              start();
+              if (mode === 'local-redirect-replaced') start();
+              const request = { tabId: 1, frameId: 0, requestId: 'native-document', url, method: 'GET',
+                initiator: mode === 'local-redirect-page' ? 'https://example.test' : 'chrome-extension://fixture' };
+              if (mode === 'local-redirect-id') onMainRequest({ ...request, requestId: 'other' });
+              if (mode === 'local-redirect-chain') {
+                onMainRequest({ ...request, url: currentUrl });
+                onRedirect({ ...request, url: currentUrl, redirectUrl: 'https://example.test/intermediate' });
+              }
+              if (mode !== 'local-redirect-no-http') onMainRequest(request);
+              queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+                requestId: 'native-response', frameId: 'main', resourceType: 'Document', responseStatusCode: 200,
+                request: { url: mode === 'local-redirect-target' ? url + '-different' : url,
+                  method: mode === 'local-redirect-method' ? 'POST' : 'GET' },
+                responseHeaders: [{ name: 'Content-Type', value: 'application/octet-stream' }],
+              }));
+              return { id: 1, url: currentUrl, status: 'complete' };
+            }
             const redirect = mode.startsWith('cdn');
             queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
               requestId: redirect ? 'network-redirect' : 'guarded-original', frameId: 'main', resourceType: 'Document',
@@ -2765,6 +2837,20 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
     assert.equal(rules.some(rule => rule.action.type === 'redirect'), false);
   }
   assert.equal(parentContinued, 1);
+  for (const suffix of ['', '-chain', '-child', '-source', '-origin', '-id', '-replaced', '-method', '-page', '-no-http', '-target']) {
+    mode = 'local-redirect' + suffix;
+    const before = reads;
+    const fresh = await dispatch('read-text');
+    const result = await dispatch('download-attachment', { frameId: fresh.frameId, x: 10, y: 20 });
+    if (suffix === '' || suffix === '-chain') {
+      assert.equal(result.file?.dataBase64, 'AQID', mode);
+      assert.equal(reads, before + 1);
+    } else {
+      assert.equal(result.reason, 'navigation_blocked', mode);
+      assert.equal(result.attachmentDiagnostic.stage, 'response_url');
+      assert.equal(reads, before, 'no body read for ' + mode);
+    }
+  }
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 

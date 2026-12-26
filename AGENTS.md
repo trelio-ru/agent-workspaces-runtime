@@ -1085,6 +1085,8 @@ publication tooling также остаются вне этого публичн
   with the same account. See [visual browser](docs/visual-browser.md).
   An observed main-document redirect outside the allowed origins returns
   `navigation_origin_mismatch` without closing the browser or exposing its URL.
+  Stop a denied HTTP Location at the paused response before a browser error
+  document can trigger another request. Keep signed file redirects separate.
   The signed provider owns any alternate entry point and verifies its result.
   Windows visual profiles and extensions use an exclusive short, owner-only
   staging directory separate from the encrypted account snapshot. Validate the
@@ -1401,7 +1403,11 @@ publication tooling также остаются вне этого публичн
   прежний button DTO, без расширения mutation authority. Empty 204 не кешируется.
   Signed attachment CDN redirects use a temporary exact top-frame GET rule,
   revoked before other navigation. Signed `attachmentFilePolicy` also admits an exact
-  file-only origin for the direct GET. Site-declared unsupported formats use
+  file-only origin for the direct GET. При перенаправлении внутри service worker
+  сайта без видимого HTTP Location связывай выбранный адрес с началом навигации,
+  инициатором расширения и тем же запросом Chromium. Проверяй цепочку после
+  открытия через другой фрейм и 302. Не расширяй точное исключение для CDN.
+  Site-declared unsupported formats use
   data under separate rollback-safe directories and the same quota. Known active
   suffixes cannot override the verified type or the `.bin` fallback.
   No new browsing, cookie or execution access. Closed navigation diagnostics

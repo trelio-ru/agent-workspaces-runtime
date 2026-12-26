@@ -696,6 +696,23 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       pending.rootRequest = details.method === 'GET' && details.initiator === pending.viewerOrigin
         ? details.url.split('#', 1)[0] : undefined;
     }
+    const download = pendingAttachment;
+    if (download?.navigation && download.tabId === details.tabId) {
+      // A site's service worker can redirect a navigation before the first
+      // HTTP request, or between two HTTP hops. In both cases Chromium
+      // retains the initiator of tabs.update and a single webRequest ID.
+      // Fetch interception IDs can change even without a visible 3xx.
+      // Never adopt a replacement request, even for an identical address.
+      const navigation = download.navigation;
+      if (details.frameId !== 0 || details.method !== 'GET' || !details.requestId
+        || details.initiator !== 'chrome-extension://' + chrome.runtime.id
+        || navigation.requestId && navigation.requestId !== details.requestId) {
+        navigation.interrupted = true;
+      } else {
+        navigation.requestId = details.requestId;
+        navigation.httpUrl = details.url.split('#', 1)[0];
+      }
+    }
     if (tabBudget.contains(details.tabId)) mainHttpRequests.set(details.tabId, details.requestId);
     httpFailures.delete(details.tabId);
     // A canceled follow-up can leave the old renderer in place. A tab with a
@@ -1156,6 +1173,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // navigation that Fetch itself has stopped, so never query here. An
     // unobserved/detached frame retains the existing fail-closed treatment.
     if (attached.has(source.tabId) && !source.sessionId) {
+      if (method === 'Page.frameStartedNavigating') {
+        // This event still carries the address selected on screen, before
+        // any site service worker runs. Only the first root navigation
+        // initiated by this transfer can explain a different network URL.
+        const download = pendingAttachment;
+        if (download?.navigation && download.tabId === source.tabId && download.mainFrameId === params.frameId) {
+          const navigation = download.navigation;
+          if (navigation.started || params.url.split('#', 1)[0] !== navigation.selected)
+            navigation.interrupted = true;
+          else navigation.started = true;
+        }
+      }
       if (method === 'Page.frameAttached' || method === 'Page.frameNavigated' && params.frame?.parentId) {
         const id = method === 'Page.frameAttached' ? params.frameId : params.frame.id;
         const parent = method === 'Page.frameAttached' ? params.parentFrameId : params.frame.parentId;
@@ -1353,10 +1382,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             const url = new URL(params.request?.url);
             url.hash = '';
             const downloadOnly = download.downloadOnlyUrl === url.href;
-            if (url.href !== download.expectedUrl || (!allowed(url.href) && !downloadOnly)
-              || (config.attachmentFilePolicy && !download.audioOnly && params.request?.method !== 'GET')) {
-              throw attachmentNavigationBlocked('response_url');
-            }
+            verifyAttachmentResponse(download, url, downloadOnly, params.request?.method);
             const decision = documentPolicy(params.responseStatusCode, params.responseHeaders);
             if (decision === 'redirect') {
               await prepareAttachmentRedirect(download, params, url);
@@ -1393,6 +1419,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           // the provisional load locally before Chromium can follow it. The
           // original document stays in place and the GET is never repeated.
           const location = params.responseHeaders.find(field => field.name.toLowerCase() === 'location');
+          // Stop a denied top-level HTTP redirect while Chromium still
+          // holds the original response. Waiting for a blocked error page
+          // can let Chromium request other resources from that destination.
+          // File/CDN redirects already took their separate signed path.
+          if (!child && !manual && allowed(params.request?.url)) {
+            let target;
+            try { target = new URL(location.value, params.request.url); } catch { /* Leave invalid Location to Chromium. */ }
+            if (target && ['http:', 'https:'].includes(target.protocol) && !allowed(target.href)) {
+              blockedRedirects.add(source.tabId);
+              invalidateDocumentFrame(source.tabId);
+              await command(source.tabId, 'Fetch.fulfillRequest', { requestId: params.requestId, responseCode: 204,
+                responseHeaders: [{ name: 'Cache-Control', value: 'no-store' }], body: '' });
+              return;
+            }
+          }
           const app = externalApplicationUrl(location.value);
           if (app) {
             const generation = navigationGeneration(source.tabId);
@@ -1531,6 +1572,28 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
     await guardUpdate;
     print.check();
+  }
+  function verifyAttachmentResponse(download, url, downloadOnly, method) {
+    const refuse = code => { throw attachmentNavigationBlocked('response_url',
+      config.standaloneBrowser ? { code } : undefined); };
+    if (config.attachmentFilePolicy && !download.audioOnly && method !== 'GET') refuse('request_not_allowed');
+    if (!allowed(url.href) && !downloadOnly) refuse('response_not_allowed');
+    if (url.href === download.expectedUrl) return;
+
+    // A browser-local redirect has no Location for Fetch to compare.
+    // Accept only the exact GET observed for our one extension-initiated
+    // navigation. The tab, root frame and resource type were checked by the
+    // caller. A similar URL, page timer or another navigation is not proof.
+    // Neither an exact file-only exception nor an audio grant can expand.
+    const navigation = download.navigation;
+    if (!navigation || download.downloadOnlyUrl || method !== 'GET') refuse('address_mismatch');
+    if (!navigation.started) refuse('navigation_unconfirmed');
+    if (navigation.interrupted) refuse('navigation_replaced');
+    if (!navigation.requestId || navigation.requestId !== mainHttpRequests.get(download.tabId)
+      || navigation.httpUrl !== url.href) refuse('request_unconfirmed');
+    // As with the original selection, a resource-like URL is only eligible
+    // for an explicit file response. Never relax an existing requirement.
+    if (filePathIsResource(url)) download.explicitRequired = true;
   }
   async function prepareAttachmentRedirect(download, params, sourceUrl) {
     const locations = params.responseHeaders.filter(header => header.name.toLowerCase() === 'location');
@@ -1856,6 +1919,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (guardFailed || Date.now() >= until) throw Error('operation_failed');
       signal?.throwIfAborted();
       assertInputCurrent(f);
+      // Begin collecting native navigation evidence only at dispatch. It
+      // belongs to this transfer and expires with pendingAttachment.
+      if (ownOrigin && filePolicy) pendingAttachment.navigation = { selected: url.href };
       await chrome.tabs.update(f.tabId, { url: url.href });
       const result = await promise;
       return result.viewer === true ? captureDefault() : result;
