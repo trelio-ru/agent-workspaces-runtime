@@ -1193,6 +1193,8 @@ test("private skills can report a known access state or transport failure withou
   // only the shared reason, even when both the skill and its error are private.
   for (const [code, context] of [
     ["SKILL_ACCESS_STATUS_UNKNOWN", { category: "access", stage: "preflight", outcome: "not_dispatched" }],
+    ["SKILL_PROTECTED_PROMPT_UNAVAILABLE", { category: "setup", stage: "preflight", outcome: "not_dispatched" }],
+    ["SKILL_DATA_SOURCE_UNAVAILABLE", { category: "provider", stage: "request", outcome: "unknown" }],
     ["SKILL_TLS_CERTIFICATE_ERROR", { stage: "connection", outcome: "unknown" }],
     ["SKILL_RESULT_INCOMPLETE", { stage: "verification", outcome: "unknown" }],
     ["SKILL_CONNECTION_CLOSED", { operationKind: "write", outcome: "unknown" }],
