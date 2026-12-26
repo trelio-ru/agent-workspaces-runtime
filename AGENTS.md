@@ -1273,8 +1273,8 @@ publication tooling также остаются вне этого публичн
   Обычный запуск не использует DevTools pipe/port или WebDriver spoof.
   Debugger adapter имеет fixed Page/Input, единственный постоянный
   Emulation.setFocusEmulationEnabled(true) для owned work target и response-only Fetch guard;
-  отдельный reviewed file-button click временно маршрутизирует native Document
-  GET на Request stage по [контракту вложений](docs/visual-browser.md#входящие-вложения),
+  явное скачивание временно маршрутизирует Document GET при нажатии кнопки
+  и связывает его Request и Response по [контракту вложений](docs/visual-browser.md#входящие-вложения),
   без чтения request headers/body, XHR или POST replay. В остальном guard остаётся response-only,
   без чтения body/headers в MCP. Headerless HTTP redirects разрешаются по status.
   Основной документ в обычном режиме `use_trelio_browser` допускает также
@@ -1405,10 +1405,13 @@ publication tooling также остаются вне этого публичн
   revoked before other navigation. Signed `attachmentFilePolicy` also admits an exact
   file-only origin for the direct GET. При перенаправлении внутри service worker
   сайта без видимого HTTP Location связывай выбранный адрес с началом навигации,
-  инициатором расширения и тем же запросом Chromium. Проверяй цепочку после
+  инициатором расширения и текущим запросом Chromium. При смене сетевого ID
+  в одной навигации требуй прежний загрузчик и совпадение перехватов
+  Request и Response последнего GET. Не переноси подтверждение со старого
+  запроса. Проверяй цепочку после
   открытия через другой фрейм и 302. Для расхождения кодировок Location
   сопоставляй оба конца перехода и идентификаторы Fetch и webRequest.
-  Подмена загрузчика или запроса обрывает эту связь. Не расширяй точное
+  Подмена загрузчика или неподтверждённый запрос обрывают эту связь. Не расширяй точное
   исключение для CDN. Для обычного чата проверяй закрытую причину отказа
   в MCP сразу и через `transfer_status`. Согласование формата со старым
   процессом навыка относится только к его вызовам.

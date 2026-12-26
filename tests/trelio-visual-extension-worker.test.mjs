@@ -2593,26 +2593,41 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
               return { id: 1, url: currentUrl, status: 'complete' };
             }
             if (mode.startsWith('local-redirect')) {
-              // The service worker changes the URL before HTTP. WebRequest
-              // has one ID for the navigation. Fetch sees only its final job.
+              // A service worker may redirect before HTTP or start a second
+              // network job under the selected document's original loader.
+              const split = mode.startsWith('local-redirect-split');
               const url = mode === 'local-redirect-origin' ? 'https://outside.test/PRIVATE'
                 : 'https://example.test/file?key=PRIVATE';
-              const start = () => nativeEvent({ tabId: 1 }, 'Page.frameStartedNavigating', {
+              const start = loaderId => nativeEvent({ tabId: 1 }, 'Page.frameStartedNavigating', {
                 frameId: mode === 'local-redirect-child' ? 'child' : 'main',
                 url: mode === 'local-redirect-source' ? currentUrl + '?other' : currentUrl,
+                ...(loaderId ? { loaderId } : {}),
               });
-              start();
+              start(split ? 'native-loader' : undefined);
               if (mode === 'local-redirect-replaced') start();
               const request = { tabId: 1, frameId: 0, requestId: 'native-document', url, method: 'GET',
                 initiator: mode === 'local-redirect-page' ? 'https://example.test' : 'chrome-extension://fixture' };
               if (mode === 'local-redirect-id') onMainRequest({ ...request, requestId: 'other' });
+              if (split) {
+                onMainRequest({ ...request, url: currentUrl, requestId: 'native-source' });
+                if (mode === 'local-redirect-split-loader') start('other-loader');
+                if (mode === 'local-redirect-split-page') request.initiator = 'https://example.test';
+              }
               if (mode === 'local-redirect-chain') {
                 onMainRequest({ ...request, url: currentUrl });
                 onRedirect({ ...request, url: currentUrl, redirectUrl: 'https://example.test/intermediate' });
               }
               if (mode !== 'local-redirect-no-http') onMainRequest(request);
+              // Only a live Request observer can associate the second GET
+              // with the interception ID that Chrome returns at Response.
+              if (split && mode !== 'local-redirect-split-no-request' && stages.at(-1).split(',').includes('Request')) {
+                nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+                  requestId: 'native-response', frameId: 'main', resourceType: 'Document', request: { url, method: 'GET' },
+                });
+              }
               queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
-                requestId: 'native-response', frameId: 'main', resourceType: 'Document', responseStatusCode: 200,
+                requestId: mode === 'local-redirect-split-fetch-id' ? 'other-response' : 'native-response',
+                frameId: 'main', resourceType: 'Document', responseStatusCode: 200,
                 request: { url: mode === 'local-redirect-target' ? url + '-different' : url,
                   method: mode === 'local-redirect-method' ? 'POST' : 'GET' },
                 responseHeaders: [{ name: 'Content-Type', value: 'application/octet-stream' }],
@@ -2906,13 +2921,16 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   for (mode of ['local-redirect', 'local-redirect-chain', 'local-redirect-child', 'local-redirect-source',
     'local-redirect-origin', 'local-redirect-id', 'local-redirect-replaced', 'local-redirect-method',
     'local-redirect-page', 'local-redirect-no-http', 'local-redirect-target',
+    'local-redirect-split', 'local-redirect-split-loader', 'local-redirect-split-page',
+    'local-redirect-split-fetch-id', 'local-redirect-split-no-request',
     'encoded', 'encoded-early', 'encoded-network', 'encoded-loader', 'encoded-loader-changed',
     'encoded-fetch-id', 'encoded-network-other', 'encoded-redirect-id', 'encoded-redirect-source',
     'encoded-redirect-target', 'encoded-replaced']) {
     const before = reads;
     const fresh = await dispatch('read-text');
     const result = await dispatch('download-attachment', { frameId: fresh.frameId, x: 10, y: 20 });
-    if (['local-redirect', 'local-redirect-chain', 'encoded', 'encoded-early', 'encoded-network', 'encoded-loader'].includes(mode)) {
+    if (['local-redirect', 'local-redirect-chain', 'local-redirect-split',
+      'encoded', 'encoded-early', 'encoded-network', 'encoded-loader'].includes(mode)) {
       assert.equal(result.file?.dataBase64, 'AQID', mode);
       assert.equal(reads, before + 1);
     } else {

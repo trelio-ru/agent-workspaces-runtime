@@ -698,16 +698,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     const download = pendingAttachment;
     if (download?.navigation && download.tabId === details.tabId) {
-      // A site's service worker can redirect a navigation before the first
-      // HTTP request, or between two HTTP hops. In both cases Chromium
-      // retains the initiator of tabs.update and a single webRequest ID.
-      // Fetch interception IDs can change even without a visible 3xx.
-      // Never adopt a replacement request, even for an identical address.
+      // A navigation can outlive an individual network request. Preserve
+      // the identity of the latest GET, not an irreversible refusal on the
+      // first ID change. A new ID will need independent proof from Page
+      // and both phases of Fetch. A different initiator is still fatal.
       const navigation = download.navigation;
+      if (navigation.requestId && navigation.requestId !== details.requestId) {
+        // Invalidate the previous evidence even if the new request is
+        // itself refused or reopens exactly the same address.
+        navigation.changedRequest = true;
+        navigation.interception = navigation.redirect = undefined;
+      }
       if (details.frameId !== 0 || details.method !== 'GET' || !details.requestId)
         navigation.failure ??= 'request_unconfirmed';
-      else if (navigation.requestId && navigation.requestId !== details.requestId)
-        navigation.failure ??= 'request_replaced';
       else if (details.initiator !== 'chrome-extension://' + chrome.runtime.id)
         navigation.failure ??= 'request_initiator';
       else {
@@ -872,6 +875,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   const command = (tabId, method, args = {}, sessionId) =>
     chrome.debugger.sendCommand(sessionId ? { tabId, sessionId } : { tabId }, method, args);
   const documentResponses = { patterns: [{ resourceType: 'Document', requestStage: 'Response' }] };
+  const documentTransfers = { patterns: [{ resourceType: 'Document', requestStage: 'Request' }, ...documentResponses.patterns] };
   // A cross-site frame may render in another Chromium process. Arm its
   // document guard before resuming that target. Same-process frames keep
   // using the parent session. Chromium also pauses newly spawned dedicated
@@ -1109,7 +1113,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!download?.inputAt || download.receiver === 'fetch' || download.downloadOnlyUrl || download.explicitRequired
       || download.generation !== navigationGeneration(download.tabId)) return;
     const { navigation, redirect } = download;
-    if (!navigation.started || navigation.failure || url !== download.expectedUrl
+    if (!navigation.started || navigation.failure || navigation.changedRequest || url !== download.expectedUrl
       || !nativeAttachmentUrl(url, download.origin)) return;
     // Page identifies the final URL. Chrome's download item additionally
     // names the initial URL. Both ends of a redirect must belong to the
@@ -1323,12 +1327,28 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       return;
     }
     if (method === 'Fetch.requestPaused') {
-      // Only one reviewed file-button click enables Document request-stage
-      // routing. Some viewers use a same-tab navigation or a download iframe
+      // Only an explicit file operation enables Document request-stage
+      // observation. Some viewers use a same-tab navigation or a download iframe
       // instead of window.open. Cancel that exact GET before network dispatch,
       // then reuse the ordinary main-document file receiver. PDF form downloads
       // instead continues the original browser form submission once.
       if (!source.sessionId && params.responseStatusCode === undefined && params.responseHeaders === undefined && params.responseErrorReason === undefined) {
+        const download = pendingAttachment;
+        if (download?.receiver === 'waiting' && download.navigation && source.tabId === download.tabId
+          && params.frameId === download.mainFrameId && params.resourceType === 'Document') {
+          // Request-stage observation occurs after webRequest selected the
+          // network job. Bind only a matching Document GET to this exact
+          // interception. The browser continues it unchanged, including all
+          // authentication. Do not read headers, bodies or subresources.
+          const navigation = download.navigation;
+          if (params.request?.method === 'GET' && navigation.loaderId && !navigation.failure
+            && navigation.httpUrl === params.request.url && navigation.requestId && params.requestId)
+            navigation.interception = { webId: navigation.requestId, fetchId: params.requestId };
+          else navigation.interception = undefined;
+          void command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId })
+            .catch(() => download.reject(Error('operation_failed')));
+          return;
+        }
         const originalPending = pendingFileLink;
         void (async () => {
           const pending = originalPending;
@@ -1630,16 +1650,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!['http:', 'https:'].includes(url.protocol)) refuse('non_http_response');
       refuse('response_not_allowed');
     }
-    if (url.href === download.expectedUrl) return;
+    const navigation = download.navigation;
+    const exact = url.href === download.expectedUrl;
+    if (exact && !navigation?.changedRequest) return;
 
     // A browser-local redirect has no Location for Fetch to compare.
     // Accept only the exact GET observed for our one extension-initiated
     // navigation. The tab, root frame and resource type were checked by the
     // caller. A similar URL, page timer or another navigation is not proof.
     // Neither an exact file-only exception nor an audio grant can expand.
-    const navigation = download.navigation;
     if (!navigation || download.downloadOnlyUrl || method !== 'GET') refuse('address_mismatch');
     if (navigation.failure) refuse(navigation.failure);
+    // A second job needs the original root loader and the interception of
+    // the latest GET. Even an exact address cannot replace either proof.
+    if (navigation.changedRequest && (!navigation.loaderId || !navigation.interception
+      || navigation.interception.webId !== navigation.requestId
+      || navigation.interception.fetchId !== params.requestId)) refuse('request_replaced');
     const hop = download.redirect;
     // A visible redirect supplies a stronger binding than timing or
     // origin. Fetch links the response to the exact previous interception,
@@ -1654,7 +1680,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (navigation.httpUrl !== url.href) refuse('request_address');
     // As with the original selection, a resource-like URL is only eligible
     // for an explicit file response. Never relax an existing requirement.
-    if (filePathIsResource(url)) download.explicitRequired = true;
+    if (!exact && filePathIsResource(url)) download.explicitRequired = true;
   }
   async function prepareAttachmentRedirect(download, params, sourceUrl) {
     const locations = params.responseHeaders.filter(header => header.name.toLowerCase() === 'location');
@@ -1985,10 +2011,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       arm();
     });
     promise.catch(() => {});
+    let observing = false;
     try {
       await credentialGuard(f.tabId);
       if (navigationGeneration(f.tabId) !== f.generation && f.generation !== undefined) throw Error('stale_frame');
       guardUpdate = guardUpdate.then(() => installRules()); await guardUpdate;
+      // Limit the two-stage observer to this explicit file GET. The click
+      // router has already been disarmed, and this observer never fulfills,
+      // redirects or repeats a request. Ordinary browsing stays response-only.
+      if (ownOrigin && filePolicy && !guardFailed) {
+        observing = true;
+        await command(f.tabId, 'Fetch.enable', documentTransfers);
+      }
       if (guardFailed || Date.now() >= until) throw Error('operation_failed');
       signal?.throwIfAborted();
       assertInputCurrent(f);
@@ -2009,6 +2043,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     } finally {
       clearTimeout(timer); pendingAttachment = undefined;
       signal?.removeEventListener('abort', abort);
+      if (observing) await command(f.tabId, 'Fetch.enable', documentResponses)
+        .catch(() => recordGuardFailure('response_interception'));
       guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
       await guardUpdate;
     }
@@ -3907,10 +3943,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             await guardUpdate;
           }
           intercepting = true;
-          await command(f.tabId, 'Fetch.enable', { patterns: [
-            { resourceType: 'Document', requestStage: 'Request' },
-            { resourceType: 'Document', requestStage: 'Response' },
-          ] });
+          await command(f.tabId, 'Fetch.enable', documentTransfers);
           signal?.throwIfAborted();
           assertInputCurrent(f);
           requestPacing.recordDispatch();
