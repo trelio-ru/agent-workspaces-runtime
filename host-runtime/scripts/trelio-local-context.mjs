@@ -22,7 +22,7 @@ import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnost
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
 import { parseVisualSkillOutput, visualRefusalEvidence, VISUAL_RESULT_KIND } from "./trelio-visual-result.mjs";
 import { BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_HELP, encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
-import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, splitAccountArguments } from "./trelio-skill-accounts.mjs";
+import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, bridgeAccountEvidence, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
   compactCategorizedSearchGuidance, getCategorizedGuidanceLimit, guidanceSearchInput,
   MAX_NAMED_SKILL_QUERIES, rankAgentSkillSearchDocuments, rankCategorizedAgentGuidance, resolveNamedAgentSkills,
@@ -11035,7 +11035,8 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
   options.signal?.throwIfAborted();
   await assertWorkspaceBridgeFilesAvailable();
   try {
-    const { TRELIO_MULTITOOL_SKILL_OWNER: _previous, ...environment } = nativeCodexBridge()
+    const { TRELIO_MULTITOOL_SKILL_OWNER: _previous, TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS: _accountDiagnostics,
+      ...environment } = nativeCodexBridge()
       ? nativeCodexBridgeChildEnvironment() : process.env;
     // A local MCP server handles several chats. Pass only this invocation's
     // consumed owner, never an inherited value or model argument.
@@ -11044,16 +11045,17 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
       buildWorkspaceBridgeProcessArguments(origin, argumentsList),
       {
         ...options,
-        env: options.multiToolSkillOwner
-          ? { ...environment, TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner } : environment,
+        // Negotiate the reserved diagnostic exit only on the regular skill
+        // route. No provider argument can opt a Secret or another route in.
+        env: { ...environment,
+          ...(options.multiToolSkillOwner && { TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner }),
+          ...(options.onProgress && { TRELIO_BRIDGE_TRANSFER_PROGRESS: "1" }),
+          ...(argumentsList[0] === "skill" && argumentsList[1] === "run" && { TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS: "1" }) },
         // A plugin update can unlink the long-lived MCP host's cwd while the
         // loaded module and its exact installed path remain usable. Give every
         // bridge child an explicit cwd instead of inheriting that stale inode.
         // Run-bound actions retain their validated workspace directory; never
         // chdir the shared host or discover a replacement plugin/Node version.
-        ...(options.onProgress && { env: { ...environment,
-          ...(options.multiToolSkillOwner && { TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner }),
-          TRELIO_BRIDGE_TRANSFER_PROGRESS: "1" } }),
         cwd: options.cwd ?? WORKSPACE_BRIDGE_RUNTIME_DIRECTORY,
       },
     );
@@ -12824,6 +12826,11 @@ export const executeTrelioWorkspaceActionOperation = async (
       ? processDiagnostic?.failureCode ?? "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED" : failureCode;
     if (httpDiagnostic?.diagnosticEvidence) rememberDiagnosticDetail(actionError, httpDiagnostic.diagnosticEvidence);
     if (processDiagnostic) rememberDiagnosticDetail(actionError, workspaceProcessEvidence(processDiagnostic, error, invocation));
+    if (invocation.operation === "skill_run" && failureCode === "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED") {
+      // A host catalogue edit can also fail with ACCOUNT_NOT_BOUND. Preserve
+      // its child counter, never grant selection recovery from a diagnostic.
+      rememberDiagnosticDetail(actionError, bridgeAccountEvidence(error));
+    }
     if (invocation.operation === "secret_browser_fill") rememberDiagnosticDetail(actionError, parseBrowserFailureEvidence(error?.stderr));
     throw actionError;
   } finally {

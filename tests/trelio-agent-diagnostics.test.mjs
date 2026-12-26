@@ -10,6 +10,8 @@ import { workspaceProcessEvidence, TrelioLocalContextError, buildStableCompanyMi
   executeTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { ProcessDiagnosticError, processDiagnosticEvidence, PROCESS_DIAGNOSTIC_CODES, parseProcessDiagnostic, skillRuntimeExitError, skillSetupExitError } from "../host-runtime/scripts/trelio-process-diagnostics.mjs";
 import { formatBridgeCommandError, runMaterializedAgentSkill, withBrowserFailureStage, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT, bridgeAccountEvidence,
+  SkillAccountCommandError, SkillAccountImportError, SkillAccountError, SkillAccountSelectionError } from "../host-runtime/scripts/trelio-skill-accounts.mjs";
 import { formatRuntimeHookFailure } from "../host-runtime/scripts/trelio-runtime-session.mjs";
 
 test('protected Telegram setup retains only a reviewed code and bounded wait across the actual bridge frame', () => {
@@ -1067,6 +1069,81 @@ test("account selection detail survives negotiation only for a supported skill c
   }
 });
 
+test("typed host account refusals preserve only reviewed facts through the wrapper, observation and strict delivery", async () => {
+  const input = { schemaVersion: 1, operation: "skill_run", parameters: {
+    companyId: randomUUID(), releaseId: randomUUID(), skillId: "example-skill", arguments: ["account", "list", "PRIVATE_ARG"],
+  } };
+  const cases = [
+    ...["ACCOUNT_SETUP_REQUIRED", "ACCOUNT_SELECTION_REQUIRED", "ACCOUNT_NOT_BOUND", "ACCOUNT_GUEST_UNAVAILABLE"]
+      .map(code => [new SkillAccountSelectionError(code), "account_selection", code]),
+    ...["ACCOUNT_NOT_BOUND", "ACCOUNT_CATALOGUE_CONFLICT", "ACCOUNT_SESSION_ACTIVE"]
+      .map(code => [new SkillAccountError(code), "account_catalogue", code]),
+    [new SkillAccountCommandError("ACCOUNT_OPERATION_INVALID"), "account_command", "ACCOUNT_OPERATION_INVALID"],
+    [new SkillAccountCommandError("ACCOUNT_ARGUMENTS_INVALID", "list"), "account_command", "ACCOUNT_ARGUMENTS_INVALID"],
+    [new SkillAccountImportError("process_start", { causeCode: "ENOENT" }), "account_import", "ACCOUNT_IMPORT_PROCESS_START_ENOENT"],
+    [new SkillAccountImportError("process_signal", { signal: "SIGTERM" }), "account_import", "ACCOUNT_IMPORT_PROCESS_SIGNAL_SIGTERM"],
+    [new SkillAccountImportError("process_start", { causeCode: "UNKNOWN" }), "account_import", "ACCOUNT_IMPORT_PROCESS_START"],
+    [new SkillAccountImportError("process_signal", { signal: "PRIVATE_SIGNAL" }), "account_import", "ACCOUNT_IMPORT_PROCESS_SIGNAL"],
+    [new SkillAccountImportError("process_exit", { exitCode: 0xc0000005 }), "account_import", "ACCOUNT_IMPORT_PROCESS_EXIT"],
+  ];
+  const samples = [];
+  for (const [error, stage, reason] of cases) {
+    let calls = 0;
+    const selection = error instanceof SkillAccountSelectionError;
+    const runBridge = async () => {
+      calls++;
+      throw Object.assign(new Error("PRIVATE_CAUSE"), {
+        code: selection ? ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT : ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT,
+        stderr: "PRIVATE_WARNING\nОшибка: " + formatBridgeCommandError(error, "skill") + "\n",
+      });
+    };
+    const failure = await executeTrelioWorkspaceActionOperation("https://fixture.invalid", input, { runBridge }).catch(e => e);
+    assert.equal(calls, 1);
+    assert.equal(failure.code, "TRELIO_WORKSPACE_ACTION_FAILED");
+    assert.equal(failure.details.nextCall, undefined, "telemetry must not expand the exact recovery condition");
+    assert.equal(failure.diagnosticCode, "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED");
+    const sample = buildDiagnosticObservation("continue_trelio_workspace_action", input, failure.diagnosticCode);
+    addDiagnosticDetail(sample.outcomes[0], readDiagnosticDetail(failure), sample);
+    assert.deepEqual(sample.outcomes[0].details, [{ kind: "account", stage, reason, count: 1 }]);
+    assert.ok(isDiagnosticObservation(sample));
+    samples.push(sample);
+  }
+  const original = structuredClone(samples);
+  const stages = contract.detailEvidence.accountStages, reasons = contract.detailEvidence.accountReasons;
+  for (const [detailAccountStages, detailAccountReasons, retained] of [
+    [stages, reasons, samples.length], [undefined, undefined, 3], [undefined, reasons, 3], [stages, undefined, 3],
+    [["account_selection"], reasons, 4], [stages, [], 0],
+  ]) {
+    let posted;
+    const send = createObservationTransport({ readToken: async () => "fixture", fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("capabilities")) return Response.json({ schemaVersion: 2, errorCodes: contract.errorCodes,
+        detailEvidenceVersion: 1, detailEvidenceKinds: ["account"], detailAccountStages, detailAccountReasons });
+      posted = JSON.parse(options.body).samples;
+      return new Response(null, { status: 204 });
+    } });
+    await send("https://fixture.invalid", samples);
+    const expected = structuredClone(original);
+    for (const sample of expected.slice(retained)) delete sample.outcomes[0].details;
+    assert.deepEqual(posted, expected, "keep all UUIDs/counts and strip only unsupported details");
+    assert.doesNotMatch(JSON.stringify(posted), /PRIVATE|example-skill|exitCode|causeCode|revision|usage/);
+    assert.deepEqual(samples, original);
+  }
+});
+
+test("a provider lookalike, another exit or a partial account frame cannot certify a host refusal", () => {
+  const code = ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT;
+  const stderr = "Ошибка: " + formatBridgeCommandError(new SkillAccountImportError("invalid_json"), "skill") + "\n";
+  for (const input of [
+    { code: 1, stderr }, { code: ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, stderr }, { code, stderr, signal: "SIGINT" },
+    { code, stderr, killed: true }, { code, stderr: stderr.slice(0, -1) }, { code, stderr: stderr + "another refusal\n" },
+    { code, stderr: stderr.replace("invalid_json", "PRIVATE") }, { code, stderr: stderr.replace("{", '{"extra":true,') },
+    { code, stderr: "Ошибка: ACCOUNT_SETUP_REQUIRED\n" }, { code, stderr: "Ошибка: ACCOUNT_PRIVATE\n" },
+    { code, stderr: "Ошибка: " + "PRIVATE".repeat(2000) + "\n" },
+  ]) assert.equal(bridgeAccountEvidence(input), null);
+  // A normal provider exit must not even inspect the untrusted stream.
+  assert.equal(bridgeAccountEvidence({ code: 1, get stderr() { assert.fail("read provider output"); } }), null);
+});
+
 test("native review refusals keep the same closed code in structured and text-only responses", () => {
   for (const [tool, code] of [
     ["render_task_proposals", "TASK_REVIEW_COMPLETION_INVALID"],
@@ -1351,6 +1428,7 @@ test("strict old and current catalogs negotiate portable reasons, operations, UU
     lossReasons: contract.lossReasons, tools: [...contract.localTools, ...contract.nativeTools, "runtime_hook"],
     validationFields: contract.validationFields, detailEvidenceKinds: detailEvidence.kinds,
     detailSkillReasons: detailEvidence.skillReasons, detailEvidenceVersion: detailEvidence.version,
+    detailAccountStages: detailEvidence.accountStages, detailAccountReasons: detailEvidence.accountReasons,
   };
   // The deployed decoder refuses oversized capabilities before reading any
   // rows. Exercise the full negotiated catalog, not a three-code fixture.

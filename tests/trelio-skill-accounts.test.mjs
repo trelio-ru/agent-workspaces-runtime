@@ -7,7 +7,8 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { accountScope, accountText, createAccountCatalogue, splitAccountArguments, SkillAccountImportError } from '../host-runtime/scripts/trelio-skill-accounts.mjs';
+import { accountScope, accountText, createAccountCatalogue, splitAccountArguments, SkillAccountImportError,
+  bridgeAccountEvidence, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT } from '../host-runtime/scripts/trelio-skill-accounts.mjs';
 import { editPersonalAccountScope, prepareSkillAccount, runMaterializedAgentSkill, assertPrivatePathKind, ensurePrivateDirectory, readPrivateJsonFile, writePrivateJsonFile, buildAgentSkillRuntimeEnvironment, formatBridgeCommandError } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { ProcessDiagnosticError } from '../host-runtime/scripts/trelio-process-diagnostics.mjs';
 import { visualSessionBinding } from '../host-runtime/scripts/trelio-visual-session.mjs';
@@ -804,6 +805,8 @@ for (const [reason, source, extra] of [
       const payload = JSON.parse(formatBridgeCommandError(error));
       assert.equal(payload.code, 'ACCOUNT_IMPORT_FAILED');
       assert.deepEqual(payload.details, { operation: 'account_import', reason, ...extra });
+      assert.deepEqual(bridgeAccountEvidence({ code: ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT, stderr: 'Ошибка: ' + JSON.stringify(payload) + '\n' }),
+        { kind: 'account', stage: 'account_import', reason: 'ACCOUNT_IMPORT_' + reason.toUpperCase() + (extra.signal ? '_' + extra.signal : '') });
       assert.equal(JSON.stringify(payload).includes('PRIVATE_CANARY'), false);
       assert.equal(JSON.stringify(payload).includes(directory), false);
       return true;
@@ -836,6 +839,8 @@ test('missing import executable preserves a safe startup cause and no catalogue 
   }), error => {
     assert.deepEqual(JSON.parse(formatBridgeCommandError(error)).details,
       { operation: 'account_import', reason: 'process_start', causeCode: 'ENOENT' });
+    assert.equal(bridgeAccountEvidence({ code: ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT,
+      stderr: 'Ошибка: ' + formatBridgeCommandError(error) + '\n' }).reason, 'ACCOUNT_IMPORT_PROCESS_START_ENOENT');
     return true;
   });
 });

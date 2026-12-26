@@ -77,7 +77,13 @@ const LEGACY_SKILL_REASONS = [
   "AUDIO_SOURCE_SNAPSHOT_CHANGED", "AUDIO_SOURCE_CHANGED", "AUDIO_PRIVATE_STORAGE_DENIED",
   "AUDIO_JOB_MODEL_MISMATCH", "AUDIO_SETUP_FAILED", "AUDIO_SETUP_START_FAILED",
 ];
+// Compatibility lifecycle: diagnostics-v2-skill-reasons. An older receiver
+// advertising "account" only accepts the original pre-dispatch triple. A
+// stage alone is insufficient: ACCOUNT_NOT_BOUND also occurs during edits.
+const LEGACY_ACCOUNT_REASONS = ["ACCOUNT_SETUP_REQUIRED", "ACCOUNT_SELECTION_REQUIRED", "ACCOUNT_NOT_BOUND"];
 const compatibleDetail = (detail, selected, code) => {
+  if (detail.kind === "account" && (!selected.accountStages.has(detail.stage)
+    || !selected.accountReasons.has(detail.reason))) return null;
   if (detail.kind === "visual" && code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_") && !selected.detailKinds.has("visual")) {
     return { kind: "process", stage: "skill_run", reason: "unknown", count: detail.count };
   }
@@ -137,13 +143,21 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
         if (data.lossReasons !== undefined && (!Array.isArray(data.lossReasons) || data.lossReasons.length > 256)) {
           throw new DeliveryError("delivery_rejected", false, deliveryDetail(context, "loss_catalog_invalid"));
         }
-        if (["tools", "operations", "validationFields", "detailEvidenceKinds", "detailSkillReasons"].some(key => data[key] !== undefined &&
+        if (["tools", "operations", "validationFields", "detailEvidenceKinds", "detailSkillReasons",
+          "detailAccountStages", "detailAccountReasons"].some(key => data[key] !== undefined &&
           (!Array.isArray(data[key]) || data[key].length > 2000 ||
             ["tools", "operations", "validationFields"].includes(key) && !data[key].includes("unknown") ||
             data[key].some(value => typeof value !== "string")))) {
           throw new DeliveryError("delivery_rejected", false, deliveryDetail(context, "capabilities_schema_invalid"));
         }
+        // Require both vocabularies to upgrade. In particular, a partial
+        // response must never qualify a catalogue refusal as selection.
+        const accountVocabularies = data.detailAccountStages && data.detailAccountReasons;
         capabilities = { version: 2,
+          accountStages: new Set(accountVocabularies ? data.detailAccountStages.filter(stage =>
+            contract.detailEvidence.accountStages.includes(stage)) : ["account_selection"]),
+          accountReasons: new Set(accountVocabularies ? data.detailAccountReasons.filter(reason =>
+            contract.detailEvidence.accountReasons.includes(reason)) : LEGACY_ACCOUNT_REASONS),
           tools: new Set((data.tools ?? LEGACY_TOOLS).filter(name => [...contract.localTools, ...contract.nativeTools, "runtime_hook"].includes(name))),
           operations: new Set((data.operations ?? LEGACY_OPERATIONS).filter(name => contract.operations.includes(name))),
           fields: new Set((data.validationFields ?? LEGACY_FIELDS).filter(field => contract.validationFields.includes(field))),
@@ -196,7 +210,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           if (!prior) outcomes.set(key, target);
           if (selected.details && code === row.code) for (const detail of row.details ?? []) {
             const accepted = compatibleDetail(detail, selected, code);
-            if (selected.detailKinds.has(accepted.kind)) addDiagnosticDetail(target, accepted, {
+            if (accepted && selected.detailKinds.has(accepted.kind)) addDiagnosticDetail(target, accepted, {
               boundary: sample.boundary, tool, operation, outcomes: [...outcomes.values()], losses: [],
             });
           }

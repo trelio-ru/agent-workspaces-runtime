@@ -4887,13 +4887,31 @@ skill/release и runtime session. Выполни этот вызов до пре
 аргументов исходной операции, приватных данных каталога или вывода провайдера.
 Одноимённая ошибка provider и managed task/source отказы сохраняют прежний маршрут.
 
-Для `continue_trelio_workspace_action / skill_run` только зарезервированный
-выход bridge с точным отказом до запуска провайдера добавляет к
-`TRELIO_WORKSPACE_CHILD_PROCESS_FAILED` деталь `account / account_selection`.
-Передаются только `ACCOUNT_SETUP_REQUIRED`, `ACCOUNT_SELECTION_REQUIRED` или
-`ACCOUNT_NOT_BOUND` и количество. Данные учётной записи, параметры и
-`nextCall` в диагностику не попадают. Сервер без поддержки `account`
-получает тот же UUID и счётчик без этой детали. Повтора действия нет.
+Для `continue_trelio_workspace_action / skill_run` зарегистрированный отказ
+host сохраняет счётчик `TRELIO_WORKSPACE_CHILD_PROCESS_FAILED`. К нему
+добавляется закрытая деталь `account` с этапом, причиной и количеством.
+
+- Выход bridge 78 до запуска провайдера означает `account_selection`.
+  Восстановление через `nextCall` по-прежнему требует совпадения всего ответа
+  с `ACCOUNT_SETUP_REQUIRED`, `ACCOUNT_SELECTION_REQUIRED` или `ACCOUNT_NOT_BOUND`.
+  Предупреждение перед точным отказом и `ACCOUNT_GUEST_UNAVAILABLE` позволяют
+  сохранить причину без предложения выбора аккаунта.
+- Для остальных типизированных отказов host MCP согласует с bridge выход 79
+  через `TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS=1`. Прямой CLI сохраняет выход 1.
+  Этапы `account_command`, `account_catalogue` и `account_import` различают
+  синтаксис, операции с каталогом и импорт. Утеря привязки при изменении
+  каталога может дать тот же `ACCOUNT_NOT_BOUND` без права на восстановление.
+- MCP сверяет последнюю полную строку зарезервированного ответа до 8 КиБ
+  с закрытым форматом host. Совпадение вывода или кода завершения самого
+  провайдера не подходит. Сигнал и причина ошибки запуска импортёра сохраняются
+  только из закрытого списка. Неуточнённые `ACCOUNT_IMPORT_PROCESS_START`,
+  `ACCOUNT_IMPORT_PROCESS_EXIT` и `ACCOUNT_IMPORT_PROCESS_SIGNAL` остаются
+  пробелами. По сигналу проверяй инициатора остановки процесса.
+- Сервер объявляет `detailAccountStages` и `detailAccountReasons`. Без обоих
+  словарей сервер с поддержкой `account` получает только прежние три причины
+  выбора. При отсутствии `account` сохраняются UUID и счётчик без детали.
+  В отчёт не попадают данные аккаунта, параметры, вывод процесса, код
+  завершения импортёра, текст ошибки или `nextCall`. Повтора действия нет.
 
 Словарь native MCP сохраняет `TASK_REVIEW_COMPLETION_INVALID` и
 `TASK_REVIEW_COMPLETION_STALE` при обработке плана итоговых предложений.

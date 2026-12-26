@@ -1788,6 +1788,9 @@ publication tooling также остаются вне этого публичн
   counters together at the detail limit. [Contract](docs/agent-workspace-runtime.md#closed-runtime-diagnostic-details).
   Preserve account_selection only for the reserved pre-dispatch skill_run
   refusal. Keep the child count, omit account data and never replay a call.
+  Other typed account failures require the negotiated bridge exit and final
+  host frame. Negotiate both account vocabularies. Reporting never enables
+  discovery, changes a binding or interprets a provider exit as a host refusal.
   Retain typed review, decision and delegation refusals through native MCP.
   Keep native tool names aligned with the backend catalogue.
   Preserve local search lifecycle codes without poll IDs or queries.

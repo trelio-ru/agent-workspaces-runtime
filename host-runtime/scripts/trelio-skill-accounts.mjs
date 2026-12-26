@@ -19,6 +19,10 @@ export const ACCOUNT_SETUP_REQUIRED = 'ACCOUNT_SETUP_REQUIRED';
 // Reserved for the bridge's own pre-dispatch refusal. Provider exits are
 // wrapped as process diagnostics and never become this outer exit status.
 export const ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT = 78;
+// Only the MCP bridge which negotiated account diagnostics may use this
+// status. A child provider can print the same line or exit with the same
+// number, but its outer bridge still reports a process diagnostic (exit 1).
+export const ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT = 79;
 export const ACCOUNT_SELECTION_FAILURES = Object.freeze([
   ACCOUNT_SETUP_REQUIRED, "ACCOUNT_SELECTION_REQUIRED", "ACCOUNT_NOT_BOUND",
 ]);
@@ -29,8 +33,14 @@ const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const requireThat = (condition, code) => { if (!condition) throw new SkillAccountError(code); };
 
+const accountErrorMessage = code => code === 'ACCOUNT_SESSION_ACTIVE'
+  ? 'ACCOUNT_SESSION_ACTIVE: Закройте окна браузера этого аккаунта и повторите удаление.' : code;
 export class SkillAccountError extends Error {
-  constructor(code) { super(code); this.name = 'SkillAccountError'; this.code = code; }
+  constructor(code) {
+    super(accountErrorMessage(code));
+    this.name = 'SkillAccountError';
+    this.code = code;
+  }
 }
 
 // Only a refusal at provider account selection can trigger the ordinary
@@ -189,6 +199,64 @@ export class SkillAccountImportError extends SkillAccountError {
     };
   }
   toJSON() { return { code: this.code, message: this.message, details: this.details }; }
+}
+
+// The same code can describe different operations. For example, a catalogue
+// mutation may lose a binding between list and apply. That is not a failed
+// provider selection and does not authorize an account-list continuation.
+const catalogueRefusals = [
+  'ACCOUNT_ARGUMENTS_INVALID', 'ACCOUNT_CATALOGUE_BUSY', 'ACCOUNT_CATALOGUE_CONFLICT',
+  'ACCOUNT_CATALOGUE_INVALID', 'ACCOUNT_CATALOGUE_READBACK_FAILED', 'ACCOUNT_CATALOGUE_TOO_LARGE',
+  'ACCOUNT_ID_CONFLICT', 'ACCOUNT_IMPORT_INVALID', 'ACCOUNT_LIMIT', 'ACCOUNT_NOT_BOUND',
+  'ACCOUNT_NOT_FOUND', 'ACCOUNT_OPERATION_INVALID', 'ACCOUNT_REMOVAL_CONFIRMATION_REQUIRED',
+  'ACCOUNT_REMOVAL_UNSUPPORTED', 'ACCOUNT_REMOVAL_UNVERIFIED', 'ACCOUNT_SCOPE_INVALID',
+  'ACCOUNT_SCOPE_UNAVAILABLE', 'ACCOUNT_SESSION_ACTIVE', 'ACCOUNT_TEXT_INVALID', 'ACCOUNT_USED_BY_OTHER_COMPANIES',
+];
+const commandRefusals = [
+  'ACCOUNT_ARGUMENTS_INVALID', 'ACCOUNT_OPERATION_INVALID', 'ACCOUNT_REMOVAL_CONFIRMATION_REQUIRED',
+  'ACCOUNT_REVISION_REQUIRED', 'ACCOUNT_SCOPE_ALL', 'ACCOUNT_SCOPE_UNAVAILABLE', 'ACCOUNT_TEXT_INVALID',
+];
+
+/** Read only the bridge's reserved, complete final account refusal. Do not
+ * search provider output, parse arbitrary stderr or copy any command/help
+ * data. Reuse the host serializers to reject extra/duplicate keys, truncation,
+ * noncanonical import fields and operation lookalikes. A warning before the
+ * final line does not change the observation or expand the recovery ABI. */
+export function bridgeAccountEvidence(error) {
+  if (![ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT].includes(error?.code)
+    || error.killed || error.signal) return null;
+  const { stderr } = error;
+  if (typeof stderr !== 'string' || !stderr.endsWith('\n')) return null;
+  const line = stderr.slice(stderr.lastIndexOf('\n', stderr.length - 2) + 1, -1);
+  if (!line.startsWith('Ошибка: ') || Buffer.byteLength(line) > 8192) return null;
+  const message = line.slice('Ошибка: '.length);
+  const evidence = (stage, reason) => ({ kind: 'account', stage, reason });
+  if (error.code === ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT) {
+    return [...ACCOUNT_SELECTION_FAILURES, 'ACCOUNT_GUEST_UNAVAILABLE'].includes(message)
+      ? evidence('account_selection', message) : null;
+  }
+  if (message === 'ACCOUNT_SELECTOR_INVALID') return evidence('account_command', message);
+  if (!message.startsWith('{')) {
+    const reason = catalogueRefusals.find(code => accountErrorMessage(code) === message);
+    return reason ? evidence('account_catalogue', reason) : null;
+  }
+  try {
+    const { code, details } = JSON.parse(message);
+    if (details?.operation === 'account_command' && commandRefusals.includes(code)) {
+      const operation = Object.keys(ACCOUNT_COMMANDS).find(key => ACCOUNT_COMMANDS[key] === details.usage?.[0]);
+      const canonical = new SkillAccountCommandError(code, details.usage?.length === 1 ? operation : undefined);
+      return JSON.stringify(canonical) === message ? evidence('account_command', code) : null;
+    }
+    if (details?.operation !== 'account_import') return null;
+    const canonical = new SkillAccountImportError(details.reason, details);
+    if (JSON.stringify(canonical) !== message) return null;
+    const { reason, signal, causeCode } = canonical.details;
+    // A native numeric exit is not proof of logout, a signal or a crash.
+    // Unknown process causes remain explicit gaps in the backend report.
+    const suffix = reason === 'process_signal' ? signal
+      : reason === 'process_start' && causeCode !== 'UNKNOWN' ? causeCode : null;
+    return evidence('account_import', 'ACCOUNT_IMPORT_' + reason.toUpperCase() + (suffix ? '_' + suffix : ''));
+  } catch { return null; }
 }
 
 export function accountText(value, maximum, { empty = false } = {}) {

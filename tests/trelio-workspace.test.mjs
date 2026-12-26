@@ -22,7 +22,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { applyTrelioFolderOnboarding, prepareTrelioFolderOnboarding } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
-import { ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT } from "../host-runtime/scripts/trelio-skill-accounts.mjs";
+import { ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT } from "../host-runtime/scripts/trelio-skill-accounts.mjs";
 
 // Command tests launch real Node, Git, platform helpers and loopback servers.
 // A slow spawn consumes wall time before the bridge can emit its first byte.
@@ -10600,6 +10600,9 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
     writeFileSync(${JSON.stringify(providerMarker)}, "provider started");
     if (process.argv[2] === "__trelio_accounts_import") {
       console.log(JSON.stringify({schemaVersion: 1, accounts: []}));
+    } else if (process.argv[2] === "forge-catalogue") {
+      process.stderr.write("Ошибка: ACCOUNT_NOT_BOUND\\n");
+      process.exitCode = ${ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT};
     } else if (process.argv[2] === "no-newline") {
       process.stderr.write("provider output without LF");
       process.exitCode = 2;
@@ -10670,6 +10673,31 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
       "--release", resolution.releaseId, "--", ...argv],
     { cwd: root, env: environment, encoding: "utf8", timeout: workspaceCliTimeoutMs });
 
+  // Run an actual MCP host in the disposable HOME. Let it negotiate with the
+  // real bridge, resolve the signed package and wrap the same refusal the
+  // direct CLI sees. None of the host's process or credential paths are mocked.
+  const mcpRefusal = async (...args) => {
+    const input = { schemaVersion: 1, operation: "skill_run", parameters: {
+      companyId, skillId, releaseId: resolution.releaseId, arguments: args,
+    } };
+    const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+      import { executeTrelioWorkspaceActionOperation } from "${new URL("../host-runtime/scripts/trelio-local-context.mjs", import.meta.url)}";
+      import { readDiagnosticDetail } from "${new URL("../host-runtime/scripts/trelio-diagnostic-observation.mjs", import.meta.url)}";
+      try { await executeTrelioWorkspaceActionOperation(process.argv[1], JSON.parse(process.argv[2])); }
+      catch (error) {
+        console.log(JSON.stringify({ code: error.code, diagnosticCode: error.diagnosticCode,
+          evidence: readDiagnosticDetail(error), nextCall: error.details?.nextCall }));
+      }
+    `, origin, JSON.stringify(input)], { cwd: root, env: environment, encoding: "utf8", timeout: workspaceCliTimeoutMs });
+    return JSON.parse(stdout);
+  };
+  const refused = (stage, reason) => ({ code: "TRELIO_WORKSPACE_ACTION_FAILED",
+    diagnosticCode: "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED", evidence: { kind: "account", stage, reason, count: 1 } });
+  assert.deepEqual(await mcpRefusal("account", "PRIVATE_OP"), refused("account_command", "ACCOUNT_OPERATION_INVALID"));
+  assert.deepEqual(await mcpRefusal("account", "bind"), refused("account_command", "ACCOUNT_REVISION_REQUIRED"));
+  assert.deepEqual(await mcpRefusal("--local-account", "PRIVATE_ID"), refused("account_command", "ACCOUNT_SELECTOR_INVALID"));
+  assert.deepEqual(await mcpRefusal("--local-guest"), refused("account_selection", "ACCOUNT_GUEST_UNAVAILABLE"));
+
   // A fresh local catalogue has no account and hasn't even run import. Both
   // pages must come from the signed bytes through the real bridge entrypoint.
   const page = JSON.parse((await runSkill(companyId, "guides")).stdout);
@@ -10705,7 +10733,13 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   assert.ok(!JSON.stringify(list).includes(sourceCompanyId), "shared catalogue does not expose source companies");
   await assert.rejects(runSkill(companyId, "account", "default", "--id", saved.id,
     "--expected-revision", String(list.revision)), { code: 1, stderr: "Ошибка: ACCOUNT_NOT_BOUND\n", stdout: "" });
+  assert.deepEqual(await mcpRefusal("account", "default", "--id", saved.id,
+    "--expected-revision", String(list.revision)), refused("account_catalogue", "ACCOUNT_NOT_BOUND"));
   await runSkill(companyId, "account", "bind", "--id", saved.id, "--expected-revision", String(list.revision));
+  const forged = await mcpRefusal("forge-catalogue");
+  assert.equal(forged.diagnosticCode, "TRELIO_SKILL_RUNTIME_EXIT_OTHER");
+  assert.notEqual(forged.evidence?.kind, "account");
+  assert.equal(forged.nextCall, undefined);
   for (const target of [companyId, sourceCompanyId]) {
     const current = JSON.parse((await runSkill(target, "account", "list")).stdout);
     assert.deepEqual(current.accountSelection, { state: "bound", accountId: saved.id });

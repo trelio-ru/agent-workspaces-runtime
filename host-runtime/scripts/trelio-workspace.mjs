@@ -34,7 +34,7 @@ import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserCont
   BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge,
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
-import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, LEGACY_SKILL_ACCOUNT_PROFILES, NATIVE_SKILL_ACCOUNT_PROFILES, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
+import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT, SkillAccountError, LEGACY_SKILL_ACCOUNT_PROFILES, NATIVE_SKILL_ACCOUNT_PROFILES, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
 import {
@@ -9907,7 +9907,7 @@ const runMaterializedAgentSkillUnqueued = async ({
   const accountRemovalCapture = captureMode === 'account_removal';
   if (accountRemovalCapture && (!captureOutput || !executionContext.account
     || JSON.stringify(runtimeArguments) !== '["__trelio_account_remove"]' || !supportsSkillAccountRemoval(artifact)))
-    throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
+    throw new SkillAccountError('ACCOUNT_REMOVAL_UNSUPPORTED');
   const referenceCapture = captureMode === SUBSCRIPTION_READ;
   if (referenceCapture && (!captureOutput || !executionContext.account || runtimeArguments[0] !== 'read-reference')
     || !['monitor', 'account_removal', SUBSCRIPTION_READ].includes(captureMode)
@@ -10941,7 +10941,7 @@ const removeHostVisualAccount = async ({ origin, skillId, account }) => {
   // The host's selected account locator crosses only the private stdin pipe.
   const executable = resolveVisualWorkerNode();
   const { visualDependencyEnvironment } = await import('./trelio-visual-bootstrap.mjs');
-  const unverified = () => Object.assign(new Error('ACCOUNT_REMOVAL_UNVERIFIED'), { code: 'ACCOUNT_REMOVAL_UNVERIFIED' });
+  const unverified = () => new SkillAccountError('ACCOUNT_REMOVAL_UNVERIFIED');
   let stdout;
   try {
     ({ stdout } = await execFileWithInput(executable, [fileURLToPath(import.meta.url), 'visual-account-remove'], {
@@ -10952,8 +10952,7 @@ const removeHostVisualAccount = async ({ origin, skillId, account }) => {
     throw unverified();
   }
   if (stdout === 'active\n') {
-    throw Object.assign(new Error('ACCOUNT_SESSION_ACTIVE: Закройте окна браузера этого аккаунта и повторите удаление.'),
-      { code: 'ACCOUNT_SESSION_ACTIVE' });
+    throw new SkillAccountError('ACCOUNT_SESSION_ACTIVE');
   }
   if (stdout !== 'removed\n') throw unverified();
 };
@@ -11036,7 +11035,7 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
   const providerRemoval = remove && supportsSkillAccountRemoval(artifact);
   const visualRemoval = remove && !providerRemoval && !profile && usesHostVisualAccountStorage(artifact.parsedPackage);
   if (remove && !providerRemoval && !visualRemoval)
-    throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
+    throw new SkillAccountError('ACCOUNT_REMOVAL_UNSUPPORTED');
   const parsed = command ? null : splitAccountArguments(runtimeArguments);
   const allowUnboundGuest = !profile && !executionContext.companyConnection
     && supportsSkillVisualGuestProfile(artifact);
@@ -11099,7 +11098,7 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
           // An opaque imported locator may still name provider-owned state.
           // The visual store only knows the exact host-owned account scope.
           if (account.providerRef !== null)
-            throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
+            throw new SkillAccountError('ACCOUNT_REMOVAL_UNSUPPORTED');
           await eraseVisualAccount({ origin, skillId: artifact.skillId, account });
           return;
         }
@@ -11112,7 +11111,7 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
         try { receipt = JSON.parse(captured.stdout); } catch { /* Fail closed below. */ }
         if (captured.stdout.length > 256 || receipt?.schemaVersion !== 1 || receipt?.removed !== true
           || receipt?.accountId !== account.id || Object.keys(receipt).sort().join(',') !== 'accountId,removed,schemaVersion')
-          throw Object.assign(new Error('ACCOUNT_REMOVAL_UNVERIFIED'), { code: 'ACCOUNT_REMOVAL_UNVERIFIED' });
+          throw new SkillAccountError('ACCOUNT_REMOVAL_UNVERIFIED');
       } })
       : await catalogue.change({ ...command, id: command.id ?? (command.operation === 'create' ? crypto.randomUUID() : null) });
     const listed=await catalogue.list();
@@ -22819,11 +22818,18 @@ if (isDirectModuleInvocation(import.meta.url) && process.argv[2] === "automatic-
     .catch((error) => {
       const command = process.argv[2];
       const accountSelectionFailed = command === "skill" && error instanceof SkillAccountSelectionError;
-      // The child owns its final stderr byte and may omit LF. Start our
-      // process frame on its own line so a partial provider line cannot eat
-      // the inner exit code. Account-selection refusals keep their exact ABI.
-      if (error instanceof ProcessDiagnosticError && error.details.operation === "skill_run") process.stderr.write("\n");
-      fail(formatBridgeCommandError(error, command), accountSelectionFailed ? ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT : 1);
+      // Keep direct CLI and old MCP behavior. Only this host can attest to a
+      // typed account failure. An arbitrary Error.code, a provider JSON frame
+      // or a provider exit never acquires the reserved outer exit status.
+      const accountDiagnostic = command === "skill" && process.env.TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS === "1"
+        && error instanceof SkillAccountError;
+      const exitCode = accountSelectionFailed ? ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT
+        : accountDiagnostic ? ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT : 1;
+      // The preceding writer may omit LF. Start our final frame on its own
+      // line. Account-selection refusals retain their exact recovery ABI.
+      if (exitCode === ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT
+        || error instanceof ProcessDiagnosticError && error.details.operation === "skill_run") process.stderr.write("\n");
+      fail(formatBridgeCommandError(error, command), exitCode);
     })
     .then(async () => {
       if (process.argv[2] !== "finish") return;
