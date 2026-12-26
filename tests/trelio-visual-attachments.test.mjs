@@ -114,7 +114,8 @@ test('file-only destinations and diagnostic stages have a closed signed contract
     assert.throws(() => visualStatus('error', 'attachment_unsupported', { attachmentDiagnostic }), { code: 'VISUAL_RESULT_INVALID' });
   }
   for (const code of ['request_not_allowed', 'response_not_allowed', 'address_mismatch',
-    'navigation_unconfirmed', 'navigation_replaced', 'request_unconfirmed']) {
+    'navigation_unconfirmed', 'navigation_replaced', 'request_unconfirmed', 'navigation_source',
+    'request_replaced', 'request_initiator', 'request_address', 'non_http_response']) {
     const attachmentDiagnostic = { stage: 'response_url', code };
     const status = visualStatus('error', 'navigation_blocked', { attachmentDiagnostic });
     assert.deepEqual(JSON.parse(visualMcpResult(status).content[0].text).attachmentDiagnostic, attachmentDiagnostic);

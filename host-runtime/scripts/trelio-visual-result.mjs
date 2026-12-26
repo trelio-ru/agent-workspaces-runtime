@@ -225,7 +225,8 @@ const attachmentRefusalsByStage = {
   redirect: ['invalid_location', 'invalid_destination', 'request_not_allowed',
     'redirect_limit_reached', 'origin_not_allowed', ...attachmentRuleRefusals],
   response_url: ['request_not_allowed', 'response_not_allowed', 'address_mismatch',
-    'navigation_unconfirmed', 'navigation_replaced', 'request_unconfirmed'],
+    'navigation_unconfirmed', 'navigation_replaced', 'request_unconfirmed', 'navigation_source',
+    'request_replaced', 'request_initiator', 'request_address', 'non_http_response'],
 };
 // A click can end without a verified file destination. Keep those stages
 // separate from URL-policy refusals. Even a digest or an otherwise valid

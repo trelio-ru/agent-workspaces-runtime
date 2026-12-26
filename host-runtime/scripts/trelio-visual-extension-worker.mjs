@@ -704,11 +704,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Fetch interception IDs can change even without a visible 3xx.
       // Never adopt a replacement request, even for an identical address.
       const navigation = download.navigation;
-      if (details.frameId !== 0 || details.method !== 'GET' || !details.requestId
-        || details.initiator !== 'chrome-extension://' + chrome.runtime.id
-        || navigation.requestId && navigation.requestId !== details.requestId) {
-        navigation.interrupted = true;
-      } else {
+      if (details.frameId !== 0 || details.method !== 'GET' || !details.requestId)
+        navigation.failure ??= 'request_unconfirmed';
+      else if (navigation.requestId && navigation.requestId !== details.requestId)
+        navigation.failure ??= 'request_replaced';
+      else if (details.initiator !== 'chrome-extension://' + chrome.runtime.id)
+        navigation.failure ??= 'request_initiator';
+      else {
         navigation.requestId = details.requestId;
         navigation.httpUrl = details.url.split('#', 1)[0];
       }
@@ -731,6 +733,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       routeNativePopup(pending, details.tabId);
       return;
     }
+    // This is the URL Chromium actually resolved from the redirect bytes.
+    // Fetch exposes a decoded Location string instead. A non-UTF8 field can
+    // produce different escaping. Preserve the browser's destination only for
+    // a redirect of our exact outstanding root GET, never a page suggestion.
+    const download = pendingAttachment;
+    const navigation = download?.navigation;
+    // webRequest and Fetch are independent event streams. Join their
+    // evidence at the next response, regardless of delivery order.
+    if (navigation?.requestId && details.tabId === download.tabId && details.frameId === 0
+      && details.method === 'GET' && details.requestId === navigation.requestId)
+      navigation.redirect = { from: details.url.split('#', 1)[0], to: details.redirectUrl.split('#', 1)[0] };
     // The redirected document may never commit. Remember only that an
     // owned tab crossed its navigation policy, never the destination URL.
     if (tabBudget.contains(details.tabId) && allowed(details.url) && !allowed(details.redirectUrl))
@@ -1086,12 +1099,31 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (pending.target?.documentId) return !!frameId && frameId === pending.hitFrameId && frameId !== pending.mainFrameId;
     return frameId === pending.mainFrameId || childFrames.get(pending.tabId)?.get(frameId) === pending.mainFrameId;
   }
+  // Chromium can give a service worker's synthetic attachment directly to
+  // the download manager, without ever pausing a Fetch response. A reviewed
+  // GET has a narrower authority than the click that discovered the link:
+  // only its exact address in the original document can be claimed here.
+  function nativeAttachmentOwner(url, item) {
+    if (pendingFileLink?.inputAt && nativeAttachmentUrl(item?.url ?? url, pendingFileLink.origin)) return pendingFileLink;
+    const download = pendingAttachment;
+    if (!download?.inputAt || download.receiver === 'fetch' || download.downloadOnlyUrl || download.explicitRequired
+      || download.generation !== navigationGeneration(download.tabId)) return;
+    const { navigation, redirect } = download;
+    if (!navigation.started || navigation.failure || url !== download.expectedUrl
+      || !nativeAttachmentUrl(url, download.origin)) return;
+    // Page identifies the final URL. Chrome's download item additionally
+    // names the initial URL. Both ends of a redirect must belong to the
+    // verified chain, even if the service worker sends no further HTTP.
+    if (item && item.url !== navigation.selected) return;
+    if (redirect && (navigation.redirect?.from !== redirect.from || navigation.redirect.to !== url)) return;
+    return download;
+  }
   if (config.attachmentDownloads === true) {
     // Chrome chooses the ID. Derive a leaf within the managed profile's
     // private download directory, independent of the site's suggested name.
     chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-      const pending = pendingFileLink;
-      if (pending?.inputAt && nativeAttachmentUrl(item.url, pending.origin)) {
+      const pending = nativeAttachmentOwner(item.finalUrl || item.url, item);
+      if (pending) {
         const extension = downloadSuffix(item.filename);
         if (extension) pending.nativeExtensions.set(item.id, extension);
       }
@@ -1108,8 +1140,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (name) pending.responseExtensions.set(details.url, downloadSuffix(name));
     }, { urls: config.matches, types: ['main_frame', 'sub_frame', 'other'] }, ['responseHeaders']);
     chrome.downloads.onCreated.addListener(item => {
-      const pending = pendingFileLink;
-      if (!pending?.inputAt || pending.pdfFormPath || !nativeAttachmentUrl(item.url, pending.origin)
+      const pending = nativeAttachmentOwner(item.finalUrl || item.url, item);
+      if (!pending || pending.pdfFormPath
         || Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > (pending.transfer?.available ?? attachmentByteLimit)) {
         void chrome.downloads.cancel(item.id).catch(() => {});
       }
@@ -1180,9 +1212,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const download = pendingAttachment;
         if (download?.navigation && download.tabId === source.tabId && download.mainFrameId === params.frameId) {
           const navigation = download.navigation;
-          if (navigation.started || params.url.split('#', 1)[0] !== navigation.selected)
-            navigation.interrupted = true;
-          else navigation.started = true;
+          if (navigation.started) {
+            // Chromium can announce the same provisional loader again.
+            // An absent or different loader cannot prove continuity.
+            if (!navigation.loaderId || params.loaderId !== navigation.loaderId)
+              navigation.failure ??= 'navigation_replaced';
+          } else if (params.url.split('#', 1)[0] !== navigation.selected) navigation.failure ??= 'navigation_source';
+          else { navigation.started = true; navigation.loaderId = params.loaderId; }
         }
       }
       if (method === 'Page.frameAttached' || method === 'Page.frameNavigated' && params.frame?.parentId) {
@@ -1210,13 +1246,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // A native download (including a browser Blob) can start without a
       // Fetch Document event. This receipt belongs to the reviewed click only
       // when Chrome identifies the matching frame of this click.
-      const pending = pendingFileLink;
-      if (pending?.inputAt && !pending.pdfFormPath && !pending.claimed && source.tabId === pending.tabId
+      const pending = nativeAttachmentOwner(params.url);
+      if (pending && !pending.pdfFormPath && !pending.claimed && source.tabId === pending.tabId
         && pending.generation === navigationGeneration(source.tabId) && Date.now() < pending.until
-        && attachmentFrame(pending, params.frameId)
-        && nativeAttachmentUrl(params.url, pending.origin)) {
-        pending.claimed = true;
-        pending.resolve({ nativeUrl: params.url });
+        && (pending === pendingAttachment ? params.frameId === pending.mainFrameId : attachmentFrame(pending, params.frameId))) {
+        if (pending === pendingAttachment) {
+          if (pending.receiver !== 'waiting') return;
+          pending.receiver = 'native';
+          // Adopt the original transfer. It owns the idle deadline and
+          // cancellation from here on. There is no second GET or file path
+          // supplied by the site, and a late Fetch event cannot also win.
+          pending.resolve(receiveNativeAttachment(pending, params.url, pending.signal));
+        } else {
+          pending.claimed = true;
+          pending.resolve({ nativeUrl: params.url });
+        }
       }
       return;
     }
@@ -1376,16 +1420,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           return;
         }
         const download = pendingAttachment;
-        if (download && source.tabId === download.tabId && !source.sessionId
+        if (download?.receiver === 'waiting' && source.tabId === download.tabId && !source.sessionId
             && params.frameId === download.mainFrameId && params.resourceType === 'Document') {
+          // A final Fetch response, including a refusal, owns the request.
+          // Only a verified redirect authorizes another response.
+          download.receiver = 'fetch';
           try {
             const url = new URL(params.request?.url);
             url.hash = '';
             const downloadOnly = download.downloadOnlyUrl === url.href;
-            verifyAttachmentResponse(download, url, downloadOnly, params.request?.method);
+            verifyAttachmentResponse(download, url, downloadOnly, params);
             const decision = documentPolicy(params.responseStatusCode, params.responseHeaders);
             if (decision === 'redirect') {
               await prepareAttachmentRedirect(download, params, url);
+              download.receiver = 'waiting';
               await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
             }
             // A file link can lead to an HTML viewer. Let the browser render
@@ -1573,11 +1621,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     await guardUpdate;
     print.check();
   }
-  function verifyAttachmentResponse(download, url, downloadOnly, method) {
+  function verifyAttachmentResponse(download, url, downloadOnly, params) {
+    const method = params.request?.method;
     const refuse = code => { throw attachmentNavigationBlocked('response_url',
       config.standaloneBrowser ? { code } : undefined); };
     if (config.attachmentFilePolicy && !download.audioOnly && method !== 'GET') refuse('request_not_allowed');
-    if (!allowed(url.href) && !downloadOnly) refuse('response_not_allowed');
+    if (!allowed(url.href) && !downloadOnly) {
+      if (!['http:', 'https:'].includes(url.protocol)) refuse('non_http_response');
+      refuse('response_not_allowed');
+    }
     if (url.href === download.expectedUrl) return;
 
     // A browser-local redirect has no Location for Fetch to compare.
@@ -1587,10 +1639,19 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Neither an exact file-only exception nor an audio grant can expand.
     const navigation = download.navigation;
     if (!navigation || download.downloadOnlyUrl || method !== 'GET') refuse('address_mismatch');
-    if (!navigation.started) refuse('navigation_unconfirmed');
-    if (navigation.interrupted) refuse('navigation_replaced');
-    if (!navigation.requestId || navigation.requestId !== mainHttpRequests.get(download.tabId)
-      || navigation.httpUrl !== url.href) refuse('request_unconfirmed');
+    if (navigation.failure) refuse(navigation.failure);
+    const hop = download.redirect;
+    // A visible redirect supplies a stronger binding than timing or
+    // origin. Fetch links the response to the exact previous interception,
+    // and webRequest independently confirms the actual URL and request ID.
+    // Neither Chromium identifier is interchangeable with the other.
+    const linked = hop && navigation.redirect?.from === hop.from && navigation.redirect.to === url.href
+      && (params.redirectedRequestId ? params.redirectedRequestId === hop.fetchId
+        : hop.networkId && params.networkId === hop.networkId);
+    if (!navigation.started && !linked) refuse('navigation_unconfirmed');
+    if (!navigation.requestId || navigation.requestId !== mainHttpRequests.get(download.tabId))
+      refuse('request_unconfirmed');
+    if (navigation.httpUrl !== url.href) refuse('request_address');
     // As with the original selection, a resource-like URL is only eligible
     // for an explicit file response. Never relax an existing requirement.
     if (filePathIsResource(url)) download.explicitRequired = true;
@@ -1636,7 +1697,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       downloadOnlyUrl = await exactFileRuleUrl(target, 'redirect');
     }
     if (pendingAttachment !== download || manual || authenticating || guardFailed || Date.now() >= download.until) throw Error('operation_failed');
+    // Only a normal permitted navigation can follow the browser's own
+    // encoding of Location. File-only DNR grants remain URL-exact.
+    download.redirect = download.navigation && !download.downloadOnlyUrl && !downloadOnlyUrl
+      ? { from: sourceUrl.href, fetchId: params.requestId, networkId: params.networkId } : undefined;
     download.expectedUrl = target.href;
+    if (download.inputAt) {
+      // If the path cannot be decoded, only the normal response guard
+      // may make a decision based on the actual attachment headers.
+      try { if (downloadOnlyUrl || filePathIsResource(target)) download.inputAt = undefined; }
+      catch { download.inputAt = undefined; }
+    }
     if (download.downloadOnlyUrl !== downloadOnlyUrl) {
       download.downloadOnlyUrl = downloadOnlyUrl;
       // Publish (or revoke) the exact rule before Chromium can follow the
@@ -1820,7 +1891,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const startedAfter = new Date(pending.inputAt - 1).toISOString();
     const current = () => {
       signal?.throwIfAborted();
-      if (pendingFileLink !== pending || manual || authenticating || guardFailed || !attached.has(pending.tabId)
+      if (nativeAttachmentOwner(url) !== pending || manual || authenticating || guardFailed || !attached.has(pending.tabId)
         || navigationGeneration(pending.tabId) !== pending.generation) throw Error('stale_frame');
       if (Date.now() >= until) throw Error('operation_failed');
     };
@@ -1838,7 +1909,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const [item] = matches;
         if (item) {
           itemId = item.id;
-          if (!nativeAttachmentUrl(item.url, pending.origin) || item.finalUrl && !nativeAttachmentUrl(item.finalUrl, pending.origin))
+          if (pending === pendingAttachment
+            ? nativeAttachmentOwner(item.finalUrl || item.url, item) !== pending
+            : !nativeAttachmentUrl(item.url, pending.origin) || item.finalUrl && !nativeAttachmentUrl(item.finalUrl, pending.origin))
             throw Error('attachment_unsupported');
           const maximum = pending.transfer?.available ?? attachmentByteLimit;
           if (Math.max(item.totalBytes, item.bytesReceived, item.fileSize) > maximum)
@@ -1922,6 +1995,14 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Begin collecting native navigation evidence only at dispatch. It
       // belongs to this transfer and expires with pendingAttachment.
       if (ownOrigin && filePolicy) pendingAttachment.navigation = { selected: url.href };
+      // A browser-managed file may substitute for an absent response only
+      // in the same native scope as a direct download button. Size probes,
+      // audio, CDN exceptions and resources requiring explicit headers
+      // still need the response guard. Retain no state across operations.
+      if (pendingAttachment.navigation && !explicitRequired && !pendingAttachment.transfer?.preview)
+        Object.assign(pendingAttachment, { origin: f.origin, generation: f.generation, inputAt: Date.now(),
+          nativeExtensions: new Map(), responseExtensions: new Map() });
+      pendingAttachment.receiver = 'waiting';
       await chrome.tabs.update(f.tabId, { url: url.href });
       const result = await promise;
       return result.viewer === true ? captureDefault() : result;
@@ -3902,7 +3983,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
       let href;
       try { href = new URL(candidate, tab.url).href; } catch { throw attachmentNavigationBlocked('initial_url'); }
-      return downloadOriginal({ ...f, generation }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal, link?.suggestedName);
+      return downloadOriginal({ ...f, generation, origin }, href, false, Math.min(Date.now() + 30_000, config.deadlineAt), signal, link?.suggestedName);
     }
     if (op === 'click') {
       // Arm a fixed, isolated content adapter before this exact trusted click.

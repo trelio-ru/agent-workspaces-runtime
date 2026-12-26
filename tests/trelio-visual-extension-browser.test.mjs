@@ -3056,6 +3056,8 @@ test('a service worker redirect delivers the original download once and preserve
           <span id="state">Registering</span>
           <a href="/original" style="position:absolute;left:10px;top:55px;width:150px;height:48px">Download</a>
           <button id="export" style="position:absolute;left:10px;top:140px;width:150px;height:48px">Export</button>
+          <a href="/managed" style="position:absolute;left:10px;top:220px;width:150px;height:48px">Managed</a>
+          <a href="http://localhost:${server.address().port}/indirect" style="position:absolute;left:10px;top:300px;width:150px;height:48px">Indirect</a>
           <iframe hidden src="/relay"></iframe>
           <script>
             // The first hop of this export is a normal HTTP redirect on
@@ -3078,9 +3080,10 @@ test('a service worker redirect delivers the original download once and preserve
           if (event.source === parent && event.data === 'export')
             window.open('http://localhost:${server.address().port}/step', '_blank');
         }</script>`);
-      } else if (request.url === '/step') {
+      } else if (request.url === '/step' || request.url === '/indirect') {
         requests.push([request.method, request.url]);
-        response.writeHead(302, { Location: 'http://127.0.0.1:' + server.address().port + '/original' }).end();
+        const destination = request.url === '/step' ? '/original' : '/managed';
+        response.writeHead(302, { Location: 'http://127.0.0.1:' + server.address().port + destination }).end();
       } else if (request.url === '/fixture.js') {
         // Chromium can pause the final response without a preceding HTTP
         // redirect event. Only the service worker sees the original URL.
@@ -3090,6 +3093,10 @@ test('a service worker redirect delivers the original download once and preserve
           self.addEventListener('fetch', event => {
             if (new URL(event.request.url).pathname === '/original')
               event.respondWith(Response.redirect(new URL('/fileSW', event.request.url), 302));
+            // In contrast to a redirect, returning the response directly
+            // sends this attachment to Chrome's native download manager.
+            if (new URL(event.request.url).pathname === '/managed')
+              event.respondWith(fetch(new URL('/fileSW', event.request.url)));
           });`);
       } else if (request.url === '/favicon.ico') {
         response.writeHead(204).end();
@@ -3133,6 +3140,16 @@ test('a service worker redirect delivers the original download once and preserve
       assert.equal(delegated.kind, 'trelio.browser-file/v1', JSON.stringify(delegated.attachmentDiagnostic ?? delegated.reason));
       assert.deepEqual(await fs.readFile(delegated.filePath), original);
       assert.deepEqual(requests, [['GET', '/step'], ['GET', '/fileSW']]);
+      for (const y of [240, 320]) {
+        requests.length = 0;
+        frame = await browser.call('read-text');
+        assert.match(frame.text, /Original conversation\s+Worker controls page/u);
+        const managed = await browser.call('download-attachment', { frameId: frame.frameId, x: 75, y });
+        assert.equal(managed.kind, 'trelio.browser-file/v1', JSON.stringify(managed.attachmentDiagnostic ?? managed.reason));
+        assert.equal(managed.mimeType, 'image/png');
+        assert.deepEqual(await fs.readFile(managed.filePath), original);
+        assert.deepEqual(requests, y === 240 ? [['GET', '/fileSW']] : [['GET', '/indirect'], ['GET', '/fileSW']]);
+      }
       assert.match((await browser.call('read-text')).text, /Original conversation\s+Worker controls page/u);
     } finally {
       await browser?.close().catch(() => browser.abort());

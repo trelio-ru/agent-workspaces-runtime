@@ -515,6 +515,84 @@ test('two chats on one visual account address different workers and close only t
   await settle();
 });
 
+test('standalone MCP preserves the attachment refusal code without a signed skill capability', async t => {
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-standalone-diagnostic-')));
+  const token = 'a'.repeat(64), owner = { kind: 'codex', id: randomUUID() };
+  const attachmentDiagnostic = { stage: 'response_url', code: 'request_unconfirmed' };
+  const calls = [];
+  const server = createVisualControlServer({ token, async dispatch(operation) {
+    calls.push(operation);
+    return visualStatus('error', 'navigation_blocked', { attachmentDiagnostic });
+  } });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  t.after(async () => {
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  await listener.listen();
+  const port = server.address().port, origin = `http://127.0.0.1:${port}`;
+  const scope = visualStandaloneStorageScope({ origin, ...owner });
+  const active = path.join(directory, 'visual-browser', scope, 'active');
+  await fs.mkdir(active, { recursive: true, mode: 0o700 });
+  const bindingHash = createHash('sha256').update(JSON.stringify(['standalone-browser/v1', scope])).digest('hex');
+  await writePrivateJsonFile(path.join(active, 'owner.json'), {
+    schemaVersion: 1, scope, bindingHash, token, deadlineAt: Date.now() + 60_000, pid: process.pid, port,
+    standaloneBrowser: true, standaloneMode: 'normal', externalNavigation: true, profileAuthentication: true,
+    presentation: 'hidden', observationMode: 'text', semanticControls: true,
+    attachmentDownloads: true, attachmentFilePolicy: { origins: [] }, audioDownloads: true, fileUploads: true,
+  });
+
+  // Keep both the worker transport and the client-facing JSON projection in
+  // the test. Standalone MCP ships with the validator and has no skill
+  // process to negotiate TRELIO_SKILL_VISUAL_ATTACHMENT_DIAGNOSTICS.
+  const response = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+    name: 'use_trelio_browser', _meta: { threadId: owner.id },
+    arguments: { profileId: 'chat', operation: 'download-attachment', args: { frameId: randomUUID(), x: 20, y: 20 } },
+  } }, { origin, codexMcpRuntime: true, clientInfo: { name: 'codex-mcp-client' },
+    browserProfileDirectory: directory, browserConnectionId: randomUUID(), signal: t.signal,
+    runBrowser: options => runVisualSession({ ...options, env: {}, fixture: { directory } }),
+  });
+  assert.deepEqual(calls, ['download-attachment']);
+  assert.equal(response.result.isError, true);
+  const received = JSON.parse(response.result.content[0].text);
+  assert.equal(received.reason, 'navigation_blocked');
+  assert.deepEqual(received.attachmentDiagnostic, attachmentDiagnostic);
+});
+
+test('standalone MCP transfer_status returns the attachment refusal code without repeating the download', async t => {
+  const threadId = randomUUID(), worker = Promise.withResolvers();
+  const attachmentDiagnostic = { stage: 'response_url', code: 'request_unconfirmed' };
+  const calls = [], diagnostics = [];
+  const context = { origin: 'https://example.test', codexMcpRuntime: true, clientInfo: { name: 'codex-mcp-client' },
+    browserConnectionId: randomUUID(), textCompatibility: true, signal: t.signal,
+    runBrowser: ({ operation }) => {
+      calls.push(operation);
+      return worker.promise;
+    },
+    callTool: () => assert.fail('transfer_status must read the original local transfer'),
+    recordDiagnostic: (_name, _args, code) => diagnostics.push(code),
+  };
+  const call = (id, name, args) => handleLocalMcpMessage({ jsonrpc: '2.0', id, method: 'tools/call',
+    params: { name, _meta: { threadId }, arguments: args } }, context);
+
+  // Hold the worker until MCP hands the chat a continuation. The second
+  // response is delivered under the workspace tool's name, so checking only
+  // an immediate browser reply misses this projection of the saved result.
+  const first = await call(1, 'use_trelio_browser', { profileId: 'chat', operation: 'download-attachment',
+    args: { frameId: randomUUID(), x: 20, y: 20 } });
+  worker.resolve(visualStatus('error', 'navigation_blocked', { attachmentDiagnostic }));
+  const running = JSON.parse(first.result.content[0].text);
+  assert.equal(running.state, 'running');
+  assert.equal(running.nextCall.arguments.operation, 'transfer_status');
+  const response = await call(2, running.nextCall.tool, running.nextCall.arguments);
+  assert.equal(response.result.isError, true);
+  const received = JSON.parse(response.result.content[0].text);
+  assert.equal(received.reason, 'navigation_blocked');
+  assert.deepEqual(received.attachmentDiagnostic, attachmentDiagnostic);
+  assert.deepEqual(calls, ['download-attachment']);
+  assert.deepEqual(diagnostics, ['ROUTED', 'REMOTE_MCP_PROVIDER_ERROR']);
+});
+
 test('the visual session transports a transient CSV only for the original inline download', async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-inline-session-')));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

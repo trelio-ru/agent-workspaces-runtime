@@ -964,9 +964,11 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
           if (operation !== 'disconnect') {
             signal?.throwIfAborted();
             const result = await request(owner, operation, args, signal);
-            if (result.attachmentDiagnostic && env.TRELIO_SKILL_VISUAL_ATTACHMENT_DIAGNOSTICS !== '1') {
-              // A stale MCP parser knows only stage. Strip newer details
-              // after validating the worker response, without retrying it.
+            if (result.attachmentDiagnostic && !standaloneScope && env.TRELIO_SKILL_VISUAL_ATTACHMENT_DIAGNOSTICS !== '1') {
+              // Only a separately launched skill has a caller of unknown
+              // version. Standalone MCP owns this reader and its validator
+              // in the same package, including replies from transfer_status.
+              // The legacy skill contract still receives just the stage.
               result.attachmentDiagnostic = { stage: result.attachmentDiagnostic.stage };
             }
             return result;

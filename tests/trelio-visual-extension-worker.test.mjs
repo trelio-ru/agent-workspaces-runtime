@@ -2226,6 +2226,8 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   let onMessage, fileNonce, delegateNonce, verifiedPress = 0;
   let onTarget, onCommit, onRedirect, onMainRequest, onTab, popupCase, parentContinued = 0;
   const removedPopups = [];
+  const canceledItems = [];
+  let onDownload, nativeItem, nativeSearches = 0;
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
   let clockShift = 0, slowRead = null, slowChunk = 0, waitForRead, releaseRead, streamClosed;
@@ -2238,6 +2240,11 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   const sheetPdf = workbook + '/pdf?nonce=PRIVATE_PRINT_NONCE';
   const printCdn = 'https://synthetic-sheets.googleusercontent.com/pdf/synthetic/synthetic_book_123/file?q=PRIVATE_PDF_TOKEN';
   const foreignCdn = cdn.replace('download.test', 'download.test.other');
+  // The intercepted Location string and Chromium's actual destination
+  // may differ for non-UTF8 response bytes. Simulate both event orders
+  // without a Page event, so only a fully linked pair of requests works.
+  const encoded = { tabId: 1, frameId: 0, requestId: 'web-id', initiator: 'chrome-extension://fixture',
+    method: 'GET', url: 'https://example.test/original', redirectUrl: 'https://example.test/file?name=%C3%BF' };
   const redirectLocations = {
     'cdn-foreign': foreignCdn,
     'cdn-file-scope': direct,
@@ -2267,7 +2274,9 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
             { frameId: 0, documentId: 'host', url },
           ];
         } },
-      downloads: { onCreated: events, onDeterminingFilename: events },
+      downloads: { onCreated: { addListener(fn) { onDownload = fn; } }, onDeterminingFilename: events,
+        async search() { nativeSearches++; return [nativeItem]; },
+        async cancel(id) { canceledItems.push(id); } },
       scripting: { async executeScript({ target, world, func, args }) {
         assert.equal(target.tabId, 1);
         if (mode === 'viewer') {
@@ -2474,6 +2483,23 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
             }
             return { data: 'AQID', base64Encoded: true, eof: true };
           }
+          if (method === 'Fetch.continueRequest' && args.requestId === 'encoded-redirect') {
+            if (mode !== 'encoded-early') onRedirect({ ...encoded,
+              ...(mode === 'encoded-redirect-id' ? { requestId: 'other' } : {}),
+              ...(mode === 'encoded-redirect-source' ? { url: encoded.url + '-other' } : {}),
+              ...(mode === 'encoded-redirect-target' ? { redirectUrl: encoded.redirectUrl + '-other' } : {}),
+            });
+            onMainRequest({ ...encoded, url: encoded.redirectUrl,
+              ...(mode === 'encoded-replaced' ? { requestId: 'other' } : {}) });
+            queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+              requestId: 'encoded-next', frameId: 'main', resourceType: 'Document',
+              ...(!mode.startsWith('encoded-network') ? {
+                redirectedRequestId: mode === 'encoded-fetch-id' ? 'other' : args.requestId } : {}),
+              networkId: mode === 'encoded-network-other' ? 'other' : 'same-load',
+              request: { url: encoded.redirectUrl, method: 'GET' }, responseStatusCode: 200,
+              responseHeaders: [{ name: 'Content-Type', value: 'application/octet-stream' }],
+            }));
+          }
           if (method === 'Fetch.continueRequest' && args.requestId === 'network-redirect') {
             const exemptions = rules.filter(rule => rule.condition.tabIds);
             assert.equal(exemptions.length, 1);
@@ -2533,6 +2559,39 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
           }
           if (currentUrl === 'https://example.test/original') {
             routed.push(currentUrl);
+            if (mode === 'managed') {
+              nativeEvent({ tabId: 1 }, 'Page.frameStartedNavigating', { frameId: 'main', url: currentUrl });
+              nativeItem = { id: 4, url: currentUrl, finalUrl: currentUrl, startTime: new Date(WorkerDate.now()).toISOString(),
+                state: 'complete', exists: true, fileSize: 3, bytesReceived: 3, totalBytes: 3, mime: 'image/png' };
+              // Only the original root can associate the download item.
+              // Neither an unrelated final address nor a different source
+              // sharing this URL may enter the native receiver.
+              onDownload({ ...nativeItem, id: 1, url: currentUrl + '-other' });
+              onDownload({ ...nativeItem, id: 2, finalUrl: currentUrl + '-other' });
+              const begin = (tabId, frameId, url) => nativeEvent({ tabId }, 'Page.downloadWillBegin', { frameId, url });
+              begin(2, 'main', currentUrl);
+              begin(1, 'child', currentUrl);
+              begin(1, 'main', currentUrl + '-other');
+              assert.equal(nativeSearches, 0);
+              begin(1, 'main', currentUrl);
+              onDownload(nativeItem);
+              begin(1, 'main', currentUrl);
+              return { id: 1, url: currentUrl, status: 'complete' };
+            }
+            if (mode.startsWith('encoded')) {
+              onMainRequest(encoded);
+              if (mode === 'encoded-early') onRedirect(encoded);
+              if (mode.startsWith('encoded-loader')) {
+                for (const loaderId of ['first', mode === 'encoded-loader-changed' ? 'new' : 'first'])
+                  nativeEvent({ tabId: 1 }, 'Page.frameStartedNavigating', { frameId: 'main', url: currentUrl, loaderId });
+              }
+              queueMicrotask(() => nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', {
+                requestId: 'encoded-redirect', networkId: 'same-load', frameId: 'main', resourceType: 'Document',
+                request: { url: currentUrl, method: 'GET' }, responseStatusCode: 302,
+                responseHeaders: [{ name: 'Location', value: '/file?name=%FF' }],
+              }));
+              return { id: 1, url: currentUrl, status: 'complete' };
+            }
             if (mode.startsWith('local-redirect')) {
               // The service worker changes the URL before HTTP. WebRequest
               // has one ID for the navigation. Fetch sees only its final job.
@@ -2837,12 +2896,23 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
     assert.equal(rules.some(rule => rule.action.type === 'redirect'), false);
   }
   assert.equal(parentContinued, 1);
-  for (const suffix of ['', '-chain', '-child', '-source', '-origin', '-id', '-replaced', '-method', '-page', '-no-http', '-target']) {
-    mode = 'local-redirect' + suffix;
+  mode = 'managed';
+  const managedFrame = await dispatch('read-text');
+  const managed = await dispatch('download-attachment', { frameId: managedFrame.frameId, x: 10, y: 20 });
+  assert.equal(managed.file?.nativeDownloadId, 4, managed.reason);
+  assert.equal(nativeSearches, 1);
+  onDownload({ ...nativeItem, id: 5 });
+  assert.deepEqual(canceledItems, [1, 2, 5]);
+  for (mode of ['local-redirect', 'local-redirect-chain', 'local-redirect-child', 'local-redirect-source',
+    'local-redirect-origin', 'local-redirect-id', 'local-redirect-replaced', 'local-redirect-method',
+    'local-redirect-page', 'local-redirect-no-http', 'local-redirect-target',
+    'encoded', 'encoded-early', 'encoded-network', 'encoded-loader', 'encoded-loader-changed',
+    'encoded-fetch-id', 'encoded-network-other', 'encoded-redirect-id', 'encoded-redirect-source',
+    'encoded-redirect-target', 'encoded-replaced']) {
     const before = reads;
     const fresh = await dispatch('read-text');
     const result = await dispatch('download-attachment', { frameId: fresh.frameId, x: 10, y: 20 });
-    if (suffix === '' || suffix === '-chain') {
+    if (['local-redirect', 'local-redirect-chain', 'encoded', 'encoded-early', 'encoded-network', 'encoded-loader'].includes(mode)) {
       assert.equal(result.file?.dataBase64, 'AQID', mode);
       assert.equal(reads, before + 1);
     } else {
