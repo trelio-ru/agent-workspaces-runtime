@@ -1188,6 +1188,34 @@ test("all reviewed adapters and portable v1 failures preserve exact causes witho
   }
 });
 
+test("private skills can report a known access state or transport failure without claiming a business outcome", () => {
+  // The provider may keep a detailed error for its owner. The wire must carry
+  // only the shared reason, even when both the skill and its error are private.
+  for (const [code, context] of [
+    ["SKILL_ACCESS_STATUS_UNKNOWN", { category: "access", stage: "preflight", outcome: "not_dispatched" }],
+    ["SKILL_TLS_CERTIFICATE_ERROR", { stage: "connection", outcome: "unknown" }],
+    ["SKILL_RESULT_INCOMPLETE", { stage: "verification", outcome: "unknown" }],
+    ["SKILL_CONNECTION_CLOSED", { operationKind: "write", outcome: "unknown" }],
+  ]) {
+    const diagnostic = { ...skillDiagnostic(code), ...context };
+    const frame = { ok: false, code, diagnostic, error: { code: "PRIVATE_CANARY" } };
+    for (const pipe of ["stdout", "stderr"]) {
+      const read = payload => observedRefusal("private-skill", payload, { pipe, exitCode: 2 });
+      assert.deepEqual(read(frame), { kind: "skill", stage: "skill_run", reason: code });
+      // A missing diagnosis must remain visible. Neither an explicit code
+      // nor a nested local error can make an incomplete check conclusive.
+      for (const partial of [
+        { category: "unknown" }, { stage: "unknown" },
+        { checks: [{ check: "REQUEST", result: "not_checked" }] },
+        { recovery: { ...diagnostic.recovery, diagnosticComplete: false } },
+      ]) {
+        assert.equal(read({ ...frame, diagnostic: { ...diagnostic, ...partial } }).reason, "REFUSAL_CODE_UNREVIEWED");
+      }
+      assert.equal(read({ ok: false, error: frame.error }).reason, "REFUSAL_CODE_MISSING");
+    }
+  }
+});
+
 test("protected Telegram bridge preserves reviewed refinements from old stderr without guessing", () => {
   for (const [code, category, stage, expected] of [
     ["TELEGRAM_REQUEST_FAILED", "local_session_busy", "session_lock", "TELEGRAM_LOCAL_SESSION_BUSY"],

@@ -1773,6 +1773,8 @@ publication tooling также остаются вне этого публичн
   counters. Old servers strip details only; preserve UUIDs, bounds and retries.
   The canonical vocabulary is backend-owned; see the same diagnostics contract.
   Match skill refusals to exact adapter codes or validated portable diagnostics.
+  Keep private provider codes local. Unknown business outcome can coexist
+  with a verified cause. Unknown diagnostic stage or category cannot certify it.
   Negotiate the reason catalog and operations independently. Roll over paired
   counters together at the detail limit. [Contract](docs/agent-workspace-runtime.md#closed-runtime-diagnostic-details).
   Preserve account_selection only for the reserved pre-dispatch skill_run
