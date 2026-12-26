@@ -144,6 +144,7 @@ import {
 import {
   TRELIO_FOLDER_ONBOARDING_OPERATION,
   applyTrelioFolderOnboarding,
+  isMultiToolBoundSkillAction,
   isTrelioFolderOnboardingClient,
 } from "./trelio-folder-onboarding.mjs";
 
@@ -11941,11 +11942,19 @@ export const workspaceProcessEvidence = (details, error, invocation) => {
   return refusalEvidence(error, invocation);
 };
 
-const workspaceActionProcessDiagnostic = (error, operation) => parseProcessDiagnostic(error?.stderr, {
+const workspaceActionProcessDiagnostic = (error, operation, parameters) => {
+  // Use the same reserved executable + verb check as the owner handoff.
+  // An arbitrary secret_exec program could print a bridge-shaped error.
+  // Neither its pipes nor a caller-supplied operation alone prove a skill ran.
+  const grantedSkill = operation !== "skill_run"
+    && isMultiToolBoundSkillAction({ schemaVersion: 1, operation, parameters });
   // The bridge's final error handler exits with 1. A killed process, a
   // cancelled call or a maxBuffer error cannot certify a complete long pipe.
-  completedSkillRun: ["skill_run", "secret_skill_run"].includes(operation) && error?.code === 1 && !error.killed && !error.signal,
-});
+  return parseProcessDiagnostic(error?.stderr, {
+    completedSkillRun: (operation === "skill_run" || grantedSkill) && error?.code === 1 && !error.killed && !error.signal,
+    grantedSkillReasons: grantedSkill ? diagnosticContract.detailEvidence.skillReasons : undefined,
+  });
+};
 
 export const workspaceActionFailureCode = (
   error, operation, processDiagnostic = workspaceActionProcessDiagnostic(error, operation), skillId,
@@ -12757,7 +12766,7 @@ export const executeTrelioWorkspaceActionOperation = async (
         openRecovery.details,
       );
     }
-    let processDiagnostic = workspaceActionProcessDiagnostic(error, invocation.operation);
+    let processDiagnostic = workspaceActionProcessDiagnostic(error, invocation.operation, invocation.parameters);
     const exactReadDiagnostic = processDiagnostic?.diagnostic
       && invocation.operation === "skill_run" && error?.code === 1 && !error.killed && !error.signal
       && exactTelegramInvocation(invocation);

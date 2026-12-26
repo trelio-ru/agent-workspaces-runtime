@@ -184,6 +184,20 @@ const parseSkillRefusal = (stderr, validateDiagnostic) => {
   return raw;
 };
 
+// Only the signed skill executor can inspect a Secret checkout refusal. Never
+// forward the diagnostic itself: even its local check names and nested error
+// may identify the company's provider. The parser in the receiving MCP process
+// independently checks the reserved invocation and its own closed vocabulary.
+export const grantedSkillExitError = (exitCode, pipe, validateDiagnostic) => {
+  const failure = skillRuntimeExitError(exitCode);
+  const frame = parseSkillRefusal(pipe, validateDiagnostic);
+  if (frame?.code.startsWith("SKILL_") && frame.success !== true && frame.state !== "success"
+      && frame.details?.diagnostic === undefined) {
+    failure.details.grantedSkillReason = frame.code;
+  }
+  return failure;
+};
+
 // An older adapter may use a different failure wire format. Enable those
 // shapes only for the selected adapter and only on completed failures. In
 // particular, "error" is prose in many other providers. Neither the browser
@@ -267,7 +281,7 @@ const telegramOperationalFailure = (fallback, raw) => {
 
 const PROCESS_FRAME_MAX_BYTES = 8 * 1024;
 
-export const parseProcessDiagnostic = (stderr, { completedSkillRun = false } = {}) => {
+export const parseProcessDiagnostic = (stderr, { completedSkillRun = false, grantedSkillReasons } = {}) => {
   if (typeof stderr !== "string") return null;
   const withinLimit = stderr.length <= 64 * 1024 && Buffer.byteLength(stderr, "utf8") <= 64 * 1024;
   // Only the final complete line is eligible. For a completed skill bridge
@@ -293,7 +307,18 @@ export const parseProcessDiagnostic = (stderr, { completedSkillRun = false } = {
     // The long-pipe exception is specific to skill diagnostics. For example,
     // a Windows helper frame found here cannot diagnose a skill failure.
     if (!withinLimit && (!SKILL_CODES.includes(code) || payload.details.operation !== "skill_run")) return null;
-    return safeDetails(code, payload.details);
+    const details = safeDetails(code, payload.details);
+    // This optional field is absent on all earlier bridges. Never infer a
+    // grant from the child frame, or mix a portable reason with a Telegram
+    // claim, an OS failure, a signal or an inconsistent exit bucket.
+    const reason = payload.details.grantedSkillReason;
+    if (completedSkillRun && typeof reason === "string" && reason.startsWith("SKILL_")
+        && grantedSkillReasons?.includes(reason) && details.operation === "skill_run"
+        && details.exitCode > 0 && skillRuntimeExitError(details.exitCode).diagnosticCode === code
+        && !details.providerCode && !details.signal && !details.causeCode) {
+      details.grantedSkillReason = reason;
+    }
+    return details;
   } catch { return null; }
 };
 
@@ -301,10 +326,11 @@ export const parseProcessDiagnostic = (stderr, { completedSkillRun = false } = {
 // safeDetails. The primary exit bucket remains unchanged; a provider reason
 // explains it without exporting any provider payload or authorizing a replay.
 export const processDiagnosticEvidence = details => ({
-  kind: Object.hasOwn(telegramSkillMessages, details.providerCode) ? "skill" : "process",
+  kind: (details.grantedSkillReason || Object.hasOwn(telegramSkillMessages, details.providerCode)) ? "skill" : "process",
   stage: stages.has(details.hookStage) ? details.hookStage
     : details.operation === "skill_run" ? "skill_run" : "unknown",
   // The local process ABI spells an unclassified errno as UNKNOWN; telemetry
   // has one lowercase unknown sentinel. Preserve stage coverage in that case.
-  reason: details.providerCode ?? (details.causeCode === "UNKNOWN" ? undefined : details.causeCode) ?? details.signal ?? "unknown",
+  reason: details.grantedSkillReason ?? details.providerCode
+    ?? (details.causeCode === "UNKNOWN" ? undefined : details.causeCode) ?? details.signal ?? "unknown",
 });

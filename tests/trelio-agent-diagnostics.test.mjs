@@ -1,11 +1,13 @@
 import { nativeMcpDiagnosticCode, parseBridgeHttpDiagnostic } from "../host-runtime/scripts/trelio-bridge-http-diagnostics.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import {randomUUID} from 'node:crypto';
 import { buildAgentDiagnosticEvent, createAgentDiagnosticReporter, sendAgentDiagnosticBatch } from "../host-runtime/scripts/trelio-agent-diagnostics.mjs";
 import { handleLocalMcpMessage } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { workspaceProcessEvidence, TrelioLocalContextError, buildStableCompanyMirror, buildTrelioWorkspaceActionInvocation } from "../host-runtime/scripts/trelio-local-context.mjs";
+import { workspaceProcessEvidence, TrelioLocalContextError, buildStableCompanyMirror, buildTrelioWorkspaceActionInvocation,
+  executeTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { ProcessDiagnosticError, processDiagnosticEvidence, PROCESS_DIAGNOSTIC_CODES, parseProcessDiagnostic, skillRuntimeExitError, skillSetupExitError } from "../host-runtime/scripts/trelio-process-diagnostics.mjs";
 import { formatBridgeCommandError, runMaterializedAgentSkill, withBrowserFailureStage, withWorkspaceExecutionProfile } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { formatRuntimeHookFailure } from "../host-runtime/scripts/trelio-runtime-session.mjs";
@@ -268,7 +270,7 @@ test("dispatcher uses the fixed child category while preserving local recovery a
 // Regression for the observed amplification bug: timeout must not start four
 // parallel protected-store reads, and a late read must never initiate HTTP.
 import { createObservationTransport } from "../host-runtime/scripts/trelio-diagnostic-reporter.mjs";
-import { buildDiagnosticObservation, isDiagnosticObservation, projectDiagnosticDetail, rememberDiagnosticDetail, readDiagnosticDetail } from "../host-runtime/scripts/trelio-diagnostic-observation.mjs";
+import { addDiagnosticDetail, buildDiagnosticObservation, isDiagnosticObservation, projectDiagnosticDetail, rememberDiagnosticDetail, readDiagnosticDetail } from "../host-runtime/scripts/trelio-diagnostic-observation.mjs";
 import { writeDiagnosticJournal, readDiagnosticJournal, acknowledgeDiagnosticJournal } from "../host-runtime/scripts/trelio-diagnostic-journal.mjs";
 import { recordRuntimeHookDiagnostic } from "../host-runtime/scripts/trelio-runtime-session.mjs";
 import { TrelioApiError } from "../host-runtime/scripts/trelio-workspace.mjs";
@@ -1216,6 +1218,75 @@ test("private skills can report a known access state or transport failure withou
       assert.equal(read({ ok: false, error: frame.error }).reason, "REFUSAL_CODE_MISSING");
     }
   }
+});
+
+test("a Secret-bound signed child exports only a confirmed portable reason through the bridge", async t => {
+  // Exercise real child stdio in an isolated bridge. Private output must
+  // retain its original local destination, outside the TAP log and telemetry.
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-granted-skill-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const code = "SKILL_TLS_CERTIFICATE_ERROR";
+  const diagnostic = skillDiagnostic(code);
+  const payload = { ok: false, code, diagnostic, error: { code: "PRIVATE_CODE", message: "PRIVATE_MESSAGE" } };
+  const text = JSON.stringify(payload);
+  const run = async (stdout, stderr, { capabilities = ["secret-checkout"], grant = true, success = false } = {}) => {
+    await fs.writeFile(path.join(directory, "child.mjs"),
+      `process.stdout.write(${JSON.stringify(stdout)}); process.stderr.write(${JSON.stringify(stderr)}); process.exitCode = ${success ? 0 : 2};`);
+    const options = { artifact: { skillId: "private-skill", runtimeVersion: "1.0.0",
+      parsedPackage: { entrypoint: { path: "child.mjs", interpreter: "node" }, capabilities } },
+      runtimeDirectory: directory, runtimeArguments: ["read"],
+      executionContext: { skillId: "private-skill", companyId: randomUUID(), releaseId: randomUUID() } };
+    const bridge = `
+      import { runMaterializedAgentSkill, formatBridgeCommandError } from ${JSON.stringify(new URL("../host-runtime/scripts/trelio-workspace.mjs", import.meta.url).href)};
+      const options = ${JSON.stringify(options)};
+      if (${grant}) options.grantedEnvironment = { FIXTURE_GRANT: "PRIVATE_GRANT" };
+      try { await runMaterializedAgentSkill(options); }
+      catch (error) { process.stderr.write("\\nОшибка: " + formatBridgeCommandError(error) + "\\n"); process.exitCode = 1; }`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", bridge],
+      { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+    assert.equal(result.status, success ? 0 : 1);
+    assert.equal(result.stdout, stdout);
+    assert.equal(result.stderr.slice(0, stderr.length), stderr);
+    const frame = result.stderr.slice(stderr.length);
+    assert.doesNotMatch(frame, /PRIVATE|private-skill/);
+    return frame;
+  };
+  const grantId = randomUUID();
+  const action = { schemaVersion: 1, operation: "secret_exec", workingDirectory: directory,
+    parameters: { grantId, executable: "trelio-workspace", arguments: ["skill", "run", "--", "read"] } };
+  const observe = async (frame, invocation = action) => {
+    const runBridge = async () => {
+      // Remove the original child output entirely. The final typed bridge
+      // frame is sufficient and a second parse of the Secret pipe is forbidden.
+      throw Object.assign(new Error("fixture"), { code: 1, stdout: "PRIVATE_CANARY", stderr: frame });
+    };
+    const error = await executeTrelioWorkspaceActionOperation("https://fixture.invalid", invocation, { runBridge }).catch(error => error);
+    const observation = buildDiagnosticObservation("continue_trelio_workspace_action", invocation, error.diagnosticCode);
+    addDiagnosticDetail(observation.outcomes[0], readDiagnosticDetail(error), observation);
+    assert.ok(isDiagnosticObservation(observation));
+    assert.doesNotMatch(JSON.stringify(observation), /PRIVATE|private-skill/);
+    return observation.outcomes[0].details?.[0]?.reason;
+  };
+  const frame = await run(text, "");
+  assert.equal(await observe(frame), code);
+  assert.equal(await observe(await run("", text)), code);
+  assert.equal(await observe(frame, { ...action, operation: "secret_skill_run",
+    parameters: { grantId, skill: { skillId: "private-skill", companyId: randomUUID(), releaseId: randomUUID(),
+      arguments: ["read"] } } }), code);
+  // Even an exact imitation of the bridge frame from another executable
+  // or verb cannot turn a private output into an attributed skill failure.
+  for (const parameters of [{ executable: "other" }, { arguments: ["skill", "list"] }]) {
+    assert.equal(await observe(frame, { ...action, parameters: { ...action.parameters, ...parameters } }), "REFUSAL_PROTECTED");
+  }
+  assert.equal(await observe(frame.replace(code, "SKILL_PRIVATE_CANARY")), "REFUSAL_PROTECTED");
+  assert.equal(await observe(frame.replace('"exitCode":2', '"exitCode":1')), "REFUSAL_PROTECTED");
+  for (const invalid of [
+    [text, text], [text, "warning"], [text + " ".repeat(65536), ""], [text, "", { capabilities: [] }],
+    [text, "", { grant: false }], [JSON.stringify({ ...payload, code: "SKILL_REQUEST_TIMEOUT" }), ""],
+    [JSON.stringify({ ...payload, state: "success" }), ""],
+    [JSON.stringify({ ...payload, diagnostic: { ...diagnostic, category: "unknown" } }), ""],
+  ]) assert.equal(await observe(await run(...invalid)), "REFUSAL_PROTECTED");
+  assert.equal(await run(text, "", { success: true }), "");
 });
 
 test("protected Telegram bridge preserves reviewed refinements from old stderr without guessing", () => {

@@ -59,7 +59,7 @@ import {
 } from "./trelio-workspace-directory.mjs";
 import { execFile, spawn } from "node:child_process";
 import { isTelegramExactRead, ProcessDiagnosticError, processDiagnosticCauseCode, SKILL_REFUSAL_MAX_BYTES,
-  skillExactReadExitError, skillRuntimeExitError, skillSetupExitError, skillOutputFailureCode } from "./trelio-process-diagnostics.mjs";
+  grantedSkillExitError, skillExactReadExitError, skillRuntimeExitError, skillSetupExitError, skillOutputFailureCode } from "./trelio-process-diagnostics.mjs";
 import { buildBridgeHttpErrorFrame } from "./trelio-bridge-http-diagnostics.mjs";
 import { isUtf8 } from "node:buffer";
 import crypto from "node:crypto";
@@ -10043,32 +10043,47 @@ const runMaterializedAgentSkillUnqueued = async ({
   const exactRead = !prepareSetupEnvironment && grantedStdin === null
     && isTelegramExactRead(artifact.skillId, runtimeArguments);
   const captureRefusal = exactRead || (!prepareSetupEnvironment && grantedStdin === null && artifact.skillId === "telegram-mtproto");
+  // A reserved Secret checkout resolves a signed package before reaching
+  // this executor. Its capability and the delivered grant are both required.
+  // Never intercept arbitrary secret-exec commands, setup, stdin grants or
+  // Telegram, whose exact-read pipe has its own stricter contract.
+  const captureGranted = !captureRefusal && !prepareSetupEnvironment && grantedStdin === null
+    && Object.keys(grantedEnvironment).length > 0 && artifact.parsedPackage.capabilities?.includes("secret-checkout");
   await new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
       cwd: runtimeDirectory,
       env: runtimeEnvironment,
       shell: false,
-      stdio: [grantedStdin === null ? "inherit" : "pipe", "inherit", captureRefusal ? "pipe" : "inherit"],
+      stdio: [grantedStdin === null ? "inherit" : "pipe", captureGranted ? "pipe" : "inherit",
+        captureRefusal || captureGranted ? "pipe" : "inherit"],
     });
     // Reviewed Telegram commands can explain a completed exit with one closed
     // refusal. Exact reads keep stderr private; ordinary commands retain their
     // existing stderr transport, with stream backpressure rather than an
     // unbounded JS write queue. The diagnostic copy alone is capped at 64 KiB.
     // Wait for close: exit alone cannot certify that the pipe is complete.
-    const refusal = captureRefusal ? Buffer.alloc(SKILL_REFUSAL_MAX_BYTES) : null;
+    const refusal = captureRefusal || captureGranted ? Buffer.alloc(SKILL_REFUSAL_MAX_BYTES) : null;
     let refusalBytes = 0;
-    let completeRefusal = captureRefusal;
-    if (child.stderr && !exactRead) child.stderr.pipe(process.stderr, { end: false });
-    child.stderr?.on("data", (chunk) => {
-      if (!completeRefusal) return;
-      if (refusalBytes + chunk.length > refusal.length) {
-        completeRefusal = false;
-        return;
-      }
-      chunk.copy(refusal, refusalBytes);
-      refusalBytes += chunk.length;
-    });
-    child.stderr?.on("error", () => { completeRefusal = false; });
+    let completeRefusal = Boolean(refusal);
+    let source;
+    // The signed CLI writes one refusal to stdout or an early refusal to
+    // stderr. Keep its existing streams intact, but never splice streams or
+    // search for a JSON fragment. Only the bridge holds this temporary copy.
+    for (const [pipe, output] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      if (!pipe) continue;
+      if (!exactRead) pipe.pipe(output, { end: false });
+      pipe.on("data", chunk => {
+        if (!completeRefusal) return;
+        source ??= pipe;
+        if (source !== pipe || refusalBytes + chunk.length > refusal.length) {
+          completeRefusal = false;
+          return;
+        }
+        chunk.copy(refusal, refusalBytes);
+        refusalBytes += chunk.length;
+      });
+      pipe.on("error", () => { completeRefusal = false; });
+    }
     let deadlineTimer = null;
     let forceTimer = null;
     let deadlineExceeded = false;
@@ -10125,7 +10140,8 @@ const runMaterializedAgentSkillUnqueued = async ({
         return;
       }
       const failure = code === 0 ? null : completeRefusal && !deadlineExceeded && !signal
-        ? exactRead ? skillExactReadExitError(code, refusal.subarray(0, refusalBytes), isCompleteSkillDiagnostic)
+        ? captureGranted ? grantedSkillExitError(code, refusal.subarray(0, refusalBytes), isCompleteSkillDiagnostic)
+          : exactRead ? skillExactReadExitError(code, refusal.subarray(0, refusalBytes), isCompleteSkillDiagnostic)
           : skillSetupExitError(code, { skillId: artifact.skillId, stderr: refusal.subarray(0, refusalBytes),
             validateDiagnostic: isCompleteSkillDiagnostic })
         : skillRuntimeExitError(code ?? 1);
