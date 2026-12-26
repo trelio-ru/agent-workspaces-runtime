@@ -1777,6 +1777,14 @@ publication tooling также остаются вне этого публичн
   Private `monitor` capture использует тот же materialized executor: bounded
   pipes/deadline, EOF, без inherited chat, setup/grants или нового admission.
   Explicit private exit DTO не переносится в Error/log и не принимает partial pipes.
+  В [подписках](docs/agent-workspace-runtime.md#communication-subscriptions) отделяй
+  источник от доставки. Команды `watch` выполняет host. Только проверенные
+  пакеты почты и Telegram получают `monitor` и при фильтрации `read-reference`.
+  Повторяй live admission перед чтением и восстановлением доставки. Курсор
+  и событие сохраняй вместе. Сначала запиши попытку, затем один раз вызови
+  enqueue. После потери ответа допустима только сверка. Codex возобновляет
+  лишь полностью проверенную собственную очередь. Другой клиент подключай
+  через отдельный адаптер с собственной проверкой привязки к чату.
   Справка и синтаксический отказ обрабатываются до account I/O/import;
   неизвестная операция не требует ревизии и не запускает provider.
   Обычный `skill_run` при host-отказе `ACCOUNT_SETUP_REQUIRED` возвращает
