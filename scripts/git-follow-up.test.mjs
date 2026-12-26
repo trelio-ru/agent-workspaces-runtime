@@ -183,15 +183,17 @@ test('service does not inherit tool proof, app pipe or model/account environment
 
 // Exercise the real stdio boundary. The child knows only a disposable chat,
 // checks the persisted fence at write time and never sends data to a model.
-function nativeFixture(f, registration) {
+function nativeFixture(f, ...registrations) {
   const mode = path.join(f.root, 'mode'), log = path.join(f.root, 'requests');
-  const marker = path.join(f.store, 'events', registration.eventId + '.attempt');
+  const attempts = registrations.map(({eventId}) => [eventId, path.join(f.store, 'events', eventId + '.attempt')]);
+  const marker = attempts[0][1];
   fs.writeFileSync(path.join(f.root, 'package.json'), '{"type":"module"}');
   fs.writeFileSync(f.context.cli, `#!${process.execPath}
 import fs from 'node:fs';
 import readline from 'node:readline';
 const mode = fs.readFileSync(${JSON.stringify(mode)}, 'utf8');
 const marker = ${JSON.stringify(marker)};
+const queue = marker + '.queue';
 const reply = value => process.stdout.write(JSON.stringify(value) + '\\n');
 readline.createInterface({input:process.stdin}).on('line', line => {
   const {method, id, params} = JSON.parse(line);
@@ -201,13 +203,43 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     return reply({id, result:{}});
   }
   if (method === 'initialized') return;
+  if (method === 'thread/queue/list' && fs.existsSync(queue)) {
+    if (params.threadId !== ${JSON.stringify(f.context.threadId)}) process.exit(2);
+    return reply({id, result: JSON.parse(fs.readFileSync(queue, 'utf8'))});
+  }
+  if (method === 'thread/resume') {
+    const threadId = ${JSON.stringify(f.context.threadId)};
+    if (params.threadId !== threadId || params.excludeTurns !== true || Object.keys(params).length !== 2) process.exit(2);
+    if (mode === 'busy') return reply({id, error:{code:-32600, message:'thread ' + threadId + ' already has an active writer'}});
+    const notify = (status, n) => reply({method:status === 'completed' ? 'turn/completed' : 'turn/started',
+      params:{threadId, turn:{id:'33333333-2222-3333-4444-55555555555' + n, status}}});
+    // The queued input starts the turn. No separate turn/start is needed.
+    let completed = false;
+    process.stdin.once('end', () => fs.writeFileSync(marker + '.closed', completed ? 'completed' : 'early'));
+    if (mode !== 'after') notify('inProgress', 1);
+    if (mode !== 'lost_reply') reply({id, result:{thread:{id:threadId, turns:[]}}});
+    if (mode === 'after') setTimeout(() => notify('inProgress', 1), 10);
+    if (mode === 'pair') {
+      // Desktop may emit the next turn separately, after the first has finished.
+      setTimeout(() => notify('completed', 1), 10);
+      setTimeout(() => notify('inProgress', 2), 25);
+    }
+    setTimeout(() => { completed = true; notify('completed', mode === 'pair' ? 2 : 1); }, 50);
+    return;
+  }
   if (method !== 'thread/queue/add') return reply({id, result:{data:[]}});
-  if (!fs.existsSync(marker) || params.threadId !== ${JSON.stringify(f.context.threadId)}
-      || !params.input[0].text.includes(${JSON.stringify('GIT_FOLLOW_UP:' + registration.eventId)})) process.exit(2);
+  const attempt = ${JSON.stringify(attempts)}.find(([event]) => params.input[0].text.includes('GIT_FOLLOW_UP:' + event));
+  if (!attempt || !fs.existsSync(attempt[1]) || params.threadId !== ${JSON.stringify(f.context.threadId)}) process.exit(2);
   if (mode === 'lost') process.exit(3);
   if (mode === 'refused') return reply({id, error:{message:'PRIVATE NATIVE ERROR'}});
   const queuedSubmission = {id:'22222222-2222-3333-4444-555555555555',
     clientUserMessageId:params.clientUserMessageId, input:params.input};
+  if (mode === 'enqueue') {
+    const page = fs.existsSync(queue) ? JSON.parse(fs.readFileSync(queue, 'utf8')) : {data:[], nextCursor:null};
+    if (page.data.length) queuedSubmission.id = '55555555-2222-3333-4444-555555555555';
+    page.data.push(queuedSubmission);
+    fs.writeFileSync(queue, JSON.stringify(page));
+  }
   if (mode === 'foreign') queuedSubmission.clientUserMessageId = 'other';
   if (mode === 'wrong_text') queuedSubmission.input[0].text = 'other';
   // An exact reply before teardown remains authoritative even if the child
@@ -223,6 +255,89 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   return {marker, setMode: value => fs.writeFileSync(mode, value),
     requests: () => fs.readFileSync(log, 'utf8').trim().split('\n')};
 }
+
+// Persist the exact native reply across separate stdio processes, just as a
+// later launchd pass sees the queue created by the original submission.
+async function queuedFixture(t, count = 1) {
+  const f = fixture(t), events = Array.from({length:count}, (_, index) => f.register('repo-' + index));
+  const {eventId} = events[0], cli = nativeFixture(f, ...events);
+  const row = () => inspectEvent(f.store, eventId);
+  const pass = mode => { cli.setMode(mode); return drain({root: f.store, observe: f.observe}); };
+  const calls = () => cli.requests().filter(name => name.startsWith('thread/') || name.startsWith('turn/'));
+  await pass('enqueue');
+  assert.deepEqual(calls(), events.map(() => 'thread/queue/add'));
+  for (const event of events) {
+    const receipt = inspectEvent(f.store, event.eventId);
+    assert.equal(receipt.delivery, 'queued');
+    assert.equal(receipt.wakePending, true);
+  }
+  return {pass, calls, row, marker: cli.marker, ack: () => acknowledgeEvent(f.store, eventId),
+    file: path.join(f.store, 'events', eventId + '.json')};
+}
+
+test('resume holds the original writer until completion whether turn/started precedes or follows its reply', async t => {
+  for (const timing of ['before', 'after', 'lost_reply']) {
+    const f = await queuedFixture(t);
+    await f.pass(timing);
+    assert.equal(fs.readFileSync(f.marker + '.closed', 'utf8'), 'completed', timing);
+    assert.notEqual(f.row().wakePending, true);
+    await f.pass(timing);
+    assert.deepEqual(f.calls(), ['thread/queue/add', 'thread/queue/list', 'thread/resume']);
+  }
+});
+
+test('a live wake defers a new callback in the same chat while another chat proceeds', async t => {
+  const f = fixture(t), first = f.register(), other = {...f.context, threadId:'22222222-2222-3333-4444-555555555555'};
+  const active = new Set(), writes = [];
+  const pass = () => drain({root: f.store, observe: f.observe, active,
+    send: row => { writes.push(row.id); return {queuedId: row.threadId}; },
+    wake: (_root, rows, key) => { active.add(key); }});
+  await pass();
+  await pass();
+  const next = f.register('two'), independent = f.register('three', 'b'.repeat(32), {context:other});
+  await pass();
+  assert.deepEqual(writes, [first.eventId, independent.eventId]);
+  assert.equal(inspectEvent(f.store, next.eventId).delivery, 'pending');
+  active.clear();
+  await pass();
+  assert.deepEqual(writes, [first.eventId, independent.eventId, next.eventId]);
+});
+
+test('a busy writer defers resume and rechecks the exact queue without a second add', async t => {
+  const f = await queuedFixture(t);
+  await f.pass('busy');
+  assert.equal(f.row().wakePending, true);
+  await f.pass('after');
+  assert.equal(fs.readFileSync(f.marker + '.closed', 'utf8'), 'completed');
+  assert.deepEqual(f.calls(), ['thread/queue/add', 'thread/queue/list', 'thread/resume', 'thread/queue/list', 'thread/resume']);
+});
+
+test('two confirmed callbacks in one thread share a single resume through the second turn', async t => {
+  const f = await queuedFixture(t, 2);
+  await f.pass('pair');
+  assert.equal(fs.readFileSync(f.marker + '.closed', 'utf8'), 'completed');
+  await f.pass('pair');
+  assert.deepEqual(f.calls(), ['thread/queue/add', 'thread/queue/add', 'thread/queue/list', 'thread/resume']);
+});
+
+test('only confirmed callbacks, with no other input, can resume their thread', async t => {
+  for (const scenario of ['other-id', 'other-text', 'user-input', 'more', 'consumed', 'ack', 'legacy']) {
+    const f = await queuedFixture(t);
+    const file = f.marker + '.queue', page = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const otherId = '44444444-2222-3333-4444-555555555555';
+    if (scenario === 'other-id') page.data[0].id = otherId;
+    if (scenario === 'other-text') page.data[0].input[0].text += ' changed';
+    if (scenario === 'user-input') page.data.push({id:otherId, input:[{type:'text', text:'my own message'}]});
+    if (scenario === 'more') page.nextCursor = 'more';
+    if (scenario === 'consumed') page.data = [];
+    if (scenario === 'ack') f.ack();
+    if (scenario === 'legacy') fs.writeFileSync(f.file, JSON.stringify({...f.row(), wakePending:undefined}));
+    fs.writeFileSync(file, JSON.stringify(page));
+    await f.pass('after');
+    assert.deepEqual(f.calls(), ['ack', 'legacy'].includes(scenario)
+      ? ['thread/queue/add'] : ['thread/queue/add', 'thread/queue/list'], scenario);
+  }
+});
 
 test('failed Codex startup leaves add available, concurrent recovery accepts one exact reply despite stderr and late exit', async t => {
   const f = fixture(t), reg = f.register(), cli = nativeFixture(f, reg);

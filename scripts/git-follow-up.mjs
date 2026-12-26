@@ -10,7 +10,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const VERSION = 4;
+const VERSION = 5;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX = /^[a-f0-9]{64}$/u;
 const TICKET = /^\d{12}$/u;
@@ -278,17 +278,18 @@ export function callbackText(row) {
 }
 
 // Use the same local queue as "codex queue", but distinguish startup from
-// the single mutating frame. A slow startup or lost initialize reply has sent
+// the single add frame. A slow startup or lost initialize reply has sent
 // nothing. Conversely a queue receipt is final even if shutdown hangs or the
-// CLI writes diagnostics. No daemon, thread/resume or turn/start is involved.
+// CLI writes diagnostics. A later wake opens its own independent connection.
 class NativeError extends Error {}
 async function openNative(row, timeout = 5000) {
   const child = spawn(row.cli, ['app-server', '--listen', 'stdio://'], {
     cwd: row.canonical, env: nativeEnvironment(row), stdio: ['pipe', 'pipe', 'ignore']});
-  let sequence = 0, buffer = '', pending, failed;
+  let sequence = 0, buffer = '', pending, failed, notify, wakeFinished;
   const fail = code => {
     failed ??= new NativeError(code);
     pending?.reject(failed);
+    wakeFinished?.();
   };
   const closed = new Promise(resolve => child.once('close', () => { fail('closed'); resolve(); }));
   child.on('error', () => fail('process_error'));
@@ -304,7 +305,14 @@ async function openNative(row, timeout = 5000) {
     while (buffer.includes('\n')) {
       const index = buffer.indexOf('\n'), line = buffer.slice(0, index); buffer = buffer.slice(index + 1);
       let value; try { value = JSON.parse(line); } catch { return fail('invalid_frame'); }
-      if (pending && value?.id === pending.id) {
+      // Server requests use an independent id space. This headless client
+      // cannot grant an approval or act as a Desktop tool. Reject unsupported
+      // requests explicitly so the resumed writer never waits for a silent UI.
+      if (value?.method) {
+        if (value.id != null) child.stdin.write(JSON.stringify({id: value.id,
+          error: {code: -32601, message: 'Unsupported client request'}}) + '\n');
+        else notify?.(value);
+      } else if (pending && value?.id === pending.id) {
         if (value.error) return fail('refused');
         pending.resolve(value.result);
       }
@@ -327,10 +335,43 @@ async function openNative(row, timeout = 5000) {
     const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
     await closed; clearTimeout(timer);
   };
+  // Loading an idle thread drains its queued inputs automatically. The RPC
+  // reply can say "idle" BEFORE the first turn starts. Closing stdin there
+  // would tear down the new writer in the middle of the callback. Listen
+  // before requesting resume, including when several receipts share a chat.
+  const resume = async count => {
+    let active, timer;
+    const started = Symbol('started');
+    const finished = new Promise(resolve => { wakeFinished = resolve; });
+    const waitForStart = () => { timer = setTimeout(() => fail('no_start'), 30_000); };
+    notify = ({method, params}) => {
+      if (params?.threadId !== row.threadId || !params.turn?.id) return;
+      if (method === 'turn/started') {
+        clearTimeout(timer);
+        active = params.turn.id;
+        // A start on this private connection proves the writer is running
+        // even if the resume reply is late or lost. Release its RPC timer
+        // now so it cannot interrupt a long turn. No other RPC is in flight.
+        pending?.resolve(started);
+      } else if (method === 'turn/completed' && active === params.turn.id) {
+        active = undefined;
+        if (--count === 0) wakeFinished();
+        else waitForStart();
+      }
+    };
+    try {
+      const result = await request('thread/resume', {threadId: row.threadId, excludeTurns: true}, 30_000);
+      if (result !== started && result?.thread?.id !== row.threadId) throw new NativeError('thread_mismatch');
+      // Bound the gap before a start, never the duration of a running turn.
+      if (count && !active && !timer) waitForStart();
+      await finished;
+      if (failed) throw failed;
+    } finally { clearTimeout(timer); notify = wakeFinished = undefined; }
+  };
   try {
     await request('initialize', {clientInfo: {name: 'trelio_git_follow_up', version: '1'}, capabilities: {experimentalApi: true}});
     child.stdin.write(JSON.stringify({method: 'initialized', params: {}}) + '\n');
-    return {request, close};
+    return {request, close, resume};
   } catch (error) { await close(); throw error; }
 }
 
@@ -397,7 +438,9 @@ async function deliver(root, row, send) {
     catch (error) { receipt = {issue: reason(error)}; }
     const latest = inspectEvent(root, row.id);
     if (latest.delivery === 'handled' || latest.delivery === 'queued') return;
-    const outcome = receipt?.queuedId ? {delivery: 'queued', queuedId: receipt.queuedId}
+    // Opt in at receipt time. Upgrading must not wake historical chats or
+    // treat a marker recovered from an ambiguous write as a fresh receipt.
+    const outcome = receipt?.queuedId ? {delivery: 'queued', queuedId: receipt.queuedId, wakePending: true}
       : {delivery: 'uncertain', deliveryIssue: 'queue_' + (receipt?.issue ?? 'unknown')};
     save(file, {...latest, ...outcome});
   } finally { await native?.close(); }
@@ -419,10 +462,51 @@ async function reconcile(root, ids, contains) {
   if (latest.delivery === 'uncertain') save(recordPath(root, id), {...latest, delivery: 'queued', reconciledAt: new Date().toISOString()});
 }
 
-export async function drain({root = stateRoot(), observe = observation, send, contains = nativeContains} = {}) {
+// A receipt is durable even if another writer is busy. Keep wake diagnostics
+// separate from delivery: only the agent's immutable --ack means handled.
+function markWake(root, rows, issue) {
+  for (const row of rows) {
+    const current = inspectEvent(root, row.id);
+    if (current.delivery !== 'queued' || !current.wakePending || current.queuedId !== row.queuedId) continue;
+    if (issue && current.wakeIssue === issue) continue;
+    save(recordPath(root, row.id), {...current, wakePending: Boolean(issue), wakeIssue: issue});
+  }
+}
+
+async function wakeQueued(root, rows) {
+  let native;
+  try {
+    const [row] = rows;
+    native = await openNative(row, 30_000);
+    const queue = await native.request('thread/queue/list', {threadId: row.threadId, limit: 50});
+    // Resume can consume the WHOLE queue. Do not start a user's pending
+    // prompt, a previous installation's backlog or a partial queue page.
+    if (!Array.isArray(queue?.data) || queue.nextCursor != null) return markWake(root, rows, 'incomplete_queue');
+    const own = rows.filter(candidate => queue.data.some(item =>
+      item.id === candidate.queuedId && exactInput(item.input, callbackText(candidate))));
+    // Desktop may already have taken some or all of these submissions. Stop
+    // watching those ids permanently, without inferring agent acknowledgement.
+    markWake(root, rows.filter(candidate => !own.includes(candidate)));
+    if (!own.length) return;
+    if (own.length !== queue.data.length) return markWake(root, own, 'mixed_queue');
+    if (own.some(candidate => inspectEvent(root, candidate.id).delivery !== 'queued')) return;
+    // No takeover, manual queue/start, turn/start or second add. The native
+    // writer lock arbitrates races with Desktop. Even after an RPC timeout
+    // the next pass must find the original submissions again before resuming.
+    await native.resume(own.length);
+    markWake(root, own);
+  } catch (error) {
+    markWake(root, rows, reason(error));
+  } finally { await native?.close(); }
+}
+
+const threadKey = row => JSON.stringify([row.codexHome, row.threadId]);
+
+export async function drain({root = stateRoot(), observe = observation, send, contains = nativeContains,
+  active, wake = wakeQueued} = {}) {
   if (!fs.existsSync(path.join(root, 'events'))) return;
   check(root, true); check(path.join(root, 'events'), true);
-  const uncertain = [];
+  const uncertain = [], queued = new Map();
   for (const name of fs.readdirSync(path.join(root, 'events')).sort()) {
     if (!/^[a-f0-9]{64}\.json$/u.test(name)) continue;
     const file = path.join(root, 'events', name);
@@ -434,6 +518,15 @@ export async function drain({root = stateRoot(), observe = observation, send, co
       directory(path.join(root, 'diagnostics'));
       save(path.join(root, 'diagnostics', name), {code: 'registration_invalid', at: new Date().toISOString()});
       continue;
+    }
+    // The writer is waiting for the turns counted at resume. Adding another
+    // callback now could let it start just as that connection shuts down.
+    // Leave this chat's new events durable for the next pass.
+    const key = threadKey(row);
+    if (active?.has(key)) continue;
+    if (row.delivery === 'queued' && row.wakePending === true && UUID.test(row.queuedId)) {
+      if (!queued.has(key)) queued.set(key, []);
+      queued.get(key).push(row);
     }
     if (['queued', 'handled', 'cancelled'].includes(row.delivery)) continue;
     const attempt = path.join(root, 'events', row.id + '.attempt');
@@ -449,7 +542,28 @@ export async function drain({root = stateRoot(), observe = observation, send, co
     if (!result || ACTIVE.has(result.state)) continue;
     await deliver(root, {...row, ticketId: result.id, observedState: result.state, delivery: 'sending'}, send);
   }
+  // Only receipts from an earlier pass are eligible. Give the existing
+  // owner the first opportunity to consume new messages normally.
+  await Promise.all([...queued].map(([key, rows]) => wake(root, rows, key)));
   await reconcile(root, uncertain, contains);
+}
+
+// launchd serializes the label. While a private writer is handling a long
+// task, keep serving other integrations at the normal cadence. The unref'ed
+// timer lets this process exit as soon as the last stdio child closes, at
+// which point launchd resumes its usual one-shot scheduling.
+async function runService() {
+  const active = new Set();
+  const wake = (root, rows, key) => {
+    active.add(key);
+    wakeQueued(root, rows).catch(() => { process.exitCode = 1; }).finally(() => active.delete(key));
+  };
+  const pass = async () => {
+    try { await drain({active, wake}); }
+    catch { process.exitCode = 1; }
+    if (active.size) setTimeout(pass, 30_000).unref();
+  };
+  await pass();
 }
 
 export function acknowledgeEvent(root, id) {
@@ -478,7 +592,7 @@ export function armFollowUp(options) {
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === filename) {
   const [operation, id] = process.argv.slice(2);
   try {
-    if (operation === '--drain' && !id) await drain();
+    if (operation === '--drain' && !id) await runService();
     else if (operation === '--inspect' && id) {
       const row = inspectEvent(stateRoot(), id);
       const diagnostic = path.join(stateRoot(), 'diagnostics', id + '.json');

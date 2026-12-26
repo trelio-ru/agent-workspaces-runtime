@@ -243,10 +243,26 @@ credentials, inherited app pipes, tool proofs or model/account environment.
 
 The service opens the installed Codex App Server over private stdio and uses
 the local queue through `thread/queue/add`. It sends the exact original thread ID
-and one text input. It does not start a turn, resume a thread or require a daemon.
+and one text input. The sender exits after queueing without starting a turn.
 A matching client message ID, native submission UUID and exact input confirm
-queue acceptance. Desktop consumption and the final agent acknowledgement
-are separate. Queue read-back alone cannot prove delivery after a Desktop restart.
+queue acceptance. Consumption and the final agent acknowledgement are separate.
+
+On the next pass the service checks fresh, unacknowledged receipts with
+`thread/queue/list`. A dormant thread can keep accepted input indefinitely.
+If the complete queue contains only these submissions, identified by native
+UUID and exact text, one private App Server calls `thread/resume` for the
+original thread. Codex drains the queue itself. Never use `turn/start`,
+force a takeover or add the input again. A refusal by an existing writer,
+a partial page or other pending input defers the wake until a new read.
+`--inspect EVENT` shows `wakePending` and any `wakeIssue`. Once an item
+leaves the queue, stop trying to wake it. Older receipts and ambiguous
+attempts never opt into background execution during an upgrade.
+
+The private connection stays open through the matching `turn/completed`
+notifications, even if `turn/started` arrives before the resume response.
+It cannot approve tool requests. During a long turn the service keeps the
+30-second cycle for other chats, deferring new submissions to this writer
+until it closes. It requires no persistent Codex daemon.
 
 Initialization has a separate 30-second budget. A startup failure before the
 write leaves the event pending for the next launchd pass. See `--inspect EVENT`
