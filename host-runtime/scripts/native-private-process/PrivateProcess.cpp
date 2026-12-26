@@ -454,6 +454,11 @@ int inspectCodexDesktop(){
   write(std::to_string(current->pid));write(":");write(std::to_string(time.QuadPart+504911232000000000ULL));write("\"}\n");return 0;
 }
 
+// Desktop and the packaged service each get a full exit window after the OS
+// accepts their own shutdown request. Slow cleanup under load can outlast the
+// request itself. A timeout never authorizes a second request or a forced exit.
+constexpr DWORD CodexExitTimeoutMs = 30'000;
+
 // Closing a window can leave the Electron application in the system tray.
 // Restart Manager's NORMAL shutdown asks the exact application to exit, including
 // its normal cleanup; there is deliberately no force flag/TerminateProcess.
@@ -509,7 +514,7 @@ int closeCodexDesktop(std::string_view generation) {
       require(list(session,&needed,&count,&info,&reboot)==ERROR_SUCCESS && count==1 && reboot==0
         && info.Process.dwProcessId==target.dwProcessId && CompareFileTime(&info.Process.ProcessStartTime,&created)==0);
       require(shutdown(session,0,nullptr)==ERROR_SUCCESS); // NORMAL, never RmForceShutdown
-      require(WaitForSingleObject(process.value,15000)==WAIT_OBJECT_0);
+      require(WaitForSingleObject(process.value,CodexExitTimeoutMs)==WAIT_OBJECT_0);
     } catch (...) { end(session);throw; }
     require(end(session)==ERROR_SUCCESS);
   } catch (...) { FreeLibrary(library);throw; }
@@ -721,11 +726,13 @@ struct PackageServiceProcess {
       // from the complete OS process snapshot and an empty exact-image RM list.
       // PID reuse is conservative refusal; neither a new PID/generation nor a
       // different file user can masquerade as the original process exiting.
-      if(status.dwCurrentState==SERVICE_STOPPED&&status.dwProcessId==0
-        &&!packageServicePidPresent(pid)&&image.read().empty()){
-        require(GetTickCount64()-started<20000);return;
-      }
-      require(GetTickCount64()-started<20000);Sleep(50);
+      const bool exited=status.dwCurrentState==SERVICE_STOPPED&&status.dwProcessId==0
+        &&!packageServicePidPresent(pid)&&image.read().empty();
+      // Charge even the last read to the original clock. A late observation
+      // cannot report success, and a pending one cannot restart the wait.
+      require(GetTickCount64()-started<CodexExitTimeoutMs);
+      if(exited)return;
+      Sleep(50);
     }while(true);
   }
 };
@@ -816,7 +823,6 @@ int codexService(std::string_view operation,std::string_view expected={}) {
   require(ControlService(service.value,SERVICE_CONTROL_STOP,&result)!=FALSE);
   // No synchronization right is requested for the LocalSystem process. Join
   // the same original generation's OS absence with SCM and exact-file reads.
-  // A hung/refused stop still fails under the original twenty-second bound.
   process.waitForExit(service.value);
   status=codexServiceStatus(service.value);
   require(status.dwCurrentState==SERVICE_STOPPED&&status.dwProcessId==0);

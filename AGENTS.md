@@ -743,6 +743,12 @@ publication tooling также остаются вне этого публичн
   повторно проверяет каждый путь; результат проверки прав не кешируется.
   Зависший private subprocess отменяется, lock очищается, следующий hook
   продолжает ту же client session без ручного удаления состояния.
+- После успешного запроса на штатное завершение Codex Desktop и службы
+  пакета Windows давай каждому процессу до 30 секунд на выход. Для Desktop
+  жди сигнала исходного дескриптора, для службы сверяй SCM, отсутствие
+  исходного PID в снимке процессов и пустой список Restart Manager для
+  точного файла. Повторное чтение не продлевает ожидание. При тайм-ауте
+  возвращай `unavailable` без повторной команды и принудительного завершения.
 - Startup private worker ограничен 30 секундами, каждый запрос после readiness –
   30; общий hook deadline не продлевается. ACL и DPAPI используют один процесс,
   сохраняя CurrentUser, entropy, read-back и отсутствие секретов в argv/env/log.
@@ -2038,7 +2044,7 @@ publication tooling также остаются вне этого публичн
   Ordinary tasks never require process-query/SYNCHRONIZE rights. Stop completion
   joins fresh SCM,
   process-snapshot absence and an empty fresh exact-file observation under the
-  original twenty-second bound. RM never controls the service. Hosted acceptance
+  original 30-second bound. RM never controls the service. Hosted acceptance
   uses a disposable LocalSystem service with independently granted SCM rights
   and denied process rights under a real standard account, not runner-admin.
   Fixture refusals retain only static stages/numeric results; independent owned
