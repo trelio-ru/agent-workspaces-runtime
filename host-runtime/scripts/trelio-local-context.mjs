@@ -1103,6 +1103,14 @@ const LOCAL_ACTION_CONTENT_SLUG_TOOLS = new Set([
   "update_registry_definition",
 ]);
 const LOCAL_ACTION_CONTACT_VALUE_TOOLS = new Set(["create_contact", "update_contact"]);
+// Только эти методы заменяют показанный черновик с прежним clientRequestId.
+// Совпадение имени поля у другой операции не меняет адрес её данных.
+const LOCAL_REVISIONED_DRAFT_TOOLS = new Set([
+  "create_task", "create_subtask", "apply_task_patch", "update_task_title", "update_task_description",
+  "update_task_due_date", "update_task_urgency", "update_task_assignee", "set_task_participants",
+  "update_task_custom_field", "create_checklist", "add_checklist_items", "update_checklist",
+  ...LOCAL_ACTION_CONTACT_VALUE_TOOLS,
+]);
 const LOCAL_ACTION_CUSTOM_FIELD_VALUE_TOOLS = new Set([
   "update_task_custom_field",
   "plan_task_update",
@@ -2318,8 +2326,22 @@ export const protectLocalActionArguments = async ({
     : typeof normalizedArguments.plan?.clientRequestId === "string"
       ? normalizedArguments.plan.clientRequestId.trim()
       : "";
+  // Первая версия уже загружена к моменту показа. При её замене сохраняем
+  // ключ операции, но шифруем каждое поле по адресу, связанному с UUID
+  // заменяемой версии. Валидность ревизии и право замены проверяет сервер.
+  const previousRevision = LOCAL_REVISIONED_DRAFT_TOOLS.has(nativeTool)
+    && typeof normalizedArguments.previousRevision === "string"
+    ? normalizedArguments.previousRevision.toLowerCase() : undefined;
   const createEntityId = (objectPath, purpose = "content") => {
     if (!stableRequestId) return crypto.randomUUID();
+    if (previousRevision) {
+      // Токен появляется только на втором шаге. Он и сам текст не входят
+      // в адрес, чтобы повтор нашёл те же данные, а подмена текста вызвала
+      // штатный конфликт. JSON разделяет произвольный ключ и путь к полю.
+      return deriveLocalActionEntityId(companyEncryption, JSON.stringify([
+        nativeTool, stableRequestId, previousRevision, purpose, objectPath,
+      ]));
+    }
     if (nativeTool === "create_private_task") {
       // The per-company key keeps the content digest opaque. Including the
       // viewer separates employees, while content changes fail replay CAS.

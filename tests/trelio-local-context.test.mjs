@@ -183,6 +183,8 @@ process.on('message', message => {
   assert.equal(starts, 2, "Only the explicit next read creates a new child after cancellation");
 });
 import {
+  COMPANY_ENCRYPTION_PQ_SUITE,
+  COMPANY_ENCRYPTION_SUITE,
   createAgentEncryptionDevice,
   decryptCompanyPayload,
   decryptFileFromCompanyContainerBytes,
@@ -2910,6 +2912,90 @@ test("private task creation seals one owner-scoped payload and preserves semanti
   assert.equal(decoded.values.title, original.title);
   assert.equal(decoded.values.description_plain_text, "Private note");
 });
+
+for (const suite of [COMPANY_ENCRYPTION_SUITE, COMPANY_ENCRYPTION_PQ_SUITE]) {
+  test("protected draft replacement preserves both revisions and accepts only exact retries " + suite, async () => {
+    const device = await createAgentEncryptionDevice(suite);
+    const companyEncryption = {
+      runtime: {
+        suite, company: { id: crypto.randomUUID(), slug: "acme" },
+        scope: { id: crypto.randomUUID(), epoch: 1, publicEncryptionJwk: device.publicEncryptionJwk },
+        device: { id: crypto.randomUUID() },
+      },
+      device,
+      scopePrivateEncryptionKey: {
+        privateKey: device.privateKeys.encryptionPrivateKey,
+        privateJwk: device.privateBundle.encryptionPrivateJwk,
+      },
+    };
+    // Only the storage transport is simulated. Reuse the production upload,
+    // decrypt and equality check when a fresh encryption hits an occupied UUID.
+    const stored = new Map();
+    const requestPayloads = async (_origin, _token, url, options) => {
+      const body = JSON.parse(options.body);
+      if (url === "/api/agent-workspaces/encryption/payloads/resolve") {
+        return Response.json({ payloads: body.entityIds.map(id => stored.get(id)).filter(Boolean) });
+      }
+      assert.equal(url, "/api/agent-workspaces/encryption/payloads");
+      if (body.payloads.some(p => stored.has(p.entityId))) throw new TrelioApiError(409, "Existing payload");
+      for (const payload of body.payloads) stored.set(payload.entityId, payload);
+      return Response.json({ stored: body.payloads.length }, { status: 201 });
+    };
+    const upload = async (nativeTool, args) => {
+      const sealed = await protectLocalActionArguments({ nativeTool, arguments: args, companyEncryption });
+      assert.equal(sealed.value.clientRequestId, args.clientRequestId);
+      assert.equal(sealed.value.previousRevision, args.previousRevision);
+      assert.doesNotMatch(JSON.stringify([sealed.value, sealed.payloads]), /DRAFT_CANARY/u);
+      await uploadLocalActionPayloads({ ...sealed, companyEncryption, requestPayloads, origin: "https://example.test" });
+      return sealed;
+    };
+    const opened = async sealed => Promise.all(sealed.payloads.map(async ({ entityId }) =>
+      (await decryptCompanyPayload({ encryptedPayload: stored.get(entityId),
+        scopePrivateKey: device.privateKeys.encryptionPrivateKey,
+        scopePrivateJwk: device.privateBundle.encryptionPrivateJwk })).values));
+
+    // Reusing the request id across methods also checks that a parent task,
+    // its subtask and a later patch cannot share a protected object by accident.
+    const key = { companySlug: "acme", clientRequestId: crypto.randomUUID() };
+    for (const nativeTool of ["create_task", "create_subtask", "apply_task_patch", "update_task_title",
+      "update_task_description", "update_checklist", "update_contact"]) {
+      const creating = nativeTool === "create_task" || nativeTool === "create_subtask";
+      const fields = suffix => {
+        const title = "DRAFT_CANARY_" + suffix;
+        if (nativeTool === "update_contact") return { ...key, displayName: title };
+        const target = { ...key, projectSlug: "mobile" };
+        if (nativeTool === "update_task_description") return { ...target, taskNumber: 12, descriptionText: title };
+        return nativeTool === "create_task"
+          ? { ...target, title, descriptionMarkdown: "**" + title + "**", checklists: [{ title, items: [{ content: title }] }] }
+          : { ...target, title, taskNumber: 12 };
+      };
+      const original = await upload(nativeTool, fields("first"));
+      await assert.rejects(upload(nativeTool, fields("second")), { statusCode: 409 });
+      const edit = { ...fields("second"), previousRevision: crypto.randomUUID(),
+        [creating ? "creationDecision" : "changeDecision"]: "skip_review" };
+      const revised = await upload(nativeTool, edit);
+      assert.ok(revised.payloads.length > 0);
+      assert.ok(revised.payloads.every(p => !original.payloads.some(q => q.entityId === p.entityId)));
+      const token = creating ? "creationReviewToken" : "changeReviewToken";
+      const submit = { ...edit, [token]: "fixture" };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const saved = await upload(nativeTool, submit);
+        assert.deepEqual(saved.value, { ...revised.value, [token]: "fixture" });
+      }
+      await assert.rejects(upload(nativeTool, { ...edit, ...fields("third") }), { statusCode: 409 });
+      await upload(nativeTool, { ...edit, ...fields("third"), previousRevision: crypto.randomUUID() });
+      assert.deepEqual(await opened(original), Object.values(original.expectedPayloadValues));
+      assert.deepEqual(await opened(revised), Object.values(revised.expectedPayloadValues));
+    }
+
+    // An identically named field on a tool without draft replacement must
+    // never turn a conflicting retry into a new content location.
+    const ordinary = { clientRequestId: crypto.randomUUID(), bodyText: "DRAFT_CANARY_first" };
+    await upload("create_comment", ordinary);
+    await assert.rejects(upload("create_comment", { ...ordinary, previousRevision: crypto.randomUUID(),
+      bodyText: "DRAFT_CANARY_second" }), { statusCode: 409 });
+  });
+}
 
 test("local action protects nested task content and converts Markdown before upload", async () => {
   const device = await createAgentEncryptionDevice();

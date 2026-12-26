@@ -1629,6 +1629,9 @@ publication tooling также остаются вне этого публичн
   Reviewed canonical actions (включая review задачи и создание/перенос контроля)
   и single/bundle proposal targets не требуют mirror;
   historical/nested aliases, domain evidence и unknown methods сохраняют discovery.
+  При [замене зашифрованного черновика](docs/agent-workspace-runtime.md#encrypted-draft-replacement)
+  сохраняй ключ операции и адрес полей на обоих шагах. Проверяй смену
+  ревизии и отказ при подмене текста на том же адресе для обеих версий E2EE.
   Completed Workspace prefixes share that SAME encrypted scratchpad/quota and
   exact origin/company/scope/epoch/device/head binding. Persist only after every
   file reader settles; reuse only entries in a freshly ACL-filtered company
