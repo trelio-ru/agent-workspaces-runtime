@@ -1371,6 +1371,7 @@ const controllerFixture = (navigateAfterFirst = false) => {
     getBoundingClientRect() { return this.rect ?? { left: 10, top: 20, width: 10, height: 10 }; }
     scrollIntoView() { this.onScroll?.(); }
     hasAttribute(name) { return name === "disabled" && this.disabled; }
+    matches(selector) { return selector === ':disabled' && this.disabled; }
     contains(other) { return other === this; }
   }
   class Input extends Element {
@@ -1438,6 +1439,49 @@ test("the password click remains pinned to the unique named continuation after f
   next.innerText = "Recover account";
   buttons.shift();
   assert.equal(f.realm.__trelioSecretBrowserCheckFollowingClick(15, 25), false);
+});
+
+test("Enter resolves only the live native submit pinned to the filled form", () => {
+  const { realm, fields } = controllerFixture();
+  const submit = new realm.HTMLInputElement("submit");
+  const form = { action: targetUrl, target: "", elements: [submit] };
+  Object.assign(submit, { type: "submit", form, disabled: true, getAttribute: () => null });
+  fields["#username"].form = fields["#password"].form = form;
+  realm.URL = URL;
+  // A page full of unrelated buttons used to disable all follow-up input,
+  // even if the form itself had only one possible submit.
+  const toolbar = Array.from({ length: 80 }, (_, index) => Object.assign(
+    new realm.HTMLButtonElement("helper"), { type: "button", form: index < 70 ? form : null }));
+  realm.document.querySelectorAll = selector => fields[selector] ? [fields[selector]] : [...toolbar, ...form.elements];
+  realm.document.elementFromPoint = () => submit;
+  vm.runInContext(createSecretBrowserControllerExpression(context.targetOrigin,
+    context.browserSteps[0].fields, undefined, targetUrl, undefined, true), realm);
+  assert.equal(realm.__trelioSecretBrowserController().status, "ready");
+  assert.equal(realm.__trelioSecretBrowserApply(values).outcome, "succeeded");
+  const point = realm.__trelioSecretBrowserFollowingSubmitPoint;
+  const allowed = () => realm.__trelioSecretBrowserCheckFollowingClick(15, 25, true);
+  assert.equal(point(), null);
+  submit.disabled = false;
+  assert.deepEqual({ ...point() }, { x: 15, y: 25 });
+  assert.equal(allowed(), true);
+  // A new competing submit must not receive Enter. An explicit choice
+  // of the original visible control is still legitimate on this form.
+  const alternative = Object.assign(new realm.HTMLButtonElement("other"), { form, type: "submit" });
+  form.elements.push(alternative);
+  assert.equal(point(), null);
+  assert.equal(allowed(), false);
+  assert.equal(realm.__trelioSecretBrowserCheckFollowingClick(15, 25), true);
+  form.elements.shift();
+  assert.equal(point(), null, "a replacement cannot inherit the original submit");
+  form.elements = [submit];
+  assert.ok(point());
+  assert.equal(allowed(), true);
+  form.action = "https://other.test/";
+  assert.equal(allowed(), false);
+  form.action = targetUrl;
+  assert.equal(allowed(), true);
+  submit.form = { ...form };
+  assert.equal(allowed(), false);
 });
 
 test("SMTP-style named controls and input submit fill without returning credential bytes", () => {

@@ -458,7 +458,6 @@ const installSecretBrowserController = (
     activationPerformed: false,
     targets: null,
     submitTarget: null,
-    followingButtons: null,
   };
 
   const isSupportedField = (element) => {
@@ -733,49 +732,88 @@ const installSecretBrowserController = (
     }
   };
 
-  // An explicit field-only plan may be followed by one click on an already
-  // observed button. Pin actual button objects before the first setter. The
-  // renderer returns a boolean, never a fresh picture, label or field value.
+  // Both explicit submit and the one-use Enter action need a point inside
+  // the visible portion of the native button. Scrolling is up to the caller
+  // because it can cause a framework to replace a previously pinned element.
+  const visiblePoint = button => {
+    const box = button.getBoundingClientRect();
+    const left = Math.max(0, box.left);
+    const top = Math.max(0, box.top);
+    const right = Math.min(innerWidth, box.right ?? box.left + box.width);
+    const bottom = Math.min(innerHeight, box.bottom ?? box.top + box.height);
+    if (![left, top, right, bottom].every(Number.isFinite)
+      || right - left < 2 || bottom - top < 2) return null;
+    return { x: (left + right) / 2, y: (top + bottom) / 2 };
+  };
+
+  // An explicit field-only plan may be followed by one activation. Pin
+  // actual button objects before the first setter. Only the private worker
+  // sees the point and the hit verdict. No label or field value is returned.
   if (allowFollowingClick && !submitSelector) {
     const originalResolve = globalThis.__trelioSecretBrowserController;
-    let passwordContinuation, passwordForm;
+    let passwordContinuation, originalForm, enterButton;
+    // Membership is all the final hit test needs. Weak references keep no
+    // detached button trees alive and do not require a cutoff based on the
+    // number of controls in this document.
+    const followingButtons = new WeakSet();
     globalThis.__trelioSecretBrowserController = () => {
       const result = originalResolve();
       if (result.status !== "ready") return result;
       const form = state.targets[0]?.target.form;
       if (!state.targets.every(({ target }) => target.form === form)) return result;
+      originalForm = form;
       if (observedPassword) {
         // Pin the chosen button, not every submit. A second same-form
         // button could otherwise move under the original click after fill.
-        passwordForm = form;
-        passwordContinuation = selectPasswordContinuation(passwordForm);
-        state.followingButtons = passwordContinuation ? [passwordContinuation.button] : [];
+        passwordContinuation = selectPasswordContinuation(form);
+        if (passwordContinuation) followingButtons.add(passwordContinuation.button);
         return result;
       }
-      const buttons = document.querySelectorAll('button,input[type="submit"],input[type="button"]');
-      // OTP forms often enable the existing submit only on the last digit.
-      // Pin that same node now. The actual click still requires enablement.
-      const codeField = state.targets[0]?.observedCode;
-      if (buttons.length <= 64) state.followingButtons = [...buttons].filter(
-        button => button.form === form && isSupportedSubmit(button) && (codeField || !button.disabled) && isVisible(button));
+      // Password and account forms also enable their submit on the last
+      // input event. Pin it now and check enablement only at dispatch.
+      for (const button of document.querySelectorAll('button,input[type="submit"],input[type="button"]')) {
+        if (button.form === form && isSupportedSubmit(button) && isVisible(button)) followingButtons.add(button);
+      }
       return result;
     };
-    globalThis.__trelioSecretBrowserCheckFollowingClick = (x, y) => {
+    // A raw Enter goes to whatever the page focused during input, possibly
+    // another form. Instead use the original form's single available submit.
+    // Its identity must survive the setter and the final hit test. Multiple
+    // choices remain available to the caller by explicit click.
+    const implicitSubmit = () => {
+      if (!originalForm) return null;
+      let candidate;
+      for (const button of originalForm.elements) {
+        if (button.type !== 'submit' || !isSupportedSubmit(button) || button.matches(':disabled') || !isVisible(button)) continue;
+        if (candidate || !followingButtons.has(button)) return null;
+        candidate = button;
+      }
+      return candidate;
+    };
+    globalThis.__trelioSecretBrowserFollowingSubmitPoint = () => {
+      enterButton = implicitSubmit();
+      return enterButton ? visiblePoint(enterButton) : null;
+    };
+    globalThis.__trelioSecretBrowserCheckFollowingClick = (x, y, enter = false) => {
       if (state.status !== "succeeded" || location.origin !== expectedOrigin || location.href !== expectedUrl)
         return false;
       if (observedPassword) {
         // The setter has dropped its field references. Only the original
         // form and chosen button are needed for this value-free recheck.
-        const current = selectPasswordContinuation(passwordForm);
+        const current = selectPasswordContinuation(originalForm);
         if (!current || current.button !== passwordContinuation?.button
           || current.label !== passwordContinuation.label) return false;
       }
       const hit = document.elementFromPoint(x, y);
       if (!hit) return false;
-      return state.followingButtons?.some(button => button.contains(hit)
-        && button.isConnected && isVisible(button) && !button.disabled && isSupportedSubmit(button)
+      // A label or SVG icon inside a button hits the child. Resolve the
+      // native ancestor, then verify the same object as before the fill.
+      const button = isSupportedSubmit(hit) ? hit : hit.closest('button');
+      return followingButtons.has(button) && button.form === originalForm
+        && (!enter || button === enterButton && button === implicitSubmit())
+        && isVisible(button) && !button.matches(':disabled')
         && (!button.form || new URL(button.getAttribute("formaction") || button.form.action, location.href).origin === expectedOrigin
-          && (!button.formTarget && !button.form.target || (button.formTarget || button.form.target) === "_self"))) === true;
+          && (!button.formTarget && !button.form.target || (button.formTarget || button.form.target) === "_self"));
     };
   }
 
@@ -791,20 +829,7 @@ const installSecretBrowserController = (
     const button = matches.length === 1 ? matches[0] : null;
     if (button !== state.submitTarget || !isSupportedSubmit(button)
       || button.disabled || !isVisible(button)) return null;
-    const visiblePoint = () => {
-      const box = button.getBoundingClientRect();
-      // A hidden Chrome viewport may clip only the button's centre while a
-      // substantial part remains clickable. Use the centre of the intersection
-      // with the viewport, never coordinates outside that intersection.
-      const left = Math.max(0, box.left);
-      const top = Math.max(0, box.top);
-      const right = Math.min(innerWidth, box.right ?? box.left + box.width);
-      const bottom = Math.min(innerHeight, box.bottom ?? box.top + box.height);
-      if (![left, top, right, bottom].every(Number.isFinite)
-        || right - left < 2 || bottom - top < 2) return null;
-      return { x: (left + right) / 2, y: (top + bottom) / 2 };
-    };
-    let point = visiblePoint();
+    let point = visiblePoint(button);
     if (!point) {
       // A fully clipped button needs a page-local scroll. It does not move the
       // OS pointer or focus; recheck all signed bindings because scroll handlers
@@ -814,7 +839,7 @@ const installSecretBrowserController = (
       if (location.origin !== expectedOrigin || (expectedUrl && location.href !== expectedUrl)
         || afterScroll.length !== 1 || afterScroll[0] !== button
         || button.disabled || !isVisible(button)) return null;
-      point = visiblePoint();
+      point = visiblePoint(button);
     }
     // Fail closed if an overlay covers the visible point. Dispatching at stale
     // coordinates could otherwise click a different control.

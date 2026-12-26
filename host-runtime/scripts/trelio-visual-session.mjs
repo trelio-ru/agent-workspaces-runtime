@@ -596,6 +596,9 @@ function validStandaloneVisualCommand(operation, args) {
   if (typeof args.frameId !== 'string' || !uuid.test(args.frameId)) return false;
   if (operation === 'type-text') return typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 4000;
   if (operation === 'key') return typeof args.key === 'string' && args.key.length > 0 && args.key.length <= 32;
+  // validVisualArguments already checked the alternative { frameId, name }
+  // shape. The worker owns the list of buttons that the caller actually saw.
+  if (operation === 'click' && Object.hasOwn(args, 'name')) return true;
   const coordinate = value => Number.isSafeInteger(value) && value >= 0;
   const delta = value => Number.isInteger(value) && Math.abs(value) <= 1600;
   return coordinate(args.x) && coordinate(args.y)

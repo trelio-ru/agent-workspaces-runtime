@@ -473,7 +473,8 @@ test("each standalone browser command refuses malformed input before any profile
       { frameId, sessionId: frameId, url: "https://example.test", owner: "injected" }],
     "read-dom": [{ selector: "" }, { selector: "[value]" }, { selector: "a:visited" }, { offset: -1 },
       { mode: "normal" }, { selector: "main *", script: "document" }],
-    click: [{ x: 10, y: 20 }, { ...point, y: -1 }],
+    click: [{ x: 10, y: 20 }, { ...point, y: -1 }, { frameId, name: ' ' },
+      { ...point, name: 'PRIVATE_NAME' }, { frameId, name: 123 }],
     "select-option": [{ ...point, optionIndex: -1, optionLabel: "Option" }, { ...point, optionIndex: 0 },
       { ...point, optionLabel: "PRIVATE_LABEL" }, { frameId, name: "PRIVATE_NAME", optionLabel: "PRIVATE_LABEL" },
       { ...point, optionIndex: 1, optionLabel: "PRIVATE_LABEL", selector: "#PRIVATE", controlQuery: "PRIVATE" }],
@@ -498,7 +499,7 @@ test("each standalone browser command refuses malformed input before any profile
     "read-text": /Optional fields are query, offset, includeControls, controlQuery, controlOffset\..*nextControlsOffset/u,
     "read-dom": /Optional fields are selector, offset\..*Normal mode.*CSS.*19999/u,
     "secret-target": /Required fields are sessionId, frameId, url\..*HTTPS origin only/u,
-    click: /Required fields are frameId, x, y\..*visible control/u,
+    click: /Required fields are frameId\. Optional fields are x, y, name\..*visible control.*exact button label/u,
     "select-option": /Required fields are frameId, x, y, optionIndex, optionLabel\..*read-text.*same enabled.*optionIndex to index.*optionLabel to label/u,
     "follow-link": /Required fields are frameId, x, y\..*visible link/u,
     scroll: /Required fields are frameId, x, y, deltaY\. Optional fields are deltaX\..*-1600 to 1600/u,
@@ -549,7 +550,7 @@ test("each standalone browser command refuses malformed input before any profile
   }
   assert.match(await reject({ operation: "status", profileId: "PRIVATE_PROFILE" }), /Invalid profileId.*saved UUID/u);
   assert.match(await reject({ operation: "list-profiles", profileId: "chat" }), /Omit profileId/u);
-  assert.match(await reject({ operation: "click", ...point }), /top level.*Add frameId, x, y to args/u);
+  assert.match(await reject({ operation: "click", ...point }), /top level.*Add frameId to args/u);
   const select = args => reject({ operation: "select-option", args });
   assert.match(await select({ ...point, optionIndex: 1 }), /Add optionLabel to args\./u);
   assert.match(await select({ ...point, optionLabel: "PRIVATE_LABEL" }), /Add optionIndex to args\./u);
@@ -636,6 +637,15 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   assert.equal(calls[3].attachmentDownloads, true);
   assert.deepEqual(calls[3].args, download.args);
   assert.deepEqual(calls[1].args, click.args);
+  const named = { operation: "click", args: { frameId, name: "Вход" } };
+  const accepted = await dispatch(threadId, named, {
+    runBrowser: async ({ operation, args }) => {
+      assert.equal(operation, "click");
+      assert.deepEqual(args, named.args);
+      return visualStatus("ready", "none", { sessionId: frameId });
+    },
+  });
+  assert.equal(accepted.result.isError, undefined);
   const size = { sizeBytes: 450_000_000, limitBytes: 700_000_000 };
   const preview = await dispatch(threadId, { operation: "attachment-size", args: click.args }, {
     runBrowser: async ({ operation, args }) => {

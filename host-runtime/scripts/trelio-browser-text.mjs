@@ -1181,7 +1181,13 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // ARIA textboxes and plaintext-only editables are field values too.
       // Never use their innerText as a label or leak a saved message draft.
       const field = ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.isContentEditable || element.getAttribute('role') === 'textbox';
-      const observedLabel = rowLabel || nearbyLabels.get(element) || element.getAttribute('aria-label') || fieldLabel(nativeControl) || element.getAttribute('placeholder')
+      // Chromium paints the caption of these two native buttons from value.
+      // Reading it for editable inputs would expose the user's data. Keep
+      // that distinction here, before the common secret filter and search,
+      // so a caption mirroring a password cannot be found by controlQuery.
+      const inputButton = element.tagName === 'INPUT' && ['submit', 'button'].includes(element.type);
+      const observedLabel = rowLabel || nearbyLabels.get(element) || element.getAttribute('aria-label')
+        || (inputButton && element.value) || fieldLabel(nativeControl) || element.getAttribute('placeholder')
         || (!field && !labelControl && (semanticControls && !protectedContent ? visibleControlText(element) : element.innerText))
         || element.getAttribute('title') || '';
       // Check before truncation, so a long mirrored value cannot reappear
@@ -1190,7 +1196,8 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const ariaRole = element.getAttribute('role');
       const semanticRole = semanticControls && (['combobox', 'option', 'checkbox', 'radio', 'menuitem'].includes(ariaRole) ? ariaRole
         : nativeControl.tagName === 'INPUT' && ['checkbox', 'radio'].includes(nativeControl.type) ? nativeControl.type : null);
-      const role = rowsOnly ? 'row' : listItemsOnly ? 'listitem' : semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
+      const role = rowsOnly ? 'row' : listItemsOnly ? 'listitem' : inputButton ? 'button'
+        : semanticRole || (element.tagName === 'A' ? 'link' : ['INPUT', 'TEXTAREA'].includes(element.tagName) || element.isContentEditable || ariaRole === 'textbox' ? 'textbox' : element.tagName === 'SELECT' ? 'select' : 'button');
       if (controlMatch && (role !== controlMatch.role
         || exactLabels && !exactLabels.includes(normalize(observedLabel).toLowerCase()))) continue;
       const focused = !observedLabel && element === unnamedFocus && role === 'textbox';

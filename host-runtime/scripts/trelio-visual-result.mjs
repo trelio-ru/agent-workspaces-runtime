@@ -98,7 +98,10 @@ const standaloneCommands = new Map([
     required: ['sessionId', 'frameId', 'url'],
     hint: 'Copy both UUIDs from the same fresh form observation. Use the intended HTTPS origin only, up to 512 characters, without a trailing slash, path, query or fragment. Never supply credentials.',
   }],
-  ['click', { required: point, hint: 'Target a visible control. In a dialog use a displayed button.' }],
+  ['click', {
+    required: ['frameId'], optional: ['x', 'y', 'name'],
+    hint: 'Use integer x and y for a visible control or name for one exact button label from read-text. In a dialog use the displayed coordinates.',
+  }],
   ['select-option', {
     required: [...point, 'optionIndex', 'optionLabel'],
     hint: 'Use read-text with includeControls=true. Copy x and y from the select. From the same enabled entry in its options, set optionIndex to index (zero-based integer) and optionLabel to label (exact text, up to 240 characters). Check selected before saving.',
@@ -114,7 +117,7 @@ const standaloneCommands = new Map([
   }],
   ['key', {
     required: ['frameId', 'key'],
-    hint: 'Use one of Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Control+A, Meta+A, Shift+Tab, Alt+Shift+S or a clipboard shortcut (Control+C, Control+V, Meta+C, Meta+V). In site dialogs use Escape or an offered Enter action.',
+    hint: 'Use one of Enter, Tab, Escape, Backspace, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown, Control+A, Meta+A, Shift+Tab, Alt+Shift+S or a clipboard shortcut (Control+C, Control+V, Meta+C, Meta+V). In site dialogs use Escape or an offered Enter action. After protected fill, Enter activates a single submit. If unavailable, check read-text and click the intended button once.',
   }],
   ['attachment-size', { required: point, hint: 'Target a visible reusable download link. Reads response headers only. Skip for single-use links and buttons.' }],
   ['download-attachment', { required: point, hint: 'Target the visible download control. Omit URLs and paths.' }],
@@ -773,9 +776,9 @@ fields['follow-link'] = fields.click;
 fields['paste-table'] = ['frameId', 'html'];
 fields['capture-copy-link'] = [...fields.click, 'discussionLink'];
 fields['click-embedded-button'] = ['frameId', 'buttonId'];
-// This optional target remains private to signed text-mode click requests.
-// Reference, download and ordinary navigation never accept a labelled click.
-fields.click = [...fields.click, 'expectedButtonLabel'];
+// Only click accepts a button name. The separate expectedButtonLabel option
+// stays private to signed text-mode requests that already have a point.
+fields.click = [...fields.click, 'expectedButtonLabel', 'name'];
 fields['download-attachment'] = [...fields['download-attachment'], 'preparedAttachment'];
 fields['download-attachment'].push('pdfFormDownload');
 export const MAX_VISUAL_PASTE_COMMAND_BYTES = 1024 * 1024;
@@ -800,6 +803,9 @@ export const validVisualArguments = (operation, args) => Object.hasOwn(fields, o
     && (!Object.hasOwn(args, 'discussionLink') || args.discussionLink === true))
   && (operation !== 'paste-table' || uuid.test(args.frameId ?? '') && typeof args.html === 'string'
     && args.html.length > 0 && args.html.isWellFormed() && !args.html.includes('\0'))
+  && (operation !== 'click' || !Object.hasOwn(args, 'name')
+    || Object.keys(args).length === 2 && uuid.test(args.frameId ?? '')
+      && typeof args.name === 'string' && args.name.trim().length > 0 && args.name.length <= 120)
   && (operation !== 'click' || !Object.hasOwn(args, 'expectedButtonLabel')
     || uuid.test(args.frameId ?? '') && typeof args.expectedButtonLabel === 'string'
       && Number.isInteger(args.x) && args.x >= 0 && Number.isInteger(args.y) && args.y >= 0

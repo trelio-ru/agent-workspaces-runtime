@@ -3047,6 +3047,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (!orderedTarget && (panelPath === undefined || panel)) frame = { frameId, tabId: tab.id, generation, mainFrameId: tree.frameTree.frame.id, loaderId: tree.frameTree.frame.loaderId,
       at: Date.now(), width, height, cssWidth: width, cssHeight: height, credentialContentOmitted, privateDocument,
       expectedPageUrl, documentUrl: parentAddress, panel, listSelection: observedSelection,
+      // Only retain captions already projected by this particular read.
+      // A name cannot probe hidden controls, input values or a different page.
+      ...(config.standaloneBrowser && { buttonNames: observation.controls
+        .filter(control => control.role === 'button').map(control => control.label) }),
       ...(passwordStep && privateChoices && { choices: privateChoices, choiceRead: readerArgs }),
       ...(passwordStep && { passwordStep, codeField: privateCode }),
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
@@ -3550,14 +3554,29 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const originalFillFrame = followingSecretClick?.observation;
     const followingFrame = originalFillFrame?.frameId === args.frameId ? originalFillFrame
       : frame?.privateDocument && frame.frameId === args.frameId ? frame : undefined;
-    if (op === 'click' && followingSecretClick && followingFrame) {
+    if (op === 'click' && args.name !== undefined) {
+      // A name is shorthand for a point in the observed form. Re-read after
+      // pacing so a layout shift cannot send the click to the old position.
+      // A masked form reports a partial text scan even when the matching
+      // button is visible. Button pagination, not the text mask, matters here.
+      const source = followingFrame ?? frame;
+      if (source?.frameId !== args.frameId || source?.buttonNames?.filter(name => name === args.name).length !== 1)
+        throw Error('stale_frame');
+      await waitForAgentDispatch(signal, followingSecretClick && followingFrame ? undefined : source);
+      const live = await captureTextValue({ controlQuery: args.name }, navigationStage, source);
+      const matches = live.controls?.filter(control => control.role === 'button' && control.label === args.name);
+      if (live.nextControlsOffset !== null || matches?.length !== 1 || !frame) throw Error('stale_frame');
+      // Reuse the regular input paths, including the original form's pinned
+      // node check and single-use permission after a protected fill.
+      args = { frameId: frame.frameId, x: matches[0].x, y: matches[0].y };
+    }
+    const enter = op === 'key' && args.key === 'Enter';
+    if ((op === 'click' || enter) && followingSecretClick && followingFrame) {
       const binding = followingSecretClick, original = binding.observation;
       // Reading the form again refreshes its coordinates within the same
       // document. Both frames use the single permission earned by the fill.
-      // Spend it before the native hit check or dispatch.
       if (followingFrame.tabId !== original.tabId || followingFrame.generation !== original.generation
         || followingFrame.loaderId !== original.loaderId) throw Error('stale_frame');
-      followingSecretClick = undefined;
       await waitForAgentDispatch(signal);
       const tab = await selected();
       const { frameTree } = await command(tab.id, 'Page.getFrameTree');
@@ -3565,12 +3584,32 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (tab.id !== original.tabId || Date.now() >= binding.followingClickExpiresAt
         || documentFailures.has(tab.id) || httpFailures.has(tab.id) || currentDialog()
         || frameTree?.frame?.id !== binding.frameId || frameTree?.frame?.loaderId !== binding.loaderId
-        || committedBrowserFrameUrl(frameTree.frame) !== binding.url || !isSecretDocumentMasked(tab.id, binding.loaderId)
-        || (original.passwordPoint ? args.x !== original.passwordPoint.x || args.y !== original.passwordPoint.y
+        || committedBrowserFrameUrl(frameTree.frame) !== binding.url || !isSecretDocumentMasked(tab.id, binding.loaderId))
+        throw Error('stale_frame');
+      // Enter is an explicit request to submit this form. Never send a
+      // general key event to the focused element of a protected document.
+      // The password continuation already chose a single button. For a
+      // combined form the isolated writer knows the original native nodes.
+      const implicit = enter && !original.passwordPoint;
+      if (implicit) {
+        const point = await command(tab.id, 'Runtime.evaluate', {
+          contextId: binding.contextId, returnByValue: true,
+          expression: 'globalThis.__trelioSecretBrowserFollowingSubmitPoint?.()',
+        });
+        const target = point?.result?.value;
+        // No submit has been attempted. Leave the original click available
+        // when the caller can select one of multiple visible actions.
+        if (!Number.isFinite(target?.x) || !Number.isFinite(target?.y)) throw Error('invalid_input');
+        args = target;
+      } else if (enter) args = original.passwordPoint;
+      if (!enter && (original.passwordPoint ? args.x !== original.passwordPoint.x || args.y !== original.passwordPoint.y
           : !Number.isInteger(args.x) || args.x < 0 || args.x >= followingFrame.width
           || !Number.isInteger(args.y) || args.y < 0 || args.y >= followingFrame.height)) throw Error('stale_frame');
-      const x = original.passwordPoint ? args.x : args.x * followingFrame.cssWidth / followingFrame.width;
-      const y = original.passwordPoint ? args.y : args.y * followingFrame.cssHeight / followingFrame.height;
+      const x = enter || original.passwordPoint ? args.x : args.x * followingFrame.cssWidth / followingFrame.width;
+      const y = enter || original.passwordPoint ? args.y : args.y * followingFrame.cssHeight / followingFrame.height;
+      // A point is not a dispatch. Spend the shared permission before the
+      // final native hit check, just as for an explicit coordinate click.
+      followingSecretClick = undefined;
       // Record the old button before the final native hit check. This
       // observation alone authorizes nothing, including on a failed click.
       // Losing this optional receipt must not break the original submit.
@@ -3578,7 +3617,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         { kind: 'remember-password-submit', x, y }, { frameId: 0 }).catch(() => null);
       const hit = await command(tab.id, 'Runtime.evaluate', {
         contextId: binding.contextId, returnByValue: true,
-        expression: `globalThis.__trelioSecretBrowserCheckFollowingClick?.(${x},${y})`,
+        expression: `globalThis.__trelioSecretBrowserCheckFollowingClick?.(${x},${y},${implicit})`,
       });
       assertInputCurrent(original);
       if (hit?.result?.value !== true || currentDialog() || Date.now() >= binding.followingClickExpiresAt)

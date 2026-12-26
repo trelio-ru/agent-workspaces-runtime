@@ -963,6 +963,29 @@ test('only a signed same-origin child picker on the exact top editor can receive
   }
 });
 
+test('named click uses only a unique observed caption and the latest position in that document', async () => {
+  const button = x => ({ role: 'button', label: 'Вход', x, y: 30 });
+  let controls = [button(20)];
+  const worker = await dialogWorker({ standaloneBrowser: true, plainInput: true,
+    textObservation: () => ({ controls, nextControlsOffset: null }) });
+  const click = (view, name = 'Вход') => worker.dispatch('click', { frameId: view.frameId, name });
+  const first = await worker.dispatch('read-text');
+  assert.equal((await click(first, 'Unobserved')).reason, 'stale_frame');
+  controls = [button(20), button(100)];
+  assert.equal((await click(first)).reason, 'stale_frame');
+  const ambiguous = await worker.dispatch('read-text');
+  controls = [button(20)];
+  assert.equal((await click(ambiguous)).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 0);
+  const current = await worker.dispatch('read-text');
+  controls = [button(100)];
+  assert.equal((await click(current)).state, 'ready');
+  assert.equal((await click(current)).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 1);
+  const presses = worker.nativeCommands.filter(c => c.method === 'Input.dispatchMouseEvent' && c.args.type === 'mousePressed');
+  assert.deepEqual(presses.map(c => c.args.x), [100]);
+});
+
 for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-document-navigation', 'release-only']) {
   test('managed field-only fill masks the page and admits one original submit click only when proven: ' + mode, async () => {
     let worker;
@@ -983,6 +1006,13 @@ for (const mode of ['confirmed', 'next-password-form', 'changed-button', 'same-d
     assert.equal((await worker.dispatch('read-text')).state, 'manual_input_required');
     worker.humanClose();
     if (mode === 'same-document-navigation') worker.frameEvent('Page.navigatedWithinDocument', { frameId: 'main' });
+    // This fixture has no automatic submit point. A rejected Enter cannot
+    // go to the focused element or consume the one explicit button choice.
+    if (mode === 'confirmed') {
+      assert.equal((await worker.dispatch('key', { frameId: original.frameId, key: 'Enter' })).reason, 'invalid_input');
+      assert.equal(worker.counts().keys, 0);
+      assert.equal(worker.counts().clicks, 0);
+    }
     const input = { frameId: original.frameId, x: 20, y: 20 };
     const click = await worker.dispatch('click', input);
     assert.equal(click.state, mode === 'confirmed' ? 'ready' : mode === 'next-password-form' ? 'manual_input_required' : 'error');

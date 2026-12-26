@@ -521,13 +521,39 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         if (request.url === '/account') return response.end(
           '<!doctype html><main>Verified on device</main><script>fetch("/arrived")</script>');
         if (request.url === '/arrived') { arrived.resolve(); return response.end(); }
-        if (['/known-account', '/one-password'].includes(request.url) && request.method === 'GET') {
+        if (['/one-password', '/one-password?delayed'].includes(request.url)) {
+          // No id, name or aria-label on either button. Only the painted
+          // captions distinguish them. An input handler can enable the real
+          // submit, repaint a secret and move focus to an unrelated action.
+          response.end(`<!doctype html><form method="post" action="/combined">
+            <input id="account" name="account"><input type="password" name="password">
+            <input type="button" value="Помощь"><input type="submit" value="Вход">
+            <input type="button" value="Mirror">
+          </form><script>
+            const submit = document.querySelector('input[type=submit]');
+            submit.disabled = location.search === '?delayed';
+            document.querySelector('input[type=password]').oninput = event => {
+              submit.disabled = false;
+              document.querySelector('input[value=Mirror]').value = event.target.value;
+              document.querySelector('input[type=button]').focus();
+            };
+          </script>`);
+          return;
+        }
+        if (request.url === '/combined' && request.method === 'POST') {
+          let body = '';
+          request.on('data', chunk => { body += chunk; });
+          request.on('end', () => {
+            const fields = new URLSearchParams(body);
+            received.push(fields.get('account') === value && fields.get('password') === passwordValue);
+            response.end('<!doctype html><p>Combined form received</p>');
+          });
+          return;
+        }
+        if (request.url === '/known-account' && request.method === 'GET') {
           // Model a same-document form update on protected input. Its own
           // mirrored value and title must stay private while the button moves.
-          // One generic password selector requires exactly one candidate.
-          // Keep the duplicate on the accessible-name test route.
-          const form = request.url === '/one-password' ? passwordForm.replace('type="password" name="hidden-copy"', 'type="hidden" name="hidden-copy"') : passwordForm;
-          response.end(form.replace(`<p>${value}</p>`, '<p id="echo"></p>') + `<script>
+          response.end(passwordForm.replace(`<p>${value}</p>`, '<p id="echo"></p>') + `<script>
             document.querySelector('[name=password]').addEventListener('input', event => {
               document.querySelector('#echo').textContent = event.currentTarget.value;
               document.title = event.currentTarget.value;
@@ -967,8 +993,12 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           await fs.mkdir(active, { recursive: true, mode: 0o700 });
           await writePrivateJsonFile(path.join(active, 'owner.json'), { schemaVersion: 1, token, pid: process.pid, scope,
             bindingHash, standaloneBrowser: true, deadlineAt: Date.now() + 45_000, port: control.address().port });
-          const page = await browser.call('navigate', { url: origin + '/one-password' });
+          const delayed = mode === 'protected';
+          const page = await browser.call('navigate', { url: origin + '/one-password' + (delayed ? '?delayed' : '') });
           assert.equal(page.credentialContentOmitted, true, page.reason);
+          const loginButton = control => control.role === 'button' && control.label === 'Вход';
+          assert.equal(page.controls.some(loginButton), !delayed);
+          assert.ok(page.controls.some(control => control.role === 'button' && control.label === 'Помощь'));
           const args = { sessionId: page.sessionId, frameId: page.frameId, url: origin };
           // Use the public MCP envelope and the actual client identity source.
           // The worker must still check the current HTTPS document after a
@@ -993,21 +1023,30 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           assert.doesNotMatch(JSON.stringify(result), /known-account|fixture-password/u);
           const { targetOrigin, targetUrlSha256, ...observation } = result.fippoTarget;
           const step = { targetOrigin, targetUrlSha256, observedFrameSha256: observation.observedFrameSha256,
-            fields: [{ fieldKey: 'password', selector: 'input[type="password"]' }] };
-          const context = { ...passwordContext, targetOrigin, targetUrlSha256, browserSteps: [step] };
+            fields: [{ fieldKey: 'login', selector: '#account' }, { fieldKey: 'password', selector: 'input[type="password"]' }] };
+          const context = { ...passwordContext, fieldKeys: ['login', 'password'], targetOrigin, targetUrlSha256, browserSteps: [step] };
           const settings = { origin, owner, observation, context, directory };
           await assert.rejects(prepareStandaloneVisualSecret({ ...settings, owner: { ...owner, id: randomUUID() } }),
             { reasonCode: 'browser_unavailable' });
           assert.equal((await request(planFor(knownAccount)).then(r => r.json())).state, 'refused');
           const session = await prepareStandaloneVisualSecret(settings);
-          assert.deepEqual(await session.fill({ secretValues: { password: passwordValue } }), { outcome: 'succeeded' });
+          assert.deepEqual(await session.fill({ secretValues: { login: value, password: passwordValue } }), { outcome: 'succeeded' });
           await assert.rejects(session.fill({ secretValues: { password: passwordValue } }));
           await session.close();
           const masked = await browser.call('screenshot');
           assert.equal(masked.credentialContentOmitted, true);
           assert.equal(masked.image, undefined);
-          assert.doesNotMatch(JSON.stringify(masked), /fixture-password/u);
+          assert.doesNotMatch(JSON.stringify(masked), /fixture-password|fixture-value/u);
+          assert.ok(masked.controls.some(loginButton));
           if (mode === 'normal') assert.doesNotMatch(JSON.stringify(await browser.call('read-dom', {})), /fixture-password/u);
+          const before = received.length;
+          const action = delayed ? ['key', { frameId: page.frameId, key: 'Enter' }]
+            : ['click', { frameId: page.frameId, name: 'Вход' }];
+          const submitted = await browser.call(...action);
+          assert.equal(submitted.state, 'ready', submitted.reason);
+          assert.match((await browser.call('read-text')).text, /Combined form received/u);
+          assert.equal((await browser.call(...action)).reason, 'stale_frame');
+          assert.deepEqual(received.slice(before), [true]);
         }
       }
     } finally {

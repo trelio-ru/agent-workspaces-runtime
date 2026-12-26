@@ -117,9 +117,11 @@ publication tooling также остаются вне этого публичн
 
 - After a protected fill, the shared form reader still returns redacted text
   and current controls from the same document. Keep pixels and rendered value
-  copies private. A fresh observation can supply coordinates for the original
-  one-use submit, which checks the same form and native button. Preserve the
-  attempt on lost replies. See [visual browser](docs/visual-browser.md#текстовый-режим).
+  copies private. Treat submit and button inputs as native buttons. Filter
+  their visible captions before search. Test [form activation](docs/visual-browser.md#secret-target)
+  by point, unique observed name and Enter with one shared submit permission.
+  Pin the form and its buttons before filling, check enablement on activation
+  and preserve the attempt on lost replies. Enter never goes to arbitrary focus.
   For [same-document verification](docs/visual-browser.md#password-challenge)
   keep the mask after the acknowledged password click. Recheck a fresh
   non-submit button by renderer identity. A code needs a separate observed
@@ -2949,7 +2951,7 @@ after the browser closes. Keep browser operations and assertions single-run.
   Its original one-use handle never moves to another tab or a general CDP
   method. Mask both text/images and dialogs before the setter, including
   lost outcomes and same-document navigation. A successful field-only fill
-  may use one explicit click from the old frame on a bound native button.
+  may activate a bound native button once using the original or refreshed form.
   Its 60-second input window starts at confirmed private release, is bounded
   by the browser lease, and retains the original tab/document/button checks.
   Capture and checkout deadlines remain independent.
