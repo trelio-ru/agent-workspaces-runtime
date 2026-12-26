@@ -202,12 +202,44 @@ export function visualLinkRouter() {
  * extension messages. Its index identifies the selected child for the worker;
  * the worker then pins Chrome's documentId, never an index or a URL alone. */
 export function visualAttachmentReceiver() {
-  let cancelAttachment, pressed;
+  let cancelAttachment, pressed, pressedAt, activated, consumedInInput, cancelRelay, relay;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.kind === 'watch_attachment_relay') {
+      // A same-origin viewer can ask a separate, already loaded window to
+      // open its export. Observe only the identity of that message's source.
+      // No page data, coordinates, file nonce or MAIN hook reach this peer.
+      cancelRelay?.();
+      if (window.origin !== message.origin) { reply({ ready: false }); return; }
+      let viewer = window.top;
+      for (const index of message.path) viewer = viewer?.frames[index];
+      if (!viewer || viewer === window) return;
+      const observe = event => {
+        if (event.isTrusted && event.source === viewer && event.origin === window.origin) {
+          // Normalize the two documents' monotonic clocks. A message sent
+          // during hover cannot be used to claim the following press.
+          relay = { until: message.until, at: performance.timeOrigin + performance.now() };
+        }
+      };
+      const timer = setTimeout(() => cancelRelay?.(), Math.max(0, message.until - Date.now()));
+      cancelRelay = () => {
+        clearTimeout(timer);
+        window.removeEventListener('message', observe, true);
+        relay = cancelRelay = undefined;
+      };
+      window.addEventListener('message', observe, true);
+      reply({ ready: true });
+      return;
+    }
+    if (message?.kind === 'verify_attachment_relay') {
+      reply({ relayed: !!relay && relay.until === message.until && relay.at >= message.pressedAt });
+      return;
+    }
     if (message?.kind === 'verify_attachment_press') {
       // Only the isolated receiver of the original, still live viewer can
       // confirm input. A message on the embedding page is not such proof.
-      reply({ pressed: !!pressed && pressed === message.nonce });
+      const match = !!pressed && pressed === message.nonce;
+      reply({ pressed: match, pressedAt: match && pressedAt, consumed: match && activated && !navigator.userActivation.isActive,
+        consumedInInput: match && consumedInInput });
       return;
     }
     if (message?.kind === 'resolve_attachment_link') {
@@ -228,7 +260,7 @@ export function visualAttachmentReceiver() {
       reply(anchor ? { url: anchor.href, ...(suggestedName ? { suggestedName } : {}) } : null);
       return;
     }
-    if (message?.kind === 'cancel_attachment_click') { cancelAttachment?.(); return; }
+    if (message?.kind === 'cancel_attachment_click') { cancelAttachment?.(); cancelRelay?.(); return; }
     if (message?.kind === 'arm_attachment_click') {
       cancelAttachment?.();
       const nonce = message.nonce;
@@ -237,7 +269,29 @@ export function visualAttachmentReceiver() {
         if (event.isTrusted && event.button === 0 && Math.abs(event.clientX - message.x) <= 2
           && Math.abs(event.clientY - message.y) <= 2) {
           pressed = nonce;
+          pressedAt = performance.timeOrigin + performance.now();
+          activated = navigator.userActivation.isActive;
           void chrome.runtime.sendMessage({ kind: 'attachment_pressed', nonce });
+        }
+      };
+      // A direct call to another window's open() has no message event.
+      // Check the transition *within* delivery of one trusted input event.
+      // Sampling at pointerdown and again after an unrelated timer would
+      // also count a sibling independently spending the shared activation.
+      const events = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+      let observers;
+      const beginInput = event => {
+        if (!event.isTrusted || pressed !== nonce || event.button !== 0 || !navigator.userActivation.isActive) return;
+        // The button or a delegated handler can stop propagation before
+        // the event reaches window. Observe the same event after handlers
+        // on each node. Revoke any skipped listeners on new input or exit.
+        observers?.abort();
+        observers = new AbortController();
+        const endInput = current => {
+          if (current === event && !navigator.userActivation.isActive) consumedInInput = true;
+        };
+        for (const node of event.composedPath()) {
+          node.addEventListener(event.type, endInput, { signal: observers.signal });
         }
       };
       const listener = event => {
@@ -251,7 +305,9 @@ export function visualAttachmentReceiver() {
       };
       const release = () => {
         clearTimeout(timer);
-        pressed = undefined;
+        pressed = pressedAt = activated = consumedInInput = undefined;
+        observers?.abort();
+        for (const name of events) window.removeEventListener(name, beginInput, true);
         window.removeEventListener('pointerdown', onPress, true);
         window.removeEventListener('message', listener);
         window.postMessage({ kind: 'trelio_attachment_cancel', nonce }, '*');
@@ -259,7 +315,10 @@ export function visualAttachmentReceiver() {
       };
       const timer = setTimeout(release, Math.max(0, message.until - Date.now()));
       cancelAttachment = release;
-      if (message.x !== undefined) window.addEventListener('pointerdown', onPress, true);
+      if (message.x !== undefined) {
+        window.addEventListener('pointerdown', onPress, true);
+        for (const name of events) window.addEventListener(name, beginInput, true);
+      }
       window.addEventListener('message', listener);
       reply({ ready: true });
       return;

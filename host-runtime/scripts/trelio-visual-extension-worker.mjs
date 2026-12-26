@@ -592,15 +592,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   // of this. Never reissue an address observed only on a failed request.
   const mainDocuments = { urls: config.matches, types: ['main_frame'] };
   if (config.attachmentDownloads) {
-    // A viewer can open the target through a temporary child and detach it
-    // immediately. Only remember descendants of the selected DOCUMENT, not
-    // other children of the host tab. No page content or URL is needed.
+    // A viewer can create a temporary export child and detach it immediately.
+    // An existing frame cannot inherit its predecessor's relay evidence.
     chrome.webNavigation.onCommitted.addListener(event => {
       const pending = pendingFileLink;
-      if (!pending?.popup || !pending.inputAt || pending.claimed || event.tabId !== pending.tabId) return;
-      const children = pending.popup.children;
+      if (!pending?.popup || pending.claimed || event.tabId !== pending.tabId) return;
+      const { children, peers } = pending.popup;
+      peers.delete(event.frameId);
       children.delete(event.frameId);
-      if (event.parentDocumentId && (event.parentDocumentId === pending.inputDocument
+      if (pending.inputAt && event.parentDocumentId && (event.parentDocumentId === pending.inputDocument
         || children.get(event.parentFrameId) === event.parentDocumentId)) {
         children.set(event.frameId, event.documentId);
       }
@@ -608,22 +608,50 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     chrome.webNavigation.onCreatedNavigationTarget.addListener(event => {
       const pending = pendingFileLink;
       if (!pending?.popup || !pending.inputAt || pending.claimed || event.sourceTabId !== pending.tabId
-        || pending.popup.existing.includes(event.tabId)) return;
-      pending.popup.observed = true;
-      if (Date.now() >= pending.until) return;
-      // Native openers can be ancestors of the button, for example when
-      // a viewer delegates to its host and the host completes the action
-      // asynchronously. A matching hostname or opener tab is insufficient.
+        || pending.popup.existing.includes(event.tabId) || Date.now() >= pending.until) return;
+      const { popup } = pending;
       const delegated = event.sourceFrameId !== pending.target.frameId;
-      if (delegated && !pending.popup.parents.has(event.sourceFrameId)
-        && !pending.popup.children.has(event.sourceFrameId)) return;
-      // Verify the source immediately. Starting and closing an independent
-      // renderer can be slow, but neither should extend the press authority.
-      // The navigation target can include a fragment, the request cannot.
-      pending.popup.targets.set(event.tabId, { url: event.url.split('#', 1)[0], delegated,
-        pressed: confirmFilePress(pending).then(() => true, () => false) });
+      const outside = delegated && !popup.parents.has(event.sourceFrameId)
+        && !popup.children.has(event.sourceFrameId);
+      const documentId = popup.peers.get(event.sourceFrameId);
+      // Bind the native source at creation, before a renderer replacement
+      // could reuse its frame ID. A peer never gets to suggest a destination.
+      const target = { url: event.url.split('#', 1)[0], delegated, outside };
+      popup.targets.set(event.tabId, target);
+      target.pressed = confirmFilePress(pending).catch(() => null);
+      if (outside) {
+        // An opening in a separate branch requires evidence of an actual
+        // handoff as well as the native gesture and pre-network stop. Wait
+        // without reserving the click, so a decoy cannot block the real tab.
+        void target.pressed.then(async ack => {
+          if (!ack?.consumed) { target.stage = 'popup_activation_missing'; return; }
+          if (!ack.consumedInInput) {
+            if (!documentId) { target.stage = 'popup_unmatched'; return; }
+            const relay = await chrome.tabs.sendMessage(pending.tabId,
+              { kind: 'verify_attachment_relay', until: pending.until, pressedAt: ack.pressedAt }, { documentId }).catch(() => null);
+            if (!relay?.relayed) { target.stage = 'popup_no_relay'; return; }
+          }
+          target.handoff = true;
+          routeNativePopup(pending, event.tabId);
+        });
+      }
       routeNativePopup(pending, event.tabId);
     });
+  }
+  async function watchPopupSources(pending, path) {
+    const { tabId, popup, until } = pending;
+    // A preloaded child of a top-level button is also an independent
+    // document. Do not authorize its background timer by tree membership.
+    // The isolated receiver knows the effective origin, even for about:blank
+    // or srcdoc. Keep only browser identities, no URLs from the inventory.
+    const frames = await chrome.webNavigation.getAllFrames({ tabId });
+    await Promise.all(frames.map(async ({ frameId, documentId }) => {
+      if (frameId === pending.target.frameId || popup.parents.has(frameId)) return;
+      const ack = await chrome.tabs.sendMessage(tabId,
+        { kind: 'watch_attachment_relay', path, until, origin: pending.viewerOrigin ?? pending.origin },
+        { documentId }).catch(() => null);
+      if (ack?.ready) popup.peers.set(frameId, documentId);
+    }));
   }
   async function confirmFilePress(pending) {
     // The frame ID survives a renderer replacement. Only the isolated
@@ -633,13 +661,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (pendingFileLink !== pending || !ack?.pressed || stopping || !guardedTabs.has(pending.tabId)
       || Date.now() >= pending.until) throw Error('stale_frame');
     assertInputCurrent(pending);
+    return ack;
   }
   function routeNativePopup(pending, tabId) {
     const { popup } = pending;
-    const url = popup.redirects.get(tabId), target = popup.targets.get(tabId);
-    if (!url || target?.url !== url || !tabBudget.contains(tabId)
-      || target.delegated && !popup.gestures.has(url)
+    const redirect = popup.redirects.get(tabId), target = popup.targets.get(tabId);
+    if (pendingFileLink !== pending || !redirect || target?.url !== redirect.url || !tabBudget.contains(tabId)
+      || target.delegated && !popup.gestures.has(target.url)
       || pending.claimed || !pending.inputAt || Date.now() >= pending.until) return;
+    if (target.outside) {
+      if (!target.handoff) return;
+      // DNR matches a host and its subdomains. The native initiator must
+      // additionally bind the peer's exact scheme, host and port.
+      if (redirect.initiator !== (pending.viewerOrigin ?? pending.origin)) { target.stage = 'popup_origin_mismatch'; return; }
+    }
     pending.claimed = true;
     // Only this stopped tab belongs to the click. Its teardown belongs to
     // cleanup, not to destination discovery. Never wait for tabs.remove()
@@ -647,7 +682,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     popup.stoppedTab = tabId;
     void target.pressed.then(pressed => {
       if (!pressed || Date.now() >= pending.until) pending.reject(Error('stale_frame'));
-      else pending.resolve(url);
+      else pending.resolve(target.url);
     });
   }
   // Keep the address and native request identity inside the browser. They
@@ -675,7 +710,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const pending = pendingFileLink;
     if (pending?.popup && pending.inputAt && !pending.claimed && details.redirectUrl.split('#', 1)[0] === pending.popup.stop
       && details.method === 'GET' && !pending.popup.existing.includes(details.tabId)) {
-      pending.popup.redirects.set(details.tabId, details.url.split('#', 1)[0]);
+      pending.popup.redirects.set(details.tabId, { url: details.url.split('#', 1)[0], initiator: details.initiator });
       routeNativePopup(pending, details.tabId);
       return;
     }
@@ -989,8 +1024,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   // Hit-test only the branch beneath the supplied point. Chrome's extension
   // frame IDs are not CDP frame IDs. Match WindowProxy identity in the
   // isolated world, even when two cross-site viewers have the same URL.
-  // Only this comparison runs in siblings. They never receive coordinates,
-  // a nonce, a MAIN script or an opportunity to supply a file.
+  // Siblings never receive coordinates, a nonce, a MAIN script or an
+  // opportunity to supply a file. An isolated listener may attest a relay.
   async function attachmentPoint(tabId, x, y, signal) {
     let target = { frameId: 0 }, viewerOrigin;
     const path = [], parents = [];
@@ -3639,8 +3674,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
                 : !current.pressed ? 'button_no_press'
                 : popup && [...popup.targets.values()].some(target => !/^https?:\/\//u.test(target.url)) ? 'popup_no_address'
                 : popup && [...popup.targets.values()].some(target => target.delegated && !popup.gestures.has(target.url)) ? 'popup_no_gesture'
-                : popup?.targets.size ? 'popup_unconfirmed'
-                : popup?.observed ? 'popup_unmatched' : 'button_no_destination';
+                : popup?.targets.size ? [...popup.targets.values()].findLast(target => target.stage)?.stage ?? 'popup_unconfirmed'
+                : 'button_no_destination';
               failure.attachmentDiagnostic = { stage };
             }
             reject(failure);
@@ -3717,9 +3752,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               parents.add(parent.target.frameId);
               initiators.add(new URL(parent.origin ?? origin).hostname);
             }
-            pendingFileLink.popup = { existing, initiators: [...initiators], parents, children: new Map(), gestures: new Set(),
+            pendingFileLink.popup = { existing, initiators: [...initiators], parents, children: new Map(), peers: new Map(), gestures: new Set(),
               stop: chrome.runtime.getURL('attachment-stop.html?' + crypto.randomUUID()),
               targets: new Map(), redirects: new Map() };
+            await watchPopupSources(pendingFileLink, location.path);
             guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
             await guardUpdate;
           }
@@ -3783,6 +3819,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           }
           try {
             if (intercepting) await command(f.tabId, 'Fetch.enable', documentResponses);
+            if (popup?.peers.size) await Promise.all([...popup.peers.values()].map(documentId =>
+              chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { documentId }).catch(() => {})));
             for (const documentId of delegates?.keys() ?? []) {
               await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { documentId }).catch(() => {});
             }

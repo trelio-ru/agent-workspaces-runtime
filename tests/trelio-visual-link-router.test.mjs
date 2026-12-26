@@ -306,6 +306,43 @@ test('attachment receiver registers synchronously and forwards only the active n
   assert.equal(onMessage, undefined);
 });
 
+test('a relay receipt belongs only to the live selected window and to messages after its press', () => {
+  const viewer = {}, neighbour = {};
+  let receive, observe, now = 10;
+  const origin = 'https://viewer.test', until = Date.now() + 5000;
+  const window = { origin, top: { frames: [neighbour, viewer] },
+    addEventListener(name, listener) { assert.equal(name, 'message'); observe = listener; },
+    removeEventListener() { observe = undefined; } };
+  vm.runInNewContext(`(${visualAttachmentReceiver.toString()})();`, {
+    window, Date, performance: { timeOrigin: 1000, now: () => now },
+    chrome: { runtime: { onMessage: { addListener(listener) { receive = listener; } } } },
+    setTimeout, clearTimeout,
+  });
+  const request = message => {
+    let reply;
+    receive(message, {}, result => { reply = result; });
+    return reply;
+  };
+  const arm = { kind: 'watch_attachment_relay', origin, path: [1], until };
+  const check = { kind: 'verify_attachment_relay', pressedAt: 1020, until };
+  const event = { isTrusted: true, source: viewer, origin, get data() { assert.fail('private application data'); } };
+  assert.equal(request({ ...arm, origin: 'https://other.test' }).ready, false);
+  assert.equal(request(arm).ready, true);
+  observe(event);
+  now = 30;
+  assert.equal(request(check).relayed, false, 'a message delivered during hover is too early');
+  observe({ isTrusted: true, origin, source: neighbour });
+  observe({ isTrusted: true, origin: 'https://other.test', source: viewer });
+  observe({ isTrusted: false, origin, source: viewer });
+  assert.equal(request(check).relayed, false);
+  observe(event);
+  assert.equal(request(check).relayed, true);
+  assert.equal(request({ ...check, until: until + 1 }).relayed, false);
+  request({ kind: 'cancel_attachment_click' });
+  assert.equal(observe, undefined);
+  assert.equal(request(check).relayed, false);
+});
+
 test('popup router changes window.open only during one explicit trusted file click and restores it', () => {
   const messages = [], timers = []; let message, click, calls = 0, now = 1000;
   const nativeOpen = () => { calls++; return 'native'; };

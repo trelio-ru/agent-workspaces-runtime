@@ -2206,7 +2206,22 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
       runtime: { id: 'fixture', getURL: name => 'chrome-extension://fixture/' + name,
         onMessage: { addListener(fn) { onMessage = fn; } } },
       webNavigation: { onCreatedNavigationTarget: { addListener(fn) { onTarget = fn; } },
-        onCommitted: { addListener(fn) { onCommit = fn; } } },
+        onCommitted: { addListener(fn) { onCommit = fn; } },
+        async getAllFrames({ tabId }) {
+          assert.equal(tabId, 1);
+          if (mode !== 'viewer') return [];
+          // Same URL in a different branch or even beneath the viewer.
+          // An existing document still has to prove the handoff.
+          const url = 'https://example.test/viewer';
+          return [
+            { frameId: 8, documentId: 'grandchild', parentFrameId: 7, parentDocumentId: 'child', url },
+            { frameId: 7, documentId: 'child', parentFrameId: 3, parentDocumentId: 'viewer', url },
+            { frameId: 2, documentId: 'sibling', parentFrameId: 0, parentDocumentId: 'host', url },
+            { frameId: 3, documentId: 'viewer', parentFrameId: 0, parentDocumentId: 'host', url },
+            { frameId: 4, documentId: 'peer', parentFrameId: 0, parentDocumentId: 'host', url },
+            { frameId: 0, documentId: 'host', url },
+          ];
+        } },
       downloads: { onCreated: events, onDeterminingFilename: events },
       scripting: { async executeScript({ target, world, func, args }) {
         assert.equal(target.tabId, 1);
@@ -2272,12 +2287,27 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
                 gesture(url, true);
               }
               if (popupCase === 'parent') target.sourceFrameId = 0;
+              if (popupCase === 'loaded-child') {
+                target.sourceFrameId = 8;
+                redirect.initiator = 'https://example.test';
+                gesture(url, true);
+              }
+              if (popupCase === 'relay' || popupCase === 'sync') {
+                target.sourceFrameId = 4;
+                redirect.initiator = 'https://example.test';
+                gesture(url, true);
+              }
               // Neither another frame, an existing tab, a previous stop nor
               // a POST may supply a file, even with the exact requested URL.
-              onCommit({ tabId: 1, frameId: 2, parentDocumentId: 'sibling', documentId: 'unrelated' });
+              if (popupCase !== 'relay') onCommit({ tabId: 1, frameId: 2, parentDocumentId: 'sibling', documentId: 'unrelated' });
               onTab({ id: 2 });
               onTarget({ ...target, sourceFrameId: 2, tabId: 2 });
-              onRedirect({ ...redirect, tabId: 2 });
+              onRedirect({ ...redirect, tabId: 2,
+                initiator: popupCase === 'sync' ? 'https://other.example.test' : redirect.initiator });
+              // A competing sibling may share the browser activation.
+              // Let its checks finish before offering the actual target.
+              await new Promise(resolve => setImmediate(resolve));
+              assert.deepEqual(removedPopups, []);
               onTarget({ ...target, tabId: 1 });
               if (popupCase !== 'tab-last') onTab({ id: 3 });
               if (popupCase === 'redirect-first') onRedirect(redirect);
@@ -2486,11 +2516,22 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
             assert.equal(target.documentId, 'viewer');
             fileNonce = message.nonce;
           }
+          if (message.kind === 'watch_attachment_relay') {
+            assert.deepEqual(Object.keys(message).sort(), ['kind', 'origin', 'path', 'until']);
+            assert.equal(message.origin, 'https://example.test');
+            assert.deepEqual([...message.path], [1]);
+            return { ready: true };
+          }
+          if (message.kind === 'verify_attachment_relay') {
+            return { relayed: target.documentId === 'peer' && popupCase === 'relay'
+              || target.documentId === 'grandchild' && popupCase === 'loaded-child' };
+          }
           if (message.kind === 'verify_attachment_press') {
             assert.equal(target.documentId, 'viewer');
             assert.equal(message.nonce, fileNonce);
             verifiedPress++;
-            return { pressed: !!popupCase && popupCase !== 'unconfirmed' };
+            return { pressed: !!popupCase && popupCase !== 'unconfirmed',
+              consumed: ['sync', 'relay', 'loaded-child'].includes(popupCase), consumedInInput: popupCase === 'sync' };
           }
           if (message.kind === 'resolve_attachment_link') return mode.startsWith('direct')
             ? { url: mode === 'direct-foreign' ? direct.replace('direct.test', 'direct.test.other')
@@ -2710,7 +2751,8 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   const selected = await dispatch('download-attachment', { frameId: viewer.frameId, x: 10, y: 20 });
   assert.equal(selected.file?.dataBase64, 'AQID', selected.reason);
   assert.equal(verifiedPress, 1);
-  for (popupCase of ['root', 'tab-last', 'target-first', 'redirect-first', 'unconfirmed', 'parent', 'child']) {
+  for (popupCase of ['root', 'tab-last', 'target-first', 'redirect-first', 'unconfirmed', 'parent', 'child',
+    'loaded-child', 'relay', 'sync']) {
     currentUrl = 'https://example.test/';
     const before = routed.length;
     const fresh = await dispatch('read-text');
