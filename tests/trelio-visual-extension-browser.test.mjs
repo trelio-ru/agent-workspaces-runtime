@@ -2985,19 +2985,34 @@ test('an existing child can open a delegated download but cannot spend shared ac
         response.end(`<!doctype html><body>Top-level export
           <button style="position:absolute;left:10px;top:55px;width:150px;height:48px"
             onclick="frames[0].postMessage('open',location.origin)">Download</button>
-          <button style="position:absolute;left:10px;top:140px;width:150px;height:48px">No download</button>
-          <iframe hidden src="/helper"></iframe>`);
+          <button id="unavailable" style="position:absolute;left:10px;top:140px;width:150px;height:48px">Unavailable</button>
+          <button id="idle" style="position:absolute;left:10px;top:220px;width:150px;height:48px">No download</button>
+          <iframe hidden src="/helper"></iframe>
+          <span id="draft"></span>
+          <script>
+            document.getElementById('unavailable').onclick = () => {
+              const draft = document.getElementById('draft');
+              draft.textContent = 'Unsaved conversation draft';
+              // A 204 can cancel the navigation after the source has
+              // already run its unload preparation. Observe that attempt
+              // without blocking it or displaying a confirmation dialog.
+              addEventListener('beforeunload', () => { draft.textContent = ''; }, { once: true });
+              frames[0].postMessage('unavailable', location.origin);
+            };
+          </script>`);
       } else if (request.url === '/helper') {
         response.writeHead(200, { 'Content-Type': 'text/html' });
-        // Both opens consume Chromium's transient activation in the same
-        // origin. Only the first is delegated by the clicked document. The
-        // second polls for activation independently of the message handler.
+        // All three opens consume Chromium's transient activation. Only
+        // the first two are delegated by the clicked document. The timer
+        // polls for activation independently of the message handler.
         response.end(`<!doctype html><script>
           window.onmessage = event => {
-            if (event.source === parent && event.data === 'open') window.open('/original', '_blank');
+            if (event.source !== parent) return;
+            if (event.data === 'open') window.open('/original', '_blank');
+            if (event.data === 'unavailable') window.open('/unavailable', '_blank');
           };
           const timer = setInterval(() => {
-            if (!navigator.userActivation.isActive || !parent.document.querySelector('button + button:hover')) return;
+            if (!navigator.userActivation.isActive || !parent.document.querySelector('#idle:hover')) return;
             clearInterval(timer);
             window.open('/unrelated', '_blank');
           }, 30);
@@ -3006,6 +3021,9 @@ test('an existing child can open a delegated download but cannot spend shared ac
         response.writeHead(204); response.end();
       } else {
         requests.push([request.method, request.url]);
+        // A complete error response avoids Chromium retrying a dropped
+        // connection independently of the worker under test.
+        if (request.url === '/unavailable') return response.writeHead(503, { 'Cache-Control': 'no-store' }).end();
         response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': original.length,
           'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="original.png"' });
         response.end(original);
@@ -3032,10 +3050,15 @@ test('an existing child can open a delegated download but cannot spend shared ac
       const selected = await download(75);
       assert.equal(selected.kind, 'trelio.browser-file/v1', selected.attachmentDiagnostic?.stage ?? selected.reason);
       assert.deepEqual(await fs.readFile(selected.filePath), original);
-      const background = await download(160);
+      const unavailable = await download(160);
+      assert.equal(unavailable.reason, 'attachment_unsupported', JSON.stringify(unavailable.attachmentDiagnostic));
+      const source = await browser.call('read-text');
+      assert.equal(source.state, 'ready', source.reason);
+      assert.match(source.text, /Unsaved conversation draft/u);
+      const background = await download(240);
       assert.equal(background.reason, 'attachment_link_required');
       assert.deepEqual(background.attachmentDiagnostic, { stage: 'popup_no_relay' });
-      assert.deepEqual(requests, [['GET', '/original']]);
+      assert.deepEqual(requests, [['GET', '/original'], ['GET', '/unavailable']]);
     } finally {
       await browser?.close().catch(() => browser.abort());
       await fixture.stop();

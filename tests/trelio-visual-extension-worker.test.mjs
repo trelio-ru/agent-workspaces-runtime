@@ -2221,8 +2221,13 @@ test('lost file-selection acknowledgement consumes the original frame and never 
   assert.equal(JSON.stringify(sent).includes('PRIVATE_NATIVE_LOST_REPLY'), false);
 });
 
-test('one file-menu click routes a native GET or the exact signed PDF form submission', async () => {
+test('one file-menu click routes a native GET or the exact signed PDF form submission', () => exerciseFileMenu(false));
+test('standalone popup keeps a split download in the stopped tab and verifies the final HTTP response',
+  () => exerciseFileMenu(true));
+
+async function exerciseFileMenu(standaloneBrowser) {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
+  let onResponse, popupAddress, receipt;
   let onMessage, fileNonce, delegateNonce, verifiedPress = 0;
   let onTarget, onCommit, onRedirect, onMainRequest, onTab, popupCase, parentContinued = 0;
   const removedPopups = [];
@@ -2305,6 +2310,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
         async sendCommand(_source, method, args) {
           if (method === 'Page.getFrameTree') {
             assert.ok(!paused, 'a provisional child or main frame can wait on the paused GET');
+            if (_source.tabId === 3) return { frameTree: { frame: { id: 'popup', loaderId: 'blank', url: popupAddress } } };
             return { frameTree: { frame: { id: 'main', loaderId: 'original', mimeType: 'text/html', url: currentUrl } } };
           }
           if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600, pageX: 0, pageY: 0 },
@@ -2520,7 +2526,8 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
         } },
       webRequest: { onBeforeRequest: { addListener(fn) { onMainRequest = fn; } },
         onBeforeRedirect: { addListener(fn) { onRedirect = fn; } },
-        onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
+        onHeadersReceived: { addListener(fn, _filter, extra) { if (!extra) onResponse = fn; } } },
+      cookies: { onChanged: events, async getAll() { return []; } },
       declarativeNetRequest: {
         async getSessionRules() { return rules; },
         async updateSessionRules(update) { rules = update.addRules; },
@@ -2539,6 +2546,28 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
         async query() { return [{ id: 1, url: currentUrl, status: 'complete' }]; },
         async get() { return { id: 1, url: currentUrl, status: 'complete' }; },
         async update(_id, input) {
+          if (standaloneBrowser && mode === 'viewer') {
+            assert.equal(_id, 3, 'the source document must never navigate');
+            popupAddress = input.url;
+            if (popupAddress !== 'about:blank') {
+              assert.equal(popupAddress, 'https://example.test/original');
+              const root = { tabId: 3 };
+              const request = { ...root, frameId: 0, method: 'GET', initiator: 'chrome-extension://fixture' };
+              const url = popupAddress + '?key=PRIVATE';
+              nativeEvent(root, 'Page.frameStartedNavigating', { frameId: 'popup', loaderId: 'selected', url: popupAddress });
+              onMainRequest({ ...request, requestId: 'initial', url: popupAddress });
+              onMainRequest({ ...request, requestId: 'final', url });
+              onResponse({ ...request, requestId: receipt === 'old' ? 'initial' : 'final',
+                tabId: receipt === 'tab' ? 1 : 3, url: receipt === 'address' ? popupAddress : url,
+                statusCode: receipt === 'status' ? 302 : 200 });
+              queueMicrotask(() => nativeEvent(root, 'Fetch.requestPaused', {
+                requestId: 'file', frameId: 'popup', resourceType: 'Document',
+                request: { url, method: 'GET' }, responseStatusCode: 200,
+                responseHeaders: [{ name: 'Content-Type', value: 'application/octet-stream' }],
+              }));
+            }
+            return { id: _id, url: popupAddress, status: 'complete' };
+          }
           currentUrl = input.url || currentUrl;
           if (currentUrl === direct) {
             exactFileRequests++;
@@ -2696,6 +2725,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
       }
     } };
   startWorker({ origins: ['https://example.test', 'https://drive.google.com', 'https://drive.usercontent.google.com', 'https://docs.google.com'],
+    standaloneBrowser, externalNavigation: standaloneBrowser,
     domains: [], matches: ['https://example.test/*', 'https://drive.google.com/*', 'https://drive.usercontent.google.com/*', 'https://docs.google.com/*'],
     initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text',
     attachmentDownloads: true, attachmentRedirectDomains: ['download.test', 'googleusercontent.com'],
@@ -2735,6 +2765,26 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   // Restoring cookies acknowledges its command before the worker publishes
   // its independent readiness signal for ordinary browser commands.
   await waitForWorkerMessage('bootstrap', message => message.kind === 'hello');
+  if (standaloneBrowser) {
+    mode = 'viewer';
+    popupCase = 'sync';
+    currentUrl = 'https://example.test/';
+    for (receipt of ['old', 'tab', 'address', 'status', 'current']) {
+      const observation = await dispatch('read-text');
+      const result = await dispatch('download-attachment', { frameId: observation.frameId, x: 10, y: 20 });
+      if (receipt === 'current') assert.equal(result.file?.dataBase64, 'AQID', result.reason);
+      else {
+        assert.equal(result.reason, 'navigation_blocked', receipt + ' ' + result.reason);
+        assert.equal(result.attachmentDiagnostic.code, 'request_unconfirmed');
+        assert.equal(reads, 0);
+      }
+      assert.deepEqual(removedPopups.splice(0), [3]);
+      assert.equal(currentUrl, 'https://example.test/');
+    }
+    assert.equal(reads, 1);
+    assert.doesNotMatch(JSON.stringify(sent), /PRIVATE/);
+    return;
+  }
   for (const [next, reason] of [['main', null], ['iframe', null], ['post', 'attachment_link_required'],
     ['foreign', 'attachment_link_required'], ['navigate', 'stale_frame'], ['cdn', null],
     ['cdn-file-scope', null], ['cdn-html', 'attachment_unsupported'], ['cdn-foreign', 'navigation_blocked']]) {
@@ -2940,7 +2990,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
     }
   }
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
-});
+}
 
 test('document response guard distinguishes redirects from final resources without revealing headers', () => {
   const header = (name, value) => ({ name, value });

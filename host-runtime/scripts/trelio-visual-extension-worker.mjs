@@ -676,9 +676,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (redirect.initiator !== (pending.viewerOrigin ?? pending.origin)) { target.stage = 'popup_origin_mismatch'; return; }
     }
     pending.claimed = true;
-    // Only this stopped tab belongs to the click. Its teardown belongs to
-    // cleanup, not to destination discovery. Never wait for tabs.remove()
-    // on the press timer or let cleanup open a second destination.
+    // Only this pre-network target belongs to the press. Its lifetime can
+    // be transferred to the receiver after the source confirms the click.
     popup.stoppedTab = tabId;
     void target.pressed.then(pressed => {
       if (!pressed || Date.now() >= pending.until) pending.reject(Error('stale_frame'));
@@ -716,6 +715,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       else {
         navigation.requestId = details.requestId;
         navigation.httpUrl = details.url.split('#', 1)[0];
+        navigation.response = undefined;
       }
     }
     if (tabBudget.contains(details.tabId)) mainHttpRequests.set(details.tabId, details.requestId);
@@ -754,6 +754,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }, mainDocuments);
   chrome.webRequest.onHeadersReceived.addListener(details => {
     const url = new URL(details.url);
+    // An isolated tab has no page capable of starting its own request.
+    // Bind the final HTTP status to its current GET without reading any
+    // response header values. Fetch sees the same response after this event.
+    const download = pendingAttachment;
+    const navigation = download?.navigation;
+    if (download?.isolated && navigation && download.tabId === details.tabId && details.frameId === 0
+      && details.method === 'GET' && details.requestId === navigation.requestId
+      && details.url.split('#', 1)[0] === navigation.httpUrl)
+      navigation.response = { requestId: details.requestId, status: details.statusCode };
     if (url.protocol === 'https:' && allowed(details.url) && mainHttpRequests.get(details.tabId) === details.requestId
       && details.statusCode >= 400 && details.statusCode <= 599) {
       url.hash = '';
@@ -1652,6 +1661,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     const navigation = download.navigation;
     const exact = url.href === download.expectedUrl;
+    // A committed document ends isolation even if it navigates again to
+    // the very same URL. The original viewer is never the receiving root.
+    if (download.isolated && download.generation !== navigationGeneration(download.tabId))
+      refuse('navigation_replaced');
     if (exact && !navigation?.changedRequest) return;
 
     // A browser-local redirect has no Location for Fetch to compare.
@@ -1663,9 +1676,17 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (navigation.failure) refuse(navigation.failure);
     // A second job needs the original root loader and the interception of
     // the latest GET. Even an exact address cannot replace either proof.
-    if (navigation.changedRequest && (!navigation.loaderId || !navigation.interception
-      || navigation.interception.webId !== navigation.requestId
-      || navigation.interception.fetchId !== params.requestId)) refuse('request_replaced');
+    if (navigation.changedRequest) {
+      if (download.isolated) {
+        // No site document may have committed in the transfer tab. Its
+        // unique blank root, the extension-initiated GET and the native
+        // response for that GET take the place of a second Fetch pause.
+        if (navigation.response?.requestId !== navigation.requestId
+          || navigation.response.status !== params.responseStatusCode) refuse('request_unconfirmed');
+      } else if (!navigation.loaderId || !navigation.interception
+        || navigation.interception.webId !== navigation.requestId
+        || navigation.interception.fetchId !== params.requestId) refuse('request_replaced');
+    }
     const hop = download.redirect;
     // A visible redirect supplies a stronger binding than timing or
     // origin. Fetch links the response to the exact previous interception,
@@ -1971,6 +1992,27 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!finished && itemId !== undefined) await chrome.downloads.cancel(itemId).catch(() => {});
     }
   }
+  // Keep a native popup transfer inside its own browser target. Loading a
+  // viewer URL in the source tab would involve that page's navigation,
+  // timers and service worker and could replace the conversation on error.
+  // This is the tab already counted and stopped by DNR, never a retry.
+  async function downloadInStoppedTab(source, tabId, candidate, until, signal, suggestedName) {
+    let keepViewer = false;
+    try {
+      const tab = await inertTab({ id: tabId }, until);
+      await attach(tab.id);
+      const { frameTree: { frame: root } } = await command(tab.id, 'Page.getFrameTree');
+      if (root.url !== 'about:blank' || !root.id) throw Error('stale_frame');
+      const target = { tabId: tab.id, mainFrameId: root.id, origin: source.origin,
+        generation: navigationGeneration(tab.id), source, retainViewer() { keepViewer = true; } };
+      return await downloadOriginal(target, candidate, false, until, signal, suggestedName);
+    } finally {
+      // A legitimate HTML viewer belongs to the ordinary browser. Every
+      // other outcome, including an aborted provisional navigation, must
+      // retire only this tab and preserve the original chat.
+      if (!keepViewer && tabBudget.contains(tabId)) await chrome.tabs.remove(tabId);
+    }
+  }
   async function downloadOriginal(f, candidate, audioOnly, until, signal, suggestedName) {
     signal?.throwIfAborted();
     if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
@@ -1995,6 +2037,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     let timer, abort;
     const promise = new Promise((resolve, reject) => {
       const download = { tabId: f.tabId, mainFrameId: f.mainFrameId, audioOnly, until, resolve, reject, signal,
+        isolated: !!f.source, generation: f.generation,
         transfer: transfers.get(signal), expectedUrl: url.href, explicitRequired, downloadOnlyUrl, redirectCount: 0, suggestedName };
       const arm = () => {
         clearTimeout(timer);
@@ -2013,18 +2056,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     promise.catch(() => {});
     let observing = false;
     try {
-      await credentialGuard(f.tabId);
-      if (navigationGeneration(f.tabId) !== f.generation && f.generation !== undefined) throw Error('stale_frame');
+      // The only document with credentials or user input is the original
+      // viewer. A fresh about:blank does not have a content adapter.
+      await credentialGuard((f.source ?? f).tabId);
+      if (f.source) assertInputCurrent(f.source);
+      assertInputCurrent(f);
       guardUpdate = guardUpdate.then(() => installRules()); await guardUpdate;
       // Limit the two-stage observer to this explicit file GET. The click
       // router has already been disarmed, and this observer never fulfills,
       // redirects or repeats a request. Ordinary browsing stays response-only.
-      if (ownOrigin && filePolicy && !guardFailed) {
+      if (ownOrigin && filePolicy && !f.source && !guardFailed) {
         observing = true;
         await command(f.tabId, 'Fetch.enable', documentTransfers);
       }
       if (guardFailed || Date.now() >= until) throw Error('operation_failed');
       signal?.throwIfAborted();
+      if (f.source) assertInputCurrent(f.source);
       assertInputCurrent(f);
       // Begin collecting native navigation evidence only at dispatch. It
       // belongs to this transfer and expires with pendingAttachment.
@@ -2034,11 +2081,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // audio, CDN exceptions and resources requiring explicit headers
       // still need the response guard. Retain no state across operations.
       if (pendingAttachment.navigation && !explicitRequired && !pendingAttachment.transfer?.preview)
-        Object.assign(pendingAttachment, { origin: f.origin, generation: f.generation, inputAt: Date.now(),
+        Object.assign(pendingAttachment, { origin: f.origin, inputAt: Date.now(),
           nativeExtensions: new Map(), responseExtensions: new Map() });
       pendingAttachment.receiver = 'waiting';
       await chrome.tabs.update(f.tabId, { url: url.href });
       const result = await promise;
+      if (result.viewer === true) f.retainViewer?.();
       return result.viewer === true ? captureDefault() : result;
     } finally {
       clearTimeout(timer); pendingAttachment = undefined;
@@ -3820,7 +3868,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       signal?.throwIfAborted();
       // A visible Blob link has no network body for Fetch to receive.
       // Let the exact requested click start the native browser transfer.
-      let candidate = link?.url;
+      let candidate = link?.url, transferTab;
       if (candidate?.startsWith('blob:') && nativeAttachmentUrl(candidate, origin)) candidate = undefined;
       const transfer = transfers.get(signal);
       // Buttons can issue POSTs or create one-use exports. Never simulate
@@ -4005,14 +4053,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { documentId }).catch(() => {});
             }
             if (!pdfFormPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, target).catch(() => {});
+            // Standalone popup destinations were stopped at the network
+            // boundary. Only hand over after the routing rule and all click
+            // listeners have been removed. Signed skills retain their
+            // reviewed single-tab observation and origin contract.
+            if (config.standaloneBrowser && config.attachmentFilePolicy && typeof candidate === 'string'
+              && !guardFailed && popup?.stoppedTab !== undefined) transferTab = popup.stoppedTab;
           } finally {
-            // The five-second arm has ended, including on failure. Close
-            // only the correlated inert target before requesting any bytes.
-            // The normal tab budget still counts the opening.
-            if (popup?.stoppedTab !== undefined) await chrome.tabs.remove(popup.stoppedTab);
+            // Successful native popup selection transfers ownership of
+            // the stopped tab to the file receiver. Every other path
+            // releases it here, including an unconfirmed press.
+            if (popup?.stoppedTab !== undefined && transferTab === undefined) await chrome.tabs.remove(popup.stoppedTab);
           }
         }
       }
+      if (transferTab !== undefined) return downloadInStoppedTab({ ...f, generation, origin }, transferTab, candidate,
+        Math.min(Date.now() + 30_000, config.deadlineAt), signal, link?.suggestedName);
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');
       let href;
       try { href = new URL(candidate, tab.url).href; } catch { throw attachmentNavigationBlocked('initial_url'); }
@@ -4321,6 +4377,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   // report one closed stage rather than disappear into a socket timeout.
   // Reconnection only repeats readiness, never the initial navigation.
   connect();
+  async function inertTab(target, until) {
+    // An extension resource and a privileged new-tab page cannot receive
+    // an ordinary Document guard. Commit a blank, scriptless page before
+    // attaching. Chrome can acknowledge tabs.update before the commit.
+    if (target.url !== 'about:blank') target = await chrome.tabs.update(target.id, { url: 'about:blank' });
+    while ((target.status === 'loading' || target.url !== 'about:blank') && Date.now() < until) {
+      await pause(100);
+      target = await chrome.tabs.get(target.id);
+    }
+    if (target.url !== 'about:blank' || target.status === 'loading') throw Error('document_blocked');
+    return target;
+  }
   async function installRules() {
       // Attachment rules always outrank origin allow rules. The MIME-only
       // fallback stays strict for new/unattached tabs. An owned tab and its
@@ -4434,10 +4502,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // tabs.update may acknowledge before that commit, so poll only the native
       // URL/status metadata under the original lease, never page code/selectors.
       startupProgress('blank_commit');
-      if (initial.url !== 'about:blank') initial = await chrome.tabs.update(initial.id, { url: 'about:blank' });
-      const blankUntil = Math.min(Date.now() + 30_000, config.deadlineAt);
-      while ((initial.status === 'loading' || initial.url !== 'about:blank') && Date.now() < blankUntil) { await pause(100); initial = await chrome.tabs.get(initial.id); }
-      if (initial.url !== 'about:blank' || initial.status === 'loading') throw Error('document_blocked');
+      initial = await inertTab(initial, Math.min(Date.now() + 30_000, config.deadlineAt));
       startupProgress('debugger_attach');
       await attach(initial.id);
       startupProgress('initial_navigation');
