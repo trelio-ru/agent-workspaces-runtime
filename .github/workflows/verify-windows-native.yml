@@ -1,0 +1,35 @@
+name: Native browser preparation on Windows
+on:
+  push:
+    branches: ['codex/ci-win-native-b98805cb']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify exact tested source
+        shell: pwsh
+        run: |
+          $expected = 'b98805cb68ff6bc9191390f678a139d280e069fb'
+          if ((git rev-parse HEAD^) -ne $expected) { throw 'Unexpected parent' }
+          git diff --exit-code $expected HEAD -- . ':!.github/workflows/verify-windows-native.yml'
+          if ($LASTEXITCODE -ne 0) { throw 'Test inputs changed' }
+          Write-Host "Verified $expected"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build native dependencies from this version
+        shell: pwsh
+        run: ./scripts/build-windows-private-worker.ps1
+      - name: Test Windows UI Automation and protected browser transport
+        run: node tests/trelio-secret-browser-native.test.mjs
+      - name: Test subscription sources and delivery
+        if: always() && !cancelled()
+        run: node --test tests/trelio-subscription-sources.test.mjs tests/trelio-subscription-codex.test.mjs tests/trelio-subscription-scheduler.test.mjs tests/trelio-subscriptions.test.mjs
