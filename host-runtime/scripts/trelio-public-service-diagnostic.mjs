@@ -9,6 +9,10 @@ const ENDPOINTS = Object.freeze([
   { name: "authorization_server", path: "/.well-known/oauth-authorization-server", field: "issuer", suffix: "", expectedStatus: 200 },
 ]);
 const RETRY_DELAYS_MS = Object.freeze([0, 2_000, 5_000, 15_000]);
+// The three independent endpoints run concurrently. Each round includes
+// reading the bounded metadata body, so a slow body cannot get a fresh clock
+// after the headers arrive. The MCP stage covers all four rounds and pauses.
+const PUBLIC_REQUEST_TIMEOUT_MS = 30_000;
 const RESPONSE_LIMIT_BYTES = 16 * 1024;
 
 const readMetadata = async (response) => {
@@ -59,7 +63,7 @@ export const diagnosePublicTrelioService = async (origin, {
       }
     }
     const checks = await Promise.all(pending.map(async (endpoint) => {
-      const deadline = AbortSignal.timeout(3_000);
+      const deadline = AbortSignal.timeout(PUBLIC_REQUEST_TIMEOUT_MS);
       const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
       let response;
       try {

@@ -31,7 +31,7 @@ if (root) for (const [skill, variable, ready] of [['yandex-search', 'yandexPacin
   assert.ok(snippet, `Missing exact ${skill} pacing source`);
   factories.push([skill, deps => {
     const scope = vm.createContext({ Math: { floor: Math.floor, ceil: Math.ceil, random: deps.random }, performance: { now: deps.now }, setTimeout: deps.setTimer });
-    vm.runInContext(snippet, scope, { timeout: 1000 });
+    vm.runInContext(snippet, scope, { timeout: 60_000 });
     const actual = scope[variable];
     return { submit: callback => actual.submit(callback), observe: callback => actual.observe(callback), resultsReady: () => actual[ready]() };
   }]);

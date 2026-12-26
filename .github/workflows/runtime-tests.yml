@@ -108,7 +108,7 @@ jobs:
             # package hashes with the image's unchanged Ubuntu keyring.
             alternate_archive=https://mirrors.edge.kernel.org/ubuntu
             probe_archive() {
-              curl --fail --silent --show-error --head --connect-timeout 5 --max-time 10 --output /dev/null "$1/dists/$VERSION_CODENAME/InRelease"
+              curl --fail --silent --show-error --head --connect-timeout 30 --max-time 60 --output /dev/null "$1/dists/$VERSION_CODENAME/InRelease"
             }
             if ! probe_archive "$archive"; then
               probe_archive "$alternate_archive"
@@ -119,7 +119,7 @@ jobs:
           # Playwright's install-deps invokes APT again, so the same bounded
           # network policy must cover both installers. A failed index refresh
           # fails this gate instead of silently continuing with stale indexes.
-          printf '%s\n' 'Acquire::Retries "1";' 'Acquire::http::Timeout "20";' 'Acquire::https::Timeout "20";' 'APT::Update::Error-Mode "any";' | sudo tee /etc/apt/apt.conf.d/99trelio-ci-network >/dev/null
+          printf '%s\n' 'Acquire::Retries "1";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' 'APT::Update::Error-Mode "any";' | sudo tee /etc/apt/apt.conf.d/99trelio-ci-network >/dev/null
           sudo apt-get update
           sudo apt-get install -y dbus-x11 gnome-keyring libsecret-1-0 xvfb openbox x11-utils apparmor
       - name: Install Linux Chromium dependencies
@@ -194,7 +194,7 @@ jobs:
             cleanup_fixture_wm() { kill "$fixture_wm" 2>/dev/null || true; wait "$fixture_wm" 2>/dev/null || true; }
             trap cleanup_fixture_wm EXIT
             wm_ready=false
-            wm_deadline=$((SECONDS + 5))
+            wm_deadline=$((SECONDS + 30))
             while (( SECONDS < wm_deadline )); do
               kill -0 "$fixture_wm"
               if wm_property=$(timeout 1s xprop -root _NET_SUPPORTING_WM_CHECK) && [[ "$wm_property" =~ window\ id\ \#\ 0x[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]* ]]; then

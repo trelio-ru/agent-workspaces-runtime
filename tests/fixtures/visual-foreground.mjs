@@ -172,7 +172,7 @@ export async function observeVisualForeground(signal) {
       // its desktop and the caller also verifies the exact Chromium window.
       assert.ok(Number.isInteger(pid) && pid > 0, 'owned Chromium must have a process ID');
       const observed = () => windows ? changedActors.has('chromium') : activated.has(pid);
-      const deadline = Date.now() + 2000;
+      const deadline = Date.now() + 30_000;
       while (!observed() && Date.now() < deadline) await sleep(25, undefined, { signal });
       assert.ok(observed(), 'native foreground must corroborate the focused receipt for owned Chromium');
     },

@@ -229,8 +229,8 @@ const REMOTE_MCP_CONTEXT_OPERATIONS = {
   "prompts/list": { kind: "prompts", fields: ["cursor"] },
   "prompts/get": { kind: "prompts", fields: ["name", "arguments"] },
 };
-const REMOTE_REQUEST_TIMEOUT_MS = 20_000;
-const TRELIO_RESOLVE_TIMEOUT_MS = 20_000;
+const REMOTE_REQUEST_TIMEOUT_MS = 30_000;
+const TRELIO_RESOLVE_TIMEOUT_MS = 30_000;
 
 const isOAuthWriteSchemaVersion = (version) =>
   version === REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION
@@ -274,18 +274,20 @@ const nativeTrelioToolBudget = (name, capabilities, requestClient) => {
     timeoutMs, message: `Fippo не завершил поиск за ${timeoutMs / 1000} секунд.`,
   }) };
 };
-// The stable loader may wait up to ninety seconds for a racing updater and
-// then perform four bounded fifteen-second network attempts. Keep the outer
-// handoff deadline above that complete verified path instead of killing a
-// healthy convergence halfway through its required retries.
-const HOST_RUNTIME_UPDATE_TIMEOUT_MS = 180_000;
-const HOST_RUNTIME_MCP_INITIALIZE_TIMEOUT_MS = 10_000;
-const HOST_RUNTIME_MCP_CLOSE_TIMEOUT_MS = 5_000;
+// An explicit update may wait 90s for another updater and use 120s for
+// network requests. Leave room for verification and installation too.
+// A handoff starts another signed loader, so its initialize gets the same
+// startup allowance as a new Codex connection. Closing is cleanup only.
+const HOST_RUNTIME_UPDATE_TIMEOUT_MS = 300_000;
+const HOST_RUNTIME_MCP_INITIALIZE_TIMEOUT_MS = 120_000;
+const HOST_RUNTIME_MCP_CLOSE_TIMEOUT_MS = 30_000;
 const HOST_RUNTIME_MCP_IDLE_CHECK_MS = 30_000;
 const HOST_RUNTIME_MCP_IDLE_RETRY_MS = 5 * 60_000;
 
 const CREDENTIAL_SETUP_TIMEOUT_MS = 10 * 60 * 1000;
-const CREDENTIAL_BROWSER_HANDOFF_TIMEOUT_MS = 7_500;
+// OS acceptance can precede the first request from a cold browser.
+// This wait ends at the nonce-bearing GET, before the human input window.
+const CREDENTIAL_BROWSER_HANDOFF_TIMEOUT_MS = 30_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const SKILL_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const STABLE_VERSION_PATTERN = /^\d+\.\d+\.\d+$/u;
@@ -673,7 +675,7 @@ class CodexMcpTransientTransportError extends RemoteMcpHostError {
   }
 }
 
-const CODEX_MCP_HANDSHAKE_TIMEOUT_MS = 6_000;
+const CODEX_MCP_HANDSHAKE_TIMEOUT_MS = 30_000;
 const retryCodexMcpRead = (operation, signal) => withSafeTransportRetries(
   (_signal, attempt) => operation(attempt),
   { signal, isRetryable: error => error instanceof CodexMcpTransientTransportError },
@@ -747,14 +749,15 @@ const runWithAbortDeadline = async ({
 // Explicit diagnostics get their own bounded lifetime. Slow Windows startup
 // and a folder's filesystem/Git checks can legitimately outlast a business
 // call. Run these independently and leave 30s for dispatch and delivery.
-// The anonymous public probe still has a maximum 34s retry schedule.
+// The anonymous service check runs alongside local inspection. Four 30s
+// rounds plus 2/5/15s backoff take at most 142s before scheduling overhead.
 const INSTALLATION_DIAGNOSTIC_BUDGET_MS = 180_000;
 const INSTALLATION_DIAGNOSTIC_TIMEOUT_CODE = "TRELIO_INSTALLATION_DIAGNOSTIC_TIMEOUT";
 const INSTALLATION_DIAGNOSTIC_STAGE_BUDGET_MS = {
   local_components: 150_000,
   codex_hook_routing: 60_000,
   working_folder: 120_000,
-  public_service: 40_000,
+  public_service: 150_000,
 };
 
 const runInstallationDiagnosticStage = async (stage, signal, operation) => {
@@ -2796,13 +2799,15 @@ const withRemoteSession = (config, credential, httpRequest, signal, prepare, use
       let sessionId;
       let wireConfig = config;
       try {
+        // Discovery can span negotiation and several inventory pages.
+        // Its cap and any retries still share the caller's original budget.
         const { session, selection } = await withTrelioCallBudget(async prepareSignal => {
           const session = await createRemoteSession(config, credential, httpRequest, {
             signal: prepareSignal, onSessionId: id => { sessionId = id; },
           });
           wireConfig = session.wireConfig;
           return { session, selection: await prepare?.(session, prepareSignal) };
-        }, { signal: attemptSignal, timeoutMs: 18_000,
+        }, { signal: attemptSignal, timeoutMs: 45_000,
           timeoutError: () => new RemoteMcpHostError("REMOTE_MCP_TIMEOUT", "Remote MCP не ответил при открытии сессии или чтении каталога."),
         });
         return await use({
@@ -10891,12 +10896,11 @@ const CODEX_PREPARE_CONNECTION_TOOL = {
   annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
 };
 
-// The plugin gives Codex 60s for MCP startup. Allow for the loader's 25s
-// and the 3s initialize bootstrap before the first list. Subsequent lists
-// and explicit recovery get more time without changing the business limit.
-// Both deadlines cover metadata, credentials, negotiation and every page.
-const CODEX_CATALOG_STARTUP_TIMEOUT_MS = 25_000;
-const CODEX_CATALOG_RECOVERY_TIMEOUT_MS = 45_000;
+// New Codex registrations allow 120s for startup. After up to 60s in
+// the loader and a 3s optional instruction probe, even the first list can
+// use the full recovery budget. It covers credentials, all pages and any
+// safe transport retries, including a fresh handshake after a stalled one.
+const CODEX_CATALOG_TIMEOUT_MS = 45_000;
 const CODEX_RETRY_CATALOG_TOOL = {
   name: "trelio_retry_catalog",
   description: "Retry only the Fippo tool catalogue read. Does not open OAuth, change credentials or replay a business action.",
@@ -11226,8 +11230,16 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
   let reviewCapabilities;
   let toolsByName = null;
   let catalogGeneration = 0;
-  let catalogListed = false;
-  const catalog = async (signal, timeoutMs = CODEX_CATALOG_STARTUP_TIMEOUT_MS, observeStage) => {
+  let firstCatalogue = true;
+  const catalog = async (signal, observeStage) => {
+    // A pinned loader predating the new 120s client manifest may have used
+    // 25s of the 60s startup window plus the optional 3s instruction read.
+    // Reserve the last two seconds to advertise the recovery tool. Subsequent
+    // catalogue calls have no client startup limit. Never restart the clock.
+    const legacyStartup = firstCatalogue && isCodex && process.env.TRELIO_PLUGIN_ROOT
+      && process.env.TRELIO_MCP_STARTUP_PROFILE !== "120";
+    firstCatalogue = false;
+    const timeoutMs = legacyStartup ? 30_000 : CODEX_CATALOG_TIMEOUT_MS;
     const generation = ++catalogGeneration;
     const startedAt = performance.now();
     let stageStartedAt = startedAt;
@@ -11331,8 +11343,8 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         // Native Codex renders Apps. Never advertise a fallback interaction to
         // the remote session that this request transport cannot relay.
         toolsByName = null;
+        firstCatalogue = true;
         catalogGeneration++;
-        catalogListed = false;
         await connection?.close?.();
         reviewCapabilities = desktopReviewCapabilities(clientCapabilities, requestClient);
         connection = connect(reviewCapabilities, { standaloneReadRecovery });
@@ -11348,11 +11360,9 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
       if (message.method === "ping") return reply({});
       if (!connection) throw new RemoteMcpHostError("TRELIO_CODEX_CLIENT_REQUIRED", "Не согласован маршрут Codex MCP.");
       if (message.method === "tools/list") {
-        const listedConnection = connection;
         try {
-          const { tools } = await catalog(
-            signal, catalogListed ? CODEX_CATALOG_RECOVERY_TIMEOUT_MS : CODEX_CATALOG_STARTUP_TIMEOUT_MS, observeStartupStage,
-          );
+          // A list_changed notification requires a fresh ACL snapshot too.
+          const { tools } = await catalog(signal, observeStartupStage);
           return reply({ tools });
         }
         catch (error) {
@@ -11366,10 +11376,6 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
             description: `${error.failure.reason}: ${error.message} Этап: ${error.catalogTiming.stage}. ${CODEX_RETRY_CATALOG_TOOL.description}${isCodex ? " Continue this turn via trelio_read or trelio_call_tool for missing native tools." : ""}`,
           }, ...bootstrapTools], _meta: { "trelio/catalogStatus": "unavailable",
             "trelio/catalogCode": error.code, "trelio/catalogReason": error.failure.reason, "trelio/catalogTiming": error.catalogTiming } });
-        } finally {
-          // A client may re-list after list_changed. Fetch a live snapshot
-          // with the recovery budget instead of returning cached ACL data.
-          if (listedConnection === connection) catalogListed = true;
         }
       }
       if (message.method === "resources/list") {
@@ -11404,7 +11410,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         if (Object.keys(raw).length) throw new RemoteMcpHostError("TRELIO_CODEX_INPUT_INVALID", "Повтор чтения каталога не принимает параметры.");
         // One explicit read reuses the same fixed-origin OAuth transport.
         // There is no login, proof fabrication or replay of the failed action.
-        const { tools, catalogTiming } = await catalog(signal, CODEX_CATALOG_RECOVERY_TIMEOUT_MS);
+        const { tools, catalogTiming } = await catalog(signal);
         // Compare the just-read upstream catalogue with the client's own
         // tool inventory using only fixed names. A written notification is
         // not an acknowledgement from Codex or evidence of a completed read.
@@ -11428,7 +11434,7 @@ export const createDesktopOAuthMcpHandler = (nativeClient, {
         }
         const connected = await connection.connect(signal, raw.reauthorize === true);
         if (connected?.connected === false) return reply(buildTextResult(connected));
-        await catalog(signal, CODEX_CATALOG_RECOVERY_TIMEOUT_MS);
+        await catalog(signal);
         await notifyClient?.({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
         return reply(buildTextResult({ connected: true, instructions: instructions(connection.instructions?.() ?? "") }));
       }

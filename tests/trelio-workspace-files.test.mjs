@@ -220,7 +220,9 @@ test("small encrypted search files use four bounded workers; large files stay ex
     let baseline;
     for(mode of ['ready','corrupt','denied','cancel']){
       smallActive=0;maxSmall=0;largeActive=0;maxLarge=0;largeRequests=0;smallResponses=0;overlap=false;held=[];
-      controller=new AbortController();const timer=setTimeout(()=>controller.abort(),15000);
+      // Bound the whole HTTP pool, including staging. The cancellation case
+      // still aborts as soon as the fourth request reaches the barrier.
+      controller=new AbortController();const timer=setTimeout(()=>controller.abort(),30_000);
       try{
         const reading=readEncryptedWorkspaceSearchDocuments({...input,signal:controller.signal});
         if(mode==='ready'){
@@ -682,7 +684,7 @@ for (const recovery of ["unchanged", "removed", "denied", "head_changed", "revok
       return;
     }
     const progress = [];
-    const resumed = await syncCompanyContextMirror({ ...input, signal: AbortSignal.timeout(15000),
+    const resumed = await syncCompanyContextMirror({ ...input, signal: AbortSignal.timeout(30_000),
       readOnlyOnContention: recovery === "gateway_restart", onProgress: stage => progress.push(stage) });
     if (recovery === "gateway_restart") {
       assert.equal(restartedFileReads, 2, "only the failed encrypted file read repeats");

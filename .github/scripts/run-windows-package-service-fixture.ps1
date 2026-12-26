@@ -93,7 +93,7 @@ try {
   $errorTask = $childProcess.StandardError.ReadToEndAsync()
   if (!$childProcess.WaitForExit(180000)) { throw 'Owned fixture child outcome is unknown; no replay or live cleanup.' }
   $pipes = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@($outputTask, $errorTask))
-  if (!$pipes.Wait(5000)) { throw 'Owned fixture pipes remain open; no live cleanup.' }
+  if (!$pipes.Wait(30000)) { throw 'Owned fixture pipes remain open; no live cleanup.' }
   $childSettled = $true
   $exitCode = $childProcess.ExitCode
   $output = $outputTask.Result; $errors = $errorTask.Result

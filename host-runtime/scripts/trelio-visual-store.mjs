@@ -12,7 +12,9 @@ const MAX_CREDENTIAL_BYTES = 16 * 1024 * 1024;
 const MAX_CREDENTIAL_RECORD_BYTES = Math.ceil(MAX_CREDENTIAL_BYTES * 1.5);
 const MAX_PROFILE_STATE_BYTES = MAX_ENCODED_BROWSER_PROFILE_BYTES + MAX_VISUAL_COOKIE_STATE_BYTES
   + Buffer.byteLength(JSON.stringify({ schemaVersion: 2, profile: '', sessionCookies: [] })) - 2;
-const VAULT_OPERATION_MS = 15_000;
+// OS authorization may include a user prompt. The native promise still
+// has to settle before this deadline to make a key available to the caller.
+const VAULT_OPERATION_MS = 30_000;
 const MACOS_SHARED_KEYCHAIN_READ_MS = 60_000;
 const invalid = code => Object.assign(new Error(code), { code });
 const envelopeRevision = envelope => Object.keys(envelope).length ? browserSnapshotRevision(JSON.stringify(envelope)) : null;

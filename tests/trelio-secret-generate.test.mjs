@@ -236,7 +236,7 @@ const protectedFormRequest = (url, body) => new Promise((resolve, reject) => {
 const capturedFields = [{ key: "username", label: "Логин", type: "username", required: true },
   { key: "password", label: "Пароль", type: "password", required: true }];
 const protectedFormOptions = { origin: "https://trelio.example", fields: capturedFields,
-  holder: "company", browserPlatform: "darwin", handoffTimeoutMs: 200, setupTimeoutMs: 1500 };
+  holder: "company", browserPlatform: "darwin", handoffTimeoutMs: 30_000, setupTimeoutMs: 30_000 };
 const protectedFormBody = (url, values = {}) => new URLSearchParams({
   nonce: new URL(url).searchParams.get("nonce"), decision: "save",
   username: "synthetic-login", password: "  synthetic-secret  ", ...values,

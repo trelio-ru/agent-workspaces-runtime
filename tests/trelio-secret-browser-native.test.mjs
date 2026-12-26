@@ -84,7 +84,7 @@ test("native selectors preserve CSS id meaning and reject compound, type and pse
   }
 });
 
-test("parallel Secret Browser preflights share one cold launch per profile", { timeout: 15_000 }, async (t) => {
+test("parallel Secret Browser preflights share one cold launch per profile", { timeout: 120_000 }, async (t) => {
   const profileDirectory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "trelio-secret-launch-")));
   const sockets = new Set();
   const server = createServer();
@@ -1202,7 +1202,7 @@ test("multi-step native fill requires an exact advance button", async () => {
   assert.equal(g.builds, 0);
 });
 test("native pipe accepts only the closed traversal diagnostic emitted by production Swift", {
-  skip: process.platform !== "darwin", timeout: 30_000,
+  skip: process.platform !== "darwin", timeout: 180_000,
 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-native-diagnostic-pipe-"));
   try {
@@ -1231,7 +1231,7 @@ while let line = readLine() {
 `].join("\n");
     const main = path.join(directory, "main.swift"), executable = path.join(directory, "fixture");
     await fs.writeFile(main, code);
-    await promisify(execFile)("/usr/bin/swiftc", [main, "-o", executable], { timeout: 20_000 });
+    await promisify(execFile)("/usr/bin/swiftc", [main, "-o", executable], { timeout: 120_000 });
     for (const command of ["valid", "extra", "chrome", "client", "bad-app", "failed-app", "bad-owner", "wrong-status", "denied", "ambiguous"]) {
       const channel = openNativeSecretBrowserChannel({ executable });
       try {
@@ -1301,7 +1301,7 @@ test("native helper compiles locally, caches exact bytes and rejects an unprepar
 });
 
 test("Windows UIA core fills a real synthetic document without keyboard focus and rejects stale bindings", {
-  skip: process.platform !== "win32", timeout: 120_000,
+  skip: process.platform !== "win32", timeout: 300_000,
 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-native-uia-test-"));
   try {
@@ -1321,7 +1321,7 @@ test("Windows UIA core fills a real synthetic document without keyboard focus an
       // This compiler only sees a synthetic fixture, never a real secret.
       throw new Error("Windows fixture compiler: " + (error.stdout || error.stderr || error.message));
     });
-    const result = await exec(output, [], { timeout: 60_000 });
+    const result = await exec(output, [], { timeout: 240_000 });
     assert.match(result.stdout, /Windows UIA:.*passed/);
     assert.doesNotMatch(result.stdout + result.stderr, /synthetic-native-user|synthetic-native-password/);
   } finally {

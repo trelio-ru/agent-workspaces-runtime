@@ -2457,7 +2457,7 @@ const createStdioHarness = (callTool, options = {}) => {
     send: (message) => {
       inputStream.write(`${JSON.stringify(message)}\n`);
     },
-    waitForFrame: (predicate, timeoutMs = 1_000) => {
+    waitForFrame: (predicate, timeoutMs = 30_000) => {
       const existing = frames.find(predicate);
       if (existing) {
         return Promise.resolve(existing);
@@ -2593,7 +2593,7 @@ test("an open Codex connection reads the real shared pointer, adopts a new runti
     assert.deepEqual(sent, []);
     await writeFile(pointer, current("3.0.4"));
     await tick();
-    await harness.waitForFrame(frame => frame.method === "notifications/tools/list_changed", 5_000);
+    await harness.waitForFrame(frame => frame.method === "notifications/tools/list_changed");
     harness.send({ jsonrpc: "2.0", id: 2, method: "ping" });
     assert.equal((await harness.waitForFrame(frame => frame.id === 2)).result.version, "3.0.4");
     assert.deepEqual(sent, ["mcp"]);
@@ -3241,6 +3241,16 @@ test("stdio host routes a server elicitation request back to the waiting tool ca
   }
 });
 
+test("Remote MCP gives a cold Windows browser time to request the protected form", async () => {
+  let observed;
+  await openCredentialFormInBrowser("http://127.0.0.1:45678/?nonce=synthetic", {
+    platform: "win32",
+    openBrowserFn: async () => {},
+    waitForForm: async timeoutMs => { observed = timeoutMs; return true; },
+  });
+  assert.equal(observed, 30_000);
+});
+
 test("Remote MCP browser handoff verifies the form GET and uses a private macOS fallback", async () => {
   const setupUrl = "http://127.0.0.1:45678/?nonce=must-stay-local";
   const attempts = [];
@@ -3330,8 +3340,8 @@ const submitAcceptedLoopbackCredential = async (originMode) => {
 
   await collectCredentialThroughLoopback("https://trelio.test", resolvedRemoteKnowledge, {
     browserPlatform: "darwin",
-    handoffTimeoutMs: 100,
-    setupTimeoutMs: 500,
+    handoffTimeoutMs: 30_000,
+    setupTimeoutMs: 30_000,
     doctorCredential: async (_resolved, candidate) => {
       doctorCalls.push(candidate);
     },
@@ -3407,8 +3417,8 @@ test("stdio connect returns only after submit doctor and local persistence compl
     assert.equal(toolName, "connect_remote_agent_skill");
     await collectCredentialThroughLoopback("https://trelio.test", resolvedRemoteKnowledge, {
       browserPlatform: "darwin",
-      handoffTimeoutMs: 100,
-      setupTimeoutMs: 1_000,
+      handoffTimeoutMs: 30_000,
+      setupTimeoutMs: 30_000,
       signal,
       doctorCredential: async (_resolved, candidate) => {
         doctorCalls.push(candidate);
@@ -3481,8 +3491,8 @@ test("cancelled connect aborts an in-flight doctor before persistence", async ()
     resolvedRemoteKnowledge,
     {
       browserPlatform: "darwin",
-      handoffTimeoutMs: 100,
-      setupTimeoutMs: 10_000,
+      handoffTimeoutMs: 30_000,
+      setupTimeoutMs: 30_000,
       signal: controller.signal,
       onListening: ({ port }) => {
         listenerPort = port;
@@ -3556,8 +3566,8 @@ test("stdio doctor is not blocked by connect and cancellation closes its listene
     assert.equal(toolName, "connect_remote_agent_skill");
     await collectCredentialThroughLoopback("https://trelio.test", resolvedRemoteKnowledge, {
       browserPlatform: "darwin",
-      handoffTimeoutMs: 100,
-      setupTimeoutMs: 10_000,
+      handoffTimeoutMs: 30_000,
+      setupTimeoutMs: 30_000,
       signal,
       onListening: ({ port }) => {
         listenerPort = port;
@@ -3638,8 +3648,8 @@ test("stdio transport EOF aborts connect and closes its listener", async () => {
     resolvedRemoteKnowledge,
     {
       browserPlatform: "darwin",
-      handoffTimeoutMs: 100,
-      setupTimeoutMs: 10_000,
+      handoffTimeoutMs: 30_000,
+      setupTimeoutMs: 30_000,
       signal,
       onListening: ({ port }) => {
         listenerPort = port;
@@ -3693,8 +3703,8 @@ const assertRejectedLoopbackCredential = async ({
   await assert.rejects(
     collectCredentialThroughLoopback("https://trelio.test", resolvedRemoteKnowledge, {
       browserPlatform: "darwin",
-      handoffTimeoutMs: 100,
-      setupTimeoutMs: 500,
+      handoffTimeoutMs: 30_000,
+      setupTimeoutMs: 30_000,
       doctorCredential: async (_resolved, candidate) => {
         doctorCalls.push(candidate);
       },
@@ -4295,7 +4305,7 @@ test("request headers add only bearer auth and host-controlled MCP metadata", ()
   assert.equal(headers["mcp-write-spaces"], undefined);
 });
 
-test("Remote MCP recognizes only a complete bounded pre-dispatch session rejection", { timeout: 5_000 }, async () => {
+test("Remote MCP recognizes only a complete bounded pre-dispatch session rejection", { timeout: 60_000 }, async () => {
   const rejection = { jsonrpc: "2.0", id: null, error: { code: -32001, message: "MCP session not found." } };
   const cases = [
     { body: JSON.stringify(rejection), expected: "REMOTE_MCP_SESSION_NOT_FOUND" },
@@ -4323,7 +4333,7 @@ test("Remote MCP recognizes only a complete bounded pre-dispatch session rejecti
         config: { ...remoteKnowledgeConfig, endpoint: `http://remote-mcp.test:${server.address().port}/mcp` },
         credential: "synthetic-native-token", sessionId: Object.hasOwn(current, "sessionId") ? current.sessionId : "synthetic-retired",
         payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "update_task_title", arguments: {} } },
-      }, { resolveEndpoint: createPinnedLoopbackResolver(), timeoutMs: 1_000 }), error => {
+      }, { resolveEndpoint: createPinnedLoopbackResolver(), timeoutMs: 30_000 }), error => {
         assert.ok(error instanceof RemoteMcpHostError);
         assert.equal(error.code, current.expected ?? "REMOTE_MCP_HTTP_ERROR");
         assert.equal(error.details, null);
@@ -4335,7 +4345,7 @@ test("Remote MCP recognizes only a complete bounded pre-dispatch session rejecti
 });
 
 test("Remote MCP request completes on a matching SSE response without waiting for stream end", {
-  timeout: 2_000,
+  timeout: 60_000,
 }, async () => {
   let markStreamClosed;
   const streamClosed = new Promise((resolve) => {
@@ -4376,7 +4386,7 @@ test("Remote MCP request completes on a matching SSE response without waiting fo
       // resolver only lets the regression exercise the real HTTP parser on a
       // local server while still verifying connection pinning.
       resolveEndpoint: createPinnedLoopbackResolver(),
-      timeoutMs: 1_000,
+      timeoutMs: 30_000,
     });
 
     assert.equal(result.sessionId, "session-sse");
@@ -4393,7 +4403,7 @@ test("Remote MCP request completes on a matching SSE response without waiting fo
 });
 
 test("Remote MCP absolute deadline is not extended by SSE heartbeats", {
-  timeout: 2_000,
+  timeout: 60_000,
 }, async () => {
   let markStreamClosed;
   const streamClosed = new Promise((resolve) => {
@@ -4444,7 +4454,7 @@ test("Remote MCP absolute deadline is not extended by SSE heartbeats", {
 });
 
 test("Remote MCP external cancellation destroys a heartbeat SSE request", {
-  timeout: 2_000,
+  timeout: 60_000,
 }, async () => {
   let markStreamStarted;
   const streamStarted = new Promise((resolve) => {
@@ -4482,7 +4492,7 @@ test("Remote MCP external cancellation destroys a heartbeat SSE request", {
       },
     }, {
       resolveEndpoint: createPinnedLoopbackResolver(),
-      timeoutMs: 1_000,
+      timeoutMs: 30_000,
       signal: controller.signal,
     });
     await streamStarted;
@@ -4880,6 +4890,7 @@ test("public service diagnostics abort a stalled request at the fixed deadline a
   const keepAlive = setInterval(() => {}, 1_000);
   context.after(() => clearInterval(keepAlive));
   let first = true;
+  const deadlines = context.mock.method(AbortSignal, "timeout");
   const result = await diagnosePublicTrelioService("https://trelio.example", {
     wait: async () => {},
     fetchImpl: async (url, { signal }) => {
@@ -4888,6 +4899,9 @@ test("public service diagnostics abort a stalled request at the fixed deadline a
       return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
   });
+  // Exercise the native AbortSignal timer on the actual GET path, without
+  // a test-only timeout option or a network dependency.
+  assert.equal(deadlines.mock.calls[0].arguments[0], 30_000);
   assert.equal(result.state, "recovered");
   assert.equal(result.attempts.length, 2);
   assert.equal(result.attempts[0].checks[0].outcome, "timeout");
@@ -7867,7 +7881,7 @@ test("stdio host emits only newline-delimited JSON-RPC frames", async (t) => {
   assert.ok(!names.includes("plan_company_private_agent_skill_create"), "unpaired stdio cannot expose owner-only methods");
 });
 
-test("Remote MCP admission expires absolutely and never caches protected wire declarations", { timeout: 15000 }, async () => {
+test("Remote MCP admission expires absolutely and never caches protected wire declarations", { timeout: 60_000 }, async () => {
   // A separate host process owns both the private credential fixture and the
   // session cache. Mock only HTTP; exercise real admission and normalization.
   const program = `

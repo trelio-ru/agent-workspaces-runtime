@@ -97,7 +97,8 @@ import {
 } from "./trelio-component-versions.mjs";
 export { HOST_RUNTIME_VERSION, PLUGIN_VERSION };
 import {
-  PRE_TOOL_USE_TIMEOUT_SECONDS,
+  LEGACY_HOOK_TIMEOUT_SECONDS,
+  RUNTIME_HOOK_TIMEOUT_SECONDS,
   RUNTIME_STATE_LOCK_STALE_MILLISECONDS,
 } from "./trelio-runtime-session-limits.mjs";
 import {
@@ -507,7 +508,9 @@ const LEGACY_HOME_CREDENTIAL_FILE = path.join(LEGACY_HOME_CONFIG_DIRECTORY, "cre
 const LOCAL_SETTINGS_FILE = path.join(CONFIG_DIRECTORY, "settings.json");
 const RUN_REGISTRY_FILE = path.join(CONFIG_DIRECTORY, "runs.json");
 const RUN_REGISTRY_LOCK_DIRECTORY = path.join(CONFIG_DIRECTORY, "runs.lock");
-const RUN_REGISTRY_LOCK_INITIALIZATION_STALE_MS = 1_000;
+// Under load the owner can be descheduled between mkdir and writing
+// owner.json. Never mistake this initial publication window for a dead owner.
+const RUN_REGISTRY_LOCK_INITIALIZATION_STALE_MS = 30_000;
 const AUTOMATIC_CLEANUP_STATE_FILE = path.join(CONFIG_DIRECTORY, "automatic-cleanup.json");
 const AGENT_RULES_CACHE_FILE = path.join(CONFIG_DIRECTORY, "agent-rules.json");
 const WORKSPACE_OPEN_LOCK_DIRECTORY = path.join(CONFIG_DIRECTORY, "workspace-open-locks");
@@ -630,21 +633,21 @@ const EXPECTED_RUNTIME_HOOK_CONTRACT = Object.freeze({
     type: "command",
     command: EXPECTED_RUNTIME_HOOK_COMMAND,
     commandWindows: EXPECTED_RUNTIME_HOOK_COMMAND_WINDOWS,
-    timeout: 10,
+    timeout: RUNTIME_HOOK_TIMEOUT_SECONDS.SessionStart,
   }),
   PreToolUse: Object.freeze({
     matcher: TRELIO_PRE_TOOL_USE_MATCHER,
     type: "command",
     command: EXPECTED_RUNTIME_HOOK_COMMAND,
     commandWindows: EXPECTED_RUNTIME_HOOK_COMMAND_WINDOWS,
-    timeout: PRE_TOOL_USE_TIMEOUT_SECONDS,
+    timeout: RUNTIME_HOOK_TIMEOUT_SECONDS.PreToolUse,
   }),
   SessionEnd: Object.freeze({
     matcher: "*",
     type: "command",
     command: EXPECTED_RUNTIME_HOOK_COMMAND,
     commandWindows: EXPECTED_RUNTIME_HOOK_COMMAND_WINDOWS,
-    timeout: 3,
+    timeout: RUNTIME_HOOK_TIMEOUT_SECONDS.SessionEnd,
   }),
 });
 const CODEX_MARKETPLACE_LIST_ARGUMENTS = Object.freeze([
@@ -1247,14 +1250,17 @@ export const inspectBundledPlugin = async ({
   // Compare the complete definition selected by the installed manifest.
   // The Windows bootstrap is the same encoded launcher in both packages.
   const branded = claudeManifest.value?.name === "fippo-agent-workspaces";
-  const hooksReady = Object.entries(EXPECTED_RUNTIME_HOOK_CONTRACT).every(
+  // Match an entire published timing profile. Never accept a mixture of
+  // definitions or approve a different command, matcher or hook count.
+  const hooksReady = [RUNTIME_HOOK_TIMEOUT_SECONDS, LEGACY_HOOK_TIMEOUT_SECONDS].some(
+    profile => Object.entries(EXPECTED_RUNTIME_HOOK_CONTRACT).every(
     ([eventName, expected]) => {
       const definition = branded ? { ...expected,
         matcher: eventName === "PreToolUse" ? FIPPO_PRE_TOOL_USE_MATCHER : expected.matcher,
         command: expected.command.replaceAll("trelio", "fippo"),
       } : expected;
-      return JSON.stringify(observedEvents[eventName]) === JSON.stringify(definition);
-    },
+      return JSON.stringify(observedEvents[eventName]) === JSON.stringify({ ...definition, timeout: profile[eventName] });
+    }),
   );
   if (component && component.status !== "ready") {
     issues.push("CODEX_HOOK_COMPONENT_REQUIRED");
@@ -1793,7 +1799,7 @@ export const withSafeBridgeTransport = (operation, { signal, receipt = false } =
 export const requestExactBridgeJson = (origin, token, pathname, { signal, consume = readJsonResponse, ...options } = {}) =>
   withTrelioCallBudget(async attemptSignal =>
     consume(await request(origin, token, pathname, { ...options, signal: attemptSignal })), {
-    signal, timeoutMs: 18_000,
+    signal, timeoutMs: 30_000,
     timeoutError: () => new BridgeTransportError("api_request", { code: "ETIMEDOUT" }),
   });
 
@@ -2718,7 +2724,7 @@ const executeMacosBridgeKeychainHelper = async (requestPayload, { signal, shareP
           "macOS Keychain helper превысил допустимое время.", "MACOS_KEYCHAIN_TIMEOUT",
         ));
       });
-    }, 10_000);
+    }, 30_000);
 
     child.once("error", (error) => finish(() => {
       wipeChunks();
@@ -3960,7 +3966,7 @@ const matchesRetainedCodexPluginTree = async (entry, retained, existing) => {
         && existing.payloadTreeSha256 === retained.payloadTreeSha256) return true;
     if (!existing.hasCheckoutMetadata || !retained.hasCheckoutMetadata) return false;
     if (existing.repackTreeSha256 !== retained.repackTreeSha256) return false;
-    const signal = AbortSignal.timeout(10_000); // ONE budget for both object stores.
+    const signal = AbortSignal.timeout(60_000); // ONE budget for both object stores.
     const before = await readRetainedPluginGitObjects(entry.pluginDirectory, signal);
     const after = await readRetainedPluginGitObjects(entry.installedPath, signal);
     if (before !== after) return false;
@@ -4549,7 +4555,7 @@ export const readCodexPluginPublishedRef = async ({profile,version,signal,readGi
   signal?.throwIfAborted();
   const ref = `refs/tags/hooks-v${version}`;
   const result=await readGit(['-c','credential.helper=','-c','core.askPass=','ls-remote','--refs',
-    codexRetentionProfile(profile).repository,ref],{signal,timeout:10_000,maxBuffer:16*1024,
+    codexRetentionProfile(profile).repository,ref],{signal,timeout:30_000,maxBuffer:16*1024,
     env:{GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',GIT_ASKPASS:'',SSH_ASKPASS:''}});
   signal?.throwIfAborted();
   if(typeof result?.stdout!=='string'||typeof result.stderr!=='string'||result.stderr.length
@@ -5947,7 +5953,7 @@ export const openBrowser = async (
     platform = process.platform,
     application = null,
     spawnProcess = spawn,
-    openerTimeoutMs = 5_000,
+    openerTimeoutMs = 30_000,
     signal,
   } = {},
 ) => {
@@ -9593,7 +9599,7 @@ export const resolveTrustedPythonInvocation = async ({
           cwd: path.parse(canonicalExecutable).root,
           env: probeEnvironment,
           encoding: "utf8",
-          timeout: 5_000,
+          timeout: 30_000,
           windowsHide: true,
         },
       );
@@ -10424,6 +10430,10 @@ const subscriptionReader = options => async runtimeArguments => {
   // provider stdin, model-specified argv, inherited grant or browser fallback.
   try {
     const { stdout, exitCode } = await runMaterializedAgentSkill({ ...options, runtimeArguments,
+      // Wait for the existing account lock and the verified Python probe on
+      // this same clock. A slow cold start must leave time for the read itself.
+      // The signed lease and cancellation still win. Never replay a read here.
+      timeoutMs: 180_000,
       captureMode: runtimeArguments[0] === "read-reference" ? SUBSCRIPTION_READ : "monitor",
       captureOutput: true, captureExitCode: true });
     if (exitCode === 0) return JSON.parse(stdout);
@@ -10876,7 +10886,7 @@ const discoverSkillAccounts = async ({ artifact, runtimeDirectory, executionCont
         ? nodeChildEnvironment(environment, executable) : environment,
       // Match the catalogue's byte bound: 64 valid Unicode comments plus names
       // can exceed 512 KiB even though every field meets its character limit.
-      timeout: 20_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true });
+      timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, encoding: 'utf8', windowsHide: true });
   } catch (error) {
     // maxBuffer also kills the child, so classify it before a deadline kill.
     // Never include Error.message, command, stdout/stderr or a cause object:
@@ -11078,7 +11088,7 @@ export const prepareSkillAccount = async ({ origin, artifact, runtimeDirectory, 
         }
         const captured = await runMaterializedAgentSkill({ artifact, runtimeDirectory,
           executionContext: { ...executionContext, account }, runtimeArguments: ['__trelio_account_remove'],
-          captureOutput: true, captureMode: 'account_removal', timeoutMs: 20_000 });
+          captureOutput: true, captureMode: 'account_removal', timeoutMs: 60_000 });
         // Never return provider output or accept a generic process exit as
         // proof of erasure. Keep the exact receipt bounded and value-free.
         let receipt;
@@ -13013,7 +13023,8 @@ export const readRunRegistry = async ({ configurationDirectory = CONFIG_DIRECTOR
 const acquireRunRegistryLock = async () => {
   await ensurePrivateDirectory(CONFIG_DIRECTORY);
   const ownerToken = crypto.randomUUID();
-  const deadline = Date.now() + 5_000;
+  // Leave a full acquisition window after recovery of an abandoned mkdir.
+  const deadline = Date.now() + RUN_REGISTRY_LOCK_INITIALIZATION_STALE_MS + 30_000;
 
   while (Date.now() < deadline) {
     try {
@@ -21463,7 +21474,7 @@ const cleanLocalRuns = async ({
 };
 
 const AUTOMATIC_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const AUTOMATIC_CLEANUP_SLICE_MS = 15_000;
+const AUTOMATIC_CLEANUP_SLICE_MS = 30_000;
 const AUTOMATIC_CLEANUP_WORKER_MS = 120_000;
 const AUTOMATIC_CLEANUP_RETRY_MS = 15 * 60 * 1000;
 
@@ -21865,7 +21876,7 @@ const claudeServers = (command, loader, legacy = false) => ({
 const claudeHooks = (node, loader) => Object.entries(EXPECTED_RUNTIME_HOOK_CONTRACT).map(([event, contract]) => [
   event, {
     matcher: event === "PreToolUse" ? CLAUDE_DIRECT_MATCHER : contract.matcher,
-    hooks: [{ type: "command", command: node, args: [loader, "hook"], timeout: contract.timeout }],
+    hooks: [{ type: "command", command: node, args: [loader, "hook"], timeout: LEGACY_HOOK_TIMEOUT_SECONDS[event] }],
   },
 ]);
 

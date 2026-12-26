@@ -371,7 +371,7 @@ const rpcSuccess = (payload, sessionId) => ({ sessionId, message: { jsonrpc: "2.
   result: payload.method === "initialize" ? { protocolVersion: "2025-03-26" }
     : payload.method === "tools/list" ? { tools: [] } : { content: [] } } });
 
-test("Harness recovers an expired HTTP session without OAuth or duplicate mutation dispatch", { timeout: 5_000 }, async t => {
+test("Harness recovers an expired HTTP session without OAuth or duplicate mutation dispatch", { timeout: 60_000 }, async t => {
   let activeSession, initializations = 0, rejected = 0, writes = 0;
   const acceptedArguments = [];
   const server = http.createServer(async (request, response) => {
@@ -395,7 +395,7 @@ test("Harness recovers an expired HTTP session without OAuth or duplicate mutati
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const connection = syntheticConnection((args, options) => remoteMcpHttpRequest(args, {
-    ...options, timeoutMs: 1_000,
+    ...options, timeoutMs: 30_000,
     resolveEndpoint: async () => ({ endpoint: new URL(`http://mcp.test:${server.address().port}/mcp`), address: "127.0.0.1", family: 4 }),
   }));
   await connection.listTools();
@@ -408,7 +408,7 @@ test("Harness recovers an expired HTTP session without OAuth or duplicate mutati
   assert.deepEqual(acceptedArguments, [args], "keep the original idempotency key and unconsumed method proof");
 });
 
-test("concurrent late rejections share one recovery and cannot retire the new generation", { timeout: 5_000 }, async () => {
+test("concurrent late rejections share one recovery and cannot retire the new generation", { timeout: 60_000 }, async () => {
   let initializations = 0, oldRequests = 0, releaseLateRejection;
   const lateRejection = new Promise(resolve => { releaseLateRejection = resolve; });
   const connection = syntheticConnection(async ({ payload, sessionId }) => {

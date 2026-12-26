@@ -54,6 +54,25 @@ test("standalone config retains the original MCP App names and excludes the hist
     { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
 });
 
+test("standalone install upgrades only the former startup default and preserves adjacent TOML", () => {
+  for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
+    const fresh = buildCodexStandaloneMcpPatch(initial, standalonePaths).nextSource;
+    assert.equal(fresh.match(/startup_timeout_sec = 120/gu)?.length, initial ? 2 : 1);
+    // A combined upgrade changes the length of multiple values. The literal
+    // 60 inside comments and an unrelated MCP entry must remain untouched.
+    const other = "\n[mcp_servers.other]\nstartup_timeout_sec = 60\n";
+    const previous = fresh.replaceAll("startup_timeout_sec = 120", "startup_timeout_sec =  60 # old 60")
+      .replace("omit_tools_from = []", "omit_tools_from = ['deferred']") + other;
+    const expected = fresh.replaceAll("startup_timeout_sec = 120", "startup_timeout_sec =  120 # old 60") + other;
+    assert.equal(buildCodexStandaloneMcpPatch(previous, standalonePaths).nextSource, expected);
+    assert.equal(buildCodexStandaloneMcpPatch(expected, standalonePaths).nextSource, expected);
+    for (const value of ["59", "90", "'60'"]) {
+      assert.throws(() => buildCodexStandaloneMcpPatch(previous.replace("  60 #", "  " + value + " #"), standalonePaths),
+        { code: "TRELIO_CODEX_ROUTING_CONFIG_UNSUPPORTED" });
+    }
+  }
+});
+
 test("explicit reinstall only upgrades exact eager Codex registrations and preserves App history", () => {
   for (const initial of ["", legacyMainPlugin + "\r\nenabled = false\r\n"]) {
     const fresh = buildCodexStandaloneMcpPatch(initial, standalonePaths).nextSource;

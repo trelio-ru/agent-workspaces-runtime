@@ -9,6 +9,7 @@ import {
   runtimeHookSignal, scopedPrivateAclWorker, withRuntimeHookPrivateSession, withRuntimeHookStage, withPrivateProcessSession,
   windowsPrivateWorkerOptions, TrelioCallTimeoutError, withTrelioCallBudget, withSafeTransportRetries,
 } from "../host-runtime/scripts/trelio-hook-private-session.mjs";
+import { RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS } from "../host-runtime/scripts/trelio-runtime-session-limits.mjs";
 import {
   hardenWindowsPrivatePath, resolveWindowsPowerShellExecutable, WINDOWS_PRIVATE_ACL_SCRIPT,
   protectWindowsBridgeSessionToken, unprotectWindowsBridgeSessionToken, buildWindowsBridgeDpapiInvocation,
@@ -110,7 +111,7 @@ test("MCP deadline cancels and reaps the real private helper", async () => {
 
 test("one hook reuses one ACL process but verifies every path, and closes it before returning", async () => {
   const state = { starts: 0, children: [] };
-  await withRuntimeHookPrivateSession(5_000, async () => {
+  await withRuntimeHookPrivateSession(60_000, async () => {
     const first = scopedPrivateAclWorker(fixtureOptions(state));
     for (let index = 0; index < 20; index++) {
       const worker = scopedPrivateAclWorker(fixtureOptions(state));
@@ -127,7 +128,7 @@ test("one hook reuses one ACL process but verifies every path, and closes it bef
   });
   assert.equal(state.starts, 1);
   await assertStopped(state);
-  await withRuntimeHookPrivateSession(5_000, async () => {
+  await withRuntimeHookPrivateSession(60_000, async () => {
     await scopedPrivateAclWorker(fixtureOptions(state)).harden("new-hook", "file");
   });
   assert.equal(state.starts, 2);
@@ -144,7 +145,7 @@ test("hook-wide deadline cancels a stalled ACL child and leaves the next hook us
     assert.throws(assertRuntimeHookBudget, { code: "TRELIO_RUNTIME_HOOK_FAILED" });
   });
   await assertStopped(state);
-  await withRuntimeHookPrivateSession(5_000, async () => {
+  await withRuntimeHookPrivateSession(60_000, async () => {
     await scopedPrivateAclWorker(fixtureOptions(state)).harden("retry", "file");
   });
   await assertStopped(state);
@@ -229,8 +230,8 @@ for (const timeoutKind of ["hook", "private_process"]) {
 
 test("private subprocesses receive both a local timeout and the exact non-sliding hook signal", async () => {
   assert.equal(runtimeHookSignal(), undefined);
-  assert.equal(privateProcessOptions().timeout, 10_000);
-  await withRuntimeHookPrivateSession(5_000, async () => {
+  assert.equal(privateProcessOptions().timeout, 30_000);
+  await withRuntimeHookPrivateSession(60_000, async () => {
     const signal = runtimeHookSignal();
     assert.equal(privateProcessOptions().signal, signal);
     assert.equal(privateProcessOptions().signal, signal);
@@ -247,7 +248,7 @@ test("Windows hook ACL transport executes the original owner-only verification f
   try {
     await mkdir(directory);
     await writeFile(file, "{}\n");
-    await withRuntimeHookPrivateSession(8_000, async () => {
+    await withRuntimeHookPrivateSession(RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS.SessionStart, async () => {
       // Repeated calls are real descriptor checks inside the same process.
       await hardenWindowsPrivatePath(directory, "directory");
       await hardenWindowsPrivatePath(file, "file");
@@ -301,11 +302,10 @@ test("ACL requests wait for readiness, with a separate startup diagnostic and un
     let receivedBytes = 0;
     const worker = createPrivateAclWorker({
       // The ready branch tests the REQUEST timeout, not cold Node startup.
-      // Hosted macOS may need >250ms to launch the real fixture process. Give
-      // that distinct stage its own explicit budget; request timing and every
-      // production/default deadline remain unchanged. The no-ready branch
-      // still proves a bounded startup denial before sending any bytes.
-      executable: "fixture", aclScript: "", requestTimeoutMilliseconds: 250, startupTimeoutMilliseconds: ready ? 5000 : 250,
+      // Give a healthy process the production startup allowance. Shorten
+      // only the intentionally stalled stage, before or after readiness.
+      executable: "fixture", aclScript: "", requestTimeoutMilliseconds: 250,
+      ...(ready ? {} : { startupTimeoutMilliseconds: 250 }),
       spawnProcess: (_program, _args, options) => {
         const child = spawn(process.execPath, ["-e", `
           process.stdin.resume();
@@ -349,7 +349,7 @@ test("Windows ACL helper owns raw UTF-8 pipes without console wrappers or module
   const guard = `
 [Console]::SetIn([System.IO.StringReader]::new(""))
 [Console]::SetOut([System.IO.TextWriter]::Null)
-function New-Object { [System.Threading.Thread]::Sleep(30000) }
+function New-Object { [System.Threading.Thread]::Sleep(60000) }
 function ConvertFrom-Json { throw "Unexpected JSON cmdlet dependency" }
 function ConvertTo-Json { throw "Unexpected JSON cmdlet dependency" }
 function Where-Object { throw "Unexpected pipeline dependency" }
@@ -357,7 +357,6 @@ function Remove-Item { throw "Unexpected provider dependency" }
 `;
   const worker = createPrivateAclWorker({
     executable: resolveWindowsPowerShellExecutable(), aclScript: WINDOWS_PRIVATE_ACL_SCRIPT,
-    requestTimeoutMilliseconds: 5_000,
     spawnProcess: (program, args, options) => {
       const script = Buffer.from(args.at(-1), "base64").toString("utf16le");
       return spawn(program, [...args.slice(0,-1), Buffer.from(guard + script, "utf16le").toString("base64")], options);
@@ -384,7 +383,9 @@ test("a slow but healthy startup does not consume the operation timeout or spawn
   let starts = 0;
   const children = [];
   const worker = createPrivateAclWorker({ executable: "fixture", aclScript: "",
-    startupTimeoutMilliseconds: 2_000, requestTimeoutMilliseconds: 200,
+    // Readiness takes twice the request budget by design. Give the real
+    // Node process its normal startup budget on a loaded runner.
+    requestTimeoutMilliseconds: 200,
     spawnProcess: (_program, _args, options) => {
       starts++;
       const child = spawn(process.execPath, ["-e", `
@@ -443,7 +444,7 @@ for (const response of ['bad-json-with-synthetic-secret', '{"id":"1","ok":false,
   });
 }
 
-test("Windows production native worker shares ACL and legacy-compatible DPAPI under the unchanged hook deadline", {
+test("Windows production native worker shares ACL and legacy-compatible DPAPI under the PreToolUse deadline", {
   skip: process.platform !== "win32",
 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "trelio-slow-private-worker-"));
@@ -455,7 +456,9 @@ test("Windows production native worker shares ACL and legacy-compatible DPAPI un
       const child=spawn(invocation.executable,invocation.args,{shell:false,windowsHide:true,
         env:{...process.env,...invocation.environment},stdio:['pipe','pipe','ignore']});
       let output='';
-      const timer=setTimeout(()=>{child.kill();reject(Error('Synthetic legacy fixture timed out'));},10000);
+      // This reference implementation starts PowerShell and loads the CLR.
+      // Its independent limit must not consume the native hook's deadline.
+      const timer=setTimeout(()=>{child.kill();reject(Error('Synthetic legacy fixture timed out'));},60_000);
       child.stdout.on('data',chunk=>{output+=chunk;});
       child.once('error',error=>{clearTimeout(timer);reject(error);});
       child.once('close',code=>{clearTimeout(timer);code===0?resolve(output.trim()):reject(Error('Synthetic legacy fixture failed'));});
@@ -467,7 +470,7 @@ test("Windows production native worker shares ACL and legacy-compatible DPAPI un
   let starts = 0;
   const children = [];
   try {
-    await withRuntimeHookPrivateSession(22_000, async () => {
+    await withRuntimeHookPrivateSession(RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS.PreToolUse, async () => {
       // Exercise the actual production executable, not the retired PowerShell
       // IPC implementation with an artificial 13-second sleep. That old setup
       // mixed host CLR startup/ACL name resolution with the transport deadline

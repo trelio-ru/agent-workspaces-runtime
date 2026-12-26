@@ -330,7 +330,7 @@ export const prepareLocalProposalFiles = async ({ origin, files, allowEncrypted 
         } catch { /* Preview is optional; neither errors nor source paths enter diagnostics. */ }
       }
       return result;
-    }, { waitMs: onClick ? 2000 : 0, signal });
+    }, { waitMs: onClick ? 30_000 : 0, signal });
     return Array.isArray(prepared) ? prepared : [];
   } catch { return []; }
 };

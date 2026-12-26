@@ -2269,7 +2269,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // JS/DOM or a site-specific selector. SPA loading can still be visible in
     // the resulting picture and requires ordinary visual review.
     navigationStage?.('document_load');
-    const until = Math.min(Date.now() + 8000, config.deadlineAt);
+    const until = Math.min(Date.now() + 30_000, config.deadlineAt);
     while (tab.status === 'loading' && Date.now() < until) { await pause(100); tab = await chrome.tabs.get(tab.id); }
     allowedNavigation(tab.url);
     const httpFailure = httpFailures.get(tab.id);
@@ -2409,13 +2409,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   async function waitForProtectedPasswordReceipt() {
     const submitted = submittedLogin;
     if (!submitted) return null;
-    const deadline = Math.min(submitted.expiresAt, Date.now() + 5000);
+    const deadline = Math.min(submitted.expiresAt, Date.now() + 30_000);
     // A provider can mount its next form asynchronously in the masked
     // document. Keep the same acknowledged input, owner and deadline while
     // rechecking only the private value-free form. Never replay native input,
     // unmask content or wait past an actual manual/browser-dialog handoff.
     // Bound native reads independently of the wall clock and renderer timers.
-    for (let probe = 0; probe < 25 && submittedLogin === submitted && Date.now() < deadline
+    for (let probe = 0; probe < 150 && submittedLogin === submitted && Date.now() < deadline
       && !guardFailed && !manual && !authenticating && !currentDialog(); probe++) {
       const receipt = await protectedPasswordReceipt(submitted);
       if (receipt) return receipt;
@@ -2601,7 +2601,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // Wait only for existing browser load metadata; no DOM/selector polling.
     // SPA updates can still return a partial/empty observation, like an image.
     navigationStage?.('document_load');
-    const until = Math.min(Date.now() + 8000, config.deadlineAt);
+    const until = Math.min(Date.now() + 30_000, config.deadlineAt);
     while (tab.status === 'loading' && Date.now() < until) { await pause(100); tab = await chrome.tabs.get(tab.id); }
     allowedNavigation(tab.url);
     const httpFailure = httpFailures.get(tab.id);
@@ -3498,7 +3498,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         || args.files.length < 1 || args.files.length > 32
         || args.files.some(file => typeof file !== 'string' || !file || file.length > 4096 || /[\u0000-\u001f]/u.test(file))) throw Error('invalid_input');
       await waitForAgentDispatch(signal, f);
-      const until = Math.min(Date.now() + 10_000, config.deadlineAt);
+      // Include the native chooser and its original CDP acknowledgement.
+      // The claim is still consumed before DOM.setFileInputFiles is issued.
+      const until = Math.min(Date.now() + 30_000, config.deadlineAt);
       let timer;
       const selectedFiles = new Promise((resolve, reject) => {
         pendingUpload = { tabId: f.tabId, mainFrameId: f.mainFrameId, loaderId: f.loaderId,
@@ -3577,7 +3579,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const nonce = crypto.randomUUID(); let linkTimer, abort, intercepting = false;
         const tree = await command(f.tabId, 'Page.getFrameTree');
         signal?.throwIfAborted();
-        const until = Math.min(Date.now() + 5000, config.deadlineAt);
+        // У подписанной PDF-формы нет временного разрешения window.open.
+        // Ждём её исходный POST до 30 секунд. Для остальных кнопок сохраняем
+        // договорное окно привязки нажатия и перехвата GET в пять секунд.
+        const until = Math.min(Date.now() + (pdfFormPath ? 30_000 : 5_000), config.deadlineAt);
         const destination = new Promise((resolve, reject) => {
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
@@ -3808,7 +3813,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       };
       await currentTop();
       const nonce = crypto.randomUUID();
-      const until = Math.min(config.deadlineAt, Date.now() + 3500);
+      // После нажатия сайт может получить ссылку асинхронно. Продлеваем
+      // ожидание writeText, сохраняя короткое окно самого нажатия.
+      const until = Math.min(config.deadlineAt, Date.now() + 30_000);
+      const clickUntil = Math.min(until, Date.now() + 3_500);
       let timer;
       const copied = new Promise(resolve => {
         pendingCopyLink = { nonce, tabId: f.tabId, origin: sourceOrigin, generation: f.generation, resolve, dispatched: false, discussionDocument: discussion?.reference };
@@ -3818,7 +3826,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_link_copy', nonce, until }, { frameId: 0 });
         if (!ack?.ready) throw Error('clipboard_empty');
         const [armed] = await chrome.scripting.executeScript({ target: { tabId: f.tabId, frameIds: [0] },
-          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until, discussionParameter ?? null] });
+          world: 'MAIN', injectImmediately: true, func: armCopyLink, args: [nonce, x, y, until, discussionParameter ?? null, clickUntil] });
         if (armed?.result !== true) throw Error('clipboard_empty');
         await currentTop();
         if (discussionLink) {
@@ -3831,7 +3839,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         }
         signal?.throwIfAborted();
         assertInputCurrent(f);
-        if (Date.now() >= until) throw Error('clipboard_empty');
+        if (Date.now() >= clickUntil) throw Error('clipboard_empty');
         requestPacing.recordDispatch();
         pendingCopyLink.dispatched = true;
         await command(f.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
@@ -4159,7 +4167,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // URL/status metadata under the original lease, never page code/selectors.
       startupProgress('blank_commit');
       if (initial.url !== 'about:blank') initial = await chrome.tabs.update(initial.id, { url: 'about:blank' });
-      const blankUntil = Math.min(Date.now() + 8000, config.deadlineAt);
+      const blankUntil = Math.min(Date.now() + 30_000, config.deadlineAt);
       while ((initial.status === 'loading' || initial.url !== 'about:blank') && Date.now() < blankUntil) { await pause(100); initial = await chrome.tabs.get(initial.id); }
       if (initial.url !== 'about:blank' || initial.status === 'loading') throw Error('document_blocked');
       startupProgress('debugger_attach');
@@ -4171,7 +4179,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Manual setup must not announce its window before the first document has
       // loaded: a fast ready/close otherwise snapshots an unopened login page.
       // Read only browser tab metadata, under the original absolute deadline.
-      const initialUntil = Math.min(Date.now() + 8000, config.deadlineAt);
+      const initialUntil = Math.min(Date.now() + 30_000, config.deadlineAt);
       while (initial?.status === 'loading' && Date.now() < initialUntil) { await pause(100); initial = await chrome.tabs.get(initial.id); }
       startupProgress('auth_snapshot');
       await refreshAuth();

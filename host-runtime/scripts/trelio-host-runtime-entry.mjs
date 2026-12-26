@@ -147,7 +147,13 @@ export const codexPoolDirectory = (profile, environment = process.env) =>
 
 const endpoint = (directory, owner) => path.join(directory, owner + ".sock");
 const pipeIdentity = "fippo-mcp-v1";
-const pipeHandshakeMs = 5000;
+// The Windows client still has to verify the elected owner's protected
+// record, unwrap its key and complete TLS after the broker starts listening.
+// A reconnect additionally includes election, cold startup and initialize.
+// Each outer budget covers those phases together, without restarting on IO.
+const pipeHandshakeMs = 30_000;
+const firstConnectionMs = 120_000;
+const reconnectTimeoutMs = 180_000;
 const pipeOptions = { minVersion: "TLSv1.3", ciphers: "TLS_AES_128_GCM_SHA256" };
 
 // The named pipe carries TLS records only. No certificate, system CA or
@@ -363,7 +369,7 @@ const serveSharedCodex = async (profile, worker) => {
       await fs.rmdir(candidate).catch(() => {});
     }
     // If the initiating entry died before connecting, nobody owns this host.
-    if (!sessions) idleTimer = setTimeout(retire, 5000);
+    if (!sessions) idleTimer = setTimeout(retire, firstConnectionMs);
     announceBroker("ready");
     const { startMirrorCacheMaintenance } = await import("./trelio-mirror-retention.mjs");
     startMirrorCacheMaintenance();
@@ -405,7 +411,7 @@ const encode = frame => JSON.stringify(frame) + "\n";
  * retain only the id. Even a failed write can have reached the other side.
  */
 export const relayCodexStdio = (firstSocket, connect, {
-  input = process.stdin, output = process.stdout, initializeTimeoutMs = 10_000,
+  input = process.stdin, output = process.stdout, initializeTimeoutMs = reconnectTimeoutMs,
 } = {}) => new Promise(resolve => {
   const client = createInterface({ input, terminal: false, crlfDelay: Infinity });
   const waiting = new Map();

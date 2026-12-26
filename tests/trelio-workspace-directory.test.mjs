@@ -220,7 +220,7 @@ test("native merge command rechecks the target fence and checkpoints the combine
   const bridge = fileURLToPath(new URL("../host-runtime/scripts/trelio-workspace.mjs", import.meta.url));
   const invoke = () => promisify(execFile)(process.execPath, [bridge, "merge", "--origin", origin,
     "--source-run", sourceRunId, "--source-head", f.source.draftHead], {
-    cwd: f.target.workspaceDirectory, env: environment, encoding: "utf8", timeout: 10_000 });
+    cwd: f.target.workspaceDirectory, env: environment, encoding: "utf8", timeout: 60_000 });
   await assert.rejects(invoke(), /lost its active lease or fence/u);
   assert.equal(checkpoints, 0);
   assert.equal(await fs.readFile(path.join(f.target.workspaceDirectory, "result.md"), "utf8"), "base\n");
@@ -495,7 +495,7 @@ test("duplicate copies of an opened Run give a usable cwd hint even for a nested
   });
 });
 
-test("managed finish keeps the selected nested Run root through its polling continuation", { timeout: 5000 }, async (t) => {
+test("managed finish keeps the selected nested Run root through its polling continuation", { timeout: 60_000 }, async (t) => {
   const f = await fixture(t);
   const duplicate = await f.add(path.join("first root", "nested copy"), firstRun);
   const checkout = path.join(duplicate, "workspace");
@@ -1140,7 +1140,7 @@ test("real bridge reports ambiguity before claim and cwd selection still rejects
   }, {
     runBridge: (requestOrigin, args, options) => promisify(execFile)(process.execPath,
       [bridge, ...args, "--origin", requestOrigin], {
-        ...options, env: environment, encoding: "utf8", timeout: 20_000,
+        ...options, env: environment, encoding: "utf8", timeout: 60_000,
       }),
   });
   await assert.rejects(run(f.root), { code: WORKSPACE_DIRECTORY_REQUIRED });

@@ -261,7 +261,7 @@ function mainCliFixture(t, name = '') {
   write(module, 'export const value = 1;');
   const invoke = (base, head, env = process.env, cwd = directory) =>
     spawnSync(process.execPath, [path.join(root, 'scripts/runtime-main-checks.mjs'), base, head],
-      {cwd, encoding: 'utf8', env, timeout: 20_000});
+      {cwd, encoding: 'utf8', env, timeout: 60_000});
   return {directory, git, write, commit, marker, invoke};
 }
 

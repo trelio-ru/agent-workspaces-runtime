@@ -93,7 +93,7 @@ async function createNativeCodexFixtureDirectory(executable, prefix, maxRetries)
 }
 
 test("actual Codex reads, writes and verifies the task in the original turn after a startup catalogue timeout",
- { skip: !process.env.TRELIO_TEST_CODEX_CLI, timeout: 65_000 }, async t => {
+ { skip: !process.env.TRELIO_TEST_CODEX_CLI, timeout: 150_000 }, async t => {
   const executable = process.env.TRELIO_TEST_CODEX_CLI;
   assert.ok(path.isAbsolute(executable));
   const { root, remove } = await createNativeCodexFixtureDirectory(executable, "catalog-recovery-", 5);
@@ -287,7 +287,7 @@ test("actual Codex reads, writes and verifies the task in the original turn afte
     'wire_api = "responses"', "requires_openai_auth = false", "supports_websockets = false",
     "[features]", "plugins = false", "apps = false", "mcp_tool_list_changed = false",
     "[mcp_servers.trelio_runtime]", "command = " + JSON.stringify(process.execPath),
-    "args = " + JSON.stringify([mcpScript]), "startup_timeout_sec = 40", "required = true",
+    "args = " + JSON.stringify([mcpScript]), "startup_timeout_sec = 120", "required = true",
   ].join("\n"));
   const environment = buildCodexEnvironment({ ...process.env, HOME: root, USERPROFILE: root, CODEX_HOME: home,
     APPDATA: path.join(root, "AppData"), LOCALAPPDATA: path.join(root, "Local") });
@@ -433,7 +433,7 @@ test('actual Codex migrates an existing combined main to independent hooks witho
  const options={entry,environment:{...environment,TRELIO_PLUGIN_ROOT:updated.installedPath,TRELIO_PLUGIN_VERSION:'3.2.5'},
    retentionDirectory,migrationDirectory:path.join(root,'migration'),resolveExecutable:async()=>executable,
    readPublishedRef:args=>readCodexPluginPublishedRef({...args,readGit:async argv=>{
-     const value=await execute('git',argv,{cwd:root,env:environment,timeout:10000});return {stdout:value.stdout,stderr:value.stderr};}})};
+     const value=await execute('git',argv,{cwd:root,env:environment,timeout:60_000});return {stdout:value.stdout,stderr:value.stderr};}})};
  const migrated=await migrateHumanCodexHookComponent(options);
  assert.equal(migrated.status,'installed',JSON.stringify({profile:entry.profile,version:entry.version,
    cacheLeaf:path.basename(entry.installedPath),files:await fs.readdir(entry.installedPath)}));
@@ -453,7 +453,7 @@ test('actual Codex migrates an existing combined main to independent hooks witho
    // Otherwise an EOF shutdown timeout looks exactly like failed discovery.
    // Never attach native frames/stderr, plugin paths or exception prose.
    const fail=reason=>{if(!failed)failure=reason;failed=true;};
-   const timer=setTimeout(()=>{fail('timeout');child.kill();},20000);
+   const timer=setTimeout(()=>{fail('timeout');child.kill();},60_000);
    const send=value=>child.stdin.write(JSON.stringify(value)+'\n');
    child.once('error',()=>{fail('spawn');});child.stdin.on('error',()=>{fail('stdin');});
    child.stdout.setEncoding('utf8');child.stdout.on('data',chunk=>{
@@ -467,7 +467,7 @@ test('actual Codex migrates an existing combined main to independent hooks witho
    });
    child.once('close',(code,signal)=>{
      clearTimeout(timer);
-     // Keep the original strict outcome/deadline: a reply followed by timeout
+     // Require a clean shutdown too. A reply followed by timeout
      // still fails. These facts diagnose that distinction without granting a
      // retry, changing hook trust or treating installation as native discovery.
      if(failed||!result)reject(Error('native hook discovery failed '+JSON.stringify({failure,initialized,resultReceived:Boolean(result),
@@ -508,7 +508,7 @@ test('Windows Codex process environment retains only canonical public CMD discov
 });
 
 test('actual Windows Codex discovers a synthetic CMD MCP server only with the public process variables',
-  {skip:process.platform!=='win32',timeout:90000},async t=>{
+  {skip:process.platform!=='win32',timeout:120_000},async t=>{
   const executable=process.env.TRELIO_TEST_CODEX_CLI;
   assert.ok(executable&&path.isAbsolute(executable),'the native CI wrapper supplies its pinned public Codex binary');
   const {root,remove}=await createNativeCodexFixtureDirectory(executable,'cmd mcp ',5);
@@ -537,7 +537,7 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');}});
       if(!child?.pid||child.exitCode!==null){settle();return;}
       child.once('exit',settle);child.stdin.end();child.stdout.resume();
     };
-    const timer=setTimeout(()=>finish('closed native MCP fixture timeout'),35000);
+    const timer=setTimeout(()=>finish('closed native MCP fixture timeout'),45_000);
     const request=(method,params)=>new Promise((yes,no)=>{waiting={id:++nextId,yes,no};child.stdin.write(JSON.stringify({id:nextId,method,params})+'\n');});
     child=spawn(executable,['app-server','--listen','stdio://'],{cwd:root,env:environment,shell:false,windowsHide:true,stdio:['pipe','pipe','ignore']});
     child.on('error',()=>finish('closed native MCP fixture launch failure'));
@@ -565,7 +565,7 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\\n');}});
     ComSpec:process.env.ComSpec??process.env.COMSPEC,PATHEXT:process.env.PATHEXT};
   for(const [mode,fixed] of [['legacy',false],['fixed',true]]){
     const home=path.join(root,mode);await fs.mkdir(home);
-    await fs.writeFile(path.join(home,'config.toml'),`[mcp_servers.synthetic_cmd]\ncommand = ${JSON.stringify(launcher)}\nstartup_timeout_sec = 20\n`);
+    await fs.writeFile(path.join(home,'config.toml'),`[mcp_servers.synthetic_cmd]\ncommand = ${JSON.stringify(launcher)}\nstartup_timeout_sec = 30\n`);
     const environment=buildCodexEnvironment({...source,CODEX_HOME:home});
     if(!fixed){delete environment.ComSpec;delete environment.PATHEXT;}
     const observed=await inventory(environment);
@@ -757,6 +757,21 @@ test("Codex project lookup uses the active thread's exact native project without
   assert.equal(server.requests[0].params.capabilities.experimentalApi, true);
   assert.deepEqual(server.requests[2].params, { threadId: id, includeTurns: false });
   assert.deepEqual(server.requests[3].params, { projectId });
+  assert.equal(server.killed, true);
+});
+
+test("a cold project catalog can finish after the old metadata deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const server = fakeServer((request, output) => {
+    if (request.id === 2) reply(output, { id: 2, result: { data: [], nextCursor: null } });
+  });
+  const listing = listCodexProjectFolders({ executable: "/exact/codex", spawnProcess: server.spawnProcess });
+  // Simulate a cold initialize. An empty, fully verified catalog is different
+  // from a killed process returning null, even if both offer no choices.
+  t.mock.timers.tick(20_000);
+  assert.equal(server.killed, false);
+  reply(server.child.stdout, { id: 1, result: {} });
+  assert.deepEqual(await listing, []);
   assert.equal(server.killed, true);
 });
 

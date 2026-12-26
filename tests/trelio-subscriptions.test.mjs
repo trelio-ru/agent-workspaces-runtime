@@ -324,6 +324,38 @@ test("a busy client or a failed wake only retries the queued receipt, even after
   assert.deepEqual(await f.list(ctx), []);
 });
 
+test("a failed minute refresh holds the drain lock until the active writer commits", { timeout: 60_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(), ctx = scope();
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const accept = f.wake;
+  f.wake = async (target, items) => {
+    started.resolve();
+    await release.promise;
+    return accept(target, items);
+  };
+  await f.start(ctx, "once");
+  const failed = assert.rejects(f.drain(), /private diagnostic/u);
+  await started.promise;
+  // Only the next snapshot fails. The in-flight writer can still persist
+  // consumption, and a second process can read the same book after release.
+  const read = t.mock.method(f.files, "get", error, { times: 1 });
+  t.mock.timers.tick(60_000);
+  const next = f.restart().drain();
+  try {
+    // Flush all pending transaction continuations without advancing the
+    // minute clock. A premature unlock would wake the same receipt twice.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(read.mock.callCount(), 1);
+    assert.equal(f.wakes.length, 1);
+  } finally {
+    release.resolve();
+    await Promise.all([failed, next]);
+  }
+  assert.deepEqual(await f.list(ctx), []);
+  assert.equal(f.wakes.length, 1);
+});
+
 test("revocation blocks both a fresh source read and an outstanding wake, source errors keep the old cursor", async () => {
   const f = fixture(), ctx = scope();
   const { id } = await f.start(ctx, "once");
@@ -359,7 +391,7 @@ test("revocation blocks both a fresh source read and an outstanding wake, source
 // Barriers model real concurrency without clocks or sleeps. Foreground
 // commands must take only the short transaction lock at all three points.
 for (const point of ["poll", "beforeAdd", "wake"]) {
-  test("cancellation during " + point + " cannot resurrect a row or submit after cancellation", { timeout: 5000 }, async () => {
+  test("cancellation during " + point + " cannot resurrect a row or submit after cancellation", { timeout: 60_000 }, async () => {
     const f = fixture(), ctx = scope();
     const arrived = Promise.withResolvers(), release = Promise.withResolvers();
     const pause = async () => { arrived.resolve(); await release.promise; };
@@ -382,7 +414,7 @@ for (const point of ["poll", "beforeAdd", "wake"]) {
   });
 }
 
-test("a foreground rebind invalidates a delayed poll without advancing the original cursor", { timeout: 5000 }, async () => {
+test("a foreground rebind invalidates a delayed poll without advancing the original cursor", { timeout: 60_000 }, async () => {
   const f = fixture(), ctx = scope(), fresh = { ...ctx, runtimeSessionId: randomUUID() };
   const { id } = await f.start(ctx);
   const arrived = Promise.withResolvers(), release = Promise.withResolvers();

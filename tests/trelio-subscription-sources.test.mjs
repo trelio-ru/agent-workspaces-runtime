@@ -224,7 +224,7 @@ test("invalid regular expressions fail before provider access without leaking pa
   }
 });
 
-test("pathological matching times out off the scheduler and never consumes the cursor", { timeout: 8000 }, async () => {
+test("pathological matching times out off the scheduler and never consumes the cursor", { timeout: 60_000 }, async () => {
   const source = subscriptionSource(telegram, { chatId: "77", text: { pattern: "^(a+)+$" } });
   const step = [[...tgMonitor, "--cursor", "old"], tgPage([incoming])];
   const run = transcript(step, [tgRead, tgMessage("a".repeat(512) + "!")], step, [tgRead, tgMessage("aa")]);

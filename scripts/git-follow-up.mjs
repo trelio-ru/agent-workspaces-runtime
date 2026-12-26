@@ -10,7 +10,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-const VERSION = 5;
+const VERSION = 6;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const HEX = /^[a-f0-9]{64}$/u;
 const TICKET = /^\d{12}$/u;
@@ -258,7 +258,7 @@ function observation(row) {
   // Reuse each repository's authoritative status guard: an active/dead-owner
   // ticket takes precedence over a receipt written immediately before a crash.
   const result = spawnSync(row.node, [row.statusScript, '--status', ids[0]], {
-    cwd: row.canonical, env: serviceEnvironment(), encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 * 1024});
+    cwd: row.canonical, env: serviceEnvironment(), encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024});
   if (result.error || result.status !== 0 || result.stderr) throw Error('Cannot read exact integration status');
   const value = JSON.parse(result.stdout);
   if (value.id !== ids[0] || !ACTIVE.has(value.state) && !TERMINAL.has(value.state)) throw Error('Invalid exact integration status');
@@ -282,7 +282,7 @@ export function callbackText(row) {
 // nothing. Conversely a queue receipt is final even if shutdown hangs or the
 // CLI writes diagnostics. A later wake opens its own independent connection.
 class NativeError extends Error {}
-async function openNative(row, timeout = 5000) {
+async function openNative(row, timeout = 30_000) {
   const child = spawn(row.cli, ['app-server', '--listen', 'stdio://'], {
     cwd: row.canonical, env: nativeEnvironment(row), stdio: ['pipe', 'pipe', 'ignore']});
   let sequence = 0, buffer = '', pending, failed, notify, wakeFinished;
@@ -332,7 +332,7 @@ async function openNative(row, timeout = 5000) {
     child.stdin.end();
     // This is our own private stdio child. Bound teardown independently of
     // the receipt so one wedged process cannot block future launchd passes.
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30_000);
     await closed; clearTimeout(timer);
   };
   // Loading an idle thread drains its queued inputs automatically. The RPC

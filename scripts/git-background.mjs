@@ -117,7 +117,7 @@ export async function launchBackground({cwd, script, branch, sha, tagArguments =
       const received = value => finish(null, value);
       const exited = () => finish(Error('Background worker exited before queue admission'));
       const failed = error => finish(error);
-      const timer = setTimeout(() => finish(Error('Queue admission was not acknowledged; inspect before retrying')), 30_000);
+      const timer = setTimeout(() => finish(Error('Queue admission was not acknowledged; inspect before retrying')), 90_000);
       child.once('message', received); child.once('exit', exited); child.once('error', failed);
     });
     if (message?.error) throw Error(message.error);

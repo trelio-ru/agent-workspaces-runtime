@@ -32,7 +32,9 @@ const context = { companyId: randomUUID(), projectId: null, releaseId: randomUUI
 const environment = () => buildAgentSkillRuntimeEnvironment({ artifact, runtimeDirectory: os.tmpdir(), executionContext: context });
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function settled(env, sessionId, requestId) {
-  for (let count = 0; count < 50; count++) {
+  // Observe the original submission without dispatching another command.
+  const until = Date.now() + 30_000;
+  while (Date.now() < until) {
     const result = await runBrowserControllerCommand({ environment: env, command: { operation: 'poll', sessionId, requestId } });
     if (!['queued', 'running'].includes(result.state)) return result;
     await wait(10);
@@ -109,7 +111,7 @@ test('real child caller survives closed terminal stdin, fresh invocation and cwd
       process.stdout.write(JSON.stringify(await runBrowserControllerCommand({environment:process.env,
         command:{operation:'status',sessionId:process.argv[1]}})));`;
     const fresh = execFileSync(process.execPath, ['--input-type=module', '-e', freshSource, descriptor.sessionId],
-      { cwd: path.parse(home).root, env: { ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home }, encoding: 'utf8', timeout: 20_000 });
+      { cwd: path.parse(home).root, env: { ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home }, encoding: 'utf8', timeout: 60_000 });
     assert.equal(JSON.parse(fresh).deadlineAt, descriptor.deadlineAt);
     const owner = JSON.parse(await fs.readFile(descriptor.ownerFile, 'utf8'));
     for (const extra of [{ origin: 'https://untrusted.example' }, { host: 'untrusted.example' }, { authorization: 'Bearer wrong' }]) {

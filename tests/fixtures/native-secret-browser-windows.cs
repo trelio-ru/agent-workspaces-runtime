@@ -78,14 +78,14 @@ internal static class Harness {
             child.StandardInput.BaseStream.Write(request, 0, request.Length);
             child.StandardInput.BaseStream.Flush();
             string result = child.StandardOutput.ReadLine();
-            Check(child.WaitForExit(10000), "lease probe timeout");
+            Check(child.WaitForExit(30000), "lease probe timeout");
             if (result == null || result.Contains("adapter_error")) {
                 using (var diagnostic = Process.Start(new ProcessStartInfo {
                     FileName = Assembly.GetExecutingAssembly().Location, Arguments = "--probe-native-session",
                     UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
                 })) {
                     string reason = diagnostic.StandardOutput.ReadLine();
-                    Check(diagnostic.WaitForExit(10000), "lease diagnostic timeout");
+                    Check(diagnostic.WaitForExit(30000), "lease diagnostic timeout");
                     // Only an exception type/native fixed reason is returned.
                     throw new Exception("lease probe protocol rejected; constructor: " + reason);
                 }
@@ -182,7 +182,7 @@ internal static class Harness {
             // WPF/composition before the synthetic window is created. This
             // bounded wait precedes all field preparation/fill; production
             // helper deadlines and every UIA assertion remain unchanged.
-            Check(ready.WaitOne(25000), "fixture window timeout (stage=" + startupStage + ")");
+            Check(ready.WaitOne(45000), "fixture window timeout (stage=" + startupStage + ")");
             if (uiError != null) throw uiError;
             sessionType = typeof(Step).Assembly.GetType("Session");
             Check(((string[])Call("ApplicationNames", "codex")).SequenceEqual(new[] { "Codex", "ChatGPT", "chrome" }), "Codex/Chrome admission");
@@ -197,7 +197,7 @@ internal static class Harness {
                 var documents = (System.Collections.Generic.List<AutomationElement>)Call("Documents", root);
                 if (documents.Count > 0) { document = documents.Single(); break; }
                 Thread.Sleep(100);
-            } while (clock.Elapsed.TotalSeconds < 10);
+            } while (clock.Elapsed.TotalSeconds < 45);
             Check(document != null, "UIA document unavailable");
             string url = "https://login.example.test/account";
             string hash;
@@ -231,7 +231,7 @@ internal static class Harness {
             // can return before the provider processes its queued click; wait
             // for the observable effect instead of assuming synchronous UI.
             var submitClock = Stopwatch.StartNew();
-            while (submitClock.Elapsed.TotalSeconds < 5
+            while (submitClock.Elapsed.TotalSeconds < 30
                 && (int)window.Dispatcher.Invoke(new Func<int>(() => submitted)) == 0) Thread.Sleep(25);
             window.Dispatcher.Invoke(new Action(() => {
                 Check(username.Text == "synthetic-native-user", "username setter failed");

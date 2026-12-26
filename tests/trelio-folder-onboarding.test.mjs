@@ -181,6 +181,18 @@ for (const fippo of [false, true]) test(`MultiTool installs and reuses the ${fip
   assert.equal(await fs.readFile(extension, "utf8"), source);
   assert.equal((await applyTrelioFolderOnboarding(args, dependencies)).status, "already_configured");
 
+  // Upgrade the exact old template under the regular reviewed apply plan.
+  // An extra byte, even in the old version, belongs to the user.
+  assert.match(source, /timeout: 120000,/u);
+  const legacy = source.replace("timeout: 120000,", "timeout: 20000,");
+  await fs.writeFile(extension, legacy + "\n");
+  await assert.rejects(prepareTrelioFolderOnboarding(input, dependencies), { code: "TRELIO_MULTITOOL_PLUGIN_CONFLICT" });
+  await fs.writeFile(extension, legacy);
+  const upgrade = await prepareTrelioFolderOnboarding(input, dependencies);
+  assert.equal(upgrade.plan.multiToolExtension.restartRequired, true);
+  await applyTrelioFolderOnboarding(upgrade.plan.apply.arguments.parameters, dependencies);
+  assert.equal(await fs.readFile(extension, "utf8"), source);
+  assert.equal((await prepareTrelioFolderOnboarding(input, dependencies)).plan.multiToolExtension.restartRequired, false);
   await fs.writeFile(extension, "// Local plugin\n");
   await assert.rejects(prepareTrelioFolderOnboarding(input, dependencies), { code: "TRELIO_MULTITOOL_PLUGIN_CONFLICT" });
   assert.equal(await fs.readFile(extension, "utf8"), "// Local plugin\n");

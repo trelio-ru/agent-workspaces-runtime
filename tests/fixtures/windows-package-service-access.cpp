@@ -9,6 +9,9 @@
 
 namespace {
 constexpr PCWSTR FixtureService=L"TrelioDisposablePackageServiceAccess";
+// The inert service can take time to start or drain on a busy hosted runner.
+// Keep the shipping service controller's own deadlines and identity checks.
+constexpr ULONGLONG FixtureTransitionMs=30000;
 SERVICE_STATUS_HANDLE fixtureStatus=nullptr;
 HANDLE fixtureStop=nullptr;
 const char* fixtureStage="arguments";
@@ -70,7 +73,7 @@ ServiceHandle fixtureManager(DWORD access) {
 }
 void waitFixtureState(SC_HANDLE service,DWORD state) {
   const auto started=GetTickCount64();
-  while(codexServiceStatus(service).dwCurrentState!=state){require(GetTickCount64()-started<10000);Sleep(50);}
+  while(codexServiceStatus(service).dwCurrentState!=state){require(GetTickCount64()-started<FixtureTransitionMs);Sleep(50);}
 }
 void prepareFixture() {
   require(administrator());auto manager=fixtureManager(SC_MANAGER_CONNECT|SC_MANAGER_CREATE_SERVICE);require(manager.value);
@@ -116,7 +119,7 @@ void cleanupFixture() {
     const auto started=GetTickCount64();
     while(true){status=codexServiceStatus(service.value);
       if(status.dwCurrentState==SERVICE_STOPPED&&status.dwProcessId==0&&!packageServicePidPresent(originalPid))break;
-      require(GetTickCount64()-started<20000);Sleep(50);
+      require(GetTickCount64()-started<FixtureTransitionMs);Sleep(50);
     }
   }else require(status.dwCurrentState==SERVICE_STOPPED);
   require(DeleteService(service.value)!=FALSE);write("{\"cleaned\":true}\n");

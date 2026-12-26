@@ -24,11 +24,13 @@ export function resolveVisualWorkerNode({
   run = spawnSync, realpath = fs.realpathSync, stat = fs.statSync, now = Date.now,
 } = {}) {
   if (platform !== 'darwin') return executable;
-  const deadline = now() + 5000;
-  const probe = (file, args, maximumMs = 1500) => {
+  // A cold standalone Node and codesign compete for the same host CPU.
+  // Let both probes spend the remaining time without resetting it per file.
+  const deadline = now() + 30_000;
+  const probe = (file, args) => {
     const remaining = deadline - now();
     if (remaining <= 0) throw unavailable();
-    const result = run(file, args, { shell: false, windowsHide: true, timeout: Math.min(maximumMs, remaining),
+    const result = run(file, args, { shell: false, windowsHide: true, timeout: remaining,
       encoding: 'utf8', maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
       env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } });
     if (now() >= deadline) throw unavailable();
@@ -65,12 +67,7 @@ export function resolveVisualWorkerNode({
       if (!info.isFile() || !(info.mode & 0o111) || (info.mode & 0o022)
         || (Number.isInteger(uid) && info.uid !== uid && info.uid !== 0)) continue;
       if (!compatibleSignature(resolved)) continue;
-      // A verified standalone Node can take over 1.5s to start on a busy
-      // desktop. Timing out that public identity probe and then launching a
-      // second candidate misreports an installed compatible Node as absent.
-      // Let this ONE probe use the original remaining five-second budget;
-      // signatures, ownership, architecture and the total deadline stay strict.
-      const version = probe(resolved, ['-e', 'process.stdout.write(JSON.stringify({major:Number(process.versions.node.split(".")[0]),platform:process.platform,arch:process.arch}))'], 5000);
+      const version = probe(resolved, ['-e', 'process.stdout.write(JSON.stringify({major:Number(process.versions.node.split(".")[0]),platform:process.platform,arch:process.arch}))']);
       if (version.error || version.status !== 0) continue;
       const value = JSON.parse(version.stdout);
       if (!Number.isSafeInteger(value.major) || value.major < 22 || value.platform !== 'darwin' || value.arch !== arch) continue;

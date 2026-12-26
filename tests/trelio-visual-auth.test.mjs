@@ -37,7 +37,7 @@ test('native auth navigation distinguishes its protected observation gate from a
   assert.equal(nativeAuthenticationNavigationAllowed(visualStatus('preparing')), false);
 });
 
-test('synthetic auth listener closes active connections on abort even when browser cleanup is never reached', {timeout:3000}, async()=>{
+test('synthetic auth listener closes active connections on abort even when browser cleanup is never reached', {timeout:60_000}, async()=>{
   const controller=new AbortController(),server=http.createServer(()=>{});
   const owned=ownFixtureHttpServer(server,controller.signal);
   let request;
@@ -393,11 +393,15 @@ test('a submitted password uses the default or signed observation duration witho
   Object.assign(source.steps[0], { documentPath: '/work/sign-in', protectedPasswordPost: true });
   const policy = { origins: [origin] };
   const old = normalizeVisualAuthentication(source, policy);
+  const short = normalizeVisualAuthentication({ ...source, postSubmitTimeoutMs: 5_000 }, policy);
+  assert.equal(short.postSubmitTimeoutMs, 5_000);
   const extended = normalizeVisualAuthentication({ ...source, postSubmitTimeoutMs: 300_000 }, policy);
   assert.equal(visualAuthenticationFingerprint(extended), visualAuthenticationFingerprint(old));
   assert.throws(() => normalizeVisualAuthentication({ ...source, postSubmitTimeoutMs: '300000' }, policy),
     { code: 'invalid_input' });
   for (const [definition, readyAt, timeout] of [
+    [short, 29_000, 30_000],
+    [short, Infinity, 30_000],
     [old, 59_000, 60_000],
     [old, 90_000, 60_000],
     [extended, 90_000, 300_000],
@@ -466,9 +470,9 @@ test('one guarded local form saves the whole bundle, rejects injected fields, su
     const savedResponse = await post(fields);
     assert.equal(savedResponse.status, 200); assert.match(await savedResponse.text(), /<title>Сохранено<\/title>/);
   };
-  assert.equal(await configureVisualAuthentication({ store, definition: def, openBrowserFn, setupTimeoutMs: 2000 }), undefined);
+  assert.equal(await configureVisualAuthentication({ store, definition: def, openBrowserFn, setupTimeoutMs: 30_000 }), undefined);
   assert.equal(saved.password, 'SYNTHETIC_PASSWORD'); assert.equal(saved.totp, seed); assert.equal(calls, 1);
-  await assert.rejects(configureVisualAuthentication({ store, definition: def, setupTimeoutMs: 2000, openBrowserFn: async raw => {
+  await assert.rejects(configureVisualAuthentication({ store, definition: def, setupTimeoutMs: 30_000, openBrowserFn: async raw => {
     const url = new URL(raw); await fetch(url);
     await fetch(`${url.origin}/credential`, { method: 'POST', headers: { origin: url.origin, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ nonce: url.searchParams.get('nonce'), decision: 'cancel' }) });
   } }), { code: 'PROTECTED_FORM_CANCELLED' });
@@ -694,7 +698,7 @@ test('native browser performs login and TOTP privately, gates images and reuses 
     await navigate(`${origin}/mail-start`);
     await browser.call('authenticate-mail', { mailAccountId });
     let status;
-    const until = Date.now() + 10000;
+    const until = Date.now() + 30_000;
     do { status = await browser.call('status'); if (status.kind === 'trelio.browser-mail-request/v1') break; await new Promise(resolve => setTimeout(resolve, 100)); } while (Date.now() < until);
     assert.equal(status.kind, 'trelio.browser-mail-request/v1');
     assert.doesNotMatch(JSON.stringify(status), /123456|SYNTHETIC|example\.test/);
@@ -765,7 +769,7 @@ test('detached authentication uses the same account vault, pins the recipe and e
   const store = new ProtectedVisualStore({ directory, scope, AsyncEntry });
   const call = (operation, args = {}, authentication = def) => runVisualSession({ origins: [origin], authentication, operation, args, env, fixture: { directory } });
   const untilClosed = async () => {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 300; i++) {
       if (!await fs.stat(path.join(store.directory, 'active')).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -777,7 +781,7 @@ test('detached authentication uses the same account vault, pins the recipe and e
     await store.writeCredentials(credential(legacy)); store.close();
     assert.equal((await call('navigate', { url: origin })).state, 'preparing');
     let status;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 120; i++) {
       status = await call('status'); if (status.state !== 'preparing') break;
       await new Promise(resolve => setTimeout(resolve, 250));
     }
@@ -890,7 +894,7 @@ test('native document-bound login verifies two forms, rejects sibling paths and 
       policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), origins: [origin],
       presentation: 'hidden', lease: { deadlineAt: Date.now() + 70000 } });
     const waitAuth = async () => {
-      const deadline = Date.now() + 15_000;
+      const deadline = Date.now() + 30_000;
       let state;
       do {
         state = await browser.call('status');

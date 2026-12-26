@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   PRE_TOOL_USE_TIMEOUT_SECONDS,
+  RUNTIME_HOOK_TIMEOUT_SECONDS,
+  LEGACY_HOOK_TIMEOUT_SECONDS,
   RUNTIME_REGISTRATION_TIMEOUT_MILLISECONDS,
   RUNTIME_STATE_LOCK_STALE_MILLISECONDS,
   RUNTIME_STATE_LOCK_WAIT_MILLISECONDS,
@@ -39,7 +41,11 @@ const definition = JSON.parse(await readFile(
   path.join(pluginDirectory, "hooks", "hooks.json"),
   "utf8",
 ));
-const outerTimeoutMilliseconds = definition.hooks.PreToolUse[0].hooks[0].timeout * 1_000;
+// Run the actual current hook against its full host clock even when the
+// independently released companion checkout is still the legacy generation.
+const outerTimeoutMilliseconds = PRE_TOOL_USE_TIMEOUT_SECONDS * 1_000;
+const installedTimes = Object.fromEntries(Object.entries(definition.hooks)
+  .map(([event, groups]) => [event, groups[0].hooks[0].timeout]));
 const compatibilityPath = "/api/agent-workspaces/bridge-compatibility";
 const registrationPath = "/api/agent-workspaces/runtime-policy/sessions";
 const agentRulesMarkdown = "# Platform rules\n\nUse exact runtime proofs.\n";
@@ -113,6 +119,7 @@ const createFixture = async (t, { registrationDelayMilliseconds = 0, stallPath =
     CODEX_THREAD_ID: clientSessionId,
     TRELIO_WORKSPACE_ORIGIN: origin,
     TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1",
+    TRELIO_HOOK_TIMING_PROFILE: "60/120/3",
     CLAUDE_CODE_ENTRYPOINT: "",
     CLAUDE_EFFORT: "",
   };
@@ -145,7 +152,7 @@ const createFixture = async (t, { registrationDelayMilliseconds = 0, stallPath =
     const child = spawn(process.execPath, ["--import", prelude, hookScriptPath], {
       env: environment,
       stdio: ["pipe", "pipe", "pipe"],
-      timeout: outerTimeoutMilliseconds,
+      timeout: environment.TRELIO_HOOK_TIMING_PROFILE ? outerTimeoutMilliseconds : 30_000,
       killSignal: "SIGKILL",
     });
     let stdout = "";
@@ -205,24 +212,31 @@ const assertProof = (fixture, result) => {
 test("hook startup and inherited clocks only consume the original event allowance", () => {
   const nowMilliseconds = 1_800_000_000_000;
   const own = { nowMilliseconds, uptimeMilliseconds: 20_000 };
+  const environment = { TRELIO_HOOK_TIMING_PROFILE: "60/120/3" };
   const startedAt = resolveRuntimeHookStartedAt({ ...own, environment: {} });
-  assert.equal(runtimeHookRemainingMilliseconds("PreToolUse", { startedAt, nowMilliseconds }), 2_000);
-  assert.equal(runtimeHookRemainingMilliseconds("SessionStart", { startedAt, nowMilliseconds }), 0);
+  assert.equal(runtimeHookRemainingMilliseconds("PreToolUse", { startedAt, nowMilliseconds, environment }), 90_000);
+  assert.equal(runtimeHookRemainingMilliseconds("SessionStart", { startedAt, nowMilliseconds, environment }), 35_000);
+  // The separately pinned old client would kill the process after 30s.
+  assert.equal(runtimeHookRemainingMilliseconds("PreToolUse", { startedAt, nowMilliseconds, environment: {} }), 2_000);
+  assert.equal(runtimeHookRemainingMilliseconds("SessionStart", { startedAt, nowMilliseconds, environment: {} }), 0);
   for (const inherited of ["invalid", "0", String(nowMilliseconds + 10_000)]) {
     assert.equal(resolveRuntimeHookStartedAt({ ...own,
       environment: { [RUNTIME_HOOK_START_TIME_ENV]: inherited } }), startedAt);
   }
   const earlier = resolveRuntimeHookStartedAt({ ...own,
     environment: { [RUNTIME_HOOK_START_TIME_ENV]: String(nowMilliseconds - 21_000) } });
-  assert.equal(runtimeHookRemainingMilliseconds("PreToolUse", { startedAt: earlier, nowMilliseconds }), 1_000);
+  assert.equal(runtimeHookRemainingMilliseconds("PreToolUse", { startedAt: earlier, nowMilliseconds, environment }), 89_000);
   // A backward wall-clock adjustment cannot grant more than one full allowance.
   assert.equal(runtimeHookRemainingMilliseconds("PreToolUse", {
-    startedAt, nowMilliseconds: startedAt - 1_000,
-  }), 22_000);
+    startedAt, nowMilliseconds: startedAt - 1_000, environment,
+  }), 110_000);
 });
 
 test("hook definition and doctor budget cover cold startup, registration and lock cleanup", async () => {
-  assert.equal(outerTimeoutMilliseconds, PRE_TOOL_USE_TIMEOUT_SECONDS * 1_000);
+  assert.deepEqual(installedTimes, installedTimes.SessionStart === 60
+    ? RUNTIME_HOOK_TIMEOUT_SECONDS : LEGACY_HOOK_TIMEOUT_SECONDS);
+  assert.ok(RUNTIME_REGISTRATION_TIMEOUT_MILLISECONDS >= 30_000);
+  assert.ok(RUNTIME_STATE_LOCK_WAIT_MILLISECONDS >= RUNTIME_REGISTRATION_TIMEOUT_MILLISECONDS);
   // Seven seconds observed before lock creation, plus a contended lock and
   // the full internal deadline, still leave room for private state and output.
   assert.ok(outerTimeoutMilliseconds >= 7_000
@@ -235,7 +249,7 @@ test("hook definition and doctor budget cover cold startup, registration and loc
   assert.equal(report.hooks.toolRouting.status, "compatible");
   assert.equal(report.hooks.toolRouting.evidence, "static_contract_check");
   assert.equal(report.hooks.toolRouting.dispatchDisplayIsHookIdentity, false);
-  assert.equal(report.hooks.events.PreToolUse.timeout, PRE_TOOL_USE_TIMEOUT_SECONDS);
+  assert.equal(report.hooks.events.PreToolUse.timeout, installedTimes.PreToolUse);
 });
 
 test("plugin doctor compares manifests with the loaded shell version", async () => {
@@ -311,14 +325,15 @@ for (const stallPath of [compatibilityPath, registrationPath]) {
 
 test("twenty-second Node bootstrap cannot restart the hook budget before stalled HTTP", async (t) => {
   const fixture = await createFixture(t, { stallPath: compatibilityPath });
-  // This used to hit the real 30-second outer kill with empty stdout/stderr:
-  // the 20 seconds before import were followed by a fresh 11-second HTTP wait.
+  // Exercise the real 30-second legacy outer clock as well. Keep this
+  // fixture separate from current clients with a longer dispatch window.
+  delete fixture.environment.TRELIO_HOOK_TIMING_PROFILE;
   // Run the actual hook and its private/network cleanup, not a mocked timer.
   const result = await fixture.run(20_000);
   const reason = assertDeniedHook(result);
   assert.match(reason, /TRELIO_RUNTIME_HOOK_FAILED|TRELIO_RUNTIME_HOOK_DEADLINE_EXCEEDED/u);
   assert.doesNotMatch(reason, /TRELIO_RUNTIME_HOOK_REQUIRED|включите Hooks/iu);
-  assert.ok(result.elapsedMilliseconds < outerTimeoutMilliseconds - 2_000);
+  assert.ok(result.elapsedMilliseconds < 30_000 - 2_000);
   assert.equal(fixture.state.registrationCount, 0);
   await assert.rejects(stat(`${fixture.statePath}.lock`), { code: "ENOENT" });
   fixture.state.stallPath = null;

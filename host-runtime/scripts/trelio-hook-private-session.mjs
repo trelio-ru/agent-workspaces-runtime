@@ -16,11 +16,11 @@ const stageScope = new AsyncLocalStorage();
 // A trusted reader can distinguish its OWN expired private session from an
 // unrelated error with the same public code, without inspecting prose/clocks.
 const deadlineOrigins = new WeakMap();
-export const PRIVATE_PROCESS_TIMEOUT_MILLISECONDS = 10_000;
-// Startup is bounded once, independently of each operation. Production uses
-// the signed native helper, with no shell/CLR initialization. The enclosing
-// hook still has its original non-sliding 22/8/2-second deadline.
-export const PRIVATE_PROCESS_STARTUP_TIMEOUT_MILLISECONDS = 20_000;
+// Give cold worker startup and each native ACL/DPAPI request their own
+// non-sliding limits. Neither timer renews the enclosing hook's budget:
+// cancellation still stops the worker immediately, including before ready.
+export const PRIVATE_PROCESS_TIMEOUT_MILLISECONDS = 30_000;
+export const PRIVATE_PROCESS_STARTUP_TIMEOUT_MILLISECONDS = 30_000;
 export const windowsPrivateWorkerOptions = (arch = process.arch) => {
   if (!["x64", "ia32", "arm64"].includes(arch)) throw new Error("Unsupported Windows private worker architecture.");
   return {

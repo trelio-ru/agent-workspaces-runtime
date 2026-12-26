@@ -221,14 +221,14 @@ test("macOS and Linux browser openers preserve their existing argv and applicati
 
 test("native Windows URI handler receives the complete synthetic authorization URL", {
   skip: process.platform !== "win32" ? "требует настоящий Windows ShellExecute" : false,
-  timeout: 30_000,
+  timeout: 180_000,
 }, async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio browser Тест "));
   const scheme = `trelio-url-test-${randomUUID()}`;
   const key = `HKCU\\Software\\Classes\\${scheme}`;
   const reg = path.win32.join(process.env.SYSTEMROOT || process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
   const run = (args) => promisify(execFile)(reg, args, {
-    shell: false, windowsHide: true, timeout: 5_000,
+    shell: false, windowsHide: true, timeout: 60_000,
   });
   const capturePath = path.join(directory, "captured synthetic url.json");
   const handlerPath = path.join(directory, "обработчик ссылки.mjs");
@@ -245,8 +245,8 @@ test("native Windows URI handler receives the complete synthetic authorization U
     const url = syntheticUrl
       .replace("https://authorization.example.test", `${scheme}://authorization.example.test`)
       .replace("#", "&literalUnicode=Тест#");
-    await openBrowser(url, { openerTimeoutMs: 10_000 });
-    const deadline = Date.now() + 10_000;
+    await openBrowser(url, { openerTimeoutMs: 30_000 });
+    const deadline = Date.now() + 30_000;
     let capture;
     while (Date.now() < deadline) {
       try {

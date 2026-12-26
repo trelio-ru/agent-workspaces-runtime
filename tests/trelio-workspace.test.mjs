@@ -24,6 +24,12 @@ import { promisify } from "node:util";
 import { applyTrelioFolderOnboarding, prepareTrelioFolderOnboarding } from "../host-runtime/scripts/trelio-folder-onboarding.mjs";
 import { ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT } from "../host-runtime/scripts/trelio-skill-accounts.mjs";
 
+// Command tests launch real Node, Git, platform helpers and loopback servers.
+// A slow spawn consumes wall time before the bridge can emit its first byte.
+// Give each command one finite window and account for multiple calls in the
+// surrounding test. An expired command still fails immediately, without retry.
+const workspaceCliTimeoutMs = 60_000;
+
 const TEST_AGENT_RULES_MARKDOWN = "# Platform rules\n\nUse exact typed actions.\n";
 const TEST_AGENT_RULES_SHA256 = createHash("sha256")
   .update(TEST_AGENT_RULES_MARKDOWN, "utf8")
@@ -441,7 +447,7 @@ test("run-bound bridge command identifies a read-only inspection without calling
       ], {
         cwd: workspaceDirectory,
         encoding: "utf8",
-        timeout: 8_000,
+        timeout: workspaceCliTimeoutMs,
         env: {
           ...process.env,
           TRELIO_WORKSPACE_DISABLE_AUTO_UPDATE: "1",
@@ -1694,7 +1700,7 @@ test("browser opener cancellation stops its short-lived child immediately", asyn
   const opening = openBrowser("http://127.0.0.1:45678/?nonce=must-not-leak", {
     platform: "darwin",
     spawnProcess: () => child,
-    openerTimeoutMs: 10_000,
+    openerTimeoutMs: 30_000,
     signal: controller.signal,
   });
   controller.abort(cancellation);
@@ -1996,7 +2002,7 @@ test("encryption setup reports plain companies without creating a Run", async ()
       {
         cwd: temporaryDirectory,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: workspaceCliTimeoutMs,
         // This fixture checks plain-company HTTP routing with a synthetic
         // legacy credential, not OS Keychain. A temporary HOME otherwise
         // triggers a cold Swift helper build before the first loopback read.
@@ -2908,7 +2914,7 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
         // onboarding binding, not the arbitrary cwd, owns `workspaces/`.
         cwd,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: workspaceCliTimeoutMs,
         env: environment,
       },
     );
@@ -3021,7 +3027,7 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
 
     if (!codexGit) {
       const fetchFiles = (...args) => execFileAsync(process.execPath, [bridgePath, "files", "fetch", ...args], {
-        cwd, env: environment, encoding: "utf8", timeout: 8000,
+        cwd, env: environment, encoding: "utf8", timeout: workspaceCliTimeoutMs,
       }).then(result => JSON.parse(result.stdout));
       const [copy, one, two, removed] = primaryFiles;
       assert.deepEqual(await fetchFiles("--path", one.filePath), { fetched: 1, skipped: [], pending: 3 });
@@ -3068,15 +3074,15 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
 };
 
 test("bridge open defers main and related objects, then fetches one main file or the remainder", {
-  timeout: 30_000,
+  timeout: 120_000,
 }, () => verifyOpenWithLazyParentContext());
 
 test("bridge open repairs the ignore rule in the bound Codex folder despite existing snapshots", {
-  timeout: 15_000,
+  timeout: 120_000,
 }, () => verifyOpenWithLazyParentContext({ codexGit: true }));
 
 test("open and heartbeat complete while background retention is still stalled", {
-  timeout: 30_000,
+  timeout: 120_000,
 }, async (t) => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-open-retention-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -3152,7 +3158,7 @@ test("open and heartbeat complete while background retention is still stalled", 
   await writeFile(path.join(otherRoot, ".trelio-run.json"), originalMetadata);
   await writePrivateJsonFile(path.join(configDirectory, "runs.json"), { schemaVersion: 1, roots: [otherRoot] });
   const executionOptions = { cwd: temporaryDirectory, encoding: "utf8", env: environment,
-    timeout: 12_000, windowsHide: true };
+    timeout: workspaceCliTimeoutMs, windowsHide: true };
   const opened = await execFileAsync(process.execPath, [bridgePath, "open", "--origin", origin,
     "--workspace", workspaceId, "--run", runId], executionOptions);
   const directory = opened.stdout.trim();
@@ -3185,9 +3191,9 @@ test("open and heartbeat complete while background retention is still stalled", 
 });
 
 // The recovery variant runs at most sixteen sequential real bridge children.
-// Budget their unchanged individual deadlines plus fixture setup/cleanup;
+// Budget their individual deadlines plus fixture setup/cleanup;
 // a slow Windows process start must not cancel valid later recovery evidence.
-const legacyLayoutChildTimeoutMs = 10_000;
+const legacyLayoutChildTimeoutMs = workspaceCliTimeoutMs;
 for (const recoverDirtyLegacy of [false, true]) test(`legacy layout migration ignores only safe OS metadata and reports exact blockers (${recoverDirtyLegacy ? "automatic recovery" : "clean sibling"})`, {
   timeout: 16 * legacyLayoutChildTimeoutMs + 20_000,
 }, async () => {
@@ -3629,9 +3635,9 @@ for (const recoverDirtyLegacy of [false, true]) test(`legacy layout migration ig
 });
 
 // This fixture opens real Git workspaces fifteen times, including the deliberate
-// concurrent-lock refusal. Preserve every 10s child deadline and budget their
+// concurrent-lock refusal. Bound each child separately and budget their
 // full chain plus setup/cleanup instead of cancelling valid Windows work at 20s.
-const portableWorkspaceChildTimeoutMs = 10_000;
+const portableWorkspaceChildTimeoutMs = workspaceCliTimeoutMs;
 test("open bypasses a terminal legacy locator with no checkout for the existing bound checkout", {
   timeout: 7 * portableWorkspaceChildTimeoutMs + 20_000,
 }, async (t) => {
@@ -4261,9 +4267,9 @@ test("future Runs reuse one persistent Workspace folder and sync accepted head b
 });
 
 // The full transfer/recovery chain has NINE sequential CLI invocations. Each
-// retains its existing 10s deadline. The outer fixture also budgets Git and
+// has its own process deadline. The outer fixture also budgets Git and
 // credential setup/cleanup: the former 20s total could cancel valid Windows
-// work while no individual command had exceeded its own unchanged deadline.
+// work while no individual command had exceeded its own deadline.
 test("blocker checkpoint transfers the exact draft and continuation state to another device", {
   timeout: 9 * portableWorkspaceChildTimeoutMs + 20_000,
 }, async () => {
@@ -4826,7 +4832,7 @@ test("blocker checkpoint transfers the exact draft and continuation state to ano
 for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles", "before_acceptance", "after_acceptance",
   "accepted_dirty", "accepted_identity_changed", "lost_checkpoint", "changed_input", "changed_draft", "read_denied",]) test(
   `bridge finish recovers saved handoff: ${recovery}`, {
-  timeout: 30_000,
+  timeout: 3 * workspaceCliTimeoutMs + 30_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-finish-saved-draft-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -5030,7 +5036,7 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
         {
           cwd: workspaceDirectory,
           encoding: "utf8",
-          timeout: 8_000,
+          timeout: workspaceCliTimeoutMs,
           env: fixtureEnv,
         },
       ),
@@ -5079,7 +5085,7 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
       finishArguments.unshift("--import", pathToFileURL(preloadPath).href);
     }
     if (recovery === "outdated_task") finishArguments.push("--task-outcome", "no_status_change");
-    const finishOptions = { cwd: workspaceDirectory, encoding: "utf8", timeout: 8_000, env: fixtureEnv };
+    const finishOptions = { cwd: workspaceDirectory, encoding: "utf8", timeout: workspaceCliTimeoutMs, env: fixtureEnv };
     if ([].includes(recovery)) {
       const refusal = /изменились после сохранения handoff/u;
       await assert.rejects(execFileAsync(process.execPath, finishArguments, finishOptions), refusal);
@@ -5182,13 +5188,13 @@ for (const recovery of ["clean", "outdated", "outdated_task", "lingering_handles
     // Windows can still briefly retain a handle on that child's disposable cwd
     // after process close (the native changed_input gate observed EBUSY here).
     // Retry only deletion of this fixture-owned tree, bounded to 1.5 seconds;
-    // never retry a bridge request, change a process deadline or hide a failure.
+    // never retry a bridge request or hide a failure.
     await rm(temporaryDirectory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
 test("context fetch downloads one exact path, reuses verified cache and rejects tampered cache", {
-  timeout: 15_000,
+  timeout: 120_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-context-fetch-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -5366,7 +5372,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
   // dry-run, a resumed worker and a locked manual revalidation/deletion. Budget
   // setup independently from the individually bounded invocations. No production
   // deadline, assertion, cleanup guard or mutation is retried by this fixture.
-  timeout: 60_000,
+  timeout: 3 * workspaceCliTimeoutMs + 60_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-clean-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -5802,7 +5808,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
       {
         cwd: temporaryDirectory,
         encoding: "utf8",
-        timeout: 15_000,
+        timeout: workspaceCliTimeoutMs,
         env: childEnvironment,
       },
     );
@@ -5840,7 +5846,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     });
     readWorkspaceIds.clear();
     await execFileAsync(process.execPath, [bridgePath, "automatic-cleanup-worker", origin], {
-      cwd: temporaryDirectory, env: childEnvironment, timeout: 25_000,
+      cwd: temporaryDirectory, env: childEnvironment, timeout: workspaceCliTimeoutMs,
     });
     assert.equal(readWorkspaceIds.has(workspaceIdByRunId.get(acceptedRunId)), false);
     assert.equal(readWorkspaceIds.has(cursor), false);
@@ -5859,7 +5865,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
       {
         cwd: temporaryDirectory,
         encoding: "utf8",
-        timeout: 15_000,
+        timeout: workspaceCliTimeoutMs,
         env: childEnvironment,
       },
     );
@@ -6179,17 +6185,21 @@ test("plugin manifests stay internally synchronized without coupling runtime rel
     assert.deepEqual(Object.keys(servers).sort(), ["trelio-runtime", "trelio-runtime-local"]);
     const omitToolsFrom = servers["trelio-runtime"].omit_tools_from;
     const legacyException = codexManifest.version === "3.3.0" && omitToolsFrom?.includes("code_mode");
+    // Both generations can be installed independently of this runtime. The
+    // updated shell raises both lanes together before the first MCP request.
+    const startupSeconds = servers["trelio-runtime"].startup_timeout_sec;
+    assert.ok([60, 120].includes(startupSeconds));
     const codexMcp = {
       ...localMcp,
       omit_tools_from: legacyException ? localMcp.omit_tools_from : omitToolsFrom?.length === 0 ? [] : ["deferred"],
     };
     assert.deepEqual(servers["trelio-runtime"], {
-      ...codexMcp, args: [...codexMcp.args, "--codex", "remote"], startup_timeout_sec: 60,
+      ...codexMcp, args: [...codexMcp.args, "--codex", "remote"], startup_timeout_sec: startupSeconds,
     });
     // The independently released Codex shell can add a startup deadline
     // while the deployed plugin still inherits Codex's earlier default.
     const { startup_timeout_sec: localStartupTimeout, ...localServer } = servers["trelio-runtime-local"];
-    if (localStartupTimeout !== undefined) assert.equal(localStartupTimeout, 60);
+    if (startupSeconds === 120 || localStartupTimeout !== undefined) assert.equal(localStartupTimeout, startupSeconds);
     assert.deepEqual(localServer, {
       ...codexMcp, args: [...codexMcp.args, "--codex", "local"],
     });
@@ -7118,7 +7128,7 @@ test("Windows Node resolver uses durable PATH when the Codex process PATH is sta
 
 test("Windows Remote MCP launcher uses the Codex Node runtime without PATH", {
   skip: process.platform !== "win32",
-  timeout: 15_000,
+  timeout: 90_000,
 }, async () => {
   // Keep both command arguments relative to one explicit cwd. This avoids
   // cmd.exe's special /s quote stripping while still proving that the launcher
@@ -7627,7 +7637,7 @@ test("Trelio Secret Browser still rejects a world-writable executable", async ()
 });
 
 test("Trelio Secret Browser transports a value once through its isolated controller", {
-  timeout: 10_000,
+  timeout: 90_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-secret-browser-"));
   const profileDirectory = path.join(temporaryDirectory, "profile");
@@ -7898,7 +7908,7 @@ test("secret set requires an explicit fields-json format and keeps scalar JSON c
 });
 
 test("secret set sends one atomic named-field bundle from protected stdin", {
-  timeout: 10_000,
+  timeout: 120_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-secret-set-fields-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -7998,7 +8008,7 @@ test("secret set sends one atomic named-field bundle from protected stdin", {
       {
         cwd: workspaceDirectory,
         encoding: "utf8",
-        timeout: 8_000,
+        timeout: workspaceCliTimeoutMs,
         env: {
           ...process.env,
           HOME: homeDirectory,
@@ -8580,7 +8590,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
     ], JSON.stringify(secretValues), {
       cwd: workspaceDirectory,
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: workspaceCliTimeoutMs,
       env: childEnvironment,
     }, nodeArguments);
     assert.match(saved.stdout, /локально зашифровано ключом компании/u);
@@ -8614,7 +8624,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
     ], {
       cwd: workspaceDirectory,
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: workspaceCliTimeoutMs,
       env: childEnvironment,
     });
     assert.equal(checkout.stdout, "e2ee-ok");
@@ -8629,7 +8639,7 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
       ], {
         cwd: workspaceDirectory,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: workspaceCliTimeoutMs,
         env: childEnvironment,
       });
       if (grant.observed) fill.child.stdin.end(JSON.stringify({ owner, observation }));
@@ -8662,12 +8672,12 @@ const verifyEncryptedSecretApiRouting = async (dedicatedDataPlane) => {
 
 for (const dedicatedDataPlane of [false, true]) {
   test(`encrypted-company secrets keep set, exec and browser fill on the selected Workspace transport (${dedicatedDataPlane ? "separate" : "shared"} data plane)`, {
-    timeout: 25_000,
+    timeout: 3 * workspaceCliTimeoutMs + 60_000,
   }, () => verifyEncryptedSecretApiRouting(dedicatedDataPlane));
 }
 
 test("secret exec waits for stdin delivery and reports an early reader exit without replay", {
-  timeout: 30_000,
+  timeout: 120_000,
 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), "trelio-secret-stdin-"));
   const home = path.join(root, "home");
@@ -8704,7 +8714,7 @@ test("secret exec waits for stdin delivery and reports an early reader exit with
   await writeFile(path.join(root, ".trelio-run.json"), JSON.stringify({ schemaVersion: 3, origin, runId }));
   const run = (grant, script) => execFileAsync(process.execPath, [
     bridgePath, "secret", "exec", "--grant", grant, "--", process.execPath, "-e", script,
-  ], { cwd, env, timeout: 12_000 });
+  ], { cwd, env, timeout: workspaceCliTimeoutMs });
 
   const ok = await run(grants[0], "let n=0; process.stdin.on('data', b => n+=b.length).on('end', () => console.log(n));");
   assert.equal(Number(ok.stdout), Buffer.byteLength(JSON.stringify(values)));
@@ -8727,7 +8737,7 @@ test("secret exec waits for stdin delivery and reports an early reader exit with
 });
 
 test("secret checkout self-dispatches trelio-workspace without resolving PATH", {
-  timeout: 10_000,
+  timeout: 120_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-secret-self-dispatch-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -8806,7 +8816,7 @@ test("secret checkout self-dispatches trelio-workspace without resolving PATH", 
       {
         cwd: workspaceDirectory,
         encoding: "utf8",
-        timeout: 8_000,
+        timeout: workspaceCliTimeoutMs,
         env: {
           ...process.env,
           HOME: homeDirectory,
@@ -9066,7 +9076,7 @@ test("Windows DPAPI migrates a legacy plaintext bridge session before reuse", {
 
 test("Windows bridge resolves differing DPAPI and legacy file sessions from live state", {
   skip: process.platform !== "win32",
-  timeout: 30_000,
+  timeout: 120_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-dpapi-conflict-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -9543,7 +9553,7 @@ test("macOS bridge preserves plaintext without opening UI when Keychain is locke
         `import { getMacosBridgeSessionToken } from ${JSON.stringify(pathToFileURL(bridgePath).href)}; process.stdout.write(String(await getMacosBridgeSessionToken(process.argv[1]) === null));`,
         origin,
       ],
-      { encoding: "utf8", env: childEnvironment, timeout: 30_000 },
+      { encoding: "utf8", env: childEnvironment, timeout: 150_000 },
     );
     assert.equal(prepared.stdout, "true");
     await execFileAsync(
@@ -9563,7 +9573,7 @@ test("macOS bridge preserves plaintext without opening UI when Keychain is locke
     const result = await execFileAsync(
       process.execPath,
       storedSessionReadArguments(origin),
-      { encoding: "utf8", env: childEnvironment, timeout: 5_000 },
+      { encoding: "utf8", env: childEnvironment, timeout: workspaceCliTimeoutMs },
     );
 
     assert.equal(result.stdout, "true");
@@ -9583,7 +9593,7 @@ test("macOS bridge preserves plaintext without opening UI when Keychain is locke
 
 test("macOS bridge resolves differing Keychain and legacy file sessions from live state", {
   skip: process.platform !== "darwin",
-  timeout: 30_000,
+  timeout: 180_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-keychain-conflict-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -10567,7 +10577,7 @@ test("skill host ignores a PATH python hijack and runs Python entrypoints in iso
   }
 });
 
-test("only the bridge can emit the account setup refusal exit for a signed skill", { timeout: 30_000 }, async (t) => {
+test("only the bridge can emit the account setup refusal exit for a signed skill", { timeout: 4 * workspaceCliTimeoutMs + 30_000 }, async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "trelio-account-refusal-"));
   const home = path.join(root, "home");
   const source = path.join(root, "source");
@@ -10658,7 +10668,7 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
   const runSkill = (target, ...argv) => execFileAsync(process.execPath,
     [bridgePath, "skill", "run", "--origin", origin, "--company", target, "--skill", skillId,
       "--release", resolution.releaseId, "--", ...argv],
-    { cwd: root, env: environment, encoding: "utf8", timeout: 10_000 });
+    { cwd: root, env: environment, encoding: "utf8", timeout: workspaceCliTimeoutMs });
 
   // A fresh local catalogue has no account and hasn't even run import. Both
   // pages must come from the signed bytes through the real bridge entrypoint.
@@ -10767,7 +10777,7 @@ const serveSignedSkill = async (t, root, home, resolution, packageBytes, manifes
 };
 
 test("POSIX cancellation joins the signed session owner before returning and never replays a write", {
-  skip: process.platform === "win32", timeout: 30_000,
+  skip: process.platform === "win32", timeout: 2 * workspaceCliTimeoutMs + 30_000,
 }, async t => {
   const { handleTrelioWorkspaceActionOperation, runLocalProcess, buildWorkspaceBridgeProcessArguments } =
     await import("../host-runtime/scripts/trelio-local-context.mjs");
@@ -10817,7 +10827,7 @@ with (home / "session.lock").open("a+b") as lock:
     const pending = run(command, controller.signal);
     const cancelled = assert.rejects(pending, error => error === timeout);
     try {
-      const deadline = performance.now() + 8_000;
+      const deadline = performance.now() + workspaceCliTimeoutMs;
       while (!await stat(path.join(home, command)).catch(() => null)) {
         assert.ok(performance.now() < deadline, "signed child did not acquire the session");
         await Promise.race([pending, new Promise(resolve => setTimeout(resolve, 20))]);
@@ -10853,7 +10863,7 @@ test("the admitted skill bridge handles resume-browser without invoking a provid
   const { origin, env } = await serveSignedSkill(t, root, home, resolution, packageBytes, { capabilities, browserSession });
   const resume = (...args) => execFileAsync(process.execPath, [bridgePath, "skill", "run", "--origin", origin,
     "--company", companyId, "--skill", skillId, "--release", resolution.releaseId, "--", "resume-browser", ...args],
-  { cwd: root, env, encoding: "utf8", timeout: 10_000 });
+  { cwd: root, env, encoding: "utf8", timeout: workspaceCliTimeoutMs });
   const sessionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   await assert.rejects(resume(sessionId, "https://example.test/"), /BROWSER_RESUME_COMMAND_DENIED/u);
   const result = JSON.parse((await resume(sessionId)).stdout);
@@ -10862,7 +10872,7 @@ test("the admitted skill bridge handles resume-browser without invoking a provid
 });
 
 test("skill host reuses twelve-hour admission, verifies packages and repairs tampering", {
-  timeout: 25_000,
+  timeout: 12 * workspaceCliTimeoutMs + 60_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-skill-runtime-test-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -11122,7 +11132,7 @@ test("skill host reuses twelve-hour admission, verifies packages and repairs tam
       {
         cwd: temporaryDirectory,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: workspaceCliTimeoutMs,
         env: {
           ...process.env,
           HOME: homeDirectory,
@@ -11170,7 +11180,7 @@ test("skill host reuses twelve-hour admission, verifies packages and repairs tam
       {
         cwd: runWorkspace,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: workspaceCliTimeoutMs,
         env: {
           ...process.env,
           HOME: homeDirectory,
@@ -11293,7 +11303,7 @@ test("bridge pairs once through MCP approval and reuses the narrow local device 
   // Two complete pairing cycles now include invalid-session recovery. Windows
   // launches native ACL/DPAPI helpers for every isolated CLI invocation; its
   // integration-test budget covers that work without changing runtime deadlines.
-  timeout: process.platform === "win32" ? 45_000 : 15_000,
+  timeout: 120_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-pairing-test-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -11553,7 +11563,7 @@ test("bridge pairs once through MCP approval and reuses the narrow local device 
 });
 
 test("bridge self-revokes an exchanged server session when private-file persistence fails", {
-  timeout: 15_000,
+  timeout: 120_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-orphan-test-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -11677,14 +11687,14 @@ test("bridge self-revokes an exchanged server session when private-file persiste
   }
 });
 
-// Three sequential native CLI commands retain their original 8-second process
+// Three sequential native CLI commands each get their own process
 // deadlines. The outer fixture must also cover its own Git/server setup and
 // cleanup. A 15-second aggregate can cancel healthy Windows commands before
 // their individual deadlines; hosted neighbouring fixtures already took 13–15s.
 // This fixture-only budget changes no production deadline, retry or assertion.
-const savingRateLimitCommandTimeoutMs = 8_000;
+const savingRateLimitCommandTimeoutMs = workspaceCliTimeoutMs;
 test("bridge draft and finish survive explicit 429 at every saving stage without duplicate writes", {
-  timeout: 3 * savingRateLimitCommandTimeoutMs + 10_000,
+  timeout: 3 * savingRateLimitCommandTimeoutMs + 30_000,
 }, async (t) => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-submit-test-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -12144,7 +12154,7 @@ const verifySubmitInheritedObject = async ({ deferred = false, moved = false } =
       {
         cwd: workspaceDirectory,
         encoding: "utf8",
-        timeout: 8_000,
+        timeout: workspaceCliTimeoutMs,
         env: environment,
       },
     );
@@ -12167,15 +12177,15 @@ const verifySubmitInheritedObject = async ({ deferred = false, moved = false } =
   }
 };
 
-test("bridge registers inherited objects for a clean precommitted candidate", { timeout: 15_000 },
+test("bridge registers inherited objects for a clean precommitted candidate", { timeout: workspaceCliTimeoutMs + 30_000 },
   () => verifySubmitInheritedObject());
-test("bridge saves a text change without downloading a deferred inherited object", { timeout: 15_000 },
+test("bridge saves a text change without downloading a deferred inherited object", { timeout: workspaceCliTimeoutMs + 30_000 },
   () => verifySubmitInheritedObject({ deferred: true }));
-test("bridge fetches only the original bytes needed to register a renamed deferred object", { timeout: 15_000 },
+test("bridge fetches only the original bytes needed to register a renamed deferred object", { timeout: workspaceCliTimeoutMs + 30_000 },
   () => verifySubmitInheritedObject({ deferred: true, moved: true }));
 
 test("bridge resumes external object registration from durable per-file progress", {
-  timeout: 15_000,
+  timeout: 2 * workspaceCliTimeoutMs + 30_000,
 }, async () => {
   const temporaryDirectory = await mkdtemp(path.join(os.tmpdir(), "trelio-bridge-submit-resume-"));
   const homeDirectory = path.join(temporaryDirectory, "home");
@@ -12332,7 +12342,7 @@ test("bridge resumes external object registration from durable per-file progress
         {
           cwd: workspaceDirectory,
           encoding: "utf8",
-          timeout: 8_000,
+          timeout: workspaceCliTimeoutMs,
           env: { ...process.env, HOME: homeDirectory },
         },
       ),
@@ -12356,7 +12366,7 @@ test("bridge resumes external object registration from durable per-file progress
       {
         cwd: workspaceDirectory,
         encoding: "utf8",
-        timeout: 8_000,
+        timeout: workspaceCliTimeoutMs,
         env: { ...process.env, HOME: homeDirectory },
       },
     );
@@ -12523,7 +12533,7 @@ test(`bridge inspects accepted Workspace through human profile without a Run`, a
     const args = ["inspect", "--origin", origin, "--workspace", workspaceId];
     const inspectAgain = () => execFileAsync(process.execPath,
       [bridgePath, ...args],
-      { cwd: temporaryDirectory, encoding: "utf8", timeout: 15_000, env: { ...process.env, HOME: homeDirectory } });
+      { cwd: temporaryDirectory, encoding: "utf8", timeout: workspaceCliTimeoutMs, env: { ...process.env, HOME: homeDirectory } });
     const inspected = await inspectAgain();
     const inspectionRoot = path.join(
       homeDirectory,
@@ -12585,7 +12595,7 @@ test(`bridge inspects accepted Workspace through human profile without a Run`, a
       ["--input-type=module", "-e", `import { downloadAcceptedWorkspaceFile } from ${JSON.stringify(fileModule)};
         const result = await downloadAcceptedWorkspaceFile(${JSON.stringify(origin)}, ${JSON.stringify({ workspaceId, workspaceHead, filePath: "sources/original.jpg" })});
         process.stdout.write(JSON.stringify(result));`],
-      { cwd: temporaryDirectory, encoding: "utf8", timeout: 15_000, env: { ...process.env, HOME: homeDirectory } });
+      { cwd: temporaryDirectory, encoding: "utf8", timeout: workspaceCliTimeoutMs, env: { ...process.env, HOME: homeDirectory } });
     for (let repeat = 0; repeat < 2; repeat++) {
       const delivered = JSON.parse((await download()).stdout);
       assert.equal(delivered.delivery, "local-file");

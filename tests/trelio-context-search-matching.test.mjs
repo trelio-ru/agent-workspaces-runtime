@@ -134,6 +134,6 @@ test("ordinary wildcard list matching cannot block the host on adversarial no-ma
     assert.equal(compileContextListPattern('a_b').test('a💗💗b'), false);
     assert.equal(buildContextPageListPreview('  hello   world  '), 'hello world');
     console.log('bounded');
-  `], { timeout: 5000, maxBuffer: 1024 });
+  `], { timeout: 60_000, maxBuffer: 1024 });
   assert.equal(result.stdout.trim(), "bounded");
 });

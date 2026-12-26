@@ -152,7 +152,7 @@ const standaloneRetryFixture = (httpRequest, prepare) => createCodexUnifiedMcpHa
   }),
 });
 
-test("standalone catalogue and exact read recover together from a stuck initialized notification", { timeout: 4_000 }, async t => {
+test("standalone catalogue and exact read recover together from a stuck initialized notification", { timeout: 60_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const entered = Promise.withResolvers();
   const lateNotification = Promise.withResolvers();
@@ -187,7 +187,9 @@ test("standalone catalogue and exact read recover together from a stuck initiali
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(generation, 2, "both readers join the unfinished session");
   assert.equal(stalled.aborted, false);
-  t.mock.timers.tick(6_000);
+  t.mock.timers.tick(29_999);
+  assert.equal(stalled.aborted, false);
+  t.mock.timers.tick(1);
   assert.equal(stalled.aborted, true);
   assert.equal(stalled.reason.code, "REMOTE_MCP_TIMEOUT");
   // Let both readers schedule their abortable backoff before advancing it.
@@ -204,7 +206,7 @@ test("standalone catalogue and exact read recover together from a stuck initiali
   assert.equal(generation, 3, "late notification cannot replace the live session");
 });
 
-test("standalone native reads use at most three sessions and refresh proof on each attempt", { timeout: 5_000 }, async t => {
+test("standalone native reads use at most three sessions and refresh proof on each attempt", { timeout: 60_000 }, async t => {
   const writeTool = { name: "update_task_title", inputSchema: { type: "object" }, annotations: { readOnlyHint: false } };
   const input = { companySlug: "fixture", projectSlug: "tasks", taskNumber: 7 };
   const calls = [], exactReads = [];
@@ -264,7 +266,7 @@ test("standalone native reads use at most three sessions and refresh proof on ea
   assert.equal(proofs, earlierProofs + 1);
 });
 
-test("cancelling one standalone reader leaves the shared handshake available to its live waiter", { timeout: 3_000 }, async t => {
+test("cancelling one standalone reader leaves the shared handshake available to its live waiter", { timeout: 60_000 }, async t => {
   const entered = Promise.withResolvers(), complete = Promise.withResolvers();
   let generation = 0;
   const handler = standaloneRetryFixture(async ({ payload, sessionId }, { signal }) => {
@@ -989,7 +991,7 @@ test("Keychain preparation timeouts keep Codex recovery available without openin
 
 test("Codex first sign-in joins the same cold Keychain build after its initial catalogue expires", {
   skip: process.platform !== "darwin",
-  timeout: 10_000,
+  timeout: 60_000,
 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const cacheDirectory = await mkdtemp(path.join(await realpath(os.tmpdir()), "trelio-codex-keychain-build-"));
@@ -1044,7 +1046,7 @@ test("Codex first sign-in joins the same cold Keychain build after its initial c
 
     requests.push(handler(frame("tools/list")));
     await catalogueWaiting.promise;
-    t.mock.timers.tick(25_000);
+    t.mock.timers.tick(45_000);
     const listing = await requests[1];
     assert.equal(listing.result._meta["trelio/catalogReason"], "TRELIO_CODEX_CATALOG_TIMEOUT");
     assert.equal(listing.result._meta["trelio/catalogTiming"].stage, "keychain_preparation");
@@ -1106,13 +1108,13 @@ test("catalogue startup is bounded and late readers cannot restore stale dispatc
   await handler(frame("initialize"), { clientInfo });
   const listing = handler(frame("tools/list"));
   await started.promise;
-  t.mock.timers.tick(10_000);
-  assert.equal(observedSignal.aborted, false, "the old cutoff must not abort a viable transfer");
-  t.mock.timers.tick(15_000);
+  t.mock.timers.tick(44_999);
+  assert.equal(observedSignal.aborted, false, "a viable transfer gets the complete catalogue budget");
+  t.mock.timers.tick(1);
   const failed = await listing;
   assert.equal(failed.result._meta["trelio/catalogReason"], "TRELIO_CODEX_CATALOG_TIMEOUT");
   assert.equal(failed.result._meta["trelio/catalogTiming"].stage, "catalog_body");
-  assert.equal(failed.result._meta["trelio/catalogTiming"].timeoutMs, 25_000);
+  assert.equal(failed.result._meta["trelio/catalogTiming"].timeoutMs, 45_000);
   assert.match(failed.result.tools[0].description, /catalog_body/u);
   assert.equal(observedSignal.aborted, true);
   const notifications = [];
@@ -1346,7 +1348,7 @@ test("CAPTCHA approval has one 60-second deadline and requests handoff of the or
   assert.deepEqual(calls, [deadlineTool, "list_projects"], "neither the late result nor a lookalike input retries approval");
 });
 
-test("explicit catalogue recovery and its subsequent live list both have time beyond startup", async t => {
+test("explicit catalogue recovery and its subsequent live list each get the full catalogue budget", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const phases = [Promise.withResolvers(), Promise.withResolvers()];
   let reads = 0, observedSignal;
@@ -1436,7 +1438,7 @@ test("failed refresh invalidates cached tools while a dispatched mutation is nev
   assert.equal(reads, 3, "failed refresh cannot leave the old dispatch map active");
 });
 
-test("real Codex stdio survives HTTP 503 catalogue failure and reloads without OAuth or work replay", { timeout: 5_000 }, async () => {
+test("real Codex stdio survives HTTP 503 catalogue failure and reloads without OAuth or work replay", { timeout: 60_000 }, async () => {
   let unavailable = true, catalogReads = 0, businessCalls = 0;
   const server = http.createServer(async (request, response) => {
     const chunks = [];
@@ -1924,6 +1926,7 @@ test("a stalled folder check preserves the exact ordinary read plan while caller
 test("legacy routing and public service deadlines preserve confirmed local diagnostic evidence", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const waitingHookConfig = Promise.withResolvers();
+  let publicSignal;
   let routingPlans = 0;
   const reply = handleToolCall("https://trelio.ru", "diagnose_trelio_installation", {
     clientKind: "codex", intent: "diagnostics",
@@ -1935,15 +1938,23 @@ test("legacy routing and public service deadlines preserve confirmed local diagn
       routingPlans++;
       return { status: "ready" };
     },
-    publicServiceDiagnosis: () => new Promise(() => {}),
+    publicServiceDiagnosis: (_origin, { signal }) => {
+      publicSignal = signal;
+      return new Promise(() => {});
+    },
   });
   await new Promise(resolve => setImmediate(resolve));
-  t.mock.timers.tick(60_000);
+  // All four concurrent endpoint rounds and their three pauses must fit.
+  // A hung service still returns a partial report before the 180s parent.
+  t.mock.timers.tick(4 * 30_000 + 2_000 + 5_000 + 15_000);
+  assert.equal(publicSignal.aborted, false);
+  t.mock.timers.tick(8_000);
+  assert.equal(publicSignal.aborted, true);
   const report = readResult({ result: await reply });
   assert.equal(report.status, "partial");
   assert.deepEqual(report.diagnosticTimeouts, [
     { stage: "codex_hook_routing", timeoutMs: 60_000 },
-    { stage: "public_service", timeoutMs: 40_000 },
+    { stage: "public_service", timeoutMs: 150_000 },
   ]);
   assert.deepEqual(report.requiredActions.map(({ code }) => code), ["INSTALL_STANDALONE_GIT"]);
   assert.equal(report.readiness.checks.publicService, "not_checked");

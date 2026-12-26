@@ -234,8 +234,7 @@ test("Claude Local upgrade removes only the registered predecessor's hook groups
   const settings = path.join(options.home, ".claude", "settings.json");
   await fs.mkdir(path.dirname(settings));
   const { CLAUDE_DIRECT_MATCHER } = await import("../host-runtime/scripts/trelio-hook-tool-identity.mjs");
-  const { PRE_TOOL_USE_TIMEOUT_SECONDS } = await import("../host-runtime/scripts/trelio-runtime-session-limits.mjs");
-  const timeouts = { SessionStart: 10, PreToolUse: PRE_TOOL_USE_TIMEOUT_SECONDS, SessionEnd: 3 };
+  const { LEGACY_HOOK_TIMEOUT_SECONDS: timeouts } = await import("../host-runtime/scripts/trelio-runtime-session-limits.mjs");
   const unrelated = { matcher: "Write", hooks: [{ type: "command", command: "lint" }] };
   const hooks = Object.fromEntries(Object.entries(timeouts).map(([event, timeout]) => [
     event, [{ matcher: event === "PreToolUse" ? CLAUDE_DIRECT_MATCHER : "*",

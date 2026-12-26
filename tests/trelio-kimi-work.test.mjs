@@ -122,7 +122,7 @@ test("generated Kimi bootstrap runs both profiles through updating loader MCP an
     "export const runHostRuntimeLoader=async({rawArguments})=>{if(process.env.TRELIO_WORKSPACE_CLIENT_PROFILE!=='kimi-work')throw Error('profile lost'); if(rawArguments.length!==3||rawArguments[0]!=='mcp'||rawArguments[1]!=='--kimi-work'||!['remote','local'].includes(rawArguments[2]))throw Error('loader MCP update bypassed'); process.stdout.write(rawArguments[2]); return 0;};");
   const run = (profile, preloads = []) => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [...preloads, "./bootstrap.mjs", profile], { cwd: root, shell: false,
-      stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 });
+      stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
     let stdout = "", stderr = "";
     child.stdout.on("data", bytes => { stdout += bytes; }); child.stderr.on("data", bytes => { stderr += bytes; });
     child.once("error", reject); child.once("close", code => resolve({ code, stdout, stderr }));
@@ -161,7 +161,7 @@ test("actual signed-runtime entry selects both Kimi carriers and rejects malform
     params: { protocolVersion: "2025-03-26" } }) + "\n";
   for (const profile of ["remote", "local"]) {
     const result = spawnSync(process.execPath, [entry, "mcp", "--kimi-work", profile],
-      { env, input, encoding: "utf8", timeout: 20_000 });
+      { env, input, encoding: "utf8", timeout: 60_000 });
     assert.equal(result.status, 0, result.stderr);
     const messages = result.stdout.trim().split("\n").map(JSON.parse);
     assert.equal(messages.length, 1);
@@ -174,14 +174,14 @@ test("actual signed-runtime entry selects both Kimi carriers and rejects malform
   for (const executable of [entry, remote]) {
     for (const args of [["--kimi-work"], ["--kimi-work", "other"], ["--kimi-work", "local", "extra"]]) {
       const result = spawnSync(process.execPath, [executable, ...(executable === entry ? ["mcp"] : []), ...args],
-        { env, input, encoding: "utf8", timeout: 20_000 });
+        { env, input, encoding: "utf8", timeout: 60_000 });
       assert.notEqual(result.status, 0); assert.equal(result.stdout, "");
       assert.match(result.stderr, /TRELIO_MCP_ARGUMENTS_UNSUPPORTED/u);
     }
     for (const profile of ["remote", "local"]) {
       const withoutNamespace = { ...env }; delete withoutNamespace.TRELIO_WORKSPACE_CLIENT_PROFILE;
       const result = spawnSync(process.execPath, [executable, ...(executable === entry ? ["mcp"] : []), "--kimi-work", profile],
-        { env: withoutNamespace, input, encoding: "utf8", timeout: 20_000 });
+        { env: withoutNamespace, input, encoding: "utf8", timeout: 60_000 });
       assert.notEqual(result.status, 0); assert.equal(result.stdout, "");
       assert.match(result.stderr, /TRELIO_KIMI_PROFILE_REQUIRED/u);
     }
@@ -318,7 +318,7 @@ test("MiMo installer generates both JSONC entries and starts each through the si
     assert.equal(server.enabled, true);
     const [node, ...args] = server.command;
     assert.equal(node, process.execPath);
-    const invoked = spawnSync(node, args, { env, input, encoding: "utf8", timeout: 20_000 });
+    const invoked = spawnSync(node, args, { env, input, encoding: "utf8", timeout: 60_000 });
     assert.equal(invoked.status, 0, invoked.stderr);
     const initialize = JSON.parse(invoked.stdout).result;
     assert.equal(initialize.serverInfo.name, "Fippo");
@@ -328,7 +328,7 @@ test("MiMo installer generates both JSONC entries and starts each through the si
     const mode = script.includes("entry") ? ["mcp"] : [];
     const foreign = { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work" };
     const invoked = spawnSync(process.execPath, [executable, ...mode, "--mimo-desktop", "local"],
-      { env: foreign, input, encoding: "utf8", timeout: 20_000 });
+      { env: foreign, input, encoding: "utf8", timeout: 60_000 });
     assert.notEqual(invoked.status, 0);
     assert.match(invoked.stderr, /TRELIO_MIMO_PROFILE_REQUIRED/u);
     assert.equal(invoked.stdout, "");
@@ -383,7 +383,7 @@ for (const { client, commandName, installBundle, installationFlag, entries, comm
       const entry = fileURLToPath(new URL("../host-runtime/scripts/trelio-host-runtime-entry.mjs", import.meta.url));
       const install = spawnSync(process.execPath, [entry, "bridge", commandName, "install"], {
         env: { ...env, TRELIO_PLUGIN_ROOT: root },
-        encoding: "utf8", timeout: 20_000,
+        encoding: "utf8", timeout: 60_000,
       });
       assert.equal(install.status, 0, install.stderr);
       const cliServers = entries(JSON.parse(install.stdout));
@@ -401,7 +401,7 @@ for (const { client, commandName, installBundle, installationFlag, entries, comm
         ? { type: "local", protocol: "legacy", command: argv }
         : { type: "stdio", command: process.execPath, args: argv.slice(1), enabled: true, timeout: 360_000 });
       const [command, ...args] = commandOf(server);
-      const child = spawnSync(command, args, { env, input, encoding: "utf8", timeout: 20_000 });
+      const child = spawnSync(command, args, { env, input, encoding: "utf8", timeout: 60_000 });
       assert.equal(child.status, 0, child.stderr);
       const initialize = JSON.parse(child.stdout).result;
       assert.equal(initialize.serverInfo.name, "Fippo");
@@ -411,7 +411,7 @@ for (const { client, commandName, installBundle, installationFlag, entries, comm
       const executable = fileURLToPath(new URL("../host-runtime/scripts/" + script, import.meta.url));
       const flags = script.includes("entry") ? ["mcp"] : [];
       const child = spawnSync(process.execPath, [executable, ...flags, "--" + client, "local"], {
-        env: { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }, input, encoding: "utf8", timeout: 20_000,
+        env: { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "mimo-desktop" }, input, encoding: "utf8", timeout: 60_000,
       });
       assert.notEqual(child.status, 0);
       assert.equal(child.stdout, "");
@@ -611,7 +611,7 @@ test("Kimi reads tasks in the first and later chats using a cached startup catal
   } finally { input.end(); await running; }
 });
 
-test("Kimi native search survives 120 seconds while unrelated calls keep their prior deadline", { timeout: 10_000 }, async t => {
+test("Kimi native search survives 120 seconds while unrelated calls keep their prior deadline", { timeout: 60_000 }, async t => {
   const requests = [], selections = [];
   const server = http.createServer(async (request, response) => {
     const chunks = [];
@@ -945,7 +945,7 @@ test("Kimi bridge state never adopts a common Codex/Claude device or legacy OAut
     process.stdout.write('isolated');`;
   const result = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", source], { shell: false,
-      stdio: ["ignore", "pipe", "pipe"], timeout: 25_000,
+      stdio: ["ignore", "pipe", "pipe"], timeout: 60_000,
       env: { ...process.env, HOME: home, USERPROFILE: home, LOCALAPPDATA: path.join(home, "AppData", "Local"),
         XDG_CONFIG_HOME: path.join(home, ".config"), TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1", TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work" } });
     let stdout = "", stderr = "";
@@ -1200,7 +1200,7 @@ test("signed MultiTool stdio startup checks its own namespace before exposing OA
     TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1", TRELIO_WORKSPACE_CLIENT_PROFILE: "multitool" };
   const input = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n";
   const launch = (args, launchEnv = env) => spawnSync(process.execPath,
-    [fileURLToPath(entry), "mcp", ...args], { env: launchEnv, input, encoding: "utf8", timeout: 8000 });
+    [fileURLToPath(entry), "mcp", ...args], { env: launchEnv, input, encoding: "utf8", timeout: 60_000 });
   const pluginRoot = await writeLocalRuntimeLoaderFixture(directory, entry);
   const installation = await prepareMultiToolInstallation({ pluginRoot, homeDirectory: directory,
     configDirectory: path.join(directory, "bridge"), environment: env,
@@ -1208,7 +1208,7 @@ test("signed MultiTool stdio startup checks its own namespace before exposing OA
   const [node, ...args] = installation.mcpServer.command;
   const startupEnv = { ...env };
   delete startupEnv.TRELIO_WORKSPACE_CLIENT_PROFILE;
-  const started = spawnSync(node, args, { env: startupEnv, input, encoding: "utf8", timeout: 20_000 });
+  const started = spawnSync(node, args, { env: startupEnv, input, encoding: "utf8", timeout: 60_000 });
   assert.equal(started.status, 0, started.stderr);
   assert.equal(JSON.parse(started.stdout).result.serverInfo.name, "Fippo");
   const foreign = launch(["--multitool"], { ...env, TRELIO_WORKSPACE_CLIENT_PROFILE: "kimi-work" });

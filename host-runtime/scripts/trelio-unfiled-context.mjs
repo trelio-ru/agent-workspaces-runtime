@@ -40,7 +40,9 @@ export const readUnfiledResponseContext = async (origin, companySlug, {
   // A caller must already have an exact company from its successful read/Run.
   // Neither a global account nor a folder mentioned in prose selects a queue.
   if (!SLUG.test(companySlug ?? "")) return undefined;
-  const deadline = AbortSignal.timeout(5000);
+  // Credential lookup and the complete queue response share one budget.
+  // The caller can still cancel either step before this local deadline.
+  const deadline = AbortSignal.timeout(30_000);
   const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
     let queue;

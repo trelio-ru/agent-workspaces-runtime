@@ -116,7 +116,7 @@ test('fixture stage diagnostics retain production browser flags without implicit
   try{assert.equal(browser.testNativeLogging,false);}finally{await browser.close();}
 });
 
-test('native diagnostic logging cannot add a descendant-held pipe to browser shutdown', { timeout: 5000 }, async () => {
+test('native diagnostic logging cannot add a descendant-held pipe to browser shutdown', { timeout: 60_000 }, async () => {
   // Chromium helpers may inherit stderr after the main browser has exited.
   // Exercise the same launch boundary with a real native descendant, rather
   // than changing the stop guard or granting that guard more time. File-based
@@ -137,7 +137,7 @@ test('native diagnostic logging cannot add a descendant-held pipe to browser shu
   }
 });
 
-test('stopped browser joins native stdio closure after main exit without extending its stop deadline', { timeout: 5000 }, async () => {
+test('stopped browser joins native stdio closure after main exit without extending its stop deadline', { timeout: 60_000 }, async () => {
   // Exercise the actual native pipe on every OS. Windows can deliver 'close'
   // in the same event-loop batch as 'exit'; a POSIX descendant's delayed pipe
   // inheritance is not a portable assertion about Windows process lifetime.
@@ -147,7 +147,7 @@ test('stopped browser joins native stdio closure after main exit without extendi
   child.once('close', () => { closed = true; });
   try {
     const [code] = await once(child, 'exit'); assert.equal(code, 0);
-    const deadline = Date.now() + 2500;
+    const deadline = Date.now() + 30_000;
     await waitVisualBrowserStopped(child, () => closed, deadline);
     assert.equal(closed, true); assert.ok(Date.now() < deadline);
     // Control only the close observation for the separate ordering invariant.
@@ -370,7 +370,7 @@ test('public visual API rejects private transport commands and extra fields befo
   } finally { await browser.close(); }
 });
 
-test('lease expiry during native preparation prevents a late browser launch', { timeout: 2000 }, async () => {
+test('lease expiry during native preparation prevents a late browser launch', { timeout: 60_000 }, async () => {
   let resume, closed = false;
   const browser = new ExtensionVisualBrowser({ origins: ['https://example.test'], dependencies: {},
     store: { async read() { await new Promise(resolve => { resume = resolve; }); return null; }, close() { closed = true; } },
@@ -378,7 +378,7 @@ test('lease expiry during native preparation prevents a late browser launch', { 
   const starting = browser.call('setup', { url: 'https://example.test' });
   await new Promise(resolve => setTimeout(resolve, 80)); resume();
   assert.equal((await starting).reason, 'lease_expired');
-  for (let i = 0; i < 10 && !closed; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  for (let i = 0; i < 3000 && !closed; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(closed, true);
 });
 

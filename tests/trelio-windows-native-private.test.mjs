@@ -58,7 +58,7 @@ test('native package admission rejects changed source and binary bytes', async (
     await assert.rejects(validateWindowsPrivateWorker(root));
   } finally { await rm(root,{recursive:true,force:true}); }
 });
-const run = (program, args, input = '', env = process.env, timeout = 15_000) => new Promise((resolve, reject) => {
+const run = (program, args, input = '', env = process.env, timeout = 30_000) => new Promise((resolve, reject) => {
   const child = spawn(program, args, {shell:false, windowsHide:true, env,
     stdio:['pipe','pipe','pipe'], timeout});
   let stdout = '', stderr = '';
@@ -170,8 +170,10 @@ test('native package-service discovery and refused control have fixed names, no 
   assert.equal(staged.stderr,'');assert.ok(['absent','unavailable'].includes(JSON.parse(staged.stdout).state));
 });
 
+// Two stops and one cold start run in sequence alongside the identity checks.
+// Leave time for the outer 180-second PowerShell runner to collect the result.
 test('ordinary packaged service control works without process query or synchronization rights',{
-  skip:process.platform!=='win32'||!process.env.TRELIO_WINDOWS_PACKAGE_SERVICE_FIXTURE,timeout:90_000,
+  skip:process.platform!=='win32'||!process.env.TRELIO_WINDOWS_PACKAGE_SERVICE_FIXTURE,timeout:150_000,
 },async()=>{
   // Only the dedicated hosted setup supplies this source-tree-only controller.
   // Its inert LocalSystem service denies the OLD process rights while granting
@@ -179,7 +181,9 @@ test('ordinary packaged service control works without process query or synchroni
   // observation/wait primitives; no live Codex installation is needed or touched.
   const executable=process.env.TRELIO_WINDOWS_PACKAGE_SERVICE_FIXTURE;
   const call=async args=>{
-    const value=await run(executable,args,'',process.env,30_000);
+    // Native startup and shutdown poll SCM for up to 30 seconds after opening the service.
+    // Include process startup and the subsequent generation check in this call.
+    const value=await run(executable,args,'',process.env,['start','stop'].includes(args[0])?60_000:30_000);
     let result;try{result=JSON.parse(value.stdout);}catch{}
     // A native refusal must keep its closed phase, rather than hide the useful
     // failure behind only exit1. Never print arbitrary native output/error text.
@@ -300,7 +304,7 @@ test('native hook performs real owner-only ACL and legacy-compatible DPAPI with 
   try {
     await mkdir(directory); await writeFile(file,'{}');
     const old=await legacy(origin,'protect',value);
-    await withRuntimeHookPrivateSession(8_000, async () => {
+    await withRuntimeHookPrivateSession(55_000, async () => {
       const options=windowsPrivateWorkerOptions();
       const worker=scopedPrivateAclWorker({...options,
         environment:{...process.env,PATH:'',PSModulePath:'nonexistent'},

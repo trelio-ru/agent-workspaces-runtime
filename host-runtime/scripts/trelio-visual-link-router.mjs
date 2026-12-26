@@ -443,10 +443,10 @@ export function visualAttachmentRouter(nonce, x, y, until, viewerPath) {
 /** Capture the value passed by the site's genuine Copy Link button. The
  * original browser clipboard is never read and the intercepted URL is not
  * written to it. Only a fixed function runs in the page for one click. */
-export function visualCopyLinkRouter(nonce, x, y, until, discussionParameter = null) {
+export function visualCopyLinkRouter(nonce, x, y, until, discussionParameter = null, clickUntil = until) {
   const clipboard = navigator.clipboard;
   const original = clipboard?.writeText;
-  if (!clipboard || typeof original !== 'function' || Date.now() >= until) return false;
+  if (!clipboard || typeof original !== 'function' || Date.now() >= clickUntil) return false;
   // Keep the native control in this realm. A trusted event at the same
   // point can otherwise hit a replacement menu item during mouse input.
   const target = discussionParameter && document.elementFromPoint(x, y)?.closest('button,[role="button"],[role="menuitem"]');
@@ -475,7 +475,7 @@ export function visualCopyLinkRouter(nonce, x, y, until, discussionParameter = n
     return Promise.resolve();
   }
   function observe(event) {
-    if (event.isTrusted && Date.now() < until && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2
+    if (event.isTrusted && Date.now() < clickUntil && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2
       && (!discussionParameter || event.composedPath().includes(target))) armed = true;
   }
   function cancel(event) {
@@ -629,11 +629,11 @@ export function visualAudioReceiver(fixtureOnly = false) {
     };
     pending = current;
     window.addEventListener('message', current.listener);
-    // A player must identify its source within five seconds. This clock
-    // belongs to the reviewed click only, and cannot limit the later transfer.
+    // Основной обработчик выбирает источник за пять секунд. Ответ play()
+    // выбранного плеера может прийти позже, но только в срок команды.
     current.timer = setTimeout(() => {
       if (pending === current) { report(current.nonce, 'source_wait_expired'); void chrome.runtime.sendMessage({ kind: 'route_audio_source', nonce: current.nonce, reason: 'attachment_link_required' }); stop(); }
-    }, Math.max(1, Math.min(5000, message.until - Date.now())));
+    }, Math.max(1, message.until - Date.now()));
     report(current.nonce, 'arm_sent');
     window.postMessage({ kind: 'trelio_audio_arm', nonce: current.nonce, x: message.x, y: message.y }, '*');
     return true;
@@ -678,7 +678,7 @@ export function visualAudioRouter(fixtureOnly = false) {
     // A cached old wrapper keeps its own native method and cannot consume a
     // later operation. The page is an untrusted source, never authority.
     if (prototype.play !== nativePlay.value || nativePlay.configurable !== true) { report('main_play_changed'); return; }
-    const current = { nonce: data.nonce, x: data.x, y: data.y, until: Date.now() + 5000, trusted: false };
+    const current = { nonce: data.nonce, x: data.x, y: data.y, until: Date.now() + 5_000, trusted: false };
     current.wrapper = function(...args) {
       if (pending !== current || !current.trusted || Date.now() >= current.until || !(this instanceof HTMLAudioElement)) return Reflect.apply(nativePlay.value, this, args);
       if (current.audio) {
@@ -690,17 +690,26 @@ export function visualAudioRouter(fixtureOnly = false) {
       let result;
       try { result = Reflect.apply(nativePlay.value, this, args); }
       catch (error) { clean(current); throw error; }
+      // После выбора конкретного плеера и его адреса ждём только готовность
+      // этого play(). Позднее нажатие или замена источника не получают продления.
+      const selected = Reflect.apply(src, this, []) || Reflect.apply(currentSrc, this, []);
+      const readyUntil = selected ? Date.now() + 30_000 : current.until;
+      if (selected) {
+        clearTimeout(current.timer);
+        current.timer = setTimeout(() => clean(current), 30_000);
+      }
       Promise.resolve(result).then(() => {
-        if (pending !== current || Date.now() >= current.until) return;
+        if (pending !== current || Date.now() >= readyUntil) return;
         const url = Reflect.apply(currentSrc, this, []) || Reflect.apply(src, this, []);
         clean(current);
-        window.postMessage({ kind: 'trelio_audio_source', nonce: current.nonce, url }, '*');
+        window.postMessage({ kind: 'trelio_audio_source', nonce: current.nonce,
+          url: Date.now() >= current.until && url !== selected ? '' : url }, '*');
       }, () => { clean(current); });
       return result;
     };
     pending = current;
     Object.defineProperty(prototype, 'play', { ...nativePlay, value: current.wrapper });
-    current.timer = setTimeout(() => clean(current), 5000);
+    current.timer = setTimeout(() => clean(current), 5_000);
     report('main_armed');
     window.postMessage({ kind: 'trelio_audio_armed', nonce: current.nonce }, '*');
   });

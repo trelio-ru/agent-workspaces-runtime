@@ -45,7 +45,7 @@ function inputRevision(cwd, revision) {
 
 function approvedAncestor(cwd, sha, base) {
   const child = spawnSync('git', ['merge-base', '--is-ancestor', sha, base], {cwd, shell: false,
-    timeout: 5_000, windowsHide: true});
+    timeout: 30_000, windowsHide: true});
   return !child.error && child.status === 0 && !child.stderr.length;
 }
 

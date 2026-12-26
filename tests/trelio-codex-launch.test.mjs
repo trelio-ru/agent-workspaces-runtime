@@ -380,8 +380,16 @@ test("a projectless wizard requires an explicit choice and revalidates a listed 
   assert.ok(!JSON.stringify(list.content).includes(folderPath));
   assert.equal((await action("select_project", { settings: { projectId, folderPath } })).structuredContent.code,
     "CODEX_CONNECTION_INVALID_INPUT");
+  // No native result is inconclusive, both before selection and at final
+  // read-back. A positive recheck of a moved project remains a distinct error.
+  const original = project;
+  project = null;
+  assert.equal((await action("select_project", selection)).structuredContent.code, "CODEX_CONNECTION_BINDING_UNCONFIRMED");
+  project = original;
   assert.equal((await action("select_project", selection))._meta["trelio/codexConnection"].selection, "project");
-  project = { ...project, folderPaths: [path.join(fixture.root, "Moved")] };
+  project = null;
+  assert.equal((await action("connect")).structuredContent.code, "CODEX_CONNECTION_BINDING_UNCONFIRMED");
+  project = { ...original, folderPaths: [path.join(fixture.root, "Moved")] };
   assert.equal((await action("connect")).structuredContent.code, "CODEX_CONNECTION_PROJECT_FOLDER_CHANGED");
   assert.equal(fixture.puts, 0);
   assert.deepEqual(await fs.readdir(folderPath), []);
@@ -1447,7 +1455,7 @@ test("wizard App handles real host RPC, disables duplicate actions and renders v
 
 
 test("native picker child receives EOF without input and refuses partial early-exit output", async () => {
-  const options = { timeout: 3000, maxBuffer: 16384, shell: false };
+  const options = { timeout: 60_000, maxBuffer: 16384, shell: false };
   const result = await runCodexFolderPickerProcess(process.execPath,
     ["-e", "process.stdin.resume();process.stdin.on('end',()=>process.stdout.write('EOF'))"], options);
   assert.equal(result.stdout, "EOF");

@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createMcpStartupTrace } from "../host-runtime/scripts/trelio-mcp-startup-trace.mjs";
-import { detectAgentRuntimeAttestation } from "../host-runtime/scripts/trelio-runtime-attestation.mjs";
+import { detectAgentRuntimeAttestation, readCodexTurnContext } from "../host-runtime/scripts/trelio-runtime-attestation.mjs";
 
 // Устаревший запуск с сохранённой машины не должен находить второй
 // исполнитель ни через общий загрузчик, ни через отдельный скрипт. Проверяем
@@ -54,6 +54,26 @@ test("removed MCP profiles fail before spawning a host or reading another client
     }), /TRELIO_MCP_ARGUMENTS_UNSUPPORTED/);
     assert.equal(spawned, false);
   }
+});
+
+test("a slow current attestation is accepted only inside the observation and caller budgets", async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "attestation-clock-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const file = path.join(directory, "fixture.jsonl");
+  const payload = { turn_id: "current", model: "fixture", effort: "high" };
+  await fs.writeFile(file, JSON.stringify({ type: "turn_context", payload }) + "\n");
+  // Advance a synthetic clock once between opening and inspecting the file.
+  // No sleep or wall-clock scheduling assumption is needed on a busy runner.
+  const clock = elapsed => {
+    let started = false;
+    return () => { if (started) return elapsed; started = true; return 0; };
+  };
+  assert.deepEqual(await readCodexTurnContext(file, { now: clock(29_999) }), payload);
+  assert.equal(await readCodexTurnContext(file, { now: clock(30_000) }), null);
+  assert.equal(await readCodexTurnContext(file, { now: clock(40), timeoutMs: 40 }), null);
+  const reason = new Error("cancelled by host");
+  await assert.rejects(detectAgentRuntimeAttestation({ environment: {}, signal: AbortSignal.abort(reason),
+    hookInput: { transcript_path: file, model: "fixture" } }), error => error === reason);
 });
 
 test("unsupported imported hooks cannot borrow Codex or Claude model evidence", async () => {
@@ -235,7 +255,7 @@ test("host runtime rejects a production launch without exact component versions"
 });
 
 test("shared Windows transport rejects a different key before dispatch and drains the response on EOF", {
-  timeout: 15_000,
+  timeout: 60_000,
 }, async t => {
   // The exact same TLS code runs over a temporary Unix socket on developer
   // Macs and over a real Windows named pipe in native CI.
@@ -334,8 +354,11 @@ const sharedClients = async (t, lane) => {
   return { env, start, pool };
 };
 
+// Launching the clients and handshaking with the broker precedes the measured
+// retirement or replacement. Reserve a separate interval for that setup.
+const brokerTransitionTimeoutMs = 30_000;
 test("shared Codex host elects one private PID, handles overlapping IDs and retires on last EOF", {
-  timeout: 30_000,
+  timeout: 2 * brokerTransitionTimeoutMs,
 }, async t => {
   const { start, pool } = await sharedClients(t, "local");
   const pair = [start(), start()];
@@ -359,7 +382,8 @@ test("shared Codex host elects one private PID, handles overlapping IDs and reti
   }
   next.child.stdin.end();
   assert.deepEqual(await next.closed, [0, null]);
-  for (let tries = 0; tries < 100; tries++) {
+  const deadline = Date.now() + brokerTransitionTimeoutMs;
+  while (Date.now() < deadline) {
     try { process.kill(Number(owner), 0); }
     catch (error) {
       if (error.code !== "ESRCH") throw error;
@@ -373,7 +397,7 @@ test("shared Codex host elects one private PID, handles overlapping IDs and reti
 
 for (const lane of ["remote", "local"]) {
   test(`the same ${lane} stdio client recovers the lost broker without a new chat`, {
-    timeout: 30_000,
+    timeout: 2 * brokerTransitionTimeoutMs,
   }, async t => {
     const { env, pool, start } = await sharedClients(t, lane);
     // Own the test process directly. Never signal a PID learned from a file.
@@ -403,7 +427,7 @@ for (const lane of ["remote", "local"]) {
     // second client is allowed to clear the stale owner on its behalf.
     // Wait for election itself. The OS can reap the dead process before
     // the launcher receives EOF. No client call may trigger this election.
-    const deadline = Date.now() + 15_000;
+    const deadline = Date.now() + brokerTransitionTimeoutMs;
     let newOwner;
     while (Date.now() < deadline) {
       try { [newOwner] = await fs.readdir(claim); }
@@ -528,6 +552,24 @@ test("a failed handshake never receives work or spins, a fresh call reconnects a
   input.end();
   assert.equal(await done, 0);
   assert.equal(brokers.length, 3);
+});
+
+test("cold reconnect keeps unsent requests beyond ten seconds, observes cancellation and still expires", async t => {
+  const { send, brokers, responses, tick } = await relayFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  brokers[0].socket.destroy();
+  await tick();
+  send({ id: 7, method: "ping" });
+  send({ id: 8, method: "ping" });
+  t.mock.timers.tick(30_000);
+  assert.equal(brokers[1].socket.destroyed, false);
+  send({ method: "notifications/cancelled", params: { requestId: 7 } });
+  t.mock.timers.tick(150_000);
+  await tick();
+  assert.equal(brokers[1].socket.destroyed, true);
+  assert.deepEqual(brokers[1].received.map(frame => frame.method), ["initialize"]);
+  assert.deepEqual(responses.filter(frame => frame.error).map(frame => [frame.id, frame.error.data.code]),
+    [[8, "TRELIO_MCP_RECONNECT_FAILED"]]);
 });
 
 test("a stalled replacement is bounded and EOF during the next handshake suppresses restart", async t => {
@@ -656,7 +698,7 @@ test("actual upgraded bridge finds Run metadata despite the loader package cwd",
     if (!handoff) delete env.TRELIO_HOST_RUNTIME_BRIDGE_CWD;
     await assert.rejects(promisify(execFile)(process.execPath, [entrypoint, "bridge", "status"], {
       // The stable loader changes cwd to the signed package on every launch.
-      cwd: path.dirname(path.dirname(entrypoint)), env, timeout: 20_000,
+      cwd: path.dirname(path.dirname(entrypoint)), env, timeout: 60_000,
     }), error => {
       assert.match(error.stderr, handoff ? /RUN_ID_MISSING/u : /RUN_METADATA_NOT_FOUND/u);
       assert.doesNotMatch(error.stderr, /BRIDGE_SESSION|token|Keychain/u);

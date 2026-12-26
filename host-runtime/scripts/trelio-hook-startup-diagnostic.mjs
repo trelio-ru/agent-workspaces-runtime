@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process';
 import { get } from 'node:https';
 import os from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { PRIVATE_PROCESS_TIMEOUT_MILLISECONDS, PRIVATE_PROCESS_STARTUP_TIMEOUT_MILLISECONDS } from './trelio-hook-private-session.mjs';
 
 const SAFE_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ECONNRESET', 'ECONNREFUSED',
@@ -14,7 +15,7 @@ const SAFE_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ECONNRESET', 'ECONNREF
 const safeCode = (error) => SAFE_CODES.has(error?.code) ? error.code : 'UNCLASSIFIED';
 
 export const probeProcess = ({ executable, args, environment = process.env,
-  endInput = false, captureStderr = false, timeoutMs = 15_000, signal, spawnProcess = spawn }) => new Promise((resolve) => {
+  endInput = false, captureStderr = false, timeoutMs = 30_000, signal, spawnProcess = spawn }) => new Promise((resolve) => {
   const start = performance.now();
   const result = { status: 'waiting', spawnedMs: null, readyMs: null, elapsedMs: null,
     exitCode: null, signal: null, stdoutBytes: 0, stderrBytes: 0 };
@@ -90,9 +91,11 @@ export const probeProcess = ({ executable, args, environment = process.env,
   if (endInput) child.stdin.end();
 });
 
+const WINDOWS_HTTPS_BUDGET_MS = 30_000;
+
 // A public, unauthenticated request is a separate measurement. It cannot prove
 // MCP/OAuth access and never substitutes for the protected user operation.
-export const probePublicHttps = ({ timeoutMs = 3_500, signal, requestHttps = get } = {}) => new Promise((resolve) => {
+export const probePublicHttps = ({ timeoutMs = WINDOWS_HTTPS_BUDGET_MS, signal, requestHttps = get } = {}) => new Promise((resolve) => {
   const start = performance.now();
   const result = { status: 'waiting', dnsMs: null, connectMs: null, tlsMs: null,
     elapsedMs: null, httpStatus: null };
@@ -133,17 +136,35 @@ export const probePublicHttps = ({ timeoutMs = 3_500, signal, requestHttps = get
 });
 
 export const probePublicHttpsWithRetries = async ({ signal, probe = probePublicHttps,
-  pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) => {
+  pause = (ms, signal) => sleep(ms, undefined, { signal }) } = {}) => {
+  // Worker (35s) and Node (30s) run first. Keep this optional HTTPS
+  // comparison, including backoff, inside ONE 30s window. Giving every
+  // retry another 30s can exhaust the 150s local stage and discard both
+  // process measurements before Git and private state are inspected.
+  const budget = new AbortController();
+  const timer = setTimeout(() => budget.abort(), WINDOWS_HTTPS_BUDGET_MS);
+  const requestSignal = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
   const attempts = [];
-  for (const delay of [0, 300, 600, 1_000]) {
-    if (signal?.aborted) break;
-    if (delay) await pause(delay);
-    if (signal?.aborted) break;
-    const attempt = await probe({ signal }); attempts.push(attempt);
-    if (attempt.status === 'cancelled'
-        || (attempt.status === 'http_response' && attempt.httpStatus < 500 && attempt.httpStatus !== 429)) break;
+  try {
+    for (const delay of [0, 300, 600, 1_000]) {
+      if (requestSignal.aborted) break;
+      if (delay) {
+        try { await pause(delay, requestSignal); }
+        catch (error) { if (requestSignal.aborted) break; throw error; }
+      }
+      if (requestSignal.aborted) break;
+      const attempt = await probe({ signal: requestSignal });
+      // A budget expiry destroys the active request through the same abort
+      // listener as caller cancellation. Preserve which event ended the GET.
+      attempts.push(attempt.status === 'cancelled' && budget.signal.aborted && requestSignal.reason === budget.signal.reason
+        ? { ...attempt, status: 'timeout' } : attempt);
+      if (attempt.status === 'cancelled' || attempt.status === 'timeout'
+          || (attempt.status === 'http_response' && attempt.httpStatus < 500 && attempt.httpStatus !== 429)) break;
+    }
+    return attempts;
+  } finally {
+    clearTimeout(timer);
   }
-  return attempts;
 };
 
 export const diagnoseWindowsHookStartup = async ({ executable, args = [],
@@ -163,9 +184,11 @@ export const diagnoseWindowsHookStartup = async ({ executable, args = [],
   };
   // Doctor launches the same signed native executable as ACL/DPAPI. No shell,
   // compiler, private input or fallback process is needed to observe readiness.
-  await run('workerOpenInput', {executable, args, timeoutMs: 25_000});
+  // The extra five seconds make late readiness visible as a measurement.
+  // Only readiness inside the production startup limit counts as success.
+  await run('workerOpenInput', {executable, args, timeoutMs: PRIVATE_PROCESS_STARTUP_TIMEOUT_MILLISECONDS + 5_000});
   await run('nodePipe', {executable:process.execPath,
-    args:['-e', 'console.log(JSON.stringify({ready:true}));process.stdin.resume()'], timeoutMs:3_000});
+    args:['-e', 'console.log(JSON.stringify({ready:true}));process.stdin.resume()'], timeoutMs:30_000});
   const baseline = report.probes.workerOpenInput;
   report.status = baseline.status === 'ready' && baseline.exitCode === 0
     && baseline.readyMs < PRIVATE_PROCESS_STARTUP_TIMEOUT_MILLISECONDS

@@ -100,7 +100,7 @@ test("the real existing status command refreshes the queue without changing pinn
       company: { id: workspace.id, slug: "synthetic" }, objects: [] }), { mode: 0o600 });
     const status = async () => JSON.parse((await run(process.execPath,
       [fileURLToPath(new URL("../host-runtime/scripts/trelio-workspace.mjs", import.meta.url)), "status"], {
-        cwd: directory, timeout: 12000, env: { ...process.env, HOME: root, USERPROFILE: root, CODEX_HOME: root,
+        cwd: directory, timeout: 60_000, env: { ...process.env, HOME: root, USERPROFILE: root, CODEX_HOME: root,
           TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1" },
       })).stdout);
     assert.deepEqual((await status()).unfiledQueue, current.responseContext);

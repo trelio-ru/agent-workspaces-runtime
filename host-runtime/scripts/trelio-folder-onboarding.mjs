@@ -484,7 +484,7 @@ const buildMultiToolFolderLoader = async ({
     "  try {",
     `    const { stdout } = await exec(${JSON.stringify(nodePath)}, [`,
     `      ${JSON.stringify(loaderPath)}, "bridge", "multitool", "extension", "--folder", root,`,
-    "    ], { timeout: 20000, maxBuffer: 65536 });",
+    "    ], { timeout: 120000, maxBuffer: 65536 });",
     "    const artifact = JSON.parse(stdout);",
     '    if (artifact.schemaVersion !== 1 || typeof artifact.source !== "string" || !artifact.scope?.companySlug) {',
     '      throw new Error("Invalid signed runtime extension payload");',
@@ -1539,11 +1539,16 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
     let text = await buildMultiToolFolderLoader({ ...dependencies.multiToolLauncher, filesystem, fippo });
     // A short-lived profile already used the Fippo server but exported
     // trelio from the original filename. Match its entire source too.
-    if (old.exists && old.text !== text) {
+    // Only the complete previous generated adapter is eligible for the
+    // startup budget upgrade. Never rewrite a locally edited extension.
+    const matchesLoader = (snapshot, source) => snapshot.text === source
+      || snapshot.text === source.replace("], { timeout: 120000, maxBuffer: 65536 });",
+        "], { timeout: 20000, maxBuffer: 65536 });");
+    if (old.exists && !matchesLoader(old, text)) {
       text = await buildMultiToolFolderLoader({ ...dependencies.multiToolLauncher, filesystem, fippo: true, publicExport: false });
     }
     const snapshot = fippo ? fresh : old;
-    if (snapshot.exists && snapshot.sha256 !== sha256(Buffer.from(text, "utf8"))) {
+    if (snapshot.exists && !matchesLoader(snapshot, text)) {
       throw new TrelioFolderOnboardingError(
         "TRELIO_MULTITOOL_PLUGIN_CONFLICT",
         `${file} already contains a different plugin. The existing file has been preserved.`,
@@ -1562,7 +1567,7 @@ const buildPlanState = async (rawInput, dependencies = {}) => {
     changes,
     ...(refreshOnly ? { instructionRefreshClientKind: rawInput.instructionRefreshClientKind } : {}),
     ...(rawInput.clientKind ? { clientKind: rawInput.clientKind } : {}),
-    ...(multiToolLoader ? { multiToolExtension: { path: multiToolLoader.file, restartRequired: !multiToolLoader.snapshot.exists } } : {}),
+    ...(multiToolLoader ? { multiToolExtension: { path: multiToolLoader.file, restartRequired: multiToolLoader.snapshot.text !== multiToolLoader.text } } : {}),
   };
   const planHash = sha256(Buffer.from(JSON.stringify(planBasis), "utf8"));
   const changedFiles = changes.filter(({ action }) => action !== "none");
@@ -1695,9 +1700,10 @@ const writeAtomicFile = async (filesystem, rootPath, relativePath, fileState, be
     // Run the automatic refresh's comparison after the temporary write. An
     // editor may have saved personal instructions while the file was staged.
     if (beforePublish) await beforePublish();
-    // The plugin only creates or reuses an exact file. Publish a complete
-    // file exclusively so a concurrently installed different plugin wins.
-    if (relativePath === MULTITOOL_FOLDER_LOADER || relativePath === FIPPO_MULTITOOL_FOLDER_LOADER) {
+    // Initial installation is exclusive. Only a separately reviewed upgrade
+    // of an exact generated file can replace it after the staged comparison.
+    if (!fileState.snapshot.exists
+      && (relativePath === MULTITOOL_FOLDER_LOADER || relativePath === FIPPO_MULTITOOL_FOLDER_LOADER)) {
       await filesystem.link(temporaryPath, targetPath);
     } else {
       await filesystem.rename(temporaryPath, targetPath);
@@ -1894,10 +1900,11 @@ export const applyTrelioFolderOnboarding = async (rawInput, dependencies = {}) =
       }
     }
     const plugin = state.files[MULTITOOL_FOLDER_LOADER] ?? state.files[FIPPO_MULTITOOL_FOLDER_LOADER];
-    if (plugin && !plugin.snapshot.exists) {
+    if (plugin && plugin.snapshot.text !== plugin.text) {
       // Write the canonical binding before publishing executable code.
       await inspectMultiToolPluginParents(filesystem, rootPath, true);
-      await writeAtomicFile(filesystem, rootPath, plugin.file, plugin);
+      await writeAtomicFile(filesystem, rootPath, plugin.file, plugin, () =>
+        assertSnapshotUnchanged(filesystem, rootPath, plugin.file, plugin.snapshot));
       writtenFiles.push(plugin.file);
     }
 

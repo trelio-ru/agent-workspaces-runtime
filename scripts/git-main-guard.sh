@@ -242,7 +242,7 @@ agent_workspaces_acquire_main_lock() {
   # FIFO mutex (or its unpublished-owner interval), never the Git push itself.
   # Keep one fixed attempt budget across owner changes; CI/queue admission is
   # still checked independently before transport and by the pre-push hook.
-  while (( attempt < 100 )); do
+  while (( attempt < 601 )); do
     attempt=$((attempt + 1))
     if mkdir "${lock_directory}" 2>/dev/null; then
       lock_acquired=1

@@ -69,7 +69,7 @@ test('Codex reuses the saved protected browser login from the same MultiTool acc
     await old.change({ operation: 'create', id, name: 'Existing account', expectedRevision: 0 });
     const store = new ProtectedVisualStore({ directory: resolveWorkspaceBridgeConfigDirectory(), scope, AsyncEntry: Entry });
     try {
-      await configureVisualAuthentication({ store, definition: recipe, setupTimeoutMs: 5000,
+      await configureVisualAuthentication({ store, definition: recipe, setupTimeoutMs: 30_000,
         openBrowserFn: async raw => {
           const url = new URL(raw);
           await fetch(url);
@@ -130,7 +130,7 @@ test('Codex reuses the saved protected browser login from the same MultiTool acc
     await assert.rejects(fs.lstat(codexOnly.credentialsFile), { code: 'ENOENT' });
   `);
   const run = (file, profile) => promisify(execFile)(process.execPath, [file], {
-    cwd: directory, timeout: 25_000,
+    cwd: directory, timeout: 60_000,
     env: { ...process.env, HOME: directory, USERPROFILE: directory, LOCALAPPDATA: directory,
       TRELIO_WORKSPACE_CLIENT_PROFILE: profile },
   });
@@ -358,7 +358,7 @@ test('protected account scope picker preselects memberships, retries empty input
   const saved = [];
   const edit = (mode, decision) => editPersonalAccountScope({ origin: identity.origin, companies,
     snapshot: { ...snapshot, mode }, save: async choice => saved.push(choice) }, {
-    browserPlatform: 'linux', setupTimeoutMs: 3000,
+    browserPlatform: 'linux', setupTimeoutMs: 30_000,
     openBrowserFn: async url => {
       const { origin, searchParams } = new URL(url);
       const html = await (await fetch(url)).text();
@@ -786,7 +786,9 @@ for (const [reason, source, extra] of [
   ['invalid_json', "process.stdout.write('PRIVATE_CANARY');", {}],
   ['invalid_envelope', "console.log(JSON.stringify({ schemaVersion: 999, accounts: [], private: 'PRIVATE_CANARY' }));", {}],
   ['output_limit', "process.stdout.write('PRIVATE_CANARY'.repeat(100000));", {}],
-  ['process_timeout', "setTimeout(() => {}, 30000);", {}],
+  // Outlive the importer's 60-second deadline so it must terminate this child.
+  // A finite timer still lets the regression fail if termination goes missing.
+  ['process_timeout', "setTimeout(() => {}, 90_000);", {}],
   ...(process.platform === 'win32' ? [] : [['process_signal', "process.kill(process.pid, 'SIGTERM');", { signal: 'SIGTERM' }]]),
 ]) {
   test(`real account import ${reason} stays private and cannot mark migration complete`, async t => {
@@ -1018,7 +1020,10 @@ test('trusted monitor result cannot convert partial, overflowing or invalid outp
     ["process.stdout.write('PRIVATE_PARTIAL');setInterval(()=>{},1000);",'TRELIO_SKILL_RUNTIME_LEASE_EXPIRED'],
   ]) {
     const f = await monitorFixture(t,source);
-    await assert.rejects(f.run({ captureExitCode: true, timeoutMs: 1000 }),error=>{
+    // Only the stalled child should expire. The other children need startup
+    // and output processing to finish so we can assert their exact failures.
+    const timeoutMs = code === 'TRELIO_SKILL_RUNTIME_LEASE_EXPIRED' ? 1_000 : 30_000;
+    await assert.rejects(f.run({ captureExitCode: true, timeoutMs }),error=>{
       assert.equal(error.code,code);
       assert.doesNotMatch(JSON.stringify(error),/PRIVATE|stdout|stderr|cause|main\.mjs/u);
       return true;

@@ -55,6 +55,15 @@ export async function acquireVisualAccountSession(accountDirectory, signal, wait
 
 export const VISUAL_IDLE_TIMEOUT_MS = 10 * 60_000;
 
+// The extension can wait for two document commits during startup. An input
+// can include request pacing, the native action and a fresh observation.
+// These are transport budgets only: they cannot renew a browser lease.
+export const VISUAL_STARTUP_MS = 75_000;
+export const VISUAL_COMMAND_MS = 90_000;
+// Graceful shutdown joins the outstanding command, asks for the last cookie
+// snapshot, closes the child and saves the protected profile before replying.
+export const VISUAL_SHUTDOWN_MS = 300_000;
+
 /** The queue orders admission only. A worker keeps its entry command in RAM,
  * never another chat's form, account secret or control address. The same
  * occupancy lock as the original immediate mode still protects the browser,
@@ -178,7 +187,7 @@ export async function withVisualOwnerFileLock(file, action) {
   const result = await withMirrorRetentionLock(root, async () => {
     entered = true;
     return action();
-  }, { waitMs: 5000 });
+  }, { waitMs: 30_000 });
   // Busy is a refusal, never an empty descriptor or permission to rerun work.
   if (!entered) throw new Error('VISUAL_OWNER_BUSY');
   return result;
@@ -308,7 +317,13 @@ async function request(owner, operation, args, signal) {
     [startupDiagnosticsHeader]: startupDiagnosticsVersion, [profileLimitHeader]: '1' };
   const body = JSON.stringify({ operation, args });
   const download = ['attachment-size', 'download-attachment', 'download-audio'].includes(operation);
-  const localLimit = AbortSignal.timeout(download ? Math.max(1, owner.deadlineAt - Date.now()) : 50_000);
+  // Leave time to deliver a confirmed result after the relevant worker
+  // stage. A close must still be observed when the input lease has expired.
+  const work = operation === 'close' ? VISUAL_SHUTDOWN_MS
+    : ['navigate', 'wait', 'setup', 'ready'].includes(operation) ? VISUAL_STARTUP_MS + VISUAL_COMMAND_MS
+    : operation.startsWith('upload-files') ? 30_000 + VISUAL_COMMAND_MS
+    : VISUAL_COMMAND_MS;
+  const localLimit = AbortSignal.timeout(download ? Math.max(1, owner.deadlineAt - Date.now()) : work + 10_000);
   const requestSignal = signal ? AbortSignal.any([signal, localLimit]) : localLimit;
   let text;
   if (download) {
@@ -403,7 +418,7 @@ async function prepareVisualSecret({ selected, context, observed, targetUrl, dea
     },
     // Even if the original action was cancelled, discard this handle with
     // a bounded release-only request. Failed or expired fills cannot submit.
-    close: () => requestVisualSecret(selected, { operation: 'release', handle: prepared.handle }, AbortSignal.timeout(2000)).catch(() => {}),
+    close: () => requestVisualSecret(selected, { operation: 'release', handle: prepared.handle }, AbortSignal.timeout(30_000)).catch(() => {}),
   };
 }
 
@@ -427,7 +442,9 @@ export async function closeVisualExecutionSessions({ companyId, runtimeSessionId
     if (reason === 'profile_too_large') saveFailure = browserProfileTooLarge();
     else saveFailure ??= Object.assign(new Error('VISUAL_PROFILE_SAVE_FAILED'), { code: 'VISUAL_PROFILE_SAVE_FAILED' });
   };
-  const signal=AbortSignal.timeout(10_000);
+  // Keep one finite settlement deadline across the account inventory.
+  // Even the final close receipt may include a native shutdown and save.
+  const signal = AbortSignal.timeout(VISUAL_SHUTDOWN_MS + 30_000);
   for(const entry of entries){
     if(signal.aborted){failed=true;break;}
     if(!entry.isDirectory()||!/^[a-f0-9]{64}$/u.test(entry.name))continue;
@@ -680,7 +697,7 @@ export async function runStandaloneVisualBrowser({ origin, owner, input, signal,
     try { assertVisualSecretOrigin(targetOrigin); }
     catch { return invalid('Invalid url.'); }
     const named = !chatProfile && profileId ? { profileId } : {};
-    const deadline = AbortSignal.timeout(5000);
+    const deadline = AbortSignal.timeout(30_000);
     try {
       const worker = await standaloneSecretWorker({ origin, owner, directory, ...named });
       const target = await observeVisualTarget({ owner: worker, selected: { sessionId, frameId, targetOrigin },
@@ -955,13 +972,17 @@ export async function runVisualSession({ origins, domains = [], externalNavigati
             return result;
           }
           await request(owner, 'close', {});
-          for (let i = 0; i < 150; i++) {
+          // Ответ close может прийти раньше освобождения каталога. Ждём
+          // только исходного владельца, без повторной отправки команды.
+          const releaseUntil = performance.now() + 30_000;
+          for (;;) {
             const next = await readVisualOwner(file);
             if (!Object.keys(next).length) { owner = null; break; }
             if (next.token !== owner.token) return busy();
-            await sleep(100);
+            const remaining = releaseUntil - performance.now();
+            if (remaining <= 0) return busy();
+            await sleep(Math.min(100, remaining));
           }
-          if (owner) return busy();
         }
         catch (error) { return visualStatus('error', 'operation_failed', { diagnostic: visualStartupDiagnostic('worker_request', undefined, error) }); }
       } else {
@@ -1310,8 +1331,8 @@ export function normalizeVisualAuthentication(value, policy) {
     }) };
   }
   const { postSubmitTimeoutMs } = value;
-  // No observation can outlive the browser lease. Use its existing maximum
-  // as the upper bound for the signed duration, without granting more lease time.
+  // Сохраняем подписанную длительность в привязке рецепта без округления.
+  // Минимальный срок наблюдения применяется только после подтверждения POST.
   if (postSubmitTimeoutMs !== undefined
     && (!Number.isSafeInteger(postSubmitTimeoutMs) || postSubmitTimeoutMs < 1 || postSubmitTimeoutMs > MAX_LEASE_MS))
     fail('invalid_input');
@@ -1553,10 +1574,9 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
         // Only a positively acknowledged path-bound password submission earns
         // this extra observation time. Input and the browser lease keep their
         // original deadlines, even if another signed challenge appears later.
-        if (step.protectedPasswordPost) postSubmitUntil = now() + (definition.postSubmitTimeoutMs ?? 60_000);
+        if (step.protectedPasswordPost) postSubmitUntil = now() + Math.max(30_000, definition.postSubmitTimeoutMs ?? 60_000);
       }
-      // App startup needs no high-frequency DOM polling. Bound the last
-      // sleep by the signed duration so even a short override is honored.
+      // Последняя пауза не должна выходить за срок текущего этапа.
       const remaining = (postSubmitUntil ?? inputUntil) - now();
       if (remaining <= 0) break;
       await wait(Math.min(remaining, postSubmitUntil === undefined ? 200 : 1_000));

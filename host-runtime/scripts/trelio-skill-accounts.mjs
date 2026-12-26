@@ -372,7 +372,9 @@ export function createAccountCatalogue({ directory, scope, io, boundMutationsOnl
   };
   async function transaction(operation) {
     await io.ensureDirectory(root);
-    const token = crypto.randomUUID(), deadline = Date.now() + 5000;
+    // A live writer can be verifying provider cleanup or an initial import.
+    // This bounds only the wait to acquire its lock, never the writer's lease.
+    const token = crypto.randomUUID(), deadline = Date.now() + 30_000;
     let acquired = false;
     while (!acquired && Date.now() < deadline) {
       try {

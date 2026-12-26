@@ -119,7 +119,8 @@ for (const fixtureOnly of [false, true]) test(`audio arm diagnostics cannot repl
 });
 
 test('audio routing binds one trusted coordinate click, preserves native methods/mute state and rejects multiple players', async () => {
-  let message, click; const messages = [];
+  let message, click, now = 0; const messages = [];
+  const clock = class extends Date { static now() { return now; } };
   class Media {
     constructor(url) { this.url = url; this.mute = false; this.plays = 0; this.pauses = 0; }
     get src() { return this.url; } get currentSrc() { return this.url; }
@@ -129,7 +130,7 @@ test('audio routing binds one trusted coordinate click, preserves native methods
   class Audio extends Media {}
   const original = Media.prototype.play;
   const window = { addEventListener(_kind, fn) { message = fn; }, postMessage(value) { messages.push(value); } };
-  vm.runInNewContext(`(${visualAudioRouter.toString()})();`, { window, document: { addEventListener(_kind, fn) { click = fn; } }, HTMLMediaElement: Media, HTMLAudioElement: Audio, Date, setTimeout, clearTimeout });
+  vm.runInNewContext(`(${visualAudioRouter.toString()})();`, { window, document: { addEventListener(_kind, fn) { click = fn; } }, HTMLMediaElement: Media, HTMLAudioElement: Audio, Date: clock, setTimeout, clearTimeout });
   const nonce = '00000000-0000-4000-8000-000000000001';
   const arm = () => message({ source: window, data: { kind: 'trelio_audio_arm', nonce, x: 10, y: 20 } });
   const event = patch => ({ isTrusted: true, clientX: 10, clientY: 20, ...patch });
@@ -149,6 +150,20 @@ test('audio routing binds one trusted coordinate click, preserves native methods
   await Promise.all([first.play(), second.play()]); await new Promise(setImmediate);
   assert.equal(messages.at(-1).url, '', 'an ambiguous click never chooses the first player silently');
   assert.equal(Media.prototype.play, original); assert.equal(first.muted, false);
+  // Успешный play приходит позднее окна выбора. Подмена адреса за это
+  // время не должна превратить другое сообщение в выбранный оригинал.
+  for (const changed of [false, true]) {
+    arm(); click(event());
+    const player = new Audio(chosen.url);
+    const ready = player.play();
+    now += 20_000;
+    if (changed) player.url = ordinary.url;
+    await ready; await new Promise(setImmediate);
+    assert.equal(messages.at(-1).url, changed ? '' : chosen.url);
+    assert.equal(player.pauses, 1);
+    assert.equal(player.muted, false);
+    assert.equal(Media.prototype.play, original);
+  }
   arm(); message({ source: window, data: { kind: 'trelio_audio_cancel', nonce } });
   assert.equal(Media.prototype.play, original);
 });

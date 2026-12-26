@@ -14,8 +14,11 @@ import { isTransientConnectionCode, isTransientGatewayStatus,
 import { openBrowser, browserOpenDiagnostics, renderLocalFormMessage, LOCAL_FORM_CSP } from "./trelio-workspace.mjs";
 
 const MAX_OAUTH_RESPONSE_BYTES = 256 * 1024;
-const OAUTH_TIMEOUT_MS = 20_000;
-const OAUTH_METADATA_ATTEMPT_MS = 6_000;
+// One HTTP request covers DNS, connection and response. Only metadata
+// GETs may use up to three of these attempts with the existing backoff.
+// The caller's earlier cancellation or deadline always takes precedence.
+const OAUTH_TIMEOUT_MS = 30_000;
+const OAUTH_METADATA_BUDGET_MS = 3 * OAUTH_TIMEOUT_MS + 5_000;
 export const OAUTH_CALLBACK_TIMEOUT_MS = 10 * 60 * 1_000;
 // Identify the Node HTTP client as Node, just as Node's own fetch does.
 // Static-client providers can require a User-Agent on their public OAuth
@@ -238,13 +241,13 @@ export const readRemoteMcpOAuthMetadata = (url, { httpJson = oauthHttpJson, sign
   return withTrelioCallBudget(budget => withSafeTransportRetries(
     attemptBudget => withTrelioCallBudget(
       attemptSignal => httpJson(url, { signal: attemptSignal }, transport),
-      { signal: attemptBudget, timeoutMs: OAUTH_METADATA_ATTEMPT_MS, timeoutError: timeout },
+      { signal: attemptBudget, timeoutMs: OAUTH_TIMEOUT_MS, timeoutError: timeout },
     ), {
       signal: budget,
       isRetryable: error => (error instanceof RemoteMcpOAuthError && error.code === "REMOTE_MCP_OAUTH_TIMEOUT")
         || transientOAuthResponses.has(error) || (error instanceof Error && isTransientConnectionCode(error.code)),
     },
-  ), { signal, timeoutMs: OAUTH_TIMEOUT_MS, timeoutError: timeout });
+  ), { signal, timeoutMs: OAUTH_METADATA_BUDGET_MS, timeoutError: timeout });
 };
 
 export const isRemoteMcpClientIssuer = (value) => {

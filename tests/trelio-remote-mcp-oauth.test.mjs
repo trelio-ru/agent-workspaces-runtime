@@ -302,6 +302,29 @@ test("OAuth timeout after the browser confirmation identifies token exchange wit
   await assertListenerClosed(callback);
 });
 
+test("a slow OAuth metadata GET keeps its first attempt and honours caller cancellation", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = Promise.withResolvers();
+  const controller = new AbortController();
+  let calls = 0;
+  const pending = discoverRemoteMcpOAuth(callbackConfig, {
+    signal: controller.signal,
+    httpJson: async (_url, { signal }) => {
+      calls++;
+      started.resolve(signal);
+      return new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    },
+  });
+  const active = await started.promise;
+  t.mock.timers.tick(29_999);
+  assert.equal(active.aborted, false);
+  const cancelled = new Error("synthetic cancellation");
+  controller.abort(cancelled);
+  await assert.rejects(pending, error => error === cancelled);
+  assert.equal(active.aborted, true);
+  assert.equal(calls, 1);
+});
+
 test("only the pinned OAuth metadata GET is retried and stops after three attempts", async () => {
   const requests = [];
   let failAlways = false;

@@ -7,7 +7,7 @@ import { createVisualOriginPolicy } from './trelio-visual-browser.mjs';
 import { ExtensionVisualBrowser, visualNavigationFixturePhase, visualProfileFailureReason, visualStartupFixturePhase } from './trelio-visual-extension-browser.mjs';
 import { visualStartupDiagnostic, visualStartupReason, visualStartupPhase, visualStatus } from './trelio-visual-result.mjs';
 import { BROWSER_PROFILE_LIMIT_ERROR } from './trelio-browser-session.mjs';
-import { createVisualControlServer, retireVisualWorkerOwner, readVisualOwner,
+import { VISUAL_SHUTDOWN_MS, createVisualControlServer, retireVisualWorkerOwner, readVisualOwner,
   publishVisualWorkerOwner, createVisualIdleSupervisor, createVisualStartupRead } from './trelio-visual-session.mjs';
 import { PROCESS_DIAGNOSTIC_CODES, ProcessDiagnosticError, parseProcessDiagnostic,
   processDiagnosticCauseCode } from './trelio-process-diagnostics.mjs';
@@ -106,9 +106,9 @@ async function stop() {
   idle?.stop();
   fixtureDiagnostic({ stage: 'shutdown_start' });
   startupAbort.abort();
-  // One bounded in-flight input may take 40s to fail; allow its graceful
-  // cleanup and profile flush before the exact-child crash watchdog fires.
-  const watchdog = setTimeout(() => { engine?.abort(); process.exit(1); }, 75_000);
+  // Join the same in-flight input and profile save before the exact-child
+  // crash watchdog fires. The transport waits for this worker's receipt.
+  const watchdog = setTimeout(() => { engine?.abort(); process.exit(1); }, VISUAL_SHUTDOWN_MS);
   watchdog.unref();
   // The next command in this chat may follow the close reply immediately.
   // Settle the original save and retire its exact claim BEFORE that reply.
@@ -228,7 +228,7 @@ try {
       if (!engine) throw Error('authentication_mail_unavailable');
       return engine.mailCall(message);
     } });
-  server.requestTimeout = 55_000; server.headersTimeout = 5000;
+  server.requestTimeout = 55_000; server.headersTimeout = 30_000;
   startupPhase = 'control_listen';
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   startupPhase = 'owner_publish';

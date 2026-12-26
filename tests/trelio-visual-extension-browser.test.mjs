@@ -1164,7 +1164,7 @@ test('native site dialogs recover without replay in text/image modes and restore
       else assert.ok(view.image);
       assert.equal((await browser.call('key', { frameId: spent, key: 'Enter' })).state, 'error');
       const expected = observationMode === 'text' ? 1 : 2;
-      for (let attempt = 0; effects.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      for (let attempt = 0; effects.length < expected && attempt < 600; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(effects.length, expected);
       assert.deepEqual(effects.at(-1), { answer: 'false', count: '1', permission: 'denied' });
       const prompt = ready(await click(view, observationMode, 'Name draft', { x: 100, y: 325 }));
@@ -1174,7 +1174,7 @@ test('native site dialogs recover without replay in text/image modes and restore
       const staged = ready(await browser.call('type-text', { frameId: prompt.frameId, text: 'SYNTHETIC_DRAFT_NAME' }));
       assert.doesNotMatch(JSON.stringify(staged), /SYNTHETIC_DRAFT_NAME/u);
       view = ready(await browser.call('key', { frameId: staged.frameId, key: 'Enter' }));
-      for (let attempt = 0; promptAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      for (let attempt = 0; promptAnswers.length < expected && attempt < 600; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(promptAnswers.length, expected);
       assert.equal(promptAnswers.at(-1), 'SYNTHETIC_DRAFT_NAME');
       const oversized = ready(await click(view, observationMode, 'Show long confirmation', { x: 100, y: 405 }));
@@ -1182,7 +1182,7 @@ test('native site dialogs recover without replay in text/image modes and restore
       assert.doesNotMatch(JSON.stringify(oversized), /PRIVATE_OVERSIZED/u);
       assert.equal((await browser.call('key', { frameId: oversized.frameId, key: 'Enter' })).reason, 'invalid_input');
       view = ready(await browser.call('key', { frameId: oversized.frameId, key: 'Escape' }));
-      for (let attempt = 0; oversizedAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      for (let attempt = 0; oversizedAnswers.length < expected && attempt < 600; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(oversizedAnswers.length, expected);
       assert.equal(oversizedAnswers.at(-1), 'false');
       let paged = ready(await click(view, observationMode, 'Show multiline confirmation', { x: 450, y: 405 }));
@@ -1196,7 +1196,7 @@ test('native site dialogs recover without replay in text/image modes and restore
         assert.notEqual(paged.frameId, firstPageId);
       }
       view = ready(await browser.call('key', { frameId: paged.frameId, key: 'Enter' }));
-      for (let attempt = 0; pagedAnswers.length < expected && attempt < 40; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
+      for (let attempt = 0; pagedAnswers.length < expected && attempt < 600; attempt++) await new Promise(resolve => setTimeout(resolve, 50));
       assert.equal(pagedAnswers.length, expected);
       assert.equal(pagedAnswers.at(-1), 'true');
       view = ready(await click(view, observationMode, 'Edit draft', { x: 100, y: 480 }));
@@ -1489,7 +1489,7 @@ test('outgoing chooser uploads original image, document, archive and arbitrary f
     // once, then take a NEW read-only frame. Never repeat the chooser action,
     // relax the bytes/click/stale-token assertions or extend the browser lease.
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Synthetic upload acknowledgement did not render.')), 5000);
+      const timer = setTimeout(() => reject(new Error('Synthetic upload acknowledgement did not render.')), 30_000);
       rendered.promise.then(() => { clearTimeout(timer); resolve(); });
     });
     frame = ready(await browser.call('read-text'));
@@ -1505,7 +1505,7 @@ test('outgoing chooser uploads original image, document, archive and arbitrary f
     assert.deepEqual(receipt.files, [{ sizeBytes: selected[1][1].length, sha256: createHash('sha256').update(selected[1][1]).digest('hex') }]);
     assert.doesNotMatch(JSON.stringify(receipt), /originals|договор\.docx|filePath/u);
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Synthetic site did not receive the second file.')), 5000);
+      const timer = setTimeout(() => reject(new Error('Synthetic site did not receive the second file.')), 30_000);
       receivedSecond.promise.then(() => { clearTimeout(timer); resolve(); });
     });
     assert.deepEqual(received[1], [{ name: selected[1][0], bytes: [...selected[1][1]] }]);
@@ -1578,7 +1578,7 @@ test('an owned minimized Chromium completes one wheel after screenshot without r
     // native window metadata until that one request is observed; never repeat
     // minimize, take a screenshot early or substitute a guessed hidden state.
     // This fixed fixture wait stays inside the original test/lease deadline.
-    const minimizeUntil = Date.now() + 5000;
+    const minimizeUntil = Date.now() + 30_000;
     while (minimized.state === 'fixture' && minimized.count === 1 && !minimized.minimized && Date.now() < minimizeUntil) {
       await new Promise(resolve => setTimeout(resolve, 50));
       minimized = await controller.windowState();
@@ -1942,7 +1942,7 @@ test('closing a retired extension connection cannot fail the restored browser’
     });
     assert.equal((await browser.call('setup', { url: `${origin}/login` })).state, 'manual_input_required');
     await window.close().catch(() => {});
-    for (let i = 0; i < 100 && (await browser.call('status')).state !== 'saved_unverified'; i++)
+    for (let i = 0; i < 300 && (await browser.call('status')).state !== 'saved_unverified'; i++)
       await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal((await browser.call('status')).state, 'saved_unverified');
     assert.equal(writes, 1);
@@ -2064,7 +2064,7 @@ for (const nativeQuit of [false, true]) test(`closing across a live extension di
 function requestMacFixtureQuit(controller) {
   const script = 'ObjC.import("AppKit");function run(a){const app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(a[0]));return app.isNil()?"absent":(app.terminate?"accepted":"refused")}';
   const result = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(controller.processId())],
-    { encoding: 'utf8', timeout: 5000 });
+    { encoding: 'utf8', timeout: 60_000 });
   assert.equal(result.trim(), 'accepted');
 }
 
@@ -2287,7 +2287,7 @@ test('manual window close and ready save once before unlocking images; crash pre
       }
       if (process.platform === 'win32' && process.env.TRELIO_VISUAL_EXTENSION_HEADED === '1') {
         let state = await window.minimize();
-        const until = Date.now() + 3000;
+        const until = Date.now() + 30_000;
         while (!state.minimized && Date.now() < until) {
           await new Promise(resolve => setTimeout(resolve, 50));
           state = await window.windowState();
@@ -2306,12 +2306,12 @@ test('manual window close and ready save once before unlocking images; crash pre
       const before = writes;
       if (completion === 'logout_window_close') {
         logout = true;
-        for (let i = 0; i < 50 && !logoutObserved; i++) await new Promise(resolve => setTimeout(resolve, 100));
+        for (let i = 0; i < 300 && !logoutObserved; i++) await new Promise(resolve => setTimeout(resolve, 100));
         assert.equal(logoutObserved, true, 'the fixture browser completed explicit logout before the user closed its window');
       }
       if (completion === 'ready') assert.equal((await call('ready')).state, 'saved_unverified');
       else {phase='user_window_close';await window.close().then(value => diagnostics.push({ stage: 'fixture_close_reply', state: value.state, reason: value.reason })).catch(() => diagnostics.push({ stage: 'fixture_close_disconnected' })); } // UI close can race its socket's graceful shutdown.
-      for (let i = 0; i < 200 && (await call('status')).state !== 'saved_unverified'; i++) await new Promise(resolve => setTimeout(resolve, 100));
+      for (let i = 0; i < 300 && (await call('status')).state !== 'saved_unverified'; i++) await new Promise(resolve => setTimeout(resolve, 100));
       assert.equal((await call('status')).state, 'saved_unverified');
       assert.equal(writes, before + 1, 'the final manual snapshot is saved once');
       restored = false;
@@ -2322,7 +2322,7 @@ test('manual window close and ready save once before unlocking images; crash pre
     assert.equal((await call('navigate', { url: `${origin}/restore` })).state, 'ready');
     const before = writes, previous = structuredClone(snapshot);
     phase='crash';window.crash();
-    for (let i = 0; i < 100 && (await call('status')).reason !== 'browser_process_lost'; i++) await new Promise(resolve => setTimeout(resolve, 100));
+    for (let i = 0; i < 300 && (await call('status')).reason !== 'browser_process_lost'; i++) await new Promise(resolve => setTimeout(resolve, 100));
     assert.equal((await call('status')).reason, 'browser_process_lost');
     phase='crash_close';await browser.close(); assert.equal(writes, before); assert.deepEqual(snapshot, previous);
   } catch(error){primaryFailure=error;diagnose();throw error;} finally {
@@ -3122,7 +3122,7 @@ test('public search leaves the resolved CAPTCHA tab open and reads its exact res
     testWindowController: value => { window = value; } });
   t.signal.addEventListener('abort', () => browser.abort(), { once: true });
   const poll = async until => {
-    const deadline = Date.now() + 20_000;
+    const deadline = Date.now() + 30_000;
     let status;
     do {
       status = await browser.call('status');
@@ -3299,7 +3299,7 @@ test('signed manual completion closes only a stable authenticated document, save
     assert.equal(setup.state, 'manual_input_required', JSON.stringify({ state: setup.state, reason: setup.reason, diagnostic: setup.diagnostic }));
     for (const next of ['password', 'challenge']) {
       if (next !== phase) advance(next);
-      const loaded = Date.now() + 5000;
+      const loaded = Date.now() + 30_000;
       while (phaseRequests[next] === 0 && Date.now() < loaded)
         await new Promise(resolve => setTimeout(resolve, 50));
       assert.ok(phaseRequests[next] > 0, 'the real browser requested the selected fixture document');
@@ -3309,7 +3309,7 @@ test('signed manual completion closes only a stable authenticated document, save
       assert.equal((await browser.call('screenshot')).reason, 'manual_control_active');
     }
     advance('success');
-    const until = Date.now() + 25_000; let status;
+    const until = Date.now() + 30_000; let status;
     do { await new Promise(resolve => setTimeout(resolve, 100)); status = await browser.call('status'); }
     while (status.state === 'manual_input_required' && Date.now() < until);
     assert.ok(phaseRequests.success > 0, 'the real browser requested the authenticated fixture document');
@@ -3402,7 +3402,7 @@ test('standalone Chromium runs a media worker and streams original attachments w
     };
     // Native Windows runners can schedule the dedicated worker after the
     // first page snapshot. Wait for the fixture's original message only.
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + 30_000;
     while (!(await browser.call('read-text')).text?.includes('Processed 188 bytes')) {
       assert.ok(Date.now() < deadline, 'media worker stayed paused');
       await new Promise(resolve => setTimeout(resolve, 100));

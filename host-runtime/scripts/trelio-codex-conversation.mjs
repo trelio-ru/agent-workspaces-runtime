@@ -56,10 +56,15 @@ const titleEnvironment = (environment, { platform = process.platform } = {}) => 
   return selected;
 };
 
+// Share one absolute budget across native discovery, executable verification,
+// cold App Server startup and all pages of one metadata read. Passing the
+// caller's signal still permits earlier cancellation (notably title sync).
+const CODEX_METADATA_TIMEOUT_MS = 30_000;
+
 /** A fixed public AppModel query in the SAME signed worker. It accepts no
  * package/path/PID selector and never enters the ACL/DPAPI request protocol.
  * Raw child errors and paths never become diagnostic messages. */
-export const readWindowsCodexPackagePath = async ({signal=AbortSignal.timeout(5000),spawnProcess=spawn,selectWorker}={}) => {
+export const readWindowsCodexPackagePath = async ({signal=AbortSignal.timeout(CODEX_METADATA_TIMEOUT_MS),spawnProcess=spawn,selectWorker}={}) => {
   if(signal?.aborted)return null;
   try{
     const selected=await (selectWorker??(async()=>{
@@ -182,7 +187,7 @@ const resolveWindowsStandaloneCodex = async (environment,{filesystem,signal}) =>
   }catch{return null;}
 };
 
-const resolveCodexExecutable = async (environment,{platform=process.platform,filesystem=fs,signal=AbortSignal.timeout(15_000),readPackagePath=readWindowsCodexPackagePath}={}) => {
+const resolveCodexExecutable = async (environment,{platform=process.platform,filesystem=fs,signal=AbortSignal.timeout(CODEX_METADATA_TIMEOUT_MS),readPackagePath=readWindowsCodexPackagePath}={}) => {
   const paths=platform==='win32'?path.win32:path.posix;
   const filename = platform === "win32" ? "codex.exe" : "codex";
   const candidates = (environment.PATH || (platform==='win32'?environment.Path:'') || "").split(paths.delimiter)
@@ -217,7 +222,7 @@ const readCodexConversationMetadata = async (conversationId, projection, {
   executable,
   spawnProcess = spawn,
   signal,
-  timeoutMs = 3000,
+  timeoutMs = CODEX_METADATA_TIMEOUT_MS,
 } = {}) => {
   const list = projection === "project-list";
   const exactProject = projection === "project-by-id";
@@ -346,7 +351,7 @@ const readCodexProjectById = (projectId, options) => readCodexConversationMetada
  */
 export const syncRunCodexConversationTitle = async ({
   readConversation, readTitle = readCodexConversationTitle, protectTitle, writeTitle,
-  timeoutMs = 6000, observedChat,
+  timeoutMs = 30_000, observedChat,
 }) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -670,7 +675,7 @@ const wizardBusy = connectionResource(() => new Set());
 const WIZARD_LIFETIME_MS = 30 * 60 * 1000;
 export const hasLiveCodexConnectionWizard = () => wizardBusy().size > 0
   || [...wizardCapabilities().values()].some(capability => capability.expiresAt > Date.now());
-const WIZARD_PRESENTATION_WAIT_MS = 8_000;
+const WIZARD_PRESENTATION_WAIT_MS = 30_000;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const safeFolderPath = value => typeof value === "string" && value.length <= 4096
   && path.isAbsolute(value) && !/[\u0000-\u001f\u007f]/u.test(value)
@@ -817,7 +822,7 @@ async function registerWindowsPreference(environment, run, signal) {
   if (!/^[a-z]:[\\/]/iu.test(systemRoot ?? "")) return "unavailable";
   const executable = path.win32.join(systemRoot, "System32", "reg.exe");
   const invoke = args => run(executable, args, { shell: false, windowsHide: true,
-    signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])]),
+    signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]),
     maxBuffer: 4096, env: { SystemRoot: systemRoot, PATH: "" } });
 
   const query = async (hive, view) => {
@@ -1265,7 +1270,7 @@ const app = $.NSURL.fileURLWithPath(input.app);
 const configuration = $.NSWorkspaceOpenConfiguration.configuration;
 $.NSWorkspace.sharedWorkspace.openURLsWithApplicationAtURLConfigurationCompletionHandler($.NSArray.arrayWithObject(folder), app, configuration, $());
 delay(1);`;
-  const bound = AbortSignal.timeout(5_000);
+  const bound = AbortSignal.timeout(30_000);
   signal = signal ? AbortSignal.any([signal, bound]) : bound;
   signal.throwIfAborted();
   await new Promise((resolve, reject) => {
@@ -1297,7 +1302,7 @@ async function confirmCodexConnectionProject(cap, dependencies, filesystem) {
   if (catalogFolderMatch(projects, folderPath)) return true;
 
   await (dependencies.openProject ?? openCodexConnectionProject)(folderPath, { signal, filesystem });
-  const trustDeadline = performance.now() + (dependencies.projectTrustWaitMs ?? 25_000);
+  const trustDeadline = performance.now() + (dependencies.projectTrustWaitMs ?? 30_000);
   // App navigation or a cancelled dialog can interrupt this wait. The
   // selected folder is already stored as a draft, so a later Connect can
   // verify the same path without re-opening a project that is already there.
@@ -1391,7 +1396,11 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
       const choice = cap.projectChoices?.find(project => project.projectId === input.settings.projectId);
       if (!choice) throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
       const verified = await (dependencies.readProjectById ?? readCodexProjectById)(choice.projectId, { signal: dependencies.signal });
-      if (verified?.projectId !== choice.projectId || verified.folderPaths.length !== 1
+      // Missing native evidence (including a deadline) cannot establish a
+      // changed path. Neither case authorizes a write or a fallback folder.
+      dependencies.signal?.throwIfAborted();
+      if (!verified) throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
+      if (verified.projectId !== choice.projectId || verified.folderPaths.length !== 1
         || verified.folderPaths[0] !== choice.folderPath) throw wizardError("CODEX_CONNECTION_PROJECT_FOLDER_CHANGED");
       cap.project = choice;
       cap.state = { ...cap.state, stage: "folder", selection: "project", folderPath: choice.folderPath, createFolder: false };
@@ -1424,7 +1433,8 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
       const currentPath = cap.project.threadId ? latest?.folderPath
         : latest?.folderPaths?.length === 1 ? latest.folderPaths[0] : null;
       dependencies.signal?.throwIfAborted();
-      if (latest?.projectId !== cap.project.projectId || currentPath !== cap.project.folderPath) {
+      if (!latest) throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
+      if (latest.projectId !== cap.project.projectId || currentPath !== cap.project.folderPath) {
         throw wizardError("CODEX_CONNECTION_PROJECT_FOLDER_CHANGED");
       }
     }
@@ -1714,6 +1724,7 @@ function render(result) {
       DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED:'Привязка не завершена. Откройте страницу привязки снова',
       CODEX_CONNECTION_PICKER_UNAVAILABLE:'Окно выбора папки недоступно. Укажите абсолютный путь в поле «Локальная папка»',
       CODEX_CONNECTION_BINDING_CONFLICT:'Эта папка связана с другой компанией или проектом. Выберите отдельную папку',
+      CODEX_CONNECTION_BINDING_UNCONFIRMED:'Не удалось подтвердить привязку папки. Повторите проверку',
       CODEX_CONNECTION_PROJECT_FOLDER_CHANGED:'Codex больше не подтверждает этот путь. Выберите проект снова',
       CODEX_CONNECTION_PROJECT_LIST_UNAVAILABLE:'Список проектов недоступен. Откройте нужную папку в Codex и запустите мастер из её проекта',
       CODEX_CONNECTION_PROJECT_OPEN_UNAVAILABLE:'Откройте выбранную папку в Codex, подтвердите доверие и повторите проверку здесь',
@@ -1932,7 +1943,7 @@ export const createDeepseekDesktopNavigation = ({
       knownSessions = new Set(rows.flatMap(row => row.sessionIds));
       knownWorkspaces = rows;
 
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(12_000)]);
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]);
       const bridge = injectedBridge ?? await import("./trelio-workspace.mjs");
       const token = await bridge.readExistingBridgeSessionToken(origin, { signal });
       if (!token?.startsWith("twb_")) return reply(null);

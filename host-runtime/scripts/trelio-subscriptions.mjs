@@ -261,27 +261,32 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
       // suppress parallel instances. Do not keep an idle process alive.
       const active = new Map();
       let failed;
-      do {
-        const rows = await transaction(async (rows, commit, empty) => {
-          if (empty()) await scheduler.remove();
-          return rows;
-        });
-        const groups = Map.groupBy(rows, r => JSON.stringify(r.target));
-        for (const [key, group] of groups) {
-          if (active.has(key)) continue;
-          // Keep the lock until every writer releases its thread even when
-          // one unrelated journal transaction fails partway through the pass.
-          active.set(key, deliver(group).catch(error => { failed ??= error; })
-            .finally(() => active.delete(key)));
-        }
-        if (!active.size) break;
-        let timer;
-        try {
-          const done = await Promise.race([Promise.all(active.values()).then(() => true),
-            new Promise(resolve => { timer = setTimeout(() => resolve(false), 60_000); })]);
-          if (done) break;
-        } finally { clearTimeout(timer); }
-      } while (active.size);
+      try {
+        do {
+          const rows = await transaction(async (rows, commit, empty) => {
+            if (empty()) await scheduler.remove();
+            return rows;
+          });
+          const groups = Map.groupBy(rows, r => JSON.stringify(r.target));
+          for (const [key, group] of groups) {
+            if (active.has(key)) continue;
+            active.set(key, deliver(group).catch(error => { failed ??= error; })
+              .finally(() => active.delete(key)));
+          }
+          if (!active.size) break;
+          let timer;
+          try {
+            const done = await Promise.race([Promise.all(active.values()).then(() => true),
+              new Promise(resolve => { timer = setTimeout(() => resolve(false), 60_000); })]);
+            if (done) break;
+          } finally { clearTimeout(timer); }
+        } while (active.size);
+      } finally {
+        // A minute refresh can fail outside deliver() while a previous wake
+        // still owns its chat. Keep the drain lock through each writer's last
+        // journal update, then propagate the refresh error to the scheduler.
+        await Promise.allSettled(active.values());
+      }
       if (failed) throw failed;
     });
   }

@@ -11,7 +11,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from './trelio-visual-extension-worker.mjs';
 import { externalApplicationUrl, guardExternalNavigation, guardExternalPopups, installExternalApplicationBridge, visualLinkRouter, visualAttachmentReceiver, visualAttachmentRouter, visualCopyLinkRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
 import { visualCookieState, visualCookieStateSource } from './trelio-visual-cookie-state.mjs';
-import { acquireVisualAccountSession, updateVisualAccountQueue, installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
+import { VISUAL_STARTUP_MS, VISUAL_COMMAND_MS, acquireVisualAccountSession, updateVisualAccountQueue, installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
   validateWindowsVisualLaunchRoot, visualChildEnvironment } from './trelio-visual-bootstrap.mjs';
 import { STANDALONE_ATTACHMENT_CACHE_BYTES, validateVisualStartupDiagnostic, visualStartupDiagnostic, visualStartupReason, validateVisualAttachmentDiagnostic, validateVisualAudioDiagnostic, validateVisualDocumentDiagnostic, validVisualErrorPage, validVisualArguments, validVisualUploadFiles, visualStatus, normalizeBrowserVisualResult, normalizeVisualThumbnailPng, validateVisualResult, VISUAL_RESULT_KIND, BROWSER_FILE_KIND, BROWSER_PNG_DERIVATIVE_KIND, UPLOAD_RECEIPT_KIND, COPIED_REFERENCE_KIND, INLINE_TEXT_KIND, MAX_VISUAL_INLINE_TEXT_BYTES, validateVisualCommandResult, visualSiteDialogInstruction } from './trelio-visual-result.mjs';
@@ -538,9 +538,9 @@ const sameUploadFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size ==
  */
 export async function freezeVisualUploads({ directory, files, deadlineAt, signal, remainingBytes = MAX_VISUAL_UPLOAD_SESSION_BYTES }) {
   if (!validVisualUploadFiles(files)) throw fault('invalid_input');
-  // Leave time for the chooser and fresh observation inside the existing
-  // 50-second private command deadline; the original browser lease never moves.
-  const copyDeadlineAt = Math.min(deadlineAt, Date.now() + 25_000);
+  // Копирование предшествует выбору файла и обновлению кадра. После него
+  // транспорт отдельно ждёт команду расширения в пределах исходной аренды.
+  const copyDeadlineAt = Math.min(deadlineAt, Date.now() + 30_000);
   const active = () => {
     if (signal?.aborted || Date.now() >= deadlineAt) throw fault('lease_expired');
     if (Date.now() >= copyDeadlineAt) throw fault('upload_timed_out');
@@ -1202,7 +1202,7 @@ export class ExtensionVisualBrowser {
       this.#finishClosedBrowser();
     });
     this.#startupStage = 'extension_connect';
-    const until = Math.min(Date.now() + 25_000, this.lease.deadlineAt);
+    const until = Math.min(Date.now() + VISUAL_STARTUP_MS, this.lease.deadlineAt);
     while (!this.#extensionReady && !this.#terminal && !this.#closed && Date.now() < until) await sleep(100);
     if (startupTrace) this.testDiagnostics({ stage: 'startup_handshake', milestones: startupTrace.snapshot() });
     if (this.#closed || Date.now() >= this.lease.deadlineAt) throw fault('lease_expired');
@@ -1250,7 +1250,12 @@ export class ExtensionVisualBrowser {
       // Downloads already have a byte-idle watchdog in the original browser
       // request. The private command channel waits up to the signed lease.
       const download = ['attachment-size', 'download-attachment', 'download-audio', 'read-inline-attachment', 'read-temporary-attachment', 'fit-png-image', 'fit-svg-image'].includes(operation);
-      const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now()) : 40_000;
+      // Heartbeat, close and the protected Secret channel do not include
+      // user input pacing followed by a second document load.
+      const control = ['heartbeat', 'snapshot-session-auth', 'close-windows'].includes(operation)
+        || operation.startsWith('secret-browser-');
+      const waitMs = download ? Math.max(1, this.lease.deadlineAt - Date.now())
+        : control ? 40_000 : VISUAL_COMMAND_MS;
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reportNavigation?.('response_timeout');
@@ -1325,7 +1330,8 @@ export class ExtensionVisualBrowser {
         // The same worker republishes its live jar on reconnect. Wait for
         // that validated frame or independent exit, sharing the native stop
         // budget. The interrupted request itself is never sent again.
-        stopDeadline = Date.now() + 10_000;
+        // A reconnect, close-windows and AppKit all spend this same budget.
+        stopDeadline = Date.now() + 120_000;
         while (!this.#windowsClosed && !this.#terminal && child.exitCode === null && child.signalCode === null
           && !(this.#socket?.readyState === 1 && this.#authSnapshotSource === this.#socket)) {
           const remaining = stopDeadline - Date.now();
@@ -1346,13 +1352,13 @@ export class ExtensionVisualBrowser {
       // extra shutdown budget, and an unconfirmed stop still cannot save.
       let quitState = 'helper_failed';
       try {
-        const result = await promisify(execFile)('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(child.pid)], { env: visualChildEnvironment(), timeout: 5000 });
+        const result = await promisify(execFile)('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, String(child.pid)], { env: visualChildEnvironment(), timeout: 30_000 });
         const state = String(result.stdout).trim();
         if (['accepted', 'refused', 'not_found'].includes(state)) quitState = state;
       } catch {}
       this.testDiagnostics?.({ stage: 'browser_quit', state: quitState });
     }
-    const until = stopDeadline ?? Date.now() + 10_000;
+    const until = stopDeadline ?? Date.now() + 30_000;
     try { await waitVisualBrowserStopped(child, () => this.#childClosed, until); }
     catch (error) {
       this.testDiagnostics?.({ stage: 'browser_stop_timeout' });

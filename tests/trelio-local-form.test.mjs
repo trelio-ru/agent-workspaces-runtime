@@ -76,9 +76,9 @@ test('common choice and file controls retain native semantics and require explic
 });
 
 test('non-JS process adapter renders the same definition with closed failures and no argument input', () => {
-  const result = spawnSync(process.execPath, [fileURLToPath(moduleUrl), 'local-form-render'], { input: JSON.stringify(definition()), encoding: 'utf8', timeout: 10000 });
+  const result = spawnSync(process.execPath, [fileURLToPath(moduleUrl), 'local-form-render'], { input: JSON.stringify(definition()), encoding: 'utf8', timeout: 60_000 });
   assert.equal(result.status, 0); assert.equal(result.stderr, ''); assert.equal(result.stdout, renderLocalFormPage(definition()));
-  const rejected = spawnSync(process.execPath, [fileURLToPath(moduleUrl), 'local-form-render', 'SYNTHETIC_PRIVATE_ARGUMENT'], { input: '{}', encoding: 'utf8', timeout: 10000 });
+  const rejected = spawnSync(process.execPath, [fileURLToPath(moduleUrl), 'local-form-render', 'SYNTHETIC_PRIVATE_ARGUMENT'], { input: '{}', encoding: 'utf8', timeout: 60_000 });
   assert.equal(rejected.status, 1); assert.equal(rejected.stdout, ''); assert.equal(rejected.stderr, 'LOCAL_FORM_INVALID\n');
 });
 

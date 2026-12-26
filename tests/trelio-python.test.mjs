@@ -160,7 +160,7 @@ test("Windows host runs a per-user Python in isolation and rejects forbidden or 
       runtimeDirectory,
       entrypointPath,
       runtimeArguments: [],
-    }), { cwd: runtimeDirectory, env: sanitizeAgentSkillInheritedEnvironment(inheritedEnvironment), encoding: "utf8", timeout: 5_000 });
+    }), { cwd: runtimeDirectory, env: sanitizeAgentSkillInheritedEnvironment(inheritedEnvironment), encoding: "utf8", timeout: 60_000 });
     assert.deepEqual(JSON.parse(stdout.trim()), ["signed-sibling-import", 1, 1]);
     assert.equal(await fs.stat(markerPath).catch(() => null), null);
 
@@ -188,7 +188,7 @@ test("Windows host runs a per-user Python in isolation and rejects forbidden or 
           runtimeDirectory: providerDirectory,
           entrypointPath: path.join(providerDirectory, "trelio-telegram.py"),
           runtimeArguments: ["__trelio_accounts_import"],
-        }), { cwd: providerDirectory, env: environment, encoding: "utf8", timeout: 20_000 });
+        }), { cwd: providerDirectory, env: environment, encoding: "utf8", timeout: 60_000 });
         assert.equal(result.stderr, "");
         return JSON.parse(result.stdout);
       };

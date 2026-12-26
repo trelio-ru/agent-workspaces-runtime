@@ -304,7 +304,8 @@ const inspectGitExecutable = async (gitPath, execFileCommand) => {
   try {
     const result = await execFileCommand(gitPath, ["--version"], {
       encoding: "utf8",
-      timeout: 10_000,
+      // A cold installer shim can take as long to start as Git itself.
+      timeout: 30_000,
       maxBuffer: 1024 * 1024,
       shell: false,
       windowsHide: true,
@@ -351,7 +352,8 @@ const readDurableWindowsPaths = async ({ environment, execFileCommand }) => {
       ],
       {
         encoding: "utf8",
-        timeout: 10_000,
+        // A cold PowerShell start is part of resolving the installed Git.
+        timeout: 30_000,
         maxBuffer: 1024 * 1024,
         shell: false,
         windowsHide: true,

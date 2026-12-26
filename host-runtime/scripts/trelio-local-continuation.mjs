@@ -136,31 +136,46 @@ export const collectLocalContinuationArguments = ({ header, rows, hookInput, inp
   return null;
 };
 
-const inspect = (options) => new Promise((resolve) => {
+const inspect = (options, signal) => new Promise((resolve) => {
+  // Unlike optional instruction reuse, these arguments can be required to
+  // dispatch the call. Allow a cold worker and a full bounded transcript read.
+  // The AbortSignal stays in the parent, outside structured-cloned input.
   const worker = new Worker(new URL(import.meta.url), { workerData: { kind: "local-continuation", options },
     stdout: true, stderr: true, env: {}, execArgv: [] });
   let finished = false;
+  const cancel = () => finish();
   const finish = (result = null) => {
     if (finished) return;
-    finished = true; clearTimeout(timer); void worker.terminate(); resolve(result);
+    finished = true;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+    void worker.terminate();
+    resolve(result);
   };
-  const timer = setTimeout(finish, 250);
+  const timer = setTimeout(finish, 30_000);
+  signal?.addEventListener("abort", cancel, { once: true });
   worker.once("message", finish); worker.once("error", () => finish()); worker.once("exit", () => finish());
 });
 
-export const recoverLocalContinuationArguments = async ({ hookInput, input, readTranscript }) => {
+export const recoverLocalContinuationArguments = async ({ hookInput, input, readTranscript, signal }) => {
   if (!missing(input)) return input;
   // Unsupported clients preserve explicit argument transport. They never read
   // another client's journal or create a plaintext fallback/cache.
   if (!uuid.test(input.parameters?.nativeCallRef || "") || !path.isAbsolute(hookInput.transcript_path || "")
     || hookInput.agent_id || hookInput.effort || process.env.CLAUDE_CODE_ENTRYPOINT) return input;
+  signal?.throwIfAborted();
   let recovered;
   try {
     if (readTranscript) {
       const snapshot = await readTranscript(hookInput.transcript_path);
       recovered = snapshot && collectLocalContinuationArguments({ ...snapshot, hookInput, input });
-    } else recovered = await inspect({ hookInput, input });
-  } catch { return input; }
+    } else recovered = await inspect({ hookInput, input }, signal);
+  } catch {
+    signal?.throwIfAborted();
+    return input;
+  }
+  // Never return a newly reconstructed action after the hook was cancelled.
+  signal?.throwIfAborted();
   if (!record(recovered)) return input;
   const { nativeCallRef: _ref, nativeArgumentKeys: _keys, ...parameters } = input.parameters;
   return { ...input, parameters: { ...parameters, arguments: recovered } };

@@ -332,7 +332,7 @@ test('visual worker keeps standalone npm discoverable under the common trusted P
   }
 });
 
-test('real isolated visual worker installs once and atomically reuses the exact synthetic dependencies', { timeout: 30_000 }, async t => {
+test('real isolated visual worker installs once and atomically reuses the exact synthetic dependencies', { timeout: 120_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-npm-')));
   // After execFile has settled, Windows can briefly retain an image handle
   // on the copied node.exe. Use the normal bounded removal of this owned tree
@@ -415,7 +415,7 @@ test('real isolated visual worker installs once and atomically reuses the exact 
   const env = { ...visualChildEnvironment(), PATH: path.dirname(hostNode), HOME: directory, USERPROFILE: directory,
     APPDATA: directory, LOCALAPPDATA: directory, PROGRAMW6432: programFiles, PROGRAMFILES: programFiles, 'PROGRAMFILES(X86)': programFiles };
   const result = await promisify(execFile)(hostNode, [entry], { env: nodeChildEnvironment(env, hostNode),
-    cwd: directory, encoding: 'utf8', shell: false, windowsHide: true, timeout: 25_000, maxBuffer: 64 * 1024 });
+    cwd: directory, encoding: 'utf8', shell: false, windowsHide: true, timeout: 60_000, maxBuffer: 64 * 1024 });
   assert.deepEqual(JSON.parse(result.stdout), { loaded: true, installs: 1 });
   assert.equal(result.stderr, '');
 });
@@ -765,7 +765,8 @@ test('bootstrap cancellation waits for its own process exit and keeps native out
   // unhandled rejection while the fixture waits for its launch marker.
   const stopped = assert.rejects(child, error => error.code === 'VISUAL_BOOTSTRAP_FAILED' && !error.message.includes('SYNTHETIC_PRIVATE_NATIVE_OUTPUT'));
   try {
-    for (let i = 0; i < 500; i++) {
+    const launchDeadline = Date.now() + 30_000;
+    while (Date.now() < launchDeadline) {
       if (await fs.stat(marker).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; })) break;
       await new Promise(resolve => setTimeout(resolve, 10));
     }

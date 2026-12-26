@@ -22,6 +22,13 @@ const company = '11111111-1111-4111-8111-111111111111';
 const name = n => n.toString(16).padStart(64, '0');
 const old = new Date(Date.now() - MIRROR_READER_GRACE_MS * 2);
 
+// These deadlines bound real mirror I/O. The cancellation scenarios below
+// still use their own short clocks after the test has established contention.
+const mirrorOperationTimeoutMs = 30_000;
+// One contention observation, four syncs and three schema refusals run in
+// sequence. Include setup in the child and let the parent reap it afterwards.
+const searchFixtureTimeoutMs = 9 * mirrorOperationTimeoutMs;
+
 const fixture = async t => {
   const base = await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-mirror-retention-'));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
@@ -44,7 +51,7 @@ const fixture = async t => {
 };
 const generations = root => fs.readdir(path.join(root, 'generations'));
 
-test('human search builds a fresh private snapshot alongside a live mirror writer', { timeout: 60_000 }, async t => {
+test('human search builds a fresh private snapshot alongside a live mirror writer', { timeout: searchFixtureTimeoutMs + mirrorOperationTimeoutMs }, async t => {
   if (process.env.TRELIO_HUMAN_SEARCH_WRITER_FIXTURE !== '1') {
     // Exercise the real encrypted pointer/private-file/lock implementation in
     // a disposable home on every OS. Never inspect or alter the user's writer.
@@ -57,7 +64,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
       const child = await exec(process.execPath, ['--test', '--test-name-pattern',
         '^human search builds a fresh private snapshot', fileURLToPath(import.meta.url)], {
         env: environment,
-        timeout: 55_000, maxBuffer: 1024 * 1024,
+        timeout: searchFixtureTimeoutMs, maxBuffer: 1024 * 1024,
       });
       assert.match(child.stdout, /HUMAN_SEARCH_WRITER_VERIFIED/u);
     } finally { await fs.rm(home, { recursive: true, force: true }); }
@@ -143,7 +150,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
       };
       pendingRead = sync({ signal: controller.signal, onProgress: stage => stages.push(stage) })
         .then(() => null, error => error);
-      assert.equal(await Promise.race([contended.promise, delay(10_000, 'no contention', { ref: false })]), undefined);
+      assert.equal(await Promise.race([contended.promise, delay(mirrorOperationTimeoutMs, 'no contention', { ref: false })]), undefined);
       controller.abort(cancellation);
       const outcome = await Promise.race([pendingRead, delay(1_000, 'still waiting', { ref: false })]);
       assert.equal(outcome, cancellation, 'The reader must settle before the held retention lock is released');
@@ -165,7 +172,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
   // The live owner never releases its claim. Human search still finishes from
   // the current native inventory with both ordinary assembly fences, rather
   // than waiting for that owner's downloads or serving its stale predecessor.
-  const result = await sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(10_000) });
+  const result = await sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(mirrorOperationTimeoutMs) });
   assert.equal(result.readOnlySnapshot, true);
   assert.equal(result.mirror.serverGeneration, manifest.generation);
   assert.match(result.mirror.generation, /^[a-f0-9]{64}$/u);
@@ -206,7 +213,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
   await fs.unlink(paths.pointer);
   const coldManifest = { ...manifest, acceptedWorkspaces: [] };
   globalThis.fetch = async () => new Response(JSON.stringify(coldManifest), { status: 200 });
-  const rebuilt = await sync({ requireFresh: true, signal: AbortSignal.timeout(10_000) });
+  const rebuilt = await sync({ requireFresh: true, signal: AbortSignal.timeout(mirrorOperationTimeoutMs) });
   assert.equal(rebuilt.changed, true);
   assert.equal(rebuilt.mirror.serverGeneration, coldManifest.generation);
   assert.equal(JSON.parse(await fs.readFile(paths.pointer)).generation, rebuilt.mirror.generation);
@@ -240,7 +247,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
     upgradeReads++;
     return new Response(JSON.stringify(current));
   };
-  const upgraded = await sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(10_000) });
+  const upgraded = await sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(mirrorOperationTimeoutMs) });
   assert.equal(upgradeReads, 2, 'A legacy pointer must never satisfy the fresh manifest check');
   assert.equal(upgraded.readOnlySnapshot, true);
   assert.deepEqual(upgraded.mirror.workspaces, [{ ...currentWorkspace, documents: workspace.documents }]);
@@ -251,7 +258,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
   await assert.rejects(fs.lstat(paths.pointer), { code: 'ENOENT' });
 
   await fs.rm(paths.lock, { recursive: true });
-  const published = await sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(10_000) });
+  const published = await sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(mirrorOperationTimeoutMs) });
   assert.equal(upgradeReads, 4);
   assert.equal(published.mirror.schemaVersion, MIRROR_SCHEMA_VERSION);
   assert.deepEqual(published.mirror.workspaces, upgraded.mirror.workspaces);
@@ -275,7 +282,7 @@ test('human search builds a fresh private snapshot alongside a live mirror write
       requestedWorkspace = true;
       return new Response(JSON.stringify({ code: 'ACCESS_DENIED', message: 'Synthetic refusal' }), { status: 403 });
     };
-    await assert.rejects(sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(10_000) }),
+    await assert.rejects(sync({ readOnlyOnContention: true, signal: AbortSignal.timeout(mirrorOperationTimeoutMs) }),
       error => error.statusCode === 403);
     assert.equal(requestedWorkspace, true);
     await assert.rejects(fs.lstat(paths.pointer), { code: 'ENOENT' });
@@ -299,7 +306,9 @@ test('mirror writer recovers a confirmed dead owner without waiting for heartbea
       try { child = await exec(process.execPath, ['--test', '--test-name-pattern',
         'mirror writer recovers a confirmed dead owner', fileURLToPath(import.meta.url)], {
         env: environment,
-        timeout: 60_000, maxBuffer: 1024 * 1024,
+        // The child exercises two recoveries, two contenders and three
+        // inspection races, with one additional interval for setup and cleanup.
+        timeout: 8 * mirrorOperationTimeoutMs, maxBuffer: 1024 * 1024,
       }); } catch (error) {
         // Keep the original failing assertion/exit. Project only fixed stages
         // from this isolated synthetic child, never its raw stdout or paths.
@@ -372,14 +381,14 @@ test('mirror writer recovers a confirmed dead owner without waiting for heartbea
   stage='dead_owner_seed';await seed(exited.pid);
   console.log('MIRROR_DEAD_WRITER_STAGE:first');
   stage='dead_owner_recover';
-  await assert.rejects(sync(AbortSignal.timeout(5_000)), error => error.cause === refusal);
+  await assert.rejects(sync(AbortSignal.timeout(mirrorOperationTimeoutMs)), error => error.cause === refusal);
   assert.equal(reads, 1, 'a fresh dead-owner claim does not consume another sync budget');
   assert.equal(await fs.stat(paths.lock).catch(e => e.code === 'ENOENT' ? null : Promise.reject(e)), null);
 
   // An empty directory can only be left by release in this atomic layout.
   // A stopped reader must not leave the next cold search blocked by it.
   await ensurePrivateDirectory(paths.lock);
-  await assert.rejects(sync(AbortSignal.timeout(5_000)), error => error.cause === refusal);
+  await assert.rejects(sync(AbortSignal.timeout(mirrorOperationTimeoutMs)), error => error.cause === refusal);
   assert.equal(reads, 2);
   await assert.rejects(fs.lstat(paths.lock), { code: 'ENOENT' });
 
@@ -413,13 +422,13 @@ test('mirror writer recovers a confirmed dead owner without waiting for heartbea
   let release; held = new Promise(resolve => { release = resolve; });
   t.after(() => release());
   const entering = new Promise(resolve => { entered = resolve; });
-  stage='concurrent_first';const first = assert.rejects(sync(AbortSignal.timeout(5_000)), error => error.cause === refusal);
+  stage='concurrent_first';const first = assert.rejects(sync(AbortSignal.timeout(mirrorOperationTimeoutMs)), error => error.cause === refusal);
   await Promise.race([entering, first.then(() => { throw new Error('WRITER_DID_NOT_REACH_READER'); })]);
   console.log('MIRROR_DEAD_WRITER_STAGE:entered');
   const successor = await observed(readOwner());
   console.log('MIRROR_DEAD_WRITER_STAGE:owner');
   assert.equal(successor.pid, process.pid);
-  stage='concurrent_second';const second = assert.rejects(sync(AbortSignal.timeout(5_000)), error => error.cause === refusal);
+  stage='concurrent_second';const second = assert.rejects(sync(AbortSignal.timeout(mirrorOperationTimeoutMs)), error => error.cause === refusal);
   console.log('MIRROR_DEAD_WRITER_STAGE:waiting');
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(reads, 3);
@@ -439,7 +448,7 @@ test('mirror writer recovers a confirmed dead owner without waiting for heartbea
     console.log(`MIRROR_DEAD_WRITER_STAGE:race_${mode}`);
     const observedOwner = await seed(exited.pid);
     const cancellation = new AbortController();
-    const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(5_000)]);
+    const signal = AbortSignal.any([cancellation.signal, AbortSignal.timeout(mirrorOperationTimeoutMs)]);
     let abortTimer;
     const privateRefusal = new ProcessDiagnosticError('TRELIO_WINDOWS_PRIVATE_ACL_FAILED',
       'Synthetic late private inspection refusal.', { operation: 'windows_acl.owner_read' });
@@ -611,7 +620,7 @@ test('atomic mirror claims survive process exit before publication, after public
       if (phase === 'published') assert.match(entries[0] ?? '', /^\d+-[a-f0-9-]{36}\.json$/u);
       assert.equal(entries.length, phase === 'published' ? 1 : 0);
     }
-    assert.equal(await withCompanyMirrorRetentionLock(root, async () => 'recovered', { waitMs: 5_000 }), 'recovered');
+    assert.equal(await withCompanyMirrorRetentionLock(root, async () => 'recovered', { waitMs: mirrorOperationTimeoutMs }), 'recovered');
     await assert.rejects(fs.lstat(lock), { code: 'ENOENT' });
   }
 });

@@ -139,7 +139,7 @@ test("a credential is never passed through scheduler arguments and unsupported p
 // service. This loader records its own public argv, removes itself from inside
 // the tick, then proves it was allowed to finish. No bridge, network or chat.
 test("native disposable subscription timer fires and retires itself", {
-  skip: process.env.TRELIO_SUBSCRIPTION_SCHEDULER_SMOKE !== "1", timeout: 150_000,
+  skip: process.env.TRELIO_SUBSCRIPTION_SCHEDULER_SMOKE !== "1", timeout: 360_000,
 }, async t => {
   const home = await temp(t);
   const origin = "http://" + randomUUID() + ".localhost";
@@ -164,7 +164,7 @@ test("native disposable subscription timer fires and retires itself", {
     assert.deepEqual(JSON.parse(await fs.readFile(receipt, "utf8")), ["bridge", "subscription-drain", "--origin", origin]);
     if (process.platform === "darwin") {
       const file = path.join(os.homedir(), "Library", "LaunchAgents", labelFor(origin) + ".plist");
-      for (let i = 0; i < 20 && await fs.stat(file + ".retiring").catch(() => null); i++) await delay(500);
+      for (let i = 0; i < 60 && await fs.stat(file + ".retiring").catch(() => null); i++) await delay(500);
       for (const candidate of [file, file + ".retiring"]) await assert.rejects(fs.stat(candidate), { code: "ENOENT" });
     }
   } finally {

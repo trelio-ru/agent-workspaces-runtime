@@ -11,13 +11,16 @@ import {validateJobs, verifyHosted, waitForCi, verifyCapacityJobs} from './git-h
 import {integrationLaunchResult} from './git-background.mjs';
 
 const source = fileURLToPath(new URL('.', import.meta.url));
+// Allow real fixture processes to start and publish their state. A zero budget
+// still asks for one observation only, and the polling cadence stays separate.
+const fixtureProgressTimeoutMs = 30_000;
 const command = (cwd, ...args) => {
   const result = spawnSync('git', args, {cwd, encoding: 'utf8'});
   assert.equal(result.status, 0, result.stderr);
   return result.stdout.replace(/\n$/u, '');
 };
 const until = async predicate => {
-  const deadline = Date.now() + 25_000;
+  const deadline = Date.now() + fixtureProgressTimeoutMs;
   while (!predicate()) { assert.ok(Date.now() < deadline, 'fixture progress deadline'); await delay(50); }
 };
 function fixture(t, {remoteBranchCleanup = true, releaseTagOnly = false, gitEnv = {}} = {}) {
@@ -662,7 +665,7 @@ test('an already occupied version fails before CI, with no source/tag overwrite'
   assert.deepEqual(queue(cwd), []);
 });
 
-test('ordinary predecessor exit between ticket read and process inventory is a handoff, not a dead owner', {timeout: 25_000}, async t => {
+test('ordinary predecessor exit between ticket read and process inventory is a handoff, not a dead owner', {timeout: 60_000}, async t => {
   const f = fixture(t), one = f.branch('one'), two = f.branch('two');
   const first = f.start(one); await until(() => f.events().length === 1);
   const bin = path.join(f.root, 'bin'), observed = path.join(f.root, 'handoff-observed.json');
@@ -802,7 +805,7 @@ test('a job-only rerun keeps other good jobs and supersedes the earlier failed j
 });
 
 test('CI waiting accepts only an explicit pending observation and stops at its original deadline', async () => {
-  const options = {timeoutMs: 500, pollMs: 1, timeoutMessage: 'CI resource is still busy'};
+  const options = {timeoutMs: fixtureProgressTimeoutMs, pollMs: 1, timeoutMessage: 'CI resource is still busy'};
   let calls = 0;
   await waitForCi({...options, observe: () => ++calls === 1 ? 'pending' : 'ready'});
   assert.equal(calls, 2);
@@ -895,13 +898,13 @@ process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
     await assert.rejects(verify(), /Truncated hosted pagination/);
     assert.equal(validated, 1, 'main equality cannot substitute for successful evidence');
     fs.writeFileSync(state, JSON.stringify({mode: 'temporary-jobs'}));
-    await verify(5000);
+    await verify(fixtureProgressTimeoutMs);
     assert.equal(validated, 2, 'a retry reads the entire exact attempt before validation');
     fs.writeFileSync(state, JSON.stringify({mode: 'denied-jobs'}));
-    await assert.rejects(verify(5000), /Incomplete GitHub CI metadata/);
+    await assert.rejects(verify(fixtureProgressTimeoutMs), /Incomplete GitHub CI metadata/);
     assert.equal(validated, 2, 'access denial cannot become a successful retry');
     fs.writeFileSync(state, JSON.stringify({mode: 'dial-timeout'}));
-    await verify(5000);
+    await verify(fixtureProgressTimeoutMs);
     assert.equal(validated, 3, 'a socket timeout still requires complete evidence');
     // A lost workflow-dispatch response keeps the original marker, and a
     // resumed exact run is read by ID even if a newer one now exists.
@@ -921,7 +924,7 @@ process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
 
     for (const mode of ['other-dial-timeout', 'partial-dial-timeout']) {
       fs.writeFileSync(state, JSON.stringify({mode}));
-      await assert.rejects(verify(5000), /Incomplete GitHub CI metadata/);
+      await assert.rejects(verify(fixtureProgressTimeoutMs), /Incomplete GitHub CI metadata/);
     }
     assert.equal(validated, 3, 'unrelated errors and partial responses stay closed');
     assert.equal(dispatched, 1, 'only the confirmed empty inventory can dispatch');
@@ -939,7 +942,7 @@ process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(result));
 // unpublished owner file. A normal mkdir/write or unlink/rmdir handoff has a
 // brief ownerless interval, independently of how long the queue already waited.
 // Exercise that interval in a disposable real Git repository, not the live lock.
-for (const mode of ['late_publication', 'unchanged_ownerless']) test(`main mutex ownerless allowance belongs to its current directory (${mode})`, {timeout: 25_000}, async t => {
+for (const mode of ['late_publication', 'unchanged_ownerless']) test(`main mutex ownerless allowance belongs to its current directory (${mode})`, {timeout: 120_000}, async t => {
   const f = fixture(t), cwd = f.branch('ownerless'), directory = path.join(f.main, '.git', 'main.lock');
   const ready = path.join(f.root, 'ready'), gap = path.join(f.root, 'gap'), release = path.join(f.root, 'release');
   if (mode === 'late_publication') {
@@ -966,7 +969,7 @@ fs.unlinkSync(owner);fs.rmdirSync(directory);
   if (mode === 'late_publication') {
     // The old implementation compared an ownerless observation against the
     // WHOLE mutex wait, so this later subsecond interval immediately failed.
-    await delay(5500);fs.writeFileSync(release, 'go');
+    await delay(30_500);fs.writeFileSync(release, 'go');
     await until(() => fs.existsSync(gap));
   }
   const result = await worker.done;
@@ -987,7 +990,9 @@ fs.unlinkSync(owner);fs.rmdirSync(directory);
 // The occupied short mutex may disappear normally AFTER its owner file is
 // read but BEFORE the process snapshot. Make that exact observation ordering
 // deterministic; no production process, queue or lock is involved.
-for(const mode of ['normal_release','normal_replacement','unchanged_dead'])test(`main mutex owner observation keeps its path identity (${mode})`, {timeout:25000},async t=>{
+// The replacement case waits for the first owner, then observes two handoffs
+// in sequence. Leave a separate interval for repository setup and completion.
+for(const mode of ['normal_release','normal_replacement','unchanged_dead'])test(`main mutex owner observation keeps its path identity (${mode})`, {timeout: 4 * fixtureProgressTimeoutMs},async t=>{
  const f=fixture(t),cwd=f.branch('mutex'),directory=path.join(f.main,'.git','main.lock');
  const ready=path.join(f.root,'owner-ready'),release=path.join(f.root,'owner-release'),observed=path.join(f.root,'mutex-observed');
  const activateSecond=path.join(f.root,'second-activate'),readySecond=path.join(f.root,'second-ready'),releaseSecond=path.join(f.root,'second-release');
@@ -1023,7 +1028,7 @@ const count=(fs.existsSync(counter)?Number(fs.readFileSync(counter,'utf8')):0)+1
 if(count===2&&!fs.existsSync(observed)){
  fs.writeFileSync(observed,'observed',{flag:'wx'});
  if(${JSON.stringify(mode)}!=='unchanged_dead'){
-  fs.writeFileSync(release,'go');const deadline=Date.now()+2000;
+  fs.writeFileSync(release,'go');const deadline=Date.now()+${fixtureProgressTimeoutMs};
   while(fs.existsSync(directory)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));
   if(fs.existsSync(directory))throw Error('synthetic owner did not release its own mutex');
   if(${JSON.stringify(mode)}==='normal_replacement'){
@@ -1034,7 +1039,7 @@ if(count===2&&!fs.existsSync(observed)){
   await new Promise(r=>setTimeout(r,100));
  }
 }else if(count===3&&${JSON.stringify(mode)}==='normal_replacement'){
- fs.writeFileSync(releaseSecond,'go');const deadline=Date.now()+2000;
+ fs.writeFileSync(releaseSecond,'go');const deadline=Date.now()+${fixtureProgressTimeoutMs};
  while(fs.existsSync(directory)&&Date.now()<deadline)await new Promise(r=>setTimeout(r,10));
  if(fs.existsSync(directory))throw Error('synthetic successor did not release its own mutex');
  await new Promise(r=>setTimeout(r,100));

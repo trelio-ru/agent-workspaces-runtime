@@ -56,6 +56,7 @@ import {
   resolveRuntimeClientSessionId,
 } from "./trelio-runtime-attestation.mjs";
 import {
+  RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS,
   RUNTIME_PENDING_STATE_MAX_AGE_MILLISECONDS,
   RUNTIME_REGISTRATION_TIMEOUT_MILLISECONDS,
   RUNTIME_STATE_LOCK_STALE_MILLISECONDS,
@@ -194,7 +195,9 @@ const PLUGIN_UPGRADE_REQUIRED_CODE = "AGENT_WORKSPACE_PLUGIN_UPGRADE_REQUIRED";
 const LEGACY_MCP_RESTART_REQUIRED_CODE = "TRELIO_CODEX_LEGACY_MCP_RESTART_REQUIRED";
 const LEGACY_MCP_REMOVAL_FAILED_CODE = "TRELIO_CODEX_LEGACY_MCP_REMOVAL_FAILED";
 const SAFE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,127}$/u;
-const RUNTIME_END_TIMEOUT_MILLISECONDS = 1_500;
+// A clear event can wait for remote teardown. On SessionEnd the enclosing
+// client budget wins and the already removed local key stays unavailable.
+const RUNTIME_END_TIMEOUT_MILLISECONDS = 30_000;
 const RUNTIME_STATE_EXPIRY_GRACE_MILLISECONDS = 30_000;
 // SessionStart has a ten-second host budget, including cold Node startup and
 // private ACL checks. A bounded sweep makes steady progress without letting a
@@ -551,7 +554,7 @@ const unavailableEffortEvents = new WeakSet();
 const nativeRuntimeObservation = new AsyncLocalStorage();
 let nativeCleanupAfter = 0;
 const observeRuntimeForHook = async (hookInput) => {
-  const observation = await withRuntimeHookStage("runtime_attestation", () => nativeRuntimeObservation.getStore() ?? detectAgentRuntimeAttestation({ hookInput }));
+  const observation = await withRuntimeHookStage("runtime_attestation", () => nativeRuntimeObservation.getStore() ?? detectAgentRuntimeAttestation({ hookInput, signal: runtimeHookSignal() }));
   if (observation.modelId && observation.effortLevel === null) unavailableEffortEvents.add(hookInput);
   return observation;
 };
@@ -892,7 +895,7 @@ const runPreToolUse = async (hookInput, emit = emitHookOutput, { shareBridgeSess
     : process.env.TRELIO_WORKSPACE_ORIGIN || "https://trelio.ru";
   let toolInput = resolveToolInput(hookInput);
   if (identity.status === "local") {
-    toolInput = await recoverLocalContinuationArguments({ hookInput, input: toolInput });
+    toolInput = await recoverLocalContinuationArguments({ hookInput, input: toolInput, signal: runtimeHookSignal() });
     validateLocalContinuationArguments(toolInput);
   }
   if (!isProtectedTrelioToolName(toolName)) {
@@ -1104,7 +1107,11 @@ const prepareObservedRuntimeToolArguments = async ({
       { code: "TRELIO_LOCAL_PROPOSAL_ROUTE_REQUIRED" });
     if (decision?.updatedInput) updated = decision.updatedInput;
   };
-  const deadline = AbortSignal.any([AbortSignal.timeout(22_000), ...(signal ? [signal] : [])]);
+  // Native MCP does not run under the legacy client's 30-second hook kill.
+  // Give it the full shared dispatch budget. Existing caller cancellation
+  // still wins during lock acquisition, account lookup or network I/O.
+  const deadline = AbortSignal.any([AbortSignal.timeout(RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS.PreToolUse),
+    ...(signal ? [signal] : [])]);
   await withPrivateProcessSession(() => nativeRuntimeObservation.run(Object.freeze({ ...observation }),
     async () => {
       if (Date.now() >= nativeCleanupAfter) {
@@ -1145,7 +1152,7 @@ const runSessionStart = async (hookInput) => {
     if (source === "clear") stateToEnd = existing;
     await fs.rm(filePath, { force: true }).catch(() => undefined);
     const observation = await withRuntimeHookStage("runtime_attestation", () => (
-      detectAgentRuntimeAttestation({ hookInput })
+      detectAgentRuntimeAttestation({ hookInput, signal: runtimeHookSignal() })
     ));
     await withRuntimeHookStage("runtime_state_write", () => writePrivateJsonFile(filePath, {
       schemaVersion: 1,
@@ -1332,7 +1339,7 @@ const runHook = async () => {
   // removing its OAuth relay; no runtime proof is issued to the old install.
   if (process.env.GIGACODE_PROJECT_DIR) return 0;
   // Slow Node/import/stdin startup has already consumed the client's clock.
-  // Giving runHook a fresh 22 seconds let the outer 30-second timer kill the
+  // Giving runHook a fresh allowance could let the outer client timer kill the
   // process without its JSON denial. Carry the original start through a signed
   // upgrade too; a successor must not receive another full hook allowance.
   const startedAt = resolveRuntimeHookStartedAt();

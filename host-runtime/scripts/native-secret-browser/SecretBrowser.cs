@@ -176,7 +176,9 @@ internal sealed class Session {
         var clock = Stopwatch.StartNew();
         var walker = TreeWalker.RawViewWalker;
         while (queue.Count > 0) {
-            if (queue.Count + result.Count > 12000 || clock.Elapsed.TotalSeconds > 12) throw new Stop("timeout");
+            // UI Automation crosses process boundaries. Keep the node limit
+            // and leave the enclosing field wait time to examine the result.
+            if (queue.Count + result.Count > 12000 || clock.Elapsed.TotalSeconds > 30) throw new Stop("timeout");
             var current = queue.Dequeue();
             result.Add(current);
             if (stopAtDocuments && !Equal(current, root) && IsDocument(current)) continue;
@@ -270,7 +272,7 @@ internal sealed class Session {
     }
     private static AutomationElement PreparedDocument(AutomationElement root, Step step, out AutomationElement[] path) {
         var clock = Stopwatch.StartNew();
-        while (clock.Elapsed.TotalSeconds < 20) {
+        while (clock.Elapsed.TotalSeconds < 45) {
             try { return BoundDocument(root, step, out path); }
             catch (Stop error) { if (error.Reason != "field_not_found") throw; Thread.Sleep(100); }
         }
@@ -287,7 +289,7 @@ internal sealed class Session {
     private static AutomationElement[] PreparedControls(AutomationElement doc, Step step, out AutomationElement button) {
         var clock = Stopwatch.StartNew();
         bool activated = step.activationId == null;
-        while (clock.Elapsed.TotalSeconds < 20) {
+        while (clock.Elapsed.TotalSeconds < 45) {
             if (!activated) {
                 var nodes = Walk(doc, true);
                 var matches = nodes.Where(element => element.Current.AutomationId == step.activationId
@@ -390,7 +392,7 @@ internal sealed class Session {
             if (index > 0) {
                 var clock = Stopwatch.StartNew();
                 AutomationElement next = null;
-                while (clock.Elapsed.TotalSeconds < 20) {
+                while (clock.Elapsed.TotalSeconds < 45) {
                     var documents = Documents(container).ToArray();
                     if (documents.Length > 1) throw Stop.Ambiguous("tab");
                     if (documents.Length == 1) {

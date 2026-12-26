@@ -974,7 +974,7 @@ const standaloneCodexServers = ({ nodePath, loaderPath }) => {
     env_vars: CODEX_STANDALONE_ENV_VARS,
     omit_tools_from: omitToolsFrom,
     tool_timeout_sec: 660,
-    startup_timeout_sec: 60,
+    startup_timeout_sec: 120,
   });
   return new Map([
     [FIPPO_RUNTIME_SERVER, server(FIPPO_RUNTIME_PROFILE, [])],
@@ -1009,10 +1009,10 @@ const matchesStandaloneSetting = (statement, equalsIndex, expected, onEagerSetti
 const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, }) => {
   const servers = standaloneCodexServers({ nodePath, loaderPath });
   const seen = new Map();
-  // Only an explicit install upgrades the previous eager registration.
-  // Remember the value span, preserving comments, quoting and neighbouring
-  // settings. Do not prepare a change for app-compat or another product.
-  const eagerSettings = [];
+  // Only an explicit install applies upgrades. Diagnostics can recognize
+  // older managed registrations without changing config.toml. Keep exact
+  // value spans so comments, quoting and neighbouring settings survive.
+  const registrationEdits = [];
   const statements = scanTomlStatements(source);
   const pluginIds = [CODEX_WORKSPACES_PLUGIN_ID];
   const pluginAssignments = new Map();
@@ -1032,14 +1032,22 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, }) => {
       // Only the visible Fippo server has an empty exclusion list.
       // Validate the complete table before applying any collected edit.
       const upgrade = field === "omit_tools_from" && expected.omit_tools_from.length === 0
-        ? ({ valueStart, closingIndex }) => eagerSettings.push({
+        ? ({ valueStart, closingIndex }) => registrationEdits.push({
           offset: statement.start + valueStart, end: statement.start + closingIndex + 1, text: "[]",
         }) : null;
+      // Both visible and App-only servers start the signed loader. Accept
+      // only its exact former numeric default, never a user-selected timeout.
+      const previousStartup = !isTable && field === "startup_timeout_sec"
+        && matchesStandaloneSetting(statement.text, assignment.equalsIndex, 60);
       if (isTable && !arrayTable && key.length === 2 && !seen.has(name)) {
         seen.set(name, new Set());
       } else if (!isTable && key.length === 3 && tablePath.length === 2 && seen.has(name)
         && Object.hasOwn(expected, field) && !seen.get(name).has(field)
-        && matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field], upgrade)) {
+        && (previousStartup || matchesStandaloneSetting(statement.text, assignment.equalsIndex, expected[field], upgrade))) {
+        if (previousStartup) {
+          const offset = statement.start + statement.text.indexOf("60", assignment.equalsIndex + 1);
+          registrationEdits.push({ offset, end: offset + 2, text: String(expected[field]) });
+        }
         seen.get(name).add(field);
       } else {
         // Only names and fields from the expected settings may enter diagnostics.
@@ -1085,7 +1093,7 @@ const inspectCodexStandaloneConfig = (source, { nodePath, loaderPath, }) => {
       servers.delete(CODEX_RUNTIME_LOCAL_SERVER);
     }
   }
-  return { servers, seen, pluginAssignments, eagerSettings };
+  return { servers, seen, pluginAssignments, registrationEdits };
 };
 
 const CODEX_PLUGIN_MIGRATION_MESSAGE =
@@ -1113,7 +1121,7 @@ export const diagnoseCodexStandaloneMcp = async ({ configPath, nodePath, loaderP
 };
 
 export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, migratePlugin = false, }) => {
-  const { servers, seen, pluginAssignments, eagerSettings } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, });
+  const { servers, seen, pluginAssignments, registrationEdits } = inspectCodexStandaloneConfig(source, { nodePath, loaderPath, });
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const enabledPlugins = [...pluginAssignments.values()].filter(entry=>entry.value==="true");
   if (enabledPlugins.length && !migratePlugin) {
@@ -1125,7 +1133,7 @@ export const buildCodexStandaloneMcpPatch = (source, { nodePath, loaderPath, mig
   // the other TOML offsets valid. Existing trust and other settings stay put.
   const migratedPlugin = enabledPlugins.length>0;
   let nextSource = source;
-  const edits = [...eagerSettings, ...enabledPlugins.map(({ offset }) => ({ offset, end: offset + 4, text: "false" }))];
+  const edits = [...registrationEdits, ...enabledPlugins.map(({ offset }) => ({ offset, end: offset + 4, text: "false" }))];
   for (const { offset, end, text } of edits.sort((a, b) => b.offset - a.offset)) {
     nextSource = nextSource.slice(0, offset) + text + nextSource.slice(end);
   }

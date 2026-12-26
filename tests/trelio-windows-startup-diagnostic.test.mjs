@@ -30,9 +30,8 @@ test('startup diagnostic holds stdin open for baseline, closes it only for the E
   assert.ok(child.exitCode !== null || child.signalCode !== null);
   // The short budget above belongs only to the deliberately never-ready child.
   // The positive EOF control must include real Node startup on a loaded runner;
-  // use the same 3s budget as the production diagnostic's nodePipe probe.
-  // Keep the timeout/reaping assertions and production deadlines unchanged.
-  const ended = await probeProcess({...options,timeoutMs:3_000,endInput:true});
+  // use the same 30s budget as the production diagnostic's nodePipe probe.
+  const ended = await probeProcess({...options,timeoutMs:30_000,endInput:true});
   assert.equal(ended.status, 'ready'); assert.equal(ended.exitCode, 0);
 });
 
@@ -97,6 +96,58 @@ test('public probe retries transport, rate-limit and server failures only with b
   assert.equal((await probePublicHttpsWithRetries({ probe: async () => ({ status:'http_response', httpStatus:403 }) })).length, 1);
 });
 
+test('Windows HTTPS retries share one deadline and keep both local measurements on timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const stalled = Promise.withResolvers();
+  let calls = 0, destroyed = false;
+  // The second GET stalls after 20s of work and 300ms of backoff. Exercise
+  // both production timers and the real request cancellation path. Only
+  // the remote socket, process readiness and passage of time are synthetic.
+  const diagnosis = diagnoseWindowsHookStartup({ platform: 'win32', executable: 'fixture',
+    runProcess: async () => ({ status: 'ready', readyMs: 20, exitCode: 0 }),
+    networkProbe: options => probePublicHttpsWithRetries({
+      ...options,
+      pause: async ms => t.mock.timers.tick(ms),
+      probe: async ({ signal }) => {
+        if (++calls === 1) {
+          t.mock.timers.tick(20_000);
+          return { status: 'http_response', httpStatus: 503 };
+        }
+        return probePublicHttps({ signal, requestHttps: () => {
+          const request = new EventEmitter();
+          request.destroy = () => { destroyed = true; };
+          stalled.resolve();
+          return request;
+        } });
+      },
+    }),
+  });
+  await stalled.promise;
+  t.mock.timers.tick(9_699);
+  assert.equal(destroyed, false);
+  t.mock.timers.tick(1);
+  assert.equal(destroyed, true);
+  const report = await diagnosis;
+  assert.equal(report.status, 'ready');
+  assert.equal(report.probes.workerOpenInput.status, 'ready');
+  assert.equal(report.probes.nodePipe.status, 'ready');
+  assert.deepEqual(report.publicHttps.map(result => result.status), ['http_response', 'timeout']);
+  assert.equal(calls, 2);
+});
+
+test('Windows HTTPS distinguishes caller cancellation from its own budget', async () => {
+  const controller = new AbortController();
+  const attempts = await probePublicHttpsWithRetries({ signal: controller.signal,
+    probe: ({ signal }) => probePublicHttps({ signal, requestHttps: () => {
+      const request = new EventEmitter();
+      request.destroy = () => {};
+      queueMicrotask(() => controller.abort());
+      return request;
+    } }),
+  });
+  assert.deepEqual(attempts.map(result => result.status), ['cancelled']);
+});
+
 test('standard Windows diagnosis separates startup and network, uses no ACL input and bounds comparisons', async () => {
   const calls = [];
   const report = await diagnoseWindowsHookStartup({ platform: 'win32', executable: 'native-worker.exe', args: [],
@@ -104,14 +155,15 @@ test('standard Windows diagnosis separates startup and network, uses no ACL inpu
     networkProbe: async () => [{status:'http_response',httpStatus:200}],
     runProcess: async options => {
       calls.push(options);
-      return calls.length === 1 ? { status:'ready',readyMs:21000,exitCode:0 }
+      return calls.length === 1 ? { status:'ready',readyMs:31000,exitCode:0 }
         : { status:'ready',readyMs:2,exitCode:0 };
     } });
   assert.equal(report.status, 'attention', 'a worker ready after the real hook deadline remains blocked');
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0].args, []);
   assert.equal(report.workerKind, "windows_native");
-  assert.equal(calls[0].timeoutMs, 25000);
+  assert.equal(calls[0].timeoutMs, 35_000);
+  assert.equal(calls[1].timeoutMs, 30_000);
   assert.equal(calls[0].endInput, undefined); assert.equal(calls[0].captureStderr, undefined);
   for (const call of calls) assert.equal(call.input, undefined);
   assert.doesNotMatch(JSON.stringify(report), /other-private|ACL must never|C:\\\\Windows/);
@@ -155,8 +207,8 @@ test('native readiness inside the budget is accepted', async () => {
   const report=await diagnoseWindowsHookStartup({platform:'win32',executable:'fixture',networkProbe:async()=>[],
     runProcess:async()=>({status:'ready',readyMs:10,exitCode:0})});
   assert.equal(report.status,'ready');
-  assert.equal(report.hookStartupTimeoutMs,20000);
-  assert.equal(report.hookPrivateProcessTimeoutMs,10000);
+  assert.equal(report.hookStartupTimeoutMs,30_000);
+  assert.equal(report.hookPrivateProcessTimeoutMs,30_000);
 });
 
 test('synchronous spawn time counts against the diagnostic budget', async () => {

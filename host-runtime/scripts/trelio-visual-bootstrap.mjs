@@ -131,7 +131,8 @@ export async function loadVisualDependencies({ root = path.join(browserCacheHome
         const env = visualDependencyEnvironment();
         const deadline = performance.now() + 180000;
         try {
-          await runVisualChild(npm.executable, argv, {cwd: candidate, env, signal, timeout: 50000, classifyNpmFailure: true});
+          // Match lockedNpmArguments: two 30-second fetches, backoff and npm startup.
+          await runVisualChild(npm.executable, argv, {cwd: candidate, env, signal, timeout: 75_000, classifyNpmFailure: true});
         } catch (error) {
           const remaining = Math.floor(deadline - performance.now());
           if (!error.registryUnavailable || remaining <= 0 || signal?.aborted) throw error;

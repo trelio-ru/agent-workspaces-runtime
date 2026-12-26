@@ -716,6 +716,18 @@ publication tooling также остаются вне этого публичн
   и process exit `0`: PowerShell может превратить блокирующий exit `2` в `1`.
   Проверяй actual runtime через launcher в `cmd.exe`, Windows PowerShell и
   `pwsh.exe`; одного ненулевого exit code недостаточно для проверки блокировки.
+- Для запуска процесса, сети, готовности, блокировок и выполнения полезной
+  операции в runtime и положительных тестах давай минимум 30 секунд. Учитывай
+  последовательные команды, настройку и завершение во внешнем таймере.
+  Быстрый ответ завершается сразу. Интервалы опроса, окно действия разрешения,
+  отрицательные тесты, необязательная подсказка с полноценным запасным путём
+  и отмена клиентом имеют другую семантику. Не продлевай внешнее полномочие
+  и не повторяй запись из-за неопределённого результата.
+- Новый loader сообщает профиль TRELIO_HOOK_TIMING_PROFILE=60/120/3.
+  Внутри SessionStart и PreToolUse используй 55 и 110 секунд. Старая
+  неизменяемая оболочка останавливает процессы через 10 и 30 секунд, поэтому
+  только на этом пути сохраняй 8 и 22 для явного отказа. Внешний предел
+  SessionEnd в Codex остаётся 3 секунды, удаление ключа идёт первым.
 - Hook выполняет ACL/DPAPI и сеть под общим непродлеваемым внутренним deadline
   до тайм-аута клиента. Он включает Node bootstrap/imports/stdin signed runtime;
   entrypoint и exact upgrade replay сохраняют исходные часы, не выдавая новый
@@ -728,8 +740,8 @@ publication tooling также остаются вне этого публичн
   повторно проверяет каждый путь; результат проверки прав не кешируется.
   Зависший private subprocess отменяется, lock очищается, следующий hook
   продолжает ту же client session без ручного удаления состояния.
-- Startup private worker ограничен 20 секундами, каждый запрос после readiness –
-  10; общий hook deadline не продлевается. ACL и DPAPI используют один процесс,
+- Startup private worker ограничен 30 секундами, каждый запрос после readiness –
+  30; общий hook deadline не продлевается. ACL и DPAPI используют один процесс,
   сохраняя CurrentUser, entropy, read-back и отсутствие секретов в argv/env/log.
 - Production ACL/DPAPI использует подписанный native Win32 helper, без shell,
   CLR, local compile и fallback. Hosted MSVC собирает x64/ia32/arm64; source SHA,
@@ -1233,7 +1245,7 @@ publication tooling также остаются вне этого публичн
   macOS protected-session CLI/worker проверяет library-validation policy своего Node. При несовместимом
   embedded Node выбирается проверенный standalone Node >=22 той же архитектуры
   из fixed host roots под общим deadline; signatures/OS policy не меняются.
-  Public identity probe использует оставшийся исходный бюджет 5с, без отдельного
+  Public identity probe использует оставшийся исходный бюджет 30с, без отдельного
   1.5с cutoff или принятия late result; нет повторного запуска после deadline.
   Нет plaintext vault fallback, model executable override или запуска shell.
   Native vault deadline подтверждается JS-границей, а не только N-API signal:
@@ -2912,8 +2924,8 @@ after the browser closes. Keep browser operations and assertions single-run.
   no human intent flags, new vault, account signup or existing-card adoption. Metadata operations
 
 - Rate-limit and portable-Workspace fixtures budget all sequential CLI calls plus
-  setup/cleanup separately; each original process deadline and no-duplicate
-  assertion remains enforced. Diagnose timeout with closed stage/counters, never private output.
+  setup/cleanup separately. Give each real CLI invocation 60 seconds and retain
+  every assertion against duplicate writes. Diagnose timeout with closed stage/counters, never private output.
   Isolated encrypted inspection/open/recovery/finish/material fixtures likewise
   have one bounded aggregate budget, with actual child exit/signal and closed
   phase evidence; never infer their internal failure from elapsed time alone.
@@ -3063,7 +3075,9 @@ and an independent OAuth/bridge namespace. The Windows/macOS installer
 returns one config entry. MiMo returns two entries on the same platforms.
 Windows bootstraps and MultiTool receipt storage use the existing private ACL
 path, and native launch folders require a drive-qualified absolute path.
-Explicit folder setup adds the stable project extension adapter after the binding, with CAS and no replacement of unfamiliar files. The adapter
+Explicit folder setup adds the stable project extension adapter after the binding, with CAS and no replacement of unfamiliar files.
+Only exact generated 20-second adapters can be upgraded to the 120-second
+loader in a reviewed setup plan. Require restart after an upgrade. The adapter
 loads only the selected signed module and exact managed scope. The extension
 uses MultiTool's original MCP and gates the first observed top-level turn
 until the system prompt contains the complete rules and profile. The native

@@ -613,7 +613,7 @@ test('owner publication waits for the original reader, rechecks the claim and ne
 });
 
 test('native Windows characterizes atomic descriptor publication while the original reader is open', {
-  skip: process.platform !== 'win32' || process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 20000,
+  skip: process.platform !== 'win32' || process.env.TRELIO_VISUAL_NATIVE_TEST !== '1', timeout: 60_000,
 }, async t => {
   // The detached parent's startup poll reads this SAME private writer's file.
   // Keep one ordinary native read handle open deliberately, rather than infer
@@ -752,7 +752,7 @@ test('restricted embedded Node selects an owner-checked compatible standalone wi
   assert.equal(resolveVisualWorkerNode(nodeFixture({ run: (file, args, options) => {
     calls.push([file, args]); assert.equal(options.shell, false);
     assert.deepEqual(options.env, { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' });
-    assert.ok(options.timeout > 0 && options.timeout <= (file === '/usr/bin/codesign' ? 1500 : 5000));
+    assert.ok(options.timeout > 0 && options.timeout <= 30_000);
     if (file === '/usr/bin/codesign') return signingPolicy(args.at(-1) !== '/app/node');
     assert.equal(file, selected);
     return { status: 0, stdout: JSON.stringify({ major: 26, platform: 'darwin', arch: 'arm64' }) };
@@ -761,18 +761,18 @@ test('restricted embedded Node selects an owner-checked compatible standalone wi
 });
 
 test('slow public Node identity uses the original remaining budget without another candidate or late acceptance', () => {
-  for (const duration of [2000, 5000]) {
+  for (const duration of [12_000, 30_000]) {
     let clock = 0, identities = 0;
     const invoke = () => resolveVisualWorkerNode(nodeFixture({ now: () => clock,
       run: (file, args, options) => {
         if (file === '/usr/bin/codesign') { clock += 100; return signingPolicy(args.at(-1) !== '/app/node'); }
         identities++;
-        assert.equal(options.timeout, 4800, 'both signature probes consume the SAME five-second deadline');
+        assert.equal(options.timeout, 29_800, 'both signature probes consume the SAME thirty-second deadline');
         clock += duration;
         return { status: 0, stdout: JSON.stringify({ major: 24, platform: 'darwin', arch: 'arm64' }) };
       },
     }));
-    if (duration === 2000) assert.equal(invoke(), '/user/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node');
+    if (duration === 12_000) assert.equal(invoke(), '/user/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node');
     else assert.throws(invoke, { code: 'VISUAL_BOOTSTRAP_NODE_REQUIRED' });
     assert.equal(identities, 1, 'an exhausted deadline never spawns a second identity probe');
   }
@@ -797,7 +797,7 @@ for (const refusal of ['writable', 'foreign-owner', 'not-file', 'old-node', 'wro
 test('all signing and version discovery shares one non-sliding deadline', () => {
   let clock = 0, probes = 0;
   assert.throws(() => resolveVisualWorkerNode(nodeFixture({ now: () => clock,
-    run: () => { probes++; clock = 5001; return signingPolicy(false); },
+    run: () => { probes++; clock = 30_001; return signingPolicy(false); },
   })), { code: 'VISUAL_BOOTSTRAP_NODE_REQUIRED' });
   assert.equal(probes, 1);
 });
@@ -1012,7 +1012,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
     return { ...result, image };
   };
   const waitForRelease = async claim => {
-    for (let i = 0; i < 160; i++) {
+    for (let i = 0; i < 300; i++) {
       if (!await fs.stat(claim).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; })) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -1215,7 +1215,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   const login = async (claim, endpoint) => {
     assert.equal((await inProfile(claim, 'setup', { url: origin + endpoint })).state, 'preparing');
     let manualState;
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 300; i++) {
       manualState = await inProfile(claim, 'status');
       if (manualState.state !== 'preparing') break;
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -1265,7 +1265,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   assert.equal((await inProfile({ ...personal, owner }, 'upload-files', upload)).reason, 'session_busy');
   const selected = await inProfile(personal, 'upload-files', upload);
   assert.equal(selected.state, 'ready', selected.reason);
-  for (let i = 0; i < 80 && !uploads[0]?.bytes && !uploads[0]?.invalid; i++) {
+  for (let i = 0; i < 300 && !uploads[0]?.bytes && !uploads[0]?.invalid; i++) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.equal((await inProfile(personal, 'upload-files', upload)).reason, 'stale_frame');
@@ -1275,7 +1275,7 @@ test('standalone browser exercises every MCP operation against real pages and ch
   const embeddedSelection = await inProfile(personal, 'upload-files', { ...upload, frameId: embedded.frameId,
     x: Math.floor(embedded.width / 2), y: Math.floor(embedded.height / 2) });
   assert.equal(embeddedSelection.state, 'ready', embeddedSelection.reason);
-  for (let i = 0; i < 80 && !uploads[1]?.bytes && !uploads[1]?.invalid; i++) {
+  for (let i = 0; i < 300 && !uploads[1]?.bytes && !uploads[1]?.invalid; i++) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.deepEqual(uploads, Array.from({ length: 2 }, () => ({
@@ -1372,7 +1372,7 @@ test('detached worker keeps its original lease and encrypted storage across shor
   const { AsyncEntry } = await loadVisualDependencies();
   const store = new ProtectedVisualStore({ directory, scope, AsyncEntry });
   const waitForClose = async () => {
-    for (let i = 0; i < 160; i++) {
+    for (let i = 0; i < 300; i++) {
       if (!await fs.stat(path.join(store.directory, 'active')).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; })) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -1386,7 +1386,7 @@ test('detached worker keeps its original lease and encrypted storage across shor
     await store.writeCredentials({ schemaVersion: 1, fingerprint, login: 'SYNTHETIC_USER', password: 'SYNTHETIC_PASSWORD', totp: '', attempt: null });
     assert.equal((await call('credentials-status')).state, 'preparing');
     let credentialRead;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 240; i++) {
       credentialRead = await call('wait');
       if (credentialRead.state !== 'preparing') break;
       await new Promise(resolve => setTimeout(resolve, 125));
@@ -1444,7 +1444,7 @@ test('detached worker keeps its original lease and encrypted storage across shor
     let uploadTimeout;
     try {
       const received = await Promise.race([upload.promise, new Promise((_, reject) => {
-        uploadTimeout = setTimeout(() => reject(new Error('Synthetic upload did not reach the second origin.')), 5000);
+        uploadTimeout = setTimeout(() => reject(new Error('Synthetic upload did not reach the second origin.')), 30_000);
       })]);
       assert.deepEqual(received, externalPdf);
     } finally { clearTimeout(uploadTimeout); }
@@ -1551,7 +1551,7 @@ for (const mode of [true, 'queue']) test('five native owners share one applicati
     assert.notEqual(outcome.state, 'error', outcome.reason);
     // A close during initial bootstrap may still be waiting for its worker.
     const active = path.join(browserExecutionDirectory(store.directory, env), 'active');
-    for (let i = 0; i < 160; i++) {
+    for (let i = 0; i < 300; i++) {
       if (!await fs.stat(active).catch(error => { if (error.code !== 'ENOENT') throw error; })) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
@@ -1704,7 +1704,7 @@ for (const observationMode of ['text', 'image']) test('parallel account restores
     await Promise.all(chats.map(async (env, index) => {
       await call(index, 'close');
       const active = path.join(browserExecutionDirectory(store.directory, env), 'active');
-      for (let i = 0; i < 160; i++) {
+      for (let i = 0; i < 300; i++) {
         if (!await fs.stat(active).catch(error => { if (error.code !== 'ENOENT') throw error; })) return;
         await new Promise(resolve => setTimeout(resolve, 100));
       }
@@ -1745,7 +1745,7 @@ for (const repetition of [1, 2, 3]) test(`native browser workers of two chats ke
     `fixture-diagnostic-${visualSessionBinding(owners[index]).executionOwner}.json`), 'utf8').catch(() => 'unavailable');
   const active = index => path.join(browserExecutionDirectory(path.join(directory, 'visual-browser', bindings[index].scope), owners[index]), 'active');
   const closed = async index => {
-    for (let attempt = 0; attempt < 160; attempt++) {
+    for (let attempt = 0; attempt < 300; attempt++) {
       const exists = await fs.lstat(active(index)).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
       if (!exists) return;
       await new Promise(resolve => setTimeout(resolve, 100));

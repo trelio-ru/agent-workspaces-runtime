@@ -16,7 +16,7 @@ const conflict = () => failure("SUBSCRIPTION_SCHEDULER_CONFLICT");
 // Never propagate the child's command, stderr or an OS path into the skill
 // result. A native failure is not a reason to replay a registration blindly.
 const execute = (program, args, input = "") => new Promise((resolve, reject) => {
-  const child = execFile(program, args, { shell: false, windowsHide: true, timeout: 20_000 },
+  const child = execFile(program, args, { shell: false, windowsHide: true, timeout: 60_000 },
     (error, output) => error ? reject(error) : resolve(output.trim()));
   child.stdin?.on("error", () => {}).end(input);
 });

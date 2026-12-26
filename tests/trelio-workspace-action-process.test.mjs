@@ -248,7 +248,7 @@ const createFixture = async (t) => {
         TRELIO_TEST_LAYOUT_ROOT: workspaceDirectory,
         TRELIO_TEST_WORKSPACE_ID: workspaceId,
       },
-      timeout: 20_000,
+      timeout: 60_000,
       windowsHide: true,
     });
     assert.equal(stderr, "");

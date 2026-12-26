@@ -383,10 +383,12 @@ test("the local MCP process delivers EOF with and without a browser text payload
       process.exitCode = 1;
     }
   `];
-  await assert.rejects(runLocalProcess(process.execPath, args, { signal: AbortSignal.timeout(5000) }),
+  // Both cases launch Node and read stdin through EOF. Give each child its
+  // own full interval so the missing-input case reports the parser's error.
+  await assert.rejects(runLocalProcess(process.execPath, args, { signal: AbortSignal.timeout(30_000) }),
     error => error.code === 1 && error.stderr === "SKILL_BROWSER_TEXT_INVALID");
   const input = "  Рабочий запрос 🧾\n";
-  const result = await runLocalProcess(process.execPath, args, { input, signal: AbortSignal.timeout(5000) });
+  const result = await runLocalProcess(process.execPath, args, { input, signal: AbortSignal.timeout(30_000) });
   assert.equal(result.stdout, input);
 });
 

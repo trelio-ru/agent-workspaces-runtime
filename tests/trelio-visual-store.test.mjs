@@ -54,7 +54,7 @@ test('late native failure after abort is consumed and cannot resume the caller',
   await new Promise(resolve => setImmediate(resolve));
 });
 
-test('one shared Keychain read can finish after the ordinary deadline on the original worker', { timeout: 35_000 }, async t => {
+test('one shared Keychain read can finish after the ordinary deadline on the original worker', { timeout: 75_000 }, async t => {
   const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-visual-keychain-read-')));
   const lifecycle = new AbortController();
   t.after(() => { lifecycle.abort(); return fs.rm(directory, { recursive: true, force: true }); });
@@ -75,7 +75,7 @@ test('one shared Keychain read can finish after the ordinary deadline on the ori
     getSecret(signal) {
       calls++;
       // Simulate the OS keeping the same request outstanding until the
-      // operator responds. Resolving it after 15s catches the old JS timeout.
+      // operator responds. Resolving it after 30s distinguishes the shared read from the ordinary vault deadline.
       return new Promise(resolve => {
         release = () => { assert.equal(signal.aborted, false); resolve(key.slice()); };
         notify();
@@ -84,14 +84,14 @@ test('one shared Keychain read can finish after the ordinary deadline on the ori
     setSecret() { assert.fail('an existing key must never be replaced'); }
   }
   const reader = new ProtectedVisualStore({ directory, scope, AsyncEntry: WaitingEntry,
-    sharedMacVaultRead: { signal: lifecycle.signal, deadlineAt: Date.now() + 30_000 } });
+    sharedMacVaultRead: { signal: lifecycle.signal, deadlineAt: Date.now() + 60_000 } });
   t.after(() => reader.close());
   const reading = reader.readCredentials();
   // Keep the rejection observed while advancing past the old deadline.
   void reading.catch(() => {});
   await started;
   assert.equal(reader.waitingForMacKeychain, true);
-  await new Promise(resolve => setTimeout(resolve, 15_100));
+  await new Promise(resolve => setTimeout(resolve, 30_100));
   release();
   assert.deepEqual(await reading, credentials);
   assert.equal(reader.waitingForMacKeychain, false);

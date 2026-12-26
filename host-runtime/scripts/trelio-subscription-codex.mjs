@@ -143,7 +143,7 @@ function nativeSession(child, threadId) {
       child.stdin.end();
       // Bound teardown independently. A late exit must not invalidate an
       // already matched add receipt and cause a duplicate submission.
-      const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
       await closed;
       clearTimeout(timer);
     },

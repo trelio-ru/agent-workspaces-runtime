@@ -827,7 +827,7 @@ const execFileAsync = promisify(execFile);
  * OS file metadata reader there. An unreadable version keeps the browser's
  * own UA rather than inventing a version or blocking a previously usable browser. */
 export async function systemChromiumHeadlessUserAgentSwitch(executable, {
-  platform = process.platform, environment = process.env, signal, timeout = 2500,
+  platform = process.platform, environment = process.env, signal, timeout = 30_000,
 } = {}) {
   const pathApi = platform === "win32" ? path.win32 : path;
   if (!pathApi.isAbsolute(executable)) return null;
@@ -1083,7 +1083,7 @@ export function lockedNpmArguments(root) {
   return ['ci', '--ignore-scripts', '--no-audit', '--no-fund',
     '--registry', vendor, '--cache', path.join(root, '.npm-cache'), '--userconfig',
     path.join(root, '.trelio-empty.npmrc'), '--fetch-retries=1', '--fetch-retry-mintimeout=1000',
-    '--fetch-retry-maxtimeout=1000', '--fetch-timeout=20000'];
+    '--fetch-retry-maxtimeout=1000', '--fetch-timeout=30000'];
 }
 
 export const bootstrapPlaywright = ({
@@ -1120,7 +1120,9 @@ export const bootstrapPlaywright = ({
       return {status: null, signal: null, stdout: '', stderr: '', error};
     }
   };
-  let result = attempt(50000);
+  // A public registry fetch can use two 30-second attempts and the existing
+  // backoff. The fallback still gets only the remainder of the total budget.
+  let result = attempt(75_000);
   const remaining = Math.floor(deadline - performance.now());
   if (npmRegistryUnavailable(result) && remaining > 0) {
     // npm verifies the same locked tarball after switching its download URL.
@@ -1295,7 +1297,7 @@ export const createBackgroundPersistentPage = async (context, { initial = false 
   let targetId;
   let resolveTarget;
   const target = new Promise((resolve) => { resolveTarget = resolve; });
-  const ready = context.waitForEvent("page", { timeout: 10_000, predicate: async (page) => {
+  const ready = context.waitForEvent("page", { timeout: 30_000, predicate: async (page) => {
     const expected = await target;
     if (!expected || page.isClosed() || page.context() !== context) return false;
     const binding = await context.newCDPSession(page);
@@ -1345,7 +1347,7 @@ const persistentBrowserPid = async context => {
 // database and releases the profile. A close event alone cannot authorize an
 // archive write. Observe only the PID obtained from this browser's own CDP.
 const waitForPersistentBrowserExit = async pid => {
-  const deadline = performance.now() + 5_000;
+  const deadline = performance.now() + 30_000;
   for (;;) {
     try { process.kill(pid, 0); }
     catch (error) { if (error.code === 'ESRCH') return; throw error; }
@@ -1442,7 +1444,7 @@ export const withPersistentBrowserSession = async ({
     let userAgentSwitch = null;
     if (!headed && !launchArguments.some(argument => /^--user-agent(?:=|$)/u.test(argument))) {
       userAgentSwitch = await systemChromiumHeadlessUserAgentSwitch(resolvedBrowserExecutable, {
-        timeout: Math.max(1, Math.min(2500, binding.deadlineAt - Date.now())),
+        timeout: Math.max(1, Math.min(30_000, binding.deadlineAt - Date.now())),
       });
       if (binding.deadlineAt <= Date.now()) fail("BROWSER_SESSION_LEASE_EXPIRED", "Browser-session lease has expired.");
     }
@@ -1960,7 +1962,7 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
       // Even an early descriptor/ACL refusal must attempt its owned cleanup once,
       // without a second call after the internal startup cleanup already ran.
       let timer;
-      try { await Promise.race([onClose(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error()), 5000); })]); }
+      try { await Promise.race([onClose(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error()), 30_000); })]); }
       catch {}
       finally { clearTimeout(timer); }
       privateFailure(error);
@@ -2090,7 +2092,7 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
       let cleanupTimer;
       try {
         await Promise.race([Promise.resolve().then(onClose), new Promise((_, reject) => {
-          cleanupTimer = setTimeout(() => reject(new Error()), 5000);
+          cleanupTimer = setTimeout(() => reject(new Error()), 30_000);
         })]);
       } catch { cleanup = 'cleanup_unconfirmed'; }
       finally {
@@ -2171,7 +2173,7 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
         reply({ state: attempt.state });
       } catch { if (!response.headersSent) { response.writeHead(400); response.end(); } }
     });
-    server.requestTimeout = 5000; server.headersTimeout = 5000; server.maxConnections = 8;
+    server.requestTimeout = 30_000; server.headersTimeout = 30_000; server.maxConnections = 8;
     try {
       await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
       await publishVisualWorkerOwner(file, original, { pid: process.pid, port: server.address().port });
@@ -2214,10 +2216,12 @@ const loadBrowserController = () => browserControllerImplementation ??= (async (
     }
     // The deadline is original, including controller preparation and caller
     // launch. New turns, a new cwd and polling never mint another lease.
+    // Closing includes onClose plus retirement of the authenticated owner
+    // file. Preserve time for the receipt after the cleanup callback settles.
     try {
       const response = await fetch(`http://127.0.0.1:${owner.port}/command`, {
         method: 'POST', redirect: 'error', headers: { authorization: `Bearer ${owner.token}`, 'content-type': 'application/json' },
-        body: JSON.stringify(input), signal: AbortSignal.timeout(Math.max(1, Math.min(command.operation === 'close' ? 10_000 : 5000, owner.deadlineAt - Date.now()))),
+        body: JSON.stringify(input), signal: AbortSignal.timeout(Math.max(1, Math.min(command.operation === 'close' ? 75_000 : 30_000, owner.deadlineAt - Date.now()))),
       });
       if (response.status !== 200) throw new Error();
       let size = 0, chunks = [];

@@ -407,7 +407,7 @@ test("native browser login survives window close and Quit, and existing chats re
       await read(page, "/login");
       const context = page.context();
       const session = await context.browser().newBrowserCDPSession();
-      const closed = context.waitForEvent("close", { timeout: 10_000 });
+      const closed = context.waitForEvent("close", { timeout: 60_000 });
       await session.send("Browser.close");
       await closed;
     });
@@ -509,7 +509,12 @@ test("background page binds its exact target, ignores another popup and avoids n
   const context = {
     pages: () => [],
     browser: () => ({ newBrowserCDPSession: async () => session }),
-    waitForEvent: (event, options) => { assert.equal(event, "page"); predicate = options.predicate; return ready; },
+    waitForEvent: (event, options) => {
+      assert.equal(event, "page");
+      assert.equal(options.timeout, 30_000);
+      predicate = options.predicate;
+      return ready;
+    },
     newCDPSession: async (targetPage) => ({
       send: async (method, parameters) => {
         commands.push({ method, parameters });
@@ -532,7 +537,7 @@ test("explicit foreground and headless sessions create a fresh Playwright page a
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "trelio-browser-launch-modes-")));
   // Playwright is a fixture here. Model the selected binary's version reply
   // at the process boundary too, so background CI does not depend on a shell
-  // starting within the production Chromium probe's 2.5-second allowance.
+  // starting within the production Chromium probe's 30-second allowance.
   const chromeExecutable = path.join(root, process.platform === "win32" ? "chrome.exe" : "chromium");
   fs.writeFileSync(chromeExecutable, "fixture", { mode: 0o700 });
   const actualExecFile = childProcess.execFile;
@@ -600,7 +605,7 @@ test("explicit foreground and headless sessions create a fresh Playwright page a
     // Assert after launch because the production probe handles execution
     // errors and would otherwise also catch a failed fixture assertion.
     for (const { executable, args, timeout, versionFile } of probes) {
-      assert.ok(timeout > 0 && timeout <= 2500);
+      assert.equal(timeout, 30_000);
       if (process.platform === "win32") {
         assert.equal(executable, path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"));
         assert.deepEqual(args.slice(0, -1), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);

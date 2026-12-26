@@ -318,7 +318,7 @@ test("missing human hooks produce their own first-review action without reinstal
   assert.equal(result.local.plugin.hooks.component.status,"missing");
 });
 const waitUntil = async (predicate) => {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + 30_000;
   while (!await predicate()) {
     assert.ok(Date.now() < deadline, "preservation did not converge in the same live process");
     await new Promise(resolve => setTimeout(resolve, 10));

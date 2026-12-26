@@ -61,7 +61,7 @@ const runSecretTool = (mode, account, value = null) => new Promise((resolve, rej
   const timer = setTimeout(() => {
     child.kill();
     finish(true);
-  }, 20_000);
+  }, 30_000);
   child.on("error", () => finish(true));
   child.stdout.on("data", (chunk) => {
     size += chunk.length;

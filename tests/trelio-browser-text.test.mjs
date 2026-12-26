@@ -678,7 +678,7 @@ test('native exact page controls and field checks refuse stale routes and protec
   assert.equal(buttons.pageVerified, true);
   const { x, y } = buttons.controls.find(item => item.label === 'Resolve result');
   switchRoute = true;
-  const deadline = AbortSignal.timeout(8000);
+  const deadline = AbortSignal.timeout(30_000);
   await Promise.race([changed, new Promise((_, reject) => deadline.addEventListener('abort', () => reject(new Error('Fixture route did not change')), { once: true }))]);
   // No read or browser navigation has replaced the old observation. The
   // native input guard must detect the changed query before the click.
@@ -1950,7 +1950,7 @@ for (const standaloneBrowser of [true, false]) test(`${standaloneBrowser ? 'ordi
     assert.equal(clicked.state, 'ready', clicked.reason);
     assert.match(clicked.text, /Clicked safely/u);
     completed = true;
-    const until = Date.now() + 4000;
+    const until = Date.now() + 30_000;
     let updated;
     do {
       updated = await browser.call('read-text');

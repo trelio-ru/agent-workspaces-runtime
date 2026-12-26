@@ -68,7 +68,9 @@ async function testExpressions(tests) {
       // under load should not make an ordinary expression time out before it
       // has even been parsed. Startup failures still reject via error/exit.
       worker.once("online", () => {
-        timer = setTimeout(() => reject(failure("SUBSCRIPTION_REGEX_TIMEOUT")), 1000);
+        // Bound runaway matching without counting thread scheduling against
+        // the filter. The parent stays responsive and preserves its cursor.
+        timer = setTimeout(() => reject(failure("SUBSCRIPTION_REGEX_TIMEOUT")), 30_000);
       });
       worker.once("message", result => {
         if (typeof result === "boolean") resolve(result);

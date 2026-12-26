@@ -23,7 +23,10 @@ export const AGENT_RUNTIME_EFFORT_LEVELS = [
 const THREAD_ID_PATTERN = /^[0-9a-f-]{16,64}$/iu;
 const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const CODEX_SCAN_BLOCK_BYTES = 256 * 1024;
-const CODEX_SCAN_TIMEOUT_MS = 2_000;
+// Bound local evidence collection even without a caller signal. A hook or
+// MCP cancellation can end the scan earlier. Neither budget changes the
+// validity of the observation or authorizes an older transcript record.
+const OBSERVATION_TIMEOUT_MS = 30_000;
 const OVERSIZED_RECORD_PREFIX_BYTES = 1_024;
 const NON_CONTEXT_RECORD_TYPES = new Set(["session_meta", "response_item", "event_msg", "compacted"]);
 
@@ -45,11 +48,16 @@ const recordTypeFromPrefix = (bytes) => bytes.toString("utf8").match(
  * production не получает их из hook payload, environment или MCP arguments.
  */
 export const readCodexTurnContext = async (filePath, {
-  now = () => performance.now(), timeoutMs = CODEX_SCAN_TIMEOUT_MS,
+  now = () => performance.now(), timeoutMs = OBSERVATION_TIMEOUT_MS, signal,
 } = {}) => {
   const deadline = now() + timeoutMs;
+  const expired = () => {
+    signal?.throwIfAborted();
+    return now() >= deadline;
+  };
   let handle;
   try {
+    signal?.throwIfAborted();
     handle = await fs.open(filePath, "r");
     const snapshot = await handle.stat();
     if (!snapshot.isFile()) return null;
@@ -89,19 +97,19 @@ export const readCodexTurnContext = async (filePath, {
     };
     const stableContext = async (context) => {
       const current = await handle.stat();
-      return now() < deadline && current.size === snapshot.size
+      return !expired() && current.size === snapshot.size
         && current.mtimeMs === snapshot.mtimeMs ? context : null;
     };
     while (position > 0) {
-      if (now() >= deadline) return null;
+      if (expired()) return null;
       const length = Math.min(block.length, position);
       position -= length;
       const { bytesRead } = await handle.read(block, 0, length, position);
-      if (bytesRead !== length || now() >= deadline) return null;
+      if (bytesRead !== length || expired()) return null;
       let end = bytesRead;
       for (let index = bytesRead - 1; index >= 0; index -= 1) {
         if (block[index] !== 10) continue;
-        if (now() >= deadline) return null;
+        if (expired()) return null;
         prepend(block.subarray(index + 1, end));
         const result = inspectRecord();
         if (result.done) return await stableContext(result.context);
@@ -114,6 +122,7 @@ export const readCodexTurnContext = async (filePath, {
     const result = inspectRecord();
     return result.done ? await stableContext(result.context) : null;
   } catch {
+    signal?.throwIfAborted();
     // Paths and transcript content are private; unreadable evidence is absent
     // evidence, never authority inferred from UI settings or tool arguments.
     return null;
@@ -189,7 +198,7 @@ export const isClaudeCodeLocalMcpClient = (clientInfo, environment = process.env
  * Claude settings, environment defaults nor another call in this transcript
  * can supply missing model/effort. Only the observation leaves this reader. */
 export const observeClaudeLocalMcpCall = async ({
-  metadata, environment = process.env, home = os.homedir(), signal, timeoutMs = 1_500,
+  metadata, environment = process.env, home = os.homedir(), signal, timeoutMs = OBSERVATION_TIMEOUT_MS,
 }) => {
   const sessionId = environment.CLAUDE_CODE_SESSION_ID;
   const cwd = environment.CLAUDE_PROJECT_DIR;
@@ -206,6 +215,7 @@ export const observeClaudeLocalMcpCall = async ({
     signal?.throwIfAborted();
     for (const file of files) {
       const rows = await parseJsonLinesFromTail(file, true);
+      signal?.throwIfAborted();
       const row = rows.find(item => item?.type === "assistant" && item.sessionId === sessionId
         && Array.isArray(item.message?.content)
         && item.message.content.some(block => block?.type === "tool_use" && block.id === toolUseId));
@@ -278,14 +288,15 @@ const findCodexRolloutPath = async (threadId, environment) => {
   }
 };
 
-const readCodexRuntime = async ({ hookInput, environment }) => {
+const readCodexRuntime = async ({ hookInput, environment, signal }) => {
   const transcriptPath = typeof hookInput.transcript_path === "string"
     ? hookInput.transcript_path
     : await findCodexRolloutPath(
         resolveRuntimeClientSessionId(hookInput, environment),
         environment,
       );
-  const turnContext = transcriptPath ? await readCodexTurnContext(transcriptPath) : null;
+  const turnContext = transcriptPath ? await readCodexTurnContext(transcriptPath, { signal }) : null;
+  signal?.throwIfAborted();
   const modelId = typeof hookInput.model === "string" && hookInput.model.trim()
     ? hookInput.model.trim()
     : typeof turnContext?.model === "string"
@@ -309,10 +320,11 @@ const readCodexRuntime = async ({ hookInput, environment }) => {
   };
 };
 
-const readClaudeRuntime = async ({ hookInput, environment }) => {
+const readClaudeRuntime = async ({ hookInput, environment, signal }) => {
   const rows = typeof hookInput.transcript_path === "string"
     ? await parseJsonLinesFromTail(hookInput.transcript_path)
     : [];
+  signal?.throwIfAborted();
   const transcriptModel = rows
     .flatMap((row) => [row?.message?.model, row?.model, row?.payload?.model])
     .find((value) => typeof value === "string" && value.trim());
@@ -342,7 +354,9 @@ const readClaudeRuntime = async ({ hookInput, environment }) => {
 export const detectAgentRuntimeAttestation = async ({
   hookInput = {},
   environment = process.env,
+  signal,
 } = {}) => {
+  signal?.throwIfAborted();
   // GigaCode's Claude-compatible hook payload also contains session_id. That
   // field alone must not make its transcript a Codex observation, even when a
   // developer launched the app with inherited CODEX_/CLAUDE_ variables.
@@ -355,13 +369,13 @@ export const detectAgentRuntimeAttestation = async ({
     || environment.CLAUDE_EFFORT
     || hookInput?.effort,
   );
-  if (claudeCode) return readClaudeRuntime({ hookInput, environment });
+  if (claudeCode) return readClaudeRuntime({ hookInput, environment, signal });
   if (
     environment.CODEX_THREAD_ID
     || hookInput.session_id
     || typeof hookInput.model === "string"
   ) {
-    return readCodexRuntime({ hookInput, environment });
+    return readCodexRuntime({ hookInput, environment, signal });
   }
   return {
     schemaVersion: 1,

@@ -59,7 +59,7 @@ false dead-owner failure. An unchanged dead ticket still requires exact recovery
 be removed normally between its owner-file read and the process inventory.
 Only fresh no-follow absence or a different directory identity permits a new
 acquisition attempt; an unchanged dead/unknown claim is never removed or stolen.
-The five-second allowance for an unpublished owner belongs only to that exact
+The 30-second allowance for an unpublished owner belongs only to that exact
 directory's observed ownerless interval, not the whole preceding live-owner wait.
 Fresh absence/replacement resets the observation, and a published owner ends it;
 an unchanged empty claim still refuses without removal or CI.
@@ -67,7 +67,7 @@ Tests force disappearance/replacement and a late ownerless interval after a long
 live-owner wait; unchanged dead and ownerless claims remain fenced.
 The runtime shell transport also shares this mutex. It waits for natural release
 of a confirmed live same-host `FIFO coordination` holder, or an unpublished-owner
-interval, for at most 100 acquisition attempts with 50-ms waits. This budget is
+interval, for at most 601 acquisition attempts with 50-ms waits. This budget is
 not renewed by owner changes. It never removes a dead/unknown/foreign claim,
 borrows ownership, repeats a push or renews CI/admission. The normal pre-transport
 and pre-push owner/SHA/tag checks remain mandatory. Refused owner-file prose is
@@ -264,7 +264,11 @@ It cannot approve tool requests. During a long turn the service keeps the
 30-second cycle for other chats, deferring new submissions to this writer
 until it closes. It requires no persistent Codex daemon.
 
-Initialization has a separate 30-second budget. A startup failure before the
+An exact ticket read has a 60-second budget. Initialization, resume and
+the wait for the first turn each allow 30 seconds. The admission launcher
+allows 90 seconds for acknowledgement including host discovery and mutex
+acquisition. A missing acknowledgement still requires inspection before retry.
+A startup failure before the
 write leaves the event pending for the next launchd pass. See `--inspect EVENT`
 for its last startup diagnostic. After initialization, the sender acquires
 the same exclusive attempt as cancellation and persists the exact callback

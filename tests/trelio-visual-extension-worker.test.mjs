@@ -23,11 +23,23 @@ const startWorker = (config, context, pageAddress = 'undefined') => {
   context.testPacing ??= { now: () => time, random: () => 0, async sleep(ms) { time += ms; } };
   return vm.runInNewContext(`(${visualExtensionWorker.toString()})(${JSON.stringify(config)}, ${visualCookieStateSource(config)}, () => (${createBrowserRequestPacing.toString()})(testPacing), ${createBrowserTabBudget.toString()}, ${visualDocumentResponsePolicy.toString()}, ${committedBrowserFrameUrl.toString()}, ${visualAttachmentRouter.toString()}, ${visualDownloadSuffix.toString()}, ${config.captureCopyLink ? visualCopyLinkRouter.toString() : 'undefined'}, ${pageAddress}, { inspect: ${inspectEmbeddedControl.toString()}, project: ${projectEmbeddedControlPoint.toString()} }, ${projectVisualDocumentReference.toString()}, ${externalApplicationUrl.toString()});`, context);
 };
+// Use the test process clock, not the extension's simulated lease or a
+// fixed number of event-loop turns. Poll only the original reply buffer.
+async function waitForWorkerReply(sent, id) {
+  const deadline = performance.now() + 30_000;
+  do {
+    await new Promise(resolve => setTimeout(resolve, 1));
+    const reply = sent.find(value => value.kind === 'result' && value.id === id);
+    if (reply) return reply.result;
+  } while (performance.now() < deadline);
+  throw Error('synthetic_command_timeout');
+}
+
 /** Execute the actual materialised worker with a native input whose reply is
  * withheld until its dialog is answered. A listener-only mock would miss the
  * deadlock: the ORIGINAL mouseReleased promise must remain outstanding across
  * one or several independent model turns, without a second input dispatch. */
-async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, browserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 10_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, domAccess = false, renderedMime = 'text/html', manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
+async function dialogWorker({ image = false, policyFailure, manual = false, profileAuthentication = false, immediateAck = false, bootstrapUrl, fixtureOnly = false, screenshot, layout, credentialCheck, armLink, resolveNavigationLink, textObservation, authenticationMessage, mouseWheel, policyRead, focusEmulation, resolvePausedResponse, windowState = 'normal', requestWindowFocus, requestWindowAttention, deferAuthentication = false, cookieApi, browserSecrets = false, secretHit = true, referenceRoutes = [], uploadChooser, fileUploadPickerPaths = [], clock = Date, leaseMs = 60_000, protectedFormProbe, plainInput = false, onPacingWait, standaloneBrowser = false, domAccess = false, renderedMime = 'text/html', manualSearchProbe, splitFrameFragment = false, pageAddress, embeddedButtonProbe, pngCodec, svgWire, copiedLink, origins = ['https://example.test'] } = {}) {
   const events = { addListener() {} }, sent = [], answers = [], policy = [], raster = [];
   const pngHeader = Buffer.alloc(36); pngHeader.writeUInt32BE(800, 16); pngHeader.writeUInt32BE(600, 20);
   const navigation=[], transport=[], nativeCommands=[], windowUpdates=[], tabUpdates=[], networkRules=[];
@@ -53,7 +65,13 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     },
     chrome: {
       ...(embeddedButtonProbe ? { scripting: { executeScript: embeddedButtonProbe } } : {}),
-      ...(copiedLink ? { scripting: { async executeScript() { return [{ result: true }]; } } } : {}),
+      ...(copiedLink ? { scripting: { async executeScript({ args }) {
+        const [, , , until, , clickUntil] = args;
+        // Проверяем оба срока в реальном сообщении worker для страницы.
+        assert.equal(until - clock.now(), 30_000);
+        assert.equal(clickUntil - clock.now(), 3_500);
+        return [{ result: true }];
+      } } } : {}),
       ...(pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events },
         webNavigation: { onCreatedNavigationTarget: events } } : {}),
       ...(svgWire ? { offscreen: { createDocument: svgWire.open, closeDocument: svgWire.close } } : {}),
@@ -211,8 +229,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
   await tick(); socket.onopen(); let sequence = 0;
   const dispatch = async (operation, args = {}) => {
     const id = String(++sequence); socket.onmessage({ data: JSON.stringify({ id, operation, args }) });
-    for (let i = 0; i < 300; i++) { await new Promise(resolve => setTimeout(resolve, 1)); const result = sent.find(value => value.kind === 'result' && value.id === id); if (result) return result.result; }
-    throw Error('synthetic_command_timeout');
+    return waitForWorkerReply(sent, id);
   };
   if (!policyFailure && !deferAuthentication) await dispatch('restore-session-auth', { cookies: [], replace: false });
   const pauseDocument = async (frameId, contentType, tabId = 1) => {
@@ -851,7 +868,8 @@ test('discussion copy rejects an echoed credential after leaving the protected d
   const privateValue = 'fixture_private_value';
   let discussionId = 'Thread_123';
   const point = { x: 25, y: 30 };
-  const worker = await dialogWorker({ browserSecrets: true,
+  const now = Date.now();
+  const worker = await dialogWorker({ browserSecrets: true, clock: class extends Date { static now() { return now; } },
     referenceRoutes: [{ origin, prefix: '/document/d/', suffix: '/edit', selector: 'none', discussionParameter: 'thread' }],
     textObservation: message => message.controlMatch ? { controls: [{ role: 'menuitem', label: 'Link to this comment', ...point }],
       privateControlMatch: 'current-menu-item', nextControlsOffset: null } : undefined,
@@ -2133,15 +2151,14 @@ test('lost file-selection acknowledgement consumes the original frame and never 
       async sendMessage(_id, message) { return message.kind === 'authentication-guard' ? { blocked: false } : { text: 'synthetic', controls: [], nextOffset: null, scanLimited: false }; } },
   }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } } };
   const config = { origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'],
-    initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text', fileUploads: true, deadlineAt: Date.now() + 10_000 };
+    initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text', fileUploads: true, deadlineAt: Date.now() + 60_000 };
   startWorker(config, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen();
   let sequence = 0;
   const dispatch = async (operation, args = {}) => {
     const id = String(++sequence); socket.onmessage({ data: JSON.stringify({ id, operation, args }) });
-    for (let i = 0; i < 30; i++) { await tick(); const item = sent.find(value => value.kind === 'result' && value.id === id); if (item) return item.result; }
-    throw Error('synthetic_command_timeout');
+    return waitForWorkerReply(sent, id);
   };
   await dispatch('restore-session-auth', { cookies: [], replace: false });
   const frame = await dispatch('read-text');
@@ -2493,7 +2510,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
       // immediate turns can finish before the worker's exact result arrives.
       return await new Promise((resolve, reject) => {
         receiveResult = message => { if (matches(message)) resolve(message); };
-        timer = setTimeout(() => reject(Error('synthetic_command_timeout: ' + label)), 2_000);
+        timer = setTimeout(() => reject(Error('synthetic_command_timeout: ' + label)), 30_000);
         startCommand?.();
       });
     } finally {
@@ -2750,13 +2767,12 @@ for (const fixtureOnly of [false, true]) test(`audio source delivery rechecks na
         return { text: 'synthetic', controls: [], nextOffset: null, scanLimited: false };
       } },
   }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } } };
-  startWorker({ fixtureOnly, origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'], initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text', audioDownloads: true, deadlineAt: Date.now() + 10_000 }, context);
+  startWorker({ fixtureOnly, origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'], initialUrl: 'https://example.test/', endpoint: 'ws://127.0.0.1/', token: 'synthetic', observationMode: 'text', audioDownloads: true, deadlineAt: Date.now() + 60_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen(); let sequence = 0;
   const dispatch = async (operation, args = {}) => {
     const id = String(++sequence); socket.onmessage({ data: JSON.stringify({ id, operation, args }) });
-    for (let i = 0; i < 30; i++) { await tick(); const item = sent.find(value => value.kind === 'result' && value.id === id); if (item) return item.result; }
-    throw Error('synthetic_command_timeout');
+    return waitForWorkerReply(sent, id);
   };
   await dispatch('restore-session-auth', { cookies: [], replace: false });
   for (const [next, reason] of [['navigate', 'stale_frame'], ['credential', 'manual_control_active'], ['response206', 'attachment_unsupported'], ['mimewebm', 'attachment_unsupported'], ['valid', undefined]]) {
@@ -2806,7 +2822,7 @@ for (const externalNavigation of [false, true]) test(`extension applies signed n
       send(value) { sent.push(JSON.parse(value)); }
     },
   };
-  const config = { externalNavigation, origins: ['https://www.example.test'], domains: ['example.test'], matches: ['https://*.example.test/*'], initialUrl, endpoint: 'ws://127.0.0.1/fixture', token: 'synthetic', deadlineAt: Date.now() + 10_000 };
+  const config = { externalNavigation, origins: ['https://www.example.test'], domains: ['example.test'], matches: ['https://*.example.test/*'], initialUrl, endpoint: 'ws://127.0.0.1/fixture', token: 'synthetic', deadlineAt: Date.now() + 60_000 };
   startWorker(config, context);
   await new Promise(resolve => setImmediate(resolve));
   socket.onopen();
@@ -2874,7 +2890,7 @@ test('bootstrap reports only a closed policy failure before accepting input', as
     tabs: { onCreated: events, onRemoved: events }, cookies: { onChanged: events },
     declarativeNetRequest: { async getSessionRules() { throw Error('PRIVATE native detail'); } },
   }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } } };
-  startWorker({ endpoint: 'ws://127.0.0.1/', token: 'synthetic', matches: [], origins: [], domains: [], deadlineAt: Date.now() + 10_000 }, context);
+  startWorker({ endpoint: 'ws://127.0.0.1/', token: 'synthetic', matches: [], origins: [], domains: [], deadlineAt: Date.now() + 60_000 }, context);
   await new Promise(resolve => setImmediate(resolve)); socket.onopen();
   assert.deepEqual(sent.at(-1), { kind: 'bootstrap_failed', stage: 'policy_read' });
   socket.onmessage({ data: JSON.stringify({ id: 'ignored', operation: 'screenshot' }) });
@@ -2931,14 +2947,13 @@ for (const order of ['window-first', 'tab-first', 'overlap']) test(`private auth
       return captured;
     }, async set() { throw Error('unexpected_restore'); } },
   }, WebSocket: class { static OPEN = 1; constructor() { socket = this; this.readyState = 1; } send(value) { sent.push(JSON.parse(value)); } close() { this.readyState = 3; this.onclose?.(); } } };
-  startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'], initialUrl: 'https://example.test/', manual: true, endpoint: 'ws://127.0.0.1/', token: 'synthetic', deadlineAt: Date.now() + 10_000 }, context);
+  startWorker({ origins: ['https://example.test'], domains: [], matches: ['https://example.test/*'], initialUrl: 'https://example.test/', manual: true, endpoint: 'ws://127.0.0.1/', token: 'synthetic', deadlineAt: Date.now() + 60_000 }, context);
   const tick = () => new Promise(resolve => setImmediate(resolve));
   await tick(); socket.onopen();
   let sequence = 0;
   const dispatch = async (operation, args = {}) => {
     const id = String(++sequence); socket.onmessage({ data: JSON.stringify({ id, operation, args }) });
-    for (let i = 0; i < 20; i++) { await tick(); const value = sent.find(message => message.kind === 'result' && message.id === id); if (value) return value.result; }
-    throw Error('fixture_command_did_not_complete');
+    return waitForWorkerReply(sent, id);
   };
   await dispatch('restore-session-auth', { cookies: [], replace: false }); await tick();
   assert.equal(sent.some(message => message.kind === 'hello'), true);

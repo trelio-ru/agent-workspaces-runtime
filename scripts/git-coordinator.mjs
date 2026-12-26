@@ -20,7 +20,7 @@ const TASK_BRANCH = /^codex\/[a-z0-9][a-z0-9._-]*$/u;
 const RELEASE_TAG = /^(?:v|skill-[a-z0-9-]+-v|codex-hooks-source-v)\d+\.\d+\.\d+$/u;
 const startHost = os.hostname();
 const localName = process.platform === 'darwin'
-  ? spawnSync('/usr/sbin/scutil', ['--get', 'LocalHostName'], {encoding: 'utf8', timeout: 1000}) : null;
+  ? spawnSync('/usr/sbin/scutil', ['--get', 'LocalHostName'], {encoding: 'utf8', timeout: 30_000}) : null;
 const stableHost = localName?.status === 0 && !localName.stderr
   && /^[A-Za-z0-9-]+\n?$/u.test(localName.stdout) ? localName.stdout.replace(/\n$/u, '') + '.local' : null;
 const local = entry => entry.host === startHost || stableHost && entry.stableHost === stableHost;
@@ -247,7 +247,7 @@ async function mutex(cwd, config, action, cancelled = () => false) {
         // A preceding wait for a LIVE owner must not consume that allowance.
         // Bind it to this exact, freshly rechecked directory and reset it once
         // an owner is published; an unchanged empty claim still fails after
-        // five seconds. Never remove a lock or borrow a dead/unknown owner's
+        // 30 seconds. Never remove a lock or borrow a dead/unknown owner's
         // authority merely because the queue has waited a long time.
         let current;
         try { current = fs.lstatSync(directory, {bigint: true}); }
@@ -255,7 +255,7 @@ async function mutex(cwd, config, action, cancelled = () => false) {
         if (!sameDirectory(current, observed)) { unpublishedOwner = undefined; continue; }
         if (!unpublishedOwner || !sameDirectory(unpublishedOwner.directory, current)) {
           unpublishedOwner = {directory: current, since: Date.now()};
-        } else if (Date.now() - unpublishedOwner.since > 5000) throw Error('Main mutex has no owner');
+        } else if (Date.now() - unpublishedOwner.since > 30_000) throw Error('Main mutex has no owner');
       }
       await delay(100);
     }

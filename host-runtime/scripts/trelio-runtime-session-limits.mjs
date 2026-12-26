@@ -1,18 +1,21 @@
 /**
- * Shared timing contract for the approved hook and value-free diagnostics.
- *
- * Registration's abort clock starts after shell/Node startup, initial ACL
- * checks, any lock wait and local credential load/migration. The host must
- * allow those costs as well: a seven-second Windows cold start plus the
- * eleven-second network deadline already exceeds the former fifteen-second
- * definition.
+ * The new shell advertises its time limits before invoking the signed hook.
+ * Existing clients run a pinned loader and may kill the process at 10/30/3s.
+ * Reserve time to return an explicit denial on those clients. This switch
+ * changes timing only, never the event matcher, proof, grants or lock owner.
+ * Codex clamps SessionEnd to three seconds, so key removal must still be first.
  */
-export const PRE_TOOL_USE_TIMEOUT_SECONDS = 30;
-// These limits include bootstrap/imports of the signed runtime as well as
-// ACL/credentials/network. The immutable shell/launcher still needs its own
-// reserve before the runtime can observe any clock; do not restart this budget
-// at runHook or when a signed-runtime upgrade launches a successor process.
+export const PRE_TOOL_USE_TIMEOUT_SECONDS = 120;
+export const RUNTIME_HOOK_TIMEOUT_SECONDS = Object.freeze({
+  PreToolUse: PRE_TOOL_USE_TIMEOUT_SECONDS, SessionStart: 60, SessionEnd: 3,
+});
+export const LEGACY_HOOK_TIMEOUT_SECONDS = Object.freeze({
+  PreToolUse: 30, SessionStart: 10, SessionEnd: 3,
+});
 export const RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS = Object.freeze({
+  PreToolUse: 110_000, SessionStart: 55_000, SessionEnd: 2_000,
+});
+const legacyExecutionMs = Object.freeze({
   PreToolUse: 22_000, SessionStart: 8_000, SessionEnd: 2_000,
 });
 export const RUNTIME_HOOK_START_TIME_ENV = "TRELIO_RUNTIME_HOOK_STARTED_AT";
@@ -37,13 +40,18 @@ export const resolveRuntimeHookStartedAt = ({
 };
 
 export const runtimeHookRemainingMilliseconds = (event, {
-  startedAt, nowMilliseconds = Date.now(),
-}) => Math.max(0, Math.floor(Math.min(
-  RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS[event],
-  startedAt + RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS[event] - nowMilliseconds,
-)));
-export const RUNTIME_REGISTRATION_TIMEOUT_MILLISECONDS = 11_000;
-export const RUNTIME_STATE_LOCK_WAIT_MILLISECONDS = 5_000;
+  startedAt, nowMilliseconds = Date.now(), environment = process.env,
+}) => {
+  // No marker on the legacy immutable shell. Ignore unrelated inherited
+  // startup timestamps and never restart an existing event during recovery.
+  const limits = environment.TRELIO_HOOK_TIMING_PROFILE === "60/120/3"
+    ? RUNTIME_HOOK_EXECUTION_TIMEOUT_MILLISECONDS : legacyExecutionMs;
+  const allowance = limits[event];
+  return Math.max(0, Math.floor(Math.min(allowance, startedAt + allowance - nowMilliseconds)));
+};
+
+export const RUNTIME_REGISTRATION_TIMEOUT_MILLISECONDS = 30_000;
+export const RUNTIME_STATE_LOCK_WAIT_MILLISECONDS = 45_000;
 
 // A pending record exists before the first protected call creates a server
 // session. Preserve it for the same 24-hour lifecycle as a registered runtime
@@ -54,4 +62,4 @@ export const RUNTIME_PENDING_STATE_MAX_AGE_MILLISECONDS = 24 * 60 * 60 * 1_000;
 // after registration. Reclaim it only beyond the complete host allowance,
 // with extra room for process teardown; otherwise a second call could
 // replace a still-running registration and orphan its signing key.
-export const RUNTIME_STATE_LOCK_STALE_MILLISECONDS = 45_000;
+export const RUNTIME_STATE_LOCK_STALE_MILLISECONDS = 150_000;

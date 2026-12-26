@@ -161,14 +161,16 @@ func matchesField(_ element: AXUIElement, _ field: Field) -> Bool {
     return field.id != nil && text(element, "AXDOMIdentifier") == field.id
 }
 
-// Keep the original 12,000 unique-node / 12-second allowance. Monotonic time
+// Keep the 12,000 unique-node ceiling and a 30-second walk. Monotonic time
 // also bounds metadata filtering after the walk; wall-clock changes and another
 // root alias must not restart a discovery budget. This internal type has no
 // Request/JSON representation and provides no caller-controlled budget override.
 struct WalkBudget {
     let stage: WalkStage
     let deadline: TimeInterval
-    init(stage: WalkStage, deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 12) {
+    // Accessibility can be slow under load. Keep the independent node
+    // ceiling and leave the enclosing field wait time to examine the result.
+    init(stage: WalkStage, deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 30) {
         self.stage = stage; self.deadline = deadline
     }
     func check(_ queued: Int) throws {
@@ -368,7 +370,7 @@ final class Session {
               zip(path, pinned).allSatisfy({ CFEqual($0.0, $0.1) }) else { throw Stop.failed("target_url_changed") }
     }
     static func preparedDocument(_ root: AXUIElement, _ step: Step) throws -> (AXUIElement, [AXUIElement]) {
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(45)
         while Date() < deadline {
             do { return try boundDocument(root, step) }
             catch Stop.failed("field_not_found") { Thread.sleep(forTimeInterval: 0.1) }
@@ -421,7 +423,7 @@ final class Session {
         } ? "nested_document_unbound" : "field_not_found"
     }
     static func preparedControls(_ document: AXUIElement, _ step: Step) throws -> ([AXUIElement], AXUIElement?) {
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(45)
         var activated = step.activationId == nil
         var missingReason = "field_not_found"
         while Date() < deadline {
@@ -509,7 +511,9 @@ final class Session {
         var verified: [(application: NSRunningApplication, ax: AXUIElement, requirement: SecRequirement, chrome: Bool)] = []
         for (app, requirement, chrome) in applications {
             let ax = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(ax, 1)
+            // Первый запрос может запускать дерево доступности Chromium.
+            // Даём ему столько же времени, сколько отведено на обход дерева.
+            AXUIElementSetMessagingTimeout(ax, 30)
             if chrome {
                 // Chrome lazily initializes native accessibility on AXRole
                 // reads of its application. Request that before enumerating
@@ -551,7 +555,7 @@ final class Session {
         guard keys.count == Set(keys).count, Set(values.keys) == Set(keys) else { throw Stop.failed("adapter_error") }
         for (index, step) in steps.enumerated() {
             if index > 0 {
-                let deadline = Date().addingTimeInterval(20)
+                let deadline = Date().addingTimeInterval(45)
                 var found: AXUIElement?
                 while Date() < deadline {
                     let docs = try Session.documents(container)

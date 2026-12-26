@@ -7,9 +7,11 @@ import { committedBrowserFrameUrl, selectProtectedPasswordContinuation, selectPr
 import { systemChromiumHeadlessUserAgentSwitch, withBrowserAccountState } from "./trelio-browser-session.mjs";
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
-const DEFAULT_BROWSER_START_TIMEOUT_MS = 15_000;
+const DEFAULT_BROWSER_START_TIMEOUT_MS = 30_000;
 const DEFAULT_FILL_TIMEOUT_MS = 60_000;
-const DEVTOOLS_REQUEST_TIMEOUT_MS = 10_000;
+// A slow renderer may already have applied an input before its CDP reply.
+// Wait for the original response. A timeout never permits a second dispatch.
+const DEVTOOLS_REQUEST_TIMEOUT_MS = 30_000;
 const CONTROLLER_WORLD_NAME = "trelio-secret-browser";
 const SAFE_REASON_CODES = new Set([
   "adapter_error",
