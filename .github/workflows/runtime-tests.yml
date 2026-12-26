@@ -385,6 +385,10 @@ jobs:
           node tests/trelio-folder-onboarding.test.mjs
           node tests/trelio-git.test.mjs
           node tests/trelio-skill-accounts.test.mjs
+          node tests/trelio-subscription-sources.test.mjs
+          node tests/trelio-subscription-codex.test.mjs
+          node tests/trelio-subscription-scheduler.test.mjs
+          node tests/trelio-subscriptions.test.mjs
           node tests/trelio-host-runtime-entry.test.mjs
           node tests/trelio-hook-signed-chain.test.mjs
           node tests/trelio-host-runtime-recovery.test.mjs
@@ -496,6 +500,17 @@ jobs:
         # before the slower Workspace groups, so teardown failures surface early.
         shell: pwsh
         run: ./.github/scripts/run-windows-codex-mcp-fixture.ps1
+
+      # The same fixtures exercise native Node pipes and private files with
+      # synthetic accounts. Keep real per-user timer registration opt-in.
+      - name: Run Windows communication subscription regressions
+        if: needs.ci-plan.outputs.profile == 'full'
+        shell: bash
+        run: |
+          node tests/trelio-subscription-sources.test.mjs
+          node tests/trelio-subscription-codex.test.mjs
+          node tests/trelio-subscription-scheduler.test.mjs
+          node tests/trelio-subscriptions.test.mjs
 
       - name: Run Windows encrypted mirror retention regressions
         if: needs.ci-plan.outputs.profile == 'full'

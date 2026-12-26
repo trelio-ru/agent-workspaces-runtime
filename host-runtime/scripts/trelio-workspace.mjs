@@ -9875,6 +9875,9 @@ export const runMaterializedAgentSkill = async options => {
     { waitMs: Math.max(1, Math.min(30000, options.timeoutMs ?? 60000)) });
 };
 
+// This capability never crosses an argv, RPC or JSON boundary. Only the
+// reviewed subscription source may read an exact reference in a private pipe.
+const SUBSCRIPTION_READ = Symbol("subscription read-reference");
 const runMaterializedAgentSkillUnqueued = async ({
   artifact,
   runtimeDirectory,
@@ -9899,10 +9902,12 @@ const runMaterializedAgentSkillUnqueued = async ({
   if (accountRemovalCapture && (!captureOutput || !executionContext.account
     || JSON.stringify(runtimeArguments) !== '["__trelio_account_remove"]' || !supportsSkillAccountRemoval(artifact)))
     throw Object.assign(new Error('ACCOUNT_REMOVAL_UNSUPPORTED'), { code: 'ACCOUNT_REMOVAL_UNSUPPORTED' });
-  if (!['monitor', 'account_removal'].includes(captureMode)
+  const referenceCapture = captureMode === SUBSCRIPTION_READ;
+  if (referenceCapture && (!captureOutput || !executionContext.account || runtimeArguments[0] !== 'read-reference')
+    || !['monitor', 'account_removal', SUBSCRIPTION_READ].includes(captureMode)
     || typeof captureOutput !== 'boolean' || typeof captureExitCode !== 'boolean'
     || captureExitCode && !captureOutput
-    || captureOutput && (!Array.isArray(runtimeArguments) || !accountRemovalCapture && runtimeArguments[0] !== 'monitor'
+    || captureOutput && (!Array.isArray(runtimeArguments) || !accountRemovalCapture && !referenceCapture && runtimeArguments[0] !== 'monitor'
     || runtimeArguments.length > 64 || runtimeArguments.some(value => typeof value !== 'string' || value.length > 16384)
     || Object.keys(grantedEnvironment).length || grantedStdin !== null || prepareSetupEnvironment !== null
     || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 180_000
@@ -10402,6 +10407,91 @@ export const resolveAgentSkillRuntimeWithDeviceConsent = async ({
   }
 };
 
+// The signed loader and a foreground request must agree on the same
+// per-user index. A Windows Store hook can see a redirected LOCALAPPDATA;
+// keep the index beside the existing canonical Codex binding directory.
+async function openSubscriptionJournal(origin) {
+  const { subscriptionJournal } = await import("./trelio-subscriptions.mjs");
+  const directory = process.platform === "win32"
+    ? resolveWorkspaceBridgeConfigDirectory({ environment: { USERPROFILE: os.userInfo().homedir } })
+    : CONFIG_DIRECTORY;
+  return subscriptionJournal({ origin, directory, read: readPrivateJsonFile, write: writePrivateJsonFile,
+    lock: withBrowserAccountState });
+}
+
+const subscriptionReader = options => async runtimeArguments => {
+  // The source constructs the entire command from a reviewed protocol. No
+  // provider stdin, model-specified argv, inherited grant or browser fallback.
+  try {
+    const { stdout, exitCode } = await runMaterializedAgentSkill({ ...options, runtimeArguments,
+      captureMode: runtimeArguments[0] === "read-reference" ? SUBSCRIPTION_READ : "monitor",
+      captureOutput: true, captureExitCode: true });
+    if (exitCode === 0) return JSON.parse(stdout);
+  } catch { /* Never reflect a parse error containing private message text. */ }
+  throw new Error("SUBSCRIPTION_READ_FAILED");
+};
+
+async function communicationSubscriptions(origin, token, journal) {
+  const { subscriptionService, subscriptionOwner } = await import("./trelio-subscriptions.mjs");
+  const { subscriptionSource } = await import("./trelio-subscription-sources.mjs");
+  const { codexSubscriptionDelivery } = await import("./trelio-subscription-codex.mjs");
+  const { ensureSubscriptionScheduler, removeSubscriptionScheduler } = await import("./trelio-subscription-scheduler.mjs");
+  const denied = () => { throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED"); };
+  // Registration uses the foreground skill admission. Every headless pass
+  // must revalidate permissions, company policy and the exact reviewed bytes
+  // online, including pending delivery. Never collect consent or repair auth
+  // from a scheduler, and never switch accounts after a default changes.
+  const authorize = async ({ owner, runtimeSessionId }) => {
+    const { companyId, projectId, skillId, releaseId, accountId } = owner;
+    const response = await resolveAgentSkillRuntimeWithDeviceConsent({
+      origin, token, companyId, projectId, skillId, releaseId, admission: { runtimeSessionId },
+    }, { collectConsentFn: denied, prepareEncryptedConsentFn: denied });
+    const raw = await response.json();
+    const resolution = normalizeResolvedSkillRuntimeArtifact(raw);
+    const live = subscriptionOwner(resolution, raw.personalAccount, accountId);
+    if (Object.keys(live).some(key => live[key] !== owner[key])) denied();
+    const { artifact, runtimeDirectory } = await materializeResolvedAgentSkillRuntime({ origin, token, resolution });
+    const executionContext = { origin, companyId, projectId, releaseId, runtimeSessionId,
+      localIdentity: resolution.localIdentity, companyConnection: resolution.companyConnection };
+    const { account } = await prepareSkillAccount({ origin, artifact, runtimeDirectory, executionContext,
+      runtimeArguments: ["--local-account", accountId, "monitor"], existingCatalogueOnly: true,
+      personalAccount: raw.personalAccount });
+    if (account?.id !== accountId) denied();
+    return subscriptionReader({ artifact, runtimeDirectory, executionContext: { ...executionContext, account } });
+  };
+  return subscriptionService({ storage: journal.connect(token), source: subscriptionSource, authorize,
+    clients: new Map([["codex", codexSubscriptionDelivery]]),
+    scheduler: {
+      ensure: async () => ensureSubscriptionScheduler({ origin, loaderPath: await resolveHostRuntimeLoader() }),
+      remove: () => removeSubscriptionScheduler({ origin }),
+    } });
+}
+
+async function drainCommunicationSubscriptions(origin) {
+  if (currentWorkspaceExecutionProfile() || WORKSPACE_CLIENT_PROFILE) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+  const journal = await openSubscriptionJournal(origin);
+  const visited = new Set();
+  const drain = async () => {
+    const token = await readExistingBridgeSessionToken(origin);
+    if (!token || visited.has(token)) return;
+    visited.add(token);
+    const service = await communicationSubscriptions(origin, token, journal);
+    await service.drain();
+  };
+  // Only the host's validated hook index can select an alternate Windows
+  // protected session. Expired locators do not prevent other pairings from
+  // being polled. No token is transferred to the task or a child process.
+  if (process.platform === "win32") {
+    for (const key of await journal.keys()) {
+      try {
+        await withNativeCodexBridgeChild(drain, { readPrivateJsonFile,
+          environment: { TRELIO_CODEX_BRIDGE_BINDING: key } });
+      } catch { /* The foreground can resume with its current hook. */ }
+    }
+  }
+  await drain();
+}
+
 // A calendar report is one explicit own-account text send. Reject forms that
 // the provider's durable text receipt doesn't support, such as a scheduled
 // send, attachment, or alternate author. The ordinary CLI remains unchanged.
@@ -10476,7 +10566,15 @@ const skillCommand = async (
   // launch, including one in a future company, only needs the verified owner.
   const requestAccountScope = positional[1] === 'account' && positional[2] === 'scope'
     && positional[3] !== '--help' && positional[3] !== '-h';
-  const cachedAdmission = refreshAdmission || secretAccountSelector || requestAccountScope ? null
+  // Keep unrelated provider commands (including any browser skill named
+  // "watch") on their usual signed path. A subscription is device work and
+  // requires a current company admission, even on a package cache hit.
+  const watching = positional.includes("watch") && (await import("./trelio-subscriptions.mjs")).subscriptionSkill(skillId)
+    && splitAccountArguments(secretAccountSelector?.providerArguments ?? positional.slice(1)).providerArguments[0] === "watch";
+  if (watching && (secretAccountSelector || browserText !== undefined || currentWorkspaceExecutionProfile()
+    || grantedStdin !== null || Object.keys(grantedEnvironment).length || !runtimeSessionId
+    || WORKSPACE_CLIENT_PROFILE || compatibility.skillRuntimeResolveVersion !== 2)) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+  const cachedAdmission = refreshAdmission || secretAccountSelector || requestAccountScope || watching ? null
     : await readRuntimeSkillAdmission(admissionKey, token);
   const admissionCheckedAt = Date.now();
   let rawResolution = cachedAdmission;
@@ -10562,7 +10660,7 @@ const skillCommand = async (
     const browserArguments = manifest.capabilities.includes(ACCOUNT_CAPABILITY)
       ? splitAccountArguments(providerArguments).providerArguments : providerArguments;
     if (browserText !== undefined) assertSkillBrowserTextSupported(manifest, browserArguments);
-    else assertSkillInputSupported(manifest, browserArguments, skillInput);
+    else if (!watching) assertSkillInputSupported(manifest, browserArguments, skillInput);
   }
   const guidePaths = artifactForCache.parsedPackage.instructionGuidePaths;
   const guideArguments = guidePaths && artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)
@@ -10635,8 +10733,16 @@ const skillCommand = async (
     const relativePath = guidePaths[part];
     if (!relativePath) throw invalid();
     const file = artifactForCache.parsedPackage.files.find(entry => entry.path === relativePath);
+    // Discovery for an eligible Codex call lives beside the signed guide,
+    // outside its immutable text and digest. No additional tools/list budget,
+    // account access or background registration just to discover the command.
+    const showWatch = part === 0 && executionContext.codexThreadId && !WORKSPACE_CLIENT_PROFILE
+      && !currentWorkspaceExecutionProfile() && resolution.trust.level === "platform_verified"
+      && (await import("./trelio-subscriptions.mjs")).reviewedSubscriptionPackage(artifactForCache);
     const stdout=`${JSON.stringify({
       schemaVersion: 1, part, count: guidePaths.length,
+      ...(showWatch ? { hostSubscription: { purpose: "Watch for authorized replies in this chat",
+        helpArguments: ["watch", "help"] } } : {}),
       nextGuidePart: part + 1 < guidePaths.length ? part + 1 : null,
       path: file.path, sha256: file.sha256, text: decodeSkillInstructionGuide(file.bytes),
     })}\n`;
@@ -10660,13 +10766,26 @@ const skillCommand = async (
     executionContext.secretAccount = true;
   } else if (artifactForCache.parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)) {
     const accountResult = await prepareSkillAccount({ origin, artifact: artifactForCache,
-      runtimeDirectory, executionContext, runtimeArguments, existingCatalogueOnly: resumeBrowser,
+      runtimeDirectory, executionContext, runtimeArguments, existingCatalogueOnly: resumeBrowser || watching,
       personalAccount: admissionResolution.personalAccount,
     });
     if (accountResult.handled) return;
     executionContext.account = accountResult.account;
     executionContext.visualGuestProfile = accountResult.visualGuestProfile === true;
     runtimeArguments = accountResult.runtimeArguments;
+  }
+  if (watching) {
+    const { subscriptionOwner } = await import("./trelio-subscriptions.mjs");
+    const { codexSubscriptionTarget } = await import("./trelio-subscription-codex.mjs");
+    const owner = subscriptionOwner(resolution, admissionResolution.personalAccount, executionContext.account?.id);
+    const target = codexSubscriptionTarget({ threadId: executionContext.codexThreadId });
+    const journal = await openSubscriptionJournal(origin);
+    const service = await communicationSubscriptions(origin, token, journal);
+    const result = await service.command({ owner, target, runtimeSessionId, binding: nativeCodexBridge()?.key,
+      run: subscriptionReader({ artifact: artifactForCache, runtimeDirectory, executionContext }) },
+    runtimeArguments.slice(1), skillInput);
+    process.stdout.write(JSON.stringify(result) + "\n");
+    return;
   }
   if (requireMultiToolBrowserOwner && (artifactForCache.parsedPackage.browserSession || controllerCommand)
     && !executionContext.browserChatOwner && !["commands", "help", "--help", "-h"].includes(runtimeArguments[0])) {
@@ -22571,6 +22690,8 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2)) 
     await submitWithMergeRecovery(options);
   } else if (command === "merge") {
     await mergeWorkspaceRun(options);
+  } else if (command === "subscription-drain") {
+    await drainCommunicationSubscriptions(origin);
   } else if (command === "skill") {
     const browserPipe = options["browser-text-stdin"];
     const skillPipe = options["skill-input-stdin"];

@@ -260,6 +260,14 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   assert.match(workflow, /runtime-ci-plan\.mjs verify --plan/u);
   assert.match(workflow, /Run Windows hook timeout regressions\n        if: needs\.ci-plan\.outputs\.profile == 'full'/u);
   const windowsAcl = workflow.split('  windows-acl:\n')[1].split('  release-artifact:\n')[0];
+  // Run every layer directly on both desktop OS families. A new timer
+  // test alone would miss the private file and stdio behavior of the drain.
+  for (const section of [host, windowsAcl]) {
+    for (const suite of ['subscription-sources', 'subscription-codex', 'subscription-scheduler', 'subscriptions']) {
+      const command = `node tests/trelio-${suite}.test.mjs`;
+      assert.ok(section.split('\n').some(line => line.trim() === command), command);
+    }
+  }
   for (const section of [windowsAcl]) {
     assert.match(section, /needs: \[ci-plan, windows-private-build\]/u);
     assert.ok(section.includes('name: ${{ needs.windows-private-build.outputs.artifact }}'));

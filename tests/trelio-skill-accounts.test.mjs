@@ -1049,6 +1049,7 @@ test('private monitor rejects setup, grants, arbitrary commands and invalid budg
   // Use a missing runtime root to make accidentally early interpreter/file IO
   // observable. Every invalid call must fail at the fixed profile boundary.
   for (const override of [{ runtimeArguments: ['send'] }, { runtimeArguments: ['account','create'] },
+    { runtimeArguments: ['read-reference'] }, { runtimeArguments: ['read-reference'], captureMode: 'read-reference' },
     { runtimeArguments: ['monitor',123] }, { grantedEnvironment: { SECRET: 'synthetic' } },
     { grantedStdin: 'synthetic' }, { prepareSetupEnvironment: async () => assert.fail('setup executed') },
     { timeoutMs: 999 }, { timeoutMs: 180001 }, { signal: {} }, { captureOutput: 'true' },

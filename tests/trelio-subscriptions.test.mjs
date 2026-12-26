@@ -1,0 +1,474 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import {
+  subscriptionJournal, subscriptionOwner, subscriptionService, subscriptionSkill,
+} from "../host-runtime/scripts/trelio-subscriptions.mjs";
+
+const telegram = "telegram-mtproto";
+const mail = "email-imap-smtp";
+const pins = {
+  [telegram]: "7664d6d2a1b84981930378c30baaffb6cf1fe787076c00bd49b3a4e6ca136e6d",
+  [mail]: "214f57562037ba6b09ccc616031ffc9add1fe64d65b2a766cdd4c3edfba3ee47",
+};
+const resolution = skillId => ({
+  trust: { level: "platform_verified", artifactLevel: "platform_verified" },
+  localIdentity: { companyId: "company", projectId: "project", memberId: "member", connectionId: "connection" },
+  releaseId: "reviewed-release", artifact: { skillId, packageSha256: pins[skillId] },
+});
+function scope(skillId = telegram, kind = "codex") {
+  return {
+    owner: subscriptionOwner(resolution(skillId), { userId: "private-user" }, "private-account"),
+    target: { kind, threadId: randomUUID() }, binding: randomUUID(), runtimeSessionId: randomUUID(),
+  };
+}
+const ref = (n, revision = "a") => ({
+  id: "message:77:" + n, chatId: "77", messageId: String(n), revision: revision.repeat(64),
+  conversationKey: "telegram-conversation/v1." + "b".repeat(64),
+});
+const letter = { id: "uid:12:3", folder: "private-folder", uidValidity: "12", uid: "3",
+  revision: "e".repeat(64), conversationKey: "email-conversation/v1." + "d".repeat(64) };
+const page = (cursor, ...matches) => ({ cursor, matches, hasMore: false });
+const error = () => { throw new Error("private diagnostic"); };
+
+// This is a byte store, not an in-memory replacement for the service. Each
+// transaction decodes fresh JSON. A restart loses every service object and
+// must reconstruct positions, submissions and grouping from the sealed book.
+function fixture() {
+  const files = new Map(), locks = new Map();
+  const options = {
+    origin: "https://example.invalid", directory: "test-device",
+    async lock(file, work) {
+      const previous = locks.get(file) ?? Promise.resolve();
+      const next = previous.then(work, work);
+      locks.set(file, next.catch(() => {}));
+      return next;
+    },
+    read: async file => JSON.parse(files.get(file) ?? "{}"),
+    write: async (file, value) => { files.set(file, JSON.stringify(value)); },
+  };
+  const token = randomUUID();
+  const state = {
+    files, token, ensure: 0, remove: 0, admissions: [], polls: [], baselines: [], before: [],
+    adds: [], reconciles: [], wakes: [], phases: [], removedBooks: [], revoked: false,
+    next: () => page("next", ref(1)),
+    recover: () => ({ status: "unknown" }),
+    wake: (target, items) => ({ consumed: items.map(item => item.id) }),
+  };
+  const scheduler = {
+    async ensure() { state.ensure++; await state.onEnsure?.(); },
+    async remove() {
+      state.remove++;
+      state.removedBooks.push([...files.values()]);
+      await state.onRemove?.();
+    },
+  };
+  const source = (skillId, filter) => ({
+    async baseline() {
+      state.baselines.push({ skillId, filter });
+      return state.initial ? state.initial() : "private-baseline";
+    },
+    async poll(cursor, run) {
+      const request = { skillId, filter, cursor, session: await run() };
+      state.polls.push(request);
+      return state.next(request);
+    },
+  });
+  const authorize = async row => {
+    state.admissions.push(row.runtimeSessionId);
+    if (state.revoked) error();
+    return async () => row.runtimeSessionId;
+  };
+  const restart = (pairing = token) => {
+    const journal = subscriptionJournal(options);
+    const storage = journal.connect(pairing);
+    const rows = () => storage.transaction(book => book);
+    // Two independent client adapters share the host protocol. Record the
+    // selected client as well as its target so routing mistakes are visible.
+    const adapter = kind => ({
+      async enqueue(target, event, beforeAdd) {
+        state.before.push({ kind, target, event });
+        await state.preflight?.();
+        await beforeAdd();
+        // A separate connection must already see the durable attempt when
+        // the first irreversible client call would be made.
+        const saved = await subscriptionJournal(options).connect(pairing).transaction(
+          entries => entries.find(row => row.event?.id === event.id));
+        state.phases.push(saved?.event.phase);
+        const queuedId = randomUUID();
+        state.adds.push({ kind, target, event, queuedId });
+        await state.afterAdd?.();
+        return queuedId;
+      },
+      async reconcile(target, event) {
+        state.reconciles.push({ kind, target, event });
+        return state.recover(target, event);
+      },
+      async wake(target, items) {
+        state.wakes.push({ kind, target, items });
+        return state.wake(target, items);
+      },
+    });
+    const clients = new Map(["codex", "other"].map(kind => [kind, adapter(kind)]));
+    const service = subscriptionService({ storage, source, clients, scheduler, authorize });
+    return {
+      ...service, rows, journal,
+      start: async (ctx, mode = "continuous", filter = { chatId: "77" }) =>
+        (await service.command(ctx, ["start"], { mode, filter })).subscription,
+      list: async ctx => (await service.command(ctx, ["list"])).subscriptions,
+      cancel: (ctx, id) => service.command(ctx, ["cancel", id]),
+      resume: (ctx, id) => service.command(ctx, ["resume", id]),
+    };
+  };
+  return Object.assign(state, { restart }, restart());
+}
+
+test("admission pins both reviewed packages and the verified owner", () => {
+  assert.equal(subscriptionSkill("other-skill"), false);
+  for (const id of [telegram, mail]) {
+    assert.equal(subscriptionSkill(id), true);
+    assert.equal(scope(id).owner.packageSha256, pins[id]);
+    for (const mutate of [
+      value => { value.trust.level = "private"; }, value => { value.trust.artifactLevel = "unknown"; },
+      value => { value.artifact.packageSha256 = "0".repeat(64); }, value => { delete value.localIdentity.memberId; },
+    ]) {
+      const input = resolution(id);
+      mutate(input);
+      assert.throws(() => subscriptionOwner(input, { userId: "user" }, "account"),
+        { code: "SUBSCRIPTION_ADMISSION_REQUIRED" });
+    }
+  }
+});
+
+test("only a bound foreground target can start, list, resume or cancel its own subscriptions", async () => {
+  const f = fixture(), ctx = scope();
+  for (const bad of [{ ...ctx, runtimeSessionId: null }, { ...ctx, target: { kind: "unknown" } }]) {
+    await assert.rejects(f.start(bad), { code: "SUBSCRIPTION_TARGET_REQUIRED" });
+  }
+  for (const input of [{ mode: "always" }, { mode: "once", filter: {}, target: "other" }]) {
+    await assert.rejects(f.command(ctx, ["start"], input), { code: "SUBSCRIPTION_INPUT_INVALID" });
+  }
+  assert.equal(f.baselines.length, 0);
+  const { id } = await f.start(ctx);
+  for (const foreign of [
+    { ...ctx, owner: { ...ctx.owner, userId: "different" } },
+    { ...ctx, owner: { ...ctx.owner, accountId: "different" } },
+    { ...ctx, target: { ...ctx.target, threadId: randomUUID() } },
+    { ...ctx, target: { ...ctx.target, kind: "other" } },
+  ]) {
+    assert.deepEqual(await f.list(foreign), []);
+    for (const verb of ["resume", "cancel"]) {
+      await assert.rejects(f.command(foreign, [verb, id]), { code: "SUBSCRIPTION_NOT_FOUND" });
+    }
+  }
+  assert.equal((await f.list(ctx))[0].id, id);
+  await assert.rejects(f.command(ctx, ["cancel", id], {}), { code: "SUBSCRIPTION_INPUT_INVALID" });
+});
+
+test("journal seals private fields, isolates bridge tokens and retires only after the final committed deletion", async () => {
+  const f = fixture(), ctx = scope(mail), other = f.restart(randomUUID());
+  const row = await f.start(ctx, "once", { folder: "private-folder", text: "private-body" });
+  const [serialized] = f.files.values();
+  for (const value of [f.token, ctx.owner.userId, ctx.owner.accountId, ctx.target.threadId, ctx.runtimeSessionId,
+    row.id, "private-folder", "private-body", "private-baseline"]) assert.ok(!serialized.includes(value));
+  const [sealed] = Object.values(JSON.parse(serialized));
+  assert.deepEqual(Object.keys(sealed).sort(), ["bindings", "data", "iv", "tag"]);
+  assert.deepEqual(await other.list(ctx), []);
+  assert.deepEqual(await f.restart().list(ctx), [row]);
+  const otherCtx = scope(), second = await other.start(otherCtx);
+  assert.deepEqual(new Set(await f.journal.keys()), new Set([ctx.binding, otherCtx.binding]));
+  await f.cancel(ctx, row.id);
+  assert.equal(f.remove, 0);
+  assert.deepEqual(await other.list(otherCtx), [second]);
+  await other.cancel(otherCtx, second.id);
+  assert.deepEqual(f.removedBooks, [["{}"]]);
+});
+
+test("parallel starts coalesce, re-registration and resume rebind without a fresh baseline", async () => {
+  const f = fixture(), ctx = scope();
+  const [a, b] = await Promise.all([f.start(ctx), f.start(ctx)]);
+  assert.equal(a.id, b.id);
+  assert.equal((await f.rows()).length, 1);
+  const baselineCount = f.baselines.length;
+  const fresh = { ...ctx, binding: randomUUID(), runtimeSessionId: randomUUID() };
+  assert.equal((await f.restart().start(fresh)).id, a.id);
+  assert.deepEqual(await f.journal.keys(), [fresh.binding]);
+  await f.resume(ctx, a.id);
+  assert.equal(f.baselines.length, baselineCount);
+  assert.deepEqual(await f.journal.keys(), [ctx.binding]);
+  await f.restart().drain();
+  assert.deepEqual(f.admissions, [ctx.runtimeSessionId]);
+  assert.equal(f.polls[0].cursor, "private-baseline");
+});
+
+test("once persists the fence before add, notifies only the first new match and removes itself", async () => {
+  const f = fixture(), ctx = scope();
+  f.next = () => page("new", ref(1), ref(2));
+  const { id } = await f.start(ctx, "once");
+  await f.restart().drain();
+  assert.deepEqual(f.phases, ["attempt"]);
+  assert.equal(f.adds.length, 1);
+  const { event, queuedId } = f.adds[0];
+  assert.ok(event.text.includes(id) && event.text.includes(ref(1).id) && !event.text.includes(ref(2).id));
+  assert.deepEqual(f.wakes[0].items, [{ ...event, queuedId }]);
+  assert.deepEqual(await f.restart().list(ctx), []);
+  assert.equal(f.remove, 1);
+});
+
+test("continuous advances on silence, batches each page and deduplicates overlapping id/revision pairs across restarts", async () => {
+  const f = fixture(), ctx = scope();
+  const pages = [
+    page("quiet"), { ...page("more", ref(1), ref(1), ref(2)), hasMore: true },
+    page("last", ref(2), ref(1, "c")), page("final", ref(1, "c")),
+  ];
+  f.next = () => pages.shift();
+  await f.start(ctx);
+  for (let i = 0; i < 4; i++) await f.restart().drain();
+  assert.deepEqual(f.polls.map(p => p.cursor), ["private-baseline", "quiet", "more", "last"]);
+  assert.equal(f.adds.length, 2);
+  assert.equal(f.adds[0].event.text.split(ref(1).id).length, 2);
+  assert.ok(f.adds[0].event.text.includes(ref(2).id));
+  assert.ok(f.adds[1].event.text.includes(ref(1, "c").revision));
+  assert.ok(!f.adds[1].event.text.includes(ref(2).id));
+  assert.equal((await f.rows())[0].cursor, "final");
+  assert.equal((await f.list(ctx))[0].status, "watching");
+});
+
+test("wakes group by target, use the selected adapter and never expose a private folder or predicate", async () => {
+  const f = fixture(), ctx = scope(), other = scope(telegram, "other");
+  const inbox = { ...scope(mail), target: ctx.target };
+  f.next = ({ skillId }) => page("new", skillId === mail ? letter : ref(1));
+  await f.start(ctx);
+  await f.start(inbox, "once", { folder: letter.folder, sender: "private-sender", text: "private-body" });
+  await f.start(other);
+  await f.drain();
+  assert.equal(f.wakes.length, 2);
+  const first = f.wakes.find(call => call.kind === "codex");
+  const second = f.wakes.find(call => call.kind === "other");
+  assert.deepEqual(first.target, ctx.target);
+  assert.deepEqual(second.target, other.target);
+  assert.equal(first.items.length, 2);
+  assert.equal(second.items.length, 1);
+  assert.ok(first.items.some(item => item.text.includes(letter.id)));
+  assert.doesNotMatch(JSON.stringify(f.wakes), /private-(folder|sender|body|user|account)/u);
+  assert.deepEqual(await f.list(inbox), []);
+});
+
+test("a failure before the fence retries a pending event without polling another page", async () => {
+  const f = fixture(), ctx = scope();
+  f.preflight = error;
+  await f.start(ctx);
+  await f.drain();
+  const [waiting] = await f.list(ctx);
+  assert.equal(waiting.status, "pending");
+  assert.equal(waiting.issue, "delivery");
+  assert.equal(f.adds.length, 0);
+  assert.equal((await f.rows())[0].cursor, "next");
+  f.preflight = undefined;
+  await f.restart().drain();
+  assert.equal(f.polls.length, 1);
+  assert.equal(f.adds.length, 1);
+  assert.deepEqual(f.before[0].event, f.before[1].event);
+  assert.deepEqual(f.phases, ["attempt"]);
+  assert.equal((await f.list(ctx))[0].issue, null);
+});
+
+test("a lost add receipt stays uncertain across restarts until a positive queue lookup, with no second add", async () => {
+  const f = fixture(), ctx = scope();
+  f.afterAdd = error;
+  await f.start(ctx, "once");
+  await f.drain();
+  assert.equal((await f.list(ctx))[0].status, "attempt");
+  await f.restart().drain();
+  assert.equal((await f.list(ctx))[0].issue, "uncertain");
+  assert.equal(f.wakes.length, 0);
+  const { event, queuedId } = f.adds[0];
+  f.recover = () => ({ status: "queued", queuedId });
+  await f.restart().drain();
+  assert.equal(f.adds.length, 1);
+  assert.equal(f.polls.length, 1);
+  assert.deepEqual(f.reconciles.map(r => r.event), [event, event]);
+  assert.deepEqual(f.wakes[0].items, [{ ...event, queuedId }]);
+  assert.deepEqual(await f.list(ctx), []);
+});
+
+test("a native consumption proof after a lost receipt completes once without waking again", async () => {
+  const f = fixture(), ctx = scope();
+  f.afterAdd = error;
+  await f.start(ctx, "once");
+  await f.drain();
+  f.recover = () => ({ status: "consumed" });
+  await f.restart().drain();
+  assert.equal(f.adds.length, 1);
+  assert.equal(f.wakes.length, 0);
+  assert.deepEqual(await f.list(ctx), []);
+});
+
+test("a busy client or a failed wake only retries the queued receipt, even after restart", async () => {
+  const f = fixture(), ctx = scope();
+  const accept = f.wake;
+  f.wake = () => ({ consumed: [] });
+  await f.start(ctx, "once");
+  await f.drain();
+  const [busy] = await f.list(ctx);
+  assert.equal(busy.status, "queued");
+  assert.equal(busy.issue, "waiting");
+  f.wake = error;
+  await f.restart().drain();
+  assert.equal((await f.list(ctx))[0].issue, "delivery");
+  f.wake = accept;
+  await f.restart().drain();
+  assert.equal(f.polls.length, 1);
+  assert.equal(f.adds.length, 1);
+  assert.deepEqual(f.wakes, Array(3).fill(f.wakes[0]));
+  assert.deepEqual(await f.list(ctx), []);
+});
+
+test("revocation blocks both a fresh source read and an outstanding wake, source errors keep the old cursor", async () => {
+  const f = fixture(), ctx = scope();
+  const { id } = await f.start(ctx, "once");
+  f.revoked = true;
+  await f.drain();
+  assert.equal((await f.list(ctx))[0].issue, "admission");
+  assert.equal(f.polls.length, 0);
+  f.revoked = false;
+  f.next = error;
+  await f.drain();
+  const [blocked] = await f.list(ctx);
+  assert.equal(blocked.issue, "source");
+  assert.doesNotMatch(JSON.stringify(blocked), /private diagnostic/u);
+  assert.equal((await f.rows())[0].cursor, "private-baseline");
+  f.next = () => page("next", ref(1));
+  f.wake = () => ({ consumed: [] });
+  await f.restart().drain();
+  assert.deepEqual(f.polls.map(p => p.cursor), ["private-baseline", "private-baseline"]);
+  f.revoked = true;
+  await f.restart().drain();
+  assert.equal(f.wakes.length, 1);
+  assert.equal((await f.list(ctx))[0].issue, "admission");
+  const fresh = { ...ctx, runtimeSessionId: randomUUID() };
+  await f.resume(fresh, id);
+  f.revoked = false;
+  f.wake = (_, items) => ({ consumed: items.map(i => i.id) });
+  await f.restart().drain();
+  assert.equal(f.admissions.at(-1), fresh.runtimeSessionId);
+  assert.equal(f.adds.length, 1);
+  assert.deepEqual(await f.list(ctx), []);
+});
+
+// Barriers model real concurrency without clocks or sleeps. Foreground
+// commands must take only the short transaction lock at all three points.
+for (const point of ["poll", "beforeAdd", "wake"]) {
+  test("cancellation during " + point + " cannot resurrect a row or submit after cancellation", { timeout: 5000 }, async () => {
+    const f = fixture(), ctx = scope();
+    const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+    const pause = async () => { arrived.resolve(); await release.promise; };
+    if (point === "poll") f.next = async () => { await pause(); return page("next", ref(1)); };
+    if (point === "beforeAdd") f.preflight = pause;
+    if (point === "wake") f.wake = async () => { await pause(); return { consumed: [] }; };
+    const { id } = await f.start(ctx);
+    const draining = f.drain();
+    try {
+      await arrived.promise;
+      const result = await f.restart().cancel(ctx, id);
+      assert.equal(result.mayAlreadyBeQueued, point === "wake");
+    } finally {
+      release.resolve();
+      await draining;
+    }
+    assert.deepEqual(await f.list(ctx), []);
+    assert.equal(f.adds.length, point === "wake" ? 1 : 0);
+    assert.equal(f.remove, 1);
+  });
+}
+
+test("a foreground rebind invalidates a delayed poll without advancing the original cursor", { timeout: 5000 }, async () => {
+  const f = fixture(), ctx = scope(), fresh = { ...ctx, runtimeSessionId: randomUUID() };
+  const { id } = await f.start(ctx);
+  const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+  f.next = async () => { arrived.resolve(); await release.promise; return page("late", ref(1)); };
+  const draining = f.drain();
+  try {
+    await arrived.promise;
+    await f.restart().resume(fresh, id);
+  } finally {
+    release.resolve();
+    await draining;
+  }
+  const [row] = await f.rows();
+  assert.equal(row.cursor, "private-baseline");
+  assert.equal(row.runtimeSessionId, fresh.runtimeSessionId);
+  assert.equal(f.adds.length, 0);
+});
+
+test("scheduler failures cannot create an unwatched row or undo a committed cancellation", async () => {
+  const f = fixture(), ctx = scope();
+  f.onEnsure = error;
+  await assert.rejects(f.start(ctx), /private diagnostic/u);
+  assert.deepEqual(await f.list(ctx), []);
+  f.onEnsure = undefined;
+  const { id } = await f.start(ctx);
+  f.onRemove = error;
+  await assert.rejects(f.cancel(ctx, id), /private diagnostic/u);
+  assert.deepEqual(await f.restart().list(ctx), []);
+  f.onRemove = undefined;
+  await f.drain();
+  assert.equal(f.remove, 2);
+});
+
+// Exercise registration and the two real source adapters through the same
+// service. Only provider I/O, native scheduling and the chat transport are
+// simulated. Reconstruct the encrypted registry before every background pass.
+test("watch help and two once filters route a single batch to the original chat", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const f = fixture(), tg = scope(), email = { ...scope(mail), target: tg.target };
+  const calls = [], delivered = [];
+  const read = skill => async args => {
+    const isChat = skill === telegram;
+    const base = { schemaVersion: 1, readState: { marksRead: false, readReceiptsSent: false } };
+    const reference = isChat ? { ...ref(1), outgoing: false } : letter;
+    calls.push([skill, args[0]]);
+    if (args[0] === "monitor") {
+      const baselineOnly = !args.includes("--cursor");
+      return { ...base, baselineOnly, events: baselineOnly ? [] : [{ ...reference, kind: "new" }],
+        stream: { kind: "account_cloud", chatId: null }, hasMore: false, nextCursor: baselineOnly ? "start" : "end" };
+    }
+    assert.equal(args[0], "read-reference");
+    const text = "Счёт №35017";
+    return { ...base, protocol: (isChat ? "telegram" : "email") + "-message-read/v1",
+      reference, coverage: { textComplete: true }, message: isChat ? { id: 1, text, outgoing: false }
+        : { uid: letter.uid, folder: letter.folder, subject: "Ответ", body: text } };
+  };
+  const clients = new Map([["codex", {
+    async enqueue(target, event, fence) {
+      await fence();
+      assert.deepEqual(target, tg.target);
+      assert.doesNotMatch(event.text, /35017|private-folder/u);
+      return randomUUID();
+    },
+    async wake(target, events) {
+      delivered.push({ target, events });
+      return { consumed: events.map(event => event.id) };
+    },
+  }]]);
+  const service = () => subscriptionService({ storage: f.journal.connect(f.token), source: subscriptionSource,
+    authorize: async row => read(row.owner.skillId), clients, scheduler: {
+      ensure: async () => { f.ensure++; }, remove: async () => { f.remove++; },
+    } });
+  const help = await service().command(tg, ["help"]);
+  assert.deepEqual(help.arguments[0], ["watch", "start"]);
+  assert.equal(f.ensure, 0);
+  assert.equal(calls.length, 0);
+  const text = { pattern: "сч[её]т\\s*№?\\s*35017\\b" };
+  for (const [ctx, filter] of [[tg, { chatId: "77", text }], [email, { folder: letter.folder, subject: "ответ", text }]]) {
+    const result = await service().command({ ...ctx, run: read(ctx.owner.skillId) }, ["start"], { mode: "once", filter });
+    assert.equal(result.subscription.status, "watching");
+  }
+  await service().drain();
+  assert.deepEqual(await f.rows(), []);
+  await service().drain();
+  assert.equal(calls.length, 6);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0].target, tg.target);
+  assert.equal(delivered[0].events.length, 2);
+});
