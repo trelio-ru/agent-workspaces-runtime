@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { loadVisualDependencies, validateWindowsVisualLaunchRoot, windowsVisualLaunchRoot } from '../host-runtime/scripts/trelio-visual-bootstrap.mjs';
-import { validateVisualStartupDiagnostic } from '../host-runtime/scripts/trelio-visual-result.mjs';
+import { validateVisualCommandResult, validateVisualStartupDiagnostic, visualMcpResult, visualStatus } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { ExtensionVisualBrowser, visualBrowserHeadless, visualExtensionManifest, visualNativeLogEvidence, visualNativeStartupEvidence, waitVisualBrowserStopped, spawnVisualBrowserProcess, visualNativePresentationSwitches, visualProfileFailureReason } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -178,6 +178,10 @@ test('extension transport has an exact loopback CSP without expanding page navig
   // Enabling file actions must not move general readers, account access
   // or click handling into third-party documents alongside the receiver.
   const files = visualExtensionManifest(matches, 23145, 'image', true);
+  assert.equal(manifest.permissions.includes('webNavigation'), false);
+  assert.equal(manifest.web_accessible_resources, undefined);
+  assert.ok(files.permissions.includes('webNavigation'));
+  assert.deepEqual(files.web_accessible_resources, [{ resources: ['attachment-stop.html'], matches }]);
   const embedded = value => value.content_scripts.filter(item => item.all_frames).flatMap(item => item.js);
   assert.deepEqual(embedded(files), ['attachment-receiver.js', ...embedded(manifest)]);
   assert.deepEqual(files.host_permissions, manifest.host_permissions);
@@ -189,6 +193,36 @@ test('extension transport has an exact loopback CSP without expanding page navig
   const startup = visualNativeStartupEvidence('PRIVATE_COOKIE No usable sandbox\nPRIVATE_PATH cannot open display\nPRIVATE_TOKEN Failed to load extension');
   assert.deepEqual(startup, { sandboxUnavailable: true, displayUnavailable: true, extensionUnavailable: true });
   assert.doesNotMatch(JSON.stringify(startup), /PRIVATE/);
+});
+
+test('a file click without a confirmed destination exposes only its closed stage with the original refusal', () => {
+  const reason = 'attachment_link_required';
+  const operation = 'download-attachment';
+  const refusal = visualStatus('error', reason);
+  // An older worker cannot distinguish these outcomes. Never infer a stage
+  // (in particular, that no press occurred) from the original reason alone.
+  const project = value => {
+    const verified = validateVisualCommandResult(value, operation);
+    const result = visualMcpResult(verified, { standaloneOperation: operation });
+    assert.equal(result.isError, true);
+    const metadata = JSON.parse(result.content[0].text);
+    assert.equal(metadata.reason, reason);
+    return metadata.attachmentDiagnostic;
+  };
+  assert.equal(project(refusal), undefined);
+  for (const stage of ['button_no_destination', 'button_no_press', 'popup_unmatched', 'popup_unconfirmed', 'source_navigated']) {
+    const attachmentDiagnostic = { stage };
+    assert.deepEqual(project({ ...refusal, attachmentDiagnostic }), attachmentDiagnostic);
+    assert.throws(() => visualStatus('error', 'navigation_blocked', { attachmentDiagnostic }), { code: 'VISUAL_RESULT_INVALID' });
+  }
+  const stage = 'popup_unconfirmed';
+  for (const attachmentDiagnostic of [
+    {}, { stage: 'redirect' }, { stage: [stage] }, { stage: 'PRIVATE_NATIVE_ERROR' },
+    { stage, code: 'origin_not_allowed' }, { stage, originSha256: 'a'.repeat(64) },
+    { stage, url: 'https://synthetic.test/private' },
+  ]) assert.throws(() => project({ ...refusal, attachmentDiagnostic }), { code: 'VISUAL_RESULT_INVALID' });
+  assert.throws(() => visualStatus('ready', reason, { attachmentDiagnostic: { stage } }), { code: 'VISUAL_RESULT_INVALID' });
+  assert.throws(() => visualStatus('error', 'attachment_unsupported', { attachmentDiagnostic: { stage } }), { code: 'VISUAL_RESULT_INVALID' });
 });
 
 test('origin policy rejects source resources, credentials, schemes and sibling origins', () => {

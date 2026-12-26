@@ -226,8 +226,18 @@ const attachmentRefusalsByStage = {
     'redirect_limit_reached', 'origin_not_allowed', ...attachmentRuleRefusals],
   response_url: [],
 };
-export function validateVisualAttachmentDiagnostic(value) {
-  if (!exact(value, ['stage', 'code', 'originSha256'])
+// A click can end without a verified file destination. Keep those stages
+// separate from URL-policy refusals. Even a digest or an otherwise valid
+// redirect code would misattribute that outcome to a particular destination.
+const attachmentClickStages = new Set([
+  'button_no_destination', 'button_no_press', 'popup_unmatched', 'popup_unconfirmed', 'source_navigated',
+]);
+export function validateVisualAttachmentDiagnostic(value, reason = 'navigation_blocked') {
+  if (reason === 'attachment_link_required') {
+    if (!exact(value, ['stage']) || !attachmentClickStages.has(value.stage)) fail();
+    return { stage: value.stage };
+  }
+  if (reason !== 'navigation_blocked' || !exact(value, ['stage', 'code', 'originSha256'])
     || typeof value.stage !== 'string' || !Object.hasOwn(attachmentRefusalsByStage, value.stage)
     || value.code !== undefined && !attachmentRefusalsByStage[value.stage].includes(value.code)
     || value.originSha256 !== undefined && (value.code !== 'origin_not_allowed'
@@ -435,8 +445,8 @@ function validateResult(value, discardBrowserColorProfile) {
     return value;
   }
   if (value.attachmentDiagnostic !== undefined) {
-    if (value.state !== 'error' || value.reason !== 'navigation_blocked') fail();
-    validateVisualAttachmentDiagnostic(value.attachmentDiagnostic);
+    if (value.state !== 'error') fail();
+    validateVisualAttachmentDiagnostic(value.attachmentDiagnostic, value.reason);
   }
   if (value.documentDiagnostic !== undefined) {
     if (value.state !== 'error' || !['document_blocked', 'request_not_reviewed'].includes(value.reason)) fail();

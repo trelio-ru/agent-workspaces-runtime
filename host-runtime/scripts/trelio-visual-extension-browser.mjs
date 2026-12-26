@@ -189,7 +189,10 @@ export function visualExtensionManifest(matches, port, observationMode = 'image'
   // scoped to the current pass. The extension cannot connect to another host.
   const cookieHosts = profileAuthentication ? ['http://*/*', 'https://*/*'] : [];
   return { manifest_version: 3, name: 'Fippo Visual Browser', version: '0.1.0', key: PUBLIC_KEY,
-    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink || embeddedButtons ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
+    permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink || embeddedButtons ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads', 'webNavigation'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
+    // A native navigation redirected by the file guard must be able to
+    // land on its inert page. Expose no worker, reader or bootstrap asset.
+    ...(attachmentDownloads ? { web_accessible_resources: [{ resources: ['attachment-stop.html'], matches }] } : {}),
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
     background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', observationMode === 'text' ? 'text-observer.js' : 'error-text-observer.js', ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' },
       // Keep readers and authentication top-level. The file receiver is
@@ -1085,6 +1088,8 @@ export class ExtensionVisualBrowser {
       && this.referenceRoutes.some(route => route.embeddedButtons?.length);
     const manifest = visualExtensionManifest(matches, this.#server.address().port, textObserver ? 'text' : 'image', this.attachmentDownloads, this.audioDownloads, this.profileAuthentication, privateClipboard, captureCopyLink, vectorThumbnails, embeddedButtons);
     await fs.writeFile(path.join(extension, 'manifest.json'), JSON.stringify(manifest), { mode: 0o600 });
+    if (this.attachmentDownloads) await fs.writeFile(path.join(extension, 'attachment-stop.html'),
+      '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'">', { mode: 0o600 });
     if (vectorThumbnails) {
       // The hidden codec document can load only its fixed script and Blob
       // images. It has no context, credentials or code from a visited site.
@@ -1935,8 +1940,9 @@ export class ExtensionVisualBrowser {
       if (value.documentDiagnostic?.recovery === 'resume_browser') this.#publicSearchFailureSeen = true;
       if (value.state === 'error') return visualStatus('error', value.reason, { sessionId: this.sessionId,
         ...(value.authenticationDiagnostic !== undefined ? { authenticationDiagnostic: value.authenticationDiagnostic } : {}),
-        ...(operation === 'download-attachment' && value.reason === 'navigation_blocked' && value.attachmentDiagnostic
-          ? { attachmentDiagnostic: validateVisualAttachmentDiagnostic(value.attachmentDiagnostic) } : {}),
+        ...(operation === 'download-attachment' && value.attachmentDiagnostic
+          && (value.reason === 'navigation_blocked' || this.standaloneBrowser && value.reason === 'attachment_link_required')
+          ? { attachmentDiagnostic: validateVisualAttachmentDiagnostic(value.attachmentDiagnostic, value.reason) } : {}),
         ...(operation === 'download-audio' && value.reason === 'attachment_unsupported' && value.audioDiagnostic
           ? { audioDiagnostic: validateVisualAudioDiagnostic(value.audioDiagnostic) } : {}),
         ...(['document_blocked', 'request_not_reviewed'].includes(value.reason) && value.documentDiagnostic

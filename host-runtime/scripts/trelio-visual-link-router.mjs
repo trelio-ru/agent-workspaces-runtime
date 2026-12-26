@@ -235,7 +235,10 @@ export function visualAttachmentReceiver() {
       if (typeof nonce !== 'string' || nonce.length !== 36) return;
       const onPress = event => {
         if (event.isTrusted && event.button === 0 && Math.abs(event.clientX - message.x) <= 2
-          && Math.abs(event.clientY - message.y) <= 2) pressed = nonce;
+          && Math.abs(event.clientY - message.y) <= 2) {
+          pressed = nonce;
+          void chrome.runtime.sendMessage({ kind: 'attachment_pressed', nonce });
+        }
       };
       const listener = event => {
         if (event.source !== window || event.data?.nonce !== nonce || event.data.kind !== 'trelio_attachment_open') return;

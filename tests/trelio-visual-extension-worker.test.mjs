@@ -54,7 +54,8 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
     chrome: {
       ...(embeddedButtonProbe ? { scripting: { executeScript: embeddedButtonProbe } } : {}),
       ...(copiedLink ? { scripting: { async executeScript() { return [{ result: true }]; } } } : {}),
-      ...(pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events } } : {}),
+      ...(pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events },
+        webNavigation: { onCreatedNavigationTarget: events } } : {}),
       ...(svgWire ? { offscreen: { createDocument: svgWire.open, closeDocument: svgWire.close } } : {}),
       runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } },
         ...(svgWire ? { getURL: name => 'chrome-extension://fixture/' + name,
@@ -2161,6 +2162,8 @@ test('lost file-selection acknowledgement consumes the original frame and never 
 test('one file-menu click routes a native GET or the exact signed PDF form submission', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
   let onMessage, fileNonce, delegateNonce, verifiedPress = 0;
+  let onTarget, onRedirect, onMainRequest, onTab, popupCase, parentContinued = 0;
+  const removedPopups = [];
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
   let clockShift = 0, slowRead = null, slowChunk = 0, waitForRead, releaseRead, streamClosed;
@@ -2183,7 +2186,9 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   let exactFileRequests = 0, drivePreparations = 0, claimedWarmups = 0, printSubmissions = 0;
   const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
-      runtime: { id: 'fixture', onMessage: { addListener(fn) { onMessage = fn; } } },
+      runtime: { id: 'fixture', getURL: name => 'chrome-extension://fixture/' + name,
+        onMessage: { addListener(fn) { onMessage = fn; } } },
+      webNavigation: { onCreatedNavigationTarget: { addListener(fn) { onTarget = fn; } } },
       downloads: { onCreated: events, onDeterminingFilename: events },
       scripting: { async executeScript({ target, world, func, args }) {
         assert.equal(target.tabId, 1);
@@ -2220,6 +2225,50 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
           if (method === 'Fetch.enable') stages.push(args.patterns.map(p => p.requestStage).join(','));
           if (mode === 'viewer' && method === 'DOM.getNodeForLocation') return { frameId: 'native-viewer' };
           if (mode === 'viewer' && method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
+            if (popupCase === 'root') {
+              const request = { method: 'GET', url: 'https://example.test/original' };
+              const navigateRoot = (requestId, initiator) => {
+                onMainRequest({ tabId: 1, requestId, initiator, ...request });
+                nativeEvent({ tabId: 1 }, 'Fetch.requestPaused', { requestId, frameId: 'main', resourceType: 'Document', request });
+              };
+              // The destination and tab alone cannot distinguish a timer
+              // in the host from a navigation by the clicked viewer.
+              navigateRoot('parent-timer', 'https://host.test');
+              navigateRoot('viewer-click', 'https://example.test');
+              return;
+            }
+            if (popupCase) {
+              const stop = rules.find(rule => rule.action.type === 'redirect');
+              assert.deepEqual(JSON.parse(JSON.stringify(stop.condition)), {
+                regexFilter: '^https?://', resourceTypes: ['main_frame'], requestMethods: ['get'],
+                initiatorDomains: ['example.test'], excludedTabIds: [1],
+              });
+              const url = 'https://example.test/original', redirectUrl = stop.action.redirect.url;
+              const target = { sourceTabId: 1, sourceFrameId: 3, tabId: 3, url: url + '#display' };
+              const redirect = { tabId: 3, url, method: 'GET', redirectUrl };
+              // Neither another frame, an existing tab, a previous stop nor
+              // a POST may supply a file, even with the exact requested URL.
+              onTab({ id: 2 });
+              onTarget({ ...target, sourceFrameId: 2, tabId: 2 });
+              onRedirect({ ...redirect, tabId: 2 });
+              onTarget({ ...target, tabId: 1 });
+              if (popupCase !== 'tab-last') onTab({ id: 3 });
+              if (popupCase === 'redirect-first') onRedirect(redirect);
+              onTarget(target);
+              if (popupCase !== 'redirect-first') {
+                onRedirect({ ...redirect, method: 'POST' });
+                onRedirect({ ...redirect, redirectUrl: redirectUrl + '-stale' });
+                onRedirect({ ...redirect, url: url + '-different' });
+                assert.deepEqual(removedPopups, []);
+                onRedirect(redirect);
+              }
+              if (popupCase === 'tab-last') {
+                assert.deepEqual(removedPopups, []);
+                onTab({ id: 3 });
+              }
+              onRedirect(redirect);
+              return;
+            }
             // Even knowledge of this operation's nonce does not authorize a
             // sibling or a new document in the previously selected frame.
             const route = (frameId, documentId, url) => onMessage({ kind: 'route_attachment_open', nonce: fileNonce, url },
@@ -2250,6 +2299,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
               } : { requestId: 'original-click', frameId: mode === 'iframe' ? 'child' : 'main', resourceType: 'Document',
                 request: { method: mode === 'post' ? 'POST' : 'GET', url: mode === 'foreign' ? 'https://foreign.test/original' : 'https://example.test/original' } }));
           }
+          if (method === 'Fetch.continueRequest' && args.requestId === 'parent-timer') parentContinued++;
           if (method === 'Fetch.continueRequest' && args.requestId === 'native-print') {
             assert.deepEqual(JSON.parse(JSON.stringify(args)), { requestId: 'native-print' });
             const printRule = rules.find(rule => rule.condition.requestMethods?.includes('post'));
@@ -2330,14 +2380,24 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
           }
           return {};
         } },
-      webRequest: { onBeforeRequest: events, onBeforeRedirect: events, onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
+      webRequest: { onBeforeRequest: { addListener(fn) { onMainRequest = fn; } },
+        onBeforeRedirect: { addListener(fn) { onRedirect = fn; } },
+        onHeadersReceived: events }, cookies: { onChanged: events, async getAll() { return []; } },
       declarativeNetRequest: {
         async getSessionRules() { return rules; },
         async updateSessionRules(update) { rules = update.addRules; },
         async isRegexSupported() { return { isSupported: mode !== 'cdn-unsupported-regex' }; },
       },
       windows: { onCreated: events, onRemoved: events, async getAll() { return [{ id: 1 }]; } },
-      tabs: { onCreated: events, onRemoved: events,
+      tabs: { onCreated: { addListener(fn) { onTab = fn; } }, onRemoved: events,
+        async remove(id) {
+          // Simulate a slow native close. Destination authority must
+          // already be revoked even though the tab is still alive.
+          assert.equal(rules.some(rule => rule.action.type === 'redirect'), false);
+          assert.equal(stages.at(-1), 'Response');
+          clockShift += 6000;
+          removedPopups.push(id);
+        },
         async query() { return [{ id: 1, url: currentUrl, status: 'complete' }]; },
         async get() { return { id: 1, url: currentUrl, status: 'complete' }; },
         async update(_id, input) {
@@ -2393,7 +2453,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
             assert.equal(target.documentId, 'viewer');
             assert.equal(message.nonce, fileNonce);
             verifiedPress++;
-            return { pressed: false };
+            return { pressed: !!popupCase && popupCase !== 'unconfirmed' };
           }
           if (message.kind === 'resolve_attachment_link') return mode.startsWith('direct')
             ? { url: mode === 'direct-foreign' ? direct.replace('direct.test', 'direct.test.other')
@@ -2613,6 +2673,19 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   const selected = await dispatch('download-attachment', { frameId: viewer.frameId, x: 10, y: 20 });
   assert.equal(selected.file?.dataBase64, 'AQID', selected.reason);
   assert.equal(verifiedPress, 1);
+  for (popupCase of ['root', 'tab-last', 'target-first', 'redirect-first', 'unconfirmed']) {
+    currentUrl = 'https://example.test/';
+    const before = routed.length;
+    const fresh = await dispatch('read-text');
+    assert.equal(fresh.state, 'ready', fresh.reason);
+    const result = await dispatch('download-attachment', { frameId: fresh.frameId, x: 10, y: 20 });
+    if (popupCase === 'unconfirmed') assert.equal(result.reason, 'stale_frame');
+    else assert.equal(result.file?.dataBase64, 'AQID', result.reason);
+    assert.equal(routed.length - before, popupCase === 'unconfirmed' ? 0 : 1);
+    assert.deepEqual(removedPopups.splice(0), popupCase === 'root' ? [] : [3]);
+    assert.equal(rules.some(rule => rule.action.type === 'redirect'), false);
+  }
+  assert.equal(parentContinued, 1);
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 

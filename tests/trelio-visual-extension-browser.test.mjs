@@ -2763,9 +2763,9 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
 });
 
 
-// Each of the five popup buttons adds one real dispatch interval (2–15 s).
+// Each additional button adds one real dispatch interval (2–15 s).
 // Reserve its upper bound without shortening production pacing in the fixture.
-const embeddedPopupPacingMs = 5 * 15_000;
+const embeddedPopupPacingMs = 9 * 15_000;
 test('download inside an embedded viewer keeps the chat and retrieves only the selected original',
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 + embeddedPopupPacingMs }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-embedded-download-')));
@@ -2783,6 +2783,7 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
           <iframe style="left:40px" src="/viewer/local"></iframe>
           <iframe id="selected" style="left:390px" src="http://localhost:${port}/viewer/selected"></iframe>
           <iframe style="left:740px" src="http://localhost:${port}/viewer/selected"></iframe>
+          <iframe style="left:390px;top:430px" src="/host"></iframe>
           <iframe hidden id="background"></iframe>
           <script>
             // The cross-site viewer delegates this export to the chat.
@@ -2793,6 +2794,21 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
                 window.open('/files/parent/delegated', '_blank');
             });
           </script>`);
+        return;
+      }
+      if (request.url === '/host') {
+        response.writeHead(200, { 'Content-Type': 'text/html' });
+        response.end(`<!doctype html><iframe style="position:absolute;inset:0;border:0"
+          src="http://localhost:${port}/nested"></iframe>
+          <script>onmessage = event => {
+            if (event.source === frames[0] && event.data === 'save') window.open('/files/intermediate', '_blank');
+          };</script>`);
+        return;
+      }
+      if (request.url === '/nested') {
+        response.writeHead(200, { 'Content-Type': 'text/html' });
+        response.end(`<!doctype html><button style="width:100px;height:64px"
+          onclick="parent.postMessage('save','http://127.0.0.1:${port}')">Nested</button>`);
         return;
       }
       if (request.url === '/refresh') {
@@ -2815,7 +2831,22 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
           <button class="popup" style="top:140px" id="cached">Cached</button>
           <button class="popup" style="top:200px" id="delegated">Parent</button>
           <button class="popup" style="top:236px" id="mouse">Mouse</button>
+          <button style="left:5px;top:236px;width:60px" id="root">Root</button>
+          <button style="left:75px;top:236px;width:60px" id="tab">Tab</button>
           <script>
+            // Neither native navigation goes through window.open or a
+            // replaceable anchor method. The root loses the chat if the
+            // request escapes. The new tab has no source Fetch session.
+            document.getElementById('root').onclick = () => {
+              top.location.href = new URL('root', document.baseURI).href;
+            };
+            const nativeClick = HTMLElement.prototype.click;
+            document.getElementById('tab').onclick = () => {
+              const link = document.createElement('a');
+              link.href = 'tab#fragment';
+              link.target = '_blank';
+              nativeClick.call(link);
+            };
             // Neither temporary anchor is under the pointer. The first never
             // joins the document, the second never calls the click() method.
             for (const id of ['detached', 'connected', 'mouse']) {
@@ -2880,11 +2911,12 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
         [110, 345, '127.0.0.1', '/files/local/native'], [460, 345, 'localhost', '/files/selected/native'],
         [630, 120, 'localhost', '/files/selected/detached'], [630, 195, 'localhost', '/files/selected/connected'],
         [630, 270, 'localhost', '/files/selected/cached'], [630, 345, '127.0.0.1', '/files/parent/delegated'],
-        [630, 390, 'localhost', '/files/selected/mouse']]) {
+        [630, 390, 'localhost', '/files/selected/mouse'], [420, 390, 'localhost', '/files/selected/root'],
+        [520, 390, 'localhost', '/files/selected/tab'], [460, 480, '127.0.0.1', '/files/intermediate']]) {
         const file = await action('download-attachment', x, y);
         if (file.kind !== 'trelio.browser-file/v1') {
           const after = await browser.call('read-text');
-          assert.fail(JSON.stringify({ x, y, reason: file.reason, count: requests.length,
+          assert.fail(JSON.stringify({ x, y, reason: file.reason, stage: file.attachmentDiagnostic?.stage, count: requests.length,
             next: after.reason, document: after.documentDiagnostic }));
         }
         assert.deepEqual(requests.splice(0), [['GET', host, expected]], 'one GET from the chosen viewer');
@@ -2893,6 +2925,10 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
         assert.deepEqual(await fs.readFile(file.filePath), original);
         assert.doesNotMatch(JSON.stringify(file), /PRIVATE|localhost|\/files\//u);
       }
+      // A click on empty space receives a trusted press, but no destination.
+      const empty = await action('download-attachment', 460, 160);
+      assert.equal(empty.reason, 'attachment_link_required');
+      assert.deepEqual(empty.attachmentDiagnostic, { stage: 'button_no_destination' });
       // The local iframe vanishes on hover. Its parent is still current,
       // but the next mouse press would now land on a different document.
       assert.equal((await action('download-attachment', 110, 270)).reason, 'stale_frame');
