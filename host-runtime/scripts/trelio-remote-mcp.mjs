@@ -149,6 +149,8 @@ import {
   REMOTE_MCP_NODE_USER_AGENT,
   refreshRemoteMcpOAuth,
   isRemoteMcpClientIssuer,
+  REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION,
+  isRemoteMcpOAuthScope, usesCatalogOAuthScopes, resolveCatalogScopeMetadata,
   parseRemoteMcpBearerChallenge,
   validateRemoteMcpOAuthClientCredential,
 } from "./trelio-remote-mcp-oauth.mjs";
@@ -208,7 +210,7 @@ const REMOTE_MCP_OAUTH_WRITE_SCHEMA_VERSION = 3;
 const REMOTE_MCP_STATIC_OAUTH_SCHEMA_VERSION = 4;
 const REMOTE_MCP_SELECTIVE_CONFIRMATION_SCHEMA_VERSION = 5;
 const REMOTE_MCP_SELECTIVE_CONFIRMATION_MINIMUM_HOST_VERSION = "3.37.0";
-const REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION = 6;
+const MAX_REMOTE_MCP_OAUTH_SCOPES = 16;
 const REMOTE_MCP_SERVER_CATALOG_MINIMUM_HOST_VERSION = "3.39.0";
 const REMOTE_MCP_EXTENDED_CATALOG_MINIMUM_HOST_VERSION = "3.41.0";
 const REMOTE_MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -987,12 +989,12 @@ export const validateResolvedRemoteMcp = (payload) => {
       || (usesStaticClient && (typeof auth.clientId !== "string" || !PUBLIC_OAUTH_CLIENT_ID_PATTERN.test(auth.clientId)))
       || !Array.isArray(auth.scopes)
       || auth.scopes.length < 1
-      || auth.scopes.length > 16
-      || auth.scopes.some((scope) => typeof scope !== "string" || !/^[A-Za-z0-9._:/-]{1,120}$/u.test(scope))
+      || auth.scopes.length > MAX_REMOTE_MCP_OAUTH_SCOPES
+      || auth.scopes.some(scope => !isRemoteMcpOAuthScope(scope))
       || new Set(auth.scopes).size !== auth.scopes.length
       || (auth.optionalScopes !== undefined && (!Array.isArray(auth.optionalScopes)
-        || auth.optionalScopes.length < 1 || auth.scopes.length + auth.optionalScopes.length > 16
-        || auth.optionalScopes.some((scope) => typeof scope !== "string" || !/^[A-Za-z0-9._:/-]{1,120}$/u.test(scope))
+        || auth.optionalScopes.length < 1 || auth.scopes.length + auth.optionalScopes.length > MAX_REMOTE_MCP_OAUTH_SCOPES
+        || auth.optionalScopes.some(scope => !isRemoteMcpOAuthScope(scope))
         || new Set([...auth.scopes, ...auth.optionalScopes]).size !== auth.scopes.length + auth.optionalScopes.length))
       || (auth.tokenEndpointAuthMethod !== undefined
         && !["client_secret_basic", "client_secret_post", "private_key_jwt"].includes(auth.tokenEndpointAuthMethod))
@@ -1623,7 +1625,9 @@ const remoteOAuthSetupRequired = (resolved, noAccess) => {
     : MISSING_REMOTE_OAUTH_BINDING_MESSAGE, { oauthSetup });
 };
 
-const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, createOAuthVault) => {
+const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, {
+  createOAuthVault, readOAuthMetadata, signal,
+}) => {
   try {
     return await operation();
   } catch (error) {
@@ -1631,16 +1635,21 @@ const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, cre
       throw remoteOAuthSetupRequired(resolved, await readRemoteOAuthSetupPreference(origin, resolved) === "no_access");
     }
     const challenge = remoteMcpOAuthChallenges.get(error);
-    const { authentication } = resolved.remoteMcp.config;
+    const config = resolved.remoteMcp.config;
+    const { authentication } = config;
     if (authentication.type !== "oauth2_pkce" || !challenge?.grant) throw error;
+    const catalog = usesCatalogOAuthScopes(config);
     const rejectedRead = remoteMcpHttpStatuses.get(error) === 401;
     let requested;
     if (!rejectedRead) {
       if (error?.code !== "REMOTE_MCP_INSUFFICIENT_SCOPE" || challenge.error !== "insufficient_scope"
-        || !challenge.scope || !authentication.optionalScopes) throw error;
-      const allowed = new Set([...authentication.scopes, ...authentication.optionalScopes]);
-      requested = challenge.scope.trim().split(/\s+/u);
-      if (requested.some(scope => !allowed.has(scope))) throw error;
+        || !challenge.scope || remoteMcpHttpStatuses.get(error) !== 403) throw error;
+      requested = [...new Set(challenge.scope.trim().split(/ +/u))];
+      if (requested.some(scope => !isRemoteMcpOAuthScope(scope))) throw error;
+      if (!catalog) {
+        const allowed = new Set([...authentication.scopes, ...(authentication.optionalScopes ?? [])]);
+        if (requested.some(scope => !allowed.has(scope))) throw error;
+      }
     }
     if (await readRemoteOAuthSetupPreference(origin, resolved) === "no_access") throw error;
     const vault = createOAuthVault(resolved);
@@ -1657,18 +1666,36 @@ const withRemoteOAuthSetupContinuation = async (origin, resolved, operation, cre
         instruction: "При чтении сервис отклонил сессию. В интерактивном чате выполните nextCall один раз без сброса. При повторном отказе остановитесь. При диагностике и в фоне вход не открывайте.",
       } });
     }
-    const prior = new Set(session.requestedScopes ?? authentication.scopes);
-    const missing = [...new Set(requested.filter(scope => !prior.has(scope)))];
-    if (missing.length === 0) throw error;
+    const prior = new Set([...authentication.scopes, ...(session.requestedScopes ?? [])]);
+    const missing = requested.filter(scope => !prior.has(scope));
+    if (!missing.length || prior.size + missing.length > MAX_REMOTE_MCP_OAUTH_SCOPES) throw error;
+    let resourceMetadataUrl = challenge.resource_metadata;
+    if (catalog) {
+      // Подтверждаем только отсутствующие права из настоящего HTTP 403.
+      // GET публичный, без токена. Ошибка discovery не свидетельствует о
+      // потере сессии и не должна запускать новый вход или повтор операции.
+      if (currentWorkspaceExecutionProfile()) throw error;
+      try {
+        resourceMetadataUrl = await resolveCatalogScopeMetadata(config, session, missing, resourceMetadataUrl,
+          url => readOAuthMetadata(url, { signal, resolveEndpoint: resolveSafeRemoteMcpEndpoint,
+            identifyNodeClient: authentication.clientRegistration === "static" }));
+      } catch (cause) {
+        throwIfAborted(signal);
+        if (!(cause instanceof RemoteMcpOAuthError)) throw cause;
+        throw error;
+      }
+      if (!resourceMetadataUrl) throw error;
+    }
     const nextCall = issueRemoteOAuthContinuation(origin, resolved, "stepUp", {
       grant: challenge.grant,
-      additionalScopes: [...new Set([...prior, ...missing])].filter(scope => !authentication.scopes.includes(scope)),
-      resourceMetadataUrl: challenge.resource_metadata,
+      additionalScopes: [...prior, ...missing].filter(scope => !authentication.scopes.includes(scope)),
+      ...(catalog && { catalogChallengeScopes: missing }),
+      resourceMetadataUrl,
     });
     throw new RemoteMcpHostError("REMOTE_MCP_OAUTH_STEP_UP_REQUIRED", "Remote MCP запросил дополнительные разрешения.", {
       oauthSetup: {
         state: "step_up", scopes: missing, nextCall,
-        instruction: "Откройте nextCall один раз для подтверждения дополнительных прав человеком. После входа заново оцените исходную операцию. Не повторяйте запись с неизвестным результатом.",
+        instruction: "Объясните, какие права нужны для операции. В интерактивном чате один раз выполните nextCall для подтверждения пользователем в браузере. В фоне и при диагностике вход не открывайте. После входа заново оцените операцию. Не повторяйте запись с неизвестным результатом.",
       },
     });
   }
@@ -2210,10 +2237,15 @@ export const remoteMcpHttpRequest = ({
             // fields), a write, or a live catalogue hint cannot authorize it.
             const rejectedRead = statusCode === 401 && config.authentication?.type === "oauth2_pkce"
               && payload?.method === "tools/call" && isPublishedRemoteRead(config, payload.params.name);
+            // У зеркального каталога дополнительный доступ может запросить
+            // только вызванная операция. Handshake и просмотр каталога сами
+            // по себе не требуют расширять права уже работающего подключения.
+            const scopeRefusal = statusCode === 403 && (config.authentication?.optionalScopes
+              || (usesCatalogOAuthScopes(config) && ["tools/call", "resources/read", "prompts/get"].includes(payload?.method)));
             if (challenge || rejectedRead) remoteMcpOAuthChallenges.set(httpError, {
               ...challenge,
               // Keep the bearer observation private even on a bare 401.
-              ...((rejectedRead || statusCode === 403 && config.authentication?.optionalScopes) && credential
+              ...((rejectedRead || scopeRefusal) && credential
                 ? { grant: oauthGrantObservation({ accessToken: credential }) } : {}),
             });
           }
@@ -7661,6 +7693,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
   resolveDeclaration = resolveRemoteMcpDeclaration,
   loadCredential = loadPersonalCredential,
   authorizeOAuth = connectRemoteMcpOAuth,
+  readOAuthMetadata = readRemoteMcpOAuthMetadata,
   createOAuthVault = createSkillOAuthVault,
   httpRequest = remoteMcpHttpRequest,
 } = {}) => {
@@ -7756,8 +7789,9 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
           resourceMetadataUrl,
           clientCredential,
           previousSession: continuation ? saved : undefined,
-          // Ordinary renewal keeps exactly the prior optional scopes. Only
-          // the validated Bearer challenge above can add another permission.
+          catalogChallengeScopes: continuation?.catalogChallengeScopes,
+          // Обычный повторный вход сохраняет прежние права. Только
+          // проверенный запрос Bearer может добавить новое разрешение.
           additionalScopes: continuation && (continuation.additionalScopes
             ?? saved.requestedScopes?.filter(scope => !authentication.scopes.includes(scope))),
           probeResourceMetadata: (probeSignal) => probeRemoteMcpOAuthResource(resolved.remoteMcp.config, probeSignal),
@@ -7790,6 +7824,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
       credentialStored: "local_device_only",
     });
   }
+  const oauthSetupOptions = { createOAuthVault, readOAuthMetadata, signal };
   if (name === "doctor_remote_agent_skill") {
     if (rawArguments.contextRequest !== undefined) {
       if (rawArguments.schemaToolName !== undefined) {
@@ -7797,11 +7832,11 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
       }
       const result = await withRemoteOAuthSetupContinuation(origin, resolved,
         () => readRemoteMcpContext(origin, resolved, rawArguments.contextRequest, { signal, loadCredential, httpRequest }),
-        createOAuthVault);
+        oauthSetupOptions);
       return buildTextResult({ result, trust: "untrusted_external_data" });
     }
     const doctor = await withRemoteOAuthSetupContinuation(origin, resolved,
-      () => doctorRemoteMcp(origin, resolved, { signal, loadCredential, httpRequest }), createOAuthVault);
+      () => doctorRemoteMcp(origin, resolved, { signal, loadCredential, httpRequest }), oauthSetupOptions);
     return buildTextResult(compactRemoteDoctorPayload(doctor, rawArguments));
   }
   if (name === "call_remote_agent_skill_tool") {
@@ -7825,7 +7860,7 @@ export const executeRemoteMcpTool = async (origin, name, rawArguments, {
         toolArguments,
         { signal, loadCredential, httpRequest,
         },
-      ), createOAuthVault);
+      ), oauthSetupOptions);
     const receipt = buildTextResult({
       toolName,
       result: compactLocalMcpResult(result),

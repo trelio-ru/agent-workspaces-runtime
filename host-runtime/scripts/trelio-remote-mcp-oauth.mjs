@@ -293,11 +293,18 @@ export const parseRemoteMcpBearerChallenge = (header) => {
       field = challenge[2] ?? "";
     }
     if (!bearer) continue;
-    const match = /^(resource_metadata|error|scope)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s"]+))$/iu.exec(field);
-    if (!match) continue;
-    const key = match[1].toLowerCase();
-    if (Object.hasOwn(values, key)) return null;
-    values[key] = match[2]?.replace(/\\(.)/gu, "$1") ?? match[3];
+    // Некоторые серверы разделяют два quoted-параметра пробелом вместо
+    // запятой. Разбираем только полную пару внутри того же Bearer. Не режем
+    // по пробелам в значении scope и не заимствуем поля другой схемы.
+    const pair = /^(resource_metadata|scope|error)\s*=\s*("(?:[^"\\]|\\.)*")[ \t]+((?:scope|resource_metadata|error)\s*=\s*"(?:[^"\\]|\\.)*")$/iu.exec(field);
+    const params = pair ? [pair[1] + "=" + pair[2], pair[3]] : [field];
+    for (const param of params) {
+      const match = /^(resource_metadata|error|scope)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s"]+))$/iu.exec(param);
+      if (!match) continue;
+      const key = match[1].toLowerCase();
+      if (Object.hasOwn(values, key)) return null;
+      values[key] = match[2]?.replace(/\\(.)/gu, "$1") ?? match[3];
+    }
   }
   return bearer ? values : null;
 };
@@ -327,7 +334,7 @@ const readIssuerMetadata = async (issuer, readMetadata, { prior, pinnedUrl } = {
   return firstMissing;
 };
 
-const readProtectedResourceIssuer = async (resource, readMetadata, { previousIssuer, metadataUrl } = {}) => {
+const readProtectedResource = async (resource, readMetadata, { previousIssuer, metadataUrl } = {}) => {
   const { origin, pathname } = new URL(resource);
   const root = `${origin}/.well-known/oauth-protected-resource`;
   // A Bearer challenge selects its explicit document. The same pinned public
@@ -351,14 +358,40 @@ const readProtectedResourceIssuer = async (resource, readMetadata, { previousIss
     if (previousIssuer && !metadata.authorization_servers.includes(previousIssuer)) {
       throw fail("REMOTE_MCP_OAUTH_ISSUER_MISMATCH", "OAuth issuer изменился. Подключите Remote MCP заново.");
     }
-    return previousIssuer ?? metadata.authorization_servers[0];
+    return { issuer: previousIssuer ?? metadata.authorization_servers[0], url,
+      scopes: Array.isArray(metadata.scopes_supported) ? metadata.scopes_supported : [] };
   }
   return null;
 };
 
+// У зеркального каталога без явного списка дополнительных прав начальные
+// scopes задают первый вход. Для фиксированной политики границы по-прежнему
+// задаёт публикация. Этот выбор не меняет её fingerprint и не сбрасывает вход.
+export const REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION = 6;
+export const usesCatalogOAuthScopes = config => config.schemaVersion === REMOTE_MCP_SERVER_CATALOG_SCHEMA_VERSION
+  && config.toolPolicy?.mode === "server_catalog" && config.authentication?.type === "oauth2_pkce"
+  && config.authentication.optionalScopes === undefined;
+
+export const isRemoteMcpOAuthScope = scope => typeof scope === "string" && /^[A-Za-z0-9._:/-]{1,120}$/u.test(scope);
+
+// Не читаем список всего сервера авторизации: он может обслуживать несколько
+// ресурсов. Только документ данного MCP с прежним issuer подтверждает запрос.
+// Сохраняем фактически найденный URL, чтобы вход проверил тот же документ
+// повторно, в том числе при обнаружении по стандартному пути без заголовка.
+export const resolveCatalogScopeMetadata = async (config, session, missing, metadataUrl, readMetadata) => {
+  const url = metadataUrl ?? session.resourceMetadataUrl;
+  if (url !== undefined && url !== session.resourceMetadataUrl) {
+    sameOriginUrl(url, baseOrigin(config.endpoint));
+  }
+  const resource = await readProtectedResource(config.endpoint, readMetadata, {
+    previousIssuer: session.issuer, metadataUrl: url,
+  });
+  return resource && missing.every(scope => resource.scopes.includes(scope)) ? resource.url : null;
+};
+
 export const discoverRemoteMcpOAuth = async (config, {
   resourceDiscovery = false, previousResourceIssuer = null, previousClientId = null,
-  resourceMetadataUrl = null, probeResourceMetadata = null, oidcMetadataUrl = null, ...options
+  resourceMetadataUrl = null, probeResourceMetadata = null, oidcMetadataUrl = null, requiredResourceScopes = [], ...options
 } = {}) => {
   const usesStaticClient = config.authentication?.clientRegistration === "static";
   const clientIssuer = config.authentication?.clientIssuer;
@@ -386,16 +419,20 @@ export const discoverRemoteMcpOAuth = async (config, {
   }
   if (previousResourceIssuer || resourceMetadataUrl
     || (resourceDiscovery && !clientIssuer && !oidcMetadataUrl && (!metadata || metadata.statusCode === 404))) {
-    let resourceIssuer = await readProtectedResourceIssuer(config.endpoint, readMetadata, {
+    let document = await readProtectedResource(config.endpoint, readMetadata, {
       previousIssuer: previousResourceIssuer, metadataUrl: resourceMetadataUrl,
     });
-    if (!resourceIssuer && !previousResourceIssuer && !resourceMetadataUrl && probeResourceMetadata) {
+    if (!document && !previousResourceIssuer && !resourceMetadataUrl && probeResourceMetadata) {
       resourceMetadataUrl = await probeResourceMetadata(options.signal);
       if (resourceMetadataUrl) {
-        resourceIssuer = await readProtectedResourceIssuer(config.endpoint, readMetadata, { metadataUrl: resourceMetadataUrl });
+        document = await readProtectedResource(config.endpoint, readMetadata, { metadataUrl: resourceMetadataUrl });
       }
     }
-    if (resourceIssuer !== null) {
+    if (document) {
+      const resourceIssuer = document.issuer;
+      if (requiredResourceScopes.some(scope => !document.scopes.includes(scope))) {
+        throw fail("REMOTE_MCP_OAUTH_SCOPE_MISMATCH", "MCP больше не объявляет запрошенные права. Проверьте доступ заново.");
+      }
       if (clientIssuer && resourceIssuer !== clientIssuer) {
         throw fail("REMOTE_MCP_OAUTH_ISSUER_MISMATCH", "Сервер авторизации не совпал с issuer конфиденциального клиента.");
       }
@@ -672,7 +709,7 @@ export const connectRemoteMcpOAuth = async (
     // origin-bound callback engine. External skill declarations cannot set them.
     clientName = "Fippo Remote MCP host", resource = null, maximumLifetimeSeconds = 86_400,
     resourceDiscovery = false, resourceMetadataUrl, probeResourceMetadata, clientCredential,
-    previousSession, additionalScopes = [],
+    previousSession, additionalScopes = [], catalogChallengeScopes,
     publicClientId = null, onManualAuthorization, onAuthorizationReceived } = {},
 ) => {
   const expiresAt = Date.now() + OAUTH_CALLBACK_TIMEOUT_MS;
@@ -687,11 +724,26 @@ export const connectRemoteMcpOAuth = async (
     || ![TRELIO_LEGACY_MCP_RESOURCE, FIPPO_MCP_RESOURCE].includes(resource))) {
     throw fail("REMOTE_MCP_OAUTH_PROFILE_INVALID", "Недопустимый public OAuth profile.");
   }
+  // Перечень пришёл только из одноразового продолжения host. При повторном
+  // входе ранее согласованные права берём из той же сессии. Новый scope требует
+  // и конкретного отказа, и актуального документа ресурса до открытия окна.
+  const requestedScopes = [...new Set([...config.authentication.scopes, ...additionalScopes])];
+  const dynamic = usesCatalogOAuthScopes(config) && !!previousSession;
+  const requiredResourceScopes = dynamic
+    ? additionalScopes.filter(scope => !previousSession.requestedScopes?.includes(scope)) : [];
+  const authorized = dynamic
+    ? requiredResourceScopes.every(scope => resourceMetadataUrl && isRemoteMcpOAuthScope(scope)
+      && catalogChallengeScopes?.includes(scope))
+    : additionalScopes.every(scope => config.authentication.optionalScopes?.includes(scope));
+  if (!authorized) {
+    throw fail("REMOTE_MCP_OAUTH_SCOPE_MISMATCH", "Нет подтверждённого запроса на дополнительные права.");
+  }
   const metadata = await withOAuthTimeoutStage("metadata", () =>
     discoverRemoteMcpOAuth(config, {
-      resolveEndpoint, httpJson, signal, resourceDiscovery, probeResourceMetadata,
+      resolveEndpoint, httpJson, signal, resourceDiscovery, probeResourceMetadata, requiredResourceScopes,
       resourceMetadataUrl: resourceMetadataUrl ?? previousSession?.resourceMetadataUrl,
-      previousResourceIssuer: previousSession?.resource === config.endpoint ? previousSession.issuer : null,
+      previousResourceIssuer: previousSession?.resource === config.endpoint || requiredResourceScopes.length
+        ? previousSession.issuer : null,
       previousClientId: previousSession?.clientId === REMOTE_MCP_CLIENT_METADATA_ID ? previousSession.clientId : null,
       oidcMetadataUrl: previousSession?.oidcMetadataUrl,
     }));
@@ -703,10 +755,6 @@ export const connectRemoteMcpOAuth = async (
   }
   const verifier = crypto.randomBytes(32).toString("base64url");
   const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
-  const requestedScopes = [...new Set([...config.authentication.scopes, ...additionalScopes])];
-  if (additionalScopes.some((scope) => !config.authentication.optionalScopes?.includes(scope))) {
-    throw fail("REMOTE_MCP_OAUTH_SCOPE_MISMATCH", "Эти дополнительные scopes не разрешены выпуском навыка.");
-  }
   const scopes = requestedScopes.join(" ");
   const fixedClientId = usesStaticClient
     ? config.authentication.clientId

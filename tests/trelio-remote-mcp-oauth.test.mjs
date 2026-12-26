@@ -711,6 +711,15 @@ test("OAuth reads the Bearer challenge without using parameters from another sch
   });
   assert.equal(parseRemoteMcpBearerChallenge('Basic realm="Bearer", scope="ignored"'), null);
   assert.equal(parseRemoteMcpBearerChallenge('Bearer scope="a", scope="b"'), null);
+  // Some gateways omit the comma between two quoted parameters. Supporting
+  // that spelling must not hide duplicate fields or import a Basic challenge.
+  const resource = `${issuer}/.well-known/oauth-protected-resource/mcp`;
+  const compact = `Bearer resource_metadata="${resource}" scope="sites:manage", error="insufficient_scope"`;
+  assert.deepEqual(parseRemoteMcpBearerChallenge(`${compact}, Basic scope="ignored"`), {
+    resource_metadata: resource, scope: "sites:manage", error: "insufficient_scope",
+  });
+  assert.equal(parseRemoteMcpBearerChallenge('Bearer scope="a" scope="b"'), null);
+  assert.equal(parseRemoteMcpBearerChallenge(`Basic resource_metadata="${resource}" scope="ignored"`), null);
 });
 
 test("explicit Bearer metadata can identify an issuer that publishes only tenant OIDC discovery", async () => {
@@ -1196,19 +1205,9 @@ for (const action of ["forget", "replace", "no_access"]) {
 }
 
 // Real HTTP distinguishes a transport rejection from provider-supplied JSON.
-// The v3 gateway accepts the catalogue for both grants and rejects the read.
-// The live v6 catalogue has no published read list and can only request
-// additional scopes through a validated 403 challenge.
-for (const scenario of [{
-  name: "HTTP 401 on a declared read allows one same-scope login even when the catalogue works",
-  schemaVersion: 3, toolPolicy: { mode: "exact_with_confirmed_writes", readTools: ["sample"], writeTools: [] },
-  status: 401, refusal: "REMOTE_MCP_AUTH_REJECTED", code: "REMOTE_MCP_AUTH_REJECTED", state: "rejected",
-}, {
-  name: "step-up follows the exact published scope challenge and does not resend the operation",
-  schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] },
-  status: 403, refusal: "REMOTE_MCP_INSUFFICIENT_SCOPE", code: "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED", state: "step_up",
-  optionalScopes: ["extra"], requestedScopes: ["read", "extra"],
-}]) test(scenario.name, async (t) => {
+// Discovery succeeds under either grant. Only tools/call can trigger the
+// provider's challenge, so every replay is visible to the scenario.
+const challengeFixture = async (t, scenario, onCall) => {
   const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-oauth-step-up-")));
   const previousHome = process.env.TRELIO_CONFIG_HOME;
   process.env.TRELIO_CONFIG_HOME = directory;
@@ -1222,39 +1221,32 @@ for (const scenario of [{
   const identity = { companyId: declaration.localIdentity.companyId, projectId: null,
     skillId: declaration.localIdentity.skillId, releaseId: "11111111-1111-4111-8111-111111111111" };
   const release = {
-    ...declaration, releaseId: identity.releaseId, skill: { id: identity.skillId },
+    ...declaration, localIdentity: { ...declaration.localIdentity, projectId: identity.projectId },
+    releaseId: identity.releaseId, skill: { id: identity.skillId },
     remoteMcp: {
       ...declaration.remoteMcp, config: {
         ...config, schemaVersion: scenario.schemaVersion, protocolVersion: "2025-03-26", headers: {},
         authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"],
-          optionalScopes: scenario.optionalScopes },
+          ...(scenario.optionalScopes && { optionalScopes: scenario.optionalScopes }) },
         toolPolicy: scenario.toolPolicy,
       },
     },
   };
   const vault = createVault({ credentialFile: path.join(directory, "personal.json") });
-  const old = session("prior");
+  const old = { ...session("prior"), expiresAt: Date.now() + 3600_000 };
   await vault.write(origin, release, old);
-  let required = "outside-release", replaceDuringCall = false, status = 403;
-  let calls = 0;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     if (body.method === "notifications/initialized") return res.writeHead(202).end();
-    if (body.method === "tools/call") {
-      calls++;
-      if (replaceDuringCall) await vault.write(origin, release, session("different-account"));
-      if (status === 401) return res.writeHead(401).end();
-      return res.writeHead(403, { "www-authenticate": `Bearer error="insufficient_scope", scope="${required}"` }).end();
-    }
+    if (body.method === "tools/call") return onCall(req, res, body);
     const result = body.method === "initialize" ? { protocolVersion: "2025-03-26" }
       : { tools: [{ name: "sample", annotations: { readOnlyHint: true, destructiveHint: false } }] };
     res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
-  let opened = 0;
   const deps = {
     resolveDeclaration: async () => release,
     createOAuthVault: () => vault,
@@ -1264,6 +1256,31 @@ for (const scenario of [{
         `http://127.0.0.1:${server.address().port}/mcp`, { allowInsecureTestEndpoint: true },
       ),
     }),
+  };
+  return { origin, identity, release, vault, old, session, deps };
+};
+
+for (const scenario of [{
+  name: "HTTP 401 on a declared read allows one same-scope login even when the catalogue works",
+  schemaVersion: 3, toolPolicy: { mode: "exact_with_confirmed_writes", readTools: ["sample"], writeTools: [] },
+  status: 401, refusal: "REMOTE_MCP_AUTH_REJECTED", code: "REMOTE_MCP_AUTH_REJECTED", state: "rejected",
+}, {
+  name: "step-up follows the exact published scope challenge and does not resend the operation",
+  schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+  status: 403, refusal: "REMOTE_MCP_INSUFFICIENT_SCOPE", code: "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED", state: "step_up",
+  optionalScopes: ["extra"], requestedScopes: ["read", "extra"],
+}]) test(scenario.name, async (t) => {
+  let required = "outside-release", replaceDuringCall = false, status = 403;
+  let calls = 0, opened = 0;
+  const { origin, identity, release, vault, old, session, deps: gateway } = await challengeFixture(t, scenario, async (_req, res) => {
+    calls++;
+    if (replaceDuringCall) await vault.write(origin, release, session("different-account"));
+    if (status === 401) return res.writeHead(401).end();
+    return res.writeHead(403, { "www-authenticate": `Bearer error="insufficient_scope", scope="${required}"` }).end();
+  });
+  const deps = {
+    ...gateway,
+    readOAuthMetadata: async () => assert.fail("an explicit scope policy must not consult provider capabilities"),
     authorizeOAuth: async (_config, options) => {
       opened++;
       assert.deepEqual(options.additionalScopes, scenario.optionalScopes);
@@ -1305,6 +1322,209 @@ for (const scenario of [{
   assert.deepEqual((await vault.read(origin, release)).requestedScopes, scenario.requestedScopes);
   await assert.rejects(executeRemoteMcpTool(origin, nextCall.tool, nextCall.arguments, deps),
     { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+});
+
+test("v6 server_catalog steps up only for a scope confirmed by the same MCP resource and issuer", async t => {
+  const metadataUrl = `${issuer}/.well-known/oauth-protected-resource/mcp`;
+  const challenge = `Bearer resource_metadata="${metadataUrl}" scope="sites:manage", error="insufficient_scope"`;
+  const calls = [];
+  const { origin, identity, release, vault, deps: gateway } = await challengeFixture(t, {
+    schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+  }, (req, res, body) => {
+    calls.push(req.headers.authorization);
+    if (req.headers.authorization !== "Bearer synthetic-new") {
+      return res.writeHead(403, { "www-authenticate": challenge }).end();
+    }
+    res.writeHead(200).end(JSON.stringify({ jsonrpc: "2.0", id: body.id,
+      result: { content: [{ type: "text", text: "accepted" }] } }));
+  });
+  const previous = await vault.read(origin, release);
+  const published = {
+    resource: config.endpoint, authorization_servers: [issuer],
+    scopes_supported: ["read", "sites:manage", "sites:delete"],
+  };
+  let metadata = published, approve = false;
+  const reads = [], consent = [], registrations = [];
+  let exchanges = 0;
+  const readOAuthMetadata = async url => {
+    reads.push(url);
+    assert.equal(url, metadataUrl);
+    return { statusCode: 200, body: metadata };
+  };
+  const oauth = createOAuthTransport(request => {
+    exchanges++;
+    assert.equal(new URLSearchParams(request.body).get("resource"), config.endpoint);
+    return { statusCode: 200, body: {
+      token_type: "Bearer", expires_in: 3600, access_token: "synthetic-new", scope: "read sites:manage",
+    } };
+  });
+  const deps = {
+    ...gateway, readOAuthMetadata,
+    // Keep discovery, registration, PKCE and the loopback callback real.
+    // Stub only the browser and provider I/O, including the second metadata
+    // read during consent. Never copy all advertised scopes into the grant.
+    authorizeOAuth: (declaration, options) => {
+      assert.equal(options.resourceMetadataUrl, metadataUrl);
+      assert.equal(declaration.authentication.optionalScopes, undefined);
+      return connectRemoteMcpOAuth(declaration, {
+        ...options,
+        httpJson: async (url, request) => {
+          if (url === metadataUrl) return readOAuthMetadata(url);
+          if (url === `${issuer}/register`) registrations.push(JSON.parse(request.body).scope);
+          return oauth(url, request);
+        },
+        openBrowserFn: async url => {
+          const params = new URL(url).searchParams;
+          consent.push({ resource: params.get("resource"), scope: params.get("scope") });
+          const callback = new URL(params.get("redirect_uri"));
+          assert.equal(callback.hostname, "127.0.0.1");
+          callback.searchParams.set("iss", issuer);
+          callback.searchParams.set("state", params.get("state"));
+          if (approve) callback.searchParams.set("code", "synthetic-approval");
+          else callback.searchParams.set("error", "access_denied");
+          await requestCallback(callback);
+        },
+      });
+    },
+  };
+  let requestedCalls = 0;
+  const call = () => {
+    requestedCalls++;
+    return executeRemoteMcpTool(origin, "call_remote_agent_skill_tool",
+      { ...identity, toolName: "sample", arguments: {} }, deps);
+  };
+  const prompt = async () => {
+    let next;
+    await assert.rejects(call(), error => {
+      assert.equal(error.code, "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED");
+      const setup = error.details.oauthSetup;
+      assert.equal(setup.state, "step_up");
+      assert.deepEqual(setup.scopes, ["sites:manage"]);
+      next = setup.nextCall;
+      assert.equal(next.tool, "connect_remote_agent_skill");
+      return true;
+    });
+    return () => executeRemoteMcpTool(origin, next.tool, next.arguments, deps);
+  };
+
+  // Neither an unrelated resource, an issuer switch nor a header alone can
+  // request a browser login. A failed challenge leaves the old grant usable.
+  for (const mismatch of [
+    { resource: `${issuer}/different` },
+    { authorization_servers: ["https://login.example.net"] },
+    { scopes_supported: ["read", "sites:delete"] },
+  ]) {
+    metadata = { ...published, ...mismatch };
+    await assert.rejects(call(), error => error.code === "REMOTE_MCP_INSUFFICIENT_SCOPE" && !error.details?.oauthSetup);
+  }
+  assert.deepEqual(reads, [metadataUrl, metadataUrl, metadataUrl]);
+  metadata = published;
+  // The metadata can also change between the challenge and the human action.
+  // Re-read it before registration, with the previous grant's issuer pinned.
+  const stale = await prompt();
+  metadata = { ...published, authorization_servers: ["https://login.example.net"] };
+  await assert.rejects(stale(), { code: "REMOTE_MCP_OAUTH_ISSUER_MISMATCH" });
+  assert.deepEqual(registrations, []);
+  assert.deepEqual(await vault.read(origin, release), previous);
+
+  metadata = published;
+  const decline = await prompt();
+  assert.deepEqual(consent, []);
+  await assert.rejects(decline(), { code: "REMOTE_MCP_OAUTH_REJECTED" });
+  assert.equal(exchanges, 0);
+  assert.deepEqual(await vault.read(origin, release), previous);
+  await assert.rejects(decline(), { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+
+  const accept = await prompt();
+  approve = true;
+  const result = await receipt(accept());
+  assert.equal(result.oauthSetup.state, "authorized");
+  assert.equal(result.operationAccess, "not_checked");
+  assert.equal(exchanges, 1);
+  assert.deepEqual(registrations, ["read sites:manage", "read sites:manage"]);
+  const exact = { resource: config.endpoint, scope: "read sites:manage" };
+  assert.deepEqual(consent, [exact, exact]);
+  assert.deepEqual((await vault.read(origin, release)).requestedScopes, ["read", "sites:manage"]);
+  assert.deepEqual(calls, Array(requestedCalls).fill(`Bearer ${previous.accessToken}`), "neither OAuth outcome replays tools/call");
+  assert.equal((await receipt(call())).result.content[0].text, "accepted");
+  assert.equal(calls.length, requestedCalls);
+  assert.equal(calls.at(-1), "Bearer synthetic-new");
+});
+
+test("catalogue OAuth refuses invented permissions and withdrawn scope before registration", async () => {
+  const declaration = { ...config, schemaVersion: 6, toolPolicy: { mode: "server_catalog" },
+    authentication: { type: "oauth2_pkce", clientRegistration: "dynamic", scopes: ["read"] } };
+  const resourceMetadataUrl = issuer + "/.well-known/oauth-protected-resource/mcp";
+  const requests = [];
+  const connect = options => connectRemoteMcpOAuth(declaration, {
+    resourceDiscovery: true, resourceMetadataUrl, additionalScopes: ["manage"],
+    previousSession: { issuer, requestedScopes: ["read", "write"] },
+    openBrowserFn: () => assert.fail("No browser without current evidence"),
+    httpJson: async url => {
+      requests.push(url);
+      assert.equal(url, resourceMetadataUrl);
+      return { statusCode: 200, body: {
+        resource: config.endpoint, authorization_servers: [issuer], scopes_supported: ["read", "write"],
+      } };
+    },
+    ...options,
+  });
+  const mismatch = { code: "REMOTE_MCP_OAUTH_SCOPE_MISMATCH" };
+  await assert.rejects(connect({}), mismatch);
+  await assert.rejects(connect({ catalogChallengeScopes: ["other"] }), mismatch);
+  await assert.rejects(connect({ previousSession: undefined, catalogChallengeScopes: ["manage"] }), mismatch);
+  assert.deepEqual(requests, []);
+  // A valid challenge cannot keep a permission alive after its withdrawal.
+  await assert.rejects(connect({ catalogChallengeScopes: ["manage"] }), mismatch);
+  assert.deepEqual(requests, [resourceMetadataUrl]);
+});
+
+test("catalogue OAuth discovers the resource, retains earlier grants and ignores repeated scope demands", async t => {
+  let header;
+  const { origin, identity, release, vault, old, deps } = await challengeFixture(t, {
+    schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+  }, (_req, res) => res.writeHead(403, header ? { "www-authenticate": header } : {}).end());
+  await vault.write(origin, release, { ...old, requestedScopes: ["read", "write"] });
+  const urls = [];
+  const metadataUrl = issuer + "/.well-known/oauth-protected-resource/mcp";
+  deps.readOAuthMetadata = async url => {
+    urls.push(url);
+    return { statusCode: 200, body: { resource: config.endpoint, authorization_servers: [issuer],
+      scopes_supported: ["manage", "unrelated"] } };
+  };
+  // Supplying scope names in the tool's arguments must never drive OAuth.
+  const call = () => executeRemoteMcpTool(origin, "call_remote_agent_skill_tool", {
+    ...identity, toolName: "sample", arguments: { scopes: ["unrelated"] },
+  }, deps);
+  const denied = error => error.code === "REMOTE_MCP_INSUFFICIENT_SCOPE" && !error.details;
+  for (header of [
+    undefined, 'Bearer scope="manage"', 'Bearer error="insufficient_scope"',
+    'Bearer error="insufficient_scope", scope="write read"',
+    'Bearer error="insufficient_scope", scope="manage", resource_metadata="https://another.example/meta"',
+  ]) await assert.rejects(call(), denied);
+  assert.deepEqual(urls, []);
+  header = 'Bearer error="insufficient_scope", scope="manage read manage"';
+  let next;
+  await assert.rejects(call(), error => {
+    assert.equal(error.code, "REMOTE_MCP_OAUTH_STEP_UP_REQUIRED");
+    assert.deepEqual(error.details.oauthSetup.scopes, ["manage"]);
+    next = error.details.oauthSetup.nextCall;
+    return true;
+  });
+  assert.deepEqual(urls, [metadataUrl]);
+  deps.authorizeOAuth = async (_declaration, options) => {
+    assert.deepEqual(options.additionalScopes, ["write", "manage"]);
+    assert.equal(options.resourceMetadataUrl, metadataUrl);
+    return { ...old, accessToken: "synthetic-upgrade", requestedScopes: ["read", "write", "manage"] };
+  };
+  await executeRemoteMcpTool(origin, next.tool, next.arguments, deps);
+  await assert.rejects(call(), denied);
+  // Once the provider denies an already-granted scope, a new login would loop.
+  assert.deepEqual(urls, [metadataUrl]);
+  await executeRemoteMcpTool(origin, "connect_remote_agent_skill", { ...identity, oauthSetupDecision: "no_access" }, deps);
+  header = 'Bearer error="insufficient_scope", scope="unrelated"';
+  await assert.rejects(call(), denied);
+  assert.deepEqual(urls, [metadataUrl]);
 });
 
 test("interactive OAuth first use exposes one exact continuation and honors a persisted user refusal", async (t) => {
