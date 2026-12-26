@@ -268,6 +268,55 @@ test("a tree above 100 MiB uploads once and one-file changes reuse the accepted 
     baseHead: previousHead, storageLimits: { ...storage.limits, maxFileBytes: 1024 } }), /лимит компании/u);
 });
 
+test("a full Git checkpoint reuses unchanged files only within the same encryption scope and epoch", async (t) => {
+  const { directory, metadata, companyEncryption, git, storage } = await fixture(t);
+  const server = transport({ companyId: companyEncryption.runtime.company.id, workspaceId: metadata.workspaceId });
+  const save = async (workspaceHead, capabilities, encryption) => {
+    const result = await uploadIncrementalEncryptedWorkspaceProjection({
+      metadata: { ...metadata, baseHead: capabilities.baseHead, runId: randomUUID(), leaseId: randomUUID() },
+      metadataPath: path.join(directory, "private", "run.json"), origin: "https://trelio.test", token: "fixture",
+      companyEncryption: encryption, workspaceHead, storage: capabilities, retry, onProgress: async () => {},
+      transportRequest: (_origin, _token, pathname, options) => server.api(pathname, options),
+    });
+    return server.projections.get(result.projectionId);
+  };
+  const note = path.join(metadata.workspaceDirectory, "note.txt");
+  await fs.writeFile(note, "first");
+  await fs.writeFile(path.join(metadata.workspaceDirectory, "archive.txt"), "unchanged");
+  await git(["add", "--all"]);
+  await git(["commit", "-m", "База"]);
+  const baseHead = (await git(["rev-parse", "HEAD"])).stdout.trim();
+  const base = await save(baseHead, storage, companyEncryption);
+  const capabilities = { ...storage, baseHead,
+    baseRevision: { ...storage.baseRevision, id: randomUUID(), head: baseHead, chainLength: ENCRYPTED_WORKSPACE_MAX_CHAIN_LENGTH },
+    projection: { id: base.projectionId, formatVersion: 2, workspaceHead: baseHead,
+      manifestFileId: base.manifestFileId, fileCount: 2, files: base.files } };
+  await fs.writeFile(note, "second");
+  await git(["commit", "-am", "Изменить заметку"]);
+  const head = (await git(["rev-parse", "HEAD"])).stdout.trim();
+
+  // The same Git tree needs a full bundle in all three runs. Only key changes
+  // require fresh content for the archive, and then the old manifest must not
+  // even be requested. Use separate runs to avoid hitting the signed retry cache.
+  const scope = companyEncryption.runtime.scope;
+  for (const [label, current, reuse] of [
+    ["checkpoint", scope, true],
+    ["new epoch", { ...scope, epoch: scope.epoch + 1 }, false],
+    ["new scope", { ...scope, id: randomUUID() }, false],
+  ]) {
+    const start = server.requests.length;
+    const saved = await save(head, capabilities, {
+      ...companyEncryption, runtime: { ...companyEncryption.runtime, scope: current },
+    });
+    const requests = server.requests.slice(start);
+    assert.equal(requests.filter(r => r.pathname.endsWith("/encrypted-content")).length, reuse ? 1 : 0, label);
+    assert.equal(requests.filter(r => r.method === "PUT").length, reuse ? 2 : 3, label);
+    const previous = new Set(base.files.map(file => file.id));
+    const retained = saved.files.filter(file => previous.has(file.id));
+    assert.deepEqual(retained, reuse ? [base.files[1]] : [], label); // manifest, archive.txt, note.txt
+  }
+});
+
 test("a 917-file candidate verifies its exact tree in batches and reuses all unchanged ciphertext", async (t) => {
   const { directory, metadata, companyEncryption, git, storage } = await fixture(t);
   const server = transport({ companyId: companyEncryption.runtime.company.id, workspaceId: metadata.workspaceId });

@@ -38,6 +38,9 @@ publication tooling также остаются вне этого публичн
 ## Общие правила
 
 
+- A full Git checkpoint at the chain limit keeps unchanged browser files
+  reusable within the same scope and epoch. Test both checkpoint and key
+  rotation with the [incremental storage contract](docs/agent-workspace-runtime.md#инкрементальное-encrypted-хранилище).
 - The empty `.encrypted-uploads` parent is part of the shared Workspace
   layout after publication. A link or any remaining entry still counts as
   local work during root reuse, migration and retention.

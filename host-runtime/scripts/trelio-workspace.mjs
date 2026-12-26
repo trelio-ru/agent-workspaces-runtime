@@ -18654,10 +18654,12 @@ const resolveEncryptedWorkspaceStorage = async ({ metadata, origin, token, compa
   return capabilities;
 };
 
+const hasSameWorkspaceEncryptionScope = ({ baseRevision }, { runtime }) =>
+  baseRevision.scopeId === runtime.scope.id && baseRevision.scopeEpoch === runtime.scope.epoch;
+
 const encryptedWorkspaceBundlePlan = (storage, companyEncryption) => {
   const canUseDelta = storage.baseRevision.chainLength < ENCRYPTED_WORKSPACE_MAX_CHAIN_LENGTH
-    && storage.baseRevision.scopeId === companyEncryption.runtime.scope.id
-    && storage.baseRevision.scopeEpoch === companyEncryption.runtime.scope.epoch;
+    && hasSameWorkspaceEncryptionScope(storage, companyEncryption);
   return { bundleFormat: canUseDelta ? "delta" : "full", parentRevisionId: canUseDelta ? storage.baseRevision.id : null };
 };
 
@@ -18695,7 +18697,11 @@ export const uploadIncrementalEncryptedWorkspaceProjection = async ({
   const record = await cacheEncryptedWorkspaceRecord({ cacheDirectory,
     key: { ...binding, kind: "projection", workspaceHead }, readPrivateJsonFile, writePrivateJsonFile,
     create: async () => {
-      const baseFiles = encryptedWorkspaceBundlePlan(storage, companyEncryption).bundleFormat === "delta"
+      // The chain limit bounds Git replay only. Even at a full checkpoint,
+      // browser files are independent objects referenced by the accepted
+      // manifest. Keep comparing their paths, types, sizes and digests below.
+      // A different scope or epoch still requires newly encrypted bytes.
+      const baseFiles = hasSameWorkspaceEncryptionScope(storage, companyEncryption)
         ? await readEncryptedWorkspaceBaseManifest({ capabilities: storage, metadata, companyEncryption,
           api, retry, readBoundedResponseBuffer, ensurePrivateDirectory }) : new Map();
       const { workspaceDirectory } = metadata;
