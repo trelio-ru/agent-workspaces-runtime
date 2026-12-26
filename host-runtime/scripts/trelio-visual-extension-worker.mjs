@@ -592,16 +592,35 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   // of this. Never reissue an address observed only on a failed request.
   const mainDocuments = { urls: config.matches, types: ['main_frame'] };
   if (config.attachmentDownloads) {
+    // A viewer can open the target through a temporary child and detach it
+    // immediately. Only remember descendants of the selected DOCUMENT, not
+    // other children of the host tab. No page content or URL is needed.
+    chrome.webNavigation.onCommitted.addListener(event => {
+      const pending = pendingFileLink;
+      if (!pending?.popup || !pending.inputAt || pending.claimed || event.tabId !== pending.tabId) return;
+      const children = pending.popup.children;
+      children.delete(event.frameId);
+      if (event.parentDocumentId && (event.parentDocumentId === pending.inputDocument
+        || children.get(event.parentFrameId) === event.parentDocumentId)) {
+        children.set(event.frameId, event.documentId);
+      }
+    });
     chrome.webNavigation.onCreatedNavigationTarget.addListener(event => {
       const pending = pendingFileLink;
       if (!pending?.popup || !pending.inputAt || pending.claimed || event.sourceTabId !== pending.tabId
         || pending.popup.existing.includes(event.tabId)) return;
       pending.popup.observed = true;
-      if (event.sourceFrameId !== pending.target.frameId || Date.now() >= pending.until) return;
+      if (Date.now() >= pending.until) return;
+      // Native openers can be ancestors of the button, for example when
+      // a viewer delegates to its host and the host completes the action
+      // asynchronously. A matching hostname or opener tab is insufficient.
+      const delegated = event.sourceFrameId !== pending.target.frameId;
+      if (delegated && !pending.popup.parents.has(event.sourceFrameId)
+        && !pending.popup.children.has(event.sourceFrameId)) return;
       // Verify the source immediately. Starting and closing an independent
       // renderer can be slow, but neither should extend the press authority.
       // The navigation target can include a fragment, the request cannot.
-      pending.popup.targets.set(event.tabId, { url: event.url.split('#', 1)[0],
+      pending.popup.targets.set(event.tabId, { url: event.url.split('#', 1)[0], delegated,
         pressed: confirmFilePress(pending).then(() => true, () => false) });
       routeNativePopup(pending, event.tabId);
     });
@@ -619,6 +638,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const { popup } = pending;
     const url = popup.redirects.get(tabId), target = popup.targets.get(tabId);
     if (!url || target?.url !== url || !tabBudget.contains(tabId)
+      || target.delegated && !popup.gestures.has(url)
       || pending.claimed || !pending.inputAt || Date.now() >= pending.until) return;
     pending.claimed = true;
     // Only this stopped tab belongs to the click. Its teardown belongs to
@@ -980,7 +1000,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       if (!link?.child) return { target, x, y, link, path, parents, viewerOrigin };
       const { index } = link.child;
       if (index < 0) throw Error('stale_frame');
-      parents.push(target);
+      parents.push({ target, origin: viewerOrigin });
       path.push(index);
       const results = await chrome.scripting.executeScript({
         target: { tabId, allFrames: true }, world: 'ISOLATED', injectImmediately: true,
@@ -1061,6 +1081,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       frameSessions.set(sessionId, source.tabId);
       void (async () => {
         await command(source.tabId, 'Fetch.enable', documentResponses, sessionId);
+        // An out-of-process parent reports windowOpen only to its own
+        // Page session. The handler below ignores all unsolicited opens.
+        if (config.attachmentDownloads) await command(source.tabId, 'Page.enable', {}, sessionId);
         // Auto-attach is one level deep. Arm the same guard on nested targets
         // before any frame is allowed to resume.
         await command(source.tabId, 'Target.setAutoAttach', embeddedFrames, sessionId);
@@ -1074,6 +1097,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         invalidateDocumentFrame(source.tabId);
         guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
       });
+      return;
+    }
+    if (method === 'Page.windowOpen') {
+      // This flag comes from Chromium, never from postMessage. Match only
+      // the exact destination opened with user activation in this tab.
+      // Neither this event nor a prior message from the viewer can authorize
+      // any GET. Native tab creation and a pre-network stop are mandatory.
+      const pending = pendingFileLink;
+      if (pending?.popup && pending.inputAt && !pending.claimed && source.tabId === pending.tabId
+        && params.userGesture && Date.now() < pending.until) {
+        const url = params.url.split('#', 1)[0];
+        pending.popup.gestures.add(url);
+        for (const [tabId, target] of pending.popup.targets) {
+          if (target.delegated && target.url === url) routeNativePopup(pending, tabId);
+        }
+      }
       return;
     }
     if (source.sessionId && method !== 'Fetch.requestPaused') return;
@@ -3595,10 +3634,13 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // Keep the signed skill facade compatible. The standalone
             // diagnostic is a closed stage only, never a URL or a tab ID.
             if (config.standaloneBrowser && !pdfFormPath) {
+              const popup = current.popup;
               const stage = current.generation !== navigationGeneration(current.tabId) ? 'source_navigated'
-                : current.popup?.targets.size ? 'popup_unconfirmed'
-                : current.popup?.observed ? 'popup_unmatched'
-                : current.pressed ? 'button_no_destination' : 'button_no_press';
+                : !current.pressed ? 'button_no_press'
+                : popup && [...popup.targets.values()].some(target => !/^https?:\/\//u.test(target.url)) ? 'popup_no_address'
+                : popup && [...popup.targets.values()].some(target => target.delegated && !popup.gestures.has(target.url)) ? 'popup_no_gesture'
+                : popup?.targets.size ? 'popup_unconfirmed'
+                : popup?.observed ? 'popup_unmatched' : 'button_no_destination';
               failure.attachmentDiagnostic = { stage };
             }
             reject(failure);
@@ -3647,7 +3689,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // Bind each ancestor only to messages from the actual selected
             // window, never to arbitrary messages from intermediate frames.
             pendingFileLink.delegates = new Map();
-            for (const [depth, parent] of location.parents.entries()) {
+            for (const [depth, { target: parent }] of location.parents.entries()) {
               const parentNonce = crypto.randomUUID();
               const [host] = await chrome.scripting.executeScript({
                 target: parent.documentId ? { tabId: f.tabId, documentIds: [parent.documentId] }
@@ -3667,7 +3709,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // checking the viewer's document and pressing its button.
             // The separate stop token never enters the page-world handler.
             const existing = (await chrome.tabs.query({})).map(tab => tab.id);
-            pendingFileLink.popup = { existing, initiator: new URL(location.viewerOrigin ?? origin).hostname,
+            // The stop rule must cover each host on the exact path to
+            // the button. It never adds a host to navigation permission.
+            const initiators = new Set([new URL(location.viewerOrigin ?? origin).hostname]);
+            const parents = new Set();
+            for (const parent of location.parents) {
+              parents.add(parent.target.frameId);
+              initiators.add(new URL(parent.origin ?? origin).hostname);
+            }
+            pendingFileLink.popup = { existing, initiators: [...initiators], parents, children: new Map(), gestures: new Set(),
               stop: chrome.runtime.getURL('attachment-stop.html?' + crypto.randomUUID()),
               targets: new Map(), redirects: new Map() };
             guardUpdate = guardUpdate.then(() => installRules()).catch(() => recordGuardFailure('session_rules'));
@@ -4076,12 +4126,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       ];
       let ruleId = 6;
       if (pendingFileLink?.popup) {
-        const { existing, initiator, stop } = pendingFileLink.popup;
+        const { existing, initiators, stop } = pendingFileLink.popup;
         // This rule grants no network access. It diverts a new top-level
         // GET to a scriptless local document before any response can exist.
         rules.push({ id: ruleId++, priority: 5, action: { type: 'redirect', redirect: { url: stop } },
           condition: { regexFilter: '^https?://', resourceTypes: ['main_frame'], requestMethods: ['get'],
-            initiatorDomains: [initiator], excludedTabIds: existing } });
+            initiatorDomains: initiators, excludedTabIds: existing } });
       }
       // The provider's signed web-navigation opt-in must reach native DNR too,
       // including redirects and target=_blank links routed into this same tab.

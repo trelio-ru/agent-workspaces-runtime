@@ -231,6 +231,7 @@ const attachmentRefusalsByStage = {
 // redirect code would misattribute that outcome to a particular destination.
 const attachmentClickStages = new Set([
   'button_no_destination', 'button_no_press', 'popup_unmatched', 'popup_unconfirmed', 'source_navigated',
+  'popup_no_address', 'popup_no_gesture',
 ]);
 export function validateVisualAttachmentDiagnostic(value, reason = 'navigation_blocked') {
   if (reason === 'attachment_link_required') {

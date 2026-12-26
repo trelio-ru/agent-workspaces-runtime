@@ -73,7 +73,7 @@ async function dialogWorker({ image = false, policyFailure, manual = false, prof
         return [{ result: true }];
       } } } : {}),
       ...(pngCodec || svgWire ? { downloads: { onDeterminingFilename: events, onCreated: events },
-        webNavigation: { onCreatedNavigationTarget: events } } : {}),
+        webNavigation: { onCreatedNavigationTarget: events, onCommitted: events } } : {}),
       ...(svgWire ? { offscreen: { createDocument: svgWire.open, closeDocument: svgWire.close } } : {}),
       runtime: { id: 'fixture', onMessage: { addListener(fn) { runtimeMessage = fn; } },
         ...(svgWire ? { getURL: name => 'chrome-extension://fixture/' + name,
@@ -2179,7 +2179,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
 test('one file-menu click routes a native GET or the exact signed PDF form submission', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
   let onMessage, fileNonce, delegateNonce, verifiedPress = 0;
-  let onTarget, onRedirect, onMainRequest, onTab, popupCase, parentContinued = 0;
+  let onTarget, onCommit, onRedirect, onMainRequest, onTab, popupCase, parentContinued = 0;
   const removedPopups = [];
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
@@ -2205,7 +2205,8 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
       runtime: { id: 'fixture', getURL: name => 'chrome-extension://fixture/' + name,
         onMessage: { addListener(fn) { onMessage = fn; } } },
-      webNavigation: { onCreatedNavigationTarget: { addListener(fn) { onTarget = fn; } } },
+      webNavigation: { onCreatedNavigationTarget: { addListener(fn) { onTarget = fn; } },
+        onCommitted: { addListener(fn) { onCommit = fn; } } },
       downloads: { onCreated: events, onDeterminingFilename: events },
       scripting: { async executeScript({ target, world, func, args }) {
         assert.equal(target.tabId, 1);
@@ -2263,8 +2264,17 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
               const url = 'https://example.test/original', redirectUrl = stop.action.redirect.url;
               const target = { sourceTabId: 1, sourceFrameId: 3, tabId: 3, url: url + '#display' };
               const redirect = { tabId: 3, url, method: 'GET', redirectUrl };
+              const gesture = (address, userGesture, tabId = 1) =>
+                nativeEvent({ tabId }, 'Page.windowOpen', { url: address, userGesture });
+              if (popupCase === 'child') {
+                onCommit({ tabId: 1, frameId: 6, parentDocumentId: 'viewer', documentId: 'new-child' });
+                target.sourceFrameId = 6;
+                gesture(url, true);
+              }
+              if (popupCase === 'parent') target.sourceFrameId = 0;
               // Neither another frame, an existing tab, a previous stop nor
               // a POST may supply a file, even with the exact requested URL.
+              onCommit({ tabId: 1, frameId: 2, parentDocumentId: 'sibling', documentId: 'unrelated' });
               onTab({ id: 2 });
               onTarget({ ...target, sourceFrameId: 2, tabId: 2 });
               onRedirect({ ...redirect, tabId: 2 });
@@ -2282,6 +2292,16 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
               if (popupCase === 'tab-last') {
                 assert.deepEqual(removedPopups, []);
                 onTab({ id: 3 });
+              }
+              if (popupCase === 'parent') {
+                // A different URL, a script without activation, or a
+                // gesture in another tab cannot supply the missing proof.
+                gesture(url + '-different', true);
+                gesture(url, false);
+                gesture(url, true, 12);
+                await new Promise(resolve => setImmediate(resolve));
+                assert.deepEqual(removedPopups, []);
+                gesture(target.url, true);
               }
               onRedirect(redirect);
               return;
@@ -2690,7 +2710,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   const selected = await dispatch('download-attachment', { frameId: viewer.frameId, x: 10, y: 20 });
   assert.equal(selected.file?.dataBase64, 'AQID', selected.reason);
   assert.equal(verifiedPress, 1);
-  for (popupCase of ['root', 'tab-last', 'target-first', 'redirect-first', 'unconfirmed']) {
+  for (popupCase of ['root', 'tab-last', 'target-first', 'redirect-first', 'unconfirmed', 'parent', 'child']) {
     currentUrl = 'https://example.test/';
     const before = routed.length;
     const fresh = await dispatch('read-text');

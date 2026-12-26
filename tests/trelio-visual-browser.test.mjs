@@ -210,7 +210,8 @@ test('a file click without a confirmed destination exposes only its closed stage
     return metadata.attachmentDiagnostic;
   };
   assert.equal(project(refusal), undefined);
-  for (const stage of ['button_no_destination', 'button_no_press', 'popup_unmatched', 'popup_unconfirmed', 'source_navigated']) {
+  for (const stage of ['button_no_destination', 'button_no_press', 'popup_unmatched', 'popup_unconfirmed', 'source_navigated',
+    'popup_no_address', 'popup_no_gesture']) {
     const attachmentDiagnostic = { stage };
     assert.deepEqual(project({ ...refusal, attachmentDiagnostic }), attachmentDiagnostic);
     assert.throws(() => visualStatus('error', 'navigation_blocked', { attachmentDiagnostic }), { code: 'VISUAL_RESULT_INVALID' });

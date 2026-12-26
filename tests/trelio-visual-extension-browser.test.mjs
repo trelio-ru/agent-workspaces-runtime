@@ -2765,7 +2765,7 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
 
 // Each additional button adds one real dispatch interval (2–15 s).
 // Reserve its upper bound without shortening production pacing in the fixture.
-const embeddedPopupPacingMs = 9 * 15_000;
+const embeddedPopupPacingMs = 10 * 15_000;
 test('download inside an embedded viewer keeps the chat and retrieves only the selected original',
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 + embeddedPopupPacingMs }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-embedded-download-')));
@@ -2792,6 +2792,13 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
               if (event.source === document.getElementById('selected').contentWindow
                 && event.origin === 'http://localhost:${port}' && event.data === 'export')
                 window.open('/files/parent/delegated', '_blank');
+              // This message finishes before the host opens the target.
+              // Only the native gesture, tab and pre-network redirect can
+              // identify it. A JS wrapper retaining this event would also
+              // intercept unrelated host timers.
+              if (event.source === document.getElementById('selected').contentWindow
+                && event.origin === 'http://localhost:${port}' && event.data === 'prepare')
+                setTimeout(() => window.open('/files/parent/prepared#view', '_blank'), 100);
             });
           </script>`);
         return;
@@ -2833,7 +2840,9 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
           <button class="popup" style="top:236px" id="mouse">Mouse</button>
           <button style="left:5px;top:236px;width:60px" id="root">Root</button>
           <button style="left:75px;top:236px;width:60px" id="tab">Tab</button>
+          <button style="top:106px" id="prepare">Prepare</button>
           <script>
+            document.getElementById('prepare').onclick = () => parent.postMessage('prepare', 'http://127.0.0.1:${port}');
             // Neither native navigation goes through window.open or a
             // replaceable anchor method. The root loses the chat if the
             // request escapes. The new tab has no source Fetch session.
@@ -2912,7 +2921,8 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
         [630, 120, 'localhost', '/files/selected/detached'], [630, 195, 'localhost', '/files/selected/connected'],
         [630, 270, 'localhost', '/files/selected/cached'], [630, 345, '127.0.0.1', '/files/parent/delegated'],
         [630, 390, 'localhost', '/files/selected/mouse'], [420, 390, 'localhost', '/files/selected/root'],
-        [520, 390, 'localhost', '/files/selected/tab'], [460, 480, '127.0.0.1', '/files/intermediate']]) {
+        [520, 390, 'localhost', '/files/selected/tab'], [460, 480, '127.0.0.1', '/files/intermediate'],
+        [460, 225, '127.0.0.1', '/files/parent/prepared']]) {
         const file = await action('download-attachment', x, y);
         if (file.kind !== 'trelio.browser-file/v1') {
           const after = await browser.call('read-text');
