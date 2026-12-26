@@ -1105,7 +1105,7 @@ export class ExtensionVisualBrowser {
     await fs.writeFile(path.join(extension, 'external-navigation.js'),
       `(${installExternalApplicationBridge.toString()})(${externalApplicationUrl.toString()}, ${guardExternalNavigation.toString()});`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'external-popups.js'),
-      `(${guardExternalPopups.toString()})(${externalApplicationUrl.toString()});`, { mode: 0o600 });
+      `(${guardExternalPopups.toString()})(${externalApplicationUrl.toString()}, ${this.attachmentDownloads === true});`, { mode: 0o600 });
     if (this.attachmentDownloads) await fs.writeFile(path.join(extension, 'attachment-receiver.js'),
       `(${visualAttachmentReceiver.toString()})();`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });

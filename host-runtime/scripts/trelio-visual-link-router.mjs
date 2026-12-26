@@ -79,7 +79,7 @@ export function installExternalApplicationBridge(parse, guard) {
  * return value and the normal popup policy for all non-app destinations.
  * The isolated listener independently parses every candidate, including
  * forged page events. There is deliberately no "allow" event in this world. */
-export function guardExternalPopups(parse) {
+export function guardExternalPopups(parse, attachmentDownloads = false) {
   const propose = raw => {
     const url = parse(String(raw));
     if (!url) return false;
@@ -87,10 +87,25 @@ export function guardExternalPopups(parse) {
     return true;
   };
   const open = window.open;
-  window.open = function (...args) {
+  function ordinaryOpen(...args) {
     if (propose(args[0])) return null;
     return Reflect.apply(open, this, args);
+  }
+  window.open = function guardedOpen(...args) {
+    // A viewer may bind this document-start function long before its first
+    // file click. Consult only the *current* one-click handler. Never retain
+    // a destination or let a cached function keep its download capability.
+    // This is a page-world hint, subject to the same worker checks as open().
+    const current = attachmentDownloads && window.open;
+    if (typeof current === 'function' && current !== guardedOpen) {
+      const capture = Object.getOwnPropertyDescriptor(current, Symbol.for('fippo.attachment.open'))?.value;
+      if (typeof capture === 'function' && capture(args[0])) return null;
+    }
+    return Reflect.apply(ordinaryOpen, this, args);
   };
+  // An expired temporary wrapper must not re-enter the *next* file route
+  // through guardedOpen. Keep the external-application check on that path.
+  if (attachmentDownloads) Object.defineProperty(window.open, Symbol.for('fippo.attachment.fallback'), { value: ordinaryOpen });
   // Direct submit() bypasses the DOM submit event. Do not copy any fields
   // into a mail client even if the form has a separate target window.
   const submit = HTMLFormElement.prototype.submit;
@@ -187,8 +202,14 @@ export function visualLinkRouter() {
  * extension messages. Its index identifies the selected child for the worker;
  * the worker then pins Chrome's documentId, never an index or a URL alone. */
 export function visualAttachmentReceiver() {
-  let cancelAttachment;
+  let cancelAttachment, pressed;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.kind === 'verify_attachment_press') {
+      // Only the isolated receiver of the original, still live viewer can
+      // confirm input. A message on the embedding page is not such proof.
+      reply({ pressed: !!pressed && pressed === message.nonce });
+      return;
+    }
     if (message?.kind === 'resolve_attachment_link') {
       const hit = document.elementFromPoint(message.x, message.y);
       if (hit?.localName === 'iframe') {
@@ -212,6 +233,10 @@ export function visualAttachmentReceiver() {
       cancelAttachment?.();
       const nonce = message.nonce;
       if (typeof nonce !== 'string' || nonce.length !== 36) return;
+      const onPress = event => {
+        if (event.isTrusted && event.button === 0 && Math.abs(event.clientX - message.x) <= 2
+          && Math.abs(event.clientY - message.y) <= 2) pressed = nonce;
+      };
       const listener = event => {
         if (event.source !== window || event.data?.nonce !== nonce || event.data.kind !== 'trelio_attachment_open') return;
         const url = event.data.url;
@@ -223,12 +248,15 @@ export function visualAttachmentReceiver() {
       };
       const release = () => {
         clearTimeout(timer);
+        pressed = undefined;
+        window.removeEventListener('pointerdown', onPress, true);
         window.removeEventListener('message', listener);
         window.postMessage({ kind: 'trelio_attachment_cancel', nonce }, '*');
         cancelAttachment = undefined;
       };
       const timer = setTimeout(release, Math.max(0, message.until - Date.now()));
       cancelAttachment = release;
+      if (message.x !== undefined) window.addEventListener('pointerdown', onPress, true);
       window.addEventListener('message', listener);
       reply({ ready: true });
       return;
@@ -243,7 +271,7 @@ export function visualAttachmentReceiver() {
  * Page messages remain untrusted candidates: the worker checks frame, nonce,
  * origin, MIME, size and bytes. No message can authorize sending or execution.
  */
-export function visualAttachmentRouter(nonce, x, y, until) {
+export function visualAttachmentRouter(nonce, x, y, until, viewerPath) {
   // The trusted extension injects this fixed function only for the current
   // file click. Page startup listeners may disappear when an application
   // replaces its document, even though its tab and URL are still current.
@@ -251,30 +279,111 @@ export function visualAttachmentRouter(nonce, x, y, until) {
   if (Date.now() >= until || typeof descriptor?.value !== 'function'
     || !(descriptor.writable || descriptor.configurable)) return false;
 
-  const original = descriptor.value;
-  let active = true, trusted = false, timer;
+  const original = Object.getOwnPropertyDescriptor(descriptor.value, Symbol.for('fippo.attachment.fallback'))?.value ?? descriptor.value;
+  let active = true, trusted = false, timer, delegation;
+  // An embedded viewer can delegate the export to its host via postMessage.
+  // Compare WindowProxy identities, never inspect the application's message
+  // payload. The host may route only *during* dispatch of that exact message,
+  // not in a later timer or in another viewer's event. The worker separately
+  // confirms the press in the selected document's isolated world.
+  let viewer;
+  if (viewerPath) {
+    viewer = window;
+    for (const index of viewerPath) viewer = viewer?.frames[index];
+    if (!viewer) return false;
+  }
+  function observeDelegation(event) {
+    if (event.isTrusted && event.source === viewer) delegation = event;
+  }
+  const armed = () => {
+    if (!active || Date.now() >= until) return false;
+    if (!viewer) return trusted;
+    // At a Window target Chromium can run a previously registered listener
+    // first, even before our capture listener. The current native event also
+    // covers that ordering. For a nested click use its still-dispatching
+    // outer message. Never use an expired event or inspect message data.
+    const event = window.event?.type === 'message' ? window.event : delegation;
+    return event?.isTrusted && event.source === viewer && event.eventPhase !== 0;
+  };
   // Cross-site viewers may run in a separate renderer. Their own document
   // navigation does not pass through the top target's Fetch request guard.
   // Route the *cancelled* GET from the selected click to the same receiver as
   // window.open before it starts a request. Never turn a form POST, a history
   // change, a native download or an external protocol into a new GET.
-  const embeddedNavigation = window.top !== window ? window.navigation : null;
+  const embeddedNavigation = (viewer || window.top !== window) ? window.navigation : null;
   function navigate(event) {
-    if (!active || !trusted || Date.now() >= until || !event.isTrusted || !event.cancelable || event.defaultPrevented
+    if (!armed() || !event.isTrusted || !event.cancelable || event.defaultPrevented
       || event.destination.sameDocument || event.formData || event.downloadRequest !== null
       || !['push', 'replace'].includes(event.navigationType) || !/^https?:\/\//u.test(event.destination.url)) return;
     event.preventDefault();
     if (event.defaultPrevented) deliver(event.destination.url);
   }
+  function capturePopup(raw) {
+    if (!armed()) return false;
+    deliver(raw);
+    return true;
+  }
   function routeOpen(...args) {
     // A wrapper cached by the page retains its own original. It cannot
     // capture a later operation or reuse its own arm after disarm.
-    if (!active || !trusted || Date.now() >= until) {
-      disarm();
-      return Reflect.apply(original, window, args);
+    if (capturePopup(args[0])) return null;
+    if (!viewer) disarm();
+    return Reflect.apply(original, window, args);
+  }
+  Object.defineProperty(routeOpen, Symbol.for('fippo.attachment.open'), { value: capturePopup });
+
+  // A scripted link with a new browsing context never reaches the source
+  // tab's Fetch handler. Stop its default action *before* Chromium opens the
+  // tab. An observed network failure is too late to retry a one-use URL.
+  function popupHref(link) {
+    if (!link || link.ownerDocument !== document || !link.hasAttribute('href')) return;
+    const target = link.getAttribute('target') ?? document.querySelector('base[target]')?.target;
+    if (!target || target.toLowerCase() === '_self' || !/^https?:\/\//u.test(link.href)) return;
+    // A same-origin download attribute belongs to the native receiver.
+    // Chromium ignores it on a cross-origin link and follows target instead.
+    if (link.hasAttribute('download') && link.origin === window.origin) return;
+    return link.href;
+  }
+  function captureLink(event) {
+    if (!armed() || event.type !== 'click' || event.defaultPrevented || !event.cancelable || event.button !== 0) return;
+    const href = popupHref(event.composedPath().find(node => node instanceof HTMLAnchorElement));
+    if (!href) return;
+    event.preventDefault();
+    if (!event.defaultPrevented) return;
+    event.stopImmediatePropagation();
+    deliver(href);
+  }
+  // Detached anchors dispatch only to themselves. Add the same listener for
+  // the synchronous activation, leaving inherited methods on HTMLElement and
+  // EventTarget untouched. Restore any pre-existing descriptor on all exits.
+  const restore = [];
+  const prototype = window.HTMLAnchorElement?.prototype;
+  if (prototype) for (const name of ['click', 'dispatchEvent']) {
+    const own = Object.getOwnPropertyDescriptor(prototype, name);
+    const method = prototype[name];
+    if (typeof method !== 'function' || (own ? !own.configurable : !Object.isExtensible(prototype))) continue;
+    function activate(...args) {
+      if (!armed() || !(this instanceof HTMLAnchorElement)) return Reflect.apply(method, this, args);
+      // new MouseEvent('click') is non-cancelable by default. Once it is
+      // dispatched even a capture listener cannot prevent a second request.
+      // The DOM return value for a non-cancelable event is always true.
+      const event = args[0];
+      if (name === 'dispatchEvent' && event instanceof MouseEvent && event.type === 'click'
+        && !event.cancelable && event.button === 0) {
+        const href = popupHref(this);
+        if (href) { deliver(href); return true; }
+      }
+      if (this.isConnected) return Reflect.apply(method, this, args);
+      this.addEventListener('click', captureLink, true);
+      try { return Reflect.apply(method, this, args); }
+      finally { this.removeEventListener('click', captureLink, true); }
     }
-    deliver(args[0]);
-    return null;
+    Object.defineProperty(prototype, name, { value: activate, configurable: true, writable: true });
+    restore.push(() => {
+      if (Object.getOwnPropertyDescriptor(prototype, name)?.value !== activate) return;
+      if (own) Object.defineProperty(prototype, name, own);
+      else delete prototype[name];
+    });
   }
   function deliver(raw) {
     disarm();
@@ -293,6 +402,9 @@ export function visualAttachmentRouter(nonce, x, y, until) {
     if (!active) return;
     active = false;
     clearTimeout(timer);
+    for (const reset of restore) reset();
+    if (viewer) window.removeEventListener('message', observeDelegation, true);
+    window.removeEventListener('pointerdown', observeClick, true);
     window.removeEventListener('click', observeClick, true);
     window.removeEventListener('message', cancel);
     embeddedNavigation?.removeEventListener('navigate', navigate, true);
@@ -303,7 +415,11 @@ export function visualAttachmentRouter(nonce, x, y, until) {
     }
   }
   function observeClick(event) {
-    if (event.isTrusted && Date.now() < until && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2) trusted = true;
+    // Some applications open the file during the press, before mouseup.
+    // Hover alone must never arm scripted links.
+    if (event.isTrusted && (event.button ?? 0) === 0 && Date.now() < until
+      && Math.abs(event.clientX - x) <= 2 && Math.abs(event.clientY - y) <= 2) trusted = true;
+    captureLink(event);
   }
   function cancel(event) {
     if (event.source === window && event.data?.kind === 'trelio_attachment_cancel' && event.data.nonce === nonce) disarm();
@@ -312,6 +428,8 @@ export function visualAttachmentRouter(nonce, x, y, until) {
   // A viewer may delegate downloads to a capture listener registered on
   // document during startup. Observe its trusted click before that listener
   // synchronously calls window.open, even though we are installed later.
+  if (viewer) window.addEventListener('message', observeDelegation, true);
+  else window.addEventListener('pointerdown', observeClick, true);
   window.addEventListener('click', observeClick, true);
   window.addEventListener('message', cancel);
   embeddedNavigation?.addEventListener('navigate', navigate, true);

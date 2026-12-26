@@ -2160,7 +2160,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
 
 test('one file-menu click routes a native GET or the exact signed PDF form submission', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
-  let onMessage, fileNonce;
+  let onMessage, fileNonce, delegateNonce, verifiedPress = 0;
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
   let clockShift = 0, slowRead = null, slowChunk = 0, waitForRead, releaseRead, streamClosed;
@@ -2194,6 +2194,11 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
             return [{ frameId: 2, documentId: 'sibling', result: null },
               { frameId: 3, documentId: 'viewer', result: 'https://example.test' }];
           }
+          if (target.frameIds) {
+            assert.deepEqual([...target.frameIds], [0]);
+            assert.deepEqual([...args[4]], [1]);
+            return [{ result: true, documentId: 'host' }];
+          }
           assert.deepEqual([...target.documentIds], ['viewer']);
           assert.deepEqual(args.slice(1, 3).join(','), '5,10');
           return [{ result: true }];
@@ -2221,7 +2226,11 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
               { id: 'fixture', tab: { id: 1 }, frameId, documentId });
             route(2, 'sibling', 'https://foreign.test/incorrect');
             route(3, 'replacement', 'https://foreign.test/incorrect');
-            route(3, 'viewer', 'https://example.test/original');
+            // Even the exact hosting document cannot replace the viewer's
+            // receipt without proof of a trusted press inside that viewer.
+            onMessage({ kind: 'route_attachment_open', nonce: delegateNonce, url: 'https://foreign.test/incorrect' },
+              { id: 'fixture', tab: { id: 1 }, frameId: 0, documentId: 'host' });
+            setImmediate(() => route(3, 'viewer', 'https://example.test/original'));
             return;
           }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
@@ -2372,8 +2381,19 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
             return target.frameId === 0 ? { child: { index: 1, x: 5, y: 10 } } : null;
           }
           if (mode === 'viewer' && message.kind === 'arm_attachment_click') {
+            if (target.documentId === 'host') {
+              delegateNonce = message.nonce;
+              assert.notEqual(delegateNonce, fileNonce);
+              return { ready: true };
+            }
             assert.equal(target.documentId, 'viewer');
             fileNonce = message.nonce;
+          }
+          if (message.kind === 'verify_attachment_press') {
+            assert.equal(target.documentId, 'viewer');
+            assert.equal(message.nonce, fileNonce);
+            verifiedPress++;
+            return { pressed: false };
           }
           if (message.kind === 'resolve_attachment_link') return mode.startsWith('direct')
             ? { url: mode === 'direct-foreign' ? direct.replace('direct.test', 'direct.test.other')
@@ -2592,6 +2612,7 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   const viewer = await dispatch('read-text');
   const selected = await dispatch('download-attachment', { frameId: viewer.frameId, x: 10, y: 20 });
   assert.equal(selected.file?.dataBase64, 'AQID', selected.reason);
+  assert.equal(verifiedPress, 1);
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { externalApplicationUrl, guardExternalNavigation, installExternalApplicationBridge, visualLinkRouter, visualAttachmentReceiver, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+import { externalApplicationUrl, guardExternalNavigation, guardExternalPopups, installExternalApplicationBridge, visualLinkRouter, visualAttachmentReceiver, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 
 test('mailto and custom protocols stop before dispatch and only the extension can release the exact URL', () => {
   const requests = [], dispatched = [], listeners = {};
@@ -331,6 +331,63 @@ test('popup router changes window.open only during one explicit trusted file cli
   Object.defineProperty(window, 'open', { configurable: false });
   assert.equal(arm(), false, 'a genuinely frozen function is never overwritten');
   assert.equal(window.open, nativeOpen);
+});
+
+test('a cached startup opener can serve the current press, an expired file wrapper cannot consume the next one', () => {
+  const calls = [], messages = [], listeners = new Map();
+  class Form { submit() {} }
+  class Iframe { set src(value) {} setAttribute() {} }
+  class Element { click() {} dispatchEvent() {} }
+  class Anchor extends Element {}
+  const window = {
+    HTMLAnchorElement: Anchor, open(value) { calls.push(value); },
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type) { listeners.delete(type); },
+    postMessage({ nonce, url }) { messages.push([nonce, url]); },
+  };
+  window.top = window;
+  const context = vm.createContext({ window, HTMLFormElement: Form, HTMLIFrameElement: Iframe, HTMLAnchorElement: Anchor,
+    document: { baseURI: 'https://viewer.example/' }, URL, Date, setTimeout, clearTimeout });
+  vm.runInContext(`(${guardExternalPopups.toString()})(${externalApplicationUrl.toString()}, true)`, context);
+  const cached = window.open.bind(window);
+  const arm = vm.runInContext(`(${visualAttachmentRouter.toString()})`, context);
+  const press = () => listeners.get('pointerdown')({ type: 'pointerdown', button: 0, isTrusted: true, clientX: 4, clientY: 7 });
+  arm('first', 4, 7, Date.now() + 5000);
+  const stale = window.open;
+  press();
+  cached('one');
+  arm('second', 4, 7, Date.now() + 5000);
+  press();
+  stale('stale');
+  cached('two');
+  window.open = null;
+  cached('ordinary');
+  assert.deepEqual(calls, ['stale', 'ordinary']);
+  assert.deepEqual(messages, [['first', 'https://viewer.example/one'], ['second', 'https://viewer.example/two']]);
+  assert.equal(Object.hasOwn(Anchor.prototype, 'click'), false);
+  assert.equal(Object.hasOwn(Anchor.prototype, 'dispatchEvent'), false);
+  assert.equal(listeners.size, 0);
+});
+
+test('a parent popup needs a currently dispatching message from the selected viewer', () => {
+  const calls = [], messages = [], selected = {}, sibling = {};
+  const window = {
+    frames: [sibling, selected], open(value) { calls.push(value); },
+    addEventListener() {}, removeEventListener() {}, postMessage({ url }) { messages.push(url); },
+  };
+  const arm = vm.runInNewContext(`(${visualAttachmentRouter.toString()})`, {
+    window, document: { baseURI: 'https://chat.example/' }, URL, Date, setTimeout, clearTimeout,
+  });
+  arm('parent', null, null, Date.now() + 5000, [1]);
+  const event = { type: 'message', isTrusted: true, eventPhase: 2, source: selected };
+  for (const props of [{ source: sibling }, { isTrusted: false }, { eventPhase: 0 }]) {
+    window.event = { ...event, ...props };
+    window.open('other');
+  }
+  window.event = event;
+  window.open('original');
+  assert.deepEqual(calls, ['other', 'other', 'other']);
+  assert.deepEqual(messages, ['https://chat.example/original']);
 });
 
 test('only a cancellable embedded document GET from the selected click can replace a popup', () => {

@@ -631,6 +631,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Do not admit a sibling, a replacement in the same frame, or a late
       // popup competing with a download already claimed by Chromium.
       const pending = pendingFileLink;
+      if (pending?.inputAt && pending.delegate && !pending.claimed && !manual && sender.tab.id === pending.tabId
+        && sender.frameId === 0 && sender.documentId === pending.delegate.documentId && message.nonce === pending.delegate.nonce) {
+        // The parent has a distinct one-use route. It may suggest a link
+        // only after Chromium delivered the press to the selected viewer.
+        // If that document went away or a direct route won, drop the reply.
+        void chrome.tabs.sendMessage(pending.tabId, { kind: 'verify_attachment_press', nonce: pending.nonce }, pending.target)
+          .then(ack => {
+            if (pendingFileLink !== pending || pending.claimed || !ack?.pressed || manual || authenticating) return;
+            if (Date.now() >= pending.until || pending.generation !== navigationGeneration(pending.tabId))
+              return pending.reject(Error('stale_frame'));
+            pending.claimed = true;
+            pending.resolve(message.url);
+          }).catch(() => { if (pendingFileLink === pending && !pending.claimed) pending.reject(Error('stale_frame')); });
+        return;
+      }
       if (!pending?.inputAt || !pending.target || pending.claimed || manual || pending.tabId !== sender.tab.id
         || pending.nonce !== message.nonce || sender.frameId !== pending.target.frameId
         || pending.target.documentId && sender.documentId !== pending.target.documentId) return;
@@ -888,7 +903,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     for (;;) {
       signal?.throwIfAborted();
       const link = await chrome.tabs.sendMessage(tabId, { kind: 'resolve_attachment_link', x, y }, target);
-      if (!link?.child) return { target, x, y, link };
+      if (!link?.child) return { target, x, y, link, path };
       const { index } = link.child;
       if (index < 0) throw Error('stale_frame');
       path.push(index);
@@ -3508,7 +3523,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             rememberChildFrame(f.tabId, child.id, f.mainFrameId);
           }
           if (!pdfFormPath) {
-            const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, target);
+            const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until,
+              ...(target.documentId ? { x: location.x, y: location.y } : {}) }, target);
             if (!ack?.ready) throw Error('attachment_link_required');
             assertInputCurrent(f);
             // Only the document receiving the trusted click sees its event.
@@ -3519,6 +3535,22 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
               func: armAttachmentButton, args: [nonce, location.x, location.y, until],
             });
             if (installed?.result !== true) throw Error('attachment_link_required');
+            if (target.documentId) {
+              // The host can own the actual popup even though the button
+              // belongs to a cross-origin viewer. No general popup, Fetch or
+              // native-download authority extends to other frames.
+              const parentNonce = crypto.randomUUID();
+              const [host] = await chrome.scripting.executeScript({
+                target: { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
+                func: armAttachmentButton, args: [parentNonce, null, null, until, location.path],
+              });
+              if (host?.result === true && host.documentId) {
+                pendingFileLink.delegate = { nonce: parentNonce, documentId: host.documentId };
+                const ready = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce: parentNonce, until },
+                  { documentId: host.documentId });
+                if (!ready?.ready) throw Error('attachment_link_required');
+              }
+            }
           }
           intercepting = true;
           await command(f.tabId, 'Fetch.enable', { patterns: [
@@ -3543,7 +3575,10 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // top loader. A neighbouring frame can even reuse its position.
             // Check the recipient of the impending press, not just the tab.
             const hit = await attachmentPoint(f.tabId, x, y, signal);
+            // An unchanged document can move to another slot when a sibling
+            // closes. The host bound its message source by the original path.
             if (hit.target.documentId !== target.documentId || hit.x !== location.x || hit.y !== location.y
+              || hit.path.length !== location.path.length || hit.path.some((index, i) => index !== location.path[i])
               || hit.link?.url !== link?.url) throw Error('stale_frame');
             // Fetch and Page events carry CDP frame IDs, not extension
             // document IDs. Use only the frame at the original input point.
@@ -3567,6 +3602,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           }
         } finally {
           const printRedirect = pdfFormPath && pendingFileLink?.downloadOnlyUrl;
+          const delegate = pendingFileLink?.delegate;
           clearTimeout(linkTimer); pendingFileLink = undefined;
           signal?.removeEventListener('abort', abort);
           if (printRedirect) {
@@ -3574,6 +3610,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             await guardUpdate;
           }
           if (intercepting) await command(f.tabId, 'Fetch.enable', documentResponses);
+          if (delegate) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' },
+            { documentId: delegate.documentId }).catch(() => {});
           if (!pdfFormPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, target).catch(() => {});
         }
       }

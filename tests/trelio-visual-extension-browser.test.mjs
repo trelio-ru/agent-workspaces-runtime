@@ -2763,8 +2763,11 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
 });
 
 
+// Each of the five popup buttons adds one real dispatch interval (2–15 s).
+// Reserve its upper bound without shortening production pacing in the fixture.
+const embeddedPopupPacingMs = 5 * 15_000;
 test('download inside an embedded viewer keeps the chat and retrieves only the selected original',
-  { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
+  { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 + embeddedPopupPacingMs }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-embedded-download-')));
     const original = syntheticPng(1280, 960);
     const requests = [];
@@ -2778,9 +2781,18 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
           <style>iframe { position:absolute; top:70px; border:4px solid; width:240px; height:270px;
             transform:scale(1.25); transform-origin:top left }</style>
           <iframe style="left:40px" src="/viewer/local"></iframe>
-          <iframe style="left:390px" src="http://localhost:${port}/viewer/selected"></iframe>
+          <iframe id="selected" style="left:390px" src="http://localhost:${port}/viewer/selected"></iframe>
           <iframe style="left:740px" src="http://localhost:${port}/viewer/selected"></iframe>
-          <iframe hidden id="background"></iframe>`);
+          <iframe hidden id="background"></iframe>
+          <script>
+            // The cross-site viewer delegates this export to the chat.
+            // The sibling has the same URL but cannot ask for this download.
+            window.addEventListener('message', event => {
+              if (event.source === document.getElementById('selected').contentWindow
+                && event.origin === 'http://localhost:${port}' && event.data === 'export')
+                window.open('/files/parent/delegated', '_blank');
+            });
+          </script>`);
         return;
       }
       if (request.url === '/refresh') {
@@ -2797,7 +2809,32 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
           <a style="top:80px" target="_blank" href="image" onclick="fetch('/unexpected-click')">Photo</a>
           <button style="top:140px" onmouseover="frameElement.remove()">Close on hover</button>
           <button style="top:200px" onclick="window.location.assign('native')">Direct</button>
+          <style>button.popup { left:150px; width:75px }</style>
+          <button class="popup" style="top:20px" id="detached">Detached</button>
+          <button class="popup" style="top:80px" id="connected">Attached</button>
+          <button class="popup" style="top:140px" id="cached">Cached</button>
+          <button class="popup" style="top:200px" id="delegated">Parent</button>
+          <button class="popup" style="top:236px" id="mouse">Mouse</button>
           <script>
+            // Neither temporary anchor is under the pointer. The first never
+            // joins the document, the second never calls the click() method.
+            for (const id of ['detached', 'connected', 'mouse']) {
+              document.getElementById(id).onclick = () => {
+                const link = document.createElement('a');
+                link.href = id;
+                link.target = '_blank';
+                if (id === 'detached') return link.click();
+                if (id === 'mouse') return link.dispatchEvent(new MouseEvent('click'));
+                document.body.append(link);
+                link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+                link.remove();
+              };
+            }
+            // A startup-cached opener runs before the click event and cannot
+            // be replaced by assigning window.open immediately before input.
+            const openAtStartup = window.open.bind(window);
+            document.getElementById('cached').onpointerdown = () => openAtStartup('cached', '_blank');
+            document.getElementById('delegated').onclick = () => parent.postMessage('export', 'http://127.0.0.1:${port}');
             document.addEventListener('click', event => {
               if (!event.isTrusted || event.target.id !== 'save') return;
               if (!window.frameElement) return window.open(new URL('original', document.baseURI), '_blank');
@@ -2810,7 +2847,7 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
           </script>`);
         return;
       }
-      if (request.url !== '/favicon.ico') requests.push([request.headers.host.split(':')[0], request.url]);
+      if (request.url !== '/favicon.ico') requests.push([request.method, request.headers.host.split(':')[0], request.url]);
       response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': original.length,
         'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="PRIVATE.png"' });
       response.end(original);
@@ -2825,7 +2862,7 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
         origins: [origin], externalNavigation: true, standaloneBrowser: true, presentation: 'hidden',
         policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true, externalNavigation: true }),
         observationMode: 'text', attachmentDownloads: true, attachmentFilePolicy: { origins: [] },
-        lease: { deadlineAt: Date.now() + 105_000 } });
+        lease: { deadlineAt: Date.now() + 105_000 + embeddedPopupPacingMs } });
       t.signal.addEventListener('abort', () => browser.abort(), { once: true });
       const start = await browser.call('navigate', { url: origin });
       assert.equal(start.state, 'ready', start.reason);
@@ -2840,10 +2877,17 @@ test('download inside an embedded viewer keeps the chat and retrieves only the s
       assert.deepEqual(requests, []);
       for (const [x, y, host, expected] of [[460, 120, 'localhost', '/files/selected/original'],
         [110, 120, '127.0.0.1', '/files/local/original'], [460, 195, 'localhost', '/files/selected/image'],
-        [110, 345, '127.0.0.1', '/files/local/native'], [460, 345, 'localhost', '/files/selected/native']]) {
+        [110, 345, '127.0.0.1', '/files/local/native'], [460, 345, 'localhost', '/files/selected/native'],
+        [630, 120, 'localhost', '/files/selected/detached'], [630, 195, 'localhost', '/files/selected/connected'],
+        [630, 270, 'localhost', '/files/selected/cached'], [630, 345, '127.0.0.1', '/files/parent/delegated'],
+        [630, 390, 'localhost', '/files/selected/mouse']]) {
         const file = await action('download-attachment', x, y);
-        assert.equal(file.kind, 'trelio.browser-file/v1', JSON.stringify({ x, y, reason: file.reason, count: requests.length }));
-        assert.deepEqual(requests.splice(0), [[host, expected]], 'one request from the chosen viewer');
+        if (file.kind !== 'trelio.browser-file/v1') {
+          const after = await browser.call('read-text');
+          assert.fail(JSON.stringify({ x, y, reason: file.reason, count: requests.length,
+            next: after.reason, document: after.documentDiagnostic }));
+        }
+        assert.deepEqual(requests.splice(0), [['GET', host, expected]], 'one GET from the chosen viewer');
         assert.equal(file.mimeType, 'image/png');
         assert.equal(file.sha256, createHash('sha256').update(original).digest('hex'));
         assert.deepEqual(await fs.readFile(file.filePath), original);
