@@ -1,0 +1,86 @@
+name: Windows subscription verification
+on:
+  push:
+    branches: ['codex/ci-win-watch-489c4a86']
+permissions:
+  contents: read
+jobs:
+  windows:
+    name: Windows ${{ matrix.arch }} subscriptions
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+            native: x86_64
+            cli: 8ca51234e167abcb26fcb94dddfef4d5a6f643d5c532aef8e395b72031f6a91e
+            host: 554f39c7b43a615e215697fbe63497cd1ed3f2428c640ba35208df56831f4f37
+          - os: windows-11-arm
+            arch: arm64
+            native: aarch64
+            cli: 2e6360e50fdbd8f0aedf64a0e8a00f6ae3e5d4fd1dda513cdc3026aad43c36af
+            host: 79c85baa3bd23b5df9f677d81a3058f102bb258a9050079529ea1aa6a9fd03bb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify tested runtime and tests match the source commit
+        shell: pwsh
+        run: |
+          $expected = '489c4a86ed5c127aa8853f8510dcf0301e054559'
+          if ((git rev-parse HEAD^) -ne $expected) { throw 'Unexpected source' }
+          git diff --exit-code $expected HEAD -- host-runtime tests package.json package-lock.json
+          if ($LASTEXITCODE -ne 0) { throw 'Source mismatch' }
+          Write-Host "Verified $expected"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+          architecture: ${{ matrix.arch }}
+      - name: Prepare exact Node dependencies
+        run: |
+          node -p "process.version+' '+process.platform+' '+process.arch"
+          if ((node -p process.arch) -ne '${{ matrix.arch }}') { throw 'Architecture mismatch' }
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the four suites with synthetic accounts
+        run: node --test tests/trelio-subscription-sources.test.mjs tests/trelio-subscription-codex.test.mjs tests/trelio-subscription-scheduler.test.mjs tests/trelio-subscriptions.test.mjs
+      - name: Check Windows Task Scheduler registration, execution and retirement
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          TRELIO_SUBSCRIPTION_SCHEDULER_SMOKE: '1'
+        run: |
+          $before = @(Get-ScheduledTask | Where-Object TaskName -Like 'to.fippo.subscriptions.*' | ForEach-Object TaskName)
+          node --test --test-name-pattern="native disposable" tests/trelio-subscription-scheduler.test.mjs
+          $code = $LASTEXITCODE
+          $after = @(Get-ScheduledTask | Where-Object TaskName -Like 'to.fippo.subscriptions.*' | ForEach-Object TaskName)
+          if (@($after | Where-Object { $_ -notin $before }).Count) { throw 'New task still exists' }
+          if ($code -ne 0) { throw "Timer test failed ($code)" }
+          Write-Host 'Native timer fired and no new task remains'
+      - name: Wake an unloaded chat in the pinned Windows Codex CLI
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP ('test-cli-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          try {
+            $pins = @{'codex'='${{ matrix.cli }}';'codex-code-mode-host'='${{ matrix.host }}'}
+            foreach ($name in $pins.Keys) {
+              $file = "$name-${{ matrix.native }}-pc-windows-msvc.exe"
+              $out = Join-Path $dir "$file.tar.gz"
+              curl.exe -fsSL --retry 2 --connect-timeout 30 --max-time 120 -o $out "https://github.com/openai/codex/releases/download/rust-v0.180.0/$file.tar.gz"
+              if ($LASTEXITCODE -ne 0 -or (Get-FileHash $out -Algorithm SHA256).Hash -ne $pins[$name]) { throw "Bad archive for $name" }
+              $members = @(& tar -tf $out)
+              if ($LASTEXITCODE -ne 0 -or $members.Count -ne 1 -or $members[0] -notin @($file, "./$file")) { throw 'Unexpected CLI archive layout' }
+              & tar -xf $out -C $dir
+              if ($LASTEXITCODE -ne 0) { throw 'Extract failed' }
+              Move-Item -LiteralPath (Join-Path $dir $file) -Destination (Join-Path $dir "$name.exe")
+            }
+            node .github/ci-watch-smoke.mjs "$env:GITHUB_WORKSPACE" (Join-Path $dir 'codex.exe')
+            if ($LASTEXITCODE -ne 0) { throw 'Native chat test failed' }
+          } finally {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+          }
