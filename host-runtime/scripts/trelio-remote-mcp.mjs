@@ -10696,7 +10696,9 @@ const observeFolderChat = async ({ origin, result, parameters, chat, signal,
       chat = { ...chat, directory: folder.folderPath, scope: { companySlug: folder.company.slug,
         ...(folder.project ? { projectSlug: folder.project.slug } : {}) } };
     }
-    const deadline = AbortSignal.timeout(6000);
+    // The link is written only once for this opened chat. Give the server
+    // time to persist it even if the original desktop host was under load.
+    const deadline = AbortSignal.timeout(30_000);
     await linkOpenedChat(origin, identity, chat, signal ? AbortSignal.any([signal, deadline]) : deadline);
   } catch { /* A missing navigation link must not invalidate an already opened Run. */ }
 };

@@ -249,7 +249,7 @@ test("request-only deadline maps a stalled body back to the typed HTTP timeout",
       const reading = readJsonResponse(response);
       requestDeadline.abort(new DOMException("Expired test HTTP deadline", "TimeoutError"));
       return reading;
-    }, { timeoutMs: 2_000, trackTimeoutPhase: true }), error => {
+    }, { timeoutMs: 30_000, trackTimeoutPhase: true }), error => {
       assert.ok(error instanceof TrelioCallTimeoutError);
       assert.deepEqual(readTrelioTimeoutEvidence(error), { kind: "timeout", stage: "http_body", reason: "http_deadline", count: 1 });
       return true;

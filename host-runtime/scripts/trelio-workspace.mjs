@@ -5669,7 +5669,7 @@ export const readDesktopComputerName = async ({
     : platform === "linux" ? ["/usr/bin/hostnamectl", ["--pretty"]] : null;
   if (command) {
     try {
-      const { stdout } = await execFileCommand(command[0], command[1], { signal, timeout: 500, maxBuffer: 4096 });
+      const { stdout } = await execFileCommand(command[0], command[1], { signal, timeout: 30_000, maxBuffer: 4096 });
       const name = readableName(stdout);
       if (name) return name;
     } catch {
@@ -5734,7 +5734,7 @@ const syncDesktopComputer = async (origin, token, metadata, signal) => {
         signal: metadataSignal,
         maximumErrorResponseBytes: 4096,
       });
-    }, { signal, timeoutMs: 1_200 });
+    }, { signal, timeoutMs: 30_000 });
   } catch {
     // Desktop grouping is advisory. Network, local storage or rollout delays
     // leave the original exact connection usable and retry on future contact.

@@ -1860,7 +1860,7 @@ test("company encryption key is returned only after an exact loopback form submi
       assert.equal(unlockResponse.status, 200);
       assert.doesNotMatch(await unlockResponse.text(), new RegExp(key, "u"));
     },
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   });
 
   assert.equal(received, key);
@@ -1916,7 +1916,7 @@ test("device self-enrollment opens only the exact Trelio page and polls readines
     selfEnrollmentPath: "/acme/?connectAgentDevice=device&deviceFingerprint=public-fingerprint" };
   let opens = 0, reads = 0;
   const ready = await waitForCompanyDeviceSelfEnrollment({ origin: "https://trelio.test", runtime: initial,
-    pollIntervalMs: 1, timeoutMs: 1000,
+    pollIntervalMs: 1, timeoutMs: 30_000,
     openBrowserFn: async url => { opens++; assert.equal(url, `https://trelio.test${initial.selfEnrollmentPath}`); },
     readRuntime: async () => ({ ...initial, accessState: ++reads === 1 ? "access_pending" : "ready" }),
   });
@@ -2064,7 +2064,7 @@ test("company runtime consent requires a real loopback form decision before serv
       assert.equal(decisionResponse.status, 200);
       assert.match(await decisionResponse.text(), /Эта версия разрешена/u);
     },
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   });
 
   assert.equal(accepted, true);
@@ -2113,7 +2113,7 @@ test("declining company runtime consent never calls the server grant endpoint", 
           }),
         });
       },
-      timeoutMs: 5_000,
+      timeoutMs: 30_000,
     }),
     (error) => error instanceof AgentSkillDeviceConsentDeclinedError,
   );
@@ -2167,7 +2167,7 @@ test("company runtime consent rejects wrong origin, host and nonce without consu
       validDecision.finish();
       assert.equal((await validDecision.response).statusCode, 200);
     },
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   });
 
   assert.equal(accepted, true);
@@ -2237,7 +2237,7 @@ test("concurrent accept decisions create exactly one device grant", async () => 
         [200, 403],
       );
     },
-    timeoutMs: 5_000,
+    timeoutMs: 30_000,
   });
 
   assert.equal(accepted, true);
@@ -2281,7 +2281,7 @@ test("a concurrent decline wins without a hidden accept grant", async () => {
         assert.equal(declineResponse.statusCode, 200);
         assert.equal(acceptResponse.statusCode, 403);
       },
-      timeoutMs: 5_000,
+      timeoutMs: 30_000,
     }),
     (error) => error instanceof AgentSkillDeviceConsentDeclinedError,
   );

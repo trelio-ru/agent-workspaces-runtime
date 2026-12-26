@@ -165,7 +165,9 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
 
 export const createAgentDiagnosticReporter = ({
   origin, environment = process.env, send = createObservationTransport(),
-  delayMs = 5000, retryDelays = [250, 750, 1500], timeoutMs = 3000,
+  // Batching and retry intervals are independent of the time allowed for
+  // a real credential read and delivery. Closing the host still cancels both.
+  delayMs = 5000, retryDelays = [250, 750, 1500], timeoutMs = 30_000,
   journal = origin ? { write: sample => writeDiagnosticJournal(origin, sample), read: () => readDiagnosticJournal(origin), acknowledge: samples => acknowledgeDiagnosticJournal(origin, samples) } : null,
 } = {}) => {
   const pending = new Map(), losses = new Map();
