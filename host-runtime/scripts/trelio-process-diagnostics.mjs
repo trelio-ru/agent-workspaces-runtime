@@ -28,7 +28,29 @@ export const PROCESS_DIAGNOSTIC_CODES = Object.freeze([...WINDOWS_CODES, ...SKIL
 const codes = new Set(PROCESS_DIAGNOSTIC_CODES);
 // This is an exact setup wire vocabulary, not a general TELEGRAM_* prefix or
 // an interpretation of exception text. A foreign provider cannot supply it.
+// These refinements use the negotiated skill vocabulary. The original
+// process vocabulary predates skill reason negotiation and is closed.
+const telegramSkillMessages = Object.freeze({
+  TELEGRAM_LOCAL_SESSION_BUSY: 'Локальная сессия Telegram занята другим процессом.',
+  TELEGRAM_SESSION_REVOKED: 'Сессия Telegram отозвана.',
+  SKILL_ARGUMENTS_INVALID: 'Неверные аргументы команды Telegram.',
+  SKILL_DEPENDENCY_MISSING: 'Не найдена зависимость навыка Telegram.',
+  SKILL_ACCESS_DENIED: 'Нет доступа к ресурсу навыка Telegram.',
+  SKILL_FILE_NOT_FOUND: 'Не найден файл навыка Telegram.',
+  SKILL_PROCESS_START_FAILED: 'Не удалось запустить дочерний процесс навыка Telegram.',
+  SKILL_RESULT_MALFORMED: 'Некорректный формат результата навыка Telegram.',
+  SKILL_MUTATION_REPLY_LOST: 'Ответ на запись в Telegram потерян. Сначала проверьте результат операции.',
+  SKILL_HTTP_401: 'Сервис навыка Telegram требует авторизацию.',
+  SKILL_HTTP_403: 'Сервис навыка Telegram отклонил доступ.',
+  SKILL_HTTP_4XX: 'Сервис навыка Telegram отклонил запрос.',
+  SKILL_HTTP_5XX: 'Сервис навыка Telegram вернул ошибку сервера.',
+  SKILL_SESSION_EXPIRED: 'Срок действия сессии Telegram истёк.',
+  SKILL_CONNECTION_RESET: 'Соединение с Telegram сброшено.',
+  SKILL_CONNECTION_REFUSED: 'Соединение с Telegram отклонено.',
+  SKILL_REQUEST_TIMEOUT: 'Истекло время ожидания ответа Telegram.',
+});
 const telegramSetupMessages = Object.freeze({
+  ...telegramSkillMessages,
   TELEGRAM_PASSWORD_INVALID: 'Неверный пароль двухэтапной аутентификации Telegram.',
   TELEGRAM_CODE_INVALID: 'Неверный код входа Telegram.',
   TELEGRAM_CODE_EXPIRED: 'Срок действия кода Telegram истёк.',
@@ -152,28 +174,48 @@ const parseSkillFrame = (pipe) => {
     return JSON.parse(typeof pipe === "string" ? pipe : new TextDecoder("utf-8", { fatal: true }).decode(pipe));
   } catch { return null; }
 };
-const parseSkillRefusal = stderr => {
+const parseSkillRefusal = (stderr, validateDiagnostic) => {
   const raw = parseSkillFrame(stderr);
-  return raw?.ok === false && typeof raw.code === "string" ? raw : null;
+  if (raw?.ok !== false || typeof raw.code !== "string") return null;
+  // The private worker also imports this module in isolation. The skill
+  // bridge supplies the shared validator. Without it the newer portable
+  // envelope cannot add a reason to a protected Telegram operation.
+  if (raw.code.startsWith("SKILL_") && !validateDiagnostic?.(raw.diagnostic, raw.code)) return null;
+  return raw;
 };
 
-// Both command-style and versioned operation-style providers can report
-// the same browser refusal. Inspect one complete failed stdout only. The
-// caller compares the code with its allowlist and never trusts child prose.
-// Protected setup and exact reads keep their stricter stderr-only protocol.
-export const failedSkillFrame = pipe => {
+// An older adapter may use a different failure wire format. Enable those
+// shapes only for the selected adapter and only on completed failures. In
+// particular, "error" is prose in many other providers. Neither the browser
+// action classifier nor protected Telegram broadens its protocol here.
+const legacyErrorAdapters = new Set(["gosuslugi", "t-bank", "whatsapp-web", "gas-pravosudie", "vk-ads"]);
+export const failedSkillFrame = (pipe, skillId) => {
   const raw = parseSkillFrame(pipe);
-  return raw?.ok === false || raw?.ok === undefined && raw?.schemaVersion === 1 && raw.state === "error" ? raw : null;
+  if (!raw || raw.success === true) return null;
+  if (raw.ok === false) return raw;
+  if (raw.ok !== undefined) return null;
+  if (raw.state === "error" && (raw.schemaVersion === 1 ||
+      raw.schemaVersion === undefined && ["apple-calendar", "fippo-wrapped"].includes(skillId))) return raw;
+  if (raw.state !== undefined || raw.schemaVersion !== undefined) return null;
+  if (legacyErrorAdapters.has(skillId) && typeof raw.error === "string") return raw;
+  if (skillId === "iphone-mirroring" && typeof raw.error_code === "string") return raw;
+  return null;
+};
+export const legacySkillFailureCode = (raw, skillId) => {
+  if (skillId === "1c-edo") return raw.error?.code;
+  if (skillId === "audio-transcription" || skillId === "audio2txt") return raw.errorCode;
+  if (skillId === "iphone-mirroring") return raw.error_code;
+  if (legacyErrorAdapters.has(skillId) && raw.ok === undefined) return raw.error;
 };
 export const skillOutputFailureCode = stdout => {
   const code = failedSkillFrame(stdout)?.code;
   return typeof code === "string" ? code : undefined;
 };
 
-export const skillExactReadExitError = (exitCode, stderr) => {
+export const skillExactReadExitError = (exitCode, stderr, validateDiagnostic) => {
   const fallback = skillRuntimeExitError(exitCode);
   if (exitCode !== 2) return fallback;
-  const raw = parseSkillRefusal(stderr);
+  const raw = parseSkillRefusal(stderr, validateDiagnostic);
   // The session can fail before lookup. Preserve the same reviewed
   // operational refusal as other Telegram commands without manufacturing
   // a lookup stage or adopting an untrusted diagnostic from the child.
@@ -188,17 +230,37 @@ export const skillExactReadExitError = (exitCode, stderr) => {
  * bucket for telemetry and add bounded evidence for the human/model. No value,
  * path, message, nextAction or arbitrary provider details are ever reflected.
  * This function grants no retry, reconnect, scope or authentication authority. */
-export const skillSetupExitError = (exitCode, { skillId, stderr } = {}) => {
+export const skillSetupExitError = (exitCode, { skillId, stderr, validateDiagnostic } = {}) => {
   const fallback = skillRuntimeExitError(exitCode);
   if (skillId !== 'telegram-mtproto' || !Number.isSafeInteger(exitCode) || exitCode < 1) return fallback;
-  return telegramOperationalFailure(fallback, parseSkillRefusal(stderr));
+  return telegramOperationalFailure(fallback, parseSkillRefusal(stderr, validateDiagnostic));
 };
 
+// Older Telegram releases paired several broad codes with a more specific
+// closed category. Match only the reviewed pairs, including the lock stage.
+// A timeout inside an uncertain mutation must never replace its outcome code.
+const telegramRefusalCode = ({ code, details }) => {
+  const diagnostic = details?.diagnostic;
+  const category = diagnostic?.category;
+  if (code === "TELEGRAM_REQUEST_FAILED" && category === "local_session_busy" && diagnostic.stage === "session_lock")
+    return "TELEGRAM_LOCAL_SESSION_BUSY";
+  if (code === "TELEGRAM_SESSION_UNAVAILABLE") {
+    if (category === "session_revoked") return "TELEGRAM_SESSION_REVOKED";
+    if (category === "session_expired") return "SKILL_SESSION_EXPIRED";
+  }
+  if (code === "TELEGRAM_NETWORK_UNAVAILABLE") {
+    if (category === "timeout") return "SKILL_REQUEST_TIMEOUT";
+    if (category === "connection_reset") return "SKILL_CONNECTION_RESET";
+    if (category === "connection_refused") return "SKILL_CONNECTION_REFUSED";
+  }
+  return code;
+};
 const telegramOperationalFailure = (fallback, raw) => {
   if (!raw || !Object.hasOwn(telegramSetupMessages, raw.code)) return fallback;
+  const providerCode = telegramRefusalCode(raw);
   const { exitCode } = fallback.details;
-  return new ProcessDiagnosticError(fallback.diagnosticCode, telegramSetupMessages[raw.code], {
-    operation: 'skill_run', exitCode, providerCode: raw.code,
+  return new ProcessDiagnosticError(fallback.diagnosticCode, telegramSetupMessages[providerCode], {
+    operation: 'skill_run', exitCode, providerCode,
     retryAfterSeconds: raw.details?.diagnostic?.retryAfterSeconds,
   });
 };
@@ -239,7 +301,8 @@ export const parseProcessDiagnostic = (stderr, { completedSkillRun = false } = {
 // safeDetails. The primary exit bucket remains unchanged; a provider reason
 // explains it without exporting any provider payload or authorizing a replay.
 export const processDiagnosticEvidence = details => ({
-  kind: "process", stage: stages.has(details.hookStage) ? details.hookStage
+  kind: Object.hasOwn(telegramSkillMessages, details.providerCode) ? "skill" : "process",
+  stage: stages.has(details.hookStage) ? details.hookStage
     : details.operation === "skill_run" ? "skill_run" : "unknown",
   // The local process ABI spells an unclassified errno as UNKNOWN; telemetry
   // has one lowercase unknown sentinel. Preserve stage coverage in that case.

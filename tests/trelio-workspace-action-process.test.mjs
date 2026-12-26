@@ -284,14 +284,18 @@ test("MCP sees the inner skill exit, not the bridge CLI exit, with no action rep
 test("a completed skill exit preserves a final bounded diagnostic after a long UTF-8 prelude", async (t) => {
   for (const [innerExitStyle, action, expected] of [
     ["long", skillAction, "TRELIO_SKILL_RUNTIME_EXIT_2"],
+    ["long", { schemaVersion: 1, operation: "secret_skill_run",
+      parameters: { grantId: workspaceId, skill: skillAction.parameters } }, "TRELIO_SKILL_RUNTIME_EXIT_2"],
     ["suffix", skillAction, "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED"],
     ["joined", skillAction, "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED"],
     ["long", openAction, "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED"],
   ]) {
     const fixture = await createFixture(t);
-    const outcome = await fixture.run({ innerExit: 2, innerExitStyle, action });
+    const outcome = await fixture.run({ innerExit: 2, innerExitStyle, action: action.operation === "secret_skill_run"
+      ? { ...action, workingDirectory: fixture.workspaceDirectory } : action });
     assert.equal(outcome.error.code, "TRELIO_WORKSPACE_ACTION_FAILED");
     assert.equal(outcome.error.diagnosticCode, expected, innerExitStyle);
+    if (action.operation === "secret_skill_run") assert.equal(outcome.evidence.reason, "REFUSAL_PROTECTED");
     assert.equal(outcome.error.details.process?.exitCode, expected.endsWith("EXIT_2") ? 2 : undefined);
     assert.equal(outcome.executions, "started\n");
   }
@@ -492,7 +496,11 @@ test("Workspace bridge preserves cancellation before checking removed plugin fil
 
 test("Workspace failure categories never export provider content or authorize a replay", () => {
   for (const code of ["VISUAL_PROFILE_TOO_LARGE", "MAX_ASSIST_SNAPSHOT_STALE", "MAX_ASSIST_TARGET_INVALID", "MAX_ASSIST_WORKER_FAILED", "MAX_ASSIST_WORKER_START_FAILED", "MAX_ASSIST_START_TIMEOUT"]) {
-    assert.equal(workspaceActionFailureCode({ code: 1, stdout: JSON.stringify({ ok: false, code, message: "PRIVATE_CANARY", details: { secret: "PRIVATE_CANARY" } }) }, "skill_run"), code);
+    const failure = { code: 1, stdout: JSON.stringify({ ok: false, code, message: "PRIVATE_CANARY", details: { secret: "PRIVATE_CANARY" } }) };
+    assert.equal(workspaceActionFailureCode(failure, "skill_run", undefined, "max-web"), code);
+    if (code.startsWith("MAX_")) {
+      assert.equal(workspaceActionFailureCode(failure, "skill_run", undefined, "other"), "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED");
+    }
   }
   for (const stdout of [JSON.stringify({ ok: false, code: "PRIVATE_CANARY" }), JSON.stringify({ ok: true, code: "MAX_ASSIST_SNAPSHOT_STALE" }), "prefix MAX_ASSIST_SNAPSHOT_STALE", "x".repeat(65537),
     // A short JavaScript string may still exceed the UTF-8 byte budget.
@@ -528,7 +536,8 @@ test("Workspace failure categories never export provider content or authorize a 
 test("real failed skill preserves the action ABI, reports only a fixed category and is never replayed", async (t) => {
   for (const code of ["MAX_ASSIST_SNAPSHOT_STALE", "VISUAL_PROFILE_TOO_LARGE", "PRIVATE_CANARY"]) {
     const fixture = await createFixture(t);
-    const outcome = await fixture.run({ providerFailure: code });
+    const action = { ...skillAction, parameters: { ...skillAction.parameters, skillId: "max-web" } };
+    const outcome = await fixture.run({ action, providerFailure: code });
     assert.equal(outcome.error.code, "TRELIO_WORKSPACE_ACTION_FAILED");
     assert.equal(outcome.error.details.failureCode, code === "PRIVATE_CANARY"
       ? "TRELIO_WORKSPACE_CHILD_PROCESS_FAILED" : code);
@@ -560,6 +569,12 @@ test("workspace action exposes only closed diagnostics for a completed exact Tel
   });
   assert.doesNotMatch(JSON.stringify(outcome.error), /PRIVATE_CANARY/u);
   assert.equal(outcome.executions, "started\n");
+  const selectedFixture = await createFixture(t);
+  const selected = await selectedFixture.run({ action: { ...skillAction, parameters: { ...parameters,
+    arguments: ["--local-account", workspaceId, ...parameters.arguments] } }, innerExitStyle: "telegram-exact-read" });
+  assert.deepEqual(selected.evidence, outcome.evidence);
+  assert.equal(selected.error.details.process.providerCode, "TELEGRAM_EXACT_READ_UNAVAILABLE");
+  assert.doesNotMatch(JSON.stringify(selected.error), /PRIVATE_CANARY/u);
   const foreignFixture = await createFixture(t);
   const foreign = await foreignFixture.run({ innerExitStyle: "telegram-exact-read" });
   assert.equal(foreign.error.details.process.providerCode, undefined);

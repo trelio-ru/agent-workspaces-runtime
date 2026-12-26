@@ -14,12 +14,13 @@ import { buildLocalTaskReadToolResult, buildMcpTaskBatchContinuation, buildMcpWo
   fitsMcpTaskReadResult, isMcpWorkspaceFilesPage, selectMcpTaskReadBatch } from "./trelio-task-read-budget.mjs";
 import { parseHostRuntimeRecoveryError } from "./trelio-host-runtime-recovery.mjs";
 import diagnosticContract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
-import { rememberDiagnosticDetail, readDiagnosticDetail, diagnosticValueType, parseBrowserFailureEvidence } from "./trelio-diagnostic-observation.mjs";
-import { failedSkillFrame, SKILL_REFUSAL_MAX_BYTES, processDiagnosticEvidence, isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError, skillOutputFailureCode,
+import { rememberDiagnosticDetail, readDiagnosticDetail, diagnosticValueType, parseBrowserFailureEvidence, isCompleteSkillDiagnostic } from "./trelio-diagnostic-observation.mjs";
+import { isSkillDiagnostic, SKILL_DIAGNOSTIC_CONTRACT } from "./trelio-agent-skill-budget.mjs";
+import { failedSkillFrame, legacySkillFailureCode, SKILL_REFUSAL_MAX_BYTES, processDiagnosticEvidence, isTelegramExactRead, parseProcessDiagnostic, ProcessDiagnosticError, skillOutputFailureCode,
   TELEGRAM_EXACT_READ_MESSAGE } from "./trelio-process-diagnostics.mjs";
 import { parseBridgeHttpDiagnostic, runtimeAdmissionRecovery, bridgeHttpDiagnosticCode } from "./trelio-bridge-http-diagnostics.mjs";
 import { secretBrowserPreflightTimeoutMessage } from "./trelio-secret-browser-native.mjs";
-import { parseVisualSkillOutput } from "./trelio-visual-result.mjs";
+import { parseVisualSkillOutput, visualRefusalEvidence, VISUAL_RESULT_KIND } from "./trelio-visual-result.mjs";
 import { BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_HELP, encodeSkillInput, isSkillBrowserText, isSkillBrowserTextCommand } from "./trelio-browser-session.mjs";
 import { ACCOUNT_SELECTION_FAILURES, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, splitAccountArguments } from "./trelio-skill-accounts.mjs";
 import {
@@ -11842,46 +11843,94 @@ const truncateWorkspaceActionOutput = (value) => {
     : `${sliceUtf16CodePoints(output, 0, 64 * 1024)}\n[output truncated]`;
 };
 
-// The public providers below use complete JSON refusals. Check the exact
-// vocabulary first. A prefix only narrows that list to the invoked provider,
-// never admits a new code. Host observation markers cannot be supplied by
-// the provider. No provider identity or text leaves this function.
-const searchProviders = new Set(["bing-search", "consultant-plus", "deepseek-search", "duckduckgo-search",
+// The current catalog binds exact public release codes to their adapters.
+// Earlier releases also had a few broader outcomes. Retain those labels for
+// the server's coverage report without turning them into precise diagnoses.
+const oldSearchAdapters = new Set(["bing-search", "consultant-plus", "deepseek-search", "duckduckgo-search",
   "gigachat", "perplexity-search", "yandex-search"]);
-const providerFamilies = new Map([
-  ["google-editors-web", "EDITORS_"], ["yandex-editors-web", "YAE_"], ["google-calendar-web", "CALENDAR_"],
-  ["email-imap-smtp", "EMAIL_"], ["max-web", "MAX_"], ["audio-transcription", "AUDIO_"],
+const legacySkillReasons = new Map([
+  ["google-editors-web", ["EDITORS_ACTION_UNKNOWN", "EDITORS_RUNTIME_FAILED"]],
+  ["yandex-editors-web", ["YAE_ACTION_UNKNOWN", "YAE_BROWSER_REFUSED", "YAE_RUNTIME_FAILED"]],
+  ["google-calendar-web", ["CALENDAR_UI_UNAVAILABLE"]],
+  ["email-imap-smtp", ["EMAIL_MONITOR_UNAVAILABLE", "EMAIL_REFERENCE_UNAVAILABLE", "EMAIL_ACK_UNAVAILABLE"]],
+  ["max-web", ["MAX_ASSIST_SESSION_UNAVAILABLE", "MAX_SERVICE_HTTP_ERROR"]],
+  ["telegram-web", ["TELEGRAM_ASSIST_SESSION_UNAVAILABLE"]],
+  ["telegram-mtproto", ["TELEGRAM_ACTION_OUTCOME_UNKNOWN", "TELEGRAM_ACK_OUTCOME_UNKNOWN",
+    "TELEGRAM_MONITOR_UNAVAILABLE", "TELEGRAM_ACK_UNAVAILABLE"]],
+  ["audio-transcription", ["AUDIO_SOURCE_INPUT_INVALID", "AUDIO_DIARIZATION_INTEGRITY_FAILED",
+    "AUDIO_SOURCE_SNAPSHOT_CHANGED", "AUDIO_SETUP_FAILED"]],
 ]);
-const reviewedSkillCode = (skillId, code) => {
-  if (!diagnosticContract.detailEvidence.skillReasons.includes(code)) return false;
-  if (code === "VISUAL_PROFILE_TOO_LARGE") return true;
-  if (code.startsWith("TELEGRAM_")) {
-    const web = code.startsWith("TELEGRAM_ASSIST_") || ["TELEGRAM_INVALID_IDENTITY", "TELEGRAM_WEB_SESSION_UNVERIFIED"].includes(code);
-    return skillId === (web ? "telegram-web" : "telegram-mtproto");
+const canonicalSkillCode = code => typeof code === "string" && /^[a-z][a-z0-9_]{1,79}$/u.test(code)
+  ? code.toUpperCase() : code;
+const reviewedSkillReason = (skillId, frame) => {
+  // A v1 diagnostic is data, never an instruction. Project only its code.
+  // A different top-level code or two competing envelopes cannot establish
+  // one cause. Do not mine messages, arbitrary nested errors or failed checks.
+  const diagnostics = [frame.diagnostic, frame.details?.diagnostic].filter(value =>
+    value?.contract === SKILL_DIAGNOSTIC_CONTRACT);
+  if (diagnostics.length > 1) return "REFUSAL_AMBIGUOUS";
+  const [diagnostic] = diagnostics;
+  if (diagnostic && !isSkillDiagnostic(diagnostic)) return "REFUSAL_INVALID_FRAME";
+  // Current serializers retain the old errorCode/error object for local
+  // consumers even when a cause refines that former catch-all. Interpret
+  // the legacy slot only when the canonical envelope has no top-level code.
+  const codes = [frame.code === undefined ? legacySkillFailureCode(frame, skillId) : frame.code, diagnostic?.code]
+    .filter(value => value !== undefined).map(canonicalSkillCode);
+  if (new Set(codes).size > 1) return "REFUSAL_AMBIGUOUS";
+  const [code] = codes;
+  if (typeof code !== "string" || !code) return "REFUSAL_CODE_MISSING";
+  const { skillReasons, skillAdapters } = diagnosticContract.detailEvidence;
+  if (!skillReasons.includes(code) || code.startsWith("REFUSAL_")) return "REFUSAL_CODE_UNREVIEWED";
+  // The portable vocabulary also works for private skills. No private name,
+  // account or provider-specific code is needed on either side of the wire.
+  if (code.startsWith("SKILL_")) {
+    return isCompleteSkillDiagnostic(diagnostic, code) ? code : "REFUSAL_CODE_UNREVIEWED";
   }
-  const family = searchProviders.has(skillId) ? "MANAGED_SEARCH_" : providerFamilies.get(skillId);
-  return family !== undefined && code.startsWith(family);
+  if (code === BROWSER_PROFILE_LIMIT_ERROR ||
+      Object.hasOwn(skillAdapters, skillId) && skillAdapters[skillId].includes(code) ||
+      legacySkillReasons.get(skillId)?.includes(code) ||
+      oldSearchAdapters.has(skillId) && code === "MANAGED_SEARCH_RUNTIME_FAILED") return code;
+  return "REFUSAL_CODE_UNREVIEWED";
+};
+
+// The bridge removes local account selectors before inspecting the provider
+// command. Use that same parser here: a leading selector must not invalidate
+// an exact Telegram diagnosis or expose a protected pipe to generic parsing.
+const exactTelegramInvocation = invocation => {
+  if (invocation.operation !== "skill_run" || invocation.parameters.skillId.trim() !== "telegram-mtproto") return false;
+  try {
+    return isTelegramExactRead("telegram-mtproto", splitAccountArguments(invocation.parameters.arguments ?? []).providerArguments);
+  } catch { return false; }
 };
 
 // Called only after parsing the bridge's final process frame. The remaining
 // stderr must itself be one complete refusal, just like stdout. Do not scan
 // logs for a JSON substring or join pipes. Two failures are ambiguous.
-const refusalReason = (error, invocation) => {
-  if (error.code !== 1 || error.killed || error.signal) return "REFUSAL_INCOMPLETE";
-  if (invocation.operation !== "skill_run") return "REFUSAL_PROTECTED";
-  const { skillId, arguments: args } = invocation.parameters;
-  if (isTelegramExactRead(skillId, args)) return "REFUSAL_PROTECTED";
+const skillEvidence = reason => ({ kind: "skill", stage: "skill_run", reason });
+const refusalEvidence = (error, invocation) => {
+  if (error.code !== 1 || error.killed || error.signal) return skillEvidence("REFUSAL_INCOMPLETE");
+  if (invocation.operation !== "skill_run") return skillEvidence("REFUSAL_PROTECTED");
+  const skillId = invocation.parameters.skillId.trim();
+  if (exactTelegramInvocation(invocation)) return skillEvidence("REFUSAL_PROTECTED");
   const last = error.stderr.trimEnd().lastIndexOf("\n");
   const stderr = last < 0 ? "" : error.stderr.slice(0, last);
   const pipes = [error.stdout, stderr].filter(pipe => typeof pipe === "string" && pipe.trim());
-  if (!pipes.length) return "REFUSAL_EMPTY";
-  if (pipes.some(pipe => Buffer.byteLength(pipe) > SKILL_REFUSAL_MAX_BYTES)) return "REFUSAL_OVERSIZED";
-  const frames = pipes.map(failedSkillFrame).filter(Boolean);
-  if (!frames.length) return "REFUSAL_INVALID_FRAME";
-  if (frames.length > 1) return "REFUSAL_AMBIGUOUS";
-  const { code } = frames[0];
-  if (typeof code !== "string" || !code) return "REFUSAL_CODE_MISSING";
-  return reviewedSkillCode(skillId, code) ? code : "REFUSAL_CODE_UNREVIEWED";
+  if (!pipes.length) return skillEvidence("REFUSAL_EMPTY");
+  if (pipes.some(pipe => Buffer.byteLength(pipe) > SKILL_REFUSAL_MAX_BYTES)) return skillEvidence("REFUSAL_OVERSIZED");
+  const frames = pipes.map(pipe => failedSkillFrame(pipe, skillId)).filter(Boolean);
+  // Some adapters forward the same visual response with a non-zero exit.
+  // Validate the complete stdout DTO exactly as on the success transport.
+  // Recovery, framing errors and the outer process status remain untouched.
+  if (error.stdout?.includes(VISUAL_RESULT_KIND)) {
+    let visual;
+    try { visual = parseVisualSkillOutput(error.stdout); } catch { /* No valid visual evidence. */ }
+    if (visual?.kind === VISUAL_RESULT_KIND && visual.state === "error") {
+      return frames.length ? skillEvidence("REFUSAL_AMBIGUOUS") : visualRefusalEvidence(visual);
+    }
+  }
+  if (!frames.length) return skillEvidence("REFUSAL_INVALID_FRAME");
+  if (frames.length > 1) return skillEvidence("REFUSAL_AMBIGUOUS");
+  return skillEvidence(reviewedSkillReason(skillId, frames[0]));
 };
 
 export const workspaceProcessEvidence = (details, error, invocation) => {
@@ -11889,17 +11938,17 @@ export const workspaceProcessEvidence = (details, error, invocation) => {
   // Prefer the trusted exit decoder (in particular protected Telegram). The
   // fallback is telemetry only. It never authorizes recovery or a replay.
   if (evidence.reason !== "unknown" || !details.failureCode.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")) return evidence;
-  return { kind: "skill", stage: "skill_run", reason: refusalReason(error, invocation) };
+  return refusalEvidence(error, invocation);
 };
 
 const workspaceActionProcessDiagnostic = (error, operation) => parseProcessDiagnostic(error?.stderr, {
   // The bridge's final error handler exits with 1. A killed process, a
   // cancelled call or a maxBuffer error cannot certify a complete long pipe.
-  completedSkillRun: operation === "skill_run" && error?.code === 1 && !error.killed && !error.signal,
+  completedSkillRun: ["skill_run", "secret_skill_run"].includes(operation) && error?.code === 1 && !error.killed && !error.signal,
 });
 
 export const workspaceActionFailureCode = (
-  error, operation, processDiagnostic = workspaceActionProcessDiagnostic(error, operation),
+  error, operation, processDiagnostic = workspaceActionProcessDiagnostic(error, operation), skillId,
 ) => {
   // A failed signed skill can emit one JSON error before the bridge reports
   // its exit. Extract only these fixed categories, never message/details,
@@ -11910,7 +11959,7 @@ export const workspaceActionFailureCode = (
   if (operation === "skill_run" && Number.isInteger(error?.code) && error.code > 0
     && !error.killed && !error.signal && (!processDiagnostic || processDiagnostic.failureCode.startsWith("TRELIO_SKILL_RUNTIME_EXIT_"))) {
     const code = skillOutputFailureCode(error.stdout);
-    if (providerCodes.includes(code)) return code;
+    if (providerCodes.includes(code) && (code === BROWSER_PROFILE_LIMIT_ERROR || skillId === "max-web")) return code;
   }
   if (processDiagnostic) return processDiagnostic.failureCode;
   const httpDiagnostic = parseBridgeHttpDiagnostic(error?.stderr);
@@ -12711,7 +12760,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     let processDiagnostic = workspaceActionProcessDiagnostic(error, invocation.operation);
     const exactReadDiagnostic = processDiagnostic?.diagnostic
       && invocation.operation === "skill_run" && error?.code === 1 && !error.killed && !error.signal
-      && isTelegramExactRead(invocation.parameters.skillId, invocation.parameters.arguments);
+      && exactTelegramInvocation(invocation);
     if (exactReadDiagnostic) {
       // Keep the established action wrapper and exit bucket. Only the
       // validated provider fields reach MCP, never the child's other output.
@@ -12723,12 +12772,13 @@ export const executeTrelioWorkspaceActionOperation = async (
       rememberDiagnosticDetail(actionError, processDiagnosticEvidence(processDiagnostic));
       throw actionError;
     }
-    if (processDiagnostic?.diagnostic) {
-      // A lookalike frame from a different command carries no exact-read evidence.
-      const { diagnostic, providerCode, ...processOnly } = processDiagnostic;
+    const skillId = invocation.operation === "skill_run" ? invocation.parameters.skillId.trim() : undefined;
+    if (processDiagnostic?.diagnostic || processDiagnostic?.providerCode && skillId !== "telegram-mtproto") {
+      // A lookalike frame from a different adapter carries no Telegram evidence.
+      const { diagnostic, providerCode, retryAfterSeconds, ...processOnly } = processDiagnostic;
       processDiagnostic = processOnly;
     }
-    const failureCode = workspaceActionFailureCode(error, invocation.operation, processDiagnostic);
+    const failureCode = workspaceActionFailureCode(error, invocation.operation, processDiagnostic, skillId);
     const httpDiagnostic = parseBridgeHttpDiagnostic(error?.stderr);
     const runtime = httpDiagnostic?.runtime;
     const recovery = runtimeAdmissionRecovery(runtime, invocation.operation);

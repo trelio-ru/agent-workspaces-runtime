@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { standaloneBrowserCommand, visualStatus } from "../host-runtime/scripts/trelio-visual-result.mjs";
 import { runVisualSession } from "../host-runtime/scripts/trelio-visual-session.mjs";
+import { SKILL_DIAGNOSTIC_CASES, SKILL_DIAGNOSTIC_CONTRACT, SKILL_DIAGNOSTIC_FILE } from "../host-runtime/scripts/trelio-agent-skill-budget.mjs";
 
 import {
   AGENT_SKILL_ROUTING_INSTRUCTIONS,
@@ -590,7 +591,7 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     browserConnectionId: "11111111-1111-4111-8111-111111111111",
     loadCatalogPermissions: async () => { throw Error("no backend"); },
     callTool: async () => assert.fail("the standalone browser cannot dispatch a skill or native tool"),
-    recordDiagnostic: (tool, args, code) => diagnostics.push({ tool, args, code }),
+    recordDiagnostic: (tool, args, code, options) => diagnostics.push({ tool, args, code, evidence: options?.evidence }),
     runBrowser: async options => {
       calls.push(options);
       return { kind: "trelio.visual-browser/v1", state: "ready", reason: "none" };
@@ -771,12 +772,14 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   }
   assert.equal(calls.length, 4);
   // The same spelling from an already invoked worker cannot prove that
-  // dispatch was skipped. Its protocol refusal must stay opaque.
+  // dispatch was skipped. Only its closed worker reason may be recorded.
   const workerFailure = await dispatch(threadId, click, {
     runBrowser: async () => ({ kind: "trelio.visual-browser/v1", state: "error", reason: "invalid_input" }),
   });
   assert.equal(workerFailure.result.isError, true);
   assert.equal(diagnostics.at(-1).code, "REMOTE_MCP_PROVIDER_ERROR");
+  assert.deepEqual(diagnostics.at(-1).evidence,
+    { kind: "visual", stage: "visual_result", reason: "invalid_input", count: 1 });
   assert.ok(diagnostics.every(event => event.tool === name && event.args === undefined));
 
   const generic = { codexMcpRuntime: false, clientInfo: { name: "claude-code" } };
@@ -1281,6 +1284,34 @@ test("private metadata resolves from exact source or one complete editable draft
   assert.throws(() => resolveCompanySkillPublicationMetadata({ title: " " }, common, current));
 });
 
+const privateDiagnosticInstructions = declaration => [
+  "New private instruction", "```trelio-diagnostics",
+  JSON.stringify({ contract: SKILL_DIAGNOSTIC_CONTRACT, readOnly: true, ...declaration }), "```",
+].join("\n");
+
+test("private candidates stop before E2EE when a mandatory diagnostic is absent or invalid", async () => {
+  const markdown = privateDiagnosticInstructions({ mode: "markdown", checks: ["Read current status"] });
+  for (const operation of ["create", "publish"]) {
+    for (const [execution, instructionsMarkdown] of [
+      [{ kind: "markdown" }, "PRIVATE_CANARY"],
+      [{ kind: "remote_mcp" }, markdown],
+      [{ kind: "remote_mcp" }, privateDiagnosticInstructions({ mode: "remote_mcp", host: ["Check host"], provider: [] })],
+      ...[[], [{ path: SKILL_DIAGNOSTIC_FILE, mode: 0o644, bytes: Buffer.from("PRIVATE_CANARY") }]].map(files =>
+        [{ kind: "runtime", parsedPackage: { runtimeVersion: "1.0.0", files }, packageBytes: Buffer.from("PRIVATE_CANARY") }, markdown]),
+    ]) {
+      // No encryption keys or I/O are available. A missing guard would run
+      // into the encryption layer instead of the typed publication refusal.
+      await assert.rejects(protectPublicationDraft({ operation, draft: { instructionsMarkdown }, execution }), error => {
+        assert.equal(error.code, execution.kind === "runtime" ? "AGENT_SKILL_MANAGEMENT_INVALID_PACKAGE" : "AGENT_SKILL_MANAGEMENT_INVALID_INPUT");
+        assert.match(error.message, /trelio.skill-diagnostic\/v1/u);
+        assert.doesNotMatch(error.message, /PRIVATE_CANARY/u);
+        return true;
+      });
+      if (execution.packageBytes) assert.ok(execution.packageBytes.every(byte => !byte));
+    }
+  }
+});
+
 test("private release binds the reviewed metadata to its encrypted payload and plan hash", async () => {
   const { webcrypto, randomUUID } = await import("node:crypto");
   const { decryptCompanyPayload } = await import("../host-runtime/scripts/trelio-company-encryption.mjs");
@@ -1291,8 +1322,10 @@ test("private release binds the reviewed metadata to its encrypted payload and p
     device: { privateKeys: { signingPrivateKey: signing.privateKey } } };
   const draft = { skillSlug: "weekly-report", version: "1.1.0", title: "New private title", description: "New private description",
     routingSummary: "Read synthetic weekly report records.",
-    searchTerms: ["weekly report"], instructionsMarkdown: "New private instruction", summary: "Updated copy", changeReason: "Current source", expectedCurrentReleaseId: randomUUID() };
+    searchTerms: ["weekly report"], instructionsMarkdown: privateDiagnosticInstructions({ mode: "markdown",
+      checks: ["New private check"] }), summary: "Updated copy", changeReason: "Current source", expectedCurrentReleaseId: randomUUID() };
   const protectedDraft = await protectPublicationDraft({ operation: "publish", companyEncryption, draft, execution: { kind: "markdown" } });
+  assert.equal(protectedDraft.draft.execution.diagnosticContract, SKILL_DIAGNOSTIC_CONTRACT);
   assert.equal(protectedDraft.encryptedPayloads.length, 1);
   assert.doesNotMatch(JSON.stringify(protectedDraft), /New private/u);
   const opened = await decryptCompanyPayload({ encryptedPayload: protectedDraft.encryptedPayloads[0], scopePrivateKey: scope.privateKey,
@@ -1303,6 +1336,38 @@ test("private release binds the reviewed metadata to its encrypted payload and p
   assert.equal(opened.values.routing_summary, draft.routingSummary);
   assert.match(protectedDraft.draft.routingSummary, /^~e1:[a-f0-9-]{36}:routing_summary~$/u);
   const apply = { companySlug: "acme", ...protectedDraft };
+  assert.notEqual(fingerprintCompanySkillApplyPlan("publish", apply), fingerprintCompanySkillApplyPlan("publish", {
+    ...apply, draft: { ...apply.draft, execution: { kind: "markdown" } } }));
+  const remote = await protectPublicationDraft({ operation: "publish", companyEncryption,
+    draft: { ...draft, instructionsMarkdown: privateDiagnosticInstructions({ mode: "remote_mcp",
+      host: ["New private host check"], provider: ["New private provider check"] }) },
+    execution: { kind: "remote_mcp", remoteMcpConfig: { endpoint: "https://fixture.invalid" }, remoteMcpMinimumHostVersion: "3.0.0" } });
+  assert.equal(remote.draft.execution.diagnosticContract, SKILL_DIAGNOSTIC_CONTRACT);
+  assert.doesNotMatch(JSON.stringify(remote), /New private|fixture\.invalid/u);
+  // Assemble and parse a real package. The synthetic source must never
+  // execute during publication or escape the encrypted transport.
+  const { parseAndValidateAgentSkillPackage } = await import("../host-runtime/scripts/trelio-workspace.mjs");
+  const { createHash } = await import("node:crypto");
+  const tests = Object.fromEntries(Object.entries(SKILL_DIAGNOSTIC_CASES).map(([scenario, code]) => [scenario, {
+    contract: SKILL_DIAGNOSTIC_CONTRACT, code, category: "runtime", operationKind: "write", operation: "diagnose",
+    stage: "request", outcome: "unknown", checks: [{ check: "TEST", result: "failed", code }],
+    evidence: scenario === "timeout" ? { timedOut: true } : scenario === "provider_5xx" ? { httpStatus: 503 } : {},
+    versions: { skill: "1.0.0", host: null, platform: "unknown" },
+    recovery: { action: "read_status", retry: "forbidden", diagnosticComplete: true },
+  }]));
+  const declaration = { contract: SKILL_DIAGNOSTIC_CONTRACT, mode: "diagnose", readOnly: true, bounded: true, redaction: true, tests };
+  const entry = (path, content) => ({ path, mode: 0o644,
+    sha256: createHash("sha256").update(content).digest("hex"), contentBase64: Buffer.from(content).toString("base64") });
+  const packageBytes = Buffer.from(JSON.stringify({ format: "trelio-agent-skill-package/v1",
+    skill: { id: "private-test", runtimeVersion: "1.0.0" }, entrypoint: { path: "main.mjs", interpreter: "node" },
+    capabilities: [], files: [entry("main.mjs", 'throw Error("PRIVATE_CANARY")'), entry(SKILL_DIAGNOSTIC_FILE, JSON.stringify(declaration))] }));
+  const parsedPackage = parseAndValidateAgentSkillPackage(packageBytes);
+  const runtime = await protectPublicationDraft({ operation: "publish", companyEncryption, draft,
+    execution: { kind: "runtime", artifactId: randomUUID(), minimumHostVersion: "3.0.0",
+      packageBytes, parsedPackage, manifest: buildRuntimeManifest(parsedPackage) } });
+  assert.equal(runtime.draft.execution.diagnosticContract, SKILL_DIAGNOSTIC_CONTRACT);
+  assert.ok(packageBytes.every(byte => !byte));
+  assert.doesNotMatch(JSON.stringify(runtime), /New private|PRIVATE_CANARY|SKILL_REQUEST_TIMEOUT|trelio-diagnostics\.json/u);
   assert.notEqual(fingerprintCompanySkillApplyPlan("publish", apply), fingerprintCompanySkillApplyPlan("publish", {
     ...apply, draft: { ...apply.draft, title: "~e1:foreign:title~" } }));
 });
@@ -1570,6 +1635,19 @@ test("Remote MCP v5 presents only marked writes and retains the managed owner fe
     { code: "REMOTE_MCP_TOOL_NOT_ALLOWED" });
   await callRemoteTool("https://trelio.ru", resolved, "update_order", {}, options);
   await callRemoteTool("https://trelio.ru", resolved, "publish_order", {}, options);
+  // A lost result can follow a completed write. A JSON-RPC result alone
+  // cannot count as a successful MCP receipt or trigger another dispatch.
+  for (const malformed of [null, [], { isError: "false", content: [] }]) {
+    let dispatched = 0;
+    await assert.rejects(callRemoteTool("https://trelio.ru", resolved, "update_order", {}, {
+      ...options, httpRequest: async request => {
+        if (request.payload.method !== "tools/call") return httpRequest(request);
+        dispatched++;
+        return { message: { jsonrpc: "2.0", id: request.payload.id, result: malformed } };
+      },
+    }), { code: "REMOTE_MCP_INVALID_RESPONSE" });
+    assert.equal(dispatched, 1);
+  }
   await callRemoteTool("https://trelio.ru", resolved, "update_order", {}, {
     ...options,
     confirmWrite: async () => {},
@@ -2090,6 +2168,35 @@ const strictReadOnlyTool = (name) => ({
     readOnlyHint: true,
     destructiveHint: false,
   },
+});
+
+test("visual skill refusals retain their own reason before MCP projection, without trusting external JSON", async () => {
+  const name = "continue_trelio_workspace_action";
+  for (const [visual, stage, reason] of [
+    [visualStatus("error", "stale_frame"), "visual_result", "stale_frame"],
+    [visualStatus("error", "operation_failed", { diagnostic: {
+      stage: "worker_spawn", code: "worker_unavailable", causeCode: "ENOENT" } }), "visual_startup", "ENOENT"],
+    [visualStatus("error", "navigation_blocked", { attachmentDiagnostic: {
+      stage: "redirect", code: "origin_not_allowed", originSha256: "a".repeat(64) } }), "visual_attachment", "origin_not_allowed"],
+  ]) {
+    const events = [];
+    const message = { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name, arguments: { schemaVersion: 1, operation: "skill_run", parameters: {} } } };
+    const recordDiagnostic = (_tool, _args, code, options) => events.push([code, options?.evidence]);
+    const reply = await handleLocalMcpMessage(message, {
+      callTool: (origin, method, args, options) => handleToolCall(origin, method, args, {
+        ...options, workspaceActionOperation: async () => ({ operation: "skill_run", visual }),
+      }), recordDiagnostic,
+    });
+    assert.equal(reply.result.isError, true);
+    assert.equal(JSON.parse(reply.result.content[0].text).reason, visual.reason);
+    assert.deepEqual(events, [["REMOTE_MCP_PROVIDER_ERROR", { kind: "visual", stage, reason, count: 1 }]]);
+    await handleLocalMcpMessage(message, {
+      callTool: async () => ({ ...structuredClone(reply.result), structuredContent: { ...visual, code: "SKILL_ACCESS_DENIED" } }),
+      recordDiagnostic,
+    });
+    assert.deepEqual(events.at(-1), ["REMOTE_MCP_PROVIDER_ERROR", undefined]);
+  }
 });
 
 test("the Remote MCP text wrapper preserves provider refusals in closed telemetry", async () => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { sliceUtf16CodePoints, readUtf16TextChunk } from "./trelio-context-search-matching.mjs";
-import { AGENT_SKILL_GUIDES_MINIMUM_HOST, normalizeAgentSkillInstructions, normalizeAgentSkillRoutingSummary, AgentSkillInstructionBudgetError, readAgentSkillSourceMetadata } from "./trelio-agent-skill-budget.mjs";
+import { AGENT_SKILL_GUIDES_MINIMUM_HOST, normalizeAgentSkillInstructions, normalizeAgentSkillRoutingSummary, AgentSkillInstructionBudgetError, readAgentSkillSourceMetadata,
+  assertSkillPublicationDiagnostics, SKILL_DIAGNOSTIC_CONTRACT, SKILL_DIAGNOSTIC_FILE } from "./trelio-agent-skill-budget.mjs";
 import { SKILL_FIRST_ROUTING } from "./trelio-agent-guidance-search.mjs";
 import { buildLocalTaskReadToolResult, fitsMcpTaskReadResult } from "./trelio-task-read-budget.mjs";
 import { withNativeCodexBridge, connectionResource, withMcpConnection } from "./trelio-runtime-chat-binding.mjs";
@@ -2874,14 +2875,23 @@ export const readRemoteMcpContext = async (origin, resolved, request, {
 const isPublishedRemoteRead = (config, toolName) =>
   (config.toolPolicy?.readTools ?? config.allowedTools)?.includes(toolName) === true;
 
-const dispatchRemoteTool = async ({ credential, session, httpRequest, toolName, args, signal }) =>
-  assertJsonRpcResult(await httpRequest({
+const dispatchRemoteTool = async ({ credential, session, httpRequest, toolName, args, signal }) => {
+  const result = assertJsonRpcResult(await httpRequest({
     config: session.wireConfig, credential, sessionId: session.sessionId,
     payload: {
       jsonrpc: "2.0", id: session.nextRequestId(), method: "tools/call",
       params: { name: toolName, arguments: args },
     },
   }, { signal }), `tools/call ${toolName}`);
+  // JSON-RPC permits null, but it cannot carry an MCP CallToolResult. Do
+  // not acknowledge a malformed reply as OK or imply that a pending write
+  // failed before dispatch. Keep this check after the existing replay fence.
+  if (!result || typeof result !== "object" || Array.isArray(result)
+    || Object.hasOwn(result, "isError") && typeof result.isError !== "boolean") {
+    throw new RemoteMcpHostError("REMOTE_MCP_INVALID_RESPONSE", "Remote MCP не вернул корректный результат вызова.");
+  }
+  return result;
+};
 
 export const doctorWithCredential = async (
   resolved,
@@ -4153,12 +4163,42 @@ export const resolveCompanySkillPublicationMetadata = (input, common, current = 
   };
 };
 
+// Run the canonical publication validator over the actual draft before
+// preparing an apply plan. The server cannot inspect E2EE ciphertext. In
+// particular, do not accept an author's assertion or execute an uploaded CLI.
+// Reuse has no local package: only the backend can check the previous release
+// pinned by expectedCurrentReleaseId. Legacy installs stay runnable.
+const validateCompanySkillPublication = (draft, execution) => {
+  if (execution.kind === "runtime_reuse") return;
+  try {
+    const parsed = execution.parsedPackage;
+    // Parsing and tenant rebinding already verified the package's paths and
+    // hashes. Re-encode just the bounded diagnostic member, never the rest
+    // of a potentially large company package or an oversized declaration.
+    const runtimePackage = execution.kind === "runtime" ? {
+      skill: { runtimeVersion: parsed.runtimeVersion },
+      files: parsed.files.filter(file => file.path === SKILL_DIAGNOSTIC_FILE && file.bytes.length <= 64 * 1024)
+        .map(file => ({ path: file.path, mode: file.mode, contentBase64: file.bytes.toString("base64") })),
+    } : null;
+    assertSkillPublicationDiagnostics({
+      instructionsMarkdown: draft.instructionsMarkdown, remoteMcp: execution.kind === "remote_mcp", runtimePackage,
+    });
+  } catch (error) {
+    execution.packageBytes?.fill(0);
+    // The shared validator emits only fixed contract labels, never source
+    // excerpts, credentials, diagnostic samples or package paths.
+    throw new RemoteMcpHostError(execution.kind === "runtime"
+      ? "AGENT_SKILL_MANAGEMENT_INVALID_PACKAGE" : "AGENT_SKILL_MANAGEMENT_INVALID_INPUT", error.message);
+  }
+};
+
 export const protectPublicationDraft = async ({
   operation,
   companyEncryption,
   draft,
   execution,
 }) => {
+  validateCompanySkillPublication(draft, execution);
   const entityId = crypto.randomUUID();
   const values = {
     title: draft.title,
@@ -4237,12 +4277,15 @@ export const protectPublicationDraft = async ({
       summary: buildCompanyEncryptedTextMarker(entityId, "summary"),
       changeReason: buildCompanyEncryptedTextMarker(entityId, "change_reason"),
       contentProtection: "company_e2ee_v1",
-      execution: protectedExecution,
+      // This fixed version becomes part of the exact reviewed plan hash.
+      // No private evidence or tests leave the encrypted publication.
+      execution: { ...protectedExecution, diagnosticContract: SKILL_DIAGNOSTIC_CONTRACT },
     },
   };
 };
 
 const buildPlainPublicationDraft = ({ draft, execution }) => {
+  validateCompanySkillPublication(draft, execution);
   const runtimePackage = execution.kind === "runtime"
     ? {
         artifactId: execution.artifactId,
@@ -8663,7 +8706,10 @@ export const handleLocalMcpMessage = async (
         secretAdmission ? LEGACY_RUNTIME_ADMISSION_CODE
           : browserInputRejected ? "REMOTE_MCP_INVALID_INPUT"
           : nativeRefusal ? nativeMcpDiagnosticCode(value, nativeTool)
-          : providerRefused ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK"); }
+          : providerRefused ? "REMOTE_MCP_PROVIDER_ERROR" : transferPending ? "ROUTED" : "OK",
+        // The browser and visual skills know their own refusal before
+        // wrapping it as text. Read the original receipt, never provider JSON.
+        providerRefused && !browserInputRejected ? { evidence: readDiagnosticDetail(value) } : undefined); }
       catch { /* Keep original result. */ }
       return {
         jsonrpc: "2.0",

@@ -6,7 +6,9 @@ company, user, chat and retry identity through reservation, PUT and recovery.
 
 Remote MCP diagnostics preserve the provider's outer `isError` before wrapping
 the result for text delivery. Count it once as the fixed provider code. Keep
-the original receipt and omit provider data from telemetry.
+the original receipt and omit provider data from telemetry. Local visual
+refusals retain their validated reason before text delivery, including transfer
+receipts. Never infer that reason from a remote reply.
 [Contract](docs/agent-skills-and-secrets.md#remote-mcp).
 
 
@@ -1770,6 +1772,9 @@ publication tooling также остаются вне этого публичн
   container types/known keys and collector/journal phases under the SAME paired
   counters. Old servers strip details only; preserve UUIDs, bounds and retries.
   The canonical vocabulary is backend-owned; see the same diagnostics contract.
+  Match skill refusals to exact adapter codes or validated portable diagnostics.
+  Negotiate the reason catalog and operations independently. Roll over paired
+  counters together at the detail limit. [Contract](docs/agent-workspace-runtime.md#closed-runtime-diagnostic-details).
   Preserve account_selection only for the reserved pre-dispatch skill_run
   refusal. Keep the child count, omit account data and never replay a call.
   Retain typed review, decision and delegation refusals through native MCP.
@@ -2579,6 +2584,8 @@ namespace команд и URI карточек доступны старым к�
   upload. It derives structural member IDs from the same encrypted document
   and leaves native ACL, notifications and original idempotency to the backend.
 - Metadata create/release: [единый draft и source reader](docs/agent-workspace-runtime.md#private-skill-metadata).
+  До шифрования нового пакета и инструкций применяй общий generated validator
+  диагностики. Не запускай загруженный код и не меняй чтение прежних версий.
 - Основная инструкция новой публикации ограничена 16 КиБ UTF-8 до encryption.
   Полный `get_agent_skill` после hydration/projection и final text delivery
   ограничен 40 000 байтами. Text adapters используют

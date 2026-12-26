@@ -85,7 +85,18 @@ test("ordinary exact Telegram read forwards a complete closed refusal and drops 
     });
     return true;
   });
+  const portableCode = "SKILL_ARGUMENTS_INVALID";
+  await write(JSON.stringify({ ok: false, code: portableCode, diagnostic: skillDiagnostic(portableCode), error: "PRIVATE" }));
+  await assert.rejects(run(["read", "--link=https://example.test"]), error => {
+    const frame = formatBridgeCommandError(error);
+    assert.doesNotMatch(frame, /PRIVATE/u);
+    assert.deepEqual(processDiagnosticEvidence(parseProcessDiagnostic("Ошибка: " + frame)),
+      { kind: "skill", stage: "skill_run", reason: portableCode });
+    return true;
+  });
   for (const stderr of [JSON.stringify({ ...payload, ok: true }),
+    JSON.stringify({ ok: false, code: portableCode }),
+    JSON.stringify({ ok: false, code: portableCode, diagnostic: skillDiagnostic("SKILL_REQUEST_TIMEOUT") }),
     JSON.stringify(payload).slice(0, -1), "x".repeat(65537),
     JSON.stringify({ ...payload, details: { diagnostic: { category: "reference_mismatch", stage: "message_lookup" } } })]) {
     await write(stderr);
@@ -338,6 +349,7 @@ test("journal is bounded content-free input, rejects pollution, expires records 
   try {
     const sample = buildDiagnosticObservation("runtime_hook", {operation:"PreToolUse"}, "TRELIO_WINDOWS_PRIVATE_DPAPI_FAILED", {boundary:"hook"});
     assert.equal(await writeDiagnosticJournal("fixture", {...sample, message:"PRIVATE_CANARY"}, {directory}), "journal_invalid");
+    assert.equal(await writeDiagnosticJournal("fixture", {...sample, id:[sample.id]}, {directory}), "journal_invalid");
     assert.equal(await writeDiagnosticJournal("fixture", sample, {directory}), "queued");
     let read = await readDiagnosticJournal("fixture", {directory}); assert.deepEqual(read.samples,[sample]);
     assert.doesNotMatch(JSON.stringify(read),/PRIVATE_CANARY/);
@@ -547,7 +559,7 @@ test('network and credential-read failures retain their distinct closed boundari
   assert.deepEqual(credential[0],{reason:'credential_unavailable',count:1,details:[{kind:'delivery',stage:'credential',reason:'credential_read_failed',httpStatus:0,count:1}]});
 });
 
-test('detail overflow drops no paired outcomes and keeps every sample inside the unchanged journal byte limit',async()=>{
+test('detail overflow splits paired outcomes and keeps every sample inside the unchanged journal byte limit',async()=>{
   const batches=[];const reporter=createAgentDiagnosticReporter({origin:'https://fixture.invalid',journal:null,delayMs:60000,
     send:async(_origin,samples)=>batches.push(structuredClone(samples))});
   try{
@@ -556,10 +568,14 @@ test('detail overflow drops no paired outcomes and keeps every sample inside the
         reporter.record('continue_trelio_local_action',{route:'context'},'LOCAL_CONTEXT_GENERATION_CHANGED',
           {field,evidence:{kind:'generation',stage:'candidate',reason}});
     await reporter.flush();
-    const sample=batches[0][0];assert.equal(sample.outcomes.reduce((n,row)=>n+row.count,0),30);
-    assert.equal(sample.outcomes.reduce((n,row)=>n+(row.details?.length??0),0),16);
-    assert.ok(sample.outcomes.every(row=>(row.details?.length??0)<=4));assert.ok(isDiagnosticObservation(sample));
-    assert.ok(Buffer.byteLength(JSON.stringify(sample))<=16384);
+    const rows = batches.flat(1).flatMap(sample => sample.outcomes);
+    assert.equal(rows.reduce((n,row)=>n+row.count,0),30);
+    assert.equal(rows.reduce((n,row)=>n+(row.details?.length??0),0),30);
+    for (const sample of batches[0]) {
+      assert.ok(sample.outcomes.reduce((n,row)=>n+(row.details?.length??0),0)<=16);
+      assert.ok(sample.outcomes.every(row=>(row.details?.length??0)<=4));assert.ok(isDiagnosticObservation(sample));
+      assert.ok(Buffer.byteLength(JSON.stringify(sample))<=16384);
+    }
   }finally{reporter.close();}
 });
 
@@ -762,9 +778,10 @@ test("standalone browser reports only the registered name and paired outcomes af
   assert.equal(sample.operation, "unknown");
   assert.deepEqual(sample.outcomes, [
     { code: "OK", field: "unknown", count: 1 },
-    { code: "REMOTE_MCP_PROVIDER_ERROR", field: "unknown", count: 1 },
+    { code: "REMOTE_MCP_PROVIDER_ERROR", field: "unknown", count: 1,
+      details: [{ kind: "visual", stage: "visual_result", reason: "operation_failed", count: 1 }] },
   ]);
-  assert.doesNotMatch(JSON.stringify(sample), /PRIVATE_BROWSER_|navigate|operation_failed/u);
+  assert.doesNotMatch(JSON.stringify(sample), /PRIVATE_BROWSER_|navigate/u);
   assert.ok(!JSON.stringify(sample).includes(sessionId));
   for (const advertised of [true, false]) {
     let output;
@@ -778,6 +795,7 @@ test("standalone browser reports only the registered name and paired outcomes af
       } });
     await transport(origin, [sample]);
     assert.deepEqual(output, { ...sample, tool: advertised ? name : "unknown",
+      outcomes: sample.outcomes.map(({ details, ...row }) => row),
       losses: advertised ? [] : [{ reason: "catalog_mismatch", count: 2 }] });
   }
 });
@@ -1103,4 +1121,169 @@ test("skill refusals distinguish missing, unreviewed and private evidence withou
   }
   sample.outcomes[0].code = "OK";
   assert.equal(isDiagnosticObservation(sample), false);
+});
+
+const skillDiagnostic = code => ({
+  contract: "trelio.skill-diagnostic/v1", code, category: "runtime", operationKind: "read",
+  operation: "probe", stage: "request", outcome: "confirmed_failed",
+  checks: [{ check: "REQUEST", result: "failed" }], evidence: {},
+  versions: { skill: "1.0.0", host: null, platform: "unknown" },
+  recovery: { action: "read_status", retry: "forbidden", diagnosticComplete: true },
+});
+const observedRefusal = (skillId, payload, { pipe = "stdout", exitCode = 1 } = {}) => {
+  const exit = skillRuntimeExitError(exitCode);
+  const output = JSON.stringify(payload);
+  const stderr = (pipe === "stderr" ? output : "") + "\nОшибка: " + formatBridgeCommandError(exit) + "\n";
+  const error = { code: 1, stdout: pipe === "stdout" ? output : "", stderr };
+  return workspaceProcessEvidence(parseProcessDiagnostic(stderr), error, { operation: "skill_run", parameters: { skillId } });
+};
+
+test("reviewed legacy adapters decode only their own complete failing envelope", () => {
+  for (const [skill, payload, expected] of [
+    ["1c-edo", { ok: false, error: { code: "credentials_empty" } }, "CREDENTIALS_EMPTY"],
+    ["apple-calendar", { state: "error", code: "xml_invalid" }, "XML_INVALID"],
+    ["fippo-wrapped", { state: "error", code: "WRAPPED_INPUT_INVALID" }, "WRAPPED_INPUT_INVALID"],
+    ["t-bank", { error: "authorization_cancelled" }, "AUTHORIZATION_CANCELLED"],
+    ["gosuslugi", { error: "account_binding_invalid" }, "ACCOUNT_BINDING_INVALID"],
+    ["whatsapp-web", { error: "absolute_input_required" }, "ABSOLUTE_INPUT_REQUIRED"],
+    ["gas-pravosudie", { error: "authorization_already_started" }, "AUTHORIZATION_ALREADY_STARTED"],
+    ["vk-ads", { error: "account_process_alive" }, "ACCOUNT_PROCESS_ALIVE"],
+    ["email-imap-smtp", { ok: false, code: "email_imap_tls_failed" }, "EMAIL_IMAP_TLS_FAILED"],
+    ["iphone-mirroring", { error: "PRIVATE_CANARY", error_code: "IPHONE_MIRRORING_UNSUPPORTED_PLATFORM" }, "IPHONE_MIRRORING_UNSUPPORTED_PLATFORM"],
+    ["audio-transcription", { ok: false, errorCode: "AUDIO_JOB_INVALID" }, "AUDIO_JOB_INVALID"],
+    ["audio2txt", { ok: false, errorCode: "AUDIO_JOB_INVALID" }, "AUDIO_JOB_INVALID"],
+    ["regru-domain-check", { schemaVersion: 1, state: "error", diagnostic: { ...skillDiagnostic("PROVIDER_RATE_LIMITED"), checks: [] } }, "PROVIDER_RATE_LIMITED"],
+  ]) {
+    for (const pipe of ["stdout", "stderr"]) {
+      const observed = observedRefusal(skill, { ...payload, message: "PRIVATE_CANARY" }, { pipe, exitCode: 2 });
+      assert.deepEqual(observed, { kind: "skill", stage: "skill_run", reason: expected }, skill);
+      assert.match(observedRefusal("other-skill", payload).reason, /^REFUSAL_/u);
+      assert.match(observedRefusal(skill, { ...payload, ok: true }).reason, /^REFUSAL_/u);
+    }
+  }
+});
+
+test("all reviewed adapters and portable v1 failures preserve exact causes without trusting private fields", () => {
+  const { skillAdapters, skillReasons } = contract.detailEvidence;
+  assert.ok(Object.keys(skillAdapters).length >= 49);
+  for (const [skillId, codes] of Object.entries(skillAdapters)) {
+    assert.ok(codes.length > 0, skillId);
+    for (const code of codes) {
+      assert.ok(skillReasons.includes(code), code);
+      const refusal = { ok: false, code, diagnostic: skillDiagnostic(code) };
+      assert.deepEqual(observedRefusal(skillId, refusal), { kind: "skill", stage: "skill_run", reason: code }, skillId);
+    }
+  }
+  for (const code of skillReasons.filter(name => name.startsWith("SKILL_"))) {
+    const diagnostic = skillDiagnostic(code);
+    const refusal = { ok: false, diagnostic };
+    assert.equal(observedRefusal("private-skill", refusal).reason, code);
+    assert.equal(observedRefusal("private-skill", { ok: false, details: { diagnostic } }).reason, code);
+    assert.equal(observedRefusal("private-skill", { ok: false, code }).reason, "REFUSAL_CODE_UNREVIEWED");
+    assert.equal(observedRefusal("private-skill", { ...refusal, code: "PRIVATE_CANARY" }).reason, "REFUSAL_AMBIGUOUS");
+    assert.equal(observedRefusal("private-skill", { ...refusal,
+      diagnostic: { ...diagnostic, checks: [] } }).reason, "REFUSAL_CODE_UNREVIEWED");
+    assert.equal(observedRefusal("private-skill", { ...refusal,
+      diagnostic: { ...diagnostic, privateText: "PRIVATE_CANARY" } }).reason, "REFUSAL_INVALID_FRAME");
+  }
+});
+
+test("protected Telegram bridge preserves reviewed refinements from old stderr without guessing", () => {
+  for (const [code, category, stage, expected] of [
+    ["TELEGRAM_REQUEST_FAILED", "local_session_busy", "session_lock", "TELEGRAM_LOCAL_SESSION_BUSY"],
+    ["TELEGRAM_REQUEST_FAILED", "local_session_busy", "other", "TELEGRAM_REQUEST_FAILED"],
+    ["TELEGRAM_SESSION_UNAVAILABLE", "session_revoked", "provider_command", "TELEGRAM_SESSION_REVOKED"],
+    ["TELEGRAM_SESSION_UNAVAILABLE", "session_expired", "provider_command", "SKILL_SESSION_EXPIRED"],
+    ["TELEGRAM_NETWORK_UNAVAILABLE", "timeout", "provider_command", "SKILL_REQUEST_TIMEOUT"],
+    ["TELEGRAM_NETWORK_UNAVAILABLE", "connection_refused", "provider_command", "SKILL_CONNECTION_REFUSED"],
+    ["TELEGRAM_NETWORK_UNAVAILABLE", "connection_reset", "provider_command", "SKILL_CONNECTION_RESET"],
+  ]) {
+    const stderr = JSON.stringify({ ok: false, code, details: { diagnostic: { category, stage, original: "PRIVATE_CANARY" } } });
+    const error = skillSetupExitError(2, { skillId: "telegram-mtproto", stderr });
+    const frame = "Ошибка: " + formatBridgeCommandError(error);
+    const projected = projectDiagnosticDetail(processDiagnosticEvidence(parseProcessDiagnostic(frame)));
+    assert.equal(projected?.reason, expected);
+    assert.equal(projected?.kind, expected === code ? "process" : "skill");
+    assert.doesNotMatch(frame, /PRIVATE_CANARY/u);
+  }
+});
+
+test("the same validated visual refusal is retained under a skill exit as well as an MCP error", () => {
+  const visual = { kind: "trelio.visual-browser/v1", state: "error", reason: "stale_frame" };
+  const detail = observedRefusal("google-editors-web", visual);
+  assert.deepEqual(detail, { kind: "visual", stage: "visual_result", reason: "stale_frame" });
+  assert.equal(observedRefusal("google-editors-web", { ...visual, data: "PRIVATE_CANARY" }).reason, "REFUSAL_INVALID_FRAME");
+  const sample = buildDiagnosticObservation("continue_trelio_workspace_action", { operation: "skill_run" }, "TRELIO_SKILL_RUNTIME_EXIT_1");
+  sample.outcomes[0].details = [{ ...detail, count: 1 }];
+  assert.equal(isDiagnosticObservation(sample), true);
+  assert.equal(isDiagnosticObservation({ ...sample, operation: "open" }), false);
+});
+
+test("skill cause overflow rolls over a bounded sample without losing one refusal or its count", async () => {
+  const batches = [];
+  const reporter = createAgentDiagnosticReporter({ origin: "https://fixture.invalid", journal: null, delayMs: 60000,
+    send: async (_origin, samples) => batches.push(structuredClone(samples)) });
+  const record = (exit, reason) => reporter.record("continue_trelio_workspace_action", { operation: "skill_run" },
+    skillRuntimeExitError(exit).diagnosticCode, { evidence: { kind: "skill", stage: "skill_run", reason } });
+  const reasons = contract.detailEvidence.skillReasons.filter(reason => reason.startsWith("SKILL_"));
+  try {
+    for (let exit = 1; exit <= 4; exit++) for (const reason of reasons.slice(0, 4)) record(exit, reason);
+    record(4, reasons[0]); // Already counted in the sample. No extra tuple.
+    for (const reason of reasons.slice(0, 5)) record(5, reason);
+    await reporter.flush();
+  } finally { reporter.close(); }
+  const [samples] = batches;
+  assert.equal(samples.length, 3);
+  assert.equal(new Set(samples.map(sample => sample.id)).size, 3);
+  assert.ok(samples.every(isDiagnosticObservation));
+  assert.deepEqual(samples.map(sample => sample.outcomes.flatMap(row => row.details).length), [16, 4, 1]);
+  const rows = samples.flatMap(sample => sample.outcomes);
+  assert.equal(rows.reduce((sum, row) => sum + row.count, 0), 22);
+  assert.equal(rows.flatMap(row => row.details).reduce((sum, detail) => sum + detail.count, 0), 22);
+  assert.equal(rows.find(row => row.code === "TRELIO_SKILL_RUNTIME_EXIT_4").details[0].count, 2);
+});
+
+test("strict old and current catalogs negotiate portable reasons, operations, UUIDs and hook labels together", async () => {
+  const { detailEvidence } = contract;
+  const capabilities = {
+    schemaVersion: 2, errorCodes: contract.errorCodes, operations: contract.operations,
+    lossReasons: contract.lossReasons, tools: [...contract.localTools, ...contract.nativeTools, "runtime_hook"],
+    validationFields: contract.validationFields, detailEvidenceKinds: detailEvidence.kinds,
+    detailSkillReasons: detailEvidence.skillReasons, detailEvidenceVersion: detailEvidence.version,
+  };
+  // The deployed decoder refuses oversized capabilities before reading any
+  // rows. Exercise the full negotiated catalog, not a three-code fixture.
+  assert.ok(Buffer.byteLength(JSON.stringify(capabilities)) <= 65536);
+  const sample = operation => buildDiagnosticObservation("continue_trelio_workspace_action", { operation }, "TRELIO_SKILL_RUNTIME_EXIT_2");
+  const ordinary = sample("skill_run");
+  ordinary.outcomes[0].count = 3;
+  ordinary.outcomes[0].details = ["EDITORS_RANGE_INVALID", "SKILL_ACCESS_DENIED", "SKILL_REQUEST_TIMEOUT"]
+    .map(reason => ({ kind: "skill", stage: "skill_run", reason, count: 1 }));
+  const secret = sample("secret_skill_run");
+  secret.outcomes[0].details = [{ kind: "skill", stage: "skill_run", reason: "REFUSAL_PROTECTED", count: 1 }];
+  const hook = buildDiagnosticObservation("runtime_hook", { operation: "PreToolUse" }, "OK", { boundary: "hook" });
+  const samples = [ordinary, secret, hook];
+  const original = JSON.stringify(samples);
+  for (const [catalog, expected] of [
+    [capabilities, ["EDITORS_RANGE_INVALID", "SKILL_ACCESS_DENIED", "SKILL_REQUEST_TIMEOUT"]],
+    [{ ...capabilities, operations: undefined, detailSkillReasons: undefined }, ["EDITORS_RANGE_INVALID", "REFUSAL_CODE_UNREVIEWED"]],
+    [{ ...capabilities, detailSkillReasons: ["SKILL_ACCESS_DENIED", "REFUSAL_CODE_UNREVIEWED", "PRIVATE_CANARY"] },
+      ["REFUSAL_CODE_UNREVIEWED", "SKILL_ACCESS_DENIED"]],
+  ]) {
+    let delivered;
+    const send = createObservationTransport({ readToken: async () => "synthetic", fetchImpl: async (url, options) => {
+      if (url.pathname.endsWith("capabilities")) return Response.json(catalog);
+      delivered = JSON.parse(options.body).samples;
+      return new Response(null, { status: 204 });
+    } });
+    await send("https://fixture.invalid", samples);
+    assert.deepEqual(delivered.map(s => s.id), samples.map(s => s.id));
+    assert.ok(delivered.every(isDiagnosticObservation));
+    const row = delivered[0].outcomes[0];
+    assert.deepEqual(row.details.map(detail => detail.reason), expected);
+    assert.equal(row.details.reduce((n, detail) => n + detail.count, 0), 3);
+    assert.equal(delivered[1].operation, catalog.operations ? "secret_skill_run" : "unknown");
+    assert.deepEqual(delivered[2], hook);
+    assert.equal(JSON.stringify(samples), original);
+  }
 });

@@ -1,15 +1,23 @@
 import { randomUUID } from "node:crypto";
 import contract from "./trelio-agent-diagnostics-contract.json" with { type: "json" };
+import { isSkillDiagnostic } from "./trelio-agent-skill-budget.mjs";
 import { getPluginVersion, getHostRuntimeVersion } from "./trelio-component-versions.mjs";
 
 const known = (list, value, fallback = "unknown") => list.includes(value) ? value : fallback;
 const version = value => typeof value === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/u.test(value) ? value : "0.0.0";
 const vocabulary = contract.detailEvidence;
+// A portable cause needs both the reviewed wire code and evidence that
+// this check actually failed. An uncertain write outcome remains uncertain.
+export const isCompleteSkillDiagnostic = (diagnostic, code) =>
+  isSkillDiagnostic(diagnostic) && diagnostic.code === code && vocabulary.skillReasons.includes(code)
+  && diagnostic.category !== "unknown" && diagnostic.stage !== "unknown"
+  && diagnostic.recovery.diagnosticComplete && diagnostic.checks.some(check => check.result === "failed");
 const detailKeys = {
   account: ["kind", "stage", "reason", "count"],
   http: ["kind", "stage", "reason", "count"],
   process: ["kind", "stage", "reason", "count"],
   skill: ["kind", "stage", "reason", "count"],
+  visual: ["kind", "stage", "reason", "count"],
   browser: ["kind", "stage", "reason", "count"],
   timeout: ["kind", "stage", "reason", "count"],
   generation: ["kind", "stage", "reason", "count"],
@@ -83,6 +91,7 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
       : detail.kind === "http" ? code === "TRELIO_BACKEND_HTTP_400"
       : detail.kind === "process" ? vocabulary.processCodes.includes(code)
       : detail.kind === "skill" ? code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")
+      : detail.kind === "visual" ? code === "REMOTE_MCP_PROVIDER_ERROR" || code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")
       : detail.kind === "browser" ? vocabulary.browserCodes.includes(code)
       : detail.kind === "timeout" ? code === "REMOTE_MCP_TRELIO_TIMEOUT"
         && (detail.reason === "call_deadline" || ["http_headers", "http_body"].includes(detail.stage))
@@ -92,7 +101,15 @@ export const diagnosticDetailsMatch = (row, code, loss) => {
 };
 // Live collection, journal replay and capability downgrade must agree.
 // A shared child code alone cannot identify the skill account guard.
-const matchesDetailRoute = (sample, detail) => {
+const matchesDetailRoute = (sample, detail, code) => {
+  if (detail.kind === "visual" && code?.startsWith("TRELIO_SKILL_RUNTIME_EXIT_")) return sample.boundary === "mcp"
+    && sample.tool === "continue_trelio_workspace_action" && sample.operation === "skill_run";
+  // A long browser download settles on the workspace transfer receipt.
+  // Before operation negotiation, transfer labels serialized as unknown.
+  // An unrelated remote MCP result never owns a local visual reason.
+  if (detail.kind === "visual") return sample.boundary === "mcp" && (sample.tool === "use_trelio_browser"
+    || sample.tool === "continue_trelio_workspace_action" &&
+      ["skill_run", "transfer_status", "transfer_cancel", "unknown"].includes(sample.operation));
   if (detail.kind === "account") return sample.boundary === "mcp"
     && sample.tool === "continue_trelio_workspace_action" && sample.operation === "skill_run";
   if (detail.kind === "timeout") return sample.boundary === "mcp"
@@ -102,15 +119,15 @@ const matchesDetailRoute = (sample, detail) => {
 export const addDiagnosticDetail = (row, raw, sample) => {
   const detail = projectDiagnosticDetail(raw);
   if (!detail || !diagnosticDetailsMatch({ count: detail.count, details: [detail] }, row.code, row.reason)) return;
-  if (!matchesDetailRoute(sample, detail)) return;
+  if (!matchesDetailRoute(sample, detail, row.code)) return;
   detail.count = Math.min(detail.count, row.count - (row.details ?? []).reduce((sum, item) => sum + item.count, 0));
   if (detail.count <= 0) return;
   const previous = row.details?.find(item => detailKey(item) === detailKey(detail));
   if (previous) { previous.count += detail.count; return; }
-  // Dropped detail never drops its paired outcome. Coverage in the report
-  // exposes the difference; the bounded journal/body ABI is not enlarged.
+  // Signal capacity separately from invalid or absent evidence. A live
+  // reporter can move the outcome and its detail together to a fresh UUID.
   if ((row.details?.length ?? 0) >= vocabulary.maxPerRow
-    || [...sample.outcomes, ...sample.losses].reduce((sum, item) => sum + (item.details?.length ?? 0), 0) >= vocabulary.maxPerSample) return;
+    || [...sample.outcomes, ...sample.losses].reduce((sum, item) => sum + (item.details?.length ?? 0), 0) >= vocabulary.maxPerSample) return false;
   (row.details ??= []).push(detail);
 };
 export const observationCode = code => ["OK", "ROUTED"].includes(code) ? code
@@ -135,7 +152,9 @@ export const isDiagnosticObservation = sample => {
   if (!sample || typeof sample !== "object" || Array.isArray(sample)) return false;
   const keys = ["id", "boundary", "tool", "operation", "platform", "architecture", "pluginVersion", "runtimeVersion", "outcomes", "losses"];
   if (Object.keys(sample).length !== keys.length || Object.keys(sample).some(key => !keys.includes(key))) return false;
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(sample.id)) return false;
+  // RegExp.test coerces [uuid] to a valid-looking string. Such an entry
+  // would fail the strict server schema and take its entire batch with it.
+  if (typeof sample.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(sample.id)) return false;
   if (!contract.boundaries.includes(sample.boundary) || !contract.platforms.includes(sample.platform)
     || !contract.architectures.includes(sample.architecture) || version(sample.pluginVersion) !== sample.pluginVersion
     || version(sample.runtimeVersion) !== sample.runtimeVersion) return false;
@@ -147,7 +166,7 @@ export const isDiagnosticObservation = sample => {
     if (!row || Object.keys(row).some(key => !["code", "field", "count", "details"].includes(key)) || !Object.hasOwn(row, "code") || !Object.hasOwn(row, "field")
       || observationCode(row.code) !== row.code || !contract.validationFields.includes(row.field)
       || !Number.isInteger(row.count) || row.count < 1 || row.count > 1000 || !diagnosticDetailsMatch(row, row.code)
-      || row.details?.some(detail => !matchesDetailRoute(sample, detail))) return false;
+      || row.details?.some(detail => !matchesDetailRoute(sample, detail, row.code))) return false;
     const key = row.code + ":" + row.field;
     if (pairs.has(key)) return false;
     pairs.add(key);

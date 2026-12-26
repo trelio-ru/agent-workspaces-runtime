@@ -4,6 +4,7 @@ import { crc32 } from 'node:zlib';
 import path from 'node:path';
 import { BROWSER_MAIL_REQUEST_KIND, BROWSER_PROFILE_LIMIT_ERROR, BROWSER_PROFILE_LIMIT_MESSAGE, BROWSER_PROFILE_RECOVERY, BrowserSessionError, parseBrowserMailHandle } from './trelio-browser-session.mjs';
 import { ProcessDiagnosticError, PROCESS_DIAGNOSTIC_CODES } from './trelio-process-diagnostics.mjs';
+import { rememberDiagnosticDetail } from './trelio-diagnostic-observation.mjs';
 import { PROTECTED_PASSWORD_FIELD } from './trelio-browser-policy.mjs';
 const validVisualFileMimeType = value => typeof value === 'string' && value.length <= 128
   && /^(?:audio\/(?:wav|mpeg|ogg|mp4|aac|flac)|image\/(?:png|jpeg|gif|webp|tiff|bmp)|text\/(?:plain|csv|tab-separated-values|markdown|rtf)|application\/(?:octet-stream|pdf|rtf|zip|epub\+zip|msword|vnd\.ms-(?:excel|powerpoint)|vnd\.openxmlformats-officedocument\.(?:wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation)|vnd\.oasis\.opendocument\.(?:text|spreadsheet|presentation)))$/u.test(value);
@@ -576,6 +577,25 @@ export function visualFrame({ sessionId, width, height, scroll, png }) {
   return validateVisualResult({ kind: VISUAL_RESULT_KIND, state: 'ready', reason: 'none', sessionId, frameId: randomUUID(), width, height, scroll, image: { mimeType: 'image/png', data: Buffer.from(png).toString('base64') } });
 }
 
+// The host has already validated the visual protocol here. Annotate only
+// the receipt object, before MCP text/image projection. A remote tool can
+// return identical JSON but cannot create this process-local association.
+// Never copy URLs, frame IDs, hashes, instructions or the worker payload.
+export function visualRefusalEvidence(metadata) {
+  const { diagnostic, documentDiagnostic, audioDiagnostic, attachmentDiagnostic } = metadata;
+  const keep = (stage, reason) => ({ kind: 'visual', stage, reason });
+  if (diagnostic) return keep('visual_startup', diagnostic.causeCode ?? diagnostic.signal ?? diagnostic.code);
+  if (audioDiagnostic) return keep('visual_audio', audioDiagnostic.code);
+  if (attachmentDiagnostic) return keep('visual_attachment', attachmentDiagnostic.code
+    ?? (attachmentClickStages.has(attachmentDiagnostic.stage) ? attachmentDiagnostic.stage : metadata.reason));
+  if (documentDiagnostic) {
+    const { stage, failure, networkError } = documentDiagnostic;
+    return keep('visual_document', networkError ? 'network_error' : failure
+      ?? (stage === 'response_interception' ? 'unknown' : stage));
+  }
+  return keep('visual_result', metadata.reason === 'none' ? 'unknown' : metadata.reason);
+}
+
 export function visualMcpResult(value, { standaloneOperation, standaloneMode } = {}) {
   if (standaloneOperation === 'read-dom' && standaloneMode === 'normal')
     validateVisualCommandResult(value, standaloneOperation);
@@ -714,7 +734,7 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
   // even a valid bounded observation beyond the envelope budget; reject it,
   // never truncate or fall back to echoing the original provider stdout.
   if ((kind === TEXT_KIND || errorPage) && Buffer.byteLength(JSON.stringify(result)) > 40_000) fail();
-  return result;
+  return result.isError ? rememberDiagnosticDetail(result, visualRefusalEvidence(metadata)) : result;
 }
 
 // Only the skill-run transport may interpret this marker. A malformed visual

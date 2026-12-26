@@ -3,7 +3,7 @@ import { decodeSkillInstructionGuide, readSignedSkillInstructionGuides } from ".
 import { sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { rememberDiagnosticDetail, readDiagnosticDetail } from "./trelio-diagnostic-observation.mjs";
+import { rememberDiagnosticDetail, readDiagnosticDetail, isCompleteSkillDiagnostic } from "./trelio-diagnostic-observation.mjs";
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
 
 /**
@@ -10125,8 +10125,9 @@ const runMaterializedAgentSkillUnqueued = async ({
         return;
       }
       const failure = code === 0 ? null : completeRefusal && !deadlineExceeded && !signal
-        ? exactRead ? skillExactReadExitError(code, refusal.subarray(0, refusalBytes))
-          : skillSetupExitError(code, { skillId: artifact.skillId, stderr: refusal.subarray(0, refusalBytes) })
+        ? exactRead ? skillExactReadExitError(code, refusal.subarray(0, refusalBytes), isCompleteSkillDiagnostic)
+          : skillSetupExitError(code, { skillId: artifact.skillId, stderr: refusal.subarray(0, refusalBytes),
+            validateDiagnostic: isCompleteSkillDiagnostic })
         : skillRuntimeExitError(code ?? 1);
       refusal?.fill(0);
       if (deadlineExceeded) {

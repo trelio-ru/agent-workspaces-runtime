@@ -1,6 +1,7 @@
 import { request as requestLoopback } from "node:http";
 import { normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, validExpectedDocumentUrl } from './trelio-browser-text.mjs';
 import { collectCredentialThroughLoopback } from './trelio-remote-mcp.mjs';
+import { rememberDiagnosticDetail } from './trelio-diagnostic-observation.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
@@ -620,10 +621,14 @@ async function readStandaloneProfiles({ origin, directory, name, mode, signal })
   }
 }
 
-const standaloneProfileResult = metadata => ({
-  ...(metadata.state === 'error' ? { isError: true } : {}),
-  content: [{ type: 'text', text: JSON.stringify(metadata) }],
-});
+const standaloneProfileResult = metadata => {
+  const result = { content: [{ type: 'text', text: JSON.stringify(metadata) }] };
+  // Profile selection can refuse before any live worker exists. Only the
+  // closed reason crosses the reporting boundary, never a profile locator.
+  return metadata.state === 'error'
+    ? rememberDiagnosticDetail({ ...result, isError: true }, { kind: 'visual', stage: 'visual_profile', reason: metadata.reason })
+    : result;
+};
 
 // Launch, observation and delivery must agree on the same live owner. A
 // named profile survives a chat, but its open window belongs to just one.

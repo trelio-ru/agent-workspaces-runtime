@@ -32,6 +32,67 @@ const LEGACY_LOSS_REASONS = ["queue_overflow", "delivery_timeout", "delivery_tra
 // labels, preserving the SAME frozen UUID and paired outcome counts.
 const LEGACY_TOOLS = ["unknown", "continue_trelio_workspace_action", "continue_trelio_local_action", "render_trelio_local_proposal", "diagnose_trelio_installation", "plan_codex_trelio_hook_routing", "apply_codex_trelio_hook_routing", "get_company_private_agent_skill_authoring_contract", "plan_company_private_agent_skill_create", "create_company_private_agent_skill", "plan_company_private_agent_skill_release", "publish_company_private_agent_skill_release", "connect_remote_agent_skill", "doctor_remote_agent_skill", "call_remote_agent_skill_tool", "forget_remote_agent_skill_credential", "runtime_hook"];
 const LEGACY_FIELDS = ["unknown", "parameters", "summary", "evidence", "filePaths", "questions", "nextAction", "taskOutcome", "message", "type", "workingDirectory", "runIdentity", "workspaceId", "runId", "schemaVersion", "operation", "tasks", "companySlug", "projectSlug", "taskNumber", "url", "skillId", "releaseId", "arguments", "clientKind", "version", "executable"];
+// Compatibility lifecycle for both unadvertised catalogs:
+// diagnostics-v2-skill-reasons in the backend legacy registry.
+const LEGACY_OPERATIONS = ["unknown", "context", "action", "proposal_context", "workspace", "doctor", "login",
+  "inspect", "open", "status", "heartbeat", "context_sync", "context_attach", "context_fetch", "checkpoint",
+  "pause", "finish", "submit", "clean", "download_file", "skill_run", "skill_pack", "secret_exec",
+  "secret_browser_fill", "secret_set_file", "encryption_setup", "folder_onboarding"];
+// The first skill-aware server had a strict, unadvertised catalog. Keep that
+// baseline independent of both the growing host catalog and its sort order.
+// Sending a new reason to that server would reject the entire paired batch.
+const LEGACY_SKILL_REASONS = [
+  "REFUSAL_PROTECTED", "REFUSAL_INCOMPLETE", "REFUSAL_EMPTY",
+  "REFUSAL_OVERSIZED", "REFUSAL_INVALID_FRAME", "REFUSAL_CODE_MISSING",
+  "REFUSAL_CODE_UNREVIEWED", "REFUSAL_AMBIGUOUS", "VISUAL_PROFILE_TOO_LARGE",
+  "MANAGED_SEARCH_INVALID_INPUT", "MANAGED_SEARCH_HOST_REQUIRED", "MANAGED_SEARCH_HOST_UPGRADE_REQUIRED",
+  "MANAGED_SEARCH_RUNTIME_FAILED", "EDITORS_TARGET_UNVERIFIED", "EDITORS_SPEC_INVALID",
+  "EDITORS_UI_UNSUPPORTED", "EDITORS_EXPORT_UNVERIFIED", "EDITORS_HOST_UPGRADE_REQUIRED",
+  "EDITORS_ACTION_UNKNOWN", "EDITORS_TARGET_INVALID", "EDITORS_RANGE_INVALID",
+  "EDITORS_TARGET_AMBIGUOUS", "EDITORS_RESULT_TOO_LARGE", "EDITORS_RUNTIME_FAILED",
+  "YAE_COMMAND_INVALID", "YAE_ACTION_UNKNOWN", "YAE_PERSONAL_ACCOUNT_REQUIRED",
+  "YAE_HOST_REQUIRED", "YAE_HOST_UPGRADE_REQUIRED", "YAE_RESULT_INVALID",
+  "YAE_BROWSER_REFUSED", "YAE_RUNTIME_FAILED", "CALENDAR_COVERAGE_INCOMPLETE",
+  "CALENDAR_COMMAND_INVALID", "CALENDAR_UI_UNSUPPORTED", "CALENDAR_ACCOUNT_MISMATCH",
+  "CALENDAR_ZONE_REQUIRES_AGENT", "CALENDAR_UI_UNAVAILABLE", "CALENDAR_CALENDAR_STATE_UNKNOWN",
+  "CALENDAR_TARGET_AMBIGUOUS", "CALENDAR_RESULT_UNVERIFIED", "CALENDAR_OUTPUT_LIMIT",
+  "CALENDAR_HOST_UPGRADE_REQUIRED", "EMAIL_MONITOR_INVALID_CURSOR", "EMAIL_MONITOR_SCOPE_CHANGED",
+  "EMAIL_MONITOR_UIDVALIDITY_CHANGED", "EMAIL_MONITOR_INVALID_RESPONSE", "EMAIL_MONITOR_UNAVAILABLE",
+  "EMAIL_REFERENCE_INPUT_INVALID", "EMAIL_REFERENCE_CHANGED", "EMAIL_REFERENCE_UNAVAILABLE",
+  "EMAIL_REFERENCE_INCOMPLETE", "EMAIL_ACK_INPUT_INVALID", "EMAIL_ACK_CHANGED",
+  "EMAIL_ACK_UNAVAILABLE", "EMAIL_ACK_POLICY_DENIED", "EMAIL_ACK_UNVERIFIED",
+  "MAX_UI_UNSUPPORTED", "MAX_MONITOR_GAP", "MAX_CHAT_IDENTITY_UNVERIFIED",
+  "MAX_ASSIST_SESSION_UNAVAILABLE", "MAX_MONITOR_SCOPE_CHANGED", "MAX_DOWNLOAD_SOURCE_REJECTED",
+  "MAX_SERVICE_HTTP_ERROR", "MAX_REFERENCE_INPUT_INVALID", "MAX_PHOTO_REFERENCE_INVALID",
+  "MAX_ASSIST_CONTROL_REJECTED", "TELEGRAM_ASSIST_SESSION_UNAVAILABLE", "TELEGRAM_ASSIST_TARGET_INVALID",
+  "TELEGRAM_ASSIST_SESSION_INVALID", "TELEGRAM_ASSIST_CONTROL_REJECTED", "TELEGRAM_ASSIST_DOWNLOAD_REJECTED",
+  "TELEGRAM_INVALID_IDENTITY", "TELEGRAM_ASSIST_WORKER_FAILED", "TELEGRAM_WEB_SESSION_UNVERIFIED",
+  "TELEGRAM_ASSIST_WORKER_START_FAILED", "TELEGRAM_ASSIST_CONFIG_INVALID", "TELEGRAM_ASSIST_ACTION_NOT_AUTHORIZED",
+  "TELEGRAM_ACTION_OUTCOME_UNKNOWN", "TELEGRAM_MONITOR_GAP", "TELEGRAM_REFERENCE_INCOMPLETE",
+  "TELEGRAM_ACK_RANGE_INCOMPLETE", "TELEGRAM_REFERENCE_CHANGED", "TELEGRAM_REFERENCE_SCOPE_CHANGED",
+  "TELEGRAM_OWNER_REPLY_INPUT_INVALID", "TELEGRAM_ACK_OUTCOME_UNKNOWN", "TELEGRAM_MONITOR_UNAVAILABLE",
+  "TELEGRAM_MONITOR_INVALID_INPUT", "TELEGRAM_MONITOR_INVALID_CURSOR", "TELEGRAM_ACK_UNAVAILABLE",
+  "TELEGRAM_ACK_INPUT_INVALID", "AUDIO_UV_ARCHIVE_INVALID", "AUDIO_SOURCE_INPUT_INVALID",
+  "AUDIO_MODEL_INTEGRITY_FAILED", "AUDIO_DIARIZATION_INTEGRITY_FAILED", "AUDIO_JOB_INVALID",
+  "AUDIO_SOURCE_SNAPSHOT_CHANGED", "AUDIO_SOURCE_CHANGED", "AUDIO_PRIVATE_STORAGE_DENIED",
+  "AUDIO_JOB_MODEL_MISMATCH", "AUDIO_SETUP_FAILED", "AUDIO_SETUP_START_FAILED",
+];
+const compatibleDetail = (detail, selected, code) => {
+  if (detail.kind === "visual" && code.startsWith("TRELIO_SKILL_RUNTIME_EXIT_") && !selected.detailKinds.has("visual")) {
+    return { kind: "process", stage: "skill_run", reason: "unknown", count: detail.count };
+  }
+  if (detail.kind !== "skill") return detail;
+  if (selected.detailKinds.has("skill")) {
+    if (selected.skillReasons.has(detail.reason)) return detail;
+    if (selected.skillReasons.has("REFUSAL_CODE_UNREVIEWED")) {
+      return { ...detail, reason: "REFUSAL_CODE_UNREVIEWED" };
+    }
+  }
+  // A process-only receiver can still retain the observed stage. If even
+  // that kind is unsupported the parent outcome survives unchanged.
+  return { ...detail, kind: "process", reason: "unknown" };
+};
+
 export const createObservationTransport = ({ fetchImpl = fetch, readToken = readExistingBridgeSessionToken } = {}) => {
   let capabilities;
   return async (origin, samples, { signal, context = {} } = {}) => {
@@ -76,12 +137,15 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
         if (data.lossReasons !== undefined && (!Array.isArray(data.lossReasons) || data.lossReasons.length > 256)) {
           throw new DeliveryError("delivery_rejected", false, deliveryDetail(context, "loss_catalog_invalid"));
         }
-        if (["tools", "validationFields", "detailEvidenceKinds"].some(key => data[key] !== undefined &&
-          (!Array.isArray(data[key]) || data[key].length > 2000 || key !== "detailEvidenceKinds" && !data[key].includes("unknown") || data[key].some(value => typeof value !== "string")))) {
+        if (["tools", "operations", "validationFields", "detailEvidenceKinds", "detailSkillReasons"].some(key => data[key] !== undefined &&
+          (!Array.isArray(data[key]) || data[key].length > 2000 ||
+            ["tools", "operations", "validationFields"].includes(key) && !data[key].includes("unknown") ||
+            data[key].some(value => typeof value !== "string")))) {
           throw new DeliveryError("delivery_rejected", false, deliveryDetail(context, "capabilities_schema_invalid"));
         }
         capabilities = { version: 2,
           tools: new Set((data.tools ?? LEGACY_TOOLS).filter(name => [...contract.localTools, ...contract.nativeTools, "runtime_hook"].includes(name))),
+          operations: new Set((data.operations ?? LEGACY_OPERATIONS).filter(name => contract.operations.includes(name))),
           fields: new Set((data.validationFields ?? LEGACY_FIELDS).filter(field => contract.validationFields.includes(field))),
           codes: new Set(data.errorCodes.filter(code => contract.errorCodes.includes(code))),
           losses: new Set((data.lossReasons ?? LEGACY_LOSS_REASONS).filter(reason => contract.lossReasons.includes(reason))),
@@ -90,6 +154,8 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           details: data.detailEvidenceVersion === contract.detailEvidence.version,
           detailKinds: new Set((data.detailEvidenceKinds ?? ["generation", "input", "delivery", "journal"])
             .filter(kind => contract.detailEvidence.kinds.includes(kind))),
+          skillReasons: new Set((data.detailSkillReasons ?? LEGACY_SKILL_REASONS)
+            .filter(reason => contract.detailEvidence.skillReasons.includes(reason))),
           expires: Date.now() + 300000 };
       } else {
         await discardBody(response);
@@ -102,7 +168,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
       // An explicitly old server gets only the permanent v1 UNKNOWN code.
       // Never post a new code blindly and lose unrelated events in its batch.
       const events = samples.map(sample => ({ id: sample.id, tool: LEGACY_TOOLS.includes(sample.tool) && sample.tool !== "runtime_hook" ? sample.tool : "unknown",
-        operation: contract.operations.includes(sample.operation) ? sample.operation : "unknown", code: "UNKNOWN",
+        operation: LEGACY_OPERATIONS.includes(sample.operation) ? sample.operation : "unknown", code: "UNKNOWN",
         pluginVersion: sample.pluginVersion, runtimeVersion: sample.runtimeVersion,
         count: sample.outcomes.filter(row => !["OK", "ROUTED"].includes(row.code)).reduce((sum, row) => sum + row.count, 0),
       })).filter(event => event.count > 0);
@@ -111,11 +177,14 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
     } else {
       payload = { schemaVersion: 2, samples: samples.map(sample => {
         const tool = selected.tools.has(sample.tool) ? sample.tool : "unknown";
+        // Hook events have their own stable domain. Only ordinary operations
+        // negotiate additive labels such as the dedicated Secret skill route.
+        const operation = sample.boundary === "hook" || selected.operations.has(sample.operation) ? sample.operation : "unknown";
         const outcomes = new Map(); let unsupported = 0;
         for (const row of sample.outcomes) {
           const code = ["OK", "ROUTED"].includes(row.code) || selected.codes.has(row.code) ? row.code : "DIAGNOSTICS_CODE_UNSUPPORTED";
           const field = selected.fields.has(row.field) ? row.field : "unknown";
-          if (code !== row.code || field !== row.field || tool !== sample.tool) unsupported += row.count;
+          if (code !== row.code || field !== row.field || tool !== sample.tool || operation !== sample.operation) unsupported += row.count;
           const key = code + ":" + field;
           const prior = outcomes.get(key);
           // Compatibility: diagnostics-v2-detail-evidence in the backend legacy
@@ -126,12 +195,9 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           target.count += row.count;
           if (!prior) outcomes.set(key, target);
           if (selected.details && code === row.code) for (const detail of row.details ?? []) {
-            // A process-only server still understands the observed stage.
-            // Keep counts and the original journal unchanged across upgrades.
-            const accepted = detail.kind === "skill" && !selected.detailKinds.has("skill")
-              ? { ...detail, kind: "process", reason: "unknown" } : detail;
+            const accepted = compatibleDetail(detail, selected, code);
             if (selected.detailKinds.has(accepted.kind)) addDiagnosticDetail(target, accepted, {
-              boundary: sample.boundary, tool, operation: sample.operation, outcomes: [...outcomes.values()], losses: [],
+              boundary: sample.boundary, tool, operation, outcomes: [...outcomes.values()], losses: [],
             });
           }
         }
@@ -147,7 +213,7 @@ export const createObservationTransport = ({ fetchImpl = fetch, readToken = read
           const target = losses.get("catalog_mismatch") ?? { reason: "catalog_mismatch", count: 0 };
           target.count = Math.min(1000000, target.count + unsupported); losses.set("catalog_mismatch", target);
         }
-        return { ...sample, tool, outcomes: [...outcomes.values()], losses: [...losses.values()] };
+        return { ...sample, tool, operation, outcomes: [...outcomes.values()], losses: [...losses.values()] };
       }) }; endpoint = "observations";
     }
     signal?.throwIfAborted();
@@ -293,7 +359,22 @@ export const createAgentDiagnosticReporter = ({
         row = { code: "DIAGNOSTICS_DETAIL_OVERFLOW", field: "unknown", count: 1 };
       const match = previous.outcomes.find(item => item.code === row.code && item.field === row.field);
       if (match) { match.count++; row = match; } else previous.outcomes.push(row);
-      addDiagnosticDetail(row, details.evidence, previous);
+      const appended = addDiagnosticDetail(row, details.evidence, previous);
+      if (appended === false && pending.size < 128) {
+        // Rows admit four distinct observations and a sample admits sixteen.
+        // A fifth different failure used to increment the exit count without
+        // its cause. Move this single occurrence to a fresh UUID before either
+        // sample is sent. Repeated causes still aggregate; a full queue keeps
+        // the paired count and the existing bounded omission semantics.
+        if (match) match.count--;
+        else previous.outcomes.pop();
+        pending.delete(key);
+        previous.key = previous.id;
+        pending.set(previous.key, previous);
+        const next = { ...sample, key };
+        addDiagnosticDetail(next.outcomes[0], details.evidence, next);
+        pending.set(key, next);
+      }
       schedule();
     },
     flush,

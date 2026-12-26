@@ -570,7 +570,7 @@ test('standalone MCP transfer_status returns the attachment refusal code without
       return worker.promise;
     },
     callTool: () => assert.fail('transfer_status must read the original local transfer'),
-    recordDiagnostic: (_name, _args, code) => diagnostics.push(code),
+    recordDiagnostic: (_name, _args, code, options) => diagnostics.push([code, options?.evidence]),
   };
   const call = (id, name, args) => handleLocalMcpMessage({ jsonrpc: '2.0', id, method: 'tools/call',
     params: { name, _meta: { threadId }, arguments: args } }, context);
@@ -590,7 +590,8 @@ test('standalone MCP transfer_status returns the attachment refusal code without
   assert.equal(received.reason, 'navigation_blocked');
   assert.deepEqual(received.attachmentDiagnostic, attachmentDiagnostic);
   assert.deepEqual(calls, ['download-attachment']);
-  assert.deepEqual(diagnostics, ['ROUTED', 'REMOTE_MCP_PROVIDER_ERROR']);
+  assert.deepEqual(diagnostics, [['ROUTED', undefined], ['REMOTE_MCP_PROVIDER_ERROR',
+    { kind: 'visual', stage: 'visual_attachment', reason: 'request_unconfirmed', count: 1 }]]);
 });
 
 test('the visual session transports a transient CSV only for the original inline download', async t => {
