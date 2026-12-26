@@ -148,7 +148,7 @@ publication tooling также остаются вне этого публичн
 - [Claude Desktop Code Local navigation](docs/agent-workspace-runtime.md#claude-desktop-local-navigation) uses the private native tab record and a server-confirmed locator; engine IDs never substitute for Desktop tabs.
 - [Browser confirmation](docs/agent-workspace-runtime.md#codex-connection-wizard) opens after verified interactive setup. Recheck the exact local folder after registration and browser confirmation. Late service Git recovery uses the existing planner and CAS for `.gitignore` only. Native approval and folder registration remain independent.
   New folder setup binds only to a company. Diagnostic refresh preserves a legacy project binding at the exact existing scope.
-  Manual Codex setup applies the existing folder plan only to the exact native chat root with a missing binding. Preserve a competing scope in the planner and CAS. Browser reuse is verified by Trelio for the current browser and device.
+  Manual Codex setup applies the existing folder plan only to the exact native chat root with a missing binding. Preserve a competing scope in the planner and CAS. Browser reuse is verified by Fippo for the current browser and device.
   Browser-only repair registers an existing matching native chat folder on the
   same paired device only after the server's pre-challenge setup refusal.
   A desktop-profile refusal can use the current native Codex session on the
@@ -157,7 +157,7 @@ publication tooling также остаются вне этого публичн
   All desktop clients open and return to the Fippo work site on `fippo.to` for
   the production aliases. Keep both challenge requests on the original paired API origin.
   The wizard shows the browser action until confirmation succeeds. Link additional
-  browser profiles from Trelio’s «Работа с агентом» section.
+  browser profiles from Fippo’s «Работа с агентом» section.
   The opener reports preparation. An exact native chat checks one App receipt;
   unconfirmed presentation retires its card before same-chat recovery.
   A company-only opener call returns the exact authenticated preparation step
@@ -953,7 +953,12 @@ publication tooling также остаются вне этого публичн
   Прежний код на сервере и в диагностических метриках совместим с hook-маршрутом.
 - Запуск новых чатов Codex в общем `trelio-codex-conversation.mjs` – [личная привязка папки](docs/agent-workspace-runtime.md#codex-new-chat); company задачи не определяет launch root. Без existing managed binding hook молчит: чтение задачи не запускает onboarding и не просит выбрать или привязать папку.
 - [Формат черновика запуска DeepSeek Harness](docs/agent-workspace-runtime.md#native-deepseek-harness-connection) согласован с запуском из карточки задачи в Codex и Claude Code.
-- Явный setup Codex использует [локальный мастер](docs/agent-workspace-runtime.md#codex-connection-wizard). Точный native thread/project read подставляет корень проекта. Без него мастер требует явный выбор проекта или папки. На macOS новая папка проходит системное открытие, нативное доверие и проверку в каталоге Codex до записи AGENTS/CLAUDE и регистрации. Хуки не нужны; название остаётся локальным.
+- Явная [настройка Codex](docs/agent-workspace-runtime.md#codex-connection-wizard)
+  идёт из чата через `prepare_codex_connection` и `setup_codex_project`.
+  Для текущего проекта нужен точный native read. Отмена выбора завершает попытку.
+  Системное открытие на Mac и `project/create` на Windows требуют сверки корня
+  в каталоге перед записью. Сохраняй чужую привязку и нативное доверие.
+  Проверяй проект, регистрацию, привязку браузера и живой @Chrome отдельно.
   Продолжение после показа мастера читает квитанцию той же карточки по native
   чату. Выбор папки, подтверждённая регистрация и браузерный обмен читаются
   отдельно без раскрытия пути и повтора записи.

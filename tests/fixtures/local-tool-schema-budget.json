@@ -205,6 +205,13 @@
       "baselineTokens": 147,
       "maxTokens": 176
     },
+    "setup_codex_project": {
+      "modelVisible": true,
+      "baselineBytes": 558,
+      "maxBytes": 576,
+      "baselineTokens": 127,
+      "maxTokens": 132
+    },
     "open_codex_connection_wizard": {
       "modelVisible": true,
       "baselineBytes": 660,

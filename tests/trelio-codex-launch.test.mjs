@@ -235,7 +235,7 @@ test("encryption failure never uploads plaintext or starts a different transport
 
 // These cases exercise the actual planner/apply and navigation writer together.
 // Only the remote server, private state store and human native dialog are fakes.
-import { openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, chooseCodexConnectionFolder,
+import { setupCodexProject, openCodexConnectionWizard, checkCodexConnectionPresentation, handleCodexConnectionAction, chooseCodexConnectionFolder,
   registerAndVerifyCodexLaunchFolder, codexConnectionAppResource, runCodexFolderPickerProcess, recoverCodexChromeExtension } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import vm from "node:vm";
 
@@ -594,7 +594,8 @@ test("wizard preparation gives a text-only client the same-chat recovery without
   assert.match(text, /If presented, leave setup in the card.*check_codex_connection_presentation\(\{\}\)/u);
   assert.match(text, /continue in this chat with the same company, OAuth and pairing/u);
   assert.match(text, /selected permanent folder or ask the user to choose one/u);
-  assert.match(text, /trelio-project-onboarding.*diagnose_trelio_installation.*folderOnboarding=\{companySlug,folderPath,confirmBrowser:true\}/u);
+  assert.match(text, /prepare_codex_connection.*setup_codex_project.*Preserve existing bindings/u);
+  assert.doesNotMatch(text, /trelio/iu);
   assert.deepEqual(opened.structuredContent, { stage: "folder", verified: false });
   assert.equal(opened._meta.ui.resourceUri, codexConnectionAppResource().uri);
   assert.ok(!text.includes(opened._meta["trelio/codexConnection"].folderPath));
@@ -1203,6 +1204,171 @@ const chromeFixtureHome = async t => {
   t.after(() => fs.rm(home, { recursive: true, force: true }));
   return home;
 };
+
+// The chat path is exercised without an App host. A fake project catalog
+// replaces native UI, never the folder planner, CAS writer or server read-back.
+const chatFixture = async t => {
+  const f = await wizardFixture(t, true, { openWizard: false });
+  const projects = [];
+  const input = { companySlug: f.company.slug, memberId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" };
+  const opts = {
+    bridge: f.bridge, home: f.root, chromeHome: f.root, platform: "darwin",
+    chooseFolder: async () => assert.fail("No implicit picker"),
+    listProjectFolders: async () => projects,
+    openProject: async () => assert.fail("No implicit Mac navigation"),
+    createProject: async () => assert.fail("No implicit project write"),
+    confirmBrowser: async () => {
+      assert.equal(f.puts, 1, "Only after registration");
+      return { connected: true };
+    },
+  };
+  return { f, projects, opts, connect: (folder, more = {}) =>
+    setupCodexProject(f.origin, { ...input, folder, ...more }, opts) };
+};
+
+test("chat without thread metadata handles picker cancellation without default, files or registration", async t => {
+  const { f, opts, connect } = await chatFixture(t);
+  opts.chooseFolder = async () => null;
+  assert.equal((await connect("pick", { chrome: true })).stage, "cancelled");
+  await assert.rejects(connect("current"), /BINDING_UNCONFIRMED/u);
+  await assert.rejects(connect("saved"), /SELECTION_REQUIRED/u);
+  await assert.rejects(connect("default", { chrome: "true" }), /INVALID_INPUT/u);
+  await assert.rejects(connect("default", { codexThreadId: randomUUID() }), /INVALID_INPUT/u);
+  await assert.rejects(connect("default", { capabilityToken: "other" }), /INVALID_INPUT/u);
+  await assert.rejects(connect(path.join(f.root, "unknown")), /BINDING_UNCONFIRMED/u);
+  assert.equal(f.files.size, 0);
+  assert.equal(f.puts, 0);
+  assert.deepEqual(await fs.readdir(f.root), []);
+});
+
+test("chat opens the Mac default and resumes the private choice after trust without repeating creation", async t => {
+  const { f, projects, opts, connect } = await chatFixture(t);
+  const folder = path.join(f.root, "Fippo", f.company.slug);
+  let launches = 0;
+  opts.projectTrustWaitMs = 0;
+  opts.openProject = async chosen => { launches++; assert.equal(chosen, folder); };
+  const pending = await connect("default", { chrome: true });
+  assert.equal(pending.stage, "project_pending");
+  assert.equal(pending.folderRegistered, false);
+  assert.equal(f.puts, 0);
+  assert.deepEqual(await fs.readdir(folder), []);
+  projects.push({ projectId: "one", folderPaths: [folder] });
+  f.loseResponse = true;
+  const ready = await connect("saved");
+  assert.deepEqual(ready, { stage: "ready", projectVerified: true, folderRegistered: true,
+    browserConfirmed: true, chromeStatus: "skipped" });
+  assert.deepEqual(await connect(folder), ready, "Manual setup for the already bound path");
+  assert.equal(f.puts, 1);
+  assert.equal(launches, 1);
+  assert.match(await fs.readFile(path.join(folder, "AGENTS.md"), "utf8"), /company-a/u);
+});
+
+test("Windows setup reconciles a lost create reply by exact root, never by name or success code", async t => {
+  const { f, projects, opts, connect } = await chatFixture(t);
+  opts.platform = "win32";
+  const folder = path.join(f.root, "Documents", "Fippo", f.company.slug);
+  projects.push({ projectId: "wrong", name: f.company.slug, folderPaths: [f.root] });
+  let creates = 0;
+  opts.createProject = async chosen => {
+    assert.equal(chosen, folder);
+    creates++;
+    projects.push({ projectId: "right", folderPaths: [chosen] });
+    return null;
+  };
+  assert.equal((await connect("default")).projectVerified, true);
+  assert.equal((await connect("saved")).stage, "ready");
+  assert.equal(creates, 1);
+  assert.equal(f.puts, 1);
+});
+
+test("unavailable project list or unverified creation cannot complete Windows setup", async t => {
+  const { f, opts, connect } = await chatFixture(t);
+  opts.platform = "win32";
+  opts.listProjectFolders = async () => null;
+  const unavailable = await connect("default");
+  assert.equal(unavailable.code, "CODEX_CONNECTION_PROJECT_LIST_UNAVAILABLE");
+  assert.match(unavailable.nextAction, /folder=saved/u);
+  opts.listProjectFolders = async () => [];
+  opts.createProject = async () => ({ projectId: "missing" });
+  assert.equal((await connect("saved")).stage, "project_pending");
+  assert.equal(f.puts, 0);
+});
+
+test("a foreign binding written during project creation survives the second plan", async t => {
+  const { f, opts, projects, connect } = await chatFixture(t);
+  opts.platform = "win32";
+  const folder = path.join(f.root, "Documents", "Fippo", f.company.slug);
+  const file = path.join(folder, "AGENTS.md");
+  const foreign = canonical.replaceAll("company-a", "company-b");
+  opts.createProject = async chosen => {
+    await fs.writeFile(file, foreign);
+    projects.push({ projectId: "new", folderPaths: [chosen] });
+  };
+  assert.equal((await connect("default")).code, "CODEX_CONNECTION_BINDING_CONFLICT");
+  assert.equal(await fs.readFile(file, "utf8"), foreign);
+  assert.equal(f.puts, 0);
+});
+
+test("a successful browser link still requires a live Chrome check after optional recovery", async t => {
+  const { f, opts, projects, connect } = await chatFixture(t);
+  const folder = path.join(f.root, "Fippo", f.company.slug);
+  projects.push({ projectId: "one", folderPaths: [folder] });
+  opts.chromeFilesystem = { lstat: async () => { throw new Error("private path"); } };
+  const result = await connect("default", { chrome: true });
+  assert.equal(result.stage, "chrome_pending");
+  assert.equal(result.chromeStatus, "unavailable");
+  assert.equal(result.folderRegistered && result.browserConfirmed && result.projectVerified, true);
+  assert.match(result.chromeNext, /live @Chrome/u);
+  assert.doesNotMatch(JSON.stringify(result), /private path/u);
+  assert.equal(f.puts, 1);
+});
+
+test("chat Chrome opt-in uses the store after registration and keeps browser cancellation independent", async t => {
+  const { f, projects, opts, connect } = await chatFixture(t);
+  const folder = path.join(f.root, "Private folder");
+  await fs.mkdir(folder);
+  opts.chooseFolder = async () => folder;
+  projects.push({ projectId: "one", folderPaths: [folder] });
+  const chrome = macChromeRoot(f.root);
+  await fs.mkdir(chrome, { recursive: true });
+  assert.equal((await connect("pick")).chromeStatus, "skipped");
+  assert.deepEqual(await fs.readdir(chrome), []);
+  opts.confirmBrowser = async () => {
+    const preference = path.join(chrome, "External Extensions", chromeExtensionId + ".json");
+    assert.deepEqual(JSON.parse(await fs.readFile(preference, "utf8")), { external_update_url: chromeUpdateUrl });
+    throw Object.assign(new Error("cancelled"), { code: "DESKTOP_BROWSER_CONFIRMATION_UNCONFIRMED" });
+  };
+  const result = await connect("saved", { chrome: true });
+  assert.equal(result.chromeStatus, "configured");
+  assert.equal(result.stage, "browser_pending");
+  assert.equal(result.browserConfirmed, false);
+  assert.equal(result.folderRegistered, true);
+  assert.match(result.chromeNext, /@Chrome.*chromewebstore.google.com/u);
+  assert.ok(!JSON.stringify(result).includes(f.root));
+  await fs.mkdir(path.join(chrome, "Default", "Extensions", chromeExtensionId), { recursive: true });
+  assert.equal((await connect("saved", { chrome: true })).chromeStatus, "files_present");
+  assert.equal(f.puts, 1);
+});
+
+test("chat revalidates membership after native selection and reports late loss of project separately", async t => {
+  const { f, projects, opts, connect } = await chatFixture(t);
+  const folder = path.join(f.root, "Picked");
+  await fs.mkdir(folder);
+  opts.chooseFolder = async () => { f.memberId = randomUUID(); return folder; };
+  assert.equal((await connect("pick")).code, "CODEX_CONNECTION_SCOPE_CHANGED");
+  assert.deepEqual(await fs.readdir(folder), []);
+  assert.equal(f.puts, 0);
+  f.memberId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  opts.codexThreadId = randomUUID();
+  opts.readProjectFolder = async () => ({ projectId: "one", folderPath: folder });
+  projects.push({ projectId: "one", folderPaths: [folder] });
+  opts.confirmBrowser = async () => { projects.length = 0; return { connected: true }; };
+  const result = await connect("current", { chrome: true });
+  assert.equal(result.stage, "project_pending");
+  assert.equal(result.folderRegistered, true);
+  assert.equal(result.chromeStatus, "profile_missing");
+  assert.equal(result.projectVerified, false);
+});
 
 test("Chrome recovery writes only one official Mac preference, preserves conflicts and detects installed files", async t => {
   const home = await chromeFixtureHome(t);

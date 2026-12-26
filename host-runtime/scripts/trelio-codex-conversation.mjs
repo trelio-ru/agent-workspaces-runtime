@@ -213,21 +213,22 @@ const resolveCodexExecutable = async (environment,{platform=process.platform,fil
 };
 
 /**
- * Read from the local Codex App Server without loading turns or resuming a
- * chat. The project catalog is used only by the private setup App. Discard
- * unrelated metadata and suppress diagnostics that could contain local paths.
+ * Fixed App Server requests only. Metadata readers never resume a thread or
+ * load turns. Only an explicit local folder choice can reach project/create.
+ * Keep paths in the private stdio pipe, out of argv and child diagnostics.
  */
-const readCodexConversationMetadata = async (conversationId, projection, {
+const requestCodexMetadata = async (target, projection, {
   environment = process.env,
   executable,
   spawnProcess = spawn,
   signal,
   timeoutMs = CODEX_METADATA_TIMEOUT_MS,
 } = {}) => {
+  const create = projection === "project-create";
   const list = projection === "project-list";
   const exactProject = projection === "project-by-id";
-  if (signal?.aborted || (!list && !(exactProject
-    ? safeCodexProjectId(conversationId) : UUID.test(String(conversationId))))) return null;
+  if (signal?.aborted || (!list && !(create ? safeDesktopProjectPath(target)
+    : exactProject ? safeCodexProjectId(target) : UUID.test(String(target))))) return null;
   const deadline=AbortSignal.timeout(timeoutMs);signal=signal?AbortSignal.any([signal,deadline]):deadline;
   const started=performance.now();
   const resolvedExecutable = executable || await resolveCodexExecutable(environment,{signal});
@@ -285,9 +286,22 @@ const readCodexConversationMetadata = async (conversationId, projection, {
             if (message.error || !message.result) return finish();
             initialized = true;
             send({ method: "initialized" });
-            if (list) send({ id: listRequestId, method: "project/list", params: { limit: 100 } });
-            else if (exactProject) send({ id: 2, method: "project/read", params: { projectId: conversationId } });
-            else send({ id: 2, method: "thread/read", params: { threadId: conversationId, includeTurns: false } });
+            if (create) {
+              // Stable across a lost reply or two simultaneous setup requests on
+              // this computer. No writes to config.toml or native trust settings.
+              const folder = target;
+              const key = crypto.createHash("sha256").update("fippo-project\0")
+                .update(process.platform === "win32" ? folder.toLowerCase() : folder).digest("hex");
+              send({ id: 2, method: "project/create", params: {
+                idempotencyKey: key, name: path.basename(folder), roots: [{ path: folder }],
+              } });
+            } else if (list) send({ id: listRequestId, method: "project/list", params: { limit: 100 } });
+            else if (exactProject) send({ id: 2, method: "project/read", params: { projectId: target } });
+            else send({ id: 2, method: "thread/read", params: { threadId: target, includeTurns: false } });
+          } else if (initialized && create && message.id === 2) {
+            // The separate catalog read below is authoritative even when this
+            // reply is lost. Never replay a creation on an ambiguous result.
+            return finish(message.error ? null : projectFolderEntry(message.result?.project));
           } else if (initialized && list && message.id === listRequestId) {
             const page = message.result?.data;
             const cursor = message.result?.nextCursor;
@@ -300,10 +314,10 @@ const readCodexConversationMetadata = async (conversationId, projection, {
             send({ id: ++listRequestId, method: "project/list", params: { limit: 100, cursor } });
           } else if (initialized && exactProject && message.id === 2) {
             const project = message.result?.project;
-            return finish(!message.error && project?.id === conversationId ? projectFolderEntry(project) : null);
+            return finish(!message.error && project?.id === target ? projectFolderEntry(project) : null);
           } else if (message.id === 2 && initialized && !projectSelection) {
             const thread = message.result?.thread;
-            if (message.error || thread?.id !== conversationId) return finish();
+            if (message.error || thread?.id !== target) return finish();
             if (projection === "title") {
               const title = typeof thread.name === "string" ? thread.name.trim() : "";
               return finish(title && title.length <= 500 ? title : null);
@@ -330,18 +344,21 @@ const readCodexConversationMetadata = async (conversationId, projection, {
   });
 };
 
+export const createCodexFolderProject = (folderPath, options) =>
+  requestCodexMetadata(folderPath, "project-create", options);
+
 export const readCodexConversationTitle = (conversationId, options) =>
-  readCodexConversationMetadata(conversationId, "title", options);
+  requestCodexMetadata(conversationId, "title", options);
 
 export const readCodexProjectFolder = (conversationId, options) =>
-  readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "project", options);
+  requestCodexMetadata(normalizeCodexNavigationThreadId(conversationId), "project", options);
 
 export const readCodexBindingFolder = (conversationId, options) =>
-  readCodexConversationMetadata(normalizeCodexNavigationThreadId(conversationId), "existing-binding", options);
+  requestCodexMetadata(normalizeCodexNavigationThreadId(conversationId), "existing-binding", options);
 
-export const listCodexProjectFolders = options => readCodexConversationMetadata(null, "project-list", options);
+export const listCodexProjectFolders = options => requestCodexMetadata(null, "project-list", options);
 
-const readCodexProjectById = (projectId, options) => readCodexConversationMetadata(projectId, "project-by-id", options);
+const readCodexProjectById = (projectId, options) => requestCodexMetadata(projectId, "project-by-id", options);
 
 /**
  * Every attempt starts from live private Run metadata, never CODEX_THREAD_ID.
@@ -1105,7 +1122,7 @@ export const confirmFolderChatBrowser = async (origin, { companySlug, folderPath
 const wizardPreparedText = [
   "Codex connection wizard prepared. Execute presentationCheck immediately if returned. If presented, leave setup in the card. After the user's update call check_codex_connection_presentation({}) for the folder and browser receipts. The selected path stays in the card.",
   "If the card is unconfirmed, continue in this chat with the same company, OAuth and pairing. Use the selected permanent folder or ask the user to choose one.",
-  "Follow trelio-project-onboarding, preserving a valid existing binding. Finish with local diagnose_trelio_installation (clientKind=codex, intent=onboarding, folderOnboarding={companySlug,folderPath,confirmBrowser:true}).",
+  "Use prepare_codex_connection again for setup_codex_project in chat. Preserve existing bindings. If the local tool is unavailable, use the installed Fippo folder plan and browser confirmation.",
   "Folder registration requires server read-back. If folderRegistered=true and connected=false, keep the folder and retry only browser confirmation on request.",
 ].join(" ");
 
@@ -1166,7 +1183,9 @@ const wizardResult = (capabilityToken, capability, state, mount = false) => ({
       ...(mount && capability.presentation ? { confirmPresentation: true } : {}) } },
 });
 
-export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) => {
+// The chat and the legacy card share the exact authenticated device, saved
+// selection and planner. Only the card needs a persistent App capability.
+const prepareCodexSetup = async (origin, raw, dependencies) => {
   if (!object(raw) || raw.schemaVersion !== 1 || raw.operation !== "codex_connection_open"
     || Object.keys(raw).some(key => !["schemaVersion", "operation", "parameters"].includes(key))
     || !object(raw.parameters) || Object.keys(raw.parameters).some(key => !["companySlug", "runtimeSessionId", "memberId"].includes(key))
@@ -1192,43 +1211,60 @@ export const openCodexConnectionWizard = async (origin, raw, dependencies = {}) 
     || !safeConnectionName(previous.displayName) || typeof previous.createFolder !== "boolean")) {
     throw wizardError("CODEX_CONNECTION_LOCAL_STATE_INVALID");
   }
-  // The opener is read-only. Resolve the native project before displaying a
-  // target, then pin it to this App capability until the human clicks Connect.
+  // Resolve the current project only for an App suggestion or an explicit
+  // "current" choice. Pin it for the second read immediately before writing.
   const threadId = normalizeCodexNavigationThreadId(dependencies.codexThreadId);
   // A detached or older host may omit the thread identity. A card on such a
   // route cannot be correlated safely, so do not issue an actionable token.
-  if (dependencies.trackPresentation && !threadId) {
+  if (!dependencies.chatFolder && dependencies.trackPresentation && !threadId) {
     return {
       content: [{ type: "text", text: wizardPreparedText }],
       structuredContent: { stage: "folder", verified: false, presentation: "unconfirmed" },
     };
   }
-  const project = threadId ? await (dependencies.readProjectFolder ?? readCodexProjectFolder)(threadId, {
-    signal: dependencies.signal,
-  }) : null;
+  const project = threadId && (!dependencies.chatFolder || dependencies.chatFolder === "current")
+    ? await (dependencies.readProjectFolder ?? readCodexProjectFolder)(threadId, { signal: dependencies.signal })
+    : null;
   dependencies.signal?.throwIfAborted();
   // A projectless Mac can start in a home folder without prompting for the
   // separate macOS Documents permission. Previously saved paths still win.
-  const suggestedRoot = threadId && process.platform === "darwin"
-    ? path.join(os.homedir(), "Fippo") : path.join(os.homedir(), "Documents", "Fippo");
+  const home = dependencies.home ?? os.homedir();
+  const suggestedRoot = (dependencies.platform ?? process.platform) === "darwin"
+    ? path.join(home, "Fippo") : path.join(home, "Documents", "Fippo");
   const state = { stage: "folder",
     folderPath: project?.folderPath ?? previous.folderPath ?? path.join(suggestedRoot, context.company.slug),
     displayName: previous.displayName ?? `Fippo · ${context.company.name}`.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, ""),
     createFolder: project ? false : previous.createFolder ?? true,
     ...(supportsCodexChromeRecovery(dependencies.platform) ? { chromeRecoveryAvailable: true } : {}) };
   if (threadId) state.selection = project ? "current" : null;
+  const cap = { origin, parameters: raw.parameters, company: context.company, memberId: context.memberId, stateFile, state, threadId,
+    project: project ? { ...project, threadId } : null, busyKey: key };
+  if (dependencies.chatFolder) {
+    // Never substitute a suggestion for a missing saved choice or an
+    // unverified project. A picker cancellation likewise has no default.
+    if (dependencies.chatFolder === "current" && !project) throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
+    if (dependencies.chatFolder === "saved" && !previous.folderPath) throw wizardError("CODEX_CONNECTION_SELECTION_REQUIRED");
+    if (dependencies.chatFolder === "default") {
+      state.folderPath = path.join(suggestedRoot, context.company.slug);
+      state.createFolder = true;
+    }
+    if (!project) state.selection = "folder";
+    return cap;
+  }
   const now = Date.now();
   for (const [key, value] of wizardCapabilities()) if (value.expiresAt <= now) wizardCapabilities().delete(key);
   if (wizardCapabilities().size >= 32) throw wizardError("CODEX_CONNECTION_LIMIT");
   const capabilityToken = crypto.randomBytes(32).toString("base64url");
-  const capability = { origin, parameters: raw.parameters, company: context.company, memberId: context.memberId, stateFile, state, threadId,
-    project: project ? { ...project, threadId } : null, busyKey: key, expiresAt: now + WIZARD_LIFETIME_MS,
+  const capability = { ...cap, expiresAt: now + WIZARD_LIFETIME_MS,
     ...(dependencies.trackPresentation ? {
       presentation: { id: crypto.randomUUID(), threadId, state: "pending", settled: new AbortController() },
     } : {}) };
   wizardCapabilities().set(capabilityToken, capability);
   return wizardResult(capabilityToken, capability, state, true);
 };
+
+export const openCodexConnectionWizard = (origin, raw, dependencies = {}) =>
+  prepareCodexSetup(origin, raw, dependencies);
 
 /** Walk every existing ancestor without following symlinks. Recursive mkdir is
  * allowed only by the App's explicit create choice, then the planner rechecks
@@ -1301,6 +1337,14 @@ async function confirmCodexConnectionProject(cap, dependencies, filesystem) {
   if (!projects) throw wizardError("CODEX_CONNECTION_PROJECT_LIST_UNAVAILABLE");
   if (catalogFolderMatch(projects, folderPath)) return true;
 
+  if ((dependencies.platform ?? process.platform) !== "darwin") {
+    // LaunchServices owns the existing Mac trust flow. Other desktop hosts
+    // get one project/create, then an independent read, including on timeout.
+    // A host lacking the experimental method can still open the folder by hand.
+    await (dependencies.createProject ?? createCodexFolderProject)(folderPath, { signal });
+    signal?.throwIfAborted();
+    return catalogFolderMatch(await read(), folderPath);
+  }
   await (dependencies.openProject ?? openCodexConnectionProject)(folderPath, { signal, filesystem });
   const trustDeadline = performance.now() + (dependencies.projectTrustWaitMs ?? 30_000);
   // App navigation or a cancelled dialog can interrupt this wait. The
@@ -1365,6 +1409,12 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
   if (cap.presentation && cap.presentation.state !== "presented") {
     throw wizardError("CODEX_CONNECTION_CONTINUE_IN_CHAT");
   }
+  return runCodexSetupStep(origin, cap, input, dependencies);
+};
+
+// An App-only token is validated above. Chat owns a private, invocation-local
+// state instead. Neither caller can submit a token or folder for the other.
+const runCodexSetupStep = async (origin, cap, input, dependencies) => {
   if (wizardBusy().has(cap.busyKey)) throw wizardError("CODEX_CONNECTION_BUSY");
   wizardBusy().add(cap.busyKey);
   let preserveVerifiedFolder = false;
@@ -1457,9 +1507,8 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
       schemaVersion: 1, folderPath: cap.state.folderPath, displayName: cap.state.displayName, createFolder: cap.state.createFolder,
     });
     if (input.action === "chrome") {
-      // The offline App sends this only after a folder registration and a
-      // deliberate Chrome recovery choice. Its live scope check above still
-      // applies. Optional Chrome I/O never rolls back the verified folder.
+      // Both entry points request this after explicit Chrome consent.
+      // Optional Chrome I/O never rolls back the verified folder.
       if (cap.state.stage !== "ready") throw wizardError("CODEX_CONNECTION_REGISTRATION_UNCONFIRMED");
       if (!cap.state.chromeRecoveryAvailable) throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
       try {
@@ -1491,11 +1540,16 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
       if (existing?.state === "bound" && (existing.company.slug !== cap.company.slug || existing.project)) {
         throw wizardError("CODEX_CONNECTION_BINDING_CONFLICT");
       }
-      const plan = await folderModule.prepareTrelioFolderOnboarding({ folderPath: cap.state.folderPath, company: cap.company });
+      // A concurrent setup can bind the folder while the trust prompt is
+      // open. Validate the binding in the snapshot that each plan hashes.
+      const planOptions = { filesystem, preserveExistingBinding: true };
+      const prepare = () => folderModule.prepareTrelioFolderOnboarding(
+        { folderPath: cap.state.folderPath, company: cap.company }, planOptions);
+      const plan = await prepare();
       if (!plan.plan) throw wizardError("CODEX_CONNECTION_FOLDER_REVIEW_REQUIRED");
       dependencies.signal?.throwIfAborted();
       let approvedPlan = plan.plan;
-      if (cap.threadId && !cap.project && cap.state.selection === "folder" && (dependencies.platform ?? process.platform) === "darwin") {
+      if ((cap.threadId || dependencies.chatFolder) && !cap.project && cap.state.selection === "folder") {
         if (!await confirmCodexConnectionProject(cap, dependencies, filesystem)) {
           cap.state.stage = "project_pending";
           return wizardResult(input.capabilityToken, cap, cap.state);
@@ -1508,12 +1562,12 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
           throw wizardError("CODEX_CONNECTION_SCOPE_CHANGED");
         }
         await prepareWizardDirectory(cap.state.folderPath, false, filesystem, dependencies.signal);
-        const refreshed = await folderModule.prepareTrelioFolderOnboarding({ folderPath: cap.state.folderPath, company: cap.company });
+        const refreshed = await prepare();
         if (!refreshed.plan) throw wizardError("CODEX_CONNECTION_FOLDER_REVIEW_REQUIRED");
         approvedPlan = refreshed.plan;
       }
       dependencies.signal?.throwIfAborted();
-      if (approvedPlan.apply) await folderModule.applyTrelioFolderOnboarding(approvedPlan.apply.arguments.parameters);
+      if (approvedPlan.apply) await folderModule.applyTrelioFolderOnboarding(approvedPlan.apply.arguments.parameters, planOptions);
       const folder = await inspectCodexLaunchFolder(cap.state.folderPath, { bridge, filesystem });
       if (folder?.state !== "bound" || folder.folderPath !== cap.state.folderPath
         || folder.company.slug !== cap.company.slug || folder.project) {
@@ -1588,6 +1642,91 @@ export const handleCodexConnectionAction = async (origin, input, dependencies = 
   } finally { wizardBusy().delete(cap.busyKey); }
 };
 
+// Chat never receives an App token, paths from the system dialog, credentials
+// or the project inventory. "current" uses the native thread and "saved" uses
+// only this device/account/company's private draft. An absolute path supplied
+// by the manual onboarding path is usable only after its verified folder plan.
+export async function setupCodexProject(origin, input, dependencies = {}) {
+  if (!object(input)) throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
+  const { folder, chrome = false, ...parameters } = input;
+  const bound = safeDesktopProjectPath(folder);
+  if ((!bound && !["default", "current", "pick", "saved"].includes(folder)) || typeof chrome !== "boolean") {
+    throw wizardError("CODEX_CONNECTION_INVALID_INPUT");
+  }
+  const options = { ...dependencies, chatFolder: folder };
+  const cap = await prepareCodexSetup(origin, { schemaVersion: 1, operation: "codex_connection_open", parameters }, options);
+  const { signal } = options;
+  if (folder === "pick") {
+    const selected = await (options.chooseFolder ?? chooseCodexConnectionFolder)({ signal });
+    signal?.throwIfAborted();
+    if (!selected) return { stage: "cancelled", folderRegistered: false, browserConfirmed: false };
+    cap.state.folderPath = selected;
+    cap.state.createFolder = false;
+  } else if (bound) {
+    // Reuse the ordinary manual plan instead of letting an agent-created path
+    // count as permission to create a new directory or edit a foreign project.
+    const { bridge, filesystem } = await wizardDependencies(options);
+    const existing = await inspectCodexLaunchFolder(path.resolve(folder), { bridge, filesystem }).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (existing?.state !== "bound" || existing.folderPath !== path.resolve(folder)
+      || existing.company.slug !== parameters.companySlug || existing.project) {
+      throw wizardError("CODEX_CONNECTION_BINDING_UNCONFIRMED");
+    }
+    cap.state.folderPath = existing.folderPath;
+    cap.state.createFolder = false;
+  }
+
+  // Use the same steps, ACL checks, device lock and CAS writer as the App.
+  // Persist this exact choice before the trust dialog. On a lost response
+  // "saved" can reconcile the catalog and GET the immutable registration.
+  const { folderPath, displayName, createFolder } = cap.state;
+  const step = (action, settings) => runCodexSetupStep(origin, cap, { action, settings }, options);
+  const connect = await step("connect", { folderPath, displayName, createFolder,
+    ...(!cap.project && { selection: "folder" }) });
+  const result = connect.structuredContent;
+  if (!result.verified) {
+    return { ...result, folderRegistered: false, browserConfirmed: false,
+      ...((result.stage === "project_pending" || result.code === "CODEX_CONNECTION_PROJECT_OPEN_UNAVAILABLE"
+        || result.code === "CODEX_CONNECTION_PROJECT_LIST_UNAVAILABLE") && {
+        nextAction: "Open the selected folder in Codex, confirm trust if requested and retry with folder=saved. If the catalog remains unavailable, report the missing project verification.",
+      }) };
+  }
+
+  // A request for browser linking never authorizes extension installation.
+  // Optional Chrome failures leave the registered folder usable. Conversely,
+  // only a live browser inventory can prove @Chrome is available to the user.
+  let chromeStatus = "skipped";
+  if (chrome) {
+    if (cap.state.chromeRecoveryAvailable) {
+      const recovery = await step("chrome");
+      if (recovery.isError) return { ...recovery.structuredContent, folderRegistered: false, browserConfirmed: false };
+      chromeStatus = cap.state.chromeStatus;
+    } else chromeStatus = "unavailable";
+  }
+  const confirmation = await step("confirm_browser");
+  signal?.throwIfAborted();
+  const { verified, code } = confirmation.structuredContent;
+  const browserConfirmed = verified && cap.state.browserConfirmed === true;
+  // Read after the browser round trip as the window may have changed while
+  // waiting. A missing catalog entry must not imply lost server registration.
+  const projects = await (options.listProjectFolders ?? listCodexProjectFolders)({ signal });
+  signal?.throwIfAborted();
+  const projectVerified = catalogFolderMatch(projects, path.resolve(folderPath));
+  return {
+    stage: !verified ? "folder" : !projectVerified ? "project_pending"
+      : !browserConfirmed ? "browser_pending" : chrome ? "chrome_pending" : "ready",
+    folderRegistered: verified, projectVerified, browserConfirmed, chromeStatus,
+    ...(verified && !projectVerified && {
+      projectNext: "Verify the selected folder in Codex. Retry with folder=saved if it is missing. Keep the existing registration.",
+    }),
+    ...(code && { code }),
+    ...(chrome && { chromeNext: "Check live @Chrome in the intended profile. If absent, ask the user to open or restart Chrome, enable ChatGPT or install it from https://chromewebstore.google.com/detail/chatgpt/hehggadaopoacecdllhhajmbjkdcmajg then check again. Do not repeat folder setup." }),
+    ...(verified && !browserConfirmed && { browserNext: "Retry browser confirmation only, without folderPath, via the installed Fippo onboarding diagnostic." }),
+  };
+}
+
 /** Offline MCP App: all private values arrive through host-only tool metadata.
  * No fetch, remote scripts, filesystem API or user HTML is available here.
  * Native folder selection and writes are fixed, capability-bound runtime calls. */
@@ -1612,10 +1751,10 @@ export const codexConnectionAppResource = () => ({
 <label for="folder-path">Локальная папка</label><input id="folder-path" type="text" maxlength="4096" required autocomplete="off" aria-describedby="path-help"><p class="muted" id="path-help">Отдельная постоянная папка для Fippo. Репозиторий с кодом не подойдёт</p>
 <label class="choice"><input id="create" type="checkbox">Создать папку, если её ещё нет</label><div class="actions"><button id="pick" type="button">Выбрать существующую</button><button type="submit">Сохранить выбор</button></div></form></section>
 <p class="muted" id="connect-help">По кнопке «Подключить» сохраним в папке файлы AGENTS.md и CLAUDE.md и зарегистрируем путь в вашем аккаунте Fippo. Файлы настройки сохраняют существующий текст</p>
-<div id="chrome-choice" hidden><label class="choice"><input id="recover-chrome-with-setup" type="checkbox" aria-describedby="chrome-help">Плагин для Chrome недоступен. Восстановить @Chrome</label><p class="muted" id="chrome-help">Chrome скачает расширение с сервера Google и попросит включить его</p></div>
+<div id="chrome-choice" hidden><label class="choice"><input id="recover-chrome-with-setup" type="checkbox" aria-describedby="chrome-help">Установить расширение ChatGPT для работы с @Chrome</label><p class="muted" id="chrome-help">Chrome скачает расширение с сервера Google и попросит включить его</p></div>
 <div class="actions"><button id="connect" class="primary" type="button">Подключить</button></div></div>
 <section class="surface" id="done" hidden><h2>Codex подключён</h2><p>Папка зарегистрирована в Fippo и проверена</p><p class="path" id="done-path"></p><p id="browser-help">Свяжите браузер с Codex, чтобы открывать новые чаты из задач Fippo.</p><div class="actions" id="browser-actions"><button class="primary" id="confirm-browser" type="button">Привязать к браузеру</button></div>
-<div id="chrome-recovery" hidden><div class="actions"><button class="text" id="recover-chrome" type="button">Плагин для Chrome недоступен?</button></div><p class="muted" id="chrome-status" role="status" aria-live="polite"></p></div></section>
+<div id="chrome-recovery" hidden><div class="actions"><button class="text" id="recover-chrome" type="button">Подключить @Chrome</button></div><p class="muted" id="chrome-status" role="status" aria-live="polite"></p></div></section>
 <p id="status" role="status" aria-live="polite"></p>
 </main><script>
 (function(){'use strict';
@@ -1674,7 +1813,7 @@ function renderChrome(status) {
     unavailable:'Не удалось сохранить настройку Chrome. Проверьте ограничения браузера и повторите попытку.'
   };
   chromeNotice(messages[status] || '');
-  $('recover-chrome').textContent = status ? 'Повторить восстановление @Chrome' : 'Плагин для Chrome недоступен?';
+  $('recover-chrome').textContent = status ? 'Повторить восстановление @Chrome' : 'Подключить @Chrome';
 }
 function render(result) {
   var meta = result && result._meta && result._meta['trelio/codexConnection'];
@@ -1735,7 +1874,7 @@ function render(result) {
     };
     notice((meta.gitBlockerMessage || messages[meta.errorCode] || 'Настройка не завершена. Проверьте папку, повторите проверку или передайте код ошибки агенту') + ' (' + meta.errorCode + ')', true);
   } else notice(done ? 'Подключение проверено'
-    : waiting ? 'Подтвердите доверие к папке в окне Codex. Затем вернитесь сюда и повторите проверку.'
+    : waiting ? 'Откройте выбранную папку в Codex и подтвердите доверие, если появится запрос. Затем повторите проверку.'
     : meta.projectChoices?.length === 0 ? 'Подходящих проектов пока нет. Выберите локальную папку.' : '', false);
   resize();
 }

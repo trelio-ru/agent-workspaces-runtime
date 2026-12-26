@@ -2717,3 +2717,63 @@ test("Fippo App links open through the original handler and saved URIs remain us
     assert.equal(meta["trelio/taskProposalApp"], metadata["trelio/taskProposalApp"]);
   }
 });
+
+test("Fippo native chat carries the authenticated company to one local setup without an App token", async () => {
+  const args = { companySlug: "acme", memberId: "11111111-1111-4111-8111-111111111111" };
+  const action = { schemaVersion: 1, server: "trelio-remote-skills", tool: "open_codex_connection_wizard", arguments: args };
+  let local, remoteCalls = 0;
+  const handler = withFippoMcpNames(createCodexUnifiedMcpHandler({
+    prepare: async ({ input }) => input,
+    connect: () => ({
+      listTools: async () => [{ name: "prepare_codex_connection", inputSchema: { type: "object" },
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } }],
+      call: async (name, input) => {
+        assert.equal(name, "prepare_codex_connection");
+        assert.deepEqual(input, { companySlug: "acme" });
+        remoteCalls++;
+        return { structuredContent: { bridge: { action } }, content: [] };
+      },
+    }),
+  }));
+  // Use the production catalog, dispatch, name translation and metadata
+  // extraction. Only the external server and real native dialog are replaced.
+  const context = { clientInfo, loadCatalogPermissions: async () => ({ companySkillManagement: false }),
+    callTool: (origin, name, input, options) => handleToolCall(origin, name, input, { ...options,
+      setupProject: async (_origin, parameters, { codexThreadId }) => {
+        local = { parameters, codexThreadId };
+        return { stage: "cancelled", folderRegistered: false, browserConfirmed: false };
+      },
+    }) };
+  await handler(frame("initialize"), context);
+  const list = (await handler(frame("tools/list"), context)).result.tools;
+  const tool = list.find(({ name }) => name === "setup_codex_project");
+  assert.equal(tool.annotations.readOnlyHint, false);
+  assert.equal(tool.inputSchema.additionalProperties, false);
+  assert.deepEqual(tool.inputSchema.required, ["companySlug", "folder"]);
+  const call = (name, input) => handler(frame("tools/call", { name, arguments: input, _meta: meta("gpt-5", "high") }), context);
+  const request = await call("prepare_codex_connection", { companySlug: "acme" });
+  const prepared = readResult(request).bridge.action;
+  assert.deepEqual(prepared, { ...action, server: "fippo-remote-skills", tool: tool.name });
+  assert.match(request.result.content[0].text, /system dialog.*only with consent.*live @Chrome/u);
+  assert.doesNotMatch(JSON.stringify(request), /trelio|capabilityToken/iu);
+  const parameters = { ...prepared.arguments, folder: "pick", chrome: true };
+  const done = await call(prepared.tool, parameters);
+  assert.equal(readResult(done).stage, "cancelled");
+  assert.equal(done.result._meta, undefined);
+  assert.deepEqual(local, { parameters, codexThreadId: threadId });
+  assert.equal(remoteCalls, 1);
+  // The tool must neither appear nor accept a replay from other clients.
+  const other = { ...context, clientInfo: { name: "other-client" } };
+  const otherList = await handleLocalMcpMessage(frame("tools/list"), other);
+  assert.ok(!otherList.result.tools.some(item => item.name === tool.name));
+  await assert.rejects(handleToolCall("https://example.invalid", tool.name, parameters),
+    { code: "CODEX_CONNECTION_CLIENT_REQUIRED" });
+});
+
+test("legacy presentation checks follow the Fippo profile without translating application data", async () => {
+  const check = { server: "trelio-remote-skills", tool: "check_codex_connection_presentation", arguments: { checkId: threadId } };
+  const handler = withFippoMcpNames(async () => ({ result: { structuredContent: { presentationCheck: check } } }));
+  const read = async name => readResult(await handler(frame("tools/call", { name, arguments: {} }))).presentationCheck;
+  assert.deepEqual(await read("open_codex_connection_wizard"), { ...check, server: "fippo-remote-skills" });
+  assert.deepEqual(await read("get_task"), check);
+});

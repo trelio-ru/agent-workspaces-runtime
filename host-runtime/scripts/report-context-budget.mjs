@@ -127,7 +127,10 @@ export const PLUGIN_CONTEXT_TOKEN_LIMITS = Object.freeze({
   localProviderToolSchemas: 600 + 22,
   localMcpInstructions: 650,
   modelVisibleLocalToolSchemas: 3_500 + 160 + 768 + 92 + 312 + 14,
-  clientPrefixedLocalToolSchemas: 13_000 + 160 + 650 + 768 + 650 + 92 + 650 + 942 + 14,
+  // One more client copy of initialize for setup_codex_project. Its schema
+  // fits the existing aggregate budget by shortening setup descriptions.
+  // No additional instructions in individual task or Run contexts.
+  clientPrefixedLocalToolSchemas: 13_000 + 160 + 650 + 768 + 650 + 92 + 650 + 942 + 14 + 650,
   // The explicit browserText string type adds three tokens to this one tool.
   // Its display title adds 12 more without changing the dispatch schema.
   clientPrefixedTaskRunLocalToolSchemas: 750 + 82 + 3 + 12,

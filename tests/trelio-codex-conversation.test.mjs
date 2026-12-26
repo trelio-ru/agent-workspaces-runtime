@@ -10,7 +10,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readCodexConversationTitle, readCodexProjectFolder, readCodexBindingFolder, listCodexProjectFolders, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
+import { readCodexConversationTitle, readCodexProjectFolder, readCodexBindingFolder, listCodexProjectFolders, createCodexFolderProject, syncRunCodexConversationTitle,resolveCodexExecutable,readWindowsCodexPackagePath,buildCodexEnvironment } from "../host-runtime/scripts/trelio-codex-conversation.mjs";
 import { protectLocalActionArguments } from "../host-runtime/scripts/trelio-local-context.mjs";
 import { createAgentEncryptionDevice, decryptCompanyPayload } from "../host-runtime/scripts/trelio-company-encryption.mjs";
 import { synchronizeRunCodexTitle, retainLoadedCodexPluginInstallation, migrateHumanCodexHookComponent,
@@ -773,6 +773,34 @@ test("a cold project catalog can finish after the old metadata deadline", async 
   reply(server.child.stdout, { id: 1, result: {} });
   assert.deepEqual(await listing, []);
   assert.equal(server.killed, true);
+});
+
+test("creating a project uses one private exact root and a stable key without granting trust", async () => {
+  const root = path.resolve("private folder & Юникод");
+  const create = async folder => {
+    const server = fakeServer((request, output) => {
+      if (request.id === 1) reply(output, { id: 1, result: {} });
+      if (request.id === 2) reply(output, { id: 2, result: { project: {
+        id: "new", roots: [{ path: folder }], extra: "private",
+      } } });
+    });
+    const result = await createCodexFolderProject(folder, { executable: "/exact/codex",
+      environment: { PATH: "/bin", CODEX_THREAD_ID: "old", OPENAI_API_KEY: "excluded" }, spawnProcess: server.spawnProcess });
+    assert.deepEqual(result, { projectId: "new", folderPaths: [folder], name: path.basename(folder) });
+    assert.equal(server.options.shell, false);
+    assert.deepEqual(server.args, ["app-server", "--listen", "stdio://"]);
+    assert.deepEqual(server.options.env, { PATH: "/bin" });
+    assert.deepEqual(server.requests.map(item => item.method), ["initialize", "initialized", "project/create"]);
+    assert.equal(server.requests[0].params.capabilities.experimentalApi, true);
+    const { idempotencyKey, ...parameters } = server.requests[2].params;
+    assert.deepEqual(parameters, { name: path.basename(folder), roots: [{ path: folder }] });
+    assert.ok(server.killed);
+    return idempotencyKey;
+  };
+  const first = await create(root);
+  assert.equal(first, await create(root));
+  assert.notEqual(first, await create(path.join(root, "other")));
+  assert.equal(await createCodexFolderProject("relative", { spawnProcess: () => assert.fail("Unsafe path") }), null);
 });
 
 test("Codex project catalog projects only local roots and rejects a truncated inventory", async () => {
