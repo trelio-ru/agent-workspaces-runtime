@@ -626,6 +626,20 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       else proposeExternalApplication(message.url, sender.tab.id, sender.url, sender.documentId);
       return;
     }
+    if (message?.kind === 'route_attachment_open') {
+      // Only a file operation may hear from the selected embedded document.
+      // Do not admit a sibling, a replacement in the same frame, or a late
+      // popup competing with a download already claimed by Chromium.
+      const pending = pendingFileLink;
+      if (!pending?.inputAt || !pending.target || pending.claimed || manual || pending.tabId !== sender.tab.id
+        || pending.nonce !== message.nonce || sender.frameId !== pending.target.frameId
+        || pending.target.documentId && sender.documentId !== pending.target.documentId) return;
+      if (Date.now() >= pending.until || pending.generation !== navigationGeneration(sender.tab.id))
+        return pending.reject(Error('stale_frame'));
+      pending.claimed = true;
+      pending.resolve(message.url);
+      return;
+    }
     if (sender.frameId !== 0) return;
     if (message?.kind === 'trelio_visual_bootstrap') {
       // Acknowledging the internal page only says this listener is running.
@@ -675,9 +689,6 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           ? {} : { url, discussionId });
       } else pendingCopyLink.resolve({ url });
       return;
-    }
-    if (message?.kind === 'route_attachment_open' && pendingFileLink?.tabId === sender.tab.id && pendingFileLink.nonce === message.nonce) {
-      pendingFileLink.resolve(message.url); return;
     }
     if (message?.kind !== 'route_link_click' || !pendingLink || pendingLink.tabId !== sender.tab.id) return;
     const pending = pendingLink; pendingLink = undefined;
@@ -866,12 +877,51 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     })();
     return Promise.race([stopped, render]);
   }
+  // Hit-test only the branch beneath the supplied point. Chrome's extension
+  // frame IDs are not CDP frame IDs. Match WindowProxy identity in the
+  // isolated world, even when two cross-site viewers have the same URL.
+  // Only this comparison runs in siblings. They never receive coordinates,
+  // a nonce, a MAIN script or an opportunity to supply a file.
+  async function attachmentPoint(tabId, x, y, signal) {
+    let target = { frameId: 0 };
+    const path = [];
+    for (;;) {
+      signal?.throwIfAborted();
+      const link = await chrome.tabs.sendMessage(tabId, { kind: 'resolve_attachment_link', x, y }, target);
+      if (!link?.child) return { target, x, y, link };
+      const { index } = link.child;
+      if (index < 0) throw Error('stale_frame');
+      path.push(index);
+      const results = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true }, world: 'ISOLATED', injectImmediately: true,
+        args: [path], func: indices => {
+          let selected = window.top;
+          for (const index of indices) selected = selected?.frames[index];
+          return selected === window ? window.origin : null;
+        },
+      });
+      const matches = results.filter(entry => entry.result);
+      if (matches.length !== 1 || !matches[0].documentId) throw Error('stale_frame');
+      const { result: origin, documentId, frameId } = matches[0];
+      if (!allowed(origin)) throw Error('attachment_link_required');
+      target = { frameId, documentId };
+      ({ x, y } = link.child);
+    }
+  }
   function nativeAttachmentUrl(raw, origin) {
     try {
       const url = new URL(raw);
       return url.origin === origin && !url.username && !url.password
         && (url.protocol === 'blob:' || allowed(url.href));
     } catch { return false; }
+  }
+  // A top-level export can create its own hidden, direct download frame.
+  // When the user clicked inside a viewer, however, an existing sibling
+  // refreshing itself is not part of that selection. Never let it win
+  // the race against an asynchronous popup or a native file response.
+  function attachmentFrame(pending, frameId) {
+    if (pending.target?.documentId) return !!frameId && frameId === pending.hitFrameId && frameId !== pending.mainFrameId;
+    return frameId === pending.mainFrameId || childFrames.get(pending.tabId)?.get(frameId) === pending.mainFrameId;
   }
   if (config.attachmentDownloads === true) {
     // Chrome chooses the ID. Derive a leaf within the managed profile's
@@ -965,11 +1015,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     if (method === 'Page.downloadWillBegin' && !source.sessionId) {
       // A native download (including a browser Blob) can start without a
       // Fetch Document event. This receipt belongs to the reviewed click only
-      // when Chrome names its original attached top frame or direct child.
+      // when Chrome identifies the matching frame of this click.
       const pending = pendingFileLink;
       if (pending?.inputAt && !pending.pdfFormPath && !pending.claimed && source.tabId === pending.tabId
         && pending.generation === navigationGeneration(source.tabId) && Date.now() < pending.until
-        && (params.frameId === pending.mainFrameId || childFrames.get(source.tabId)?.get(params.frameId) === pending.mainFrameId)
+        && attachmentFrame(pending, params.frameId)
         && nativeAttachmentUrl(params.url, pending.origin)) {
         pending.claimed = true;
         pending.resolve({ nativeUrl: params.url });
@@ -1044,7 +1094,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const originalPending = pendingFileLink;
         void (async () => {
           const pending = originalPending;
-          if (!pending || source.tabId !== pending.tabId || params.resourceType !== 'Document') {
+          if (!pending?.inputAt || source.tabId !== pending.tabId || params.resourceType !== 'Document') {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
           }
           if (pending.pdfFormPath) {
@@ -1055,13 +1105,12 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId });
             return;
           }
-          const main = params.frameId === pending.mainFrameId;
           // Chromium can wait for either frame's provisional navigation
           // before returning Page.getFrameTree. Fetch is holding that very GET.
           // Match the native parent ID of the child (including an iframe
           // created by this click) against the root proved before dispatch.
           const directChild = childFrames.get(source.tabId)?.get(params.frameId) === pending.mainFrameId;
-          if (!main && !directChild) {
+          if (!attachmentFrame(pending, params.frameId)) {
             await command(source.tabId, 'Fetch.continueRequest', { requestId: params.requestId }); return;
           }
           // The pre-click loader was exact. A committed root navigation
@@ -3404,8 +3453,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
         const { route, documentId } = printSource;
         pdfFormPath = route.prefix + documentId + route.pdfForm.pathSuffix;
       }
-      const link = pdfFormPath ? undefined
-        : await chrome.tabs.sendMessage(f.tabId, { kind: 'resolve_attachment_link', x, y }, { frameId: 0 });
+      const location = pdfFormPath ? {} : await attachmentPoint(f.tabId, x, y, signal);
+      const { link, target } = location;
       signal?.throwIfAborted();
       // A visible Blob link has no network body for Fetch to receive.
       // Let the exact requested click start the native browser transfer.
@@ -3430,7 +3479,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
           abort = () => reject(signal.reason);
           signal?.addEventListener('abort', abort, { once: true });
           pendingFileLink = { transfer, tabId: f.tabId, mainFrameId: f.mainFrameId,
-            generation, nonce, resolve, reject, claimed: false, until, origin, preparation, suggestedName: link?.suggestedName,
+            generation, nonce, resolve, reject, claimed: false, until, origin, target, preparation, suggestedName: link?.suggestedName,
             nativeExtensions: new Map(), responseExtensions: new Map() };
           linkTimer = setTimeout(() => reject(Error('attachment_link_required')), Math.max(0, until - Date.now()));
           if (pdfFormPath) {
@@ -3459,14 +3508,15 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             rememberChildFrame(f.tabId, child.id, f.mainFrameId);
           }
           if (!pdfFormPath) {
-            const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, { frameId: 0 });
+            const ack = await chrome.tabs.sendMessage(f.tabId, { kind: 'arm_attachment_click', nonce, until }, target);
             if (!ack?.ready) throw Error('attachment_link_required');
             assertInputCurrent(f);
-            // The ordinary popup router belongs to the live top document.
-            // A signed PDF form runs directly in its child frame.
+            // Only the document receiving the trusted click sees its event.
+            // A frameId alone survives replacement of the iframe document.
             const [installed] = await chrome.scripting.executeScript({
-              target: { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
-              func: armAttachmentButton, args: [nonce, x, y, until],
+              target: target.documentId ? { tabId: f.tabId, documentIds: [target.documentId] }
+                : { tabId: f.tabId, frameIds: [0] }, world: 'MAIN', injectImmediately: true,
+              func: armAttachmentButton, args: [nonce, location.x, location.y, until],
             });
             if (installed?.result !== true) throw Error('attachment_link_required');
           }
@@ -3485,6 +3535,21 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             // Pacing and hover can move a single-page site to another
             // document without replacing Chromium's loader.
             await currentSource();
+            signal?.throwIfAborted();
+            assertInputCurrent(f);
+          }
+          if (target?.documentId) {
+            // Mouse movement can replace the viewer without changing the
+            // top loader. A neighbouring frame can even reuse its position.
+            // Check the recipient of the impending press, not just the tab.
+            const hit = await attachmentPoint(f.tabId, x, y, signal);
+            if (hit.target.documentId !== target.documentId || hit.x !== location.x || hit.y !== location.y
+              || hit.link?.url !== link?.url) throw Error('stale_frame');
+            // Fetch and Page events carry CDP frame IDs, not extension
+            // document IDs. Use only the frame at the original input point.
+            // No node is resolved, inspected or passed to the caller.
+            const { frameId } = await command(f.tabId, 'DOM.getNodeForLocation', { x, y });
+            pendingFileLink.hitFrameId = frameId;
             signal?.throwIfAborted();
             assertInputCurrent(f);
           }
@@ -3509,7 +3574,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
             await guardUpdate;
           }
           if (intercepting) await command(f.tabId, 'Fetch.enable', documentResponses);
-          if (!pdfFormPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, { frameId: 0 }).catch(() => {});
+          if (!pdfFormPath) await chrome.tabs.sendMessage(f.tabId, { kind: 'cancel_attachment_click' }, target).catch(() => {});
         }
       }
       if (typeof candidate !== 'string' || !candidate || candidate.length > 4096) throw Error('attachment_link_required');

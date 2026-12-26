@@ -2160,6 +2160,7 @@ test('lost file-selection acknowledgement consumes the original frame and never 
 
 test('one file-menu click routes a native GET or the exact signed PDF form submission', async () => {
   const events = { addListener() {} }, sent = [], routed = [], stages = [];
+  let onMessage, fileNonce;
   let socket, nativeEvent, receiveResult, currentUrl = 'about:blank', mode = 'main', paused = false, clicks = 0, reads = 0;
   let rules = [], continuations = 0;
   let clockShift = 0, slowRead = null, slowChunk = 0, waitForRead, releaseRead, streamClosed;
@@ -2182,10 +2183,21 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
   let exactFileRequests = 0, drivePreparations = 0, claimedWarmups = 0, printSubmissions = 0;
   const context = { URL, Date: WorkerDate, TextEncoder, Uint8Array, performance, atob, btoa, setTimeout, clearTimeout,
     crypto: { randomUUID, subtle: webcrypto.subtle }, chrome: {
-      runtime: { id: 'fixture', onMessage: events },
+      runtime: { id: 'fixture', onMessage: { addListener(fn) { onMessage = fn; } } },
       downloads: { onCreated: events, onDeterminingFilename: events },
       scripting: { async executeScript({ target, world, func, args }) {
         assert.equal(target.tabId, 1);
+        if (mode === 'viewer') {
+          if (world === 'ISOLATED') {
+            assert.equal(target.allFrames, true);
+            assert.deepEqual([...args[0]], [1]);
+            return [{ frameId: 2, documentId: 'sibling', result: null },
+              { frameId: 3, documentId: 'viewer', result: 'https://example.test' }];
+          }
+          assert.deepEqual([...target.documentIds], ['viewer']);
+          assert.deepEqual(args.slice(1, 3).join(','), '5,10');
+          return [{ result: true }];
+        }
         assert.equal(target.frameIds.join(','), '0');
         assert.equal(world, 'MAIN');
         assert.equal(func.name, 'visualAttachmentRouter');
@@ -2201,6 +2213,17 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
           if (method === 'Page.getLayoutMetrics') return { cssLayoutViewport: { clientWidth: 800, clientHeight: 600, pageX: 0, pageY: 0 },
             cssContentSize: { x: 0, y: 0, width: 800, height: 600 } };
           if (method === 'Fetch.enable') stages.push(args.patterns.map(p => p.requestStage).join(','));
+          if (mode === 'viewer' && method === 'DOM.getNodeForLocation') return { frameId: 'native-viewer' };
+          if (mode === 'viewer' && method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
+            // Even knowledge of this operation's nonce does not authorize a
+            // sibling or a new document in the previously selected frame.
+            const route = (frameId, documentId, url) => onMessage({ kind: 'route_attachment_open', nonce: fileNonce, url },
+              { id: 'fixture', tab: { id: 1 }, frameId, documentId });
+            route(2, 'sibling', 'https://foreign.test/incorrect');
+            route(3, 'replacement', 'https://foreign.test/incorrect');
+            route(3, 'viewer', 'https://example.test/original');
+            return;
+          }
           if (method === 'Input.dispatchMouseEvent' && args.type === 'mouseReleased') {
             clicks++; paused = true;
             if (mode === 'iframe' || mode === 'drive-version' || mode.startsWith('print-')) {
@@ -2343,8 +2366,15 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
           }));
           return { id: 1, url: currentUrl, status: 'complete' };
         },
-        async sendMessage(_id, message) {
+        async sendMessage(_id, message, target) {
           if (message.kind === 'authentication-guard') return { blocked: false };
+          if (mode === 'viewer' && message.kind === 'resolve_attachment_link') {
+            return target.frameId === 0 ? { child: { index: 1, x: 5, y: 10 } } : null;
+          }
+          if (mode === 'viewer' && message.kind === 'arm_attachment_click') {
+            assert.equal(target.documentId, 'viewer');
+            fileNonce = message.nonce;
+          }
           if (message.kind === 'resolve_attachment_link') return mode.startsWith('direct')
             ? { url: mode === 'direct-foreign' ? direct.replace('direct.test', 'direct.test.other')
               : mode === 'direct-blob' ? 'blob:' + direct : direct }
@@ -2557,6 +2587,11 @@ test('one file-menu click routes a native GET or the exact signed PDF form submi
     assert.equal(stages.at(-1), 'Response');
     assert.ok(!rules.some(rule => rule.condition.requestMethods?.includes('post')), 'the PDF CDN rule is removed before the next browser action');
   }
+  currentUrl = 'https://example.test/';
+  mode = 'viewer';
+  const viewer = await dispatch('read-text');
+  const selected = await dispatch('download-attachment', { frameId: viewer.frameId, x: 10, y: 20 });
+  assert.equal(selected.file?.dataBase64, 'AQID', selected.reason);
   assert.doesNotMatch(JSON.stringify(sent), /foreign\.test|original-click|PRIVATE/);
 });
 

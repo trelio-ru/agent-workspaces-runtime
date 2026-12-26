@@ -1320,7 +1320,11 @@ publication tooling также остаются вне этого публичн
   до обычного закрытия. Проверь native reopen с отдельным хостом входа.
 - Входящие вложения – отдельный signed `attachmentDownloads` opt-in в
   [visual contract](docs/visual-browser.md#входящие-вложения). Только координаты
-  fresh frame: локальный href/one-click popup router, browser-owned authenticated
+  fresh frame. Для встроенной кнопки привязывай обработчик к документу под
+  точкой клика. Сверяй документ после наведения, относительный адрес разрешай
+  в самом просмотрщике. Проверяй в Chromium разные origin, одинаковые URL
+  соседних фреймов, фоновый переход и единственный запрос оригинала.
+  Локальный href/one-click popup router, browser-owned authenticated
   stream, 20 МиБ/30с, exact main-frame DNR exception и отзыв. Не raw HTTP и не
   body/URL в MCP; проверенный original выдаётся private local receipt на 24ч,
   с quota/unsafe-path guards, без исполнения, извлечения архива или auth reset.

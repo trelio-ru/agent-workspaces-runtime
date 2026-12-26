@@ -2763,6 +2763,104 @@ test('explicit incoming attachment uses browser transport, preserves the chat an
 });
 
 
+test('download inside an embedded viewer keeps the chat and retrieves only the selected original',
+  { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-embedded-download-')));
+    const original = syntheticPng(1280, 960);
+    const requests = [];
+    const server = http.createServer((request, response) => {
+      const { port } = server.address();
+      if (request.url === '/') {
+        response.writeHead(200, { 'Content-Type': 'text/html' });
+        // The second viewer has its own Chromium process and relative URL
+        // base. A neighbouring viewer at the same origin must stay untouched.
+        response.end(`<!doctype html><body>Original conversation
+          <style>iframe { position:absolute; top:70px; border:4px solid; width:240px; height:270px;
+            transform:scale(1.25); transform-origin:top left }</style>
+          <iframe style="left:40px" src="/viewer/local"></iframe>
+          <iframe style="left:390px" src="http://localhost:${port}/viewer/selected"></iframe>
+          <iframe style="left:740px" src="http://localhost:${port}/viewer/selected"></iframe>
+          <iframe hidden id="background"></iframe>`);
+        return;
+      }
+      if (request.url === '/refresh') {
+        response.writeHead(200, { 'Content-Type': 'text/html' });
+        response.end('<!doctype html>Unrelated refresh');
+        return;
+      }
+      if (request.url.startsWith('/viewer/')) {
+        const name = request.url.slice('/viewer/'.length);
+        response.writeHead(200, { 'Content-Type': 'text/html' });
+        response.end(`<!doctype html><base href="/files/${name}/">
+          <style>button,a { position:absolute;left:20px;width:120px;height:32px; }</style>
+          <button style="top:20px" id="save">Download</button>
+          <a style="top:80px" target="_blank" href="image" onclick="fetch('/unexpected-click')">Photo</a>
+          <button style="top:140px" onmouseover="frameElement.remove()">Close on hover</button>
+          <button style="top:200px" onclick="window.location.assign('native')">Direct</button>
+          <script>
+            document.addEventListener('click', event => {
+              if (!event.isTrusted || event.target.id !== 'save') return;
+              if (!window.frameElement) return window.open(new URL('original', document.baseURI), '_blank');
+              // Finish the sibling navigation first. Its document GET
+              // must not take the place of this viewer's actual download.
+              const background = parent.document.getElementById('background');
+              background.onload = () => window.open('original', '_blank');
+              background.src = '/refresh';
+            }, true);
+          </script>`);
+        return;
+      }
+      if (request.url !== '/favicon.ico') requests.push([request.headers.host.split(':')[0], request.url]);
+      response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': original.length,
+        'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="PRIVATE.png"' });
+      response.end(original);
+    });
+    const fixture = ownFixtureHttpServer(server, t.signal);
+    let browser;
+    try {
+      await fixture.listen();
+      const origin = 'http://127.0.0.1:' + server.address().port;
+      browser = new ExtensionVisualBrowser({ dependencies: await loadVisualDependencies({ install: false }),
+        store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} },
+        origins: [origin], externalNavigation: true, standaloneBrowser: true, presentation: 'hidden',
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true, externalNavigation: true }),
+        observationMode: 'text', attachmentDownloads: true, attachmentFilePolicy: { origins: [] },
+        lease: { deadlineAt: Date.now() + 105_000 } });
+      t.signal.addEventListener('abort', () => browser.abort(), { once: true });
+      const start = await browser.call('navigate', { url: origin });
+      assert.equal(start.state, 'ready', start.reason);
+      const action = async (operation, x, y) => {
+        const frame = await browser.call('read-text');
+        assert.match(frame.text, /Original conversation/u);
+        return browser.call(operation, { frameId: frame.frameId, x, y });
+      };
+      // Size inspection cannot click a button. A real anchor is read
+      // directly, without running the surrounding site's click handler.
+      assert.equal((await action('attachment-size', 460, 120)).downloadSize.sizeBytes, null);
+      assert.deepEqual(requests, []);
+      for (const [x, y, host, expected] of [[460, 120, 'localhost', '/files/selected/original'],
+        [110, 120, '127.0.0.1', '/files/local/original'], [460, 195, 'localhost', '/files/selected/image'],
+        [110, 345, '127.0.0.1', '/files/local/native'], [460, 345, 'localhost', '/files/selected/native']]) {
+        const file = await action('download-attachment', x, y);
+        assert.equal(file.kind, 'trelio.browser-file/v1', JSON.stringify({ x, y, reason: file.reason, count: requests.length }));
+        assert.deepEqual(requests.splice(0), [[host, expected]], 'one request from the chosen viewer');
+        assert.equal(file.mimeType, 'image/png');
+        assert.equal(file.sha256, createHash('sha256').update(original).digest('hex'));
+        assert.deepEqual(await fs.readFile(file.filePath), original);
+        assert.doesNotMatch(JSON.stringify(file), /PRIVATE|localhost|\/files\//u);
+      }
+      // The local iframe vanishes on hover. Its parent is still current,
+      // but the next mouse press would now land on a different document.
+      assert.equal((await action('download-attachment', 110, 270)).reason, 'stale_frame');
+      assert.deepEqual(requests, []);
+      assert.match((await browser.call('read-text')).text, /Original conversation/u);
+    } finally {
+      await browser?.close().catch(() => browser.abort());
+      await fixture.stop();
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    }
+  });
+
 test('a native export from a hidden child frame returns the exact downloaded original',
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'trelio-native-original-')));

@@ -175,6 +175,12 @@ test('extension transport has an exact loopback CSP without expanding page navig
   const savedProfile = visualExtensionManifest(matches, 23145, 'image', false, false, true);
   assert.ok(savedProfile.host_permissions.includes('https://*/*'), 'the owned profile can restore an identity host cookie');
   assert.deepEqual(savedProfile.content_scripts, manifest.content_scripts);
+  // Enabling file actions must not move general readers, account access
+  // or click handling into third-party documents alongside the receiver.
+  const files = visualExtensionManifest(matches, 23145, 'image', true);
+  const embedded = value => value.content_scripts.filter(item => item.all_frames).flatMap(item => item.js);
+  assert.deepEqual(embedded(files), ['attachment-receiver.js', ...embedded(manifest)]);
+  assert.deepEqual(files.host_permissions, manifest.host_permissions);
   assert.deepEqual(savedProfile.content_security_policy, manifest.content_security_policy);
   assert.throws(() => visualExtensionManifest(matches, '23145'), { code: 'invalid_input' });
   const counts = visualNativeLogEvidence('[1:ERROR:os_crypt_win.cc:3] PRIVATE_COOKIE\n[2:ERROR:sqlite.cc:5] PRIVATE_PATH\n[3:INFO:cookie.cc:1] PRIVATE_TOKEN');

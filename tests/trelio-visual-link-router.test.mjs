@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { externalApplicationUrl, guardExternalNavigation, installExternalApplicationBridge, visualLinkRouter, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
+import { externalApplicationUrl, guardExternalNavigation, installExternalApplicationBridge, visualLinkRouter, visualAttachmentReceiver, visualAttachmentRouter, visualAudioRouter, visualAudioReceiver, visualCopyLinkRouter } from '../host-runtime/scripts/trelio-visual-link-router.mjs';
 
 test('mailto and custom protocols stop before dispatch and only the extension can release the exact URL', () => {
   const requests = [], dispatched = [], listeners = {};
@@ -246,7 +246,7 @@ test('link routing is one-shot, trusted and bound to the armed coordinates', () 
 
 test('attachment preflight returns only the exact coordinate anchor and dispatches no click', () => {
   let listener; const replies = [];
-  vm.runInNewContext(`(${visualLinkRouter.toString()})();`, {
+  vm.runInNewContext(`(${visualAttachmentReceiver.toString()})();`, {
     chrome: { runtime: { onMessage: { addListener(fn) { listener = fn; } } } },
     document: { addEventListener() {}, elementFromPoint(x, y) { assert.equal(x, 12); assert.equal(y, 34); return { closest(selector) { assert.equal(selector, 'a[href]'); return { href: 'https://example.test/incoming' }; } }; } }, Date,
   });
@@ -262,7 +262,7 @@ test('attachment receiver registers synchronously and forwards only the active n
     removeEventListener() { onMessage = undefined; },
     postMessage() {},
   };
-  vm.runInNewContext(`(${visualLinkRouter.toString()})();`, {
+  vm.runInNewContext(`(${visualAttachmentReceiver.toString()})();`, {
     window, document: { addEventListener() {} }, Date,
     chrome: { runtime: { onMessage: { addListener(listener) { receive = listener; } },
       sendMessage(value) { routed.push(value); } } },
@@ -270,10 +270,13 @@ test('attachment receiver registers synchronously and forwards only the active n
   });
   const nonce = '00000000-0000-4000-8000-000000000001';
   const arm = () => receive({ kind: 'arm_attachment_click', nonce, until: Date.now() + 5000 }, {}, value => replies.push(value.ready));
-  const open = match => onMessage({ source: window, data: { kind: 'trelio_attachment_open', nonce: match, url: 'https://example.test/file' } });
+  const open = (match, url = 'https://example.test/file') =>
+    onMessage({ source: window, data: { kind: 'trelio_attachment_open', nonce: match, url } });
   arm();
   assert.deepEqual(replies, [true], 'registration does not depend on a page-start listener');
   open('another nonce');
+  open(nonce, { nativeUrl: 'https://example.test/forged' });
+  open(nonce, 'https://example.test/' + 'a'.repeat(4096));
   assert.equal(routed.length, 0);
   open(nonce);
   assert.equal(routed.length, 1);
@@ -291,10 +294,12 @@ test('attachment receiver registers synchronously and forwards only the active n
 test('popup router changes window.open only during one explicit trusted file click and restores it', () => {
   const messages = [], timers = []; let message, click, calls = 0, now = 1000;
   const nativeOpen = () => { calls++; return 'native'; };
-  const window = { open: nativeOpen, addEventListener(_type, fn) { message = fn; },
-    removeEventListener() { message = undefined; }, postMessage(value) { messages.push(value); } };
-  const document = { addEventListener(_type, fn) { click = fn; }, removeEventListener() { click = undefined; } };
-  const start = vm.runInNewContext(`(${visualAttachmentRouter.toString()})`, { window, document,
+  const window = { open: nativeOpen,
+    addEventListener(type, fn) { if (type === 'click') click = fn; else message = fn; },
+    removeEventListener(type) { if (type === 'click') click = undefined; else message = undefined; },
+    postMessage(value) { messages.push(value); } };
+  const document = {};
+  const start = vm.runInNewContext(`(${visualAttachmentRouter.toString()})`, { window, document, URL,
     Date: class extends Date { static now() { return now; } }, setTimeout(fn) { timers.push(fn); }, clearTimeout() {} });
   assert.equal(window.open, nativeOpen, 'ordinary page startup is untouched');
   const nonce = '00000000-0000-4000-8000-000000000001';
@@ -315,7 +320,46 @@ test('popup router changes window.open only during one explicit trusted file cli
   assert.equal(window.open('https://example.test/configurable'), null);
   assert.deepEqual(Object.getOwnPropertyDescriptor(window, 'open'), readOnly);
 
+  document.baseURI = 'https://viewer.example.test/images/';
+  arm(); click({ isTrusted: true, clientX: 10, clientY: 20 });
+  window.open('photo.png');
+  assert.equal(messages.at(-1).url, 'https://viewer.example.test/images/photo.png');
+  arm(); click({ isTrusted: true, clientX: 10, clientY: 20 });
+  window.open('x'.repeat(4096));
+  assert.equal(messages.at(-1).url, '', 'the resolved URL stays bounded before crossing worlds');
+
   Object.defineProperty(window, 'open', { configurable: false });
   assert.equal(arm(), false, 'a genuinely frozen function is never overwritten');
   assert.equal(window.open, nativeOpen);
+});
+
+test('only a cancellable embedded document GET from the selected click can replace a popup', () => {
+  const listeners = new Map(), messages = [];
+  const events = {
+    addEventListener(name, fn) { listeners.set(name, fn); },
+    removeEventListener(name, fn) { if (listeners.get(name) === fn) listeners.delete(name); },
+  };
+  const window = { ...events, top: {}, navigation: events, open() {}, postMessage: value => messages.push(value) };
+  const arm = vm.runInNewContext(`(${visualAttachmentRouter.toString()})`, {
+    window, document: { baseURI: 'https://viewer.example/' }, URL, Date, setTimeout, clearTimeout,
+  });
+  const destination = { url: 'https://viewer.example/original', sameDocument: false };
+  function navigate(properties) {
+    const event = { destination, isTrusted: true, cancelable: true, defaultPrevented: false,
+      navigationType: 'push', downloadRequest: null, formData: null, preventDefault() { this.defaultPrevented = true; },
+      ...properties };
+    listeners.get('navigate')(event);
+    return event.defaultPrevented;
+  }
+  assert.equal(arm('selected', 20, 40, Date.now() + 5000), true);
+  assert.equal(navigate(), false, 'a page timer before the trusted input never claims the URL');
+  listeners.get('click')({ isTrusted: true, clientX: 20, clientY: 40 });
+  for (const other of [{ formData: {} }, { cancelable: false }, { isTrusted: false }, { navigationType: 'reload' },
+    { destination: { ...destination, sameDocument: true } }, { downloadRequest: 'file.png' },
+    { destination: { url: 'custom:external' } }]) assert.equal(navigate(other), false);
+  assert.equal(messages.length, 0);
+  assert.equal(navigate(), true);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].url, destination.url);
+  assert.equal(listeners.size, 0, 'release all click, popup and navigation listeners together');
 });

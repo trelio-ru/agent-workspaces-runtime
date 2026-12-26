@@ -117,31 +117,8 @@ export function guardExternalPopups(parse) {
  * API/model. Routing before the browser's default action prevents Chromium's
  * new-tab activation instead of stealing focus and restoring it afterwards. */
 export function visualLinkRouter() {
-  let armed, cancelAttachment, cancelCopy;
+  let armed, cancelCopy;
   chrome.runtime.onMessage.addListener((message, _sender, reply) => {
-    if (message?.kind === 'cancel_attachment_click') { cancelAttachment?.(); return; }
-    if (message?.kind === 'arm_attachment_click') {
-      cancelAttachment?.();
-      const nonce = message.nonce;
-      if (typeof nonce !== 'string' || nonce.length !== 36) return;
-      const listener = event => {
-        if (event.source !== window || event.data?.nonce !== nonce || event.data.kind !== 'trelio_attachment_open') return;
-        const url = event.data.url;
-        release();
-        void chrome.runtime.sendMessage({ kind: 'route_attachment_open', nonce, url });
-      };
-      const release = () => {
-        clearTimeout(timer);
-        window.removeEventListener('message', listener);
-        window.postMessage({ kind: 'trelio_attachment_cancel', nonce }, '*');
-        cancelAttachment = undefined;
-      };
-      const timer = setTimeout(release, Math.max(0, message.until - Date.now()));
-      cancelAttachment = release;
-      window.addEventListener('message', listener);
-      reply({ ready: true });
-      return;
-    }
     if (message?.kind === 'cancel_link_copy') { cancelCopy?.(); return; }
     if (message?.kind === 'arm_link_copy') {
       cancelCopy?.();
@@ -163,12 +140,6 @@ export function visualLinkRouter() {
       cancelCopy = release;
       window.addEventListener('message', listener);
       reply({ ready: true });
-      return;
-    }
-    if (message?.kind === 'resolve_attachment_link') {
-      const anchor = document.elementFromPoint(message.x, message.y)?.closest('a[href]');
-      const suggestedName = anchor?.download;
-      reply(anchor ? { url: anchor.href, ...(suggestedName ? { suggestedName } : {}) } : null);
       return;
     }
     if (message?.kind === 'resolve_navigation_link') {
@@ -210,8 +181,63 @@ export function visualLinkRouter() {
   }, true);
 }
 
+/** Only this small isolated receiver follows an attachment into an embedded
+ * document. Keep the text, authentication and navigation adapters at the top.
+ * A WindowProxy can be compared across origins, but cannot be sent through
+ * extension messages. Its index identifies the selected child for the worker;
+ * the worker then pins Chrome's documentId, never an index or a URL alone. */
+export function visualAttachmentReceiver() {
+  let cancelAttachment;
+  chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+    if (message?.kind === 'resolve_attachment_link') {
+      const hit = document.elementFromPoint(message.x, message.y);
+      if (hit?.localName === 'iframe') {
+        const child = hit.contentWindow;
+        const index = Array.prototype.indexOf.call(window.frames, child);
+        const rect = hit.getBoundingClientRect();
+        // Mouse coordinates are relative to the viewport of the document
+        // receiving the event. Remove the rendered scale before its border.
+        const x = (message.x - rect.left) * hit.offsetWidth / rect.width - hit.clientLeft;
+        const y = (message.y - rect.top) * hit.offsetHeight / rect.height - hit.clientTop;
+        reply({ child: { index, x, y } });
+        return;
+      }
+      const anchor = hit?.closest('a[href]');
+      const suggestedName = anchor?.download;
+      reply(anchor ? { url: anchor.href, ...(suggestedName ? { suggestedName } : {}) } : null);
+      return;
+    }
+    if (message?.kind === 'cancel_attachment_click') { cancelAttachment?.(); return; }
+    if (message?.kind === 'arm_attachment_click') {
+      cancelAttachment?.();
+      const nonce = message.nonce;
+      if (typeof nonce !== 'string' || nonce.length !== 36) return;
+      const listener = event => {
+        if (event.source !== window || event.data?.nonce !== nonce || event.data.kind !== 'trelio_attachment_open') return;
+        const url = event.data.url;
+        // A page may only suggest a URL. Native download receipts are
+        // assigned by Chromium, never by a structured page message.
+        if (typeof url !== 'string' || url.length > 4096) return;
+        release();
+        void chrome.runtime.sendMessage({ kind: 'route_attachment_open', nonce, url });
+      };
+      const release = () => {
+        clearTimeout(timer);
+        window.removeEventListener('message', listener);
+        window.postMessage({ kind: 'trelio_attachment_cancel', nonce }, '*');
+        cancelAttachment = undefined;
+      };
+      const timer = setTimeout(release, Math.max(0, message.until - Date.now()));
+      cancelAttachment = release;
+      window.addEventListener('message', listener);
+      reply({ ready: true });
+      return;
+    }
+  });
+}
+
 /** Fixed MAIN-world popup router, installed only for signed attachment opt-in.
- * It reads no DOM, page source/state or response. During one armed trusted
+ * It uses only the document base for URL resolution. During one armed trusted
  * coordinate click it routes window.open's destination to the isolated worker
  * instead of creating/activating a popup. All other calls keep native behavior.
  * Page messages remain untrusted candidates: the worker checks frame, nonce,
@@ -227,6 +253,19 @@ export function visualAttachmentRouter(nonce, x, y, until) {
 
   const original = descriptor.value;
   let active = true, trusted = false, timer;
+  // Cross-site viewers may run in a separate renderer. Their own document
+  // navigation does not pass through the top target's Fetch request guard.
+  // Route the *cancelled* GET from the selected click to the same receiver as
+  // window.open before it starts a request. Never turn a form POST, a history
+  // change, a native download or an external protocol into a new GET.
+  const embeddedNavigation = window.top !== window ? window.navigation : null;
+  function navigate(event) {
+    if (!active || !trusted || Date.now() >= until || !event.isTrusted || !event.cancelable || event.defaultPrevented
+      || event.destination.sameDocument || event.formData || event.downloadRequest !== null
+      || !['push', 'replace'].includes(event.navigationType) || !/^https?:\/\//u.test(event.destination.url)) return;
+    event.preventDefault();
+    if (event.defaultPrevented) deliver(event.destination.url);
+  }
   function routeOpen(...args) {
     // A wrapper cached by the page retains its own original. It cannot
     // capture a later operation or reuse its own arm after disarm.
@@ -234,17 +273,29 @@ export function visualAttachmentRouter(nonce, x, y, until) {
       disarm();
       return Reflect.apply(original, window, args);
     }
-    disarm();
-    const url = typeof args[0] === 'string' && args[0].length <= 4096 ? args[0] : '';
-    window.postMessage({ kind: 'trelio_attachment_open', nonce, url }, '*');
+    deliver(args[0]);
     return null;
+  }
+  function deliver(raw) {
+    disarm();
+    // Resolve in the initiating document, including its <base>. Resolving
+    // relative to the enclosing tab would send a child link to the wrong host.
+    let url = '';
+    try {
+      if (raw) {
+        const href = new URL(raw, document.baseURI).href;
+        if (href.length <= 4096) url = href;
+      }
+    } catch { /* No valid destination for the selected click. */ }
+    window.postMessage({ kind: 'trelio_attachment_open', nonce, url }, '*');
   }
   function disarm() {
     if (!active) return;
     active = false;
     clearTimeout(timer);
-    document.removeEventListener('click', observeClick, true);
+    window.removeEventListener('click', observeClick, true);
     window.removeEventListener('message', cancel);
+    embeddedNavigation?.removeEventListener('navigate', navigate, true);
     // Keep an independent replacement made by the application during the
     // operation. Otherwise restore all flags, including writable=false.
     if (Object.getOwnPropertyDescriptor(window, 'open')?.value === routeOpen) {
@@ -258,8 +309,12 @@ export function visualAttachmentRouter(nonce, x, y, until) {
     if (event.source === window && event.data?.kind === 'trelio_attachment_cancel' && event.data.nonce === nonce) disarm();
   }
   Object.defineProperty(window, 'open', { ...descriptor, value: routeOpen });
-  document.addEventListener('click', observeClick, true);
+  // A viewer may delegate downloads to a capture listener registered on
+  // document during startup. Observe its trusted click before that listener
+  // synchronously calls window.open, even though we are installed later.
+  window.addEventListener('click', observeClick, true);
   window.addEventListener('message', cancel);
+  embeddedNavigation?.addEventListener('navigate', navigate, true);
   timer = setTimeout(disarm, Math.max(0, until - Date.now()));
   return true;
 }

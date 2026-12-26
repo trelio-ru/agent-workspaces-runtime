@@ -9,7 +9,7 @@ import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { inspectEmbeddedControl, projectEmbeddedControlPoint, visualExtensionWorker, visualDocumentResponsePolicy, visualDownloadSuffix, visualSvgOffscreenDocument } from './trelio-visual-extension-worker.mjs';
-import { externalApplicationUrl, guardExternalNavigation, guardExternalPopups, installExternalApplicationBridge, visualLinkRouter, visualAttachmentRouter, visualCopyLinkRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
+import { externalApplicationUrl, guardExternalNavigation, guardExternalPopups, installExternalApplicationBridge, visualLinkRouter, visualAttachmentReceiver, visualAttachmentRouter, visualCopyLinkRouter, visualAudioReceiver, visualAudioRouter } from './trelio-visual-link-router.mjs';
 import { visualCookieState, visualCookieStateSource } from './trelio-visual-cookie-state.mjs';
 import { acquireVisualAccountSession, updateVisualAccountQueue, installVisualAuthentication, normalizeVisualAuthentication, normalizeVisualManualCompletion, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials } from './trelio-visual-session.mjs';
 import { createVisualLaunchDirectory, ensureVisualChromium, prepareVisualPrivateDirectory,
@@ -192,8 +192,10 @@ export function visualExtensionManifest(matches, port, observationMode = 'image'
     permissions: ['debugger', 'tabs', 'cookies', 'contentSettings', 'declarativeNetRequest', 'webRequest', ...(attachmentDownloads || captureCopyLink || embeddedButtons ? ['scripting'] : []), ...(attachmentDownloads ? ['downloads'] : []), ...(privateClipboard ? ['clipboardWrite'] : []), ...(vectorThumbnails ? ['offscreen'] : [])], host_permissions: [...new Set([...matches, ...cookieHosts, 'http://127.0.0.1/*'])],
     content_security_policy: { extension_pages: `script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:${port}` },
     background: { service_worker: 'worker.js' }, content_scripts: [{ matches, js: ['link-router.js', 'authentication.js', observationMode === 'text' ? 'text-observer.js' : 'error-text-observer.js', ...(audioDownloads ? ['audio-receiver.js'] : [])], run_at: 'document_start', world: 'ISOLATED' },
-      // Keep readers and authentication top-level. Only the protocol
-      // interceptor also runs inside the site's embedded documents.
+      // Keep readers and authentication top-level. The file receiver is
+      // inert until addressed by the worker for a selected download.
+      ...(attachmentDownloads ? [{ matches, all_frames: true, match_origin_as_fallback: true, js: ['attachment-receiver.js'],
+        run_at: 'document_start', world: 'ISOLATED' }] : []),
       ...['ISOLATED', 'MAIN'].map(world => ({ matches, all_frames: true, match_origin_as_fallback: true,
         js: [world === 'MAIN' ? 'external-popups.js' : 'external-navigation.js'], run_at: 'document_start', world })),
       ...(audioDownloads ? [{ matches, js: ['audio-router.js'], run_at: 'document_start', world: 'MAIN' }] : [])],
@@ -1104,6 +1106,8 @@ export class ExtensionVisualBrowser {
       `(${installExternalApplicationBridge.toString()})(${externalApplicationUrl.toString()}, ${guardExternalNavigation.toString()});`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'external-popups.js'),
       `(${guardExternalPopups.toString()})(${externalApplicationUrl.toString()});`, { mode: 0o600 });
+    if (this.attachmentDownloads) await fs.writeFile(path.join(extension, 'attachment-receiver.js'),
+      `(${visualAttachmentReceiver.toString()})();`, { mode: 0o600 });
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
