@@ -1081,6 +1081,16 @@ const interactiveSkill = async (t, { rejectConsent = false } = {}) => {
 
 const receipt = async request => JSON.parse((await request).content[0].text);
 
+test("a new v6 connection requests every signed optional permission in its first browser window", async t => {
+  const { connect, browser, finish, read } = await interactiveSkill(t);
+  finish.resolve();
+  await connect();
+  assert.equal(browser.opens, 1);
+  assert.equal(browser.scopes, "read extra");
+  assert.deepEqual((await read()).requestedScopes, ["read", "extra"]);
+  assert.equal((await receipt(connect())).oauthScopeOffer, undefined);
+});
+
 test("a working catalogue and a rejected read allow one new login without forgetting the old account", async t => {
   const { connect, call, calls, args, browser, finish, replace, read } = await interactiveSkill(t);
   await replace("prior", { requestedScopes: ["read", "extra"] });
@@ -1239,6 +1249,11 @@ const challengeFixture = async (t, scenario, onCall) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (scenario.metadataUrl && body.method === "initialize" && !req.headers.authorization) {
+      return res.writeHead(401, {
+        "www-authenticate": `Bearer resource_metadata="${scenario.metadataUrl}"`,
+      }).end();
+    }
     if (body.method === "notifications/initialized") return res.writeHead(202).end();
     if (body.method === "tools/call") return onCall(req, res, body);
     const result = body.method === "initialize" ? { protocolVersion: "2025-03-26" }
@@ -1259,6 +1274,218 @@ const challengeFixture = async (t, scenario, onCall) => {
   };
   return { origin, identity, release, vault, old, session, deps };
 };
+
+// Local authorization-server fixture. It deliberately advertises an unrelated
+// scope on the issuer and can completely hide a tool until the grant changes.
+// Only the transport and the human callback are simulated. The real host
+// issues and consumes the offer, registers the client and saves the session.
+const catalogFlow = async (t, options = {}) => {
+  const fixture = await challengeFixture(t, {
+    schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] }, ...options,
+  }, () => assert.fail("discovery must not dispatch a tool"));
+  const { origin, identity, release, vault, deps, old } = fixture;
+  const resourceUrl = issuer + "/.well-known/oauth-protected-resource/mcp";
+  const state = {
+    document: { resource: config.endpoint, authorization_servers: [issuer], scopes_supported: ["read"] },
+    registrations: [], consents: [], documents: [], calls: [],
+  };
+  const metadata = async (url, request) => {
+    state.documents.push(url);
+    assert.equal(request?.authorization, undefined);
+    if (state.unavailable) throw new Error("unavailable");
+    return { statusCode: 200, body: state.document };
+  };
+  const transport = createOAuthTransport(() => ({ statusCode: 200, body: {
+    token_type: "Bearer", expires_in: 3600, access_token: "synthetic-new", refresh_token: "synthetic-refresh",
+    ...(state.granted !== undefined && { scope: state.granted }),
+  } }));
+  const httpJson = async (url, request) => {
+    if (url === resourceUrl) return metadata(url, request);
+    if (url === issuer + "/register") state.registrations.push(JSON.parse(request.body).scope);
+    const response = await transport(url, request);
+    if (response.body.issuer) response.body.scopes_supported = ["other-api:admin"];
+    return response;
+  };
+  const authorize = (declaration, input) => connectRemoteMcpOAuth(declaration, {
+    ...input, httpJson, openBrowserFn: async url => {
+      const params = new URL(url).searchParams;
+      state.consents.push({ scope: params.get("scope"), resource: params.get("resource") });
+      const callback = new URL(params.get("redirect_uri"));
+      callback.searchParams.set("state", params.get("state"));
+      callback.searchParams.set("iss", issuer);
+      if (state.cancel) callback.searchParams.set("error", "access_denied");
+      else callback.searchParams.set("code", "synthetic-approval");
+      await requestCallback(callback);
+    },
+  });
+  Object.assign(deps, {
+    readOAuthMetadata: metadata, authorizeOAuth: authorize,
+    httpRequest: async ({ payload, credential }) => {
+      state.calls.push(payload.method);
+      const tools = credential === old.accessToken ? [] : [{ name: "previously_hidden" }];
+      const result = payload.method === "initialize" ? { protocolVersion: "2025-03-26" } : { tools };
+      return { message: { jsonrpc: "2.0", id: payload.id, result } };
+    },
+  });
+  const run = (name, args = {}) => receipt(executeRemoteMcpTool(origin, name, { ...identity, ...args }, deps));
+  return { ...fixture, state, resourceUrl,
+    login: () => authorize(release.remoteMcp.config, { resourceDiscovery: true }),
+    refresh: session => refreshRemoteMcpOAuth(release.remoteMcp.config, session, { httpJson }),
+    read: () => vault.read(origin, release), save: session => vault.write(origin, release, session),
+    doctor: schemaToolName => run("doctor_remote_agent_skill", { schemaToolName }),
+    connect: args => run("connect_remote_agent_skill", args),
+    callHidden: () => run("call_remote_agent_skill_tool", { toolName: "previously_hidden", arguments: {} }),
+  };
+};
+
+test("first mirror login discovers the resource even with a working issuer, including more than 16 scopes", async t => {
+  const { state, login, refresh, resourceUrl } = await catalogFlow(t);
+  const scopes = ["read", ...Array.from({ length: 20 }, (_, i) => "sites:permission-" + i)];
+  state.document.scopes_supported = [...scopes, "read", null, "", "two words", "read\nother"];
+  const session = await login();
+  assert.deepEqual(state.documents, [resourceUrl]);
+  assert.deepEqual(state.registrations, [scopes.join(" ")]);
+  assert.deepEqual(state.consents, [{ scope: scopes.join(" "), resource: config.endpoint }]);
+  assert.deepEqual(session.requestedScopes, scopes);
+  state.document.scopes_supported.push("later");
+  assert.deepEqual((await refresh(session)).requestedScopes, scopes);
+  assert.equal(state.consents.length, 1, "refresh never widens a grant");
+});
+
+test("a legacy connection finds a custom resource URL through anonymous discovery and never sends a token there", async t => {
+  const metadataUrl = issuer + "/tenant/metadata";
+  const { origin, identity, deps } = await challengeFixture(t, {
+    metadataUrl, schemaVersion: 6, toolPolicy: { mode: "server_catalog", confirmationTools: [] },
+  }, () => assert.fail("discovery never dispatches a tool"));
+  const reads = [];
+  deps.readOAuthMetadata = async (url, options) => {
+    reads.push([url, options.authorization]);
+    return url === metadataUrl ? { statusCode: 200, body: {
+      resource: config.endpoint, authorization_servers: [issuer], scopes_supported: ["read", "manage"],
+    } } : { statusCode: 404, body: null };
+  };
+  const result = await receipt(executeRemoteMcpTool(origin, "doctor_remote_agent_skill", identity, deps));
+  assert.deepEqual(result.oauthScopeOffer.scopes, ["manage"]);
+  assert.deepEqual(reads, [
+    [issuer + "/.well-known/oauth-protected-resource/mcp", undefined],
+    [issuer + "/.well-known/oauth-protected-resource", undefined],
+    [metadataUrl, undefined],
+  ]);
+});
+
+test("the signed minimum still works when optional metadata is absent, unrelated or unavailable", async t => {
+  const { state, login, doctor } = await catalogFlow(t);
+  for (const document of [
+    { resource: config.endpoint, authorization_servers: [issuer] },
+    { ...state.document, resource: issuer + "/other", scopes_supported: ["admin"] },
+    { ...state.document, authorization_servers: ["https://elsewhere.example"], scopes_supported: ["admin"] },
+    null,
+  ]) {
+    state.document = document;
+    state.unavailable = !document;
+    assert.deepEqual((await login()).requestedScopes, ["read"]);
+    assert.equal((await doctor()).oauthScopeOffer, undefined);
+  }
+  assert.deepEqual(state.registrations, Array(4).fill("read"));
+});
+
+test("a partial first grant stays usable without repeatedly suggesting declined scopes", async t => {
+  const { state, save, login, doctor, connect, refresh } = await catalogFlow(t);
+  state.document.scopes_supported = ["read", "write", "manage"];
+  state.granted = "read write";
+  const session = await login();
+  assert.deepEqual(session.requestedScopes, ["read", "write"]);
+  await save(await refresh(session));
+  assert.equal((await doctor()).oauthScopeOffer, undefined);
+  assert.deepEqual((await connect()).oauthScopeOffer.scopes, ["manage"]);
+  state.document.scopes_supported.push("new");
+  const offer = (await doctor()).oauthScopeOffer;
+  assert.deepEqual(offer.scopes, ["new"]);
+  state.granted = "read write new";
+  await connect(offer.expandAccess.arguments);
+  assert.equal((await doctor()).oauthScopeOffer, undefined);
+  assert.deepEqual((await connect()).oauthScopeOffer.scopes, ["manage"]);
+  state.granted = "write";
+  await assert.rejects(login(), { code: "REMOTE_MCP_OAUTH_SCOPE_MISMATCH" });
+  state.granted = ["read", "write"];
+  await assert.rejects(login(), { code: "REMOTE_MCP_OAUTH_SCOPE_MISMATCH" });
+});
+
+test("empty and filtered catalogues offer a grant-bound upgrade before any tool can be called", async t => {
+  const { state, old, doctor, callHidden, connect, read, save } = await catalogFlow(t);
+  await save({ ...old, requestedScopes: ["read", "write"] });
+  assert.equal((await doctor()).oauthScopeOffer, undefined);
+  state.document.scopes_supported = ["read", "write", "sites:manage", "sites:manage", "bad scope"];
+  const empty = await doctor();
+  assert.deepEqual(empty.tools, []);
+  assert.equal(empty.ok, true);
+  assert.equal(empty.oauthSetup, undefined);
+  const offer = empty.oauthScopeOffer;
+  assert.deepEqual(offer.scopes, ["sites:manage"]);
+  assert.doesNotMatch(JSON.stringify(offer), /synthetic-|accessToken/u);
+  const schema = await doctor("previously_hidden");
+  assert.equal(schema.schemaSelection.found, false);
+  assert.deepEqual(schema.oauthScopeOffer, offer);
+  await assert.rejects(callHidden(), error => {
+    assert.equal(error.code, "REMOTE_MCP_TOOL_NOT_ALLOWED");
+    assert.deepEqual(error.details.oauthScopeOffer, offer);
+    return true;
+  });
+  const reused = await connect();
+  assert.equal(reused.alreadyConnected, true);
+  assert.deepEqual(reused.oauthScopeOffer, offer);
+  assert.notEqual(reused.oauthSetup.reauthorize.arguments.oauthStepUpId, offer.expandAccess.arguments.oauthStepUpId);
+  assert.deepEqual(state.consents, []);
+  // Another permission arrives while the user is deciding. It belongs to
+  // the next offer, never to the previously reviewed browser request.
+  state.document.scopes_supported.push("next");
+  const approved = await connect(offer.expandAccess.arguments);
+  assert.equal(approved.connected, true);
+  assert.deepEqual(state.consents, [{ scope: "read write sites:manage", resource: config.endpoint }]);
+  assert.deepEqual((await read()).requestedScopes, ["read", "write", "sites:manage"]);
+  await assert.rejects(connect(offer.expandAccess.arguments), { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+  const next = await doctor();
+  assert.deepEqual(next.tools.map(tool => tool.name), ["previously_hidden"]);
+  assert.deepEqual(next.oauthScopeOffer.scopes, ["next"]);
+  assert.ok(!state.calls.includes("tools/call"));
+});
+
+test("withdrawal, browser refusal, changed account and no_access all preserve the existing grant", async t => {
+  const { state, doctor, connect, read, save, old } = await catalogFlow(t);
+  const original = await read();
+  const offer = async () => (await doctor()).oauthScopeOffer.expandAccess.arguments;
+  state.document.scopes_supported.push("manage");
+  const withdrawn = await offer();
+  state.document.scopes_supported.pop();
+  await assert.rejects(connect(withdrawn), { code: "REMOTE_MCP_OAUTH_SCOPE_MISMATCH" });
+  assert.deepEqual(state.consents, []);
+  state.document.scopes_supported.push("manage");
+  state.cancel = true;
+  await assert.rejects(connect(await offer()), { code: "REMOTE_MCP_OAUTH_REJECTED" });
+  assert.deepEqual(await read(), original);
+  const stale = await offer();
+  await save({ ...old, accessToken: "synthetic-peer" });
+  await assert.rejects(connect(stale), { code: "REMOTE_MCP_OAUTH_STEP_UP_EXPIRED" });
+  await connect({ oauthSetupDecision: "no_access" });
+  assert.equal((await doctor()).oauthScopeOffer, undefined);
+  assert.equal((await connect()).oauthScopeOffer, undefined);
+  assert.equal((await read()).accessToken, "synthetic-peer");
+  assert.equal(state.consents.length, 1);
+});
+
+test("signed scope ceilings and managed hosts never request arbitrary resource permissions", async t => {
+  const { state, doctor, connect, login } = await catalogFlow(t, { optionalScopes: ["extra"] });
+  state.document.scopes_supported = ["read", "admin"];
+  assert.deepEqual((await login()).requestedScopes, ["read", "extra"]);
+  const offer = (await doctor()).oauthScopeOffer;
+  assert.deepEqual(offer.scopes, ["extra"]);
+  await withWorkspaceExecutionProfile(refreshFixture().managedProfile("scheduled"), async () => {
+    assert.equal((await doctor()).oauthScopeOffer, undefined);
+  });
+  await connect(offer.expandAccess.arguments);
+  assert.deepEqual(state.registrations, ["read extra", "read extra"]);
+  assert.deepEqual(state.documents, []);
+});
 
 for (const scenario of [{
   name: "HTTP 401 on a declared read allows one same-scope login even when the catalogue works",
