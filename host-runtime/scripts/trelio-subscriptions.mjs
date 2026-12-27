@@ -104,8 +104,8 @@ const referenceKey = ref => hash(JSON.stringify([ref.id, ref.revision]));
 
 // One private, atomic envelope per origin. Separate sealed entries for different
 // bridge pairings prevent a login change from exposing or adopting old filters.
-// The outer Windows index contains only opaque hook binding keys. They locate
-// an existing DPAPI session, never grant admission, and expire at the hook.
+// The outer Windows index contains only opaque keys for existing DPAPI
+// stores. It holds neither the session credential nor the passive grant.
 export function subscriptionJournal({ origin, directory, lock, read, write }) {
   const root = path.join(directory, "subscriptions", hash(origin));
   const file = path.join(root, "watches.json");
@@ -288,7 +288,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
 
   // Only the foreground host can build this scope. The private command input
   // carries predicates, never a client identifier, command, path or identity.
-  async function command({ owner, target, runtimeSessionId, binding, run }, args, input) {
+  async function command({ owner, target, runtimeSessionId, subscriptionGrant, binding, run }, args, input) {
     const [verb, id] = args;
     if (!runtimeSessionId || !clients.has(target.kind)) fail("SUBSCRIPTION_TARGET_REQUIRED");
     if (verb === "help" && args.length === 1 && input === undefined) return help(owner.skillId);
@@ -316,7 +316,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
           row.intervalMinutes = intervalMinutes;
         }
         await scheduler.ensure();
-        Object.assign(row, { owner, runtimeSessionId, binding });
+        Object.assign(row, { owner, runtimeSessionId, subscriptionGrant, binding });
         await commit();
         return { ok: true, subscription: summary(row) };
       };
@@ -376,7 +376,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
         return { ok: true, cancelled: id, mayAlreadyBeQueued: ["attempt", "queued"].includes(row.event?.phase) };
       }
       await scheduler.ensure();
-      Object.assign(row, { owner, runtimeSessionId, binding });
+      Object.assign(row, { owner, runtimeSessionId, subscriptionGrant, binding });
       await commit();
       return { ok: true, subscription: summary(row) };
     });
@@ -388,7 +388,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
   // В одном сеансе можно перепривязать подписку к новому выпуску. Поздний
   // ответ старой сборки не должен ни сдвинуть курсор, ни затереть квитанцию.
   const current = (rows, old) => rows.find(r => r.id === old.id && r.runtimeSessionId === old.runtimeSessionId
-    && r.binding === old.binding && same(r.owner, old.owner));
+    && r.binding === old.binding && r.subscriptionGrant === old.subscriptionGrant && same(r.owner, old.owner));
   const change = (old, edit) => transaction(async (rows, commit, empty) => {
     const row = current(rows, old);
     if (!row) return null;
@@ -506,13 +506,14 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
     if (!old) return;
     let failure = "admission";
     try {
-      const { run, owner } = await authorize(old);
+      const { run, owner, runtimeSessionId = old.runtimeSessionId, subscriptionGrant = old.subscriptionGrant } = await authorize(old);
       if (!sameSubscriptionScope(old.owner, owner)) fail("SUBSCRIPTION_ADMISSION_REQUIRED");
-      if (!same(old.owner, owner)) {
-        // Допуск уже подтверждён на новом релизе. Меняем только снимок
-        // владельца под блокировкой. После перезапуска не потребуется искать
-        // релиз заново или повторять отправку, уже принятую клиентом.
-        old = await change(old, row => { row.owner = owner; });
+      if (!same(old.owner, owner) || subscriptionGrant !== old.subscriptionGrant || runtimeSessionId !== old.runtimeSessionId) {
+        // Перенос старой записи и смена релиза фиксируются до обращения
+        // к источнику или очереди. Допуск остаётся в зашифрованной строке,
+        // вне общего потока, публичного summary и уведомлений. Проверка
+        // current не даёт затереть одновременный resume из исходного чата.
+        old = await change(old, row => { Object.assign(row, { owner, runtimeSessionId, subscriptionGrant }); });
         if (!old) return;
       }
       failure = "source";

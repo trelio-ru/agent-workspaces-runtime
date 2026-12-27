@@ -246,8 +246,8 @@ const resolveRuntimeStateDirectory = async (configDirectory = null) => {
   return path.join(resolveWorkspaceBridgeConfigDirectory(), "runtime-sessions");
 };
 
-const statePathFor = async (clientSessionId, origin, namespace = "") => {
-  const runtimeDirectory = await resolveRuntimeStateDirectory();
+const statePathFor = async (clientSessionId, origin, namespace = "", configDirectory) => {
+  const runtimeDirectory = await resolveRuntimeStateDirectory(configDirectory);
   return path.join(
     runtimeDirectory,
     `${crypto.createHash("sha256").update(`${origin}\n${namespace}${clientSessionId}`).digest("hex")}.json`,
@@ -358,6 +358,17 @@ const parseRuntimeState = (state) => {
 };
 
 const readRuntimeState = async (filePath) => parseRuntimeState(await readStoredState(filePath));
+
+// Старые подписки могли потерять свою короткую сессию ещё до установки
+// версии с отдельным допуском. Берём только ID уже зарегистрированной
+// живой сессии того же прямого MCP. Не регистрируем наблюдение из истории,
+// не переносим ключ и не меняем срок сессии. Сервер заново проверит чат,
+// привязку и политику, прежде чем выдать первый допуск этой подписке.
+export const currentCodexSubscriptionSession = async ({ origin, threadId, configDirectory }) => {
+  const file = await statePathFor(threadId, origin, "codex-mcp:", configDirectory);
+  const state = await readRuntimeState(file);
+  return state?.observation?.source === "codex_mcp" ? state.runtimeSessionId : null;
+};
 
 const parsePendingObservation = (state) => {
   return state.schemaVersion === 1

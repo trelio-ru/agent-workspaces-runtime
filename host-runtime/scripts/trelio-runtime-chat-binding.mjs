@@ -146,7 +146,7 @@ export const saveNativeCodexBridge = async ({ origin, threadId, runtimeSessionId
 
 const invalidBinding = () => new Error("Не удалось открыть исходное подключение Codex для этого действия.");
 
-const readBinding = async (key, { readPrivateJsonFile, homeDirectory, now = Date.now() }) => {
+const readBindingRecord = async (key, { readPrivateJsonFile, homeDirectory }) => {
   let record;
   try {
     record = await readPrivateJsonFile(bindingFile(key, homeDirectory), { maximumBytes: 4096, fatalUtf8: true });
@@ -154,7 +154,15 @@ const readBinding = async (key, { readPrivateJsonFile, homeDirectory, now = Date
   if (Object.keys(record ?? {}).length === 0) return null;
   if (record.schemaVersion !== 1 || bindingKey(record.origin, record.threadId, record.runtimeSessionId) !== key
     || !Number.isSafeInteger(record.expiresAt) || !isBridgeDirectory(record.bridgeDirectory)) throw invalidBinding();
-  return record.expiresAt > now ? { ...record, key } : null;
+  return record;
+};
+
+// Only a live session can provide a conversation or be passed to an ordinary
+// bridge child. A subscription can use the old index to locate a DPAPI store,
+// but must never reactivate the expired runtime session.
+const readBinding = async (key, dependencies) => {
+  const record = await readBindingRecord(key, dependencies);
+  return record && record.expiresAt > (dependencies.now ?? Date.now()) ? { ...record, key } : null;
 };
 
 export const withNativeCodexBridge = async ({ origin, threadId, runtimeSessionId }, run, dependencies) => {
@@ -185,20 +193,82 @@ export const withNativeCodexBridgeChild = async (run, { environment = process.en
   return activeBinding.run(binding, run);
 };
 
-export const loadNativeCodexBridgeToken = async (origin, { readPrivateJsonFile, readProtectedSession }) => {
+const readBridgeCredential = async (origin, bridgeDirectory, { readPrivateJsonFile, readProtectedSession }) => {
+  try {
+    const credentials = await readPrivateJsonFile(path.win32.join(bridgeDirectory, "credentials.json"),
+      { maximumBytes: 64 * 1024, fatalUtf8: true });
+    const token = await readProtectedSession(origin, credentials[origin]);
+    if (typeof token === "string" && token.startsWith("twb_")) return token;
+  } catch { /* Keep the configured path and the DPAPI exception private. */ }
+  throw invalidBinding();
+};
+
+export const loadNativeCodexBridgeToken = async (origin, dependencies) => {
   const binding = nativeCodexBridge();
   if (!binding) return null;
   if (binding.origin !== origin) throw invalidBinding();
   // Within an action, retain the same protected credential across all of its
   // requests. A missing or replaced credential must fail at its original gate.
-  binding.token ??= (async () => {
-    try {
-      const credentials = await readPrivateJsonFile(path.win32.join(binding.bridgeDirectory, "credentials.json"),
-        { maximumBytes: 64 * 1024, fatalUtf8: true });
-      const token = await readProtectedSession(origin, credentials[origin]);
-      if (typeof token === "string" && token.startsWith("twb_")) return token;
-    } catch { /* Keep the configured path and the DPAPI exception private. */ }
-    throw invalidBinding();
-  })();
+  binding.token ??= readBridgeCredential(origin, binding.bridgeDirectory, dependencies);
   return binding.token;
+};
+
+// The Windows Store can redirect LOCALAPPDATA independently for the two MCP
+// processes and Task Scheduler. Remember where the *existing* protected
+// credential and local account catalogue live, even when both MCP processes
+// see the same redirection. One record per pair of stores is sufficient. It
+// contains no token, session, thread or account. The prefix and separate
+// directory prevent a durable locator from ever selecting a native child.
+const subscriptionKey = (origin, bridgeDirectory, configDirectory) =>
+  "subscription-v1-" + crypto.createHash("sha256")
+    .update(JSON.stringify([origin, bridgeDirectory, configDirectory])).digest("hex");
+const subscriptionFile = (key, homeDirectory = os.userInfo().homedir) =>
+  path.join(homeDirectory, "AppData", "Local", "Trelio", "workspace-bridge", "subscription-bridges", `${key}.json`);
+
+export const saveSubscriptionBridge = async ({ origin, threadId, runtimeSessionId, configDirectory }, {
+  platform = process.platform, homeDirectory, writePrivateJsonFile,
+}) => {
+  if (platform !== "win32") return;
+  const active = nativeCodexBridge();
+  const sessionKey = bindingKey(origin, threadId, runtimeSessionId);
+  if (!sessionKey || (active && active.key !== sessionKey)) throw invalidBinding();
+  const bridgeDirectory = active?.bridgeDirectory ?? configDirectory;
+  if (!isBridgeDirectory(configDirectory) || !isBridgeDirectory(bridgeDirectory)) throw invalidBinding();
+  const key = subscriptionKey(origin, bridgeDirectory, configDirectory);
+  try {
+    await writePrivateJsonFile(subscriptionFile(key, homeDirectory),
+      { schemaVersion: 1, origin, bridgeDirectory, configDirectory });
+  } catch { throw invalidBinding(); }
+  return key;
+};
+
+// The scheduler obtains candidates from the private journal index. Only its
+// authenticated row selects a catalogue after decryption with this pairing.
+// Old rows have only a hook index key. Its expiry still applies to every
+// ordinary invocation, but the directory alone can locate the device's
+// current DPAPI entry. Never set activeBinding or inherit a chat from it.
+export const loadSubscriptionBridge = async ({ origin, key }, dependencies) => {
+  if ((dependencies.platform ?? process.platform) !== "win32") return null;
+  if (typeof key !== "string") throw invalidBinding();
+  let bridgeDirectory, configDirectory;
+  if (bindingKeyPattern.test(key)) {
+    const record = await readBindingRecord(key, dependencies);
+    if (!record) return null;
+    if (record.origin !== origin) throw invalidBinding();
+    bridgeDirectory = record.bridgeDirectory;
+  } else {
+    if (!/^subscription-v1-[0-9a-f]{64}$/u.test(key)) throw invalidBinding();
+    let record;
+    try {
+      record = await dependencies.readPrivateJsonFile(subscriptionFile(key, dependencies.homeDirectory),
+        { maximumBytes: 16 * 1024, fatalUtf8: true });
+    } catch { throw invalidBinding(); }
+    if (!Object.keys(record ?? {}).length) return null;
+    if (record.schemaVersion !== 1 || record.origin !== origin
+      || !isBridgeDirectory(record.bridgeDirectory) || !isBridgeDirectory(record.configDirectory)
+      || subscriptionKey(origin, record.bridgeDirectory, record.configDirectory) !== key) throw invalidBinding();
+    ({ bridgeDirectory, configDirectory } = record);
+  }
+  const token = await readBridgeCredential(origin, bridgeDirectory, dependencies);
+  return { token, bridgeDirectory, configDirectory };
 };

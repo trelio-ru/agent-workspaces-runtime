@@ -29,6 +29,7 @@ import {
 import {
   buildRuntimeSessionProof,
   cleanupStaleRuntimeSessions,
+  currentCodexSubscriptionSession,
   formatRuntimeHookFailure,
   isProtectedTrelioToolName,
   observeClaudeDesktopLocalSession, readClaudeDesktopTitle,
@@ -577,9 +578,15 @@ test("native Codex reuses the chat after the paired credential changes across pr
   await selectBridge("twb_fixture_before_restart");
   const original = await call();
   assert.equal(await call(), original);
+  const current = (chat = threadId) => currentCodexSubscriptionSession({ origin, configDirectory, threadId: chat });
+  // A scheduler can discover only an existing direct-MCP locator for this
+  // specific thread. Looking up an absent thread must not create a session.
+  assert.equal(await current(), original);
+  assert.equal(await current(crypto.randomUUID()), null);
   await selectBridge("twb_fixture_after_restart");
   const replacement = await call();
   assert.notEqual(replacement, original);
+  assert.equal(await current(), replacement);
   assert.equal(await call(), replacement);
   assert.deepEqual(registerFrom, [
     { bearer: "Bearer twb_fixture_before_restart", session: original, thread: threadId, source: "codex_mcp" },

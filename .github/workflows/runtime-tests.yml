@@ -385,6 +385,7 @@ jobs:
           node tests/trelio-folder-onboarding.test.mjs
           node tests/trelio-git.test.mjs
           node tests/trelio-skill-accounts.test.mjs
+          node tests/trelio-subscription-binding.test.mjs
           node tests/trelio-subscription-sources.test.mjs
           node tests/trelio-subscription-codex.test.mjs
           node tests/trelio-subscription-scheduler.test.mjs
@@ -507,6 +508,7 @@ jobs:
         if: needs.ci-plan.outputs.profile == 'full'
         shell: bash
         run: |
+          node tests/trelio-subscription-binding.test.mjs
           node tests/trelio-subscription-sources.test.mjs
           node tests/trelio-subscription-codex.test.mjs
           node tests/trelio-subscription-scheduler.test.mjs

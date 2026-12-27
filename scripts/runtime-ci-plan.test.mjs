@@ -263,7 +263,7 @@ test('workflow connects the planner, exact attempt artifact verification and sel
   // Run every layer directly on both desktop OS families. A new timer
   // test alone would miss the private file and stdio behavior of the drain.
   for (const section of [host, windowsAcl]) {
-    for (const suite of ['subscription-sources', 'subscription-codex', 'subscription-scheduler', 'subscriptions']) {
+    for (const suite of ['subscription-binding', 'subscription-sources', 'subscription-codex', 'subscription-scheduler', 'subscriptions']) {
       const command = `node tests/trelio-${suite}.test.mjs`;
       assert.ok(section.split('\n').some(line => line.trim() === command), command);
     }

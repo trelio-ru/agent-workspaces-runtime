@@ -10160,7 +10160,9 @@ function subscriptionFixture(skillId = "email-imap-smtp") {
   payload.personalAccount = { userId: randomUUID() };
   const owner = { ...payload.localIdentity, ...payload.personalAccount, accountId: randomUUID(),
     releaseId: randomUUID(), packageSha256: "b".repeat(64) };
-  const input = { origin: "https://example.invalid", token: "fixture", owner, runtimeSessionId: randomUUID() };
+  const input = { origin: "https://example.invalid", token: "fixture", owner, runtimeSessionId: randomUUID(),
+    target: { kind: "codex", threadId: randomUUID() } };
+  payload.subscriptionGrant = "private-" + randomUUID();
   const declaration = { schemaVersion: 1, skillId, protocol: "trelio-passive-messages/v1" };
   const file = (path, bytes) => ({ path, mode: 0o644, sha256: createHash("sha256").update(bytes).digest("hex"),
     contentBase64: bytes.toString("base64") });
@@ -10179,7 +10181,8 @@ function subscriptionFixture(skillId = "email-imap-smtp") {
       const body = JSON.parse(options.body);
       calls.push(body.expectedReleaseId);
       assert.deepEqual(body, { companyId: owner.companyId, projectId: owner.projectId, skillId,
-        runtimeSessionId: input.runtimeSessionId, expectedReleaseId: calls.length === 1 ? owner.releaseId : payload.releaseId });
+        runtimeSessionId: input.runtimeSessionId, expectedReleaseId: calls.length === 1 ? owner.releaseId : payload.releaseId,
+        subscription: { threadId: input.target.threadId, ...(input.subscriptionGrant && { grant: input.subscriptionGrant }) } });
       if (body.expectedReleaseId !== payload.releaseId) throw changed(payload.releaseId);
       return Response.json(payload);
     },
@@ -10212,10 +10215,60 @@ for (const skillId of ["email-imap-smtp", "telegram-mtproto"]) {
     // The persisted owner now goes directly through normal exact admission.
     calls.length = 0;
     Object.assign(input.owner, result.owner);
-    await run();
+    assert.equal(result.subscriptionGrant, payload.subscriptionGrant);
+    input.subscriptionGrant = result.subscriptionGrant;
+    delete payload.subscriptionGrant;
+    assert.equal((await run()).subscriptionGrant, input.subscriptionGrant);
     assert.deepEqual(calls, [payload.releaseId, "package", "account"]);
+    // When the signer changes, store the verified response before polling
+    // so removal of the old public key cannot strand a refreshed subscription.
+    payload.subscriptionGrant = "rotated-" + randomUUID();
+    assert.equal((await run()).subscriptionGrant, payload.subscriptionGrant);
   });
 }
+
+test("subscription migrates only a legacy expired session of the same native thread, including a concurrent update", async () => {
+  for (const skill of ["email-imap-smtp", "telegram-mtproto"]) {
+    const { input, payload, dependencies, owner, changed, run } = subscriptionFixture(skill);
+    const replacement = randomUUID(), requests = [];
+    dependencies.currentSession = async ({ origin, threadId }) => {
+      assert.equal(origin, input.origin);
+      assert.equal(threadId, input.target.threadId);
+      return replacement;
+    };
+    dependencies.requestFn = async (origin, token, url, options) => {
+      const { runtimeSessionId, expectedReleaseId, subscription } = JSON.parse(options.body);
+      assert.deepEqual(subscription, { threadId: input.target.threadId });
+      requests.push([runtimeSessionId, expectedReleaseId]);
+      if (runtimeSessionId === input.runtimeSessionId) throw new TrelioApiError(409, "expired", null,
+        "TRELIO_RUNTIME_HOOK_REQUIRED", { reason: "expired", expiredCause: "runtime_session_expired" });
+      if (expectedReleaseId !== payload.releaseId) throw changed(payload.releaseId);
+      return Response.json(payload);
+    };
+    const verified = await run();
+    assert.equal(verified.runtimeSessionId, replacement);
+    assert.equal(verified.subscriptionGrant, payload.subscriptionGrant);
+    assert.deepEqual(requests, [[input.runtimeSessionId, owner.releaseId], [replacement, owner.releaseId],
+      [replacement, payload.releaseId]]);
+  }
+});
+
+test("subscription never exchanges a rejected grant or revoked bridge for a new chat session", async () => {
+  for (const [grant, expiredCause] of [["denied", "runtime_session_expired"], [undefined, "bridge_session_revoked"],
+    [undefined, "source_grant_expired"], [undefined, "bridge_session_expired"]]) {
+    const { input, dependencies, run, calls } = subscriptionFixture();
+    input.subscriptionGrant = grant;
+    const stale = new TrelioApiError(409, "expired", null, "TRELIO_RUNTIME_HOOK_REQUIRED", { reason: "expired", expiredCause });
+    dependencies.requestFn = async () => { calls.push("resolve"); throw stale; };
+    dependencies.currentSession = async () => { calls.push("new session"); return randomUUID(); };
+    await assert.rejects(run, error => error === stale);
+    assert.deepEqual(calls, ["resolve"]);
+  }
+  const { run, payload, calls } = subscriptionFixture();
+  delete payload.subscriptionGrant;
+  await assert.rejects(run, /SUBSCRIPTION_ADMISSION_REQUIRED/);
+  assert.ok(!calls.includes("package"));
+});
 
 test("subscription rejects unrelated conflicts, invalid hints, expired access and a second race", async () => {
   const { owner, payload, run, changed, dependencies, input } = subscriptionFixture();

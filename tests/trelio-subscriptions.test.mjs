@@ -264,6 +264,50 @@ for (const [skill, filter, previous] of [
     return row;
   }
 
+  test(skill + " keeps the passive admission private through restart, long sleep, migration and release replacement", async () => {
+    for (const legacy of [false, true]) {
+      const grant = "private-" + randomUUID();
+      const ctx = { ...scope(skill), ...(legacy ? {} : { subscriptionGrant: grant }) };
+      const fresh = updated(ctx), current = legacy ? randomUUID() : ctx.runtimeSessionId;
+      const calls = [];
+      const f = fixture({ authorize: async row => {
+        calls.push([row.runtimeSessionId, row.subscriptionGrant]);
+        return { owner: fresh.owner, runtimeSessionId: current, subscriptionGrant: grant, run: async () => current };
+      } });
+      const saved = legacy ? await legacyWatch(f, ctx) : await f.start(ctx, "continuous", filter);
+      f.now += 90 * 86400_000;
+      f.next = () => page("after-sleep", { ...previous, revision: "f".repeat(64) });
+      f.wake = async () => ({ consumed: [] });
+      await f.restart().drain();
+      const [queued] = await f.rows();
+      assert.equal(queued.subscriptionGrant, grant);
+      assert.equal(queued.event.phase, "queued");
+      assert.equal(queued.stream.cursor, "after-sleep");
+      assert.equal(queued.id, saved.id);
+      assert.equal(queued.runtimeSessionId, current);
+      // The source has advanced, but delivery still needs live rights. A
+      // revoked watch must retain its existing receipt without waking Codex.
+      f.revoked = true;
+      await f.restart().drain();
+      assert.equal(f.wakes.length, 1);
+      assert.equal((await f.rows())[0].issue, "admission");
+      f.revoked = false;
+      f.wake = (_, items) => ({ consumed: items.map(item => item.id) });
+      await f.restart().drain();
+      assert.deepEqual(calls, [[ctx.runtimeSessionId, ctx.subscriptionGrant], [current, grant]]);
+      assert.equal(f.adds.length, 1);
+      assert.equal(f.wakes.length, 2);
+      assert.equal(f.polls.length, 1);
+      assert.equal(f.polls[0].cursor, legacy ? "recorded" : "private-baseline");
+      assert.equal((await f.rows())[0].event, undefined);
+      for (const exposed of [saved.id, ...f.files.values(), f.adds, f.wakes, await f.list(fresh)])
+        assert.ok(!JSON.stringify(exposed).includes(grant));
+      assert.deepEqual(await f.restart(randomUUID()).rows(), []);
+      await f.cancel(fresh, saved.id);
+      assert.deepEqual(await f.rows(), []);
+    }
+  });
+
   test(skill + " refreshes a v1 watch in the background without losing position or deduplication", async () => {
     const f = fixture(), ctx = scope(skill), fresh = updated(ctx);
     const saved = await legacyWatch(f, ctx);
