@@ -68,6 +68,40 @@ export function sameSubscriptionScope(previous, next) {
   return same(oldScope, scope) && (oldRelease !== releaseId || oldHash === packageSha256);
 }
 
+// В памяти подписки на один поток ссылаются на один объект. В зашифрованной
+// записи хранится ровно одна копия позиции и ещё не разобранных ссылок.
+// Индекс в массиве живёт только в пределах этой записи. После снятия
+// последней подписки поток вообще не попадёт в следующую запись.
+function encodeJournal(rows) {
+  // Для отдельного чата храним лишь номера нужных ему ссылок. Зависшая
+  // доставка не может удерживать чужие диалоги, а после обработки ссылки
+  // последним получателем она автоматически исчезает из следующей записи.
+  const streams = new Map(), refs = new Map();
+  const index = (table, value) => {
+    if (!table.has(value)) table.set(value, table.size);
+    return table.get(value);
+  };
+  const watches = rows.map(row => row.stream ? {
+    ...row, stream: index(streams, row.stream), pending: row.pending.map(ref => index(refs, ref)),
+  } : row);
+  if (!streams.size) return JSON.stringify(rows);
+  return JSON.stringify({ watches, streams: [...streams.keys()], refs: [...refs.keys()] });
+}
+
+function decodeJournal(bytes) {
+  const data = JSON.parse(bytes.toString());
+  if (Array.isArray(data)) return data; // Старый журнал с курсором на строку.
+  for (const row of data.watches) {
+    if (row.stream === undefined) continue;
+    row.stream = data.streams[row.stream];
+    row.pending = row.pending.map(i => data.refs[i]);
+  }
+  return data.watches;
+}
+
+const newStream = cursor => ({ id: uuid(), cursor, recent: [] });
+const referenceKey = ref => hash(JSON.stringify([ref.id, ref.revision]));
+
 // One private, atomic envelope per origin. Separate sealed entries for different
 // bridge pairings prevent a login change from exposing or adopting old filters.
 // The outer Windows index contains only opaque hook binding keys. They locate
@@ -88,13 +122,17 @@ export function subscriptionJournal({ origin, directory, lock, read, write }) {
         // The long lock serializes competing background passes only. Cancel,
         // list and start must remain usable while the target runs a long turn.
         exclusive: work => lock(path.join(root, "drain"), work, { waitMs: 1 }),
+        // У monitor и присоединения нового наблюдателя один порядок записи.
+        // Сеть не держит короткую блокировку журнала, а ожидание завершения
+        // чата не занимает поток. Время ожидания соответствует вызову навыка.
+        stream: (name, work) => lock(path.join(root, hash(slot + name)), work, { waitMs: 180_000 }),
         transaction: work => locked(async book => {
           const entry = book[slot];
           let rows = [];
           if (entry) {
             const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(entry.iv, "base64"));
             decipher.setAuthTag(Buffer.from(entry.tag, "base64"));
-            rows = JSON.parse(Buffer.concat([decipher.update(Buffer.from(entry.data, "base64")), decipher.final()]).toString());
+            rows = decodeJournal(Buffer.concat([decipher.update(Buffer.from(entry.data, "base64")), decipher.final()]));
           }
           // Explicit commit lets the caller persist the send fence BEFORE
           // enqueue and a cancellation BEFORE trying to remove the OS job.
@@ -102,7 +140,7 @@ export function subscriptionJournal({ origin, directory, lock, read, write }) {
             if (rows.length) {
               const iv = crypto.randomBytes(12);
               const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-              const data = Buffer.concat([cipher.update(JSON.stringify(rows)), cipher.final()]);
+              const data = Buffer.concat([cipher.update(encodeJournal(rows)), cipher.final()]);
               book[slot] = { iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"),
                 data: data.toString("base64"), bindings: [...new Set(rows.map(row => row.binding).filter(Boolean))] };
             } else delete book[slot];
@@ -159,12 +197,9 @@ function help(skillId) {
   };
 }
 
-// Разделяем только результат точной команды в пределах одного прохода
-// одного зашифрованного журнала. Каждый чат предварительно проходит свой
-// live admission. Проверенный owner включает проект, пользователя, аккаунт
-// и пакет. Аргументы monitor различают папки, каналы и непрозрачные курсоры,
-// а read-reference — ещё и конкретную версию сообщения. Фильтры остаются
-// индивидуальными. Общий Promise исключает повтор запроса даже при ошибке.
+// Тело письма или сообщения не попадает в журнал. Только в этом проходе
+// и после допуска каждого чата можно переиспользовать точное чтение той же
+// версии на том же аккаунте. Отказ тоже общий до следующего прохода.
 function sharedReader(reads, owner, run) {
   return args => {
     const key = JSON.stringify([owner, args]);
@@ -175,6 +210,77 @@ function sharedReader(reads, owner, run) {
 
 export function subscriptionService({ storage, source, clients, scheduler, authorize, now = Date.now }) {
   const transaction = storage.transaction;
+  const providerFor = row => source(row.owner.skillId, row.filter);
+  // Смена совместимого пакета не меняет имя блокировки. Новые версии
+  // подтверждаются у сервера отдельно для каждого участника перед чтением.
+  function streamName({ releaseId, packageSha256, ...scope }, provider) {
+    return JSON.stringify([Object.entries(scope).sort(([a], [b]) => a.localeCompare(b)), provider.streamKey]);
+  }
+
+  function findStream(rows, owner, provider) {
+    // При обновлении в одном потоке временно встречаются несколько
+    // подтверждённых версий. Совпадение с одной из них не оправдывает
+    // подмену SHA другой версии с тем же releaseId.
+    const candidates = new Set();
+    const conflicts = new Set();
+    for (const row of rows) {
+      if (!row.stream) continue;
+      if (!sameSubscriptionScope(row.owner, owner)) conflicts.add(row.stream);
+      else if (providerFor(row).streamKey === provider.streamKey) candidates.add(row.stream);
+    }
+    return [...candidates].find(stream => !conflicts.has(stream));
+  }
+
+  // Старый формат задавал независимые позиции. Сравнивать непрозрачные
+  // токены или выбирать самый свежий по местным часам нельзя. Для отличных
+  // позиций сохраняем точку дочитывания до первой общей границы.
+  function attachLegacy(rows) {
+    for (const row of rows) {
+      if (row.stream) continue;
+      row.stream = findStream(rows, row.owner, providerFor(row)) ?? newStream(row.cursor);
+      if (row.cursor !== row.stream.cursor) row.prior = row.cursor;
+      row.pending = [];
+      delete row.cursor;
+    }
+  }
+
+  // До допуска разрешена только локальная маршрутизация идентификаторов.
+  // Не сохраняем текст, заголовки, неизвестные поля или ссылки на чужие
+  // диалоги. Точное чтение и применение предикатов ждут срока и допуска.
+  function distribute(rows, refs) {
+    for (const row of rows) {
+      if (row.mode === "once" && row.event) continue;
+      const provider = providerFor(row);
+      for (const ref of refs) {
+        if (!provider.select(ref)) continue;
+        // В v1 уже могли быть приняты совпадения, в том числе на границе
+        // старой и общей позиций. Новые регистрации используют только recent.
+        if (row.seen) {
+          const key = referenceKey(ref);
+          if (row.seen.includes(key)) continue;
+          row.seen = [...row.seen, key].slice(-200);
+        }
+        row.pending.push(ref);
+      }
+    }
+  }
+
+  function append(stream, page, rows) {
+    const seen = new Set(stream.recent);
+    const refs = [];
+    for (const ref of page.refs) {
+      const key = referenceKey(ref);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      refs.push(ref);
+    }
+    // Перекрытие двух максимальных страниц Telegram не должно показать
+    // только что присоединившемуся чату старое сообщение второй раз.
+    stream.recent = [...seen].slice(-200);
+    stream.cursor = page.cursor;
+    distribute(rows.filter(r => r.stream === stream && !r.prior), refs);
+  }
+
   async function persist(rows, commit, empty) {
     await commit();
     if (empty()) await scheduler.remove();
@@ -197,13 +303,11 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
       const identical = r => owns(r) && mode === r.mode && same(filter, r.filter);
       // Repeated registration after an uncertain MCP response should return
       // the original cursor. Even two simultaneous starts create just one row.
-      const original = await transaction(rows => rows.find(identical));
-      const cursor = original ? null : await provider.baseline(run);
-      return transaction(async (rows, commit) => {
+      const register = async (rows, commit, stream) => {
         let row = rows.find(identical);
         if (!row) {
-          if (!cursor) fail("SUBSCRIPTION_CHANGED");
-          row = { id: uuid(), mode, owner, target, filter, cursor, seen: [], lastCheckedAt: new Date(now()).toISOString(),
+          if (!stream) fail("SUBSCRIPTION_CHANGED");
+          row = { id: uuid(), mode, owner, target, filter, stream, pending: [], lastCheckedAt: new Date(now()).toISOString(),
             intervalMinutes: intervalMinutes ?? defaultIntervalMinutes };
           rows.push(row);
         } else if (intervalMinutes !== undefined) {
@@ -215,6 +319,47 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
         Object.assign(row, { owner, runtimeSessionId, binding });
         await commit();
         return { ok: true, subscription: summary(row) };
+      };
+      // Повтор start не ждёт сетевой запрос и может перепривязать допуск
+      // прямо во время чтения. Под блокировкой потока проверяем ещё раз,
+      // если два процесса начали одинаковую регистрацию одновременно.
+      const repeat = await transaction((rows, commit) => rows.some(identical) && register(rows, commit));
+      if (repeat) return repeat;
+      return storage.stream(streamName(owner, provider), async () => {
+        const existing = await transaction(async (rows, commit) => {
+          if (rows.some(identical)) return { result: await register(rows, commit) };
+          if (rows.some(row => !row.stream)) {
+            attachLegacy(rows);
+            await commit();
+          }
+          return { stream: findStream(rows, owner, provider) };
+        });
+        if (existing.result) return existing.result;
+        if (!existing.stream) {
+          const stream = newStream(await provider.baseline(run));
+          return transaction((rows, commit) => register(rows, commit, stream));
+        }
+
+        // Граница вступления определяется сервером. Вместо независимого
+        // baseline продвигаем общую позицию. Старые чаты получают ссылки
+        // при следующей проверке, новый начинает строго за хвостом. Если
+        // накопилось несколько страниц, фиксируем каждую, но до последней
+        // не добавляем чат: иначе он увидит часть чужой предыстории.
+        await provider.validate();
+        let stream = existing.stream;
+        for (;;) {
+          const page = await provider.scan(stream.cursor, run);
+          const result = await transaction(async (rows, commit) => {
+            // Если сняли последнего наблюдателя, продолжаем с его снимка.
+            // Даже в пустом журнале нужен recent предыдущей страницы,
+            // чтобы пересечение страниц не показало новому чату историю.
+            stream = rows.find(r => r.stream.id === stream.id)?.stream ?? stream;
+            append(stream, page, rows);
+            if (!page.hasMore) return register(rows, commit, stream);
+            await commit();
+          });
+          if (result) return result;
+        }
       });
     }
     if (input !== undefined) fail("SUBSCRIPTION_INPUT_INVALID");
@@ -256,25 +401,89 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
     if (row.mode === "once") rows.splice(rows.indexOf(row), 1);
     else { delete row.event; delete row.issue; }
   };
-  async function poll(old, run) {
-    const page = await source(old.owner.skillId, old.filter).poll(old.cursor, run);
-    return change(old, row => {
-      // Cursor and receipt are written together. While an event is outstanding
-      // we apply backpressure: no additional page, no unbounded local backlog.
-      const seen = new Set(row.seen);
-      const refs = [];
-      for (const ref of page.matches) {
-        const key = hash(JSON.stringify([ref.id, ref.revision]));
-        if (seen.has(key)) continue;
-        seen.add(key);
-        refs.push(ref);
-        if (row.mode === "once") break;
-      }
-      if (refs.length) row.event = { id: uuid(), phase: "pending", refs };
-      // Both protocols have forward-only positions. Also retain two full
-      // maximum-size Telegram pages against overlapping page boundaries.
-      row.seen = [...seen].slice(-200);
-      row.cursor = page.cursor;
+  // Граница текущего прохода фиксируется отдельно от самой очереди.
+  // Пока один чат проверяет текст, регистрация другого может дописать
+  // новые ссылки. Их заберёт следующий проход, без потери и без повтора.
+  const boundary = rows => new Map(rows.map(row => [row.id, row.pending.length]));
+
+  async function advance(old, provider, run, prior, shared) {
+    return storage.stream(streamName(old.owner, provider), async () => {
+      const live = await transaction(rows => current(rows, old));
+      if (!live) return null; // Отмена до запроса: другой чат ещё может прочитать.
+      const page = await provider.scan(prior ?? live.stream.cursor, run);
+      return transaction(async (rows, commit) => {
+        const members = rows.filter(row => row.stream?.id === live.stream.id);
+        // Отмена инициатора во время monitor не отменяет чтение для других
+        // ожидающих чатов. Ответ старой сессии, оставшейся единственной
+        // до перепривязки, не может сдвинуть позицию новой сессии.
+        if (!current(members, live) && !members.some(r => r.id !== live.id && same(r.owner, live.owner))) {
+          fail("SUBSCRIPTION_CHANGED");
+        }
+        if (prior) {
+          // Только при переходе с v1. Старые точки читаются по одной
+          // странице за проход. Когда обе проверки достигли конца, второе
+          // чтение гарантированно покрывает границу первого. Возможное
+          // перекрытие при следующем monitor отсекает локальный seen.
+          const behind = members.filter(row => shared.priors.get(row.id) === prior);
+          distribute(behind, page.refs);
+          for (const row of behind) {
+            if (shared.atHead && !page.hasMore) delete row.prior;
+            else row.prior = page.cursor;
+          }
+        } else {
+          append(members[0].stream, page, members);
+        }
+        // При сбое сразу после commit следующая проверка возьмёт ссылки
+        // из журнала, даже если источник уже вернёт пустую страницу.
+        await commit();
+        // В одном чате обработчики идут последовательно. Даже если первый
+        // уже сдвинул старую позицию, остальные используют тот же снимок,
+        // иначе в одном проходе прочитали бы и вторую страницу.
+        const priors = new Map(members.filter(r => r.prior).map(r => [r.id, r.prior]));
+        return { end: boundary(members), atHead: !page.hasMore, priors };
+      });
+    });
+  }
+
+  async function scanOnce(old, provider, run, batch, shared) {
+    const prior = shared?.priors.get(old.id);
+    const key = JSON.stringify([old.stream.id, prior]);
+    for (;;) {
+      if (!batch.scans.has(key)) batch.scans.set(key, advance(old, provider, run, prior, shared));
+      const attempt = batch.scans.get(key);
+      const result = await attempt;
+      if (result) return result;
+      // Никто не вызывал навык: передаём чтение оставшемуся участнику.
+      // При сетевой ошибке Promise отклонён и разделяется всеми без повтора.
+      if (batch.scans.get(key) === attempt) batch.scans.delete(key);
+      if (!await transaction(rows => current(rows, old))) return null;
+    }
+  }
+
+  async function poll(old, run, batch) {
+    const provider = providerFor(old);
+    let scan = await scanOnce(old, provider, run, batch);
+    if (scan?.priors.has(old.id)) scan = await scanOnce(old, provider, run, batch, scan);
+    if (!scan) return;
+    const snapshot = await transaction(rows => current(rows, old));
+    if (!snapshot) return;
+    const matches = [];
+    const read = sharedReader(batch.reads, old.owner, run);
+    // Лимит размера нативного уведомления совпадает с размером страницы
+    // навыка. Хвост при долгом простое или редком интервале ждёт в журнале.
+    let consumed = 0;
+    while (consumed < scan.end.get(old.id)) {
+      const ref = provider.select(snapshot.pending[consumed++]);
+      if (!await provider.matchesReference(read, ref)) continue;
+      matches.push(ref);
+      if (old.mode === "once" || matches.length === provider.pageSize) break;
+    }
+    return change(snapshot, row => {
+      // Чат подтверждает свою часть потока только вместе с записью события.
+      // Ошибка regex, точного чтения или доступа оставляет его ссылки на месте.
+      if (matches.length) row.event = { id: uuid(), phase: "pending", refs: matches };
+      if (row.event && row.mode === "once") row.pending = [];
+      else row.pending.splice(0, consumed);
       row.lastCheckedAt = new Date(now()).toISOString();
       delete row.issue;
     });
@@ -289,6 +498,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
       const row = current(rows, old);
       if (!row || row.event) return row;
       if (!due(row, batch.time)) return null;
+      if (!row.stream) attachLegacy(rows);
       row.lastAttemptAt = new Date(batch.time).toISOString();
       await commit();
       return row;
@@ -306,7 +516,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
         if (!old) return;
       }
       failure = "source";
-      const row = old.event ? old : await poll(old, sharedReader(batch.reads, owner, run));
+      const row = old.event ? old : await poll(old, run, batch);
       if (!row?.event) return;
       failure = "delivery";
       const payload = notification(row);
@@ -378,7 +588,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
           const time = now();
           const groups = Map.groupBy(rows.filter(row => row.event || due(row, time)), r => JSON.stringify(r.target));
           for (const key of active.keys()) groups.delete(key);
-          const batch = { time, reads: new Map(), remaining: groups.size };
+          const batch = { time, scans: new Map(), reads: new Map(), remaining: groups.size };
           for (const [key, group] of groups) {
             active.set(key, deliver(group, batch).catch(error => { failed ??= error; })
               .finally(() => active.delete(key)));

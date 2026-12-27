@@ -79,14 +79,23 @@ function fixture(provider) {
     },
   };
   const source = (skillId, filter) => ({
+    // This narrow fake models independent streams for the cadence tests.
+    // Cross-filter routing below always uses the production provider.
+    streamKey: JSON.stringify(filter),
+    validate() {},
+    select: value => value,
+    matchesReference: () => true,
+    pageSize: skillId === mail ? 20 : 100,
     async baseline() {
       state.baselines.push({ skillId, filter });
       return state.initial ? state.initial() : "private-baseline";
     },
-    async poll(cursor, run) {
+    async scan(cursor, run) {
+      if (!run) return { cursor, refs: [], hasMore: false };
       const request = { skillId, filter, cursor, session: await run(["monitor", "--cursor", cursor]) };
       state.polls.push(request);
-      return state.next(request);
+      const next = await state.next(request);
+      return { cursor: next.cursor, refs: next.matches, hasMore: next.hasMore };
     },
   });
   const authorize = async row => {
@@ -266,7 +275,7 @@ for (const [skill, filter, previous] of [
     const [row] = await f.restart().rows();
     assert.equal(row.id, saved.id);
     assert.deepEqual(row.owner, fresh.owner);
-    assert.equal(row.cursor, "advanced");
+    assert.equal(row.stream.cursor, "advanced");
     assert.equal(row.issue, undefined);
     assert.deepEqual(row.seen.slice(0, 1), saved.seen);
     assert.equal(row.seen.length, 2);
@@ -315,8 +324,8 @@ for (const [skill, filter, previous] of [
       const [refreshed] = await f.rows();
       assert.deepEqual(refreshed.owner, fresh.owner);
       assert.deepEqual(refreshed.event, { ...saved.event, phase: "queued", queuedId });
-      assert.equal(refreshed.cursor, saved.cursor);
-      assert.deepEqual(refreshed.seen, saved.seen);
+      assert.deepEqual(refreshed.stream, saved.stream);
+      assert.deepEqual(refreshed.pending, saved.pending);
       assert.equal(f.reconciles.length, phase === "attempt" ? 1 : 0);
       assert.deepEqual(f.wakes.at(-1).items, [{ ...event, queuedId }]);
       assert.equal(f.polls.length, 1);
@@ -390,7 +399,7 @@ test("continuous advances on silence, batches each page and deduplicates overlap
   assert.ok(f.adds[0].event.text.includes(ref(2).id));
   assert.ok(f.adds[1].event.text.includes(ref(1, "c").revision));
   assert.ok(!f.adds[1].event.text.includes(ref(2).id));
-  assert.equal((await f.rows())[0].cursor, "final");
+  assert.equal((await f.rows())[0].stream.cursor, "final");
   assert.equal((await f.list(ctx))[0].status, "watching");
 });
 
@@ -423,7 +432,7 @@ test("a failure before the fence retries a pending event without polling another
   assert.equal(waiting.status, "pending");
   assert.equal(waiting.issue, "delivery");
   assert.equal(f.adds.length, 0);
-  assert.equal((await f.rows())[0].cursor, "next");
+  assert.equal((await f.rows())[0].stream.cursor, "next");
   f.preflight = undefined;
   await f.restart().drain();
   assert.equal(f.polls.length, 1);
@@ -534,7 +543,7 @@ test("revocation blocks both a fresh source read and an outstanding wake, source
   const [blocked] = await f.list(ctx);
   assert.equal(blocked.issue, "source");
   assert.doesNotMatch(JSON.stringify(blocked), /private diagnostic/u);
-  assert.equal((await f.rows())[0].cursor, "private-baseline");
+  assert.equal((await f.rows())[0].stream.cursor, "private-baseline");
   f.next = () => page("next", ref(1));
   f.wake = () => ({ consumed: [] });
   await f.restart().drain();
@@ -765,14 +774,15 @@ for (const skill of [mail, telegram]) {
   test(skill + " aligns staggered chats, shares exact reads and applies separate filters after live admission", async () => {
     const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
     const commands = [], denied = scope(skill), tg = skill === telegram;
+    let registered = false;
     const run = async args => {
       const base = { schemaVersion: 1, readState: { marksRead: false, readReceiptsSent: false } };
       const reference = tg ? { ...ref(1), outgoing: false } : letter;
       if (args[0] === "monitor") {
         const baselineOnly = !args.includes("--cursor");
-        if (!baselineOnly) commands.push("monitor");
-        return { ...base, baselineOnly, events: baselineOnly ? [] : [{ ...reference, kind: "new" }],
-          stream: { kind: "account_cloud", chatId: null }, hasMore: false, nextCursor: baselineOnly ? "start" : "end" };
+        if (registered) commands.push("monitor");
+        return { ...base, baselineOnly, events: registered ? [{ ...reference, kind: "new" }] : [],
+          stream: { kind: "account_cloud", chatId: null }, hasMore: false, nextCursor: registered ? "end" : "start" };
       }
       commands.push(args[0]);
       return { ...base, protocol: tg ? "telegram-message-read/v1" : "email-message-read/v1",
@@ -792,6 +802,7 @@ for (const skill of [mail, telegram]) {
     await start(b, "35");
     await start(c, "different");
     await start(denied, "invoice");
+    registered = true;
     await f.restart().drainNow();
     assert.deepEqual(f.admissions, []);
     f.now += minute;
@@ -801,17 +812,19 @@ for (const skill of [mail, telegram]) {
     assert.deepEqual(new Set(f.wakes.map(w => w.target.threadId)), new Set([a.target.threadId, b.target.threadId]));
     assert.equal((await f.list(denied))[0].issue, "admission");
     const rows = await f.rows();
-    assert.deepEqual(rows.map(r => r.cursor), ["end", "end", "end", "start"]);
+    assert.equal(new Set(rows.map(row => row.stream)).size, 1);
+    assert.equal(rows[0].stream.cursor, "end");
+    assert.deepEqual(rows.map(r => r.pending.length), [0, 0, 0, 1]);
     assert.ok(!JSON.stringify(rows).includes("invoice 35"));
     await f.restart().drainNow();
     assert.equal(f.admissions.length, 4);
     await f.restart().drain();
-    assert.deepEqual(commands, ["monitor", "read-reference", "monitor", "read-reference"]);
+    assert.deepEqual(commands, ["monitor", "read-reference", "monitor"]);
     assert.equal(f.adds.length, 2);
   });
 }
 
-test("a shared read never crosses account, project, folder, cursor or release boundaries", async () => {
+test("a shared read never crosses account, project, folder or same-release package boundaries", async () => {
   const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
   const calls = [];
   const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run: async args => {
@@ -822,18 +835,19 @@ test("a shared read never crosses account, project, folder, cursor or release bo
   const ctx = scope(mail);
   for (const [change, folder, nextCursor] of [
     [{}, "INBOX", "a"], [{}, "INBOX", "a"], [{ accountId: "other" }, "INBOX", "a"],
-    [{ projectId: "other" }, "INBOX", "a"], [{ releaseId: "other" }, "INBOX", "a"],
+    [{ projectId: "other" }, "INBOX", "a"], [{ packageSha256: replacement[mail] }, "INBOX", "a"],
     [{}, "Archive", "a"], [{}, "INBOX", "b"],
   ]) {
-    await f.start({ ...scope(mail), owner: { ...ctx.owner, ...change }, run: async () => ({
-      schemaVersion: 1, readState: { readReceiptsSent: false }, baselineOnly: true,
+    await f.start({ ...scope(mail), owner: { ...ctx.owner, ...change }, run: async args => ({
+      schemaVersion: 1, readState: { readReceiptsSent: false }, baselineOnly: !args.includes("--cursor"),
       events: [], hasMore: false, nextCursor,
     }) }, "continuous", { folder });
   }
   await f.drain();
   assert.equal(f.admissions.length, 7);
-  assert.equal(calls.length, 6);
-  assert.ok((await f.rows()).every(row => row.cursor === "next"));
+  assert.equal(calls.length, 5);
+  assert.equal(calls.filter(([, args]) => args.at(-1) === "b").length, 1);
+  assert.ok((await f.rows()).every(row => row.stream.cursor === "next"));
 });
 
 test("one failed provider call for several chats is retried once on the next shared boundary", async () => {
@@ -846,19 +860,19 @@ test("one failed provider call for several chats is retried once on the next sha
     return { ...page, baselineOnly: false, nextCursor: "advanced" };
   } }) });
   for (const minutes of [1, 5, 15]) {
-    const ctx = { ...scope(mail), run: async () => ({ ...page, baselineOnly: true, nextCursor: "original" }) };
+    const ctx = { ...scope(mail), run: async args => ({ ...page, baselineOnly: !args.includes("--cursor"), nextCursor: "original" }) };
     await f.start(ctx, "continuous", {}, minutes);
   }
   f.now += 15 * minute;
   await f.drainNow();
   assert.equal(calls.length, 1);
-  assert.ok((await f.rows()).every(row => row.issue === "source" && row.cursor === "original"));
+  assert.ok((await f.rows()).every(row => row.issue === "source" && row.stream.cursor === "original"));
   await f.restart().drainNow();
   assert.equal(calls.length, 1);
   f.now += 15 * minute;
   await f.restart().drainNow();
   assert.equal(calls.length, 2);
-  assert.ok((await f.rows()).every(row => !row.issue && row.cursor === "advanced"));
+  assert.ok((await f.rows()).every(row => !row.issue && row.stream.cursor === "advanced"));
 });
 
 test("cancelling or rescheduling a second filter while the first one runs prevents stale admission", async () => {
@@ -874,5 +888,362 @@ test("cancelling or rescheduling a second filter while the first one runs preven
   await f.drain();
   assert.equal(f.admissions.length, 1);
   assert.equal(f.polls.length, 1);
-  assert.deepEqual((await f.rows()).map(r => [r.intervalMinutes, r.cursor]), [[5, "next"], [15, "private-baseline"]]);
+  assert.deepEqual((await f.rows()).map(r => [r.intervalMinutes, r.stream.cursor]), [[5, "next"], [15, "private-baseline"]]);
+});
+
+// При каждом обращении навык выдаёт новую непрозрачную позицию, даже
+// в отсутствие писем. Поэтому слияние случайно совпавших курсоров здесь
+// не сработает. Считаем отдельно запросы при регистрации и по расписанию.
+for (const skill of [mail, telegram]) {
+  test(skill + " shares one scheduled stream across 100 staggered chats with exact join boundaries",
+    { timeout: 120_000 }, async () => {
+      const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+      const tg = skill === telegram, pending = [], references = [], monitors = [], reads = [];
+      const privateText = "private-stream-payload-" + "x".repeat(8192) + " invoice";
+      const arrive = () => {
+        const id = references.length + 1;
+        const reference = tg ? { ...ref(id), outgoing: false }
+          : { ...letter, uid: String(id), id: "uid:12:" + id };
+        references.push(reference);
+        pending.push(reference);
+      };
+      let registering = true;
+      const run = async args => {
+        const base = { schemaVersion: 1, readState: { marksRead: false, readReceiptsSent: false } };
+        if (args[0] === "monitor") {
+          const baselineOnly = !args.includes("--cursor");
+          monitors.push(baselineOnly ? null : args[args.indexOf("--cursor") + 1]);
+          // Короткая промежуточная страница при вступлении не может стать
+          // границей нового чата. Оба сообщения уже пришли к этому моменту.
+          const events = baselineOnly ? [] : pending.splice(0, registering ? 1 : pending.length)
+            .map(item => ({ ...item, kind: "new", extraMetadata: privateText }));
+          return { ...base, baselineOnly, events, nextCursor: "position-" + monitors.length,
+            hasMore: !baselineOnly && pending.length > 0, stream: { kind: "account_cloud", chatId: null } };
+        }
+        assert.equal(args[0], "read-reference");
+        const id = Number(args[args.indexOf(tg ? "--message-id" : "--uid") + 1]);
+        reads.push(id);
+        return { ...base, reference: references[id - 1], coverage: { textComplete: true },
+          protocol: tg ? "telegram-message-read/v1" : "email-message-read/v1",
+          message: tg ? { id, outgoing: false, text: privateText }
+            : { uid: String(id), folder: letter.folder, body: privateText } };
+      };
+      const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run }) });
+      const initial = f.now, joined = new Map();
+      for (let i = 0; i < 100; i++) {
+        f.now = initial + (i + 1) * 2000;
+        if (i && i % 20 === 0) arrive();
+        if (i === 20) arrive();
+        const ctx = scope(skill);
+        await f.start({ ...ctx, run }, "continuous", tg
+          ? { chatId: "77", text: "invoice" } : { folder: letter.folder, text: "invoice" });
+        joined.set(ctx.target.threadId, references.length);
+      }
+      registering = false;
+      // Проверяем саму цепочку позиций, включая дополнительную страницу
+      // на 21-й регистрации. Преждевременная фильтрация требует чтения тела.
+      assert.deepEqual(monitors, [null, ...Array.from({ length: 100 }, (_, i) => "position-" + (i + 1))]);
+      assert.deepEqual(pending, []);
+      assert.doesNotMatch(JSON.stringify(await f.rows()), /private-stream-payload/u);
+      // Повтор последней ссылки из старой страницы не должен попасть даже
+      // в новый чат, который сам ещё не видел ни одного уведомления.
+      pending.push(references.at(-1));
+      arrive();
+      f.now = initial + 5 * minute - 1;
+      await f.restart().drainNow();
+      assert.equal(monitors.length, 101);
+      assert.deepEqual(reads, []);
+      assert.deepEqual(f.adds, []);
+      assert.deepEqual(f.wakes, []);
+
+      f.now++;
+      await f.restart().drainNow();
+      assert.deepEqual(monitors.slice(101), ["position-101"]);
+      assert.deepEqual(reads.toSorted((a, b) => a - b), [1, 2, 3, 4, 5, 6]);
+      assert.equal(f.adds.length, joined.size);
+      assert.deepEqual(new Set(f.wakes.map(w => w.target.threadId)), new Set(joined.keys()));
+      for (const { target, event } of f.adds) {
+        const expected = references.slice(joined.get(target.threadId)).map(item => item.id);
+        assert.deepEqual(event.text.match(/(?:message:77:|uid:12:)\d+/gu), expected);
+      }
+      assert.doesNotMatch(JSON.stringify([await f.rows(), f.adds]), /private-stream-payload/u);
+      f.now += 5 * minute;
+      await f.restart().drainNow();
+      assert.deepEqual(monitors.slice(101), ["position-101", "position-102"]);
+      assert.equal(reads.length, 6);
+      assert.equal(f.adds.length, joined.size);
+    });
+}
+
+// Имитируем только ответы навыка. Один чат принимает каждое письмо,
+// другой отстаёт от общей позиции из-за интервала, фильтра или доставки.
+// Восстанавливаем службу из зашифрованного журнала перед каждой проверкой,
+// чтобы содержимое памяти не скрывало потерю ссылок при перезапуске.
+async function sharedInbox({ interval = 1, text, failFirstRead = false } = {}) {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const messages = [], reads = [], monitors = [];
+  const run = async args => {
+    const base = { schemaVersion: 1, readState: { marksRead: false, readReceiptsSent: false } };
+    if (args[0] === "monitor") {
+      const baselineOnly = !args.includes("--cursor");
+      const cursor = baselineOnly ? null : args[args.indexOf("--cursor") + 1];
+      monitors.push(cursor);
+      const events = baselineOnly ? [] : messages.slice(Number(cursor.slice(1)))
+        .map(item => ({ ...item, kind: "new" }));
+      return { ...base, baselineOnly, events, hasMore: false, nextCursor: "p" + messages.length };
+    }
+    assert.equal(args[0], "read-reference");
+    const uid = args[args.indexOf("--uid") + 1];
+    reads.push(uid);
+    if (failFirstRead && reads.length === 1) error();
+    return { ...base, protocol: "email-message-read/v1", reference: messages[Number(uid) - 1],
+      coverage: { textComplete: true }, message: { folder: letter.folder, uid, body: "invoice" } };
+  };
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run }) });
+  const fast = scope(mail), other = scope(mail);
+  await f.start({ ...fast, run }, "continuous", { folder: letter.folder }, 1);
+  await f.start({ ...other, run }, "continuous", { folder: letter.folder, text }, interval);
+  // После двух регистраций каждый шаг обязан начинаться с последней
+  // позиции. Даже запрос с устаревшим курсором и тем же результатом лишний.
+  assert.deepEqual(monitors, [null, "p0"]);
+  const step = async (arrive = true) => {
+    const before = messages.length, count = monitors.length;
+    if (arrive) messages.push({ ...letter, id: "uid:12:" + (before + 1), uid: String(before + 1) });
+    f.now += minute;
+    await f.restart().drainNow();
+    assert.deepEqual(monitors.slice(count), ["p" + before]);
+  };
+  const received = ctx => f.adds.filter(add => add.target.threadId === ctx.target.threadId)
+    .map(add => [...add.event.text.matchAll(/uid:12:(\d+)/gu)].map(match => Number(match[1])));
+  return { f, fast, other, reads, step, received };
+}
+
+test("shared inbox defers five-minute filtering while the minute watch advances", async () => {
+  const { fast, other, reads, step, received } = await sharedInbox({ interval: 5, text: "invoice" });
+  for (let i = 0; i < 4; i++) await step();
+  assert.deepEqual(received(fast), [[1], [2], [3], [4]]);
+  assert.deepEqual(received(other), []);
+  assert.deepEqual(reads, []);
+  await step();
+  assert.deepEqual(received(fast), [[1], [2], [3], [4], [5]]);
+  assert.deepEqual(received(other), [[1, 2, 3, 4, 5]]);
+  for (let i = 0; i < 5; i++) await step(false);
+  assert.deepEqual(reads, ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(received(other), [[1, 2, 3, 4, 5]]);
+});
+
+test("shared inbox retries a failed read-reference without rewinding its neighbour", async () => {
+  const { f, fast, other, reads, step, received } = await sharedInbox({ text: "invoice", failFirstRead: true });
+  await step();
+  assert.deepEqual(received(fast), [[1]]);
+  assert.deepEqual(received(other), []);
+  assert.equal((await f.list(other))[0].issue, "source");
+  await step();
+  await step(false);
+  assert.deepEqual(reads, ["1", "1", "2"]);
+  assert.deepEqual(received(fast), [[1], [2]]);
+  assert.deepEqual(received(other), [[1, 2]]);
+  assert.equal((await f.list(other))[0].issue, null);
+});
+
+test("shared inbox retains intervening references while one chat has a queued event", async () => {
+  const { f, fast, other, step, received } = await sharedInbox();
+  const consume = f.wake;
+  f.wake = (target, items) => target.threadId === other.target.threadId ? { consumed: [] } : consume(target, items);
+  await step();
+  await step();
+  assert.deepEqual(received(fast), [[1], [2]]);
+  assert.deepEqual(received(other), [[1]]);
+  assert.equal((await f.list(other))[0].status, "queued");
+  // Свободный чат получает и третье письмо, пока занятый подтверждает
+  // исходную квитанцию. Повторять отправку первого письма нельзя.
+  f.wake = consume;
+  await step();
+  await step();
+  await step(false);
+  assert.deepEqual(received(fast), [[1], [2], [3], [4]]);
+  assert.deepEqual(received(other), [[1], [2, 3, 4]]);
+  assert.equal((await f.list(other))[0].issue, null);
+});
+
+// The first recipient can disappear during the single shared read. The
+// command itself has already run under a valid grant. Only the remaining
+// recipient may get a notification, without issuing another monitor.
+test("cancelling a stream reader in flight still delivers to its neighbour", async () => {
+  const f = fixture(), first = scope(), second = scope();
+  const watch = await f.start(first);
+  await f.start(second);
+  f.next = async () => {
+    await f.restart().cancel(first, watch.id);
+    return page("after", ref(1));
+  };
+  await f.drain();
+  assert.equal(f.polls.length, 1);
+  assert.deepEqual(f.adds.map(item => item.target), [second.target]);
+  const [remaining] = await f.rows();
+  assert.equal(remaining.stream.cursor, "after");
+  assert.deepEqual(remaining.pending, []);
+});
+
+test("compatible upgrade between registrations does not fork a stream", async () => {
+  const f = fixture(), first = scope(), second = updated(scope());
+  await f.start(first);
+  await f.start(second);
+  f.liveOwner = second.owner;
+  await f.restart().drain();
+  assert.equal(f.baselines.length, 1);
+  assert.equal(f.polls.length, 1);
+  assert.equal(f.admissions.length, 2);
+  assert.equal(f.adds.length, 2);
+  const [a, b] = await f.rows();
+  assert.equal(a.stream, b.stream);
+  assert.deepEqual(a.owner, second.owner);
+});
+
+test("legacy positions catch up from their own boundaries and converge even with different opaque tokens", async () => {
+  const f = fixture(), first = scope(), other = scope();
+  // Two filters in the same chat process their shared catch-up sequentially.
+  // A timestamp, lexical ordering or an arbitrary reset would lose item 1
+  // for the older watch or leak it to the two newer ones.
+  const rows = [first, other, other].map((ctx, i) => ({
+    ...ctx, id: randomUUID(), filter: { chatId: "77" }, mode: i === 2 ? "once" : "continuous",
+    seen: [], cursor: i ? "a-newer" : "z-older", lastCheckedAt: new Date(f.now).toISOString(),
+  }));
+  await f.journal.connect(f.token).transaction(async (stored, commit) => {
+    stored.push(...rows);
+    await commit();
+  });
+  f.next = ({ cursor }) => {
+    if (cursor === "z-older") return page("common", ref(1), ref(2));
+    if (cursor === "a-newer") return page("another-token", ref(2), ref(3));
+    assert.equal(cursor, "common");
+    return page("advanced", ref(3), ref(4));
+  };
+  await f.restart().drain();
+  const seen = () => f.adds.map(add => add.event.text.match(/message:77:\d+/gu));
+  assert.deepEqual(f.polls.map(p => p.cursor), ["z-older", "a-newer"]);
+  assert.deepEqual(seen().map(items => items.join()).sort(),
+    ["message:77:1,message:77:2", "message:77:2", "message:77:2,message:77:3"]);
+  const pending = await f.rows();
+  assert.equal(pending.length, 2);
+  assert.equal(pending[0].stream, pending[1].stream);
+  assert.ok(pending.every(row => !row.prior && !row.pending.length));
+  await f.restart().drain();
+  assert.deepEqual(f.polls.map(p => p.cursor), ["z-older", "a-newer", "common"]);
+  assert.deepEqual(seen().slice(3).map(items => items.join()).sort(),
+    ["message:77:3,message:77:4", "message:77:4"]);
+});
+
+test("a failed join commits complete pages to older watches but never installs a partial watch", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const calls = [];
+  const run = async args => {
+    const baselineOnly = !args.includes("--cursor");
+    calls.push(baselineOnly ? null : args.at(-1));
+    const step = calls.length;
+    if (step === 3) error();
+    const events = step === 2 || step === 4 ? [{ ...ref(step), kind: "new", outgoing: false }] : [];
+    return { schemaVersion: 1, baselineOnly, events, nextCursor: "p" + step,
+      stream: { kind: "account_cloud", chatId: null }, readState: { readReceiptsSent: false }, hasMore: step === 2 };
+  };
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run }) });
+  const first = { ...scope(), run }, second = { ...scope(), run };
+  await f.start(first);
+  await assert.rejects(f.start(second), /private diagnostic/u);
+  assert.deepEqual(await f.list(second), []);
+  await f.restart().start(second);
+  await f.restart().drain();
+  assert.deepEqual(calls, [null, "p1", "p2", "p2", "p4"]);
+  assert.deepEqual(f.adds.map(add => add.target), [first.target]);
+  assert.deepEqual(f.adds[0].event.text.match(/message:77:\d+/gu), ["message:77:2", "message:77:4"]);
+});
+
+test("a new member cannot inherit history when the last old member leaves during a multi-page join", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  let count = 0;
+  const run = async args => {
+    const n = ++count;
+    if (n === 3) await f.restart().cancel(first, original.id);
+    const ids = [[], [], [1], [2], [1, 2, 3]][n];
+    return { schemaVersion: 1, baselineOnly: !args.includes("--cursor"), nextCursor: "page-" + n,
+      events: ids.map(i => ({ ...ref(i), kind: "new", outgoing: false })), hasMore: n === 2,
+      stream: { kind: "account_cloud", chatId: null }, readState: { readReceiptsSent: false } };
+  };
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run }) });
+  const first = { ...scope(), run }, second = { ...scope(), run };
+  const original = await f.start(first);
+  await f.start(second);
+  await f.restart().drain();
+  assert.equal(count, 4);
+  assert.deepEqual(f.adds.map(add => add.target), [second.target]);
+  assert.deepEqual(f.adds[0].event.text.match(/message:77:\d+/gu), ["message:77:3"]);
+});
+
+test("a legacy same-release replacement never joins the original stream", async () => {
+  const f = fixture(), first = scope(), second = scope();
+  second.owner.packageSha256 = replacement[telegram];
+  await f.journal.connect(f.token).transaction(async (rows, commit) => {
+    for (const ctx of [first, second]) rows.push({ ...ctx, id: randomUUID(), filter: { chatId: "77" },
+      mode: "continuous", cursor: "start", seen: [], lastCheckedAt: new Date(f.now).toISOString() });
+    await commit();
+  });
+  await f.restart().drain();
+  const [a, b] = await f.rows();
+  assert.notEqual(a.stream.id, b.stream.id);
+  assert.equal(f.polls.length, 2);
+});
+
+test("unrelated Telegram peers never accumulate in a blocked subscriber's queue", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const blocked = scope(), second = scope();
+  const run = async args => ({
+    schemaVersion: 1, baselineOnly: !args.includes("--cursor"), nextCursor: "p" + f.now, hasMore: false,
+    stream: { kind: "account_cloud", chatId: null }, readState: { readReceiptsSent: false },
+    events: f.admissions.length ? [{ ...ref(1), kind: "new", outgoing: false }] : [],
+  });
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner, runtimeSessionId }) => {
+    if (runtimeSessionId === blocked.runtimeSessionId) error();
+    return { owner, run };
+  } });
+  await f.start({ ...blocked, run }, "continuous", { chatId: "88" });
+  await f.start({ ...second, run }, "continuous", { chatId: "77" });
+  await f.restart().drain();
+  const [a, b] = await f.rows();
+  assert.equal(a.stream, b.stream);
+  assert.equal(a.issue, "admission");
+  assert.deepEqual(a.pending, []);
+  assert.deepEqual(b.pending, []);
+  assert.deepEqual(f.adds.map(add => add.target), [second.target]);
+});
+
+test("a registration racing a scheduled read uses its committed position without blocking list", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const calls = [], started = Promise.withResolvers(), release = Promise.withResolvers();
+  const run = async args => {
+    const baselineOnly = !args.includes("--cursor");
+    const n = calls.push(baselineOnly ? null : args.at(-1));
+    if (n === 2) { started.resolve(); await release.promise; }
+    return { schemaVersion: 1, baselineOnly, readState: { readReceiptsSent: false },
+      hasMore: false, stream: { kind: "account_cloud", chatId: null }, nextCursor: "p" + n,
+      events: baselineOnly ? [] : [{ ...ref(n), kind: "new", outgoing: false }] };
+  };
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run }) });
+  const first = { ...scope(), run }, second = { ...scope(), run };
+  await f.start(first);
+  const drain = f.drain();
+  await started.promise;
+  const join = f.restart().start(second);
+  try {
+    assert.deepEqual(await f.restart().list(second), []);
+    assert.deepEqual(calls, [null, "p1"]);
+  } finally {
+    release.resolve();
+    await Promise.all([drain, join]);
+  }
+  await f.restart().drain();
+  assert.deepEqual(calls, [null, "p1", "p2", "p3"]);
+  const received = ctx => f.adds.filter(add => add.target.threadId === ctx.target.threadId)
+    .map(add => add.event.text.match(/message:77:\d+/gu));
+  assert.deepEqual(received(first), [["message:77:2"], ["message:77:3", "message:77:4"]]);
+  assert.deepEqual(received(second), [["message:77:4"]]);
 });

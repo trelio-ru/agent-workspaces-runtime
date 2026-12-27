@@ -136,7 +136,8 @@ export function subscriptionSource(skillId, filter) {
   const channel = telegram && BigInt(chatId) < -1_000_000_000_000n;
   const mailbox = folder.startsWith("-") ? ["--folder=" + folder] : ["--folder", folder];
   const source = telegram ? (channel ? ["--chat", chatId] : []) : [...mailbox, "--conversation-references"];
-  const monitor = ["monitor", ...source, "--limit", telegram ? "100" : "20"];
+  const pageSize = telegram ? 100 : 20;
+  const monitor = ["monitor", ...source, "--limit", String(pageSize)];
 
   // Keep a single, forward-only page as the unit of commit. hasMore lets
   // the host persist its matches and position before requesting another page.
@@ -153,7 +154,11 @@ export function subscriptionSource(skillId, filter) {
     return result;
   }
 
-  function candidate(event) {
+  // A single account page can belong to many Telegram peers. Validate each
+  // incoming reference against its OWN peer before the journal can advance.
+  // Keep the native sender just long enough to select each watch. A forwarded
+  // author's name, attention flags and message contents never enter the queue.
+  function candidate(event, singleWatch) {
     // Only incoming originals can wake the task. Do not infer 'incoming'
     // from an absent flag, an edit or a forwarded author's identity.
     if (telegram && (event?.kind === "edit" || event?.kind === "delete")) return null;
@@ -161,19 +166,57 @@ export function subscriptionSource(skillId, filter) {
     let reference;
     if (telegram) {
       requireSource(peerId(event.chatId) && typeof event.outgoing === "boolean");
-      if (event.chatId !== chatId || event.outgoing || (sender !== undefined && sender !== event.senderUserId)) return null;
-      requireSource(positiveId(event.messageId) && event.id === "message:" + chatId + ":" + event.messageId);
-      reference = { chatId, messageId: event.messageId };
+      if (event.outgoing) return null;
+      // A direct poll can ignore unrelated peers before decoding their IDs.
+      // A shared scan must retain every peer, including those hidden by the
+      // filter of the particular watch that supplied the authorized reader.
+      if (singleWatch && !selectedPeer(event)) return null;
+      requireSource(positiveId(event.messageId) && event.id === "message:" + event.chatId + ":" + event.messageId);
+      reference = { chatId: event.chatId, messageId: event.messageId };
+      // Anonymous senders and channel posts legitimately have no user ID.
+      if (event.senderUserId != null) {
+        requireSource(positiveId(event.senderUserId));
+        reference.senderUserId = event.senderUserId;
+      }
     } else {
       requireSource(positiveId(event.uid) && positiveId(event.uidValidity)
         && event.id === "uid:" + event.uidValidity + ":" + event.uid);
       reference = { folder, uid: event.uid, uidValidity: event.uidValidity };
     }
     requireSource(digest(event.revision) && validKey(event.conversationKey));
-    if (conversationKey !== undefined && event.conversationKey !== conversationKey) return null;
     // Whitelist the fields crossing the private boundary. Even future provider
     // versions returning extra metadata cannot add it to a wake or journal.
     return { id: event.id, revision: event.revision, conversationKey: event.conversationKey, ...reference };
+  }
+
+  async function readReferences(cursor, run, singleWatch) {
+    requireSource(validCursor(cursor)); // never silently rebaseline on a lost position
+    const { events, nextCursor, hasMore } = await page(run, cursor);
+    const refs = [];
+    for (const event of events) {
+      const ref = candidate(event, singleWatch);
+      if (ref) refs.push(ref);
+    }
+    return { cursor: nextCursor, hasMore, refs };
+  }
+
+  function selectedPeer(ref) {
+    return ref.chatId === chatId && (sender === undefined || sender === ref.senderUserId);
+  }
+
+  // Pure routing is safe even when the destination is waiting for a previous
+  // delivery. Neither selecting a watch nor saving its pending refs requires
+  // a body read. Build a fresh reference so another watch can still check the
+  // original sender and the final delivery never exposes that extra field.
+  function select(ref) {
+    if (conversationKey !== undefined && ref.conversationKey !== conversationKey) return null;
+    const { id, revision, conversationKey: key } = ref;
+    if (telegram) {
+      if (!selectedPeer(ref)) return null;
+      return { id, revision, conversationKey: key, chatId, messageId: ref.messageId };
+    }
+    if (ref.folder !== folder) return null;
+    return { id, revision, conversationKey: key, folder, uid: ref.uid, uidValidity: ref.uidValidity };
   }
 
   async function matchesReference(run, ref) {
@@ -196,17 +239,22 @@ export function subscriptionSource(skillId, filter) {
   }
 
   return {
+    // Account and authorization scope belong to the host. Within that scope
+    // the exact base command distinguishes IMAP folders and channel streams,
+    // while private chats and basic groups share a single account position.
+    streamKey: JSON.stringify(monitor), pageSize,
+    scan: (cursor, run) => readReferences(cursor, run, false),
+    validate, select, matchesReference,
     async baseline(run) {
       // Validate syntax even if no matching message arrives for days.
       await validate();
       return (await page(run)).nextCursor;
     },
     async poll(cursor, run) {
-      requireSource(validCursor(cursor)); // never silently rebaseline on a lost position
-      const { events, nextCursor, hasMore } = await page(run, cursor);
+      const { refs, cursor: nextCursor, hasMore } = await readReferences(cursor, run, true);
       const matches = [];
-      for (const event of events) {
-        const ref = candidate(event);
+      for (const incoming of refs) {
+        const ref = select(incoming);
         if (ref && await matchesReference(run, ref)) matches.push(ref);
       }
       return { cursor: nextCursor, matches, hasMore };
