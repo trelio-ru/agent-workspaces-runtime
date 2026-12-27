@@ -9884,9 +9884,11 @@ test("workspace worker gates external services but not native Trelio work", asyn
     );
     assert.match(instruction, /AGENT_SKILL_RELEASE_CHANGED/u);
   }
+  // В отличие от поставки с плагином, в автономной папке нет файлов навыка.
+  // Проверяем выбор сервиса и исключение для чтения Fippo по тексту папки.
   assert.match(
     AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN,
-    /Для внешних сервисов, Agent Secrets, поиска контекста и task proposals загружай только соответствующий reference/u,
+    /Перед внешним действием.*`search`.*`get_agent_skill`.*sections=\[instructions,execution\].*native-чтения Fippo каталог не нужен/u,
   );
   assert.match(
     catalogSkillNormalized,
