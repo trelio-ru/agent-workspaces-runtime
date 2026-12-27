@@ -2510,7 +2510,9 @@ namespace команд и URI карточек доступны старым к�
   the same visible HTTPS document under the work guards. Verify sign-in with
   a fresh observation. Save the stopped profile on close. Test a blocked form,
   a racing navigation and a tab-only export in both modes.
-  File downloads consume one fresh coordinate
+  Keep downloads and uploads discoverable in the standalone tool description
+  independently of a skill's command list. Check the dropdown index and label
+  guidance in the navigation reply. File downloads consume one fresh coordinate
   frame and reuse the private receipt, without accepting a URL, destination
   path or inline CSV. Test ordinary catalogue/call dispatch, cross-owner
   isolation, named profile selection/reuse, real manual handoff, restored

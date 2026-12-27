@@ -600,10 +600,12 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
   };
   const catalogue = await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, shared);
   const tool = catalogue.result.tools.find(tool => tool.name === name);
+  // Discovery can show the description before expanding the operation enum.
+  // Both file directions must be visible even without a selected skill.
+  assert.match(tool.description, /file downloads\/uploads/iu);
   assert.match(tool.description, /continue other work/iu);
   assert.match(tool.description, /protected on request\/access failure/iu);
   assert.match(tool.description, /setup before authorized login prompts/iu);
-  assert.match(tool.description, /select index AND label/iu);
   assert.ok(tool.inputSchema.properties.operation.enum.includes("click"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("download-attachment"));
   assert.ok(tool.inputSchema.properties.operation.enum.includes("upload-files"));
@@ -620,7 +622,18 @@ test("the local catalogue and dispatcher expose a standalone browser without OAu
     params: { name, _meta: { threadId: thread }, arguments: arguments_ },
   }, { ...shared, ...overrides });
   const click = { operation: "click", args: { frameId, x: 10, y: 20 } };
-  const navigation = await dispatch(threadId, { operation: "navigate", args: { url: "https://site.test/work" } });
+  // The first navigation already explains how to pair a dropdown's index
+  // and label, before the agent can act on the returned controls.
+  const navigate = { operation: "navigate", args: { url: "https://site.test/work" } };
+  const launch = await dispatch(threadId, navigate, {
+    runBrowser: async ({ standaloneAccess }) => {
+      standaloneAccess.observe("normal");
+      return visualStatus("preparing");
+    },
+  });
+  assert.match(JSON.parse(launch.result.content[0].text).instruction,
+    /select-option.*optionIndex and optionLabel from the same option/u);
+  const navigation = await dispatch(threadId, navigate);
   assert.deepEqual(JSON.parse(navigation.result.content[0].text), { state: "ready", reason: "none" });
   assert.equal((await dispatch(threadId, click)).result.isError, undefined);
   await dispatch(otherThread, { operation: "status" });

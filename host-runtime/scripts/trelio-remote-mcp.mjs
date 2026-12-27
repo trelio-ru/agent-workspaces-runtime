@@ -5251,7 +5251,10 @@ const LOCAL_PROPOSAL_APP_TOOLS = [
 const TRELIO_BROWSER_TOOL = {
   name: "use_trelio_browser",
   title: "Fippo browser",
-  description: "Reuse profileId. Protected on request/access failure. Setup before authorized login prompts. Continue other work. Select index AND label.",
+  // A search skill exposes only its own commands. Surface the standalone
+  // browser's file support during discovery, before the client expands the
+  // schema. The navigation reply already gives the exact select-option pair.
+  description: "File downloads/uploads. Reuse profileId. Protected on request/access failure. Setup before authorized login prompts. Continue other work.",
   inputSchema: {
     type: "object", additionalProperties: false, required: ["operation"],
     properties: {
