@@ -117,7 +117,9 @@ import {
   workspaceBridgeClientEnvironment,
   writePrivateJsonFile,
   withBridgeTransferProgress,
+  watchTaskEvents,
 } from "./trelio-workspace.mjs";
+import { taskWatchInput, taskWatchTool } from "./trelio-task-events.mjs";
 import { createWorkspaceFinishOperations } from "./trelio-workspace-finish-progress.mjs";
 import { diagnosePublicTrelioService } from "./trelio-public-service-diagnostic.mjs";
 import {
@@ -5298,6 +5300,7 @@ const CODEX_PROJECT_SETUP = "setup_codex_project";
 const SKILL_ONBOARDING = "For requested onboarding after connection, only in the exact plain scope, call list_agent_skills once. For enabled skills report readiness.company setup_required as admin setup. Otherwise read get_agent_skill with sections=[instructions,execution] and use only a declared safe doctor/auth probe without work data. Report each state and next step. Unknown is not signed out. No setup, login, unlock, install, consent or secret checkout during probes. Offer actionable setup for user selection.";
 const BUG_REPORT_GUIDANCE = "Only for a verified Fippo defect offer a public bug report. Wait for explicit consent before any feedback call. Then check duplicates via search_public_product_feedback using public-safe terms. If new, use render_public_product_feedback_proposal with sanitized reproduction, expected and actual behavior. Only the user publishes in the App. No workaround if unavailable.";
 const LOCAL_TOOLS = [
+  taskWatchTool,
   { name: CODEX_PROJECT_SETUP,
     description: "Use prepare_codex_connection arguments plus chosen folder (default, pick, current, saved or bound path). chrome=true only on opt-in.",
     inputSchema: { type: "object", additionalProperties: false, required: ["companySlug", "folder"],
@@ -8515,6 +8518,8 @@ export const handleLocalMcpMessage = async (
     clientCapabilities = null,
     clientInfo = null,
     prepareCodexBrowserArguments = prepareCodexMcpToolArguments,
+    prepareTaskWatch = prepareCodexMcpToolArguments,
+    runTaskWatch = watchTaskEvents,
     readCodexFolder,
     claudeLocalMcp = false,
     codexMcpRuntime = false,
@@ -8583,7 +8588,8 @@ export const handleLocalMcpMessage = async (
     const availableTools = (clientInfo?.name === "codex-mcp-client" || (!codexMcpRuntime && browserConnectionId))
       ? [...LOCAL_TOOLS, TRELIO_BROWSER_TOOL] : LOCAL_TOOLS;
     const clientTools = availableTools.filter(tool =>
-      tool.name !== CODEX_PROJECT_SETUP || clientInfo?.name === "codex-mcp-client");
+      (tool.name !== CODEX_PROJECT_SETUP || clientInfo?.name === "codex-mcp-client")
+      && (tool.name !== taskWatchTool.name || (codexMcpRuntime && clientInfo?.name === "codex-mcp-client")));
     const toolsForLanguage = language => clientTools.map(tool => {
       if (codexMcpUnified && CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
         return { ...tool, name: CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX + tool.name };
@@ -8702,6 +8708,39 @@ export const handleLocalMcpMessage = async (
           // such as the browser that do not themselves send a proof to Fippo.
           const evidence = claudeLocalMcp && name !== TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
             ? await requireClaudeLocalMcpObservation({ metadata: message.params?._meta, signal: callSignal }) : null;
+          if (name === taskWatchTool.name) {
+            // Only an observed native call can bind this local mutation to
+            // a chat. Never accept a session, grant or thread in tool input.
+            if (!codexMcpRuntime || !nativeThreadId) {
+              throw new RemoteMcpHostError("SUBSCRIPTION_TARGET_REQUIRED", "Нужен текущий чат Codex.");
+            }
+            let selection;
+            try { selection = taskWatchInput(message.params.arguments); }
+            catch {
+              throw new RemoteMcpHostError("SUBSCRIPTION_INPUT_INVALID", "Проверьте задачу и параметры подписки.");
+            }
+            const prepared = await prepareTaskWatch({ metadata: message.params._meta, clientInfo,
+              toolName: "mcp__trelio__watch_task_events", input: message.params.arguments,
+              signal: callSignal, shareBridgeSession: true });
+            const runtimeSessionId = prepared.runtimeSessionProof?.runtimeSessionId;
+            if (!UUID_PATTERN.test(runtimeSessionId ?? "")) {
+              throw new RemoteMcpHostError("SUBSCRIPTION_ADMISSION_REQUIRED", "Не подтверждена текущая сессия Codex.");
+            }
+            const identity = { origin, threadId: nativeThreadId, runtimeSessionId };
+            const watch = () => runTaskWatch({ ...identity, selection, signal: callSignal });
+            try {
+              const result = platform === "win32"
+                ? await withNativeCodexBridge(identity, watch, nativeCodexBridgeDependencies ?? {
+                  localBridgeDirectory: resolveWorkspaceBridgeConfigDirectory(), readPrivateJsonFile,
+                }) : await watch();
+              return buildTextResult(result);
+            } catch (error) {
+              // Do not echo any part of a feed or grant. Keep ordinary
+              // transport, pairing and runtime admission handling intact.
+              if (!/^SUBSCRIPTION_[A-Z_]+$/u.test(error?.code ?? "")) throw error;
+              throw new RemoteMcpHostError(error.code, "Не удалось выполнить операцию с подпиской на задачу.");
+            }
+          }
           if (name === TRELIO_BROWSER_TOOL.name) {
             const owner = standaloneBrowserOwner;
             if (!owner) throw new RemoteMcpHostError("TRELIO_BROWSER_SESSION_REQUIRED",

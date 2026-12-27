@@ -10166,9 +10166,13 @@ function subscriptionFixture(skillId = "email-imap-smtp") {
   const declaration = { schemaVersion: 1, skillId, protocol: "trelio-passive-messages/v1" };
   const file = (path, bytes) => ({ path, mode: 0o644, sha256: createHash("sha256").update(bytes).digest("hex"),
     contentBase64: bytes.toString("base64") });
+  // WhatsApp uses a Node entry point. Exercise its actual interpreter and
+  // package layout, rather than relying only on the two Python providers.
+  const entrypoint = skillId === "whatsapp-web"
+    ? { path: "scripts/trelio-whatsapp.mjs", interpreter: "node" } : { path: "main.py", interpreter: "python" };
   const pkg = { format: payload.artifact.packageFormat, skill: { id: skillId, runtimeVersion: "1.0.0" },
-    capabilities: ["local-session", "local-accounts-v1"], entrypoint: { path: "main.py", interpreter: "python" },
-    files: [file("main.py", Buffer.from("# fixture")), file("trelio-subscription.json", Buffer.from(JSON.stringify(declaration)))] };
+    capabilities: ["local-session", "local-accounts-v1"], entrypoint,
+    files: [file(entrypoint.path, Buffer.from("0\n")), file("trelio-subscription.json", Buffer.from(JSON.stringify(declaration)))] };
   const calls = [];
   const changed = (next, status = 409, code = "AGENT_SKILL_RELEASE_CHANGED") =>
     new TrelioApiError(status, "release", null, code, { currentReleaseId: next });
@@ -10205,7 +10209,7 @@ function subscriptionFixture(skillId = "email-imap-smtp") {
     run: () => authorizeSubscription(input, dependencies) };
 }
 
-for (const skillId of ["email-imap-smtp", "telegram-mtproto"]) {
+for (const skillId of ["email-imap-smtp", "telegram-mtproto", "whatsapp-web"]) {
   test("subscription checks the new signed protocol after exactly one release change for " + skillId, async () => {
     const { run, calls, owner, payload, input } = subscriptionFixture(skillId);
     const result = await run();
@@ -10226,6 +10230,13 @@ for (const skillId of ["email-imap-smtp", "telegram-mtproto"]) {
     assert.equal((await run()).subscriptionGrant, payload.subscriptionGrant);
   });
 }
+
+test("an older WhatsApp release with no declaration cannot start a background account session", async () => {
+  const fixture = subscriptionFixture("whatsapp-web");
+  fixture.pkg.files.pop();
+  await assert.rejects(fixture.run, /SUBSCRIPTION_ADMISSION_REQUIRED/);
+  assert.equal(fixture.calls.at(-1), "package");
+});
 
 test("subscription migrates only a legacy expired session of the same native thread, including a concurrent update", async () => {
   for (const skill of ["email-imap-smtp", "telegram-mtproto"]) {

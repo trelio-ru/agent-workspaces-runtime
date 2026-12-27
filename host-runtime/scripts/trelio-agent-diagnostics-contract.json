@@ -552,7 +552,8 @@
     "check_codex_connection_presentation",
     "codex_connection_app_action",
     "use_private_agent_skill_drafts",
-    "use_trelio_browser"
+    "use_trelio_browser",
+    "watch_task_events"
   ],
   "operations": [
     "unknown",

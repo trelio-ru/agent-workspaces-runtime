@@ -1,6 +1,13 @@
 {
   "schemaVersion": 1,
   "tools": {
+    "watch_task_events": {
+      "modelVisible": true,
+      "baselineBytes": 964,
+      "maxBytes": 1024,
+      "baselineTokens": 218,
+      "maxTokens": 240
+    },
     "continue_trelio_local_action": {
       "modelVisible": true,
       "baselineBytes": 650,

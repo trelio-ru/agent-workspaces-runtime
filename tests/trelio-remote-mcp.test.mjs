@@ -8315,3 +8315,45 @@ test("native action refusals preserve the Fippo code while provider results stay
     assert.deepEqual(seen, [expected]);
   }
 });
+
+test("watch_task_events binds only the observed Codex thread, without exposing the proof or grant", async () => {
+  const threadId = "33333333-3333-7333-8333-333333333333";
+  const runtimeSessionId = "11111111-1111-4111-8111-111111111111";
+  const calls = [];
+  const clientInfo = { name: "codex-mcp-client" };
+  const name = "watch_task_events";
+  const context = { origin: "https://example.invalid", codexMcpRuntime: true, clientInfo, platform: "darwin",
+    prepareTaskWatch: async options => {
+      assert.equal(options.shareBridgeSession, true);
+      assert.equal(options.metadata.threadId, threadId);
+      assert.equal(options.toolName, "mcp__trelio__watch_task_events");
+      return { runtimeSessionProof: { runtimeSessionId, signature: "private-proof" } };
+    },
+    runTaskWatch: async args => {
+      calls.push(args);
+      return { ok: true, subscriptions: [] };
+    } };
+  const list = async config => (await handleLocalMcpMessage({ jsonrpc: "2.0", id: 1,
+    method: "tools/list" }, config)).result.tools.find(t => t.name === name);
+  assert.equal((await list(context)).inputSchema.additionalProperties, false);
+  assert.equal(await list({ ...context, clientInfo: { name: "other" } }), undefined);
+  const input = { action: "start", companySlug: "work", projectSlug: "ops", taskNumber: 1,
+    mode: "continuous", events: ["comment", "completed"] };
+  const call = (args, options = {}, meta = { threadId }) => handleLocalMcpMessage({
+    jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args, _meta: meta },
+  }, { ...context, ...options });
+  for (const override of [{ threadId }, { runtimeSessionId }, { subscriptionGrant: "forged" }]) {
+    assert.equal((await call({ ...input, ...override })).result.isError, true);
+  }
+  assert.equal((await call(input, {}, {})).result.isError, true);
+  assert.equal((await call(input, { prepareTaskWatch: async () => ({}) })).result.isError, true);
+  assert.equal((await call(input, { codexMcpRuntime: false })).result.isError, true);
+  assert.equal(calls.length, 0);
+  const result = await call(input);
+  assert.equal(JSON.parse(result.result.content[0].text).ok, true);
+  assert.doesNotMatch(JSON.stringify(result), /private-proof|runtimeSessionId|threadId/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].threadId, threadId);
+  assert.equal(calls[0].runtimeSessionId, runtimeSessionId);
+  assert.deepEqual(calls[0].selection.input.filter.events, input.events);
+});

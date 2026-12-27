@@ -10557,20 +10557,61 @@ export async function authorizeSubscription({
   return { owner: live, runtimeSessionId, subscriptionGrant: grant, run: subscriptionReader({ artifact, runtimeDirectory, executionContext: { ...executionContext, account } }) };
 }
 
+// A task feed uses the paired Fippo bridge directly. A background check
+// should never download a whole task or require a new model session.
+const postTaskEvents = (origin, token, signal) => async body => {
+  const result = await request(origin, token, "/api/agent-workspaces/bridge/task-events", {
+    method: "POST", headers: { "content-type": "application/json", "X-Trelio-Subscription": "v1" },
+    body: JSON.stringify(body), signal,
+  });
+  return result.json();
+};
+
+export async function watchTaskEvents({ origin, threadId, runtimeSessionId, selection, signal }) {
+  if (currentWorkspaceExecutionProfile() || WORKSPACE_CLIENT_PROFILE) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+  const { authorizeTaskWatch } = await import("./trelio-task-events.mjs");
+  const { codexSubscriptionTarget } = await import("./trelio-subscription-codex.mjs");
+  const target = codexSubscriptionTarget({ threadId });
+  const token = await requireToken(origin, { signal });
+  const service = await communicationSubscriptions(origin, token, await openSubscriptionJournal(origin));
+  if (selection.args[0] === "cancel") {
+    signal?.throwIfAborted();
+    const result = await service.cancelLocalTask(target, selection.locator, selection.args[1]);
+    if (result) return result;
+  }
+  const context = await authorizeTaskWatch({ locator: selection.locator, target, runtimeSessionId },
+    postTaskEvents(origin, token, signal));
+  // On Windows record the same protected store as the skill scheduler.
+  // The index contains paths only and survives the end of this session.
+  if (process.platform === "win32" && ["start", "resume"].includes(selection.args[0])) {
+    context.binding = await (await import("./trelio-runtime-chat-binding.mjs")).saveSubscriptionBridge({
+      origin, threadId, runtimeSessionId, configDirectory: CONFIG_DIRECTORY,
+    }, { writePrivateJsonFile });
+  }
+  signal?.throwIfAborted();
+  return service.command(context, selection.args, selection.input);
+}
+
 async function communicationSubscriptions(origin, token, journal, bindings = new Map()) {
   const { subscriptionService } = await import("./trelio-subscriptions.mjs");
   const { subscriptionSource } = await import("./trelio-subscription-sources.mjs");
   const { codexSubscriptionDelivery } = await import("./trelio-subscription-codex.mjs");
   const { ensureSubscriptionScheduler, removeSubscriptionScheduler } = await import("./trelio-subscription-scheduler.mjs");
+  const { TASK_SOURCE, authorizeTaskWatch, taskEventSource } = await import("./trelio-task-events.mjs");
+  const source = (id, filter) => id === TASK_SOURCE ? taskEventSource(filter) : subscriptionSource(id, filter);
   const authorize = ({ owner, target, runtimeSessionId, subscriptionGrant, binding }) => {
     // Путь выбирает только расшифрованная запись этой привязки. Внешний
     // индекс даёт кандидатов для DPAPI, сам по себе каталог не назначает.
     const bound = bindings.get(binding);
     if (binding && !bound) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+    if (owner.skillId === TASK_SOURCE) {
+      return authorizeTaskWatch({ locator: owner.locator, owner, target, runtimeSessionId, subscriptionGrant },
+        postTaskEvents(origin, token));
+    }
     return authorizeSubscription({ origin, token, owner, target, runtimeSessionId, subscriptionGrant,
       configDirectory: bound?.configDirectory, bridgeDirectory: bound?.bridgeDirectory });
   };
-  return subscriptionService({ storage: journal.connect(token), source: subscriptionSource, authorize,
+  return subscriptionService({ storage: journal.connect(token), source, authorize,
     clients: new Map([["codex", codexSubscriptionDelivery]]),
     scheduler: {
       ensure: async () => ensureSubscriptionScheduler({ origin, loaderPath: await resolveHostRuntimeLoader() }),
@@ -10874,7 +10915,7 @@ const skillCommand = async (
       && (await import("./trelio-subscriptions.mjs")).reviewedSubscriptionPackage(artifactForCache);
     const stdout=`${JSON.stringify({
       schemaVersion: 1, part, count: guidePaths.length,
-      ...(showWatch ? { hostSubscription: { purpose: "If work depends on a reply, offer to watch for it in this chat. Follow the user's instructions and company authorization rules. Choose once for a single reply or continuous until cancelled. Choose intervalMinutes per watch based on urgency, default 5. Confirm only after watch start succeeds.",
+      ...(showWatch ? { hostSubscription: { purpose: "If work depends on a reply, offer to watch for it in this chat. Follow the user's instructions and company authorization rules. Choose once for the first batch of replies or continuous until cancelled. Choose intervalMinutes per watch based on urgency, default 5. Confirm only after watch start succeeds.",
         helpArguments: ["watch", "help"] } } : {}),
       nextGuidePart: part + 1 < guidePaths.length ? part + 1 : null,
       path: file.path, sha256: file.sha256, text: decodeSkillInstructionGuide(file.bytes),
