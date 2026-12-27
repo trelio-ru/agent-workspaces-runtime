@@ -10794,7 +10794,7 @@ const skillCommand = async (
       && (await import("./trelio-subscriptions.mjs")).reviewedSubscriptionPackage(artifactForCache);
     const stdout=`${JSON.stringify({
       schemaVersion: 1, part, count: guidePaths.length,
-      ...(showWatch ? { hostSubscription: { purpose: "If work depends on a reply, offer to watch for it in this chat. Follow the user's instructions and company authorization rules. Choose once for a single reply or continuous until cancelled. Confirm only after watch start succeeds.",
+      ...(showWatch ? { hostSubscription: { purpose: "If work depends on a reply, offer to watch for it in this chat. Follow the user's instructions and company authorization rules. Choose once for a single reply or continuous until cancelled. Choose intervalMinutes per watch based on urgency, default 5. Confirm only after watch start succeeds.",
         helpArguments: ["watch", "help"] } } : {}),
       nextGuidePart: part + 1 < guidePaths.length ? part + 1 : null,
       path: file.path, sha256: file.sha256, text: decodeSkillInstructionGuide(file.bytes),

@@ -41,11 +41,12 @@ const letter = { id: "uid:12:3", folder: "private-folder", uidValidity: "12", ui
   revision: "e".repeat(64), conversationKey: "email-conversation/v1." + "d".repeat(64) };
 const page = (cursor, ...matches) => ({ cursor, matches, hasMore: false });
 const error = () => { throw new Error("private diagnostic"); };
+const defaultIntervalMs = 5 * 60_000;
 
 // This is a byte store, not an in-memory replacement for the service. Each
 // transaction decodes fresh JSON. A restart loses every service object and
 // must reconstruct positions, submissions and grouping from the sealed book.
-function fixture() {
+function fixture(provider) {
   const files = new Map(), locks = new Map();
   const options = {
     origin: "https://example.invalid", directory: "test-device",
@@ -60,6 +61,9 @@ function fixture() {
   };
   const token = randomUUID();
   const state = {
+    // A restarted process sees the same wall clock as the foreground host.
+    // Advancing one default interval models the next due scheduled check.
+    now: Date.parse("2026-12-27T00:00:00.000Z"),
     files, token, ensure: 0, remove: 0, admissions: [], polls: [], baselines: [], before: [],
     adds: [], reconciles: [], wakes: [], phases: [], removedBooks: [], revoked: false,
     next: () => page("next", ref(1)),
@@ -80,7 +84,7 @@ function fixture() {
       return state.initial ? state.initial() : "private-baseline";
     },
     async poll(cursor, run) {
-      const request = { skillId, filter, cursor, session: await run() };
+      const request = { skillId, filter, cursor, session: await run(["monitor", "--cursor", cursor]) };
       state.polls.push(request);
       return state.next(request);
     },
@@ -88,6 +92,7 @@ function fixture() {
   const authorize = async row => {
     state.admissions.push(row.runtimeSessionId);
     if (state.revoked) error();
+    if (provider) return provider.authorize(row);
     return { run: async () => row.runtimeSessionId, owner: state.liveOwner ?? row.owner };
   };
   const restart = (pairing = token) => {
@@ -121,11 +126,19 @@ function fixture() {
       },
     });
     const clients = new Map(["codex", "other"].map(kind => [kind, adapter(kind)]));
-    const service = subscriptionService({ storage, source, clients, scheduler, authorize });
+    const service = subscriptionService({ storage, source: provider?.source ?? source, clients, scheduler, authorize, now: () => state.now });
     return {
       ...service, rows, journal,
-      start: async (ctx, mode = "continuous", filter = { chatId: "77" }) =>
-        (await service.command(ctx, ["start"], { mode, filter })).subscription,
+      // Tests of minute ticks, concurrent drains or custom intervals set the
+      // clock explicitly and use drainNow without an implicit time advance.
+      drainNow: service.drain,
+      drain() {
+        state.now += defaultIntervalMs;
+        return service.drain();
+      },
+      start: async (ctx, mode = "continuous", filter = { chatId: "77" }, intervalMinutes) =>
+        (await service.command(ctx, ["start"], { mode, filter,
+          ...(intervalMinutes === undefined ? {} : { intervalMinutes }) })).subscription,
       list: async ctx => (await service.command(ctx, ["list"])).subscriptions,
       cancel: (ctx, id) => service.command(ctx, ["cancel", id]),
       resume: (ctx, id) => service.command(ctx, ["resume", id]),
@@ -207,7 +220,7 @@ test("background refresh rejects scope drift and same-release substitutions befo
   const [saved] = await f.rows();
   f.liveOwner = { ...fresh.owner, releaseId: ctx.owner.releaseId };
   await f.restart().drain();
-  assert.deepEqual(await f.rows(), [{ ...saved, issue: "admission" }]);
+  assert.deepEqual(await f.rows(), [{ ...saved, issue: "admission", lastAttemptAt: new Date(f.now).toISOString() }]);
   assert.equal(f.polls.length, 0);
 
   // An unchanged package can legitimately be republished under a new ID.
@@ -271,6 +284,7 @@ for (const [skill, filter, previous] of [
       const [item] = await f.restart().list(fresh);
       assert.equal(item.id, saved.id);
       assert.equal(item.issue, "admission");
+      assert.equal(item.intervalMinutes, 5);
       if (verb === "cancel") {
         await f.restart().cancel(fresh, saved.id);
         assert.deepEqual(await f.rows(), []);
@@ -459,11 +473,15 @@ test("a busy client or a failed wake only retries the queued receipt, even after
   const [busy] = await f.list(ctx);
   assert.equal(busy.status, "queued");
   assert.equal(busy.issue, "waiting");
+  // The native client should retry the accepted receipt on the next minute
+  // without waiting for the next source poll or creating a new notification.
   f.wake = error;
-  await f.restart().drain();
+  f.now += 60_000;
+  await f.restart().drainNow();
   assert.equal((await f.list(ctx))[0].issue, "delivery");
   f.wake = accept;
-  await f.restart().drain();
+  f.now += 60_000;
+  await f.restart().drainNow();
   assert.equal(f.polls.length, 1);
   assert.equal(f.adds.length, 1);
   assert.deepEqual(f.wakes, Array(3).fill(f.wakes[0]));
@@ -486,8 +504,9 @@ test("a failed minute refresh holds the drain lock until the active writer commi
   // Only the next snapshot fails. The in-flight writer can still persist
   // consumption, and a second process can read the same book after release.
   const read = t.mock.method(f.files, "get", error, { times: 1 });
+  f.now += 60_000;
   t.mock.timers.tick(60_000);
-  const next = f.restart().drain();
+  const next = f.restart().drainNow();
   try {
     // Flush all pending transaction continuations without advancing the
     // minute clock. A premature unlock would wake the same receipt twice.
@@ -571,15 +590,19 @@ for (const change of ["new session", "new release via resume", "new release via 
     const arrived = Promise.withResolvers(), release = Promise.withResolvers();
     f.next = async () => { arrived.resolve(); await release.promise; return page("late", ref(1)); };
     const draining = f.drain();
+    // The old reader claims its clock slot before polling. Rebinding keeps
+    // that claim but never accepts the delayed cursor, timestamp or match.
+    const claimed = { ...saved, lastAttemptAt: new Date(f.now).toISOString() };
     try {
       await arrived.promise;
+      assert.deepEqual(await f.rows(), [claimed]);
       if (change === "new release via start") await f.restart().start(fresh);
       else await f.restart().resume(fresh, id);
     } finally {
       release.resolve();
       await draining;
     }
-    assert.deepEqual(await f.rows(), [{ ...saved, ...fresh }]);
+    assert.deepEqual(await f.rows(), [{ ...claimed, ...fresh }]);
     assert.equal(f.baselines.length, 1);
     assert.equal(f.adds.length, 0);
   });
@@ -598,6 +621,9 @@ test("scheduler failures cannot create an unwatched row or undo a committed canc
   f.onRemove = undefined;
   await f.drain();
   assert.equal(f.remove, 2);
+  assert.deepEqual(f.admissions, []);
+  assert.deepEqual(f.polls, []);
+  assert.deepEqual(f.wakes, []);
 });
 
 // Exercise registration and the two real source adapters through the same
@@ -636,6 +662,7 @@ test("watch help and two once filters route a single batch to the original chat"
     },
   }]]);
   const service = () => subscriptionService({ storage: f.journal.connect(f.token), source: subscriptionSource,
+    now: () => f.now,
     authorize: async ({ owner }) => ({ run: read(owner.skillId), owner }), clients, scheduler: {
       ensure: async () => { f.ensure++; }, remove: async () => { f.remove++; },
     } });
@@ -647,7 +674,9 @@ test("watch help and two once filters route a single batch to the original chat"
   for (const [ctx, filter] of [[tg, { chatId: "77", text }], [email, { folder: letter.folder, subject: "ответ", text }]]) {
     const result = await service().command({ ...ctx, run: read(ctx.owner.skillId) }, ["start"], { mode: "once", filter });
     assert.equal(result.subscription.status, "watching");
+    assert.equal(result.subscription.intervalMinutes, 5);
   }
+  f.now += defaultIntervalMs;
   await service().drain();
   assert.deepEqual(await f.rows(), []);
   await service().drain();
@@ -655,4 +684,195 @@ test("watch help and two once filters route a single batch to the original chat"
   assert.equal(delivered.length, 1);
   assert.deepEqual(delivered[0].target, tg.target);
   assert.equal(delivered[0].events.length, 2);
+});
+
+const minute = 60_000;
+test("intervals are per watch, default to five minutes and survive restart, sleep and clock drift", async () => {
+  const f = fixture(), ctx = scope(), origin = f.now;
+  const help = await f.command(ctx, ["help"]);
+  assert.match(help.startOnly.skillInput.intervalMinutes, /5 by default/);
+  for (const invalid of [0, -1, 1.5, "5", null, true, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(f.start(ctx, "continuous", {}, invalid), { code: "SUBSCRIPTION_INPUT_INVALID" });
+  }
+  assert.equal(f.baselines.length, 0);
+  const intervals = [1, 5, 15, 60];
+  for (const value of intervals) {
+    const watch = await f.start(ctx, "continuous", { chatId: String(value) }, value === 5 ? undefined : value);
+    assert.equal(watch.intervalMinutes, value);
+  }
+  assert.deepEqual((await f.restart().list(ctx)).map(row => row.intervalMinutes), intervals);
+  f.next = () => page("quiet");
+  for (const [elapsed, expected] of [[0, []], [1, [1]], [4, [1]], [5, [1, 5]], [15, [1, 5, 15]],
+    [15, []], [14, []], [60, intervals], [24 * 60, intervals]]) {
+    f.now = origin + elapsed * minute + 13_000;
+    const before = f.polls.length;
+    await f.restart().drainNow();
+    assert.deepEqual(f.polls.slice(before).map(request => Number(request.filter.chatId)), expected);
+    assert.equal(f.admissions.length, f.polls.length);
+    assert.equal(f.adds.length, 0);
+  }
+});
+
+test("changing only cadence keeps one watch, original position and pending receipt", async () => {
+  const f = fixture(), ctx = scope(), filter = { chatId: "77" };
+  const first = await f.start(ctx, "continuous", filter, 15);
+  f.now += 5 * minute;
+  await f.drainNow();
+  assert.equal(f.admissions.length, 0);
+  const faster = await f.restart().start(ctx, "continuous", filter, 1);
+  assert.equal(faster.id, first.id);
+  f.wake = () => ({ consumed: [] });
+  await f.drainNow();
+  const [saved] = await f.rows();
+  assert.equal(saved.event.phase, "queued");
+  await f.restart().start(ctx, "continuous", filter, 60);
+  await f.restart().start(ctx, "continuous", filter);
+  await f.resume(ctx, first.id);
+  assert.deepEqual(await f.rows(), [{ ...saved, intervalMinutes: 60 }]);
+  assert.equal(f.baselines.length, 1);
+  assert.equal(f.adds.length, 1);
+});
+
+test("a denied or failed check waits for its next slot and keeps the last good cursor", async () => {
+  const f = fixture(), ctx = scope();
+  const first = await f.start(ctx);
+  f.revoked = true;
+  await f.drain();
+  f.now += minute;
+  await f.restart().drainNow();
+  assert.equal(f.admissions.length, 1);
+  f.revoked = false;
+  f.next = error;
+  f.now += 4 * minute;
+  await f.drainNow();
+  f.now += 4 * minute;
+  await f.restart().drainNow();
+  assert.equal(f.admissions.length, 2);
+  assert.equal(f.polls.length, 1);
+  const [watch] = await f.list(ctx);
+  assert.equal(watch.lastCheckedAt, first.lastCheckedAt);
+  assert.equal(watch.issue, "source");
+  f.next = () => page("recovered");
+  f.now += minute;
+  await f.drainNow();
+  assert.deepEqual(f.polls.map(p => p.cursor), ["private-baseline", "private-baseline"]);
+  assert.equal((await f.list(ctx))[0].issue, null);
+});
+
+// Count actual provider commands, not individual filter evaluations. Each
+// subscription has a separate session, binding, admission and target chat.
+for (const skill of [mail, telegram]) {
+  test(skill + " aligns staggered chats, shares exact reads and applies separate filters after live admission", async () => {
+    const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+    const commands = [], denied = scope(skill), tg = skill === telegram;
+    const run = async args => {
+      const base = { schemaVersion: 1, readState: { marksRead: false, readReceiptsSent: false } };
+      const reference = tg ? { ...ref(1), outgoing: false } : letter;
+      if (args[0] === "monitor") {
+        const baselineOnly = !args.includes("--cursor");
+        if (!baselineOnly) commands.push("monitor");
+        return { ...base, baselineOnly, events: baselineOnly ? [] : [{ ...reference, kind: "new" }],
+          stream: { kind: "account_cloud", chatId: null }, hasMore: false, nextCursor: baselineOnly ? "start" : "end" };
+      }
+      commands.push(args[0]);
+      return { ...base, protocol: tg ? "telegram-message-read/v1" : "email-message-read/v1",
+        reference, coverage: { textComplete: true }, message: tg ? { id: 1, outgoing: false, text: "invoice 35" }
+          : { uid: letter.uid, folder: letter.folder, body: "invoice 35" } };
+    };
+    const f = fixture({ source: subscriptionSource, authorize({ owner, runtimeSessionId }) {
+      if (runtimeSessionId === denied.runtimeSessionId) error();
+      return { owner, run };
+    } });
+    const start = async (ctx, text) => f.start({ ...ctx, run }, "continuous", tg
+      ? { chatId: "77", text } : { folder: letter.folder, text });
+    const a = scope(skill), b = scope(skill), c = scope(skill);
+    f.now += minute;
+    await start(a, "invoice");
+    f.now += 3 * minute;
+    await start(b, "35");
+    await start(c, "different");
+    await start(denied, "invoice");
+    await f.restart().drainNow();
+    assert.deepEqual(f.admissions, []);
+    f.now += minute;
+    await f.restart().drainNow();
+    assert.deepEqual(commands, ["monitor", "read-reference"]);
+    assert.equal(new Set(f.admissions).size, 4);
+    assert.deepEqual(new Set(f.wakes.map(w => w.target.threadId)), new Set([a.target.threadId, b.target.threadId]));
+    assert.equal((await f.list(denied))[0].issue, "admission");
+    const rows = await f.rows();
+    assert.deepEqual(rows.map(r => r.cursor), ["end", "end", "end", "start"]);
+    assert.ok(!JSON.stringify(rows).includes("invoice 35"));
+    await f.restart().drainNow();
+    assert.equal(f.admissions.length, 4);
+    await f.restart().drain();
+    assert.deepEqual(commands, ["monitor", "read-reference", "monitor", "read-reference"]);
+    assert.equal(f.adds.length, 2);
+  });
+}
+
+test("a shared read never crosses account, project, folder, cursor or release boundaries", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const calls = [];
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run: async args => {
+    calls.push([owner, args]);
+    return { schemaVersion: 1, readState: { readReceiptsSent: false }, baselineOnly: false,
+      events: [], hasMore: false, nextCursor: "next" };
+  } }) });
+  const ctx = scope(mail);
+  for (const [change, folder, nextCursor] of [
+    [{}, "INBOX", "a"], [{}, "INBOX", "a"], [{ accountId: "other" }, "INBOX", "a"],
+    [{ projectId: "other" }, "INBOX", "a"], [{ releaseId: "other" }, "INBOX", "a"],
+    [{}, "Archive", "a"], [{}, "INBOX", "b"],
+  ]) {
+    await f.start({ ...scope(mail), owner: { ...ctx.owner, ...change }, run: async () => ({
+      schemaVersion: 1, readState: { readReceiptsSent: false }, baselineOnly: true,
+      events: [], hasMore: false, nextCursor,
+    }) }, "continuous", { folder });
+  }
+  await f.drain();
+  assert.equal(f.admissions.length, 7);
+  assert.equal(calls.length, 6);
+  assert.ok((await f.rows()).every(row => row.cursor === "next"));
+});
+
+test("one failed provider call for several chats is retried once on the next shared boundary", async () => {
+  const { subscriptionSource } = await import("../host-runtime/scripts/trelio-subscription-sources.mjs");
+  const calls = [];
+  const page = { schemaVersion: 1, readState: { readReceiptsSent: false }, events: [], hasMore: false };
+  const f = fixture({ source: subscriptionSource, authorize: ({ owner }) => ({ owner, run: async args => {
+    calls.push(args);
+    if (calls.length === 1) error();
+    return { ...page, baselineOnly: false, nextCursor: "advanced" };
+  } }) });
+  for (const minutes of [1, 5, 15]) {
+    const ctx = { ...scope(mail), run: async () => ({ ...page, baselineOnly: true, nextCursor: "original" }) };
+    await f.start(ctx, "continuous", {}, minutes);
+  }
+  f.now += 15 * minute;
+  await f.drainNow();
+  assert.equal(calls.length, 1);
+  assert.ok((await f.rows()).every(row => row.issue === "source" && row.cursor === "original"));
+  await f.restart().drainNow();
+  assert.equal(calls.length, 1);
+  f.now += 15 * minute;
+  await f.restart().drainNow();
+  assert.equal(calls.length, 2);
+  assert.ok((await f.rows()).every(row => !row.issue && row.cursor === "advanced"));
+});
+
+test("cancelling or rescheduling a second filter while the first one runs prevents stale admission", async () => {
+  const f = fixture(), ctx = scope();
+  await f.start(ctx, "continuous", { chatId: "1" });
+  await f.start(ctx, "continuous", { chatId: "2" });
+  const third = await f.start(ctx, "continuous", { chatId: "3" });
+  f.next = async () => {
+    await f.restart().start(ctx, "continuous", { chatId: "2" }, 15);
+    await f.restart().cancel(ctx, third.id);
+    return page("next");
+  };
+  await f.drain();
+  assert.equal(f.admissions.length, 1);
+  assert.equal(f.polls.length, 1);
+  assert.deepEqual((await f.rows()).map(r => [r.intervalMinutes, r.cursor]), [[5, "next"], [15, "private-baseline"]]);
 });
