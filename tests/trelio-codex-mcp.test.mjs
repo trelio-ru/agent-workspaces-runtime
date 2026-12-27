@@ -77,13 +77,16 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
   // discovery must work without a local plugin checkout or signed-in actor.
   for (const [profile, create] of [["split", createCodexMcpHandler], ["unified", createCodexUnifiedMcpHandler],
     ["fippo", options => withFippoMcpNames(createCodexUnifiedMcpHandler(options))]]) {
-    let upstream = "";
+    let upstream = "Before final Fippo reply, including research without Run, follow trelio-workspace-worker/references/workspace-context-review.md under exact rules. One get_task_review_context with needed proposalKinds, reuse for cards. ";
     const ctx = { clientInfo, loadCatalogPermissions: async () => ({ companySkillManagement: false }) };
     const handler = create({ connect: () => ({ instructions: () => upstream, listTools: async () => [] }) });
     const { result } = await handler(frame("initialize"), ctx);
     // Check the whole entry point inside the actual client's preview budget.
     const hint = result.instructions.slice(0, 247);
     assert.match(hint, /resolve skills.*before web.*personal and work.*Find and save context.*get_fippo_guide\(\{\}\)/u);
+    assert.match(hint, /Offer task updates\./u);
+    assert.doesNotMatch(result.instructions, /references\/|external-services\.md|with needed proposalKinds/u);
+    assert.match(result.instructions, /compare new facts.*accepted context/iu);
     const guide = (await handler(frame("tools/list"), ctx)).result.tools.find(tool => tool.name === "get_fippo_guide");
     assert.deepEqual(guide.inputSchema, { type: "object", properties: {}, additionalProperties: false });
     assert.deepEqual(guide.annotations, { readOnlyHint: true, destructiveHint: false, openWorldHint: false });
@@ -94,13 +97,15 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
       // sign-in. Old hook guidance would send current Codex to a dead route.
       upstream = `Codex: direct ${brand} outside functions.exec: legacy before reporting a blocker. `
         + `${brand} runtime policy is enforced by the approved Agent Workspaces client hook, legacy shell scripts. `
-        + SKILL_FIRST_ROUTING + `Wire rules ${brand}. Unknown tool: search_trelio_tools.`;
+        + SKILL_FIRST_ROUTING + "One get_task_review_context with needed proposalKinds, reuse for cards. "
+        + `Wire rules ${brand}. Unknown tool: search_trelio_tools.`;
       const { result: { content } } = await load({});
       assert.equal(content.length, 1);
       const text = content[0].text;
       assert.ok(text.startsWith(hint));
       assert.ok(text.includes("Wire rules " + (profile === "fippo" ? "Fippo" : brand)));
       assert.doesNotMatch(text, /legacy shell scripts|direct (?:Fippo|Trelio) outside|workspace-context-review\.md/u);
+      assert.doesNotMatch(text, /with needed proposalKinds/u);
       assert.equal(text.split(SKILL_FIRST_ROUTING.trimEnd()).length, 2);
       assert.match(text, /personal material private.*get_agent_instructions.*companySlugs.*private task.*create_private_task.*unfiled=true.*30 days/u);
       assert.match(text, /Code Mode.*ALL_TOOLS.*fetch\(\{id\}\) for supported results.*opaque.*get_task only with companySlug, projectSlug and taskNumber/u);
@@ -111,6 +116,10 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
       assert.match(text, /Named services: skillQueries before external calls/u);
       assert.match(text, /Never supply runtimeSessionProof/u);
       assert.equal(text.match(/Approved CAPTCHA:/gu)?.length, 1);
+      assert.match(text, /Reassess each follow-up.*providerSelection and nextCall/u);
+      assert.match(text, /create_meeting.*record_meeting_result.*Separate access/u);
+      assert.match(text, /plan_my_agent_profile_update.*plan_agent_instructions_update.*list_agent_secrets/u);
+      assert.match(text, /comment, status, checklist, deadlines and controls independently.*completionPlan=true and no proposalKinds when supported/u);
       if (profile === "fippo") {
         assert.match(text, /mcp__fippo_runtime.*search_fippo_tools/su);
         assert.doesNotMatch(text, /mcp__trelio|trelio_read/u);
@@ -119,9 +128,19 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
         if (profile === "split") assert.match(text, /trelio-remote-skills means mcp__trelio_runtime_local/u);
       }
     }
+    // A live server can already supply the outcome route after login.
+    // Its instructions win without a second copy from the legacy fallback.
+    upstream = "After task work use get_task_review_context(completionPlan=true) once.";
+    const current = (await load({})).result.content[0].text;
+    assert.ok(current.includes(upstream));
+    assert.equal(current.match(/get_task_review_context/gu)?.length, 1);
+    assert.doesNotMatch(current, /no proposalKinds when supported/u);
+    assert.match(current, /comment, status, checklist, deadlines and controls independently/u);
+    assert.match(current, /nativeArgumentsTarget.*copyFromSelectedResult/u);
   }
   const local = await handleLocalMcpMessage(frame("initialize"), { clientInfo, codexMcpRuntime: true });
   assert.match(local.result.instructions.slice(0, 247), /get_fippo_guide on mcp__trelio_runtime.*personal data/u);
+  assert.doesNotMatch(local.result.instructions, /references\/|external-services\.md/u);
 });
 
 const retryFixtureTask = {
@@ -2721,7 +2740,7 @@ test("Fippo App links open through the original handler and saved URIs remain us
 test("Fippo native chat carries the authenticated company to one local setup without an App token", async () => {
   const args = { companySlug: "acme", memberId: "11111111-1111-4111-8111-111111111111" };
   const action = { schemaVersion: 1, server: "trelio-remote-skills", tool: "open_codex_connection_wizard", arguments: args };
-  let local, remoteCalls = 0;
+  let local, remoteCalls = 0, registered = false;
   const handler = withFippoMcpNames(createCodexUnifiedMcpHandler({
     prepare: async ({ input }) => input,
     connect: () => ({
@@ -2741,6 +2760,7 @@ test("Fippo native chat carries the authenticated company to one local setup wit
     callTool: (origin, name, input, options) => handleToolCall(origin, name, input, { ...options,
       setupProject: async (_origin, parameters, { codexThreadId }) => {
         local = { parameters, codexThreadId };
+        if (registered) return { stage: "ready", folderRegistered: true, browserConfirmed: true };
         return { stage: "cancelled", folderRegistered: false, browserConfirmed: false };
       },
     }) };
@@ -2759,6 +2779,10 @@ test("Fippo native chat carries the authenticated company to one local setup wit
   const parameters = { ...prepared.arguments, folder: "pick", chrome: true };
   const done = await call(prepared.tool, parameters);
   assert.equal(readResult(done).stage, "cancelled");
+  assert.equal(readResult(done).skillReview, undefined);
+  registered = true;
+  const ready = await call(prepared.tool, parameters);
+  assert.match(readResult(ready).skillReview, /plain scope.*list_agent_skills.*get_agent_skill.*safe doctor.*without work data/u);
   assert.equal(done.result._meta, undefined);
   assert.deepEqual(local, { parameters, codexThreadId: threadId });
   assert.equal(remoteCalls, 1);

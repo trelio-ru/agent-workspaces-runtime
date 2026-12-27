@@ -2949,7 +2949,7 @@ const verifyOpenWithLazyParentContext = async ({ codexGit = false } = {}) => {
     );
     assert.match(
       AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN,
-      /загружай только соответствующий reference.*не читай все references заранее/u,
+      /точный контракт MCP.*выбранного действия/u,
     );
     assert.equal(
       await readFile(path.join(rootDirectory, "workspace", "CLAUDE.md"), "utf8"),
@@ -5652,6 +5652,15 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
       "- Сначала сообщай человеку итог и требуемое решение, не SHA/UUID/Run status. Candidate отправляй только через bridge. Если Fippo отклонил устаревший base head, начни новый Run и перенеси изменения осознанно; не переписывай protected refs и не обходи conflict guard.",
       "",
     ].join("\n");
+    // В поставке 3.50.0 четыре фрагмента отличались от 3.40.57.
+    // Фиксируем их независимо от нового генератора. Только точный файл
+    // можно признать служебным при удалении завершённой рабочей копии.
+    const pluginTemplate = publishedTemplate
+      .replace("trelio-diagnostics", "диагностику Fippo")
+      .replaceAll("навыка trelio-workspace-worker", "рабочего навыка Fippo")
+      .replace("`continue_trelio_workspace_action`", "указанные в ответе `action.server` и `action.tool`");
+    assert.equal(createHash("sha256").update(pluginTemplate).digest("hex"),
+      "63c00a99400633077c9e430e949bd2630ac5510fe361d63a47be0b1951344116");
     const preFippo = publishedTemplate
       .replace("одну папку в Fippo:", "одну папку в Трелио:").replaceAll("Fippo", "Trelio");
     const preDeferredTemplate = preFippo.replace(
@@ -5754,10 +5763,11 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     await writeIgnoredTemplate(recoveryRoots[0], AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN);
     await writeIgnoredTemplate(recoveryRoots[1], preDeferredTemplate);
     await writeIgnoredTemplate(recoveryRoots[2], preFippo);
+    await writeIgnoredTemplate(recoveryRoots[3], pluginTemplate);
     const ignoredRecoveryRoot = await createLocalRunRoot(origin, "ignored-recovery", busyTerminalRunId, {
       recovery: "legacy",
     });
-    await writeIgnoredTemplate(ignoredRecoveryRoot, previousTemplate + "!");
+    await writeIgnoredTemplate(ignoredRecoveryRoot, pluginTemplate + "!");
     const unmanagedRecoveryRoot = await createLocalRunRoot(origin, "unmanaged-recovery", busyTerminalRunId, {
       recovery: "historic", unmanaged: true,
     });
@@ -5888,7 +5898,7 @@ test("clean lists exact reclaimable roots and never removes active, unknown or d
     assert.equal(await pathExists(unmanagedRoot), true, "unknown root data is never deleted");
     assert.equal(await pathExists(committedRoot), true, "unpublished clean commits are never deleted");
     assert.equal(await pathExists(ignoredRoot), true, "ignored user files are never deleted");
-    assert.equal(await readFile(path.join(ignoredRecoveryRoot, "workspace", "AGENTS.md"), "utf8"), previousTemplate + "!");
+    assert.equal(await readFile(path.join(ignoredRecoveryRoot, "workspace", "AGENTS.md"), "utf8"), pluginTemplate + "!");
     assert.equal(await pathExists(busyRoot), true, "any open Run keeps the Workspace root active");
     assert.equal(await pathExists(expiredLocalRoot), false, "an old empty expired Run is reclaimed");
     assert.equal(await pathExists(expiredCheckpointRoot), true, "a checkpoint keeps an expired Run resumable");
@@ -6352,7 +6362,8 @@ test("POSIX Node launcher uses the bundled Codex runtime without a PATH alias", 
 test("compact protected runtime keeps the immutable Run safety kernel", () => {
   assert.doesNotMatch(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, /continue_(?:trelio|fippo)_workspace_action/u);
   // Runtime AGENTS.md is always loaded. Pin only immutable safety and lifecycle
-  // boundaries here; scenario procedures are validated in their references.
+  // boundaries here. Workspace control files must work without a plugin.
+  assert.doesNotMatch(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, /references\/|trelio-workspace-worker|agent-secrets reference|exact reference|рабочего навыка/u);
   for (const identifier of [
     "plan_my_agent_profile_update",
     "plan_agent_instructions_update",
@@ -6375,7 +6386,7 @@ test("compact protected runtime keeps the immutable Run safety kernel", () => {
     /Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code/u,
     /Не обходи gate другим MCP, HTTP, browser или shell/iu,
     /Native Fippo MCP и bundled bridge – единственный control\/data plane/u,
-    /загружай только соответствующий reference.*не читай все references заранее/u,
+    /точный контракт MCP.*выбранного действия/u,
     /`\.\.\/context\/agent-instructions\.md`.*`\.\.\/context\/user-profile\.md`.*`\.\.\/context\/run-checkpoint\.json`.*`WORKSPACE_CONTEXT\.md`/u,
     /pinned authority snapshot.*не заменяй его более новой live revision/u,
     /До работы и после compaction полностью прочитай по порядку/u,
@@ -6389,10 +6400,14 @@ test("compact protected runtime keeps the immutable Run safety kernel", () => {
     /`sources\/`.*`work\/`.*`artifacts\/`/u,
     /action `checkpoint`.*границы реплики\/сессии, compaction или передачи/u,
     /Перед блокирующим вопросом.*action `pause`/u,
+    /context\/index\.json.*context_fetch.*read-only/u,
+    /extraction-manifest\.json.*sha256:.*machine_extracted.*agent_visually_checked/u,
+    /после каждого дополнения.*принят/u,
+    /get_task_review_context.*completionPlan=true.*proposalKinds.*срок.*контрол/u,
     /отдельными user-decision flows.*без действия пользователя/u,
     /Accepted Run, вывод агента и inferred progress сами не разрешают immediate mutation/u,
     /Заверши Run action `finish`/u,
-    /`taskOutcome`.*только рекомендует status proposal/u,
+    /`taskOutcome`.*только рекомендует status proposal.*`questions`.*блокирующие/u,
     /устаревший base head.*начни новый Run/u,
   ]) {
     assert.match(AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN, invariant);

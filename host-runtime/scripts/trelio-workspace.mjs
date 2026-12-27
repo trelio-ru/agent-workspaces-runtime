@@ -220,8 +220,8 @@ const WORKSPACE_CONTEXT_MAX_BYTES = 128 * 1024;
 export const AGENT_REPLY_LANGUAGE_RULE =
   "Language follows user choice > human chat > account (exact/pinned rules).";
 // Keep the generated workspace contract deliberately small. Scenario-specific
-// procedures belong to the worker skill references and are loaded only when
-// their route is actually needed; this file carries only immutable Run safety.
+// procedures belong to the selected MCP contract. The protected file must
+// remain usable when the client has no Marketplace plugin directory.
 // The same materialized folder can be resumed from an older registration or
 // a new client with different names. The returned action owns the exact route.
 export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
@@ -229,7 +229,7 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
 ) => { const lines = [
   "# Инструкции папки",
   "",
-  "Этот защищённый файл создан bridge для текущего Run и не входит в принятую Git-историю папки.",
+  "Этот файл bridge защищён и не входит в Git-историю папки.",
   "",
   "## Границы",
   "",
@@ -238,9 +238,12 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "- Не изменяй `AGENTS.md`, `CLAUDE.md`, `.trelio/**` и read-only `../context/**`.",
   "- Новый Run записывает ровно в одну папку в Fippo: папку задачи либо выбранную именованную папку. Company/project задают ACL и immutable правила, а дополнительный контекст приходит только через явно закреплённые related task/workspace heads.",
   `- Для изменения личного профиля или company/project правил оцени область \`current_request\` / \`task\` / \`personal\` / \`project\` / \`company\`, подготовь exact diff через \`plan_my_agent_profile_update\` или \`plan_agent_instructions_update\` и публикуй только после явного подтверждения. Не прячь инструкции в \`${workspaceContextFileName}\`; новая revision действует только на будущие Runs.`,
-  "- Доказательство допуска добавляет клиент. Не создавай, не копируй и не передавай runtimeSessionProof либо model attestation вручную. При отказе останови защищённую работу, сохрани код и reason, используй диагностику Fippo для фактического маршрута. Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code. Не обходи gate другим MCP, HTTP, browser или shell.",
-  "- Native Fippo MCP и bundled bridge – единственный control/data plane папки. Для внешних сервисов, Agent Secrets, поиска контекста и task proposals загружай только соответствующий reference рабочего навыка Fippo; не читай все references заранее и не заменяй защищённый маршрут альтернативным инструментом.",
+  "- Доказательство допуска добавляет клиент. Не создавай, не копируй и не передавай runtimeSessionProof либо model attestation вручную. При отказе останови защищённую работу, сохрани код и reason, запусти диагностику Fippo. Проверяй Hooks только у подтверждённого прежнего маршрута Codex или Claude Code. Не обходи gate другим MCP, HTTP, browser или shell.",
+  // Прямое подключение не устанавливает каталог навыков плагина. В папке
+  // доступны закреплённые правила и выбранный клиентом маршрут MCP.
+  "- Native Fippo MCP и bundled bridge – единственный control/data plane папки. При каждом запросе и дополнении используй точный контракт MCP выбранного действия, его маршрут и nextCall.",
   "- При наличии `../context/workspace-files.json` используй `workspace_fetch` перед чтением или правкой указателя, `workspace_fetch_all` для всей основной папки.",
+  "- Для связанных папок смотри `../context/index.json`. Загружай нужные указатели через `context_fetch` по точному пути. Снимки read-only.",
   "",
   "## Начало Run",
   "",
@@ -250,20 +253,21 @@ export const buildAgentWorkspaceRuntimeAgentsMarkdown = (
   "",
   "## Маршрутизация",
   "",
-  "- Выполняй returned `action.arguments` без изменений через указанные в ответе `action.server` и `action.tool` из exact папки, без shell. Имя поля не operation. Неизменный reference используй повторно, пока полный текст в контексте.",
+  "- Выполняй returned `action.arguments` без изменений через указанные в ответе `action.server` и `action.tool` из exact папки, без shell. Повторно используй полные актуальные инструкции.",
   "- За пределами Run соблюдай exact instruction scope ответа Fippo; не переноси company/project/personal layer на непривязанную задачу.",
-  "- Секретные значения никогда не передавай модели, MCP, prompt, env, argv, literal Browser/Chrome tool, логам или Git. Допустим только защищённый bridge flow из agent-secrets reference; в папке сохраняется лишь safe ссылка по secretId без value, grant, setup URL или runtime arguments.",
+  "- Секретные значения никогда не передавай модели, MCP, prompt, env, argv, literal Browser/Chrome tool, логам или Git. Только защищённый bridge и safe ссылка по secretId.",
   "",
   "## Работа и результат",
   "",
-  "- До финального ответа выполни references/workspace-context-review.md рабочего навыка Fippo: проверь фиксацию результата по pinned rules, затем независимые task decisions.",
-  "- Реальные источники храни в `sources/`, промежуточные материалы в `work/`, результаты в `artifacts/`. Для короткого уточнения обнови канонический материал; bridge перенесёт краткий итог handoff в worklog. Не создавай отдельные файлы с повтором тех же фактов.",
-  "- После coherent file change сохрани action `checkpoint` с `type=draft`, opened directory и `summary` до дальнейшей работы, ожидания, границы реплики/сессии, compaction или передачи. При немедленном завершении вместо draft вызывай `finish`: он сам делает handoff checkpoint и submit. Не сохраняй незавершённый или пустой checkpoint.",
+  "- До ответа и после каждого дополнения сверь результат с принятыми файлами по закреплённым правилам. Убедись, что нужные изменения приняты. При сбое укажи причину и следующий шаг.",
+  "- Реальные источники храни в `sources/`, промежуточные материалы в `work/`, результаты в `artifacts/`. Уточняй канонический материал без дубликатов.",
+  "- При сохранении OCR/vision рядом с результатом в `derived/` нужен `extraction-manifest.json` с schemaVersion=1, source {path,digest:sha256:<64 lowercase hex>}, artifact {path,type}, extraction {method,verificationStatus:machine_extracted|agent_visually_checked}. Например, ocr_text и agent-vision. Для важных данных укажи страницу оригинала. Покажи источник → результат. Только человек подтверждает проверку.",
+  "- После coherent file change сохрани action `checkpoint` с `type=draft`, opened directory и `summary` до дальнейшей работы, ожидания, границы реплики/сессии, compaction или передачи. При немедленном завершении `finish` заменяет draft. Не сохраняй пустой или незаконченный checkpoint.",
   "- Перед финалом выполни `bridge.actions.turnCheck.arguments` без изменений; dirty требует `checkpoint`/`pause`/`finish`. Это не filesystem autosave.",
   "- Перед блокирующим вопросом с полезными изменениями выполни action `pause` с exact папкой, `summary`, `questions` и `nextAction`; подготовительный вопрос не требует draft.",
-  "- Комментарий, статус, checklist и control задачи являются отдельными user-decision flows. Примени exact reference и свежий proposal context (можно из `get_task_review_context`) и не публикуй, не применяй и не отклоняй proposal без действия пользователя в MCP App либо его явной команды. Accepted Run, вывод агента и inferred progress сами не разрешают immediate mutation.",
-  "- Заверши Run action `finish` из exact папки с результатом, evidence, файлами, вопросами и `nextAction`. Для task scope оцени всю задачу и передай returned `taskOutcome`; он только рекомендует status proposal.",
-  "- Сначала сообщай человеку итог и требуемое решение, не SHA/UUID/Run status. Candidate отправляй только через bridge. Если Fippo отклонил устаревший base head, начни новый Run и перенеси изменения осознанно; не переписывай protected refs и не обходи conflict guard.",
+  "- Для доступной задачи после принятия используй свежий `get_task_review_context` с `completionPlan=true` без `proposalKinds`, если поддерживается. Проверь сроки и контроли. Комментарий, статус, checklist и control задачи являются отдельными user-decision flows. Не публикуй, не применяй и не отклоняй их без действия пользователя в MCP App либо его явной команды. Accepted Run, вывод агента и inferred progress сами не разрешают immediate mutation.",
+  "- Заверши Run action `finish` из exact папки с результатом, evidence, файлами, вопросами и `nextAction`. Для задачи передай `taskOutcome` по всей цели. Он только рекомендует status proposal. В `questions` включай лишь блокирующие вопросы.",
+  "- Сначала сообщай человеку итог и требуемое решение, не SHA/UUID/Run status. Отправляй через bridge. При отказе за устаревший base head начни новый Run, перенеси изменения без обхода CAS и правок protected refs.",
   "",
 ];
   return lines.join("\n");
@@ -273,6 +277,7 @@ export const AGENT_WORKSPACE_RUNTIME_AGENTS_MARKDOWN =
 // Retention recognizes previously generated human templates by exact bytes.
 // A prefix, translated line or other user edit must still block cleanup.
 const LEGACY_RUNTIME_AGENTS_SHA256 = new Set([
+  "63c00a99400633077c9e430e949bd2630ac5510fe361d63a47be0b1951344116", // Published 3.50.0, before standalone Run guidance.
   "9df323bc22d94b73cb4fbbf8b807cca2144fc5c74146dec2273f5139adcfe42c", // Published 3.40.57, before catalog-specific action names.
   "56d655cbd30919f9df727c06cc10d3436ca21cb84bcb352dc1e45f82b6698417", // Last pre-Fippo template, including deferred files.
   "e00f09b4039dc1dfebdfcb6cc3a95d7347e4fe171f23465d5afe8886ababd76e", // Before the account language rule.

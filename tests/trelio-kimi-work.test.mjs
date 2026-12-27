@@ -1332,7 +1332,8 @@ test("desktop bootstrap keeps personal and work intent before login and loads th
     upstream = "Current server policy";
     const text = await read();
     assert.match(text, /Current server policy/u);
-    assert.doesNotMatch(text, /Before login|ALL_TOOLS/u);
+    assert.doesNotMatch(text, /Before login|ALL_TOOLS|external-services\.md|trelio-workspace-worker\/references/u);
+    assert.match(text, /providerSelection and nextCall.*create_meeting.*record_meeting_result.*list_agent_secrets/u, client);
     // In a deferred chat the model may see only the method name. Exercise
     // the argument examples independently of any provider's schema display.
     assert.ok(text.includes("search({companySlugs, queries})"), client);

@@ -5488,6 +5488,8 @@ test("a folder I/O blocker keeps the remaining diagnostic plan and hides private
   const payload = JSON.parse(result.content[0].text);
   assert.equal(payload.status, "action_required");
   assert.deepEqual(payload.workingFolder, { status: "blocked", reasonCode: "EACCES" });
+  assert.equal(payload.skillReview, undefined);
+  assert.match(payload.bugReportGuidance, /verified Fippo defect.*explicit consent.*search_public_product_feedback.*render_public_product_feedback_proposal.*Only the user publishes/u);
   assert.equal(payload.liveVerification.oauth.nextTool, "list_companies");
   assert.equal(payload.liveVerification.workspace.nextTool, "prepare_agent_workspace_read");
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE-FILE-CANARY/u);
@@ -5559,6 +5561,8 @@ test("installation diagnostic centralizes local and Codex routing decisions with
   const payload = JSON.parse(result.content[0].text);
 
   assert.equal(payload.status, "action_required");
+  assert.equal(payload.bugReportGuidance, undefined);
+  assert.match(payload.skillReview, /list_agent_skills.*admin setup.*without work data.*No setup.*user selection/u);
   assert.deepEqual(payload.requiredActions.map(({ code }) => code), [
     "REVIEW_CODEX_DIRECT_ROUTING",
     "START_BRIDGE_PAIRING",
