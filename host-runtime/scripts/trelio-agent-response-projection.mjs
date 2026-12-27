@@ -24,7 +24,7 @@ export const MCP_RESULT_PAGE_TOOLS = new Set([
     "get_project_meta", "get_task_create_meta", "get_agent_instructions",
     "list_recent_activity", "list_company_activity", "list_project_objects",
     "list_projects", "list_project_tasks", "list_my_tasks", "list_notifications",
-    "list_contacts", "list_regular_work", "list_agent_workspace_revisions", "list_registries",
+    "read_messenger", "list_contacts", "list_regular_work", "list_agent_workspace_revisions", "list_registries",
     "list_workspaces", "get_agent_workspace_file", "read_workspace_revision_file", "download_attachment",
 ]);
 const serializedBytes = (json) => Buffer.byteLength(json, "utf8");
@@ -752,7 +752,10 @@ const taskSectionItemCount = (currentTask, section) => {
             ? currentTask.customFields.length : nestedArrayLength(currentTask.customFields, "fields");
     }
 };
-const projectTaskMutationCore = (currentTask, locator) => {
+// Plain field plans and receipts can supply the visible count directly.
+// Apply the same section list and summary before serializing a large card.
+// The regular projection remains idempotent for an already compact core.
+export const projectTaskMutationCore = (currentTask, locator, visibleCommentCount, attachmentCount) => {
     if (own(currentTask, "deferredSections"))
         return currentTask;
     const core = Object.fromEntries(Object.entries(currentTask).filter(([field]) => !TASK_DEFERRED_FIELDS.has(field)));
@@ -768,7 +771,14 @@ const projectTaskMutationCore = (currentTask, locator) => {
         deferredSections: {
             tool: "get_task_sections",
             arguments: { ...locator, sections: TASK_SECTION_NAMES },
-            available: TASK_SECTION_NAMES.map((name) => ({ name, itemCount: taskSectionItemCount(currentTask, name) })),
+            available: TASK_SECTION_NAMES.map((name) => ({
+                name,
+                // План передаёт оба счётчика из SQL, квитанция только число реплик.
+                // Ноль — известное значение. Для полной карточки остаются её массивы.
+                itemCount: name === "comments" && visibleCommentCount !== undefined ? visibleCommentCount
+                    : name === "attachments" && attachmentCount !== undefined ? attachmentCount
+                        : taskSectionItemCount(currentTask, name),
+            })),
             instruction: "После этого ответа загружайте одним get_task_sections только нужные sections; повторять plan/mutation или полное чтение задачи для этого запрещено.",
         },
     };
@@ -960,6 +970,11 @@ const deferRegularWorkDetail = (value, args) => {
     // Exact check reads are already bounded to one occurrence and its own
     // discussion; set-only heavy sections do not exist on this projection.
     if (record(payload.occurrence))
+        return payload;
+    // Продолжение календаря уже содержит ровно одну запрошенную страницу.
+    // Повторное откладывание history оставило бы только ссылку на первую
+    // страницу набора и потеряло бы текущие даты вместе со следующим курсором.
+    if (typeof args.historyCursor === "string" && record(payload.history))
         return payload;
     const company = record(payload.company);
     const project = record(payload.project);

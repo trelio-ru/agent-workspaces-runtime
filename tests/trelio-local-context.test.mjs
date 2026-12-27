@@ -192,6 +192,7 @@ import {
 import {
   TrelioApiError,
   BridgeTransportError,
+  hydrateAgentCompanyEncryptedJson,
   resolveCompanyContextMutationMarkerPath,
 } from "../host-runtime/scripts/trelio-workspace.mjs";
 
@@ -1672,6 +1673,7 @@ test("local regular-work search groups manual discussion evidence by set and kee
         revision: 4,
         publicPath: setPath,
       },
+      current: [{ id: occurrenceId, note: "completionuniquenoise" }],
       comments: [{
         id: "77777777-7777-4777-8777-777777777778",
         type: "system",
@@ -1714,7 +1716,7 @@ test("local regular-work search groups manual discussion evidence by set and kee
     true,
   );
   assert.equal(
-    searchCompanyContextMirror(regularWorkMirror, ["systemuniquenoise"], 10)
+    searchCompanyContextMirror(regularWorkMirror, ["systemuniquenoise", "completionuniquenoise"], 10)
       .results.some((result) => result.type === "regular-work"),
     false,
   );
@@ -3363,6 +3365,7 @@ test("encrypted regular-work actions protect new content but preserve structural
       title: "Новое название",
       description: "Новое описание",
       state: "active",
+      latePolicy: "missed",
       schedule: { scheduleKind: "monthly", interval: 1, monthRule: "last_day" },
       expectedRevision: 4,
       clientRequestId: "regular-work-update-set",
@@ -3371,6 +3374,7 @@ test("encrypted regular-work actions protect new content but preserve structural
     mirror,
   });
   assert.equal(update.value.setId, existingSetId);
+  assert.equal(update.value.latePolicy, "missed");
   assert.match(update.value.title, /^~e1:/u);
 
   const check = await protectLocalActionArguments({
@@ -3383,6 +3387,9 @@ test("encrypted regular-work actions protect new content but preserve structural
       item: {
         mode: "check",
         title: "Проверить остатки",
+        requireNote: true,
+        latePolicy: "overdue",
+        checkDeadline: { dayOfMonth: 20, time: "09:30" },
         descriptionMarkdown: "Сверить **фактический** остаток",
       },
       clientRequestId: "regular-work-create-check",
@@ -3391,6 +3398,9 @@ test("encrypted regular-work actions protect new content but preserve structural
     mirror,
   });
   assert.equal(check.value.item.mode, "check");
+  assert.equal(check.value.item.requireNote, true);
+  assert.equal(check.value.item.latePolicy, "overdue");
+  assert.deepEqual(check.value.item.checkDeadline, { dayOfMonth: 20, time: "09:30" });
   assert.equal(Object.hasOwn(check.value.item, "descriptionMarkdown"), false);
   assert.equal(check.value.item.descriptionJson.$trelioE2ee.v, 1);
   assert.doesNotMatch(JSON.stringify(check.value), /Сверить|фактический/u);
@@ -3425,6 +3435,39 @@ test("encrypted regular-work actions protect new content but preserve structural
   assert.doesNotMatch(JSON.stringify(item.value), /закрытый отчёт|Проверить суммы|Сверить остатки/u);
 
   const occurrenceId = "88888888-8888-4888-8888-888888888888";
+  const complete = args => protectLocalActionArguments({
+    nativeTool: "complete_regular_check",
+    arguments: { companySlug: "acme", projectSlug: "mobile", setId: existingSetId, occurrenceId, ...args },
+    companyEncryption,
+    mirror,
+  });
+  // Примечание — одно текстовое поле. Его сохранение после выполнения
+  // передаёт версию проверки без смены состояния и без публикации сообщения.
+  const edit = { expectedUpdatedAt: "2026-09-18T08:10:12.123Z" };
+  for (const [clientRequestId, selection] of [
+    ["regular-complete", { isCompleted: true, userExplicitlyReportedCheckState: true }],
+    ["regular-note", edit],
+  ]) {
+    const protectedNote = await complete({ clientRequestId, ...selection, note: "  Термометр\r\n+4 °C  " });
+    const { note, ...coordinates } = protectedNote.value;
+    assert.deepEqual(coordinates, {
+      companySlug: "acme", projectSlug: "mobile", setId: existingSetId, occurrenceId, clientRequestId, ...selection,
+    });
+    assert.match(note, /^~e1:[\da-f-]{36}:note~$/u);
+    assert.equal(protectedNote.payloads.length, 1);
+    const payload = await decryptCompanyPayload({
+      encryptedPayload: protectedNote.payloads[0],
+      scopePrivateKey: device.privateKeys.encryptionPrivateKey,
+      scopePrivateJwk: device.privateBundle.encryptionPrivateJwk,
+    });
+    assert.deepEqual(payload.values, { note: "Термометр\n+4 °C" });
+  }
+  const cleared = await complete({ ...edit, note: " \r\n\t", clientRequestId: "regular-clear" });
+  assert.equal(cleared.value.note, "");
+  assert.deepEqual(cleared.payloads, []);
+  const reopened = await complete({ isCompleted: false, userExplicitlyReportedCheckState: true, clientRequestId: "regular-reopen" });
+  assert.equal(Object.hasOwn(reopened.value, "note"), false);
+
   const comment = await protectLocalActionArguments({
     nativeTool: "create_regular_check_comment",
     arguments: {
@@ -4957,8 +5000,10 @@ test("all domain detail selectors recover once from a native revision refusal", 
     cases.push({ type, nativeTool: get, input });
     if (list) cases.push({ type, nativeTool: list, input: {} });
     cases.push({ type, nativeTool: "fetch", input: { id: `context:${type}:${id}` } });
-    if (type === "regular_work") cases.push({ type, nativeTool: get,
-      input: { ...input, occurrenceId: actionRunId } });
+    if (type === "regular_work") cases.push(
+      { type, nativeTool: get, input: { ...input, occurrenceId: actionRunId } },
+      { type, nativeTool: get, input: { ...input, historyCursor: "cGFnZQ" } },
+    );
     if (type === "registry") for (const nativeTool of ["upsert_registry_rows", "archive_registry_rows"])
       cases.push({ type, nativeTool, action: true, input: { registrySlug: "vendors", clientRequestId: "registry-cas",
         rows: [{ rowKey: "existing", expectedRevision: 6 }] } });
@@ -4979,6 +5024,7 @@ test("all domain detail selectors recover once from a native revision refusal", 
       const selected = new URL(url);
       assert.equal(selected.pathname, `/api/agent-workspaces/company-context/acme/documents/${type}/${id}`);
       if (input.occurrenceId) assert.equal(selected.searchParams.get("occurrenceId"), input.occurrenceId);
+      if (input.historyCursor) assert.equal(selected.searchParams.get("historyCursor"), input.historyCursor);
       const revision = selected.searchParams.get("expectedRevision"); revisions.push(revision);
       return revision === document.revisionToken
         ? new Response(JSON.stringify({ document }), { status: 200 })
@@ -6647,6 +6693,61 @@ test("every exact domain read uses one selected object and a final authority rev
   }
   assert.equal(exactContextDocumentReadLocator("get_registry", { registrySlug: "old-name" }), null);
   assert.equal(exactContextDocumentReadLocator("get_registry", { registrySlug: `e-${id}`, projectSlug: "old-project" }), null);
+});
+
+test("exact encrypted regular-work history selects and fences the same page, never the parent set", async () => {
+  const nativeTool = "get_regular_work", companySlug = "acme", setId = crypto.randomUUID();
+  const projectId = mirror.projects[0].id, projectSlug = `e-${projectId}`, occurrenceId = crypto.randomUUID();
+  const device = await createAgentEncryptionDevice();
+  const companyEncryption = { runtime: { company: mirror.company,
+    scope: { id: actionRunId, epoch: 1, publicEncryptionJwk: device.publicEncryptionJwk },
+    device: { id: actionSecretId } }, device,
+    scopePrivateEncryptionKey: { privateKey: device.privateKeys.encryptionPrivateKey,
+      privateJwk: device.privateBundle.encryptionPrivateJwk } };
+  const sealed = await protectLocalActionArguments({
+    nativeTool: "complete_regular_check", companyEncryption,
+    arguments: { companySlug, projectSlug, setId, occurrenceId, note: "Сверка завершена",
+      isCompleted: true, userExplicitlyReportedCheckState: true, clientRequestId: "history-check" },
+  });
+  const historyCursor = Buffer.from("2026-09-18T00:00:00.000000Z|2026-09-18").toString("base64url");
+  const history = {
+    periodKeys: ["2026-09-11"], nextCursor: null,
+    occurrences: [{
+      id: occurrenceId, dateKey: "2026-09-11", dueDateKey: "2026-09-10", dueTime: "11:00",
+      isDone: true, lateStatus: null, note: sealed.value.note, hasComments: false, hasUnreadComments: false,
+    }],
+  };
+  const calls = [];
+  const read = (payload, extra = {}) => {
+    const input = { companySlug, projectSlug, setId, historyCursor, ...extra };
+    return readFreshExactContextDocument({ companySlug, nativeTool, provider: { companyEncryption }, input,
+      selection: exactContextDocumentReadLocator(nativeTool, input),
+      hydrate: value => hydrateAgentCompanyEncryptedJson({ value, companyEncryption,
+        resolvePayloads: async ids => {
+          assert.deepEqual(ids, [sealed.payloads[0].entityId]);
+          return { payloads: sealed.payloads };
+        },
+      }),
+      requestJson: async pathname => {
+        const url = new URL(pathname, "https://synthetic.invalid");
+        assert.equal(url.pathname, `/api/agent-workspaces/company-context/acme/documents/regular_work/${setId}`);
+        assert.equal(url.searchParams.get("context"), "exact-v1");
+        assert.equal(url.searchParams.get("historyCursor"), historyCursor);
+        assert.equal(url.searchParams.has("occurrenceId"), false);
+        calls.push(url.searchParams.get("expectedContextRevision"));
+        return { ...mirror, schemaVersion: 2, revisionToken: "d".repeat(64),
+          contextDocuments: [{ id: setId, type: "regular_work", title: null, projectId, projectSlug, payload }],
+        };
+      },
+    });
+  };
+  assert.deepEqual(await read({ history }), { history: {
+    ...history, occurrences: [{ ...history.occurrences[0], note: "Сверка завершена" }],
+  } });
+  assert.deepEqual(calls.splice(0), [null, "d".repeat(64)]);
+  await assert.rejects(read({ history }, { occurrenceId: crypto.randomUUID() }), { code: "LOCAL_CONTEXT_INVALID_INPUT" });
+  assert.equal(calls.length, 0);
+  await assert.rejects(read({ set: { id: setId }, history }), { code: "LOCAL_CONTEXT_RESULT_NOT_FOUND" });
 });
 
 test("exact encrypted document restarts its whole snapshot only when the final read loses transport", async () => {

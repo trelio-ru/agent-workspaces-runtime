@@ -527,10 +527,12 @@ test("local regular-work detail uses the generated native response projection", 
   const payload = {
     company: { slug: "demo" },
     project: { slug: "mobile" },
-    set: { id: "99999999-9999-4999-8999-999999999999", revision: 4 },
-    items: [{ id: "item-1", revision: 2 }],
-    current: [{ id: "occurrence-1", isDone: false }],
-    history: { occurrences: Array.from({ length: 20 }, (_, index) => ({ id: `old-${index}` })) },
+    set: { id: "99999999-9999-4999-8999-999999999999", revision: 4, latePolicy: "missed" },
+    items: [{ id: "item-1", revision: 2, mode: "check", requireNote: true,
+      latePolicy: "overdue", checkDeadline: { weekday: "thu", time: "10:30" } }],
+    current: [{ id: "occurrence-1", dateKey: "2026-09-18", dueDateKey: "2026-09-17", dueTime: "10:30",
+      isDone: false, lateStatus: "overdue", hasComments: true, hasUnreadComments: true }],
+    history: { nextCursor: "cGFnZQ", occurrences: Array.from({ length: 20 }, (_, index) => ({ id: `old-${index}` })) },
     preparation: { missing: [] },
     options: { availableMembers: [{ memberId: "member", displayName: "Анна", avatarUrl: "image" }] },
   };
@@ -551,6 +553,18 @@ test("local regular-work detail uses the generated native response projection", 
     compact.deferredData.arguments,
   ).content[0].text);
   assert.deepEqual(selected.history, payload.history);
+  const older = { history: {
+    periodKeys: ["2026-07-03"], nextCursor: null, occurrences: [{
+      id: "old-20", dateKey: "2026-07-03", dueDateKey: "2026-07-02", dueTime: "10:30",
+      note: "Выполнено", isDone: true, lateStatus: null, hasComments: false, hasUnreadComments: false,
+    }],
+  } };
+  const page = JSON.parse(compactLocalNativeMcpResult(
+    "get_regular_work",
+    { content: [{ type: "text", text: JSON.stringify(older) }] },
+    { companySlug: "demo", projectSlug: "mobile", setId: payload.set.id, historyCursor: selected.history.nextCursor },
+  ).content[0].text);
+  assert.deepEqual(page, older, "explicit history pages must not be deferred again");
   assert.deepEqual(selected.preparation, payload.preparation);
   assert.equal(selected.options.availableMembers[0].displayName, "Анна");
   assert.equal(selected.options.availableMembers[0].avatarUrl, undefined);
@@ -567,7 +581,7 @@ test("local regular-work detail uses the generated native response projection", 
     project: payload.project,
     set: payload.set,
     item: payload.items[0],
-    occurrence: { id: "occurrence-1", dateKey: "2026-09-18", isDone: false },
+    occurrence: payload.current[0],
     comments: [{ id: "comment-1", type: "manual", bodyPlainText: "Проверить причину" }],
     commentsPagination: { total: 1, hasMore: false },
   };

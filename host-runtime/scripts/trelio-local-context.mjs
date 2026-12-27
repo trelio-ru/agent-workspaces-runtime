@@ -2241,6 +2241,13 @@ export const protectLocalActionArguments = async ({
   const expectedPayloadValues = {};
   let objectSequence = 0;
   let normalizedArguments = normalizeLocalActionRichTextInputs(rawArguments);
+  if (nativeTool === "complete_regular_check" && typeof normalizedArguments.note === "string") {
+    // После шифрования сервер видит только непустой маркер. Применяем ту же
+    // нормализацию, что у открытой проверки, пока текст доступен локально.
+    // Пустая строка остаётся явной очисткой. Отсутствие note сохраняет прежний
+    // текст, а обязательность и версию отметки проверяет нативная запись.
+    normalizedArguments.note = normalizedArguments.note.replace(/\r\n?/gu, "\n").trim();
+  }
   if (Object.hasOwn(normalizedArguments, "encryptedTaskDescriptionMentions")
     || Object.hasOwn(normalizedArguments, "encryptedTaskCommentMentions")) {
     throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Protected mention metadata must come from the selected rich-text document.");
@@ -3917,16 +3924,29 @@ const fetchTaskProjection = async ({
     { signal },
   ));
 
+// Оба режима чтения запрашивают одну и ту же дату или страницу истории.
+// В URL уходит только структурный локатор. Расшифровывать курсор и вычислять
+// границы периодов на устройстве нельзя, ими управляет календарь компании.
+const appendRegularWorkSelection = (query, input) => {
+  if (input.occurrenceId !== undefined) query.set("occurrenceId", normalizeUuid(input.occurrenceId, "occurrenceId"));
+  if (input.historyCursor !== undefined) {
+    if (input.occurrenceId !== undefined || typeof input.historyCursor !== "string" || !/^[\w-]+$/u.test(input.historyCursor)) {
+      throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Use a history cursor from get_regular_work without occurrenceId.");
+    }
+    query.set("historyCursor", input.historyCursor);
+  }
+};
+
 const fetchContextDocumentProjection = async ({
   origin,
   token,
   companySlug,
   document,
-  occurrenceId = null,
+  regularWorkSelection,
   signal,
 }) => {
   const query = new URLSearchParams({ expectedRevision: document.revisionToken });
-  if (occurrenceId) query.set("occurrenceId", occurrenceId);
+  if (regularWorkSelection) appendRegularWorkSelection(query, regularWorkSelection);
   return readJson(await request(
     origin,
     token,
@@ -6826,7 +6846,12 @@ const getRegularWorkFromMirror = (mirror, rawInput) => {
   const document = (mirror.contextDocuments ?? []).find((candidate) => (
     candidate.type === "regular_work"
     && matchesProjectScope(candidate)
-    && candidate.payload?.set?.id === rawInput?.setId
+    // Страница продолжения содержит только { history }. Набор определяется
+    // ID документа. Полный набор с первой страницей из кэша или старого
+    // сервера нельзя выдавать за запрошенные более ранние периоды.
+    && (rawInput.historyCursor !== undefined
+      ? candidate.id === rawInput.setId && candidate.payload?.history && !candidate.payload.set
+      : candidate.payload?.set?.id === rawInput.setId)
   ));
   if (!document) {
     throw new TrelioLocalContextError(
@@ -7103,7 +7128,7 @@ const selectNativeReadDetails = (mirror, nativeTool, input) => {
 };
 
 const hydrateMirrorForNativeRead = async ({ ready, nativeTool, input, signal }) => {
-  if (nativeTool === "get_regular_work" && input?.occurrenceId) {
+  if (nativeTool === "get_regular_work" && (input?.occurrenceId !== undefined || input?.historyCursor !== undefined)) {
     const matchesProject = buildMirrorProjectScopeMatcher(ready.mirror, input.projectSlug || null);
     const document = (ready.mirror.contextDocuments ?? []).find((candidate) => (
       candidate.type === "regular_work"
@@ -7116,15 +7141,14 @@ const hydrateMirrorForNativeRead = async ({ ready, nativeTool, input, signal }) 
         "The regular-work set is absent from the current ACL-filtered local company generation.",
       );
     }
-    // Occurrence details are intentionally not cached under the parent set ID:
-    // two dated checks of one set must never overwrite or reuse each other's
-    // discussion. Fetch and hydrate this one bounded projection for this read.
+    // Ни ветку конкретной проверки, ни страницу истории нельзя кэшировать
+    // под общим ID набора. Следующий запрос может выбрать другие даты.
     const rawValue = await fetchContextDocumentProjection({
       origin: ready.requestOrigin,
       token: ready.token,
       companySlug: ready.mirror.company.slug,
       document,
-      occurrenceId: input.occurrenceId,
+      regularWorkSelection: input,
       signal,
     });
     const hydrated = await hydrateAgentCompanyEncryptedJson({
@@ -9391,7 +9415,7 @@ const readExactContextDocumentAttempt = async ({
   if (selection.companySlug && selection.companySlug !== companySlug)
     throw new TrelioLocalContextError("LOCAL_CONTEXT_COMPANY_MISMATCH", "Exact source belongs to another company.");
   const query = new URLSearchParams({ context: "exact-v1" });
-  if (input?.occurrenceId) query.set("occurrenceId", normalizeUuid(input.occurrenceId, "occurrenceId"));
+  if (nativeTool === "get_regular_work") appendRegularWorkSelection(query, input);
   const pathname = `/api/agent-workspaces/company-context/${encodeURIComponent(companySlug)}`
     + `/documents/${selection.type}/${selection.documentId}`;
   const validate = raw => {

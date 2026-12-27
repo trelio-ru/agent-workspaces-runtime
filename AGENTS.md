@@ -147,6 +147,9 @@ publication tooling также остаются вне этого публичн
   mention nodes from the exact document entering the existing local bridge.
   Current task ACL and the ordinary native mention path own notification.
   Keep body text and labels encrypted and reject model-supplied transport metadata.
+- [Regular checks](docs/agent-workspace-runtime.md#regular-work) keep the native
+  due date and time separate from the scheduled date. Encrypt completion notes
+  separately from discussion. Never cache a history page under the parent set ID.
 
 - [Claude Desktop Code Local navigation](docs/agent-workspace-runtime.md#claude-desktop-local-navigation) uses the private native tab record and a server-confirmed locator; engine IDs never substitute for Desktop tabs.
 - [Browser confirmation](docs/agent-workspace-runtime.md#codex-connection-wizard) opens after verified interactive setup. Recheck the exact local folder after registration and browser confirmation. Late service Git recovery uses the existing planner and CAS for `.gitignore` only. Native approval and folder registration remain independent.

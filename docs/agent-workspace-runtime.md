@@ -4403,6 +4403,8 @@ character: такой JSON ломает строгие Unicode-клиенты д
 Matching генерируется из backend `shared/context-search-matching.ts` через
 `scripts/build-context-search-matching.mjs`; размер корпуса, ACL и rank неизменны.
 
+<a id="regular-work"></a>
+
 Encrypted regular-work mirror получает отдельную bounded search projection со
 всеми доступными активными пунктами, ручными комментариями и закреплёнными
 именами вложений. Значения остаются protected markers до trusted local hydration;
@@ -4416,6 +4418,33 @@ generic local action: body преобразуется в canonical rich text и 
 тогда как set/occurrence IDs и явное разрешение публикации остаются structural.
 Top-level description лёгкого check-пункта проходит через тот же generic
 rich-text protection, а task-пункт сохраняет описание внутри `item.task`.
+
+У проверки `dateKey` остаётся датой запуска набора. Для срока используй
+`dueDateKey` и `dueTime` из той же строки. Время указано в часовом поясе
+компании, при отсутствии точного времени приходит `null`. Сервер вычисляет
+`lateStatus` по фактическому сроку и политике `latePolicy` пункта или набора.
+Значение `missed` означает пропуск, `overdue` означает просрочку.
+Локальный клиент сохраняет поля `item.checkDeadline`, `item.latePolicy`,
+`item.requireNote` и явные сбросы настроек без пересчёта по часам устройства.
+
+Запрашивай первую страницу истории через `get_regular_work` с
+`responseFields: ["history"]`. Следующую выбирает тот же инструмент
+с `historyCursor` из `history.nextCursor`, без `occurrenceId`.
+Если `nextCursor` равен `null`, история исчерпана. Страница содержит
+`history.periodKeys`, `history.occurrences` и `history.nextCursor`.
+Оба чтения exact-v1 используют один курсор, включая финальную сверку
+ревизии. При чтении через `expectedRevision` курсор сохраняется и после
+обновления манифеста. Страницы не подменяют друг друга или полный набор в кэше.
+
+В `complete_regular_check` передавай смену состояния только по прямому
+сообщению пользователя с `userExplicitlyReportedCheckState: true`.
+При выполнении можно сразу передать `note`. Для отдельной правки примечания
+у выполненной проверки передай `note` и `expectedUpdatedAt` из
+`occurrence.updatedAt` без `isCompleted`. До шифрования клиент нормализует
+переносы строк и убирает пробелы по краям. Пустая строка очищает необязательное
+примечание. Непустой текст хранится в защищённом поле `note`.
+Примечания и системные события не считаются сообщениями и не меняют
+`hasComments` и `hasUnreadComments`.
 
 Local mirror читает accepted browser manifest и весь safe UTF-8 текст
 частями до 64 KiB плюс overlap 2048 символа; прежних лимитов 1 MiB/16 MiB у индекса
