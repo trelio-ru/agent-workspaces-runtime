@@ -10353,6 +10353,7 @@ export const resolveAgentSkillRuntimeWithDeviceConsent = async ({
   releaseId,
   admission,
   requestAccountScope = false,
+  subscription = false,
 }, {
   requestFn = request,
   collectConsentFn = collectAgentSkillDeviceConsentThroughLoopback,
@@ -10365,6 +10366,7 @@ export const resolveAgentSkillRuntimeWithDeviceConsent = async ({
     {
       method: "POST",
       headers: { "content-type": "application/json",
+        ...(subscription && { "X-Trelio-Subscription": "v1" }),
         ...(requestAccountScope && { "X-Trelio-Account-Scope": "v1" }) },
       body: JSON.stringify({
         companyId,
@@ -10458,34 +10460,58 @@ const subscriptionReader = options => async runtimeArguments => {
   throw new Error("SUBSCRIPTION_READ_FAILED");
 };
 
+// Подписка переживает смену релиза только внутри её исходной области доступа.
+// В отличие от команды агента здесь нет новой инструкции от модели: хост
+// сам формирует ровно monitor/read-reference по проверенному протоколу v1.
+export async function authorizeSubscription({ origin, token, owner, runtimeSessionId }, {
+  requestFn = request, materialize = materializeResolvedAgentSkillRuntime, prepareAccount = prepareSkillAccount,
+} = {}) {
+  const { subscriptionIdentity, sameSubscriptionScope, reviewedSubscriptionPackage } = await import("./trelio-subscriptions.mjs");
+  const denied = () => { throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED"); };
+  if (!runtimeSessionId) denied();
+  const { companyId, projectId, skillId, accountId } = owner;
+  const resolve = releaseId => resolveAgentSkillRuntimeWithDeviceConsent({
+    origin, token, companyId, projectId, skillId, releaseId, admission: { runtimeSessionId }, subscription: true,
+  }, { requestFn, collectConsentFn: denied, prepareEncryptedConsentFn: denied });
+  let releaseId = owner.releaseId;
+  let response;
+  try {
+    response = await resolve(releaseId);
+  } catch (error) {
+    // 409 содержит лишь подсказку для второго точного resolve-v2. Оба раза
+    // сервер проверяет исходную сессию и права. При новой гонке, отказе или
+    // старом сервере сохраняем курсор и событие до следующей проверки.
+    const next = error.payload?.currentReleaseId;
+    if (!(error instanceof TrelioApiError) || error.statusCode !== 409
+      || error.code !== "AGENT_SKILL_RELEASE_CHANGED" || typeof next !== "string"
+      || !UUID_PATTERN.test(next) || next === releaseId) throw error;
+    releaseId = next;
+    response = await resolve(releaseId);
+  }
+  const raw = await response.json();
+  const resolution = normalizeResolvedSkillRuntimeArtifact(raw);
+  const live = subscriptionIdentity(resolution, raw.personalAccount, accountId);
+  if (live.releaseId !== releaseId || !sameSubscriptionScope(owner, live)) denied();
+
+  // Сначала проверяем владельца и доверие, затем подпись и фактические
+  // байты декларации, и лишь после этого открываем исходный локальный аккаунт.
+  const { artifact, runtimeDirectory } = await materialize({ origin, token, resolution });
+  if (!reviewedSubscriptionPackage(artifact)) denied();
+  const executionContext = { origin, companyId, projectId, releaseId, runtimeSessionId,
+    localIdentity: resolution.localIdentity, companyConnection: resolution.companyConnection };
+  const { account } = await prepareAccount({ origin, artifact, runtimeDirectory, executionContext,
+    runtimeArguments: ["--local-account", accountId, "monitor"], existingCatalogueOnly: true,
+    personalAccount: raw.personalAccount });
+  if (account?.id !== accountId) denied();
+  return { owner: live, run: subscriptionReader({ artifact, runtimeDirectory, executionContext: { ...executionContext, account } }) };
+}
+
 async function communicationSubscriptions(origin, token, journal) {
-  const { subscriptionService, subscriptionOwner } = await import("./trelio-subscriptions.mjs");
+  const { subscriptionService } = await import("./trelio-subscriptions.mjs");
   const { subscriptionSource } = await import("./trelio-subscription-sources.mjs");
   const { codexSubscriptionDelivery } = await import("./trelio-subscription-codex.mjs");
   const { ensureSubscriptionScheduler, removeSubscriptionScheduler } = await import("./trelio-subscription-scheduler.mjs");
-  const denied = () => { throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED"); };
-  // Registration uses the foreground skill admission. Every headless pass
-  // must revalidate permissions, company policy and the exact reviewed bytes
-  // online, including pending delivery. Never collect consent or repair auth
-  // from a scheduler, and never switch accounts after a default changes.
-  const authorize = async ({ owner, runtimeSessionId }) => {
-    const { companyId, projectId, skillId, releaseId, accountId } = owner;
-    const response = await resolveAgentSkillRuntimeWithDeviceConsent({
-      origin, token, companyId, projectId, skillId, releaseId, admission: { runtimeSessionId },
-    }, { collectConsentFn: denied, prepareEncryptedConsentFn: denied });
-    const raw = await response.json();
-    const resolution = normalizeResolvedSkillRuntimeArtifact(raw);
-    const live = subscriptionOwner(resolution, raw.personalAccount, accountId);
-    if (Object.keys(live).some(key => live[key] !== owner[key])) denied();
-    const { artifact, runtimeDirectory } = await materializeResolvedAgentSkillRuntime({ origin, token, resolution });
-    const executionContext = { origin, companyId, projectId, releaseId, runtimeSessionId,
-      localIdentity: resolution.localIdentity, companyConnection: resolution.companyConnection };
-    const { account } = await prepareSkillAccount({ origin, artifact, runtimeDirectory, executionContext,
-      runtimeArguments: ["--local-account", accountId, "monitor"], existingCatalogueOnly: true,
-      personalAccount: raw.personalAccount });
-    if (account?.id !== accountId) denied();
-    return subscriptionReader({ artifact, runtimeDirectory, executionContext: { ...executionContext, account } });
-  };
+  const authorize = ({ owner, runtimeSessionId }) => authorizeSubscription({ origin, token, owner, runtimeSessionId });
   return subscriptionService({ storage: journal.connect(token), source: subscriptionSource, authorize,
     clients: new Map([["codex", codexSubscriptionDelivery]]),
     scheduler: {
@@ -10768,7 +10794,7 @@ const skillCommand = async (
       && (await import("./trelio-subscriptions.mjs")).reviewedSubscriptionPackage(artifactForCache);
     const stdout=`${JSON.stringify({
       schemaVersion: 1, part, count: guidePaths.length,
-      ...(showWatch ? { hostSubscription: { purpose: "Watch for authorized replies in this chat",
+      ...(showWatch ? { hostSubscription: { purpose: "If work depends on a reply, offer to watch for it in this chat. Follow the user's instructions and company authorization rules. Choose once for a single reply or continuous until cancelled. Confirm only after watch start succeeds.",
         helpArguments: ["watch", "help"] } } : {}),
       nextGuidePart: part + 1 < guidePaths.length ? part + 1 : null,
       path: file.path, sha256: file.sha256, text: decodeSkillInstructionGuide(file.bytes),
@@ -10802,9 +10828,14 @@ const skillCommand = async (
     runtimeArguments = accountResult.runtimeArguments;
   }
   if (watching) {
-    const { subscriptionOwner } = await import("./trelio-subscriptions.mjs");
+    const { subscriptionIdentity, subscriptionOwner } = await import("./trelio-subscriptions.mjs");
     const { codexSubscriptionTarget } = await import("./trelio-subscription-codex.mjs");
-    const owner = subscriptionOwner(resolution, admissionResolution.personalAccount, executionContext.account?.id);
+    // Список и отмена используют только локальный журнал. Для запуска и
+    // возобновления проверяем декларацию из того же подписанного пакета,
+    // который будет читать источник. В ответе resolve этих байтов ещё нет.
+    const identify = ["list", "cancel"].includes(runtimeArguments[1]) ? subscriptionIdentity : subscriptionOwner;
+    const owner = identify({ ...resolution, artifact: artifactForCache },
+      admissionResolution.personalAccount, executionContext.account?.id);
     const target = codexSubscriptionTarget({ threadId: executionContext.codexThreadId });
     const journal = await openSubscriptionJournal(origin);
     const service = await communicationSubscriptions(origin, token, journal);

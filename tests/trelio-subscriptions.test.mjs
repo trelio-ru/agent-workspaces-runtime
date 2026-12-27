@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import {
-  subscriptionJournal, subscriptionOwner, subscriptionService, subscriptionSkill,
+  subscriptionIdentity, subscriptionJournal, subscriptionOwner, subscriptionService, subscriptionSkill,
 } from "../host-runtime/scripts/trelio-subscriptions.mjs";
 
 const telegram = "telegram-mtproto";
@@ -11,11 +11,22 @@ const pins = {
   [telegram]: "7664d6d2a1b84981930378c30baaffb6cf1fe787076c00bd49b3a4e6ca136e6d",
   [mail]: "214f57562037ba6b09ccc616031ffc9add1fe64d65b2a766cdd4c3edfba3ee47",
 };
-const resolution = skillId => ({
+// Telegram 2.24.0 and email 2.14.0 both changed the signed package. The
+// foreground caller and the scheduled authorizer supply their verified owner
+// separately, so a test can model an update without opening the original chat.
+const replacement = {
+  [telegram]: "3f50154c4e212623a3d1b4a0855bdaf170b76f41fe3d56d7b727f8843f97c77e",
+  [mail]: "39401f04d2b1ef46efe9ba0f1d1cbc06cf125d4329210d206d70b9bd674f8f07",
+};
+const resolution = (skillId, packageSha256 = pins[skillId], releaseId = "reviewed-release") => ({
   trust: { level: "platform_verified", artifactLevel: "platform_verified" },
   localIdentity: { companyId: "company", projectId: "project", memberId: "member", connectionId: "connection" },
-  releaseId: "reviewed-release", artifact: { skillId, packageSha256: pins[skillId] },
+  releaseId, artifact: { skillId, packageSha256 },
 });
+function updated(ctx, digest = replacement[ctx.owner.skillId]) {
+  const { userId, accountId, skillId } = ctx.owner;
+  return { ...ctx, owner: subscriptionOwner(resolution(skillId, digest, randomUUID()), { userId }, accountId) };
+}
 function scope(skillId = telegram, kind = "codex") {
   return {
     owner: subscriptionOwner(resolution(skillId), { userId: "private-user" }, "private-account"),
@@ -77,7 +88,7 @@ function fixture() {
   const authorize = async row => {
     state.admissions.push(row.runtimeSessionId);
     if (state.revoked) error();
-    return async () => row.runtimeSessionId;
+    return { run: async () => row.runtimeSessionId, owner: state.liveOwner ?? row.owner };
   };
   const restart = (pairing = token) => {
     const journal = subscriptionJournal(options);
@@ -123,11 +134,12 @@ function fixture() {
   return Object.assign(state, { restart }, restart());
 }
 
-test("admission pins both reviewed packages and the verified owner", () => {
+test("admission recognizes both legacy generations and checks the verified owner", () => {
   assert.equal(subscriptionSkill("other-skill"), false);
   for (const id of [telegram, mail]) {
     assert.equal(subscriptionSkill(id), true);
     assert.equal(scope(id).owner.packageSha256, pins[id]);
+    assert.equal(updated(scope(id)).owner.packageSha256, replacement[id]);
     for (const mutate of [
       value => { value.trust.level = "private"; }, value => { value.trust.artifactLevel = "unknown"; },
       value => { value.artifact.packageSha256 = "0".repeat(64); }, value => { delete value.localIdentity.memberId; },
@@ -150,9 +162,16 @@ test("only a bound foreground target can start, list, resume or cancel its own s
   }
   assert.equal(f.baselines.length, 0);
   const { id } = await f.start(ctx);
+  const fresh = updated(ctx);
   for (const foreign of [
-    { ...ctx, owner: { ...ctx.owner, userId: "different" } },
-    { ...ctx, owner: { ...ctx.owner, accountId: "different" } },
+    ...["companyId", "memberId", "userId", "accountId"].map(key =>
+      ({ ...fresh, owner: { ...fresh.owner, [key]: "different" } })),
+    { ...fresh, owner: { ...fresh.owner, projectId: null } },
+    { ...fresh, owner: { ...fresh.owner, connectionId: null } },
+    { ...fresh, owner: updated(scope(mail)).owner },
+    // A release is immutable. Replacing bytes under the same ID must never
+    // be mistaken for a compatible publication of a different release.
+    { ...fresh, owner: { ...fresh.owner, releaseId: ctx.owner.releaseId } },
     { ...ctx, target: { ...ctx.target, threadId: randomUUID() } },
     { ...ctx, target: { ...ctx.target, kind: "other" } },
   ]) {
@@ -164,6 +183,133 @@ test("only a bound foreground target can start, list, resume or cancel its own s
   assert.equal((await f.list(ctx))[0].id, id);
   await assert.rejects(f.command(ctx, ["cancel", id], {}), { code: "SUBSCRIPTION_INPUT_INVALID" });
 });
+
+test("an incompatible publication still lets the verified owner find and cancel a blocked watch", async () => {
+  const f = fixture(), ctx = scope(mail);
+  const { id } = await f.start(ctx, "once", { folder: letter.folder });
+  f.revoked = true;
+  await f.drain();
+  const input = resolution(mail, "0".repeat(64), randomUUID());
+  const account = { userId: ctx.owner.userId };
+  assert.throws(() => subscriptionOwner(input, account, ctx.owner.accountId), { code: "SUBSCRIPTION_ADMISSION_REQUIRED" });
+  const fresh = { ...ctx, owner: subscriptionIdentity(input, account, ctx.owner.accountId) };
+  const [blocked] = await f.restart().list(fresh);
+  assert.equal(blocked.id, id);
+  assert.equal(blocked.issue, "admission");
+  await f.restart().cancel(fresh, id);
+  assert.deepEqual(await f.rows(), []);
+  assert.equal(f.polls.length, 0);
+});
+
+test("background refresh rejects scope drift and same-release substitutions before polling or waking", async () => {
+  const f = fixture(), ctx = scope(), fresh = updated(ctx);
+  await f.start(ctx);
+  const [saved] = await f.rows();
+  f.liveOwner = { ...fresh.owner, releaseId: ctx.owner.releaseId };
+  await f.restart().drain();
+  assert.deepEqual(await f.rows(), [{ ...saved, issue: "admission" }]);
+  assert.equal(f.polls.length, 0);
+
+  // An unchanged package can legitimately be republished under a new ID.
+  // Leave its receipt queued to exercise the separate wake path as well.
+  f.liveOwner = updated(ctx, pins[telegram]).owner;
+  f.wake = () => ({ consumed: [] });
+  await f.restart().drain();
+  const [queued] = await f.rows();
+  assert.deepEqual(queued.owner, f.liveOwner);
+  assert.equal(queued.event.phase, "queued");
+  f.liveOwner = { ...fresh.owner, accountId: "different" };
+  await f.restart().drain();
+  assert.deepEqual(await f.rows(), [{ ...queued, issue: "admission" }]);
+  assert.equal(f.wakes.length, 1);
+  assert.equal(f.adds.length, 1);
+});
+
+// Write the original v1 shape through the encrypted journal. Creating these
+// rows through today's start() could hide a regression in reading older rows.
+for (const [skill, filter, previous] of [
+  [telegram, { chatId: "77" }, ref(1)],
+  [mail, { folder: letter.folder }, letter],
+]) {
+  async function legacyWatch(f, ctx) {
+    const seen = createHash("sha256").update(JSON.stringify([previous.id, previous.revision])).digest("hex");
+    const row = { ...ctx, id: randomUUID(), mode: "continuous", filter, cursor: "recorded",
+      seen: [seen], lastCheckedAt: "2026-01-01T00:00:00.000Z", issue: "admission" };
+    await f.journal.connect(f.token).transaction(async (rows, commit) => {
+      rows.push(row);
+      await commit();
+    });
+    return row;
+  }
+
+  test(skill + " refreshes a v1 watch in the background without losing position or deduplication", async () => {
+    const f = fixture(), ctx = scope(skill), fresh = updated(ctx);
+    const saved = await legacyWatch(f, ctx);
+    f.liveOwner = fresh.owner;
+    // A repeated boundary event is old. A new revision is a distinct match.
+    const next = { ...previous, revision: "f".repeat(64) };
+    f.next = () => page("advanced", previous, next);
+    await f.restart().drain();
+    const [row] = await f.restart().rows();
+    assert.equal(row.id, saved.id);
+    assert.deepEqual(row.owner, fresh.owner);
+    assert.equal(row.cursor, "advanced");
+    assert.equal(row.issue, undefined);
+    assert.deepEqual(row.seen.slice(0, 1), saved.seen);
+    assert.equal(row.seen.length, 2);
+    assert.equal(f.baselines.length, 0);
+    assert.deepEqual(f.polls.map(p => p.cursor), ["recorded"]);
+    assert.equal(f.adds.length, 1);
+    assert.ok(f.adds[0].event.text.includes(next.revision));
+    assert.ok(!f.adds[0].event.text.includes(previous.revision));
+  });
+
+  test(skill + " finds and manages old watches after a release change without starting over", async () => {
+    for (const verb of ["start", "resume", "cancel"]) {
+      const f = fixture(), ctx = scope(skill), fresh = updated(ctx);
+      const saved = await legacyWatch(f, ctx);
+      const [item] = await f.restart().list(fresh);
+      assert.equal(item.id, saved.id);
+      assert.equal(item.issue, "admission");
+      if (verb === "cancel") {
+        await f.restart().cancel(fresh, saved.id);
+        assert.deepEqual(await f.rows(), []);
+      } else {
+        if (verb === "start") await f.restart().start(fresh, saved.mode, filter);
+        else await f.restart().resume(fresh, saved.id);
+        assert.deepEqual(await f.rows(), [{ ...saved, owner: fresh.owner }]);
+      }
+      assert.equal(f.baselines.length, 0);
+      assert.equal(f.polls.length, 0);
+    }
+  });
+
+  test(skill + " keeps queued and uncertain receipts across package replacement without another add", async () => {
+    for (const phase of ["queued", "attempt"]) {
+      const f = fixture(), ctx = scope(skill), fresh = updated(ctx);
+      f.next = () => page("delivered", previous);
+      f.wake = () => ({ consumed: [] });
+      if (phase === "attempt") f.afterAdd = error;
+      await f.start(ctx, "continuous", filter);
+      await f.drain();
+      const [saved] = await f.rows();
+      assert.equal(saved.event.phase, phase);
+      const { event, queuedId } = f.adds[0];
+      f.liveOwner = fresh.owner;
+      f.recover = () => ({ status: "queued", queuedId });
+      await f.restart().drain();
+      const [refreshed] = await f.rows();
+      assert.deepEqual(refreshed.owner, fresh.owner);
+      assert.deepEqual(refreshed.event, { ...saved.event, phase: "queued", queuedId });
+      assert.equal(refreshed.cursor, saved.cursor);
+      assert.deepEqual(refreshed.seen, saved.seen);
+      assert.equal(f.reconciles.length, phase === "attempt" ? 1 : 0);
+      assert.deepEqual(f.wakes.at(-1).items, [{ ...event, queuedId }]);
+      assert.equal(f.polls.length, 1);
+      assert.equal(f.adds.length, 1);
+    }
+  });
+}
 
 test("journal seals private fields, isolates bridge tokens and retires only after the final committed deletion", async () => {
   const f = fixture(), ctx = scope(mail), other = f.restart(randomUUID());
@@ -402,7 +548,7 @@ for (const point of ["poll", "beforeAdd", "wake"]) {
     const draining = f.drain();
     try {
       await arrived.promise;
-      const result = await f.restart().cancel(ctx, id);
+      const result = await f.restart().cancel(updated(ctx), id);
       assert.equal(result.mayAlreadyBeQueued, point === "wake");
     } finally {
       release.resolve();
@@ -414,24 +560,30 @@ for (const point of ["poll", "beforeAdd", "wake"]) {
   });
 }
 
-test("a foreground rebind invalidates a delayed poll without advancing the original cursor", { timeout: 60_000 }, async () => {
-  const f = fixture(), ctx = scope(), fresh = { ...ctx, runtimeSessionId: randomUUID() };
-  const { id } = await f.start(ctx);
-  const arrived = Promise.withResolvers(), release = Promise.withResolvers();
-  f.next = async () => { arrived.resolve(); await release.promise; return page("late", ref(1)); };
-  const draining = f.drain();
-  try {
-    await arrived.promise;
-    await f.restart().resume(fresh, id);
-  } finally {
-    release.resolve();
-    await draining;
-  }
-  const [row] = await f.rows();
-  assert.equal(row.cursor, "private-baseline");
-  assert.equal(row.runtimeSessionId, fresh.runtimeSessionId);
-  assert.equal(f.adds.length, 0);
-});
+for (const change of ["new session", "new release via resume", "new release via start"]) {
+  test(change + " invalidates a delayed poll without advancing the original cursor", { timeout: 60_000 }, async () => {
+    const f = fixture(), ctx = scope();
+    // A package update can happen within one session and binding. Comparing
+    // just those two values would let the old result overwrite the new owner.
+    const fresh = change === "new session" ? { ...ctx, runtimeSessionId: randomUUID() } : updated(ctx);
+    const { id } = await f.start(ctx);
+    const [saved] = await f.rows();
+    const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+    f.next = async () => { arrived.resolve(); await release.promise; return page("late", ref(1)); };
+    const draining = f.drain();
+    try {
+      await arrived.promise;
+      if (change === "new release via start") await f.restart().start(fresh);
+      else await f.restart().resume(fresh, id);
+    } finally {
+      release.resolve();
+      await draining;
+    }
+    assert.deepEqual(await f.rows(), [{ ...saved, ...fresh }]);
+    assert.equal(f.baselines.length, 1);
+    assert.equal(f.adds.length, 0);
+  });
+}
 
 test("scheduler failures cannot create an unwatched row or undo a committed cancellation", async () => {
   const f = fixture(), ctx = scope();
@@ -484,7 +636,7 @@ test("watch help and two once filters route a single batch to the original chat"
     },
   }]]);
   const service = () => subscriptionService({ storage: f.journal.connect(f.token), source: subscriptionSource,
-    authorize: async row => read(row.owner.skillId), clients, scheduler: {
+    authorize: async ({ owner }) => ({ run: read(owner.skillId), owner }), clients, scheduler: {
       ensure: async () => { f.ensure++; }, remove: async () => { f.remove++; },
     } });
   const help = await service().command(tg, ["help"]);

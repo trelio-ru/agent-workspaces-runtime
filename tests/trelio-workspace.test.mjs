@@ -102,6 +102,7 @@ import {
   BrowserOpenError,
   AgentSkillDeviceConsentDeclinedError,
   TrelioApiError,
+  authorizeSubscription,
   WINDOWS_PRIVATE_ACL_SCRIPT,
   assertEncryptedCandidateSafe,
   readEncryptedWorkspaceContextWarning,
@@ -10132,6 +10133,130 @@ const buildConnectionFreeRuntimeResolutionPayload = () => {
   };
 };
 
+// Reproduce the two independent decisions on an update. The server admits an
+// exact release, then the host checks the protocol inside the verified bytes.
+// Use the real package parser and an isolated catalogue double, never a mailbox.
+function subscriptionFixture(skillId = "email-imap-smtp") {
+  const payload = buildConnectionFreeRuntimeResolutionPayload();
+  payload.localIdentity.skillId = payload.artifact.skillId = skillId;
+  payload.localIdentity.projectId = randomUUID();
+  payload.personalAccount = { userId: randomUUID() };
+  const owner = { ...payload.localIdentity, ...payload.personalAccount, accountId: randomUUID(),
+    releaseId: randomUUID(), packageSha256: "b".repeat(64) };
+  const input = { origin: "https://example.invalid", token: "fixture", owner, runtimeSessionId: randomUUID() };
+  const declaration = { schemaVersion: 1, skillId, protocol: "trelio-passive-messages/v1" };
+  const file = (path, bytes) => ({ path, mode: 0o644, sha256: createHash("sha256").update(bytes).digest("hex"),
+    contentBase64: bytes.toString("base64") });
+  const pkg = { format: payload.artifact.packageFormat, skill: { id: skillId, runtimeVersion: "1.0.0" },
+    capabilities: ["local-session", "local-accounts-v1"], entrypoint: { path: "main.py", interpreter: "python" },
+    files: [file("main.py", Buffer.from("# fixture")), file("trelio-subscription.json", Buffer.from(JSON.stringify(declaration)))] };
+  const calls = [];
+  const changed = (next, status = 409, code = "AGENT_SKILL_RELEASE_CHANGED") =>
+    new TrelioApiError(status, "release", null, code, { currentReleaseId: next });
+  const dependencies = {
+    async requestFn(origin, token, url, options) {
+      assert.equal(origin, input.origin);
+      assert.equal(token, input.token);
+      assert.equal(url, "/api/agent-skills/runtime/resolve-v2");
+      assert.equal(options.headers["X-Trelio-Subscription"], "v1");
+      const body = JSON.parse(options.body);
+      calls.push(body.expectedReleaseId);
+      assert.deepEqual(body, { companyId: owner.companyId, projectId: owner.projectId, skillId,
+        runtimeSessionId: input.runtimeSessionId, expectedReleaseId: calls.length === 1 ? owner.releaseId : payload.releaseId });
+      if (body.expectedReleaseId !== payload.releaseId) throw changed(payload.releaseId);
+      return Response.json(payload);
+    },
+    async materialize({ resolution }) {
+      calls.push("package");
+      assert.equal(resolution.releaseId, payload.releaseId);
+      const parsedPackage = parseAndValidateAgentSkillPackage(Buffer.from(JSON.stringify(pkg)), skillId);
+      return { artifact: { ...resolution.artifact, parsedPackage }, runtimeDirectory: "fixture" };
+    },
+    async prepareAccount({ executionContext, runtimeArguments, existingCatalogueOnly, personalAccount }) {
+      calls.push("account");
+      assert.equal(existingCatalogueOnly, true);
+      assert.equal(executionContext.releaseId, payload.releaseId);
+      assert.deepEqual(personalAccount, payload.personalAccount);
+      assert.deepEqual(runtimeArguments, ["--local-account", owner.accountId, "monitor"]);
+      return { account: { id: owner.accountId } };
+    },
+  };
+  return { payload, input, owner, declaration, file, pkg, calls, changed, dependencies,
+    run: () => authorizeSubscription(input, dependencies) };
+}
+
+for (const skillId of ["email-imap-smtp", "telegram-mtproto"]) {
+  test("subscription checks the new signed protocol after exactly one release change for " + skillId, async () => {
+    const { run, calls, owner, payload, input } = subscriptionFixture(skillId);
+    const result = await run();
+    assert.equal(typeof result.run, "function");
+    assert.deepEqual(result.owner, { ...owner, releaseId: payload.releaseId, packageSha256: payload.artifact.packageSha256 });
+    assert.deepEqual(calls, [owner.releaseId, payload.releaseId, "package", "account"]);
+    // The persisted owner now goes directly through normal exact admission.
+    calls.length = 0;
+    Object.assign(input.owner, result.owner);
+    await run();
+    assert.deepEqual(calls, [payload.releaseId, "package", "account"]);
+  });
+}
+
+test("subscription rejects unrelated conflicts, invalid hints, expired access and a second race", async () => {
+  const { owner, payload, run, changed, dependencies, input } = subscriptionFixture();
+  for (const failure of [changed(undefined), changed("invalid"), changed(owner.releaseId),
+    changed(payload.releaseId, 403), changed(payload.releaseId, 409, "OTHER")]) {
+    let attempts = 0;
+    dependencies.requestFn = () => { attempts++; throw failure; };
+    await assert.rejects(run, error => error === failure);
+    assert.equal(attempts, 1);
+  }
+  let attempts = 0;
+  dependencies.requestFn = () => { attempts++; throw changed(randomUUID()); };
+  await assert.rejects(run, { code: "AGENT_SKILL_RELEASE_CHANGED" });
+  assert.equal(attempts, 2);
+  input.runtimeSessionId = null;
+  await assert.rejects(run, /SUBSCRIPTION_ADMISSION_REQUIRED/);
+  assert.equal(attempts, 2);
+});
+
+test("subscription rejects scope or trust changes before accessing the package", async () => {
+  for (const edit of [
+    f => { f.payload.localIdentity.memberId = randomUUID(); },
+    f => { f.payload.personalAccount.userId = randomUUID(); },
+    f => { f.payload.trust = { ...f.payload.trust, level: "company_unverified", requiresDeviceConsent: true, consentId: randomUUID() }; },
+    f => { f.owner.releaseId = f.payload.releaseId; },
+    f => { f.dependencies.requestFn = async () => Response.json(f.payload); },
+  ]) {
+    const fixture = subscriptionFixture();
+    edit(fixture);
+    await assert.rejects(fixture.run, /SUBSCRIPTION_ADMISSION_REQUIRED/);
+    assert.equal(fixture.calls.includes("package"), false);
+  }
+});
+
+test("subscription rejects missing, incompatible or unsigned protocols before opening the account", async () => {
+  for (const edit of [
+    f => { f.pkg.files.pop(); },
+    f => { f.pkg.capabilities.pop(); },
+    ...["{", { protocol: "trelio-passive-messages/v2" }, { skillId: "telegram-mtproto" }, { schemaVersion: 2 }]
+      .map(value => f => {
+        const text = typeof value === "string" ? value : JSON.stringify({ ...f.declaration, ...value });
+        f.pkg.files[1] = f.file("trelio-subscription.json", Buffer.from(text));
+      }),
+  ]) {
+    const fixture = subscriptionFixture();
+    edit(fixture);
+    await assert.rejects(fixture.run, /SUBSCRIPTION_ADMISSION_REQUIRED/);
+    assert.equal(fixture.calls.at(-1), "package");
+  }
+  const { dependencies, run, calls } = subscriptionFixture();
+  dependencies.materialize = async () => { throw new Error("signature rejected"); };
+  await assert.rejects(run, /signature rejected/);
+  assert.equal(calls.includes("account"), false);
+  const other = subscriptionFixture();
+  other.dependencies.prepareAccount = async () => ({ account: { id: randomUUID() } });
+  await assert.rejects(other.run, /SUBSCRIPTION_ADMISSION_REQUIRED/);
+});
+
 test("connection-free skill runtime receives member identity without synthetic connection authority", () => {
   const payload = buildConnectionFreeRuntimeResolutionPayload();
   const { companyId, memberId, skillId } = payload.localIdentity;
@@ -10782,7 +10907,7 @@ test("only the bridge can emit the account setup refusal exit for a signed skill
 
 // Run the actual one-shot bridge against a disposable signed package. No
 // provider receives a live account, credential or access to a remote service.
-const serveSignedSkill = async (t, root, home, resolution, packageBytes, manifest) => {
+const serveSignedSkill = async (t, root, home, resolution, packageBytes, manifest, resolveV2) => {
   const { companyId } = resolution.localIdentity;
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   Object.assign(resolution.artifact, { manifest,
@@ -10798,6 +10923,7 @@ const serveSignedSkill = async (t, root, home, resolution, packageBytes, manifes
       return response.end(JSON.stringify({ schemaVersion: 1, company: { id: companyId, slug: "fixture-company" },
         runtimePolicySnapshot: { schemaVersion: 1, revision: null, policy: { schemaVersion: 1, mode: "disabled" } },
         evaluation: { enforced: false, satisfied: true } }));
+    if (resolveV2 && request.url === "/api/agent-skills/runtime/resolve-v2") return resolveV2(request, response);
     if (request.url === "/api/agent-skills/runtime/resolve") return response.end(JSON.stringify(resolution));
     if (request.url === resolution.packageUrl) return response.end(packageBytes);
     response.writeHead(404).end();
@@ -10809,6 +10935,41 @@ const serveSignedSkill = async (t, root, home, resolution, packageBytes, manifes
   await writeTestCredential(home, origin, env);
   return { origin, env };
 };
+
+test("subscription follows the HTTP 409 hint, verifies the signed declaration on disk and rejects a bad signature", async t => {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "trelio-watch-update-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { payload, input, pkg } = subscriptionFixture();
+  const requests = [];
+  const { env, origin } = await serveSignedSkill(t, root, path.join(root, "home"), payload,
+    Buffer.from(JSON.stringify(pkg)), { capabilities: pkg.capabilities }, async (request, response) => {
+      const body = JSON.parse((await readRequestBody(request)).toString());
+      requests.push([request.headers["x-trelio-subscription"], body.runtimeSessionId, body.expectedReleaseId]);
+      if (body.expectedReleaseId === input.owner.releaseId) {
+        response.statusCode = 409;
+        return response.end(JSON.stringify({ code: "AGENT_SKILL_RELEASE_CHANGED", currentReleaseId: payload.releaseId }));
+      }
+      response.end(JSON.stringify(payload));
+    });
+  // Exercise the real HTTP error parser, signature checks and cold/warm cache
+  // in a separate HOME. Stop at the account boundary, before any provider runs.
+  const run = () => execFileAsync(process.execPath, ["--input-type=module", "-e", `
+    import { authorizeSubscription } from ${JSON.stringify(pathToFileURL(bridgePath).href)};
+    const input = ${JSON.stringify({ ...input, origin })};
+    const { owner } = await authorizeSubscription(input, {
+      prepareAccount: async () => ({ account: { id: input.owner.accountId } }),
+    });
+    process.stdout.write(JSON.stringify(owner));
+  `], { cwd: root, env, timeout: workspaceCliTimeoutMs });
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(JSON.parse((await run()).stdout), { ...input.owner, releaseId: payload.releaseId,
+      packageSha256: payload.artifact.packageSha256 });
+  }
+  payload.artifact.packageSignature = Buffer.alloc(64).toString("base64");
+  await assert.rejects(run, /подпис|signature/iu);
+  const expected = [input.owner.releaseId, payload.releaseId].map(id => ["v1", input.runtimeSessionId, id]);
+  assert.deepEqual(requests, [...expected, ...expected, ...expected]);
+});
 
 test("POSIX cancellation joins the signed session owner before returning and never replays a write", {
   skip: process.platform === "win32", timeout: 2 * workspaceCliTimeoutMs + 30_000,

@@ -4,30 +4,68 @@
 import crypto from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import path from "node:path";
+import { ACCOUNT_CAPABILITY } from "./trelio-skill-accounts.mjs";
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const hash = data => crypto.createHash("sha256").update(data).digest("hex");
 const uuid = () => crypto.randomUUID();
 
-// A signed package alone is insufficient. These are the reviewed passive
-// monitor/read-reference implementations. A release with different bytes
-// needs a protocol review before it can be invoked without an interactive user.
-const packages = new Map([
-  ["telegram-mtproto", "7664d6d2a1b84981930378c30baaffb6cf1fe787076c00bd49b3a4e6ca136e6d"],
-  ["email-imap-smtp", "214f57562037ba6b09ccc616031ffc9add1fe64d65b2a766cdd4c3edfba3ee47"],
+// Только уже проверенные выпуски до появления подписанной декларации.
+// Новые сборки подтверждают совместимость внутри пакета. Этот список
+// сохраняет действующие установки и откат на прежний проверенный релиз.
+const legacyPackages = new Map([
+  ["telegram-mtproto", [
+    "7664d6d2a1b84981930378c30baaffb6cf1fe787076c00bd49b3a4e6ca136e6d",
+    "3f50154c4e212623a3d1b4a0855bdaf170b76f41fe3d56d7b727f8843f97c77e",
+  ]],
+  ["email-imap-smtp", [
+    "214f57562037ba6b09ccc616031ffc9add1fe64d65b2a766cdd4c3edfba3ee47",
+    "39401f04d2b1ef46efe9ba0f1d1cbc06cf125d4329210d206d70b9bd674f8f07",
+  ]],
 ]);
-export const subscriptionSkill = id => packages.has(id);
-export const reviewedSubscriptionPackage = ({ skillId, packageSha256 }) =>
-  subscriptionSkill(skillId) && packages.get(skillId) === packageSha256;
+export const subscriptionSkill = id => legacyPackages.has(id);
 
-export function subscriptionOwner(resolution, personalAccount, accountId) {
+// Декларация относится к уже проверенным байтам. Метаданные каталога и
+// аргументы модели не могут выдать разрешение на фоновый запуск. Неизвестная
+// версия останавливает только подписки, обычный вызов навыка остаётся доступен.
+export function reviewedSubscriptionPackage({ skillId, packageSha256, parsedPackage }) {
+  if (!subscriptionSkill(skillId)) return false;
+  const file = parsedPackage?.files?.find(entry => entry.path === "trelio-subscription.json");
+  if (!file) return legacyPackages.get(skillId).includes(packageSha256);
+  // Без селектора аккаунта команда monitor не привязана к записи журнала.
+  if (!parsedPackage.capabilities.includes(ACCOUNT_CAPABILITY)) return false;
+  try {
+    return same(JSON.parse(file.bytes.toString("utf8")), {
+      schemaVersion: 1, skillId, protocol: "trelio-passive-messages/v1",
+    });
+  } catch { return false; }
+}
+
+// Проверка личности нужна и для просмотра/отмены подписок, когда новая
+// версия больше не поддерживает фоновое чтение. Эти операции не вызывают
+// monitor и не дают права читать сообщения или продолжать доставку.
+export function subscriptionIdentity(resolution, personalAccount, accountId) {
   const { trust, localIdentity, releaseId, artifact: { skillId, packageSha256 } } = resolution;
-  if (!reviewedSubscriptionPackage(resolution.artifact)
+  if (!subscriptionSkill(skillId)
     || trust.level !== "platform_verified" || trust.artifactLevel !== "platform_verified"
     || !localIdentity?.memberId || !personalAccount?.userId || !accountId) fail("SUBSCRIPTION_ADMISSION_REQUIRED");
   const { companyId, projectId, memberId, connectionId } = localIdentity;
   return { companyId, projectId, memberId, connectionId, userId: personalAccount.userId,
     skillId, accountId, releaseId, packageSha256 };
+}
+
+export function subscriptionOwner(resolution, personalAccount, accountId) {
+  const owner = subscriptionIdentity(resolution, personalAccount, accountId);
+  if (!reviewedSubscriptionPackage(resolution.artifact)) fail("SUBSCRIPTION_ADMISSION_REQUIRED");
+  return owner;
+}
+
+// Журнал v1 уже хранит эти поля. Меняться может версия, но не область
+// доступа. Сравниваем все остальные поля, включая будущие дополнения.
+export function sameSubscriptionScope(previous, next) {
+  const { releaseId: oldRelease, packageSha256: oldHash, ...oldScope } = previous;
+  const { releaseId, packageSha256, ...scope } = next;
+  return same(oldScope, scope) && (oldRelease !== releaseId || oldHash === packageSha256);
 }
 
 // One private, atomic envelope per origin. Separate sealed entries for different
@@ -118,7 +156,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
     const [verb, id] = args;
     if (!runtimeSessionId || !clients.has(target.kind)) fail("SUBSCRIPTION_TARGET_REQUIRED");
     if (verb === "help" && args.length === 1 && input === undefined) return help(owner.skillId);
-    const owns = r => same(r.owner, owner) && same(r.target, target);
+    const owns = r => sameSubscriptionScope(r.owner, owner) && same(r.target, target);
     if (verb === "start") {
       if (args.length !== 1 || !["once", "continuous"].includes(input?.mode)
         || Object.keys(input).some(k => !["mode", "filter"].includes(k))) fail("SUBSCRIPTION_INPUT_INVALID");
@@ -137,7 +175,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
           rows.push(row);
         }
         await scheduler.ensure();
-        Object.assign(row, { runtimeSessionId, binding });
+        Object.assign(row, { owner, runtimeSessionId, binding });
         await commit();
         return { ok: true, subscription: summary(row) };
       });
@@ -156,7 +194,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
         return { ok: true, cancelled: id, mayAlreadyBeQueued: ["attempt", "queued"].includes(row.event?.phase) };
       }
       await scheduler.ensure();
-      Object.assign(row, { runtimeSessionId, binding });
+      Object.assign(row, { owner, runtimeSessionId, binding });
       await commit();
       return { ok: true, subscription: summary(row) };
     });
@@ -165,7 +203,10 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
   // Compare the foreground session as well as the ID after each awaited
   // provider call. A cancelled or rebound row cannot be resurrected by a
   // poll that was already in flight when the foreground command completed.
-  const current = (rows, old) => rows.find(r => r.id === old.id && r.runtimeSessionId === old.runtimeSessionId);
+  // В одном сеансе можно перепривязать подписку к новому выпуску. Поздний
+  // ответ старой сборки не должен ни сдвинуть курсор, ни затереть квитанцию.
+  const current = (rows, old) => rows.find(r => r.id === old.id && r.runtimeSessionId === old.runtimeSessionId
+    && r.binding === old.binding && same(r.owner, old.owner));
   const change = (old, edit) => transaction(async (rows, commit, empty) => {
     const row = current(rows, old);
     if (!row) return null;
@@ -205,7 +246,15 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
   async function prepare(old, adapter) {
     let failure = "admission";
     try {
-      const run = await authorize(old);
+      const { run, owner } = await authorize(old);
+      if (!sameSubscriptionScope(old.owner, owner)) fail("SUBSCRIPTION_ADMISSION_REQUIRED");
+      if (!same(old.owner, owner)) {
+        // Допуск уже подтверждён на новом релизе. Меняем только снимок
+        // владельца под блокировкой. После перезапуска не потребуется искать
+        // релиз заново или повторять отправку, уже принятую клиентом.
+        old = await change(old, row => { row.owner = owner; });
+        if (!old) return;
+      }
       failure = "source";
       const row = old.event ? old : await poll(old, run);
       if (!row?.event) return;
