@@ -188,12 +188,20 @@ export const rankAgentSkillSearchDocuments = (documents, input) => {
         }
         // Exact phrases supplied by the publisher are the strongest signal and
         // let a narrow skill outrank a broad integration sharing one product name.
-        const matchedTerms = skill.searchTerms.filter((term) => {
+        // Очки за отдельные слова уже учли выше по всему полю search_terms.
+        // Для объяснения нужны первые пять фраз в порядке публикации, а
+        // надбавка к оценке перестаёт расти уже на четвёртой. Дальнейшие
+        // совпадения ни порядок, ни состав ответа изменить не могут.
+        const matchedTerms = [];
+        for (const term of skill.searchTerms) {
             const normalizedTerm = normalizeAgentSkillSearchText(term);
-            const termTokens = tokenizeAgentSkillSearchText(normalizedTerm);
-            return normalizedRequest.includes(normalizedTerm)
-                || termTokens.some((termToken) => requestTokens.some((requestToken) => agentSkillSearchTokensMatch(termToken, requestToken)));
-        }).slice(0, 5);
+            if (normalizedRequest.includes(normalizedTerm)
+                || tokenizeAgentSkillSearchText(normalizedTerm).some((termToken) => requestTokens.some((requestToken) => agentSkillSearchTokensMatch(termToken, requestToken)))) {
+                matchedTerms.push(term);
+                if (matchedTerms.length === 5)
+                    break;
+            }
+        }
         if (matchedTerms.length > 0) {
             // Several honest aliases may match the same request, but a bounded
             // bonus prevents a publisher from winning only by repeating one idea.

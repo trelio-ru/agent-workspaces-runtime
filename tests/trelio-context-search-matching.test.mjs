@@ -50,6 +50,26 @@ test("generated previews preserve whole Unicode characters at every clipping bou
   }
 });
 
+test("late words affect guidance order even when the first five matches fill the explanation", async () => {
+  const { rankAgentSkillSearchDocuments } = await import("../host-runtime/scripts/trelio-agent-guidance-search.mjs");
+  // У обеих карточек уже набран максимум за число фраз. Шестая даёт
+  // дополнительное слово только второй. Отбор слов по первым пяти
+  // фразам ошибочно оставил бы первой карточку с меньшим ID.
+  const terms = ["Счёт 5", "Счёт 1", "Счёт 3", "Счёт 2", "Счёт 4"];
+  const common = { title: "Заявка", description: "", catalogSlug: "fixture" };
+  const docs = [
+    { ...common, id: "a", searchTerms: terms.slice(0, 4) },
+    { ...common, id: "b", searchTerms: [...terms, "Экспедитор"] },
+  ];
+  const ranked = rankAgentSkillSearchDocuments(docs, { query: "счет экспедитор" });
+  assert.deepEqual(ranked.map(x => x.skill.id), ["b", "a"]);
+  assert.deepEqual(ranked.map(x => x.matchedTerms), [terms, terms.slice(0, 4)]);
+  assert.deepEqual(rankAgentSkillSearchDocuments(docs, { query: "экспедитор" })
+    .map(x => x.matchedTerms), [["Экспедитор"]]);
+  assert.deepEqual(rankAgentSkillSearchDocuments(docs, { query: "счёт" })
+    .map(x => x.skill.id), ["a", "b"]);
+});
+
 test("local unified search returns five results by default and reports remaining coverage", () => {
   const mirror = {
     company: { id: "11111111-1111-4111-8111-111111111111", slug: "example", name: "Example" },

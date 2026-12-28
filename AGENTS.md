@@ -1839,6 +1839,8 @@ publication tooling также остаются вне этого публичн
 - `search` возвращает материалы по категориям, `guidance` для правил/процедур и отдельный `skills`; matching и
   projection генерируются из backend pure module через
   `scripts/build-agent-guidance-search.mjs --runtime-root <checkout>`.
+  Учитывай для оценки слова из всех фраз. В выдаче ранжирования оставляй
+  первые пять совпавших фраз по порядку публикации, в краткой выдаче — три.
   Проверяй `--check`, scope parity и раздельные limits. Legacy guidance tool
   сохраняется, а searched block не требует второго catalog call.
   Company skill awareness приходит с effective rules: без повторного inventory.
