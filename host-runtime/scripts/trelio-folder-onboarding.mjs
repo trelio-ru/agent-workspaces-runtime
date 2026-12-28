@@ -5,6 +5,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { sameLocalPath } from "./trelio-local-path.mjs";
+import { watchSkillCall } from "./trelio-subscription-target.mjs";
+import { subscriptionHost } from "./trelio-subscription-ipc.mjs";
+import { embeddedMultiToolWatchSource } from "./trelio-subscription-opencode.mjs";
 import {
   GIT_DISABLED_GLOBAL_CONFIG_PATH,
   GIT_DISABLED_HOOKS_PATH,
@@ -581,21 +584,22 @@ async function issueMultiToolSkillCallReceipt(directory, folder, sessionID, args
   return receipt;
 }
 
-async function attestMultiToolChatOpen(directory, folder, session, sessionID, scope, args) {
+async function attestMultiToolChatOpen(directory, folder, session, sessionID, scope, args, watch = false) {
   // The desktop SDK owns both values; neither the model nor the Run checkout
   // chooses a directory to open in the user's browser.
-  if (session?.id !== sessionID || session.parentID || !/^ses_[A-Za-z0-9]{1,87}$/u.test(sessionID)
+  if (typeof sessionID !== "string" || session?.id !== sessionID || session.parentID
+    || (watch && session.time?.archived != null) || !/^ses_[A-Za-z0-9]{1,87}$/u.test(sessionID)
     || !isMultiToolProjectDirectory(session.directory) || await fs.realpath(session.directory) !== folder) return null;
   return issueMultiToolSkillCallReceipt(directory, folder, sessionID, args, {
-    sessionId: sessionID, directory: session.directory, scope,
+    sessionId: sessionID, directory: watch ? folder : session.directory, scope,
     // Use only the title observed alongside this exact root session.
     // It stays inside the private one-use receipt, outside MCP arguments.
-    ...(typeof session.title === "string" && session.title.trim() && session.title.trim().length <= 500
+    ...(!watch && typeof session.title === "string" && session.title.trim() && session.title.trim().length <= 500
       ? { title: session.title.trim() } : {}),
   });
 }
 
-export function buildMultiToolExtensionSource(receiptDirectory, folder) {
+export function buildMultiToolExtensionSource(receiptDirectory, folder, origin) {
   // Keep the installed adapter immutable. Both ends of the per-call protocol
   // ship in the same signed release, and only the bundled loader selects the
   // directory; no chat or folder file can redirect this write.
@@ -607,13 +611,33 @@ export function buildMultiToolExtensionSource(receiptDirectory, folder) {
     `const MULTITOOL_SKILL_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_SKILL_RECEIPT_FIELD)};`,
     `const MULTITOOL_CHAT_RECEIPT_FIELD = ${JSON.stringify(MULTITOOL_CHAT_RECEIPT_FIELD)};`,
     `const MULTITOOL_SKILL_RECEIPT_TTL_MS = ${MULTITOOL_SKILL_RECEIPT_TTL_MS};`,
-    ...[multiToolScopeMatches, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
+    subscriptionHost.toString(), embeddedMultiToolWatchSource(),
+    ...[watchSkillCall, multiToolScopeMatches, isMultiToolBoundSkillAction, multiToolSkillCallDigest,
       isMultiToolProjectDirectory, issueMultiToolSkillCallReceipt, attestMultiToolChatOpen, createTrelioMultiToolExtension].map(definition => definition.toString()),
     `export { createSignedExtension as createTrelioMultiToolExtension };`,
     `function createSignedExtension(context, scope, server) {
-      return createTrelioMultiToolExtension(context, scope,
-        (sessionID, args) => issueMultiToolSkillCallReceipt(${JSON.stringify(receiptDirectory)}, ${JSON.stringify(folder)}, sessionID, args),
-        (session, sessionID, args) => attestMultiToolChatOpen(${JSON.stringify(receiptDirectory)}, ${JSON.stringify(folder)}, session, sessionID, scope, args), server);
+      const directory = ${JSON.stringify(receiptDirectory)}, folder = ${JSON.stringify(folder)}, origin = ${JSON.stringify(origin)};
+      // Re-register at project startup so watches can survive a client restart
+      // even when their chat is still unloaded. No polling or model calls.
+      const sdk = context.client?.session;
+      const host = origin && sdk?.get && sdk.status && sdk.message && sdk.promptAsync
+        ? startMultiToolWatchHost({client:context.client, directory, folder, scope, origin, subscriptionHost}).catch(() => null)
+        : null;
+      const hooks = createTrelioMultiToolExtension(context, scope,
+        (sessionID, args) => issueMultiToolSkillCallReceipt(directory, folder, sessionID, args),
+        async (session, sessionID, args, watch) => {
+          if (watch && !await host) return null;
+          return attestMultiToolChatOpen(directory, folder, session, sessionID, scope, args, watch);
+        }, server);
+      const previous = hooks.event;
+      hooks.event = async input => {
+        previous(input);
+        if (input.event.type === "server.instance.disposed" && input.event.properties?.directory === folder) {
+          const dispose = await host;
+          if (dispose) await dispose();
+        }
+      };
+      return hooks;
     }`,
   ].join("\n");
 }
@@ -696,24 +720,30 @@ export function createTrelioMultiToolExtension({ client }, scope, attestSkillCal
       const method = wrapped ? output.args?.name : tool.startsWith(server + "_") ? tool.slice(server.length + 1) : tool;
       const args = wrapped ? output.args?.arguments : output.args;
       const workspaceAction = method === `continue_${server}_workspace_action`;
-      if ((method === `${server}_workspace_open` || method === "workspace_open"
+      const skill = workspaceAction && isMultiToolBoundSkillAction(args);
+      const watch = (skill && watchSkillCall(args)) || method === "watch_task_events";
+      // Both one-use receipts cover the original input. Strip all untrusted
+      // fields before either digest. A skill owner alone cannot address a
+      // chat, and a watch observation never replaces skill admission.
+      if (skill) delete args[MULTITOOL_SKILL_RECEIPT_FIELD];
+      let chatReceipt;
+      if ((watch || method === `${server}_workspace_open` || method === "workspace_open"
         || (workspaceAction && args?.operation === "open"))
         && args && typeof args === "object") {
         delete args[MULTITOOL_CHAT_RECEIPT_FIELD];
         if (attestChatOpen) {
           try {
             const { data: session } = await client.session.get({ path: { id: sessionID } });
-            const receipt = await attestChatOpen(session, sessionID, args);
-            if (receipt) args[MULTITOOL_CHAT_RECEIPT_FIELD] = receipt;
+            chatReceipt = await attestChatOpen(session, sessionID, args, watch);
           } catch { /* Unavailable navigation never blocks an ordinary Run open. */ }
         }
       }
-      if (workspaceAction && isMultiToolBoundSkillAction(args)) {
+      if (skill) {
         // This native lifecycle hook sees the actual chat, even when several
         // calls share one MCP process. Overwrite any model-supplied metadata.
-        delete args[MULTITOOL_SKILL_RECEIPT_FIELD];
         args[MULTITOOL_SKILL_RECEIPT_FIELD] = await attestSkillCall(sessionID, args);
       }
+      if (chatReceipt) args[MULTITOOL_CHAT_RECEIPT_FIELD] = chatReceipt;
     },
     "tool.execute.after": async ({ tool, sessionID, callID }, result) => {
       const state = sessions.get(sessionID);

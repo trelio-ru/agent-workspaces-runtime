@@ -388,6 +388,10 @@ jobs:
           node tests/trelio-subscription-binding.test.mjs
           node tests/trelio-subscription-sources.test.mjs
           node tests/trelio-subscription-codex.test.mjs
+          node tests/trelio-subscription-opencode.test.mjs
+          node tests/trelio-subscription-deepseek.test.mjs
+          node tests/trelio-subscription-claude.test.mjs
+          node tests/trelio-subscription-antigravity.test.mjs
           node tests/trelio-subscription-scheduler.test.mjs
           node tests/trelio-subscriptions.test.mjs
           node tests/trelio-host-runtime-entry.test.mjs
@@ -511,6 +515,10 @@ jobs:
           node tests/trelio-subscription-binding.test.mjs
           node tests/trelio-subscription-sources.test.mjs
           node tests/trelio-subscription-codex.test.mjs
+          node tests/trelio-subscription-opencode.test.mjs
+          node tests/trelio-subscription-deepseek.test.mjs
+          node tests/trelio-subscription-claude.test.mjs
+          node tests/trelio-subscription-antigravity.test.mjs
           node tests/trelio-subscription-scheduler.test.mjs
           node tests/trelio-subscriptions.test.mjs
 

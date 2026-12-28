@@ -566,6 +566,38 @@ test("a busy client or a failed wake only retries the queued receipt, even after
   assert.deepEqual(await f.list(ctx), []);
 });
 
+test("a long turn keeps polling independent desktop pairings under the same timer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(), other = f.restart(randomUUID());
+  const first = scope(), second = scope(telegram, "other");
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  const accept = f.wake;
+  f.wake = async (target, items) => {
+    if (target.threadId === first.target.threadId) {
+      started.resolve();
+      await release.promise;
+    }
+    return accept(target, items);
+  };
+  await f.start(first, "once", { chatId: "77" }, 1);
+  await other.start(second, "once", { chatId: "77" }, 2);
+  f.now += 60_000;
+  const drain = f.drainNow([other]);
+  await started.promise;
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.wakes.length, 1);
+    f.now += 60_000;
+    t.mock.timers.tick(60_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.wakes.map(row => row.target), [first.target, second.target]);
+    assert.deepEqual(await other.list(second), []);
+    assert.equal(f.remove, 0);
+  } finally { release.resolve(); await drain; }
+  assert.equal(f.remove, 1);
+  assert.equal(f.adds.length, 2);
+});
+
 test("a failed minute refresh holds the drain lock until the active writer commits", { timeout: 60_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = fixture(), ctx = scope();

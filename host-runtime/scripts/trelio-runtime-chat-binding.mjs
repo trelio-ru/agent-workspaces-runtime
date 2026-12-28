@@ -225,15 +225,30 @@ const subscriptionKey = (origin, bridgeDirectory, configDirectory) =>
 const subscriptionFile = (key, homeDirectory = os.userInfo().homedir) =>
   path.join(homeDirectory, "AppData", "Local", "Trelio", "workspace-bridge", "subscription-bridges", `${key}.json`);
 
-export const saveSubscriptionBridge = async ({ origin, threadId, runtimeSessionId, configDirectory }, {
+// A desktop OAuth bridge has its own credential directory. Personal
+// provider catalogues still live under the common per-user config directory.
+// Only the installed profiles with separate stores may be selected.
+const validSubscriptionStore = (bridge, base) => isBridgeDirectory(base) && (isBridgeDirectory(bridge)
+  || ["opencode-desktop", "multitool", "antigravity"].some(profile => bridge === path.win32.join(base, "native-clients", profile)));
+
+export const saveSubscriptionBridge = async ({ origin, threadId, runtimeSessionId, configDirectory, target }, {
   platform = process.platform, homeDirectory, writePrivateJsonFile,
 }) => {
   if (platform !== "win32") return;
   const active = nativeCodexBridge();
-  const sessionKey = bindingKey(origin, threadId, runtimeSessionId);
-  if (!sessionKey || (active && active.key !== sessionKey)) throw invalidBinding();
-  const bridgeDirectory = active?.bridgeDirectory ?? configDirectory;
-  if (!isBridgeDirectory(configDirectory) || !isBridgeDirectory(bridgeDirectory)) throw invalidBinding();
+  let bridgeDirectory = configDirectory;
+  if (target && target.kind !== "codex") {
+    const { subscriptionWire, subscriptionProfile } = await import("./trelio-subscription-target.mjs");
+    subscriptionWire(target, runtimeSessionId);
+    if (active || target.threadId !== threadId) throw invalidBinding();
+    const profile = subscriptionProfile(target.kind);
+    if (profile) bridgeDirectory = path.win32.join(configDirectory, "native-clients", profile);
+  } else {
+    const sessionKey = bindingKey(origin, threadId, runtimeSessionId);
+    if (!sessionKey || (active && active.key !== sessionKey)) throw invalidBinding();
+    bridgeDirectory = active?.bridgeDirectory ?? configDirectory;
+  }
+  if (!validSubscriptionStore(bridgeDirectory, configDirectory)) throw invalidBinding();
   const key = subscriptionKey(origin, bridgeDirectory, configDirectory);
   try {
     await writePrivateJsonFile(subscriptionFile(key, homeDirectory),
@@ -265,7 +280,7 @@ export const loadSubscriptionBridge = async ({ origin, key }, dependencies) => {
     } catch { throw invalidBinding(); }
     if (!Object.keys(record ?? {}).length) return null;
     if (record.schemaVersion !== 1 || record.origin !== origin
-      || !isBridgeDirectory(record.bridgeDirectory) || !isBridgeDirectory(record.configDirectory)
+      || !validSubscriptionStore(record.bridgeDirectory, record.configDirectory)
       || subscriptionKey(origin, record.bridgeDirectory, record.configDirectory) !== key) throw invalidBinding();
     ({ bridgeDirectory, configDirectory } = record);
   }

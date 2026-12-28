@@ -9,6 +9,7 @@ import {
   nativeCodexBridgeChildEnvironment, saveNativeCodexBridge, saveSubscriptionBridge,
   withNativeCodexBridge, withNativeCodexBridgeChild,
 } from "../host-runtime/scripts/trelio-runtime-chat-binding.mjs";
+import { subscriptionHostDirectory } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { subscriptionJournal } from "../host-runtime/scripts/trelio-subscriptions.mjs";
 
 const origin = "https://fixture.invalid";
@@ -154,4 +155,36 @@ test("Windows DPAPI restores the original subscription stores long after Codex a
   assert.ok(restored.token === token, "the protected store returned its original device session");
   assert.equal(restored.configDirectory, configDirectory);
   assert.equal(restored.bridgeDirectory, bridgeDirectory);
+});
+
+test("Windows desktop OAuth watches use their own device grant and the shared personal account root", async () => {
+  const f = fixture();
+  f.credential(local, "twb_codex");
+  for (const kind of ["opencode-desktop", "multitool", "antigravity"]) {
+    const threadId = kind === "antigravity" ? randomUUID() : "ses_abc123";
+    const target = { kind, threadId };
+    const profile = path.win32.join(local, "native-clients", kind);
+    f.credential(profile, "twb_" + kind);
+    const key = await saveSubscriptionBridge({ origin, threadId, target, configDirectory: local }, f.deps);
+    const bound = await f.load(key);
+    assert.equal(bound.token, "twb_" + kind);
+    assert.equal(bound.bridgeDirectory, profile);
+    if (kind !== "opencode-desktop") {
+      assert.equal(subscriptionHostDirectory(kind, bound, "win32"),
+        kind === "multitool" ? path.win32.join(profile, "skill-call-receipts") : profile);
+      assert.throws(() => subscriptionHostDirectory("deepseek-harness", bound, "win32"));
+    }
+    assert.equal(bound.configDirectory, local);
+    await assert.rejects(saveSubscriptionBridge({ ...f.context, target, threadId }, f.deps));
+  }
+});
+
+
+test("DeepSeek IPC uses the Windows MCP root after a scheduler environment change", async () => {
+  const f = fixture();
+  f.credential(remote, "twb_harness");
+  const threadId = "session-" + randomUUID();
+  const key = await saveSubscriptionBridge({ ...f.context, threadId, configDirectory: remote,
+    target: { kind: "deepseek-harness", threadId } }, f.deps);
+  assert.equal(subscriptionHostDirectory("deepseek-harness", await f.load(key), "win32"), remote);
 });

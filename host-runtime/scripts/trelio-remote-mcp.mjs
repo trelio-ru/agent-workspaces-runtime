@@ -119,6 +119,7 @@ import {
   withBridgeTransferProgress,
   watchTaskEvents,
 } from "./trelio-workspace.mjs";
+import { oauthWatch, subscriptionWire, validWatchTarget, watchSkillCall } from "./trelio-subscription-target.mjs";
 import { taskWatchInput, taskWatchTool } from "./trelio-task-events.mjs";
 import { createWorkspaceFinishOperations } from "./trelio-workspace-finish-progress.mjs";
 import { diagnosePublicTrelioService } from "./trelio-public-service-diagnostic.mjs";
@@ -7133,7 +7134,7 @@ const handleToolCallWithoutSkillHints = async (
     localWorkspaceOperation = handleTrelioLocalWorkspaceOperation,
     workspaceActionOperation = handleTrelioWorkspaceActionOperation,
     onTransferProgress,
-    multiToolSkillOwner = null,
+    multiToolSkillOwner = null, subscriptionTarget = null,
     standaloneBrowserOwner = null,
     codexThreadId = null,
     codexFolderSetupClient = false,
@@ -7499,7 +7500,8 @@ const handleToolCallWithoutSkillHints = async (
       origin,
       rawArguments,
       { signal, onProgress: onTransferProgress, ...(standaloneBrowserOwner && { standaloneBrowserOwner }),
-        ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}) },
+        ...(codexThreadId ? { codexThreadId } : {}), ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
+        ...(subscriptionTarget && { subscriptionTarget }) },
     ));
   }
   if (name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME) {
@@ -8520,6 +8522,7 @@ export const handleLocalMcpMessage = async (
     prepareCodexBrowserArguments = prepareCodexMcpToolArguments,
     prepareTaskWatch = prepareCodexMcpToolArguments,
     runTaskWatch = watchTaskEvents,
+    watchClient = null, deepseekDesktop = false, subscriptionRuntimeSessionId,
     readCodexFolder,
     claudeLocalMcp = false,
     codexMcpRuntime = false,
@@ -8540,7 +8543,7 @@ export const handleLocalMcpMessage = async (
     confirmHarnessBrowser = null,
     codexLegacyMcpMigration = null,
     runtimeUpgradeRecovery = null,
-    multiToolSkillOwner = null,
+    multiToolSkillOwner = null, subscriptionTarget = null,
     loadCatalogPermissions = loadLocalMcpCatalogPermissions,
     recordDiagnostic = null,
     signal,
@@ -8589,7 +8592,8 @@ export const handleLocalMcpMessage = async (
       ? [...LOCAL_TOOLS, TRELIO_BROWSER_TOOL] : LOCAL_TOOLS;
     const clientTools = availableTools.filter(tool =>
       (tool.name !== CODEX_PROJECT_SETUP || clientInfo?.name === "codex-mcp-client")
-      && (tool.name !== taskWatchTool.name || (codexMcpRuntime && clientInfo?.name === "codex-mcp-client")));
+      && (tool.name !== taskWatchTool.name || (codexMcpRuntime && clientInfo?.name === "codex-mcp-client")
+        || claudeLocalMcp || deepseekDesktop || oauthWatch(watchClient)));
     const toolsForLanguage = language => clientTools.map(tool => {
       if (codexMcpUnified && CODEX_LOCAL_PROPOSAL_APP_TOOLS.has(tool.name)) {
         return { ...tool, name: CODEX_LOCAL_PROPOSAL_APP_TOOL_PREFIX + tool.name };
@@ -8708,28 +8712,51 @@ export const handleLocalMcpMessage = async (
           // such as the browser that do not themselves send a proof to Fippo.
           const evidence = claudeLocalMcp && name !== TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
             ? await requireClaudeLocalMcpObservation({ metadata: message.params?._meta, signal: callSignal }) : null;
-          if (name === taskWatchTool.name) {
-            // Only an observed native call can bind this local mutation to
-            // a chat. Never accept a session, grant or thread in tool input.
-            if (!codexMcpRuntime || !nativeThreadId) {
-              throw new RemoteMcpHostError("SUBSCRIPTION_TARGET_REQUIRED", "Нужен текущий чат Codex.");
+          // Each native host supplies evidence for the current call. A shared
+          // MCP connection is not itself evidence of the active conversation.
+          const input = message.params.arguments;
+          const taskWatch = name === taskWatchTool.name;
+          const providerWatch = name === TRELIO_WORKSPACE_ACTION_TOOL.name && watchSkillCall(input);
+          const family = claudeLocalMcp ? "claude-code" : deepseekDesktop ? "deepseek-harness"
+            : codexMcpRuntime ? "codex" : watchClient;
+          let target = null;
+          if ((taskWatch || providerWatch) && family) {
+            if (family === "codex") target = { kind: family, threadId: nativeThreadId };
+            else if (family === "claude-code") {
+              const { claudeSubscriptionTarget } = await import("./trelio-subscription-claude.mjs");
+              target = claudeSubscriptionTarget(evidence);
+            } else if (family === "opencode-desktop") {
+              const { openCodeSubscriptionTarget } = await import("./trelio-subscription-opencode.mjs");
+              target = await openCodeSubscriptionTarget({ sessionId: message.params._meta?.["ai.opencode/sessionID"] })
+                .catch(() => null);
+            } else if (family === "antigravity") {
+              const { consumeAntigravityReceipt } = await import("./trelio-subscription-antigravity.mjs");
+              target = await consumeAntigravityReceipt({ name, input, directory: resolveWorkspaceBridgeConfigDirectory() });
+            } else if (subscriptionTarget?.kind === family) target = subscriptionTarget;
+          }
+          if (taskWatch) {
+            if (!validWatchTarget(target)) {
+              throw new RemoteMcpHostError("SUBSCRIPTION_TARGET_REQUIRED", "Нужен подтверждённый текущий чат.");
             }
             let selection;
             try { selection = taskWatchInput(message.params.arguments); }
             catch {
               throw new RemoteMcpHostError("SUBSCRIPTION_INPUT_INVALID", "Проверьте задачу и параметры подписки.");
             }
-            const prepared = await prepareTaskWatch({ metadata: message.params._meta, clientInfo,
-              toolName: "mcp__trelio__watch_task_events", input: message.params.arguments,
-              signal: callSignal, shareBridgeSession: true });
-            const runtimeSessionId = prepared.runtimeSessionProof?.runtimeSessionId;
-            if (!UUID_PATTERN.test(runtimeSessionId ?? "")) {
-              throw new RemoteMcpHostError("SUBSCRIPTION_ADMISSION_REQUIRED", "Не подтверждена текущая сессия Codex.");
-            }
-            const identity = { origin, threadId: nativeThreadId, runtimeSessionId };
+            const request = { metadata: message.params._meta, clientInfo,
+              toolName: "mcp__trelio__watch_task_events", input, signal: callSignal, shareBridgeSession: true };
+            let runtimeSessionId;
+            if (family === "codex") runtimeSessionId = (await prepareTaskWatch(request)).runtimeSessionProof?.runtimeSessionId;
+            if (family === "claude-code") runtimeSessionId = (await prepareClaudeLocalMcpToolArguments({
+              ...request, evidence })).runtimeSessionProof?.runtimeSessionId;
+            if (family === "deepseek-harness") runtimeSessionId = subscriptionRuntimeSessionId;
+            try { subscriptionWire(target, runtimeSessionId); }
+            catch { throw new RemoteMcpHostError("SUBSCRIPTION_ADMISSION_REQUIRED", "Не подтверждена текущая сессия."); }
+            const identity = family === "codex" ? { origin, threadId: nativeThreadId, runtimeSessionId }
+              : { origin, target, runtimeSessionId };
             const watch = () => runTaskWatch({ ...identity, selection, signal: callSignal });
             try {
-              const result = platform === "win32"
+              const result = family === "codex" && platform === "win32"
                 ? await withNativeCodexBridge(identity, watch, nativeCodexBridgeDependencies ?? {
                   localBridgeDirectory: resolveWorkspaceBridgeConfigDirectory(), readPrivateJsonFile,
                 }) : await watch();
@@ -8776,6 +8803,9 @@ export const handleLocalMcpMessage = async (
               prepareCodexBrowserSession,
               ...(name === TRELIO_WORKSPACE_ACTION_TOOL.name && args?.operation === "secret_browser_fill"
                 && args?.parameters?.observation && { standaloneBrowserOwner }),
+              // Pass an unresolved desktop identity too. A guide can still
+              // be read, but watch must never fall back to a Codex binding.
+              ...(providerWatch && family && family !== "codex" && { subscriptionTarget: target ?? { kind: family } }),
               ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
               ...(nativeCodex && (name === CODEX_PROJECT_SETUP || name === "open_codex_connection_wizard" || name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME)
                 ? { codexFolderSetupClient: true } : {}) });
@@ -9355,6 +9385,7 @@ export const runStdioHost = async ({
         browserConnectionId,
         codexMcpRuntime,
         textCompatibility,
+        ...(environment.TRELIO_WORKSPACE_CLIENT_PROFILE === "antigravity" && { watchClient: "antigravity" }),
         requestClient,
         notifyClient: enqueueResponse,
         codexLegacyMcpMigration,
@@ -10169,6 +10200,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     connection = createHarnessConnection(), prepare = prepareNativeRuntimeToolArguments,
     localMessage = handleLocalMcpMessage,
     desktopNavigation = isDeepseekDesktopHost() ? createDeepseekDesktopNavigation() : null,
+    subscriptionDirectory = resolveWorkspaceBridgeConfigDirectory(),
   } = {}) => {
     // Newer Harness releases are allowed; verify their native API explicitly.
     // Check the native registration surface before catalogue/OAuth/vault I/O;
@@ -10189,6 +10221,10 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     let disposed = false;
     let disposers = [];
     const continuations = createHarnessContinuations();
+    // A Harness CLI shares the native plugin, but cannot prove a Desktop
+    // workspace owner. Never start a scheduler endpoint in that process.
+    let watchHost, disposeWatch;
+    const watchOptions = () => ({ deepseekDesktop: Boolean(disposeWatch), watchClient: "deepseek-harness" });
     if (desktopNavigation) {
       // Use Harness's exact owner-only fetch registry. The Desktop renderer
       // crosses this path with its existing embedded Host connection.
@@ -10227,15 +10263,35 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
             input = continuations.recover(execution.agent, input);
             validateLocalContinuationArguments(input);
           }
-          // Only native Trelio and its existing correlated local dispatcher carry
-          // hook proofs. Setup/recovery and other local tools retain their own ABI.
-          if (server === "trelio" || tool.name === "continue_trelio_local_action") {
+          const taskWatch = server === "trelio_remote_skills" && tool.name === taskWatchTool.name;
+          const skill = server === "trelio_remote_skills" && tool.name === TRELIO_WORKSPACE_ACTION_TOOL.name
+            && watchSkillCall(input);
+          const proof = server === "trelio" || tool.name === "continue_trelio_local_action";
+          let subscription;
+          if (proof || taskWatch || (skill && disposeWatch)) {
             const observed = observeHarnessRuntime(execution);
-            input = await prepare({ ...observed, desktop: desktopNavigation?.hasSession(observed.sessionId) === true,
-              toolName: `mcp__${server}__${tool.name}`, input, signal: execution.signal });
+            const desktop = desktopNavigation?.hasSession?.(observed.sessionId) === true;
+            if ((skill || taskWatch) && desktop && disposeWatch) {
+              // Do not cache this identity on a connection multiplexing many
+              // chats. Missing evidence disables watches, not ordinary reads.
+              try {
+                subscription = { subscriptionTarget: watchHost.deepseekSubscriptionTarget({
+                  threadId: observed.sessionId, ctx, agent: execution.agent,
+                }) };
+              } catch { /* The dispatcher rejects an unconfirmed watch. */ }
+            }
+            if (proof || (taskWatch && subscription)) {
+              const prepared = await prepare({ ...observed, desktop,
+                toolName: taskWatch ? "mcp__trelio__watch_task_events" : `mcp__${server}__${tool.name}`,
+                input, signal: execution.signal });
+              // Preserve the closed task input schema. Only the native
+              // dispatcher can see the session locator, never the model.
+              if (taskWatch) subscription.subscriptionRuntimeSessionId = prepared.runtimeSessionProof?.runtimeSessionId;
+              else input = prepared;
+            }
           }
           if (fippo && server === "trelio") input = discoveryInput(tool.name, input);
-          const receipt = await withPrivateProcessSession(() => call(input, execution.signal, execution), execution.signal);
+          const receipt = await withPrivateProcessSession(() => call(input, execution.signal, execution, subscription), execution.signal);
           if (server === "trelio") continuations.remember(execution.agent, tool.name, raw, receipt);
           const result = fippo ? fippoResult(receipt, tool.name) : receipt;
           const value = projectHarnessMcpResult(result, server === "trelio" ? tool.name : input.parameters?.nativeTool);
@@ -10247,12 +10303,14 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
     });
     const refresh = signal => withPrivateProcessSession(async () => {
       const remote = await connection.listTools(signal);
-      const local = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: ORIGIN, signal, browserConnectionId: transferConnectionId });
+      const local = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" }, {
+        origin: ORIGIN, signal, browserConnectionId: transferConnectionId, ...watchOptions(),
+      });
       if (!Array.isArray(local?.result?.tools)) throw fail("TRELIO_HARNESS_CATALOG_INVALID", "Локальный каталог Fippo недоступен.");
       if (disposed) return;
       const definitions = [
         ...remote.filter(publicTool).map(tool => definition(tool, "trelio", (input, callSignal) => connection.call(tool.name, input, callSignal))),
-        ...local.result.tools.filter(publicTool).map(tool => definition(tool, "trelio_remote_skills", async (input, callSignal, execution) => {
+        ...local.result.tools.filter(publicTool).map(tool => definition(tool, "trelio_remote_skills", async (input, callSignal, execution, subscription) => {
           const confirmHarnessBrowser = desktopNavigation && tool.name === TRELIO_INSTALLATION_DIAGNOSTIC_TOOL_NAME
             ? (companySlug, signal) => desktopNavigation.confirmBrowser(companySlug, observeHarnessRuntime(execution).sessionId, signal)
             : null;
@@ -10260,7 +10318,7 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
             && ["transfer_status", "transfer_cancel"].includes(input.operation);
           const reply = await localMessage({ jsonrpc: "2.0", id: 1, method: "tools/call",
             params: { name: tool.name, arguments: input } }, { origin: ORIGIN, signal: callSignal,
-            browserConnectionId: transferConnectionId,
+            browserConnectionId: transferConnectionId, ...watchOptions(), ...subscription,
             ...((tool.name === TRELIO_BROWSER_TOOL.name || input.operation === "secret_browser_fill")
               && { browserSessionOwnerId: browserOwner(execution) }),
             ...(tracksTransfer && { localTransferOwner: observeHarnessRuntime(execution).sessionId }),
@@ -10315,7 +10373,19 @@ export const { observeHarnessRuntime, harnessToolName, projectHarnessMcpResult,
       void connection.close?.();
       for (const dispose of disposers) dispose();
       disposers = [];
+      return disposeWatch?.();
     });
+    if (typeof desktopNavigation?.hasSession === "function" && typeof ctx.get === "function") {
+      try {
+        await ensurePrivateDirectory(subscriptionDirectory);
+        watchHost = await import("./trelio-subscription-deepseek.mjs");
+        disposeWatch = await watchHost.startDeepseekSubscriptionHost({ ctx, origin: ORIGIN, directory: subscriptionDirectory });
+        if (disposed) return await disposeWatch();
+      } catch {
+        // The authenticated IPC is optional for unrelated Harness tools.
+        // Without a working endpoint the catalogue must not offer a watch.
+      }
+    }
     try { await refresh(); }
     catch (error) {
       // Boot with the explicit recovery tool when no grant exists. A network,
@@ -10725,6 +10795,7 @@ export const createKimiLocalMcpHandler = ({
   // Work profile's guards. An upgrade therefore keeps its exact refusal and
   // waits for a new signed-loader startup instead of switching profiles.
   const response = await localMessage(sanitized, { ...options, runtimeUpgradeRecovery: null,
+    ...(nativeClient === "opencode-desktop" && { watchClient: nativeClient }),
     ...(observeOpen ? { callTool: async (origin, name, args, context) => {
       const result = await (options?.callTool ?? handleToolCall)(origin, name, args, context);
       await observeFolderChat({ origin, result, parameters: args.parameters, signal: context.signal,
@@ -10944,7 +11015,7 @@ export const createMultiToolConnection = ({
   // MultiTool registers a single server. Reuse the common local catalogue,
   // including its live management ACL and isolated encrypted App namespace.
   // A hidden local operation must never fall through to the remote server.
-  const localOptions = { origin, browserConnectionId: transferConnectionId, codexMcpUnified: true,
+  const localOptions = { origin, watchClient: "multitool", browserConnectionId: transferConnectionId, codexMcpUnified: true,
     clientCapabilities, loadCatalogPermissions, readResource };
   const codexSetup = new Set([CODEX_PROJECT_SETUP, "open_codex_connection_wizard", CODEX_CONNECTION_PRESENTATION, CODEX_CONNECTION_ACTION,
     "plan_codex_trelio_hook_routing", "apply_codex_trelio_hook_routing"]);
@@ -10961,9 +11032,9 @@ export const createMultiToolConnection = ({
       properties: Object.fromEntries(fields.map(field => [field, { type: "string", format: "uuid" }])) },
   }));
 
-  const execute = async (name, args, signal, multiToolSkillOwner = null, ownedTransferProgress, requestClient) => {
+  const execute = async (name, args, signal, multiToolSkillOwner = null, ownedTransferProgress, requestClient, subscriptionTarget) => {
     const response = await local({ jsonrpc: "2.0", id: 1, method: "tools/call",
-      params: { name, arguments: args } }, { ...localOptions, signal, requestClient, multiToolSkillOwner, ownedTransferProgress,
+      params: { name, arguments: args } }, { ...localOptions, signal, requestClient, multiToolSkillOwner, ownedTransferProgress, subscriptionTarget,
       textCompatibility: name === TRELIO_LOCAL_ACTION_TOOL.name && args?.parameters?.nativeTool === "get_agent_skill" });
     if (!response?.result) throw multiToolUnavailable();
     return projectDesktopLocalResult(response.result, "multitool", { workspaceToolName: workspaceTool.name, localTool: name });
@@ -10994,24 +11065,27 @@ export const createMultiToolConnection = ({
         || (projectSlug !== undefined && typeof projectSlug !== "string")) throw multiToolUnavailable();
       return projectMultiToolScopeAuthority(await readScope(scope, signal), scope);
     }
+    // The extension signs the original arguments before appending either
+    // receipt. Check both against that same clean input, once each.
+    const { [MULTITOOL_SKILL_RECEIPT_FIELD]: skillReceipt,
+      [MULTITOOL_CHAT_RECEIPT_FIELD]: chatReceipt, ...clean } = args;
+    args = clean;
+    const skill = name === workspaceTool.name && isMultiToolBoundSkillAction(args);
     let multiToolSkillOwner = null;
-    if (Object.hasOwn(args, MULTITOOL_SKILL_RECEIPT_FIELD)) {
-      const { [MULTITOOL_SKILL_RECEIPT_FIELD]: receipt, ...input } = args;
-      args = input;
-      if (name === workspaceTool.name && isMultiToolBoundSkillAction(args)) {
-        multiToolSkillOwner = await consumeSkillReceipt(receipt, args);
-        if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
-      }
+    if (skillReceipt !== undefined && skill) {
+      multiToolSkillOwner = await consumeSkillReceipt(skillReceipt, args);
+      if (!multiToolSkillOwner) throw new RemoteMcpHostError("TRELIO_MULTITOOL_CHAT_BINDING_INVALID");
     }
-    let chat = null;
-    if (Object.hasOwn(args, MULTITOOL_CHAT_RECEIPT_FIELD)) {
-      const { [MULTITOOL_CHAT_RECEIPT_FIELD]: receipt, ...input } = args;
-      args = input;
-      if (name === multiToolRoutes.open.name || (name === workspaceTool.name && args.operation === "open")) {
-        try {
-          chat = await consumeChatReceipt(receipt, args);
-        } catch { /* Navigation is optional; never trust the raw receipt instead. */ }
-      }
+    let chat = null, subscriptionTarget;
+    if (chatReceipt !== undefined && (name === multiToolRoutes.open.name || (name === workspaceTool.name && args.operation === "open")
+      || skill || name === taskWatchTool.name)) {
+      try {
+        chat = await consumeChatReceipt(chatReceipt, args);
+        if (chat && (skill || name === taskWatchTool.name)) {
+          const { multiToolSubscriptionTarget } = await import("./trelio-subscription-opencode.mjs");
+          subscriptionTarget = multiToolSubscriptionTarget(chat);
+        }
+      } catch { /* Navigation is optional. A watch still requires verified evidence. */ }
     }
     const operation = Object.keys(multiToolRoutes).find(key => multiToolRoutes[key].name === name);
     if (operation) {
@@ -11028,7 +11102,7 @@ export const createMultiToolConnection = ({
           throw multiToolUnavailable();
         }
       }
-      const result = await execute(name, args, signal, multiToolSkillOwner, ownedTransferProgress, requestClient);
+      const result = await execute(name, args, signal, multiToolSkillOwner, ownedTransferProgress, requestClient, subscriptionTarget);
       // Some recoveries carry an explicit directory in a server-issued
       // envelope. Preserve that exact action and the shared response.
       if (name === workspaceTool.name) await linkObservedOpen(result, args.operation, args.parameters, chat, signal);

@@ -4,6 +4,7 @@
 import crypto from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import path from "node:path";
+import { oauthWatch } from "./trelio-subscription-target.mjs";
 import { TASK_SOURCE } from "./trelio-task-events.mjs";
 import { ACCOUNT_CAPABILITY } from "./trelio-skill-accounts.mjs";
 
@@ -333,7 +334,7 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
   // carries predicates, never a client identifier, command, path or identity.
   async function command({ owner, target, runtimeSessionId, subscriptionGrant, binding, run }, args, input) {
     const [verb, id] = args;
-    if (!runtimeSessionId || !clients.has(target.kind)) fail("SUBSCRIPTION_TARGET_REQUIRED");
+    if (!clients.has(target.kind) || (!runtimeSessionId && !oauthWatch(target.kind))) fail("SUBSCRIPTION_TARGET_REQUIRED");
     if (verb === "help" && args.length === 1 && input === undefined) return help(owner.skillId);
     const owns = r => sameSubscriptionScope(r.owner, owner) && same(r.target, target);
     if (verb === "start") {
@@ -587,7 +588,8 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
 
   async function deliver(group, batch) {
     const target = group[0].target;
-    const adapter = clients.get(target.kind);
+    const client = clients.get(target.kind);
+    const adapter = client?.forBinding ? client.forBinding(group[0].binding) : client;
     const queued = [];
     try {
       if (!adapter) return;
@@ -613,29 +615,39 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
     }
   }
 
-  async function drain() {
+  // The host timer belongs to the entire origin. One long CLI turn in
+  // the base pairing must not suspend the other clients' minute ticks.
+  // The exclusive lock is shared by all sealed slots in this journal.
+  // Each tick keeps its own account, grant, cursor and read cache.
+  async function tick(active, failDelivery) {
+    const rows = await transaction(async (rows, commit, empty) => {
+      if (empty()) await scheduler.remove();
+      return rows;
+    });
+    const time = now();
+    // A redirected Windows app and the scheduler may have different
+    // LOCALAPPDATA. Only group IPC messages for the same authenticated store.
+    // Keep legacy Codex batching across its temporary session locators.
+    const groups = Map.groupBy(rows.filter(row => row.event || due(row, time)), row =>
+      JSON.stringify([row.target, clients.get(row.target.kind)?.forBinding ? row.binding : null]));
+    for (const key of active.keys()) groups.delete(key);
+    const batch = { time, scans: new Map(), reads: new Map(), remaining: groups.size };
+    for (const [key, group] of groups) {
+      active.set(key, deliver(group, batch).catch(failDelivery).finally(() => active.delete(key)));
+    }
+  }
+
+  async function drain(peers = []) {
     await storage.exclusive(async () => {
-      // A client may have to hold a native writer until its turn completes.
-      // While it runs, keep the minute cadence for other chats. OS schedulers
-      // suppress parallel instances. Do not keep an idle process alive.
       const active = new Map();
       let failed;
+      const report = error => { failed ??= error; };
+      const ticks = new Set([tick, ...peers.map(peer => peer.tick)]);
       try {
         do {
-          const rows = await transaction(async (rows, commit, empty) => {
-            if (empty()) await scheduler.remove();
-            return rows;
-          });
-          // Минутный таймер лишь читает локальный журнал. Если срок ещё
-          // не наступил, не вызываем ни resolve-v2, ни сам навык. Квитанции
-          // занятого чата можно сверить на ближайшем тике без нового monitor.
-          const time = now();
-          const groups = Map.groupBy(rows.filter(row => row.event || due(row, time)), r => JSON.stringify(r.target));
-          for (const key of active.keys()) groups.delete(key);
-          const batch = { time, scans: new Map(), reads: new Map(), remaining: groups.size };
-          for (const [key, group] of groups) {
-            active.set(key, deliver(group, batch).catch(error => { failed ??= error; })
-              .finally(() => active.delete(key)));
+          for (const refresh of ticks) {
+            try { await refresh(active, report); }
+            catch (error) { ticks.delete(refresh); report(error); }
           }
           if (!active.size) break;
           let timer;
@@ -654,5 +666,5 @@ export function subscriptionService({ storage, source, clients, scheduler, autho
       if (failed) throw failed;
     });
   }
-  return { command, drain, cancelLocalTask };
+  return { command, drain, tick, cancelLocalTask };
 }

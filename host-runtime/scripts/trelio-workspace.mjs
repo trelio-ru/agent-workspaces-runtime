@@ -34,6 +34,7 @@ import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserCont
   BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge,
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
+import { subscriptionProfile, subscriptionWire, validWatchTarget } from "./trelio-subscription-target.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT, SkillAccountError, LEGACY_SKILL_ACCOUNT_PROFILES, NATIVE_SKILL_ACCOUNT_PROFILES, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
@@ -10455,7 +10456,7 @@ async function openSubscriptionJournal(origin) {
   const { subscriptionJournal } = await import("./trelio-subscriptions.mjs");
   const directory = process.platform === "win32"
     ? resolveWorkspaceBridgeConfigDirectory({ environment: { USERPROFILE: os.userInfo().homedir } })
-    : CONFIG_DIRECTORY;
+    : skillProfileDirectory("base");
   return subscriptionJournal({ origin, directory, read: readPrivateJsonFile, write: writePrivateJsonFile,
     lock: withBrowserAccountState });
 }
@@ -10497,10 +10498,10 @@ export async function authorizeSubscription({
 } = {}) {
   const { subscriptionIdentity, sameSubscriptionScope, reviewedSubscriptionPackage } = await import("./trelio-subscriptions.mjs");
   const denied = () => { throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED"); };
-  if (!runtimeSessionId || target?.kind !== "codex" || !target.threadId) denied();
+  const wire = subscriptionWire(target, runtimeSessionId);
   const { companyId, projectId, skillId, accountId } = owner;
   const { threadId } = target;
-  const subscription = { threadId, ...(subscriptionGrant !== undefined && { grant: requireSubscriptionGrant(subscriptionGrant) }) };
+  const subscription = { ...wire, ...(subscriptionGrant !== undefined && { grant: requireSubscriptionGrant(subscriptionGrant) }) };
   const resolve = releaseId => resolveAgentSkillRuntimeWithDeviceConsent({
     origin, token, companyId, projectId, skillId, releaseId, admission: { runtimeSessionId }, subscription,
   }, { requestFn, collectConsentFn: denied, prepareEncryptedConsentFn: denied });
@@ -10511,7 +10512,7 @@ export async function authorizeSubscription({
   const firstResolve = async () => {
     try { return await resolve(owner.releaseId); }
     catch (error) {
-      if (subscriptionGrant !== undefined || !(error instanceof TrelioApiError) || error.statusCode !== 409
+      if (target.kind !== "codex" || subscriptionGrant !== undefined || !(error instanceof TrelioApiError) || error.statusCode !== 409
         || error.code !== "TRELIO_RUNTIME_HOOK_REQUIRED" || error.payload?.reason !== "expired"
         || !["runtime_session_unavailable", "runtime_session_ended", "runtime_session_expired"].includes(error.payload.expiredCause)) throw error;
       const active = await currentSession({ origin, threadId, configDirectory: bridgeDirectory });
@@ -10567,11 +10568,30 @@ const postTaskEvents = (origin, token, signal) => async body => {
   return result.json();
 };
 
-export async function watchTaskEvents({ origin, threadId, runtimeSessionId, selection, signal }) {
-  if (currentWorkspaceExecutionProfile() || WORKSPACE_CLIENT_PROFILE) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+// One timer and encrypted journal, with a separate authenticated slot for
+// each pairing. The outer index can only select an existing OS store. It
+// cannot move rows, live grants or provider accounts between those slots.
+async function subscriptionBinding(origin, target, runtimeSessionId) {
+  if (process.platform !== "win32") {
+    const profile = subscriptionProfile(target.kind);
+    return profile ? "desktop:" + profile : undefined;
+  }
+  const { saveSubscriptionBridge } = await import("./trelio-runtime-chat-binding.mjs");
+  return saveSubscriptionBridge({ origin, target, threadId: target.threadId, runtimeSessionId,
+    configDirectory: skillProfileDirectory("base") }, { writePrivateJsonFile });
+}
+
+const checkWatchProfile = target => {
+  if (currentWorkspaceExecutionProfile() || !validWatchTarget(target)
+    || WORKSPACE_CLIENT_PROFILE !== subscriptionProfile(target.kind)) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+};
+
+export async function watchTaskEvents({ origin, threadId, target: observed, runtimeSessionId, selection, signal }) {
   const { authorizeTaskWatch } = await import("./trelio-task-events.mjs");
   const { codexSubscriptionTarget } = await import("./trelio-subscription-codex.mjs");
-  const target = codexSubscriptionTarget({ threadId });
+  const target = observed ?? codexSubscriptionTarget({ threadId });
+  checkWatchProfile(target);
+  subscriptionWire(target, runtimeSessionId);
   const token = await requireToken(origin, { signal });
   const service = await communicationSubscriptions(origin, token, await openSubscriptionJournal(origin));
   if (selection.args[0] === "cancel") {
@@ -10583,13 +10603,24 @@ export async function watchTaskEvents({ origin, threadId, runtimeSessionId, sele
     postTaskEvents(origin, token, signal));
   // On Windows record the same protected store as the skill scheduler.
   // The index contains paths only and survives the end of this session.
-  if (process.platform === "win32" && ["start", "resume"].includes(selection.args[0])) {
-    context.binding = await (await import("./trelio-runtime-chat-binding.mjs")).saveSubscriptionBridge({
-      origin, threadId, runtimeSessionId, configDirectory: CONFIG_DIRECTORY,
-    }, { writePrivateJsonFile });
+  if (["start", "resume"].includes(selection.args[0])) {
+    context.binding = await subscriptionBinding(origin, target, runtimeSessionId);
   }
   signal?.throwIfAborted();
   return service.command(context, selection.args, selection.input);
+}
+
+export function subscriptionHostDirectory(kind, bound, platform = process.platform) {
+  const profile = subscriptionProfile(kind);
+  let directory;
+  if (platform === "win32") {
+    const root = bound?.configDirectory;
+    if (!root || bound.bridgeDirectory !== (profile ? path.win32.join(root, "native-clients", profile) : root))
+      throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+    directory = bound.bridgeDirectory;
+  } else directory = skillProfileDirectory(profile ?? "base");
+  const paths = platform === "win32" ? path.win32 : path.posix;
+  return kind === "multitool" ? paths.join(directory, "skill-call-receipts") : directory;
 }
 
 async function communicationSubscriptions(origin, token, journal, bindings = new Map()) {
@@ -10611,8 +10642,32 @@ async function communicationSubscriptions(origin, token, journal, bindings = new
     return authorizeSubscription({ origin, token, owner, target, runtimeSessionId, subscriptionGrant,
       configDirectory: bound?.configDirectory, bridgeDirectory: bound?.bridgeDirectory });
   };
+  // Do not start a client, resolve an executable or open a socket during
+  // discovery. Load the selected transport only for an admitted delivery.
+  const lazy = load => {
+    let pending;
+    return Object.fromEntries(["enqueue", "wake", "reconcile"].map(method =>
+      [method, async (...args) => (await (pending ??= load()))[method](...args)]));
+  };
+  // Resolve the locator only after the row's live authorization. In
+  // particular, a scheduler with a different LOCALAPPDATA must use the
+  // original bridge which owns the SDK capability, never the timer's vault.
+  const ipc = (kind, create) => ({
+    forBinding: binding => lazy(() => create({ origin,
+      directory: subscriptionHostDirectory(kind, bindings.get(binding)) })),
+  });
   return subscriptionService({ storage: journal.connect(token), source, authorize,
-    clients: new Map([["codex", codexSubscriptionDelivery]]),
+    clients: new Map([
+      ["codex", codexSubscriptionDelivery],
+      ["claude-code", lazy(async () => (await import("./trelio-subscription-claude.mjs")).claudeSubscriptionDelivery)],
+      ["opencode-desktop", lazy(async () => (await import("./trelio-subscription-opencode.mjs")).openCodeSubscriptionDelivery)],
+      ["multitool", ipc("multitool", async options => (await import("./trelio-subscription-opencode.mjs"))
+        .multiToolSubscriptionDelivery(options))],
+      ["deepseek-harness", ipc("deepseek-harness", async options => (await import("./trelio-subscription-deepseek.mjs"))
+        .deepseekSubscriptionDelivery(options))],
+      ["antigravity", ipc("antigravity", async options => (await import("./trelio-subscription-antigravity.mjs"))
+        .antigravityDelivery(options))],
+    ]),
     scheduler: {
       ensure: async () => ensureSubscriptionScheduler({ origin, loaderPath: await resolveHostRuntimeLoader() }),
       remove: () => removeSubscriptionScheduler({ origin }),
@@ -10640,18 +10695,36 @@ async function drainCommunicationSubscriptions(origin) {
     }
   }
   let unavailable;
+  if (process.platform !== "win32") {
+    // No keychain enumeration. An inactive desktop must not prompt for a
+    // password or initiate login. Only read accounts named by active rows.
+    const keys = new Set(await journal.keys());
+    for (const profile of ["opencode-desktop", "multitool", "antigravity"]) {
+      const key = "desktop:" + profile;
+      if (!keys.has(key)) continue;
+      try {
+        const token = USE_MACOS_KEYCHAIN
+          ? await readMacosBridgeSessionToken(BRIDGE_SESSION_KEYCHAIN_SERVICE,
+            workspaceBridgeCredentialAccount(origin, { TRELIO_WORKSPACE_CLIENT_PROFILE: profile }))
+          : (await readPrivateJsonFile(path.join(skillProfileDirectory(profile), "credentials.json")))[origin]?.bridgeSessionToken;
+        if (!token) continue;
+        if (!pairings.has(token)) pairings.set(token, new Map());
+        pairings.get(token).set(key, { profile });
+      } catch (error) { unavailable ??= error; }
+    }
+  }
   try {
     const local = await readExistingBridgeSessionToken(origin);
     if (local && !pairings.has(local)) pairings.set(local, new Map());
   } catch (error) { unavailable = error; }
   // Сбой одного хранилища не должен остановить все очереди Windows.
   // Возвращаем ошибку после независимых проходов, без повтора доставок.
+  const services = [];
   for (const [token, bindings] of pairings) {
-    try {
-      const service = await communicationSubscriptions(origin, token, journal, bindings);
-      await service.drain();
-    } catch (error) { unavailable ??= error; }
+    try { services.push(await communicationSubscriptions(origin, token, journal, bindings)); }
+    catch (error) { unavailable ??= error; }
   }
+  if (services.length) await services[0].drain(services.slice(1));
   if (unavailable) throw unavailable;
 }
 
@@ -10663,7 +10736,7 @@ const skillCommand = async (
   options,
   positional,
   { grantedEnvironment = {}, grantedStdin = null, refreshAdmission = false,
-    browserText, skillInput, multiToolSkillOwner, requireMultiToolBrowserOwner = false } = {},
+    browserText, skillInput, multiToolSkillOwner, subscriptionTarget, requireMultiToolBrowserOwner = false } = {},
 ) => {
   const skillSubcommand = positional[0];
   const secretAccountSelector = skillSubcommand === "run" ? splitSkillSecretAccountArguments(positional.slice(1)) : null;
@@ -10736,17 +10809,19 @@ const skillCommand = async (
     ? splitAccountArguments(secretAccountSelector?.providerArguments ?? positional.slice(1)).providerArguments : [];
   const watching = watchArgs[0] === "watch";
   if (watching && (secretAccountSelector || browserText !== undefined || currentWorkspaceExecutionProfile()
-    || grantedStdin !== null || Object.keys(grantedEnvironment).length || !runtimeSessionId
-    || WORKSPACE_CLIENT_PROFILE || compatibility.skillRuntimeResolveVersion !== 2)) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
-  // Только проверенная привязка foreground-запроса выбирает чат. Модель не
-  // передаёт ни threadId, ни закрытый допуск. Он нужен сразу при регистрации,
-  // даже если первая проверка наступит уже после конца сессии.
-  const subscriptionThread = watching && ["start", "resume"].includes(watchArgs[1])
-    ? (await import("./trelio-subscription-codex.mjs")).codexSubscriptionTarget({
+    || grantedStdin !== null || Object.keys(grantedEnvironment).length
+    || compatibility.skillRuntimeResolveVersion !== 2)) throw new Error("SUBSCRIPTION_ADMISSION_REQUIRED");
+  // Use only this call's native observation. Missing desktop evidence never
+  // selects a different profile, a last-used project or a user-provided ID.
+  const watchTarget = watching ? subscriptionTarget
+    ?? (await import("./trelio-subscription-codex.mjs")).codexSubscriptionTarget({
       threadId: nativeCodexBridge()?.threadId ?? await readRuntimeChatBinding({
         configDirectory: resolveWorkspaceBridgeConfigDirectory(), origin, runtimeSessionId, readPrivateJsonFile,
       }),
     }) : null;
+  if (watching) checkWatchProfile(watchTarget);
+  const subscriptionThread = watching && ["start", "resume"].includes(watchArgs[1])
+    ? subscriptionWire(watchTarget, runtimeSessionId) : null;
   const cachedAdmission = refreshAdmission || secretAccountSelector || requestAccountScope || watching ? null
     : await readRuntimeSkillAdmission(admissionKey, token);
   const admissionCheckedAt = Date.now();
@@ -10764,7 +10839,7 @@ const skillCommand = async (
     });
     const response = await resolveAgentSkillRuntimeWithDeviceConsent({
       origin, token, companyId, projectId, skillId, releaseId, admission, requestAccountScope,
-      subscription: subscriptionThread && { threadId: subscriptionThread.threadId },
+      subscription: subscriptionThread,
     });
     rawResolution = await response.json();
   }
@@ -10805,7 +10880,7 @@ const skillCommand = async (
   // recursion cannot repeat because refreshAdmission bypasses this snapshot.
   if (cachedAdmission && !cachedDirectory) {
     return skillCommand(origin, options, positional, {
-      grantedEnvironment, grantedStdin, browserText, skillInput, multiToolSkillOwner, requireMultiToolBrowserOwner, refreshAdmission: true,
+      grantedEnvironment, grantedStdin, browserText, skillInput, multiToolSkillOwner, subscriptionTarget, requireMultiToolBrowserOwner, refreshAdmission: true,
     });
   }
   let runtimeDirectory;
@@ -10865,7 +10940,7 @@ const skillCommand = async (
   // Signed setup always refreshes company config and admission, including a
   // verified package cache hit. The value endpoint repeats every live gate.
   if (setupCommand && cachedAdmission) {
-    return skillCommand(origin, options, positional, { multiToolSkillOwner, requireMultiToolBrowserOwner, refreshAdmission: true });
+    return skillCommand(origin, options, positional, { multiToolSkillOwner, subscriptionTarget, requireMultiToolBrowserOwner, refreshAdmission: true });
   }
   if (!cachedAdmission && !requestAccountScope && !watching) {
     await saveRuntimeSkillAdmission(admissionKey, token, admissionResolution, admissionCheckedAt);
@@ -10882,7 +10957,7 @@ const skillCommand = async (
     // cache key and device consent keep the real runtimeSessionId above.
     ...(multiToolSkillOwner && (artifactForCache.parsedPackage.browserSession || controllerCommand)
       ? { browserChatOwner: multiToolSkillOwner } : {}),
-    codexThreadId: subscriptionThread?.threadId ?? nativeCodexBridge()?.threadId ?? (runtimeSessionId ? await readRuntimeChatBinding({
+    codexThreadId: (watchTarget?.kind === "codex" ? watchTarget.threadId : null) ?? nativeCodexBridge()?.threadId ?? (runtimeSessionId ? await readRuntimeChatBinding({
         configDirectory: resolveWorkspaceBridgeConfigDirectory(), origin, runtimeSessionId, readPrivateJsonFile,
       }) : null),
     localIdentity: resolution.localIdentity,
@@ -10907,10 +10982,12 @@ const skillCommand = async (
     const relativePath = guidePaths[part];
     if (!relativePath) throw invalid();
     const file = artifactForCache.parsedPackage.files.find(entry => entry.path === relativePath);
-    // Discovery for an eligible Codex call lives beside the signed guide,
+    // Discovery for an eligible local call lives beside the signed guide,
     // outside its immutable text and digest. No additional tools/list budget,
     // account access or background registration just to discover the command.
-    const showWatch = part === 0 && executionContext.codexThreadId && !WORKSPACE_CLIENT_PROFILE
+    const showWatch = part === 0 && (subscriptionTarget
+      ? validWatchTarget(subscriptionTarget) && WORKSPACE_CLIENT_PROFILE === subscriptionProfile(subscriptionTarget.kind)
+      : executionContext.codexThreadId && !WORKSPACE_CLIENT_PROFILE)
       && !currentWorkspaceExecutionProfile() && resolution.trust.level === "platform_verified"
       && (await import("./trelio-subscriptions.mjs")).reviewedSubscriptionPackage(artifactForCache);
     const stdout=`${JSON.stringify({
@@ -10950,21 +11027,17 @@ const skillCommand = async (
   }
   if (watching) {
     const { subscriptionIdentity, subscriptionOwner } = await import("./trelio-subscriptions.mjs");
-    const { codexSubscriptionTarget } = await import("./trelio-subscription-codex.mjs");
     // Список и отмена используют только локальный журнал. Для запуска и
     // возобновления проверяем декларацию из того же подписанного пакета,
     // который будет читать источник. В ответе resolve этих байтов ещё нет.
     const identify = ["list", "cancel"].includes(runtimeArguments[1]) ? subscriptionIdentity : subscriptionOwner;
     const owner = identify({ ...resolution, artifact: artifactForCache },
       admissionResolution.personalAccount, executionContext.account?.id);
-    const target = codexSubscriptionTarget({ threadId: executionContext.codexThreadId });
+    const target = watchTarget;
     const journal = await openSubscriptionJournal(origin);
     const service = await communicationSubscriptions(origin, token, journal);
     const subscriptionGrant = subscriptionThread ? requireSubscriptionGrant(admissionResolution.subscriptionGrant) : undefined;
-    const binding = subscriptionThread && process.platform === "win32"
-      ? await (await import("./trelio-runtime-chat-binding.mjs")).saveSubscriptionBridge({
-        origin, threadId: target.threadId, runtimeSessionId, configDirectory: CONFIG_DIRECTORY,
-      }, { writePrivateJsonFile }) : undefined;
+    const binding = subscriptionThread ? await subscriptionBinding(origin, target, runtimeSessionId) : undefined;
     const result = await service.command({ owner, target, runtimeSessionId, binding, subscriptionGrant,
       run: subscriptionReader({ artifact: artifactForCache, runtimeDirectory, executionContext }) },
     runtimeArguments.slice(1), skillInput);
@@ -22779,6 +22852,14 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2)) 
   const { command, options, positional } = parseArguments(rawArguments);
   const origin = normalizeOrigin(options.origin || DEFAULT_ORIGIN);
 
+  if (command === "antigravity-subscription-host" || command === "antigravity-subscription-hook") {
+    // The native hook and sidecar are independent signed-loader processes.
+    // Never substitute a project directory or accept a path from the caller.
+    const directory = skillProfileDirectory("antigravity");
+    await ensurePrivateDirectory(directory);
+    const { runAntigravityBridge } = await import("./trelio-subscription-antigravity.mjs");
+    return runAntigravityBridge({ command, directory, origin });
+  }
   if (command === "cloud") return runCloudAction(origin, positional[0]);
   if (command === "codex" || command === "claude") {
     const exactInstall = rawArguments.length === 2 || rawArguments.length === 3 && rawArguments[2] === "--migrate-plugin";
@@ -22826,7 +22907,7 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2)) 
       const receiptDirectory = multiToolSkillReceiptDirectory();
       await ensurePrivateDirectory(receiptDirectory);
       await pruneMultiToolSkillCallReceipts(receiptDirectory).catch(() => {});
-      const source = buildMultiToolExtensionSource(await fs.realpath(receiptDirectory), await fs.realpath(options.folder));
+      const source = buildMultiToolExtensionSource(await fs.realpath(receiptDirectory), await fs.realpath(options.folder), origin);
       process.stdout.write(`${JSON.stringify({ schemaVersion: 1, scope, source })}\n`);
     } else {
       throw new Error("Команда multitool поддерживает install и extension --folder <папка>.");
@@ -22892,7 +22973,12 @@ export const runWorkspaceCommand = async (rawArguments = process.argv.slice(2)) 
     const browserText = browserPipe === true ? await readSkillBrowserText(process.stdin) : undefined;
     const skillInput = skillPipe === true ? await readSkillInput(process.stdin) : undefined;
     const multiToolSkillOwner = WORKSPACE_CLIENT_PROFILE === "multitool" ? process.env.TRELIO_MULTITOOL_SKILL_OWNER : undefined;
-    return skillCommand(origin, options, positional, { browserText, skillInput, multiToolSkillOwner,
+    // The MCP host removes inherited hints before each bridge invocation.
+    // Consume this local routing value here. Never forward it to a provider.
+    const targetJson = process.env.TRELIO_SUBSCRIPTION_TARGET;
+    delete process.env.TRELIO_SUBSCRIPTION_TARGET;
+    const subscriptionTarget = targetJson ? JSON.parse(targetJson) : undefined;
+    return skillCommand(origin, options, positional, { browserText, skillInput, multiToolSkillOwner, subscriptionTarget,
       requireMultiToolBrowserOwner: WORKSPACE_CLIENT_PROFILE === "multitool" });
   } else if (command === "secret") {
     if (positional[0] === "set") {

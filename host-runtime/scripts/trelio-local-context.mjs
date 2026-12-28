@@ -11059,7 +11059,7 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
   options.signal?.throwIfAborted();
   await assertWorkspaceBridgeFilesAvailable();
   try {
-    const { TRELIO_MULTITOOL_SKILL_OWNER: _previous, TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS: _accountDiagnostics,
+    const { TRELIO_SUBSCRIPTION_TARGET: _inheritedTarget, TRELIO_MULTITOOL_SKILL_OWNER: _previous, TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS: _accountDiagnostics,
       ...environment } = nativeCodexBridge()
       ? nativeCodexBridgeChildEnvironment() : process.env;
     // A local MCP server handles several chats. Pass only this invocation's
@@ -11072,6 +11072,10 @@ const runWorkspaceBridge = async (origin, argumentsList, options = {}) => {
         // Negotiate the reserved diagnostic exit only on the regular skill
         // route. No provider argument can opt a Secret or another route in.
         env: { ...environment,
+          // This envelope is private to the direct bridge child. Never let
+          // inherited identity select a chat on behalf of a later request.
+          ...(options.subscriptionTarget && argumentsList[0] === "skill" && argumentsList[1] === "run"
+            && { TRELIO_SUBSCRIPTION_TARGET: JSON.stringify(options.subscriptionTarget) }),
           ...(options.multiToolSkillOwner && { TRELIO_MULTITOOL_SKILL_OWNER: options.multiToolSkillOwner }),
           ...(options.onProgress && { TRELIO_BRIDGE_TRANSFER_PROGRESS: "1" }),
           ...(argumentsList[0] === "skill" && argumentsList[1] === "run" && { TRELIO_BRIDGE_ACCOUNT_DIAGNOSTICS: "1" }) },
@@ -12454,7 +12458,7 @@ export const executeTrelioWorkspaceActionOperation = async (
     resolveRunRootDirectory = resolveRegisteredWorkspaceRootDirectory,
     selectOpenRecovery,
     codexThreadId = null,
-    multiToolSkillOwner = null,
+    multiToolSkillOwner = null, subscriptionTarget = null,
     standaloneBrowserOwner = null,
     managedBrowserFill = false,
   } = {},
@@ -12521,6 +12525,7 @@ export const executeTrelioWorkspaceActionOperation = async (
       // This also preserves dedicated Secret checkout without putting the
       // checkout, its value or the browser owner into a model argument.
       ...(multiToolSkillOwner ? { multiToolSkillOwner } : {}),
+      ...(invocation.operation === "skill_run" && subscriptionTarget && { subscriptionTarget }),
     });
     const openingRun = invocation.operation === "open";
     const includeAuthorityReadPlan = (openingRun || invocation.operation === "inspect");

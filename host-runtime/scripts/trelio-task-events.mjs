@@ -3,6 +3,8 @@
 // The task is always explicit, including a prerequisite in another project.
 import { isDeepStrictEqual } from "node:util";
 
+import { subscriptionWire } from "./trelio-subscription-target.mjs";
+
 export const TASK_SOURCE = "fippo-task";
 const kinds = ["comment", "status", "file", "completed"];
 const actions = ["start", "list", "cancel", "resume"];
@@ -13,7 +15,7 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 
 export const taskWatchTool = {
   name: "watch_task_events",
-  description: "Watch one Fippo task in this Codex chat. Use completed on the prerequisite task. Start requires events and mode. Once delivers the first matching batch. Poll every 5 minutes by default. Cancel/resume require subscriptionId. Only register when authorized.",
+  description: "Watch one Fippo task in this chat. Use completed on the prerequisite task. Start requires events and mode. Once delivers the first matching batch. Poll every 5 minutes by default. Cancel/resume require subscriptionId. Only register when authorized.",
   inputSchema: {
     type: "object", additionalProperties: false,
     required: ["action", "companySlug", "projectSlug", "taskNumber"],
@@ -59,11 +61,11 @@ const validGrant = value => typeof value === "string" && value.length > 0;
 // the same scan. The signed grant is scoped to the immutable task + device,
 // and may outlive this chat's active turn. It never leaves the sealed book.
 export async function authorizeTaskWatch({ locator, owner, target, runtimeSessionId, subscriptionGrant }, post) {
-  if (!uuid(runtimeSessionId) || target?.kind !== "codex" || !uuid(target.threadId)
-    || (owner && !validGrant(subscriptionGrant))) denied();
+  const identity = subscriptionWire(target, runtimeSessionId);
+  if (owner && !validGrant(subscriptionGrant)) denied();
   const request = async fields => post({
-    ...locator, runtimeSessionId, subscription: {
-      threadId: target.threadId, ...(subscriptionGrant && { grant: subscriptionGrant }),
+    ...locator, ...(runtimeSessionId && { runtimeSessionId }), subscription: {
+      ...identity, ...(subscriptionGrant && { grant: subscriptionGrant }),
     }, ...fields,
   });
   const identify = data => {

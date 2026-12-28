@@ -10185,8 +10185,10 @@ function subscriptionFixture(skillId = "email-imap-smtp") {
       const body = JSON.parse(options.body);
       calls.push(body.expectedReleaseId);
       assert.deepEqual(body, { companyId: owner.companyId, projectId: owner.projectId, skillId,
-        runtimeSessionId: input.runtimeSessionId, expectedReleaseId: calls.length === 1 ? owner.releaseId : payload.releaseId,
-        subscription: { threadId: input.target.threadId, ...(input.subscriptionGrant && { grant: input.subscriptionGrant }) } });
+        ...(input.runtimeSessionId && { runtimeSessionId: input.runtimeSessionId }),
+        expectedReleaseId: calls.length === 1 ? owner.releaseId : payload.releaseId,
+        subscription: { ...(input.target.kind !== "codex" && { clientFamily: input.target.kind }),
+          threadId: input.target.threadId, ...(input.subscriptionGrant && { grant: input.subscriptionGrant }) } });
       if (body.expectedReleaseId !== payload.releaseId) throw changed(payload.releaseId);
       return Response.json(payload);
     },
@@ -10230,6 +10232,25 @@ for (const skillId of ["email-imap-smtp", "telegram-mtproto", "whatsapp-web"]) {
     assert.equal((await run()).subscriptionGrant, payload.subscriptionGrant);
   });
 }
+
+test("subscription upgrades every native family on all three signed sources without leaking local targeting data", async () => {
+  for (const kind of ["claude-code", "deepseek-harness", "multitool", "opencode-desktop", "antigravity"]) {
+    const session = ["claude-code", "deepseek-harness"].includes(kind);
+    const threadId = ["multitool", "opencode-desktop"].includes(kind) ? "ses_abcd123"
+      : (kind === "deepseek-harness" ? "session-" : "") + randomUUID();
+    for (const skillId of ["email-imap-smtp", "telegram-mtproto", "whatsapp-web"]) {
+      const { input, calls, owner, payload, run } = subscriptionFixture(skillId);
+      input.target = { kind, threadId, directory: "never-on-wire" };
+      if (!session) input.runtimeSessionId = null;
+      input.subscriptionGrant = "scoped-original";
+      assert.equal((await run()).subscriptionGrant, payload.subscriptionGrant);
+      assert.deepEqual(calls, [owner.releaseId, payload.releaseId, "package", "account"]);
+      input.runtimeSessionId = session ? undefined : randomUUID();
+      await assert.rejects(run, /SUBSCRIPTION_ADMISSION_REQUIRED/u);
+      assert.equal(calls.length, 4);
+    }
+  }
+});
 
 test("an older WhatsApp release with no declaration cannot start a background account session", async () => {
   const fixture = subscriptionFixture("whatsapp-web");
