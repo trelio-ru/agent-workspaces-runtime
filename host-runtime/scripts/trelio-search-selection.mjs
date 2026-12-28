@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { TrelioLocalContextError } from "./trelio-local-context-error.mjs";
 import { connectionResource } from "./trelio-runtime-chat-binding.mjs";
 import { isDeepStrictEqual } from "node:util";
 
@@ -6,8 +7,14 @@ import { isDeepStrictEqual } from "node:util";
 // These refs are process-local correlations, not capabilities. Every eventual
 // read still executes its live company/object ACL and accepted-head guards.
 const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
-const fail = () => { throw Object.assign(new Error("Search selection is unavailable or does not match this route. Repeat the search and select again, or supply the complete explicit locator."),
-  { code: "LOCAL_CONTEXT_SELECTION_STALE" }); };
+const fail = () => {
+  const error = new TrelioLocalContextError("LOCAL_CONTEXT_SELECTION_STALE",
+    "Search selection is unavailable or does not match this route. Repeat the search and select again, or supply the complete explicit locator.");
+  // An invalid selection reference has a specific recovery instruction for
+  // the caller. The telemetry contract only accepts the broader input code.
+  error.diagnosticCode = "LOCAL_CONTEXT_INVALID_INPUT";
+  throw error;
+};
 
 export const createLocalSearchSelections = ({ now = Date.now, maximumEntries = 256, ttlMs = 600000 } = {}) => {
   const entries = new Map();

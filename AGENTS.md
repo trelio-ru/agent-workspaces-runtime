@@ -2586,6 +2586,8 @@ namespace команд и URI карточек доступны старым к�
   `TRELIO_AGENT_WORKSPACES_PLUGIN_ROOT`; plugin source не vendored.
 - Исходные args, checkpoint binding и search selection исполняются по
   [контракту](docs/agent-workspace-runtime.md#исходные-аргументы-local-continuation).
+  Проверяй код отказа и в JSON-RPC, и в диагностике. Сохраняй границу
+  доверия между типизированным локальным отказом и чужим полем `code`.
   Native hook/worker fixtures сохраняют production budget и требуют closed refusal плюс positive recovery без MCP dispatch.
 - Все non-UI local-company continuations используют один model-visible
   `continue_trelio_local_action` envelope (`route` + exact native

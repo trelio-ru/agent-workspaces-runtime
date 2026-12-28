@@ -107,6 +107,7 @@ test("deferred Codex exposes a short personal and work entry point and reloads t
       assert.doesNotMatch(text, /legacy shell scripts|direct (?:Fippo|Trelio) outside|workspace-context-review\.md/u);
       assert.doesNotMatch(text, /with needed proposalKinds/u);
       assert.equal(text.split(SKILL_FIRST_ROUTING.trimEnd()).length, 2);
+      assert.match(text, /topic-only.*search\.intent.*web search/u);
       assert.match(text, /personal material private.*get_agent_instructions.*companySlugs.*private task.*create_private_task.*unfiled=true.*30 days/u);
       assert.match(text, /Code Mode.*ALL_TOOLS.*fetch\(\{id\}\) for supported results.*opaque.*get_task only with companySlug, projectSlug and taskNumber/u);
       assert.match(text, /compaction.*pinned Run rules and profile/u);

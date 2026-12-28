@@ -5,8 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { collectLocalContinuationArguments, recoverLocalContinuationArguments,
   validateLocalContinuationArguments } from "../host-runtime/scripts/trelio-local-continuation.mjs";
-import { handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
-import { attachLocalContextNextCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
+import { attachLocalContextNextCall, handleLocalMcpMessage, handleToolCall } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 import { createLocalSearchSelections } from "../host-runtime/scripts/trelio-search-selection.mjs";
 import { validateNativeCheckpoint, assertNativeCheckpointBinding, readNativeCheckpointInput } from "../host-runtime/scripts/trelio-native-checkpoint.mjs";
 import { buildTrelioWorkspaceActionInvocation, handleTrelioWorkspaceActionOperation } from "../host-runtime/scripts/trelio-local-context.mjs";
@@ -254,6 +253,44 @@ test("changed target, operation, current call, session, bounds and context do no
     { rows: [rows[0], { ...output, payload: { ...output.payload, success: false } }, rows[2]] },
     { rows: [rows[0], output, rows[0], output, rows[2]] },
   ]) assert.equal(collect(change), null, JSON.stringify(change));
+});
+
+test("local MCP preserves continuation refusals through the wire and diagnostics before dispatch", async () => {
+  const origin = "https://fixture.invalid";
+  const seed = { companySlug: "demo", operation: "native_read", nativeTool: "search",
+    arguments: { companySlugs: ["demo"] }, nativeCallRef: input.parameters.nativeCallRef,
+    nativeArgumentKeys: ["companySlugs", "queries", "intent"] };
+  const invalid = "LOCAL_CONTEXT_INVALID_INPUT";
+  const cases = [
+    [seed, invalid],
+    [{ ...seed, nativeArgumentKeys: ["bad key"] }, invalid],
+    [{ companySlug: "demo", nativeTool: "fetch", operation: "native_read",
+      arguments: { companySlug: "other", id: original.title } }, invalid],
+    [{ companySlug: "demo", nativeTool: "fetch", operation: "native_read",
+      arguments: {}, selectedResultRef: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }, "LOCAL_CONTEXT_SELECTION_STALE"],
+  ];
+  const codes = [];
+  let calls = 0;
+  // The dispatcher already rejected these calls. Exercise the outer JSON-RPC
+  // serializer too, since checking only error.code hid the lossy conversion.
+  const send = (parameters, callTool) => handleLocalMcpMessage({
+    jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "continue_trelio_local_action",
+      arguments: { schemaVersion: 1, route: "context", parameters } },
+  }, { origin, callTool, recordDiagnostic: (_name, _args, code) => codes.push(code) });
+  for (const [parameters, expected] of cases) {
+    const { result } = await send(parameters, (url, name, args, options) => handleToolCall(url, name, args, {
+      ...options, localContextOperation: async () => { calls++; return {}; },
+    }));
+    assert.equal(result.isError, true);
+    assert.equal(JSON.parse(result.content[0].text).code, expected);
+    assert.ok(!JSON.stringify(result).includes(original.title));
+  }
+  assert.equal(calls, 0);
+  assert.deepEqual(codes, cases.map(() => invalid));
+  // A matching string on an arbitrary exception has no local provenance.
+  const spoof = await send(seed, async () => { throw Object.assign(new Error("fixture"), { code: invalid }); });
+  assert.equal(JSON.parse(spoof.result.content[0].text).code, "REMOTE_MCP_HOST_ERROR");
+  assert.equal(codes.at(-1), "REMOTE_MCP_HOST_ERROR");
 });
 
 test("unresolved input fails before invoking any provider; explicit and old calls remain usable", async () => {

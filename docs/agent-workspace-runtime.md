@@ -3238,7 +3238,10 @@ Local company search и Workspace-file search получают один top-leve
 256 entries, абсолютный TTL 600 секунд с cleanup timers. Title/query/snippet и
 credentials не сохраняются; cache не записывается на диск. Origin/company/tool,
 route и locator override проверяются до IO. Expiry/restart/eviction возвращают
-LOCAL_CONTEXT_SELECTION_STALE без auto-refresh. Ref не является capability:
+LOCAL_CONTEXT_SELECTION_STALE без auto-refresh. Клиент получает этот код
+в ответе MCP. В закрытом словаре диагностики недействительная ссылка
+учитывается как `LOCAL_CONTEXT_INVALID_INPUT`, без самой ссылки.
+Ref не является capability:
 обычный read заново проверяет ACL/provider/head. Explicit locators остаются;
 fetch responseDetail и file delivery выбираются отдельно. Agent Secret требует
 своего exact read и не получает fetch ref.
@@ -5419,7 +5422,12 @@ header/session, witnessed current call, namespace, method, company, operation,
 Неподтверждённое восстановление оставляет input; completeness validator до
 provider sync/credentials/dispatch требует все nativeArgumentKeys и совпадение
 company. Отказ `LOCAL_CONTEXT_INVALID_INPUT` допускает exact read либо
-полный original explicit input, не автоматический replay mutation. Старые
+полный original explicit input, не автоматический replay mutation. До вызова
+клиент сохраняет выданный маршрут и дополняет `parameters.arguments`
+исходными значениями полей из `nativeArgumentKeys`. Неполный набор, неверный
+дескриптор и несовпадение компании сохраняют этот код и в ответе MCP,
+и в диагностике. Произвольное поле `code` исключения провайдера такой
+классификации не даёт. Старые
 explicit envelopes без ref остаются рабочими. Correlation не заменяет
 backend schema/ACL, OAuth, live provider state, CAS/idempotency и человеческое
 подтверждение. Нового plugin/minimum/runtime release эта source-правка
@@ -5805,8 +5813,11 @@ member/assignment ACL и project-only ограничения сохраняют�
 
 Перед встроенным веб-поиском и другими внешними инструментами проверяй
 навыки выбранной области по смыслу запроса, даже если сервис не назван.
-При недостаточных подсказках ищи с исходным `intent`. Codex получает это
-правило в начале unified initialize, включая работу с прежним backend.
+Если поиск по теме дал только материалы, перед встроенным веб-поиском
+повтори подбор навыка. В `search.intent` опиши нужный веб-поиск на языке
+пользователя. Выбирай подходящий навык по задаче. Начало unified initialize
+задаёт общее правило даже с прежним backend. Подробности для Codex
+и других клиентов входят в `get_fippo_guide`.
 До первого внешнего действия разрешай каждый явно названный сервис через
 `search.skillQueries` или используй известный exact skill ID. В encrypted scope
 локальный host проверяет `skillQueries` и возвращает `skills.named` из того же

@@ -7269,7 +7269,6 @@ const handleToolCallWithoutSkillHints = async (
     rawArguments = localSearchSelections().resolve(origin, rawArguments);
     // Check completeness before provider sync, credential IO or native action
     // preparation. Clients without hooks may use the explicit original input.
-    const { validateLocalContinuationArguments } = await import("./trelio-local-continuation.mjs");
     validateLocalContinuationArguments(rawArguments);
     const parameters = rawArguments.parameters;
     const nativeArguments = parameters.arguments;
@@ -11396,6 +11395,9 @@ const standaloneReviewCopy = upstream => upstream
 // Keep detailed procedures at that tool and use the server's current route
 // even if the installed client once supplied a different bundled reference.
 const workflowRoutes = (upstream) => [
+  // Topic matching can find company materials without surfacing a web tool.
+  // Keep the second step in the guide, outside the repeated local tool prefix.
+  "Before built-in lookup, if topic-only discovery missed web tools, use search.intent to describe the needed web search in the user's language. Use a suitable skill for the task.",
   "Reassess each follow-up, including after compaction. Prefer explicit task relations. Resolve competing matches before writes. Follow returned providerSelection and nextCall, including for proposals. Copy original input only to nativeArgumentsTarget. For copyFromSelectedResult use only the indicated fields.",
   "For meeting records, even about one task, read the create_meeting workflow. Reuse verified meetings. Correct results via record_meeting_result. Separate access, result, distribution and task decisions.",
   "For lasting preferences assess scope with plan_my_agent_profile_update. For shared rules use plan_agent_instructions_update. Publish only the approved diff. For Agent Secrets read list_agent_secrets in the resolved scope. Never request values in chat.",

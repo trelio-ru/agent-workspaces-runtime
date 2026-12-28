@@ -1,4 +1,5 @@
 import { readUtf16TextChunk, sliceUtf16CodePoints } from "./trelio-context-search-matching.mjs";
+import { TrelioLocalContextError } from "./trelio-local-context-error.mjs";
 import { MCP_UNFILED_CONTEXT_RESPONSE_TOOLS } from "./trelio-unfiled-response-policy.mjs";
 import { readUnfiledResponseContext } from "./trelio-unfiled-context.mjs";
 import { createWorkspaceFinishOperations, createCompanySearchOperations, runWorkspaceFinishProcess } from "./trelio-workspace-finish-progress.mjs";
@@ -377,13 +378,8 @@ const execFileAsync = promisify(execFile);
 const WORKSPACE_BRIDGE_ENTRYPOINT = fileURLToPath(new URL("./trelio-workspace.mjs", import.meta.url));
 const WORKSPACE_BRIDGE_RUNTIME_DIRECTORY = path.dirname(path.dirname(WORKSPACE_BRIDGE_ENTRYPOINT));
 
-export class TrelioLocalContextError extends Error {
-  constructor(code, message, details = null) {
-    super(message);
-    this.code = code;
-    this.details = details;
-  }
-}
+// Preserve the public import used by the dispatcher and the local workers.
+export { TrelioLocalContextError };
 
 const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -14344,7 +14340,7 @@ export const TRELIO_WORKSPACE_ACTION_TOOL = {
 export const TRELIO_LOCAL_ACTION_TOOL = {
   name: "continue_trelio_local_action",
   title: "Run a local Fippo action",
-  description: "Copy route unchanged. Proposal templates add kind.",
+  description: "Keep route. Copy original values for nativeArgumentKeys to parameters.arguments. Proposals add kind.",
   _meta: { "trelio/sensitiveInput": true },
   inputSchema: {
     type: "object",

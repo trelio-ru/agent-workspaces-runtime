@@ -1,4 +1,5 @@
 import path from "node:path";
+import { TrelioLocalContextError } from "./trelio-local-context-error.mjs";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { readCodexTranscript, parseCodexMcpOutput } from "./trelio-instruction-reuse.mjs";
 import { CODEX_RUNTIME_LOCAL_NAMESPACE, CODEX_RUNTIME_REMOTE_NAMESPACE, FIPPO_RUNTIME_NAMESPACE } from "./trelio-codex-routing.mjs";
@@ -186,12 +187,12 @@ export const validateLocalContinuationArguments = (input) => {
   if (parameters?.nativeArgumentKeys !== undefined && (!Array.isArray(parameters.nativeArgumentKeys)
     || parameters.nativeArgumentKeys.length > 64 || parameters.nativeArgumentKeys.some((key) =>
       typeof key !== "string" || !/^[a-zA-Z][a-zA-Z0-9_]{0,127}$/u.test(key)))) {
-    throw Object.assign(new Error("Invalid local continuation descriptor."), { code: "LOCAL_CONTEXT_INVALID_INPUT" });
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Invalid local continuation descriptor.");
   }
-  if (missing(input)) throw Object.assign(new Error("The original local request is unavailable. Supply its complete original arguments, or obtain a fresh server-selected continuation for a read. No local action was dispatched."),
-    { code: "LOCAL_CONTEXT_INVALID_INPUT" });
+  if (missing(input)) throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT",
+    "The original local request is unavailable. Keep the selected route and fill parameters.arguments from the original call for all nativeArgumentKeys. No local action was dispatched.");
   if (parameters?.arguments?.companySlug !== undefined && parameters.arguments.companySlug !== parameters.companySlug) {
-    throw Object.assign(new Error("Local continuation company does not match its native request."), { code: "LOCAL_CONTEXT_INVALID_INPUT" });
+    throw new TrelioLocalContextError("LOCAL_CONTEXT_INVALID_INPUT", "Local continuation company does not match its native request.");
   }
 };
 
