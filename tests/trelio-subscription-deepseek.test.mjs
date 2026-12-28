@@ -7,7 +7,7 @@ import test from "node:test";
 import {
   deepseekSubscriptionDelivery, deepseekSubscriptionTarget, startDeepseekSubscriptionHost,
 } from "../host-runtime/scripts/trelio-subscription-deepseek.mjs";
-import { subscriptionHost, subscriptionIpcDelivery } from "../host-runtime/scripts/trelio-subscription-ipc.mjs";
+import { subscriptionHost, subscriptionIpcDelivery } from "../host-runtime/scripts/trelio-runtime-chat-binding.mjs";
 import { ensurePrivateDirectory } from "../host-runtime/scripts/trelio-workspace.mjs";
 import { applyHarnessAdapter, handleLocalMcpMessage, harnessToolName } from "../host-runtime/scripts/trelio-remote-mcp.mjs";
 

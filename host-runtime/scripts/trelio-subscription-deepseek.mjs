@@ -4,7 +4,7 @@
  * The scheduler never opens Desktop storage, creates a session, switches
  * windows, or treats a CLI model/session supplied via arguments as the owner.
  */
-import { subscriptionHost, subscriptionIpcDelivery } from "./trelio-subscription-ipc.mjs";
+import { subscriptionHost, subscriptionIpcDelivery } from "./trelio-runtime-chat-binding.mjs";
 
 const kind = "deepseek-harness";
 const sessionId = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;

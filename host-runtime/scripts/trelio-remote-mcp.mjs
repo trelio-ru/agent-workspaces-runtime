@@ -4,7 +4,8 @@ import { AGENT_SKILL_GUIDES_MINIMUM_HOST, normalizeAgentSkillInstructions, norma
   assertSkillPublicationDiagnostics, SKILL_DIAGNOSTIC_CONTRACT, SKILL_DIAGNOSTIC_FILE } from "./trelio-agent-skill-budget.mjs";
 import { SKILL_FIRST_ROUTING } from "./trelio-agent-guidance-search.mjs";
 import { buildLocalTaskReadToolResult, fitsMcpTaskReadResult } from "./trelio-task-read-budget.mjs";
-import { withNativeCodexBridge, connectionResource, withMcpConnection } from "./trelio-runtime-chat-binding.mjs";
+import { withNativeCodexBridge, connectionResource, withMcpConnection,
+  oauthWatch, subscriptionWire, validWatchTarget, watchSkillCall } from "./trelio-runtime-chat-binding.mjs";
 import { localSearchSelections, selectedSearchLocator } from "./trelio-search-selection.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
 import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-session.mjs";
@@ -119,7 +120,6 @@ import {
   withBridgeTransferProgress,
   watchTaskEvents,
 } from "./trelio-workspace.mjs";
-import { oauthWatch, subscriptionWire, validWatchTarget, watchSkillCall } from "./trelio-subscription-target.mjs";
 import { taskWatchInput, taskWatchTool } from "./trelio-task-events.mjs";
 import { createWorkspaceFinishOperations } from "./trelio-workspace-finish-progress.mjs";
 import { diagnosePublicTrelioService } from "./trelio-public-service-diagnostic.mjs";

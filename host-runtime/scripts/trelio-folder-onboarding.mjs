@@ -5,8 +5,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { sameLocalPath } from "./trelio-local-path.mjs";
-import { watchSkillCall } from "./trelio-subscription-target.mjs";
-import { subscriptionHost } from "./trelio-subscription-ipc.mjs";
+import { watchSkillCall, subscriptionHost } from "./trelio-runtime-chat-binding.mjs";
 import { embeddedMultiToolWatchSource } from "./trelio-subscription-opencode.mjs";
 import {
   GIT_DISABLED_GLOBAL_CONFIG_PATH,

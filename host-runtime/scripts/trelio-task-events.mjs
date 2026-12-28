@@ -3,7 +3,7 @@
 // The task is always explicit, including a prerequisite in another project.
 import { isDeepStrictEqual } from "node:util";
 
-import { subscriptionWire } from "./trelio-subscription-target.mjs";
+import { subscriptionWire } from "./trelio-runtime-chat-binding.mjs";
 
 export const TASK_SOURCE = "fippo-task";
 const kinds = ["comment", "status", "file", "completed"];

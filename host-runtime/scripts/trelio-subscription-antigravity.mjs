@@ -10,8 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { validWatchTarget, watchSkillCall } from "./trelio-subscription-target.mjs";
-import { subscriptionHost, subscriptionIpcDelivery } from "./trelio-subscription-ipc.mjs";
+import { validWatchTarget, watchSkillCall, subscriptionHost, subscriptionIpcDelivery } from "./trelio-runtime-chat-binding.mjs";
 
 const kind = "antigravity";
 const receiptField = "_fippoWatchReceipt";

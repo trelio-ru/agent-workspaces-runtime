@@ -34,7 +34,6 @@ import { assertSkillBrowserTextSupported, assertSkillInputSupported, browserCont
   BROWSER_PROFILE_LIMIT_ERROR, browserProfileTooLarge,
   readSkillBrowserText, readSkillInput, skillResourcePolicy, withBrowserAccountState } from './trelio-browser-session.mjs';
 import { readNativeCheckpointInput, assertNativeCheckpointBinding, NativeCheckpointError } from "./trelio-native-checkpoint.mjs";
-import { subscriptionProfile, subscriptionWire, validWatchTarget } from "./trelio-subscription-target.mjs";
 import { ACCOUNT_CAPABILITY, ACCOUNT_SETUP_REQUIRED_BRIDGE_EXIT, ACCOUNT_DIAGNOSTIC_BRIDGE_EXIT, SkillAccountError, LEGACY_SKILL_ACCOUNT_PROFILES, NATIVE_SKILL_ACCOUNT_PROFILES, accountScope, createAccountCatalogue, parseAccountCommand, splitAccountArguments, SkillAccountSelectionError, SkillAccountCommandError, SkillAccountImportError } from "./trelio-skill-accounts.mjs";
 import { resolveVisualWorkerNode } from './trelio-visual-node.mjs';
 import { syncRunCodexConversationTitle, resolveCodexExecutable, buildCodexEnvironment, readCodexNavigationThreadId, buildDeepseekDesktopClientBundle } from "./trelio-codex-conversation.mjs";
@@ -45,7 +44,8 @@ import {
 } from "./trelio-codex-routing.mjs";
 import { createFinishRecoveryMarker, hasFinishRecoveryMarker, reusableFinishHandoff } from "./trelio-workspace-finish-recovery.mjs";
 import { readRuntimeChatBinding, readClaudeChatBinding, normalizeRuntimeChatId, loadNativeCodexBridgeToken,
-  nativeCodexBridge, nativeCodexBridgeChildEnvironment, withNativeCodexBridgeChild } from "./trelio-runtime-chat-binding.mjs";
+  nativeCodexBridge, nativeCodexBridgeChildEnvironment, withNativeCodexBridgeChild,
+  subscriptionProfile, subscriptionWire, validWatchTarget } from "./trelio-runtime-chat-binding.mjs";
 import {
   WorkspaceActiveRunRequiredError,
   WorkspaceDraftRecoveryRequiredError,

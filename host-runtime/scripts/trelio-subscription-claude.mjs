@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { validWatchTarget } from "./trelio-subscription-target.mjs";
+import { validWatchTarget } from "./trelio-runtime-chat-binding.mjs";
 
 export function claudeSubscriptionTarget(evidence, environment = process.env) {
   const config = environment.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");

@@ -9,7 +9,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { subscriptionIpcDelivery } from "./trelio-subscription-ipc.mjs";
+import { subscriptionIpcDelivery } from "./trelio-runtime-chat-binding.mjs";
 
 const sessionPattern = /^ses_[A-Za-z0-9]{1,87}$/u;
 const unavailable = () => { throw new Error("TRELIO_SUBSCRIPTION_TARGET_UNAVAILABLE"); };

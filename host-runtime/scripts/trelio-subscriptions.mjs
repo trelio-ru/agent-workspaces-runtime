@@ -4,7 +4,7 @@
 import crypto from "node:crypto";
 import { isDeepStrictEqual as same } from "node:util";
 import path from "node:path";
-import { oauthWatch } from "./trelio-subscription-target.mjs";
+import { oauthWatch } from "./trelio-runtime-chat-binding.mjs";
 import { TASK_SOURCE } from "./trelio-task-events.mjs";
 import { ACCOUNT_CAPABILITY } from "./trelio-skill-accounts.mjs";
 

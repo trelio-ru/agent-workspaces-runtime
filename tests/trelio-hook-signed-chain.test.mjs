@@ -135,6 +135,53 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
       assert.equal(nativeLoad.code, 0, nativeLoad.stderr);
       assert.equal(nativeLoad.stdout, "native-loaded");
       const config = resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: home });
+      if (index === 0) await shellTest.test("the signed package loads every watch adapter and the standalone MultiTool extension", async () => {
+        // A source import cannot prove that lazy transports survived packaging.
+        // Run against the verified installation in its own HOME. The synthetic
+        // SDK only supplies a project and a session, with no real prompt.
+        const scripts = path.join(config, "host-runtimes", "0.0.0", descriptor.runtime.packageSha256, "scripts");
+        const probe = await runProcess(process.execPath, ["--input-type=module", "-e", `
+          import assert from "node:assert/strict";
+          import fs from "node:fs/promises";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+          const load = name => import(pathToFileURL(path.join(process.argv[1], name + ".mjs")).href);
+          for (const [client, entry] of Object.entries({
+            codex: "codexSubscriptionDelivery", claude: "claudeSubscriptionDelivery",
+            opencode: "openCodeSubscriptionDelivery", deepseek: "deepseekSubscriptionDelivery",
+            antigravity: "antigravityDelivery",
+          })) assert.ok((await load("trelio-subscription-" + client))[entry], entry);
+          const { buildMultiToolExtensionSource, MULTITOOL_CHAT_RECEIPT_FIELD } = await load("trelio-folder-onboarding");
+          const { ensurePrivateDirectory, consumeMultiToolSkillCallReceipt } = await load("trelio-workspace");
+          const folder = await fs.realpath(process.argv[2]);
+          const directory = path.join(folder, "receipts");
+          await ensurePrivateDirectory(directory);
+          const code = buildMultiToolExtensionSource(directory, folder, process.env.TRELIO_ORIGIN);
+          const extension = await import("data:text/javascript;base64," + Buffer.from(code).toString("base64"));
+          const sessionID = "ses_SignedFixture";
+          const scope = { companySlug: "fixture", projectSlug: "demo" };
+          const unexpected = () => assert.fail("observation must not send a prompt");
+          const hooks = extension.createTrelioMultiToolExtension({ client: { session: {
+            get: async () => ({ data: { id: sessionID, directory: folder } }),
+            status: unexpected, message: unexpected, promptAsync: unexpected,
+          } } }, scope, "fippo");
+          try {
+            const input = { schemaVersion: 1, operation: "skill_run",
+              parameters: { skillId: "telegram-mtproto", arguments: ["watch", "list"] } };
+            const args = structuredClone(input);
+            await hooks["tool.execute.before"]({ sessionID, callID: "fixture",
+              tool: "fippo_continue_fippo_workspace_action" }, { args });
+            const chat = await consumeMultiToolSkillCallReceipt(args[MULTITOOL_CHAT_RECEIPT_FIELD],
+              input, { directory, chatOpen: true });
+            assert.deepEqual(chat, { sessionId: sessionID, directory: folder, scope });
+          } finally {
+            await hooks.event({ event: { type: "server.instance.disposed", properties: { directory: folder } } });
+          }
+          process.stdout.write("watch-loaded");
+        `, scripts, physicalHome], environment);
+        assert.equal(probe.code, 0, probe.stderr);
+        assert.equal(probe.stdout, "watch-loaded");
+      });
       const pointerPath = path.join(config, "host-runtimes/current.json");
       const pointerBefore = await fs.readFile(pointerPath, "utf8");
       if (index === 0) for (const [server, profile] of [["fippo-runtime", "fippo"], ["trelio-runtime", "unified"]]) {
