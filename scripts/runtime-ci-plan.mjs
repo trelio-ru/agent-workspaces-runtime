@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { api, effectiveHostedJobs, hostedJobExecution, verifyCapacityJobs } from './git-hosted-ci.mjs';
+import { runMacHost, supportsMacHost } from './runtime-macos-host.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/u;
@@ -39,11 +40,17 @@ const visualLanes = [
   visualLane('ubuntu-latest', visualParts),
   ...visualParts.map(part => visualLane('windows-11-arm', [part], part)),
 ];
-// Only this standalone test lane needs neither a signed/native artifact
-// nor a specific browser/desktop. Keep every producer and consumer hosted.
+// Producers and desktop-bound tests always remain hosted. The Intel host
+// consumer uses the same effective Windows build as the tagged package.
 export const localGuard = {
-  supports: job => job.name === 'Canonical main Git guard' && job.labels?.[0] === 'ubuntu-latest',
-  run({command}) {
+  supports: job => supportsMacHost(job) || (job.name === 'Canonical main Git guard' && job.labels?.[0] === 'ubuntu-latest'),
+  run(context) {
+    const {command, job, run, jobsPages} = context;
+    if (supportsMacHost(job)) {
+      const selection = {runId: run.id, runAttempt: run.run_attempt, headSha: run.head_sha, event: run.event};
+      const {workerArtifact} = runtimeCiInputs(selection, jobsPages);
+      return runMacHost(context, workerArtifact);
+    }
     command('npm', ['run', 'test:worktree-bootstrap']);
     command('npm', ['run', 'test:git-guard']);
   },
@@ -170,7 +177,11 @@ export const verifyRuntimeCiGate = ({receipt, selection, jobsPages, recomputedPl
   assert.deepEqual(recordedPlan, recomputedPlan, 'CI plan must match complete exact Git diff');
   for (const name of requiredRuntimeCiJobs(receipt.profile)) {
     const job = jobs.find(row => row.name === name);
-    if (job && localJobs.has(job.id) && localGuard.supports(job)) continue;
+    if (job && localJobs.has(job.id) && localGuard.supports(job)) {
+      if (supportsMacHost(job) && (selection.event !== 'workflow_dispatch' || job.run_attempt !== selection.runAttempt
+        || job.conclusion !== 'cancelled')) throw Error('Wrong local macOS release evidence');
+      continue;
+    }
     if (job?.conclusion !== 'success' || job.status !== 'completed') throw Error(`Incomplete exact CI gate: ${name}`);
   }
   if (jobs.some(job => (!['success', 'skipped'].includes(job.conclusion) && !(localJobs.has(job.id) && localGuard.supports(job))) || job.status !== 'completed')) throw Error('Unsuccessful CI job');

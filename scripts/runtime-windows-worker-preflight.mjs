@@ -171,6 +171,38 @@ async function extractWorker(zipPath, directory, cwd) {
   }
 }
 
+// A release consumer must use this particular Windows build. Never consult
+// the main-integration cache or substitute an ancestor, even with identical
+// build inputs. The caller selects the original producer through runtimeCiInputs.
+export async function installReleaseWorker({cwd, root, source, run, workerArtifact},
+  {getJson = githubJson, download = githubOutput} = {}) {
+  const inventory = getJson(cwd, 'runs/' + run.id + '/artifacts?per_page=100');
+  if (!Array.isArray(inventory?.artifacts) || inventory.total_count !== inventory.artifacts.length) {
+    throw Error('Incomplete release artifact inventory.');
+  }
+  const matches = inventory.artifacts.filter(item => item.name === workerArtifact);
+  const [artifact] = matches;
+  if (matches.length !== 1 || artifact.expired !== false || !isId(artifact.id)
+    || !isId(artifact.size_in_bytes) || artifact.size_in_bytes > maxArchive || !isDigest(artifact.digest)
+    || (artifact.workflow_run && (artifact.workflow_run.id !== run.id || artifact.workflow_run.head_sha !== run.head_sha))) {
+    throw Error('Missing or ambiguous release worker artifact.');
+  }
+  const zip = download(cwd, 'artifacts/' + artifact.id + '/zip');
+  verifyArchive(zip, artifact.digest);
+  const archive = path.join(root, 'release-worker.zip');
+  await fs.writeFile(archive, zip, {flag: 'wx', mode: 0o600});
+  const directory = path.join(source, workerRootPath);
+  // Extract only into a fresh directory in the exported source. Do not
+  // accept a symlink or a bin tree that happens to be present already.
+  if (await fs.realpath(directory) !== path.join(await fs.realpath(source), workerRootPath)) {
+    throw Error('Invalid release worker source directory.');
+  }
+  const bin = path.join(directory, 'bin');
+  await fs.mkdir(bin, {mode: 0o700});
+  await extractWorker(archive, bin, cwd);
+  await validateWindowsPrivateWorker(directory);
+}
+
 async function publishDirectory(prepared, destination) {
   try { await fs.rename(prepared, destination); }
   catch (error) {

@@ -174,10 +174,13 @@ Without a matching machine or a confirmed status, retain the commit and use
 the original hosted job retry procedure. Windows VM startup still needs an
 explicit user decision.
 
-For runtime releases only the standalone Ubuntu Git guard has an equivalent
-local command. Native tests tied to the Windows build, plan and artifact
-producers retain their original hosted matrix. Ordinary integration already
-uses the local plan. Consumer repositories own their equivalent commands.
+For runtime releases the standalone Ubuntu Git guard and the
+[`Runtime tests (macos-15-intel)` host suite](runtime-ci.md#intel-host-capacity)
+have local equivalents. The latter requires native Intel macOS 15, Node 22.23.2
+and the verified worker from this run. Both real macOS desktop jobs, Windows
+jobs, plan and artifact producers retain their original hosted matrix.
+Ordinary integration already uses the local plan. Consumer repositories own
+their equivalent commands.
 
 ## Published task branch cleanup
 

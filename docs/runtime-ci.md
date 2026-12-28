@@ -115,6 +115,26 @@ Both macOS matrices use the hosted `macos-15-intel` pool. All native checks,
 platform-specific security assertions and Windows artifacts are part of release
 evidence. The release uses the exact tested commit.
 
+### Intel host capacity
+
+Only after [verified runner denial](git-coordination.md#runner-capacity) on the
+exact release dispatch can a native Intel Mac with macOS 15 and x64 Node 22.23.2
+run the cancelled `Runtime tests (macos-15-intel)` job. Rosetta is excluded.
+Both macOS jobs requiring a visible desktop stay hosted.
+
+The adapter uses an isolated checkout at the tested SHA and the same contract
+inputs as the workflow, including its pinned skills revision and the default
+shell revision. It selects the original successful Windows build even on a
+partial rerun, downloads its immutable per-attempt archive from this run and
+checks the archive digest, source hash and all three PE builds. It never uses
+the ordinary integration cache. Missing inputs prevent local proof.
+It repeats dependency bootstrap and the pinned native fixture installation,
+executes every direct host test in workflow order and compares two disposable
+package builds. The local receipt covers this job only. Artifact production,
+signing and release verification remain unchanged.
+
+### Ordinary integration inputs
+
 For ordinary local integration, the selected candidate suites that import
 `tests/test-layout.mjs` directly or through test helpers require a plugin
 checkout. Before running tests or preparing their dependencies, the gate

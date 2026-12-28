@@ -2752,6 +2752,11 @@ after the browser closes. Keep browser operations and assertions single-run.
   ожидающему тикету. `releaseRole=observer` и exit 3 дают результат интеграции
   без повторной публикации.
   Если GitHub не выделил машину, применяй [частичный локальный прогон](docs/git-coordination.md#runner-capacity).
+  Для релизного `Runtime tests (macos-15-intel)` нужна физическая Intel-машина
+  с macOS 15 и Node 22.23.2. Адаптер скачивает и проверяет Windows worker
+  именно от выбранной сборки этого запуска. Подмена кэшем и Rosetta исключены.
+  Оба теста реального рабочего стола macOS остаются на GitHub. Не запускай
+  их на рабочем столе владельца для замены недоступного раннера.
   Пройденные задания не повторяй. Состав профиля сохраняется: unknown/shared/native/crypto/hook/transport/
   CI требуют полной матрицы Windows, ARM64, macOS и browser jobs при релизе.
   Windows ARM64 ставит exact корневые зависимости перед тестами общего runtime.

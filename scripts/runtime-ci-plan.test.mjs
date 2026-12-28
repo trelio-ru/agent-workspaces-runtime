@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseRuntimeCiDiff, planRuntimeCi, readRuntimeCiPlan, selectRuntimeCiRun,
+import { assertIntelHost, macHostTests, runMacHost } from './runtime-macos-host.mjs';
+import { localGuard, parseRuntimeCiDiff, planRuntimeCi, readRuntimeCiPlan, selectRuntimeCiRun,
   verifyRuntimeCiGate, requiredRuntimeCiJobs, RUNTIME_CI_SUITES } from './runtime-ci-plan.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,6 +24,83 @@ const jobsFor = profile => requiredRuntimeCiJobs(profile).map((name, index) => {
 const setup = (selected = plan()) => ({receipt: {...selected, runId: 50, runAttempt: 2, event: 'pull_request', pullRequestNumber: 7}, recomputedPlan: selected,
   selection: {runId: 50, runAttempt: 2, headSha, event: 'pull_request'},
   jobsPages: [{jobs: jobsFor(selected.profile), total_count: requiredRuntimeCiJobs(selected.profile).length}]});
+
+test('local release evidence is scoped to the Intel host consumer, never a desktop or producer', () => {
+  const state = setup();
+  state.selection.event = state.receipt.event = 'workflow_dispatch';
+  delete state.receipt.pullRequestNumber;
+  const jobs = state.jobsPages[0].jobs;
+  const host = jobs.find(job => job.name === 'Runtime tests (macos-15-intel)');
+  Object.assign(host, {labels: ['macos-15-intel'], conclusion: 'cancelled'});
+  assert.equal(localGuard.supports(host), true);
+  assert.throws(() => verifyRuntimeCiGate(state));
+  state.localJobs = new Set([host.id]);
+  assert.equal(verifyRuntimeCiGate(state).workerArtifact, 'windows-private-worker-a2');
+  for (const labels of [['macos-latest'], ['self-hosted'], ['macos-15-intel', 'x64']]) {
+    assert.equal(localGuard.supports({...host, labels}), false);
+  }
+  for (const other of jobs.filter(job => job !== host)) {
+    assert.equal(localGuard.supports({...other, labels: host.labels}), false, other.name);
+    const broken = structuredClone(state);
+    const sibling = broken.jobsPages[0].jobs.find(job => job.id === other.id);
+    Object.assign(sibling, {labels: host.labels, conclusion: 'cancelled'});
+    broken.localJobs.add(sibling.id);
+    assert.throws(() => verifyRuntimeCiGate(broken), other.name);
+  }
+  for (const patch of [{conclusion: 'failure'}, {run_attempt: 1}]) {
+    const broken = structuredClone(state);
+    Object.assign(broken.jobsPages[0].jobs.find(job => job.id === host.id), patch);
+    assert.throws(() => verifyRuntimeCiGate(broken));
+  }
+});
+
+test('the Intel host adapter checks physical hardware, runs every direct suite, and compares both builds', async () => {
+  const intel = {platform: 'darwin', arch: 'x64', version: '15.7.1', hardware: 'x86_64', translated: ''};
+  assert.doesNotThrow(() => assertIntelHost(intel));
+  for (const patch of [{platform: 'linux'}, {arch: 'arm64'}, {version: '26.1'}, {hardware: 'arm64'}, {translated: '1'}]) {
+    assert.throws(() => assertIntelHost({...intel, ...patch}));
+  }
+  const workflow = fs.readFileSync(path.join(root, '.github/workflows/runtime-tests.yml'), 'utf8');
+  const files = fs.readdirSync(path.join(root, 'tests'));
+  const suites = macHostTests(workflow, files);
+  assert.deepEqual(macHostTests(workflow.replace(/\r?\n/gu, '\r\n'), files), suites);
+  for (const [before, after] of [['npm run worktree:bootstrap', 'npm run alternate-bootstrap'],
+    ['- name: Run host runtime tests', '- run: npm run extra-check\n      - name: Run host runtime tests'],
+    ['cmp "$RUNNER_TEMP/runtime-a.skillpkg"', 'diff "$RUNNER_TEMP/runtime-a.skillpkg"']]) {
+    assert.throws(() => macHostTests(workflow.replaceAll(before, after), files));
+  }
+  const required = '          node tests/trelio-workspace.test.mjs';
+  for (const replacement of ['', required + '\n' + required, '          node tests/trelio-workspace.test.mjs --test-name-pattern filtered']) {
+    assert.throws(() => macHostTests(workflow.replace(required, replacement), files));
+  }
+  const output = [], workerArtifact = 'windows-private-worker-a1';
+  const job = {name: 'Runtime tests (macos-15-intel)', labels: ['macos-15-intel'], run_id: 3, run_attempt: 2, head_sha: headSha};
+  const run = {id: 3, run_attempt: 2, head_sha: headSha, repository: {full_name: 'trelio-ru/agent-workspaces-runtime'},
+    event: 'workflow_dispatch', path: '.github/workflows/runtime-tests.yml'};
+  const context = {job, run, root: '/temporary', source: root, cwd: '/release', command: (cmd, args, env) => {
+    assert.equal(env.TRELIO_AGENT_SKILLS_ROOT, path.join(root, '_contracts/agent-skills'));
+    assert.equal(env.TRELIO_VISUAL_NATIVE_TEST, undefined);
+    output.push([cmd, ...args]);
+  }};
+  const checks = {verifyHost: () => assertIntelHost(intel), installWorker: inputs => {
+    assert.equal(inputs.run, run);
+    assert.equal(inputs.workerArtifact, workerArtifact);
+  }};
+  await assert.rejects(runMacHost({...context, run: {...run, head_sha: baseSha}}, workerArtifact, checks));
+  await assert.rejects(runMacHost(context, workerArtifact, {...checks, verifyHost: () => assertIntelHost({...intel, arch: 'arm64'})}));
+  assert.deepEqual(output, []);
+  await runMacHost(context, workerArtifact, checks);
+  assert.ok(output[0][2].includes('22.23.2'));
+  assert.ok(output.some(row => row.includes('101dbe178690d40e1685b511f0a72787133762a2')));
+  assert.ok(output.some(row => row.includes('https://github.com/trelio-ru/agent-workspaces.git')));
+  assert.ok(output.some(row => row.includes('worktree:bootstrap')));
+  assert.ok(output.some(row => row.includes('tests/fixtures/deepseek-native')));
+  assert.ok(output.some(row => row.includes('check:dependencies')));
+  assert.deepEqual(output.filter(row => row[0] === 'node' && row.length === 2).map(row => row[1]), suites);
+  const packages = ['runtime-a.skillpkg', 'runtime-b.skillpkg'].map(name => path.join(context.root, name));
+  assert.deepEqual(output.slice(-3), [...packages.map(file =>
+    ['node', 'scripts/build-host-runtime-package.mjs', '--runtime-version', '0.0.0', '--output', file]), ['cmp', ...packages]]);
+});
 
 test('unknown/shared/native/crypto/hook/transport/CI/runtime instructions always retain full gate', () => {
   for (const name of [ 'host-runtime/scripts/trelio-company-encryption.mjs',

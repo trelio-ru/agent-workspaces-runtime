@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {findHostedWindowsWorker, prepareWindowsWorkerForLocalChecks} from './runtime-windows-worker-preflight.mjs';
+import {findHostedWindowsWorker, installReleaseWorker, prepareWindowsWorkerForLocalChecks} from './runtime-windows-worker-preflight.mjs';
 
 const repository = {full_name: 'trelio-ru/agent-workspaces-runtime'};
 const candidateBase = 'a'.repeat(40);
@@ -132,6 +132,50 @@ async function workerArchive({root, sourcePath}, version) {
   const bytes = await fs.readFile(archive);
   return {locate: () => ({id: 71, digest: 'sha256:' + sha256(bytes)}), download: () => bytes};
 }
+
+test('the release host installs only its pinned producer artifact, without consulting the main cache', async t => {
+  const fixture = await workerFixture(t);
+  const {root, bin} = fixture;
+  const runInput = run(8, {head_sha: fixture.head, run_attempt: 2, conclusion: 'cancelled'});
+  const archive = await workerArchive(fixture, 7);
+  const exact = {...artifact, ...archive.locate(), name: 'windows-private-worker-a1',
+    workflow_run: {id: runInput.id, head_sha: fixture.head}};
+  const options = {cwd: root, root, source: root, run: runInput, workerArtifact: exact.name};
+  const install = (inventory, bytes = archive.download()) => installReleaseWorker(options, {
+    getJson: (_cwd, endpoint) => {
+      assert.equal(endpoint, 'runs/8/artifacts?per_page=100');
+      return inventory;
+    },
+    download: (_cwd, endpoint) => {
+      assert.equal(endpoint, 'artifacts/71/zip');
+      return bytes;
+    },
+  });
+  for (const bad of [
+    availableArtifacts(), availableArtifacts(exact, exact), {...availableArtifacts(exact), total_count: 2},
+    ...[{expired: true}, {name: 'windows-private-worker-a2'}, {name: 'windows-private-worker'},
+      {workflow_run: {id: 7, head_sha: fixture.head}}, {workflow_run: {id: 8, head_sha: candidateBase}},
+      {digest: null}].map(patch => availableArtifacts({...exact, ...patch})),
+  ]) await assert.rejects(install(bad));
+  await assert.rejects(install(availableArtifacts(exact), Buffer.from('wrong')), /digest mismatch/u);
+  await assert.rejects(fs.stat(bin), {code: 'ENOENT'});
+  await install(availableArtifacts(exact));
+  for (const arch of ['x64', 'ia32', 'arm64']) {
+    assert.equal((await fs.readFile(path.join(bin, arch, 'trelio-private-process.exe')))[79], 7);
+  }
+  await assert.rejects(fs.stat(path.join(root, '.git/trelio-windows-worker-cache')), {code: 'ENOENT'});
+});
+
+test('a valid ZIP digest cannot substitute a release worker built from other sources', async t => {
+  const fixture = await workerFixture(t);
+  const archive = await workerArchive(fixture, 8);
+  await fs.appendFile(fixture.sourcePath, 'different input');
+  const name = 'windows-private-worker-a2';
+  await assert.rejects(installReleaseWorker({cwd: fixture.root, root: fixture.root, source: fixture.root,
+    run: run(7), workerArtifact: name}, {
+    getJson: () => availableArtifacts({...artifact, ...archive.locate(), name}), download: archive.download,
+  }), {code: 'ERR_ASSERTION'});
+});
 
 test('a mismatched archive cannot leave a worktree payload or a cache entry', async t => {
   const {root, inputDirectory, head, bin} = await workerFixture(t);

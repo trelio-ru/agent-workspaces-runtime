@@ -193,7 +193,7 @@ export async function verifyCapacityJobs({repo, run, pages, names, supports, get
   return pending;
 }
 
-async function runEquivalent(cwd, repo, run, job, proof, local) {
+async function runEquivalent(cwd, repo, run, job, proof, local, jobsPages) {
   const label = job.labels[0];
   const compatible = {
     'macos-latest': 'darwin-arm64', 'macos-15-intel': 'darwin-x64',
@@ -226,7 +226,10 @@ async function runEquivalent(cwd, repo, run, job, proof, local) {
     const archive = path.join(root, 'source.tar');
     command('git', ['-C', cwd, 'archive', '--output', archive, run.head_sha]);
     command('tar', ['-xf', archive]);
-    await local.run({job, source, root, command, cwd});
+    // A runtime consumer must resolve inputs from the same validated matrix
+    // as the verifier, including retained producer jobs from earlier attempts.
+    // Only the adapter sees the inventory. Child environments stay isolated.
+    await local.run({job, source, root, command, cwd, run, jobsPages});
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
   const current = api(cwd, 'repos/' + repo + '/actions/runs/' + run.id);
   if (current.run_attempt !== run.run_attempt || current.head_sha !== run.head_sha
@@ -355,7 +358,7 @@ export async function verifyHosted(cwd, sha, requirements, {prepare = false, val
         const local = requirement.local;
         localJobs = await verifyCapacityJobs({repo, run, pages: jobsPages, names: requirement.jobs,
           supports: local.supports, get: endpoint => api(cwd, endpoint),
-          execute: prepare ? (job, proof) => runEquivalent(cwd, repo, run, job, proof, local) : undefined});
+          execute: prepare ? (job, proof) => runEquivalent(cwd, repo, run, job, proof, local, jobsPages) : undefined});
         // Local tests can outlive a new dispatch of this SHA. Never admit a
         // superseded PR run just because the old one remains unchanged.
         if (!pinnedRelease) {
