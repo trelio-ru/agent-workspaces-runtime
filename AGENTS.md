@@ -284,7 +284,7 @@ publication tooling также остаются вне этого публичн
   another chat's pass. The native intent rejects the observed task/intake
   conversation itself. Only changing background polling needs device idle.
   Keep the existing scope, recipient and one-attempt fences and signed entry
-  within the frozen 100-file package bound; test the packaged chain.
+  within the frozen 100-record v1 envelope; test the packaged chain.
   Ordinary account syntax/setup/selection refusals retain the common parser's
   static help through the request worker and facade. Only genuine host account
   errors qualify; provider/lookalike details stay private, with no write replay.
@@ -2579,7 +2579,7 @@ namespace команд и URI карточек доступны старым к�
   Keep the public-page fallback in local MCP initialize instructions and
   verify its delivery in unified Codex within the existing context budget.
 - Caller browser continuation stays lazy inside `trelio-browser-session.mjs`;
-  preserve the signed package's 100-file ceiling and verify the actual packaged
+  preserve the v1 envelope's 100-record ceiling and verify the actual packaged
   loader chain, not only source imports.
 - `host-runtime/scripts/report-context-budget.mjs` – maintainer-only report и не
   входит в package. Он принимает exact plugin checkout через `--plugin-root` либо
@@ -2838,8 +2838,14 @@ after the browser closes. Keep browser operations and assertions single-run.
   `node_modules` разных worktree не объединяются. [Контракт](docs/runtime-ci.md).
 - Package builder проверяй двумя сборками одной версии и byte comparison.
   The local gate exercises the actual signed hook chain on each addition or
-  removal in the builder's shared source layout. Keep the 100-file bound and
-  the behavior/consumer checks independent.
+  removal in the builder's shared source layout. Keep behavior tests independent.
+  Allow 1,000 staged runtime files, including the offline codec and native
+  assets. Keep at most 100 signed v1 records for installed loaders and skills.
+  Import internal modules normally. Register a new file in `physicalModules`
+  only when it needs its own stable path, e.g. a separate process or an
+  installed bootstrap. Keep generated function sources and direct entry
+  paths executable. Test the real signed upgrade, interruption, shared state
+  and 1,000/1,001 boundary in `tests/trelio-hook-signed-chain.test.mjs`.
   Isolated subprocess fixtures use the same bundled company codec as the
   signed package. Developer npm dependencies stay in the checkout.
   The signed hook fixture pairs its synthetic runtime session with the device

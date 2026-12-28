@@ -44,8 +44,18 @@ source SHA-256, all three binary digests and PE machine codes before publication
 
 Adding or removing a tracked member of the host runtime package also selects
 this signed chain during ordinary integration. It uses the builder's own file
-layout and catches the fixed 100-file bound before pushing main. The original
-unit and consumer suites still run, even when the package can be built.
+layout. The staged inventory can contain up to 1,000 files after building
+the offline codec. Only the host builder groups internal ESM modules. The
+signed v1 envelope must still fit 100 records, including native assets, with
+the existing byte ceilings. Two identical builds must match byte for byte.
+
+The signed-chain suite fills the actual staged tree to 1,000, rejects the
+1,001st file and checks that the ordinary skill packer cannot use the host
+allowance. It serves the signed result over loopback to the unmodified shell.
+A truncated transfer must leave the previous MCP usable. A later normal
+startup must install the complete version and run its bundled modules.
+Two roots importing a shared helper must observe the same object.
+Unit and consumer suites remain independent of these checks.
 
 The verified archive is cached by those build inputs in the clone's common Git
 directory. A fresh worktree materializes its own ignored `bin/` and validates

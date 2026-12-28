@@ -12,7 +12,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { isDirectModuleInvocation } from "../host-runtime/scripts/trelio-local-path.mjs";
 import { buildAgentSkillPackage } from "../host-runtime/scripts/trelio-workspace.mjs";
+import { bundleHostRuntimeModules } from "./bundle-host-runtime-modules.mjs";
 import { bundleHostRuntimeCrypto } from "./bundle-host-runtime-crypto.mjs";
 import { validateWindowsPrivateWorker } from "./validate-windows-private-worker.mjs";
 import {
@@ -41,7 +43,7 @@ const parseArguments = (rawArguments) => {
   return values;
 };
 
-const copyRuntimeSource = async (stagingDirectory) => {
+export const stageHostRuntime = async (stagingDirectory) => {
   const nativeRoot = path.join(SCRIPT_SOURCE, "native-private-process");
   await validateWindowsPrivateWorker(nativeRoot);
   const targetScripts = path.join(stagingDirectory, "scripts");
@@ -84,20 +86,28 @@ const copyRuntimeSource = async (stagingDirectory) => {
   }
 };
 
+// Consume a disposable staged tree. The ordinary v1 packer is still the last
+// step, so no host-only exception can leak into the skill verifier.
+export const packHostRuntime = async (stagingDirectory, runtimeVersion) => {
+  const runtimeFileCount = await bundleHostRuntimeModules(path.join(stagingDirectory, "scripts"));
+  const packageBytes = await buildAgentSkillPackage({
+    skillId: "trelio-host-runtime",
+    runtimeVersion,
+    sourceDirectory: stagingDirectory,
+    entrypointPath: "scripts/trelio-host-runtime-entry.mjs",
+    interpreter: "node",
+    capabilities: ["local-session", "network"],
+  });
+  return { packageBytes, runtimeFileCount };
+};
+
 const main = async () => {
   const options = parseArguments(process.argv.slice(2));
   const stagingDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-host-runtime-package-"));
 
   try {
-    await copyRuntimeSource(stagingDirectory);
-    const packageBytes = await buildAgentSkillPackage({
-      skillId: "trelio-host-runtime",
-      runtimeVersion: options["runtime-version"],
-      sourceDirectory: stagingDirectory,
-      entrypointPath: "scripts/trelio-host-runtime-entry.mjs",
-      interpreter: "node",
-      capabilities: ["local-session", "network"],
-    });
+    await stageHostRuntime(stagingDirectory);
+    const { packageBytes, runtimeFileCount } = await packHostRuntime(stagingDirectory, options["runtime-version"]);
     const outputPath = path.resolve(options.output);
     await fs.mkdir(path.dirname(outputPath), { recursive: true });
     await fs.writeFile(outputPath, packageBytes, { flag: "wx", mode: 0o600 });
@@ -105,6 +115,7 @@ const main = async () => {
       ok: true,
       outputPath,
       runtimeVersion: options["runtime-version"],
+      runtimeFileCount,
       sizeBytes: packageBytes.byteLength,
     })}\n`);
   } finally {
@@ -112,4 +123,4 @@ const main = async () => {
   }
 };
 
-await main();
+if (isDirectModuleInvocation(import.meta.url)) await main();

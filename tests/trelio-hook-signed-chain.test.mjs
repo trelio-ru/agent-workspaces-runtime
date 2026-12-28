@@ -6,9 +6,11 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { stageHostRuntime, packHostRuntime } from "../scripts/build-host-runtime-package.mjs";
 import { pluginDirectory } from "./test-layout.mjs";
 import {
+  buildAgentSkillPackage,
   resolveWorkspaceBridgeConfigDirectory,
   writePrivateJsonFile,
 } from "../host-runtime/scripts/trelio-workspace.mjs";
@@ -421,4 +423,171 @@ test("stable loader reaches the signed package for legacy hooks, Codex diagnosti
     });
   }
   assert.equal(downloads, shells.length);
+});
+
+test("stable loader keeps the previous signed runtime across an interrupted upgrade and converges on MCP restart", async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-signed-upgrade-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true, maxRetries: 3 }));
+  const environment = {
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+    TEMP: home, TMP: home, TMPDIR: home, APPDATA: path.join(home, "AppData/Roaming"),
+    HOME: home, USERPROFILE: home, LOCALAPPDATA: path.join(home, "AppData/Local"),
+    XDG_CONFIG_HOME: path.join(home, ".config"), CODEX_HOME: path.join(home, ".codex"),
+    TRELIO_WORKSPACE_DISABLE_KEYCHAIN: "1", FIPPO_MCP_NAMES: "1",
+  };
+  // Exercise the real distribution at the limit, including native assets.
+  // The MCP handshake must actually execute all the extra modules: a packer
+  // dropping even one import must not pass by merely shrinking the manifest.
+  const staging = await fs.mkdtemp(path.join(home, "staging-"));
+  await stageHostRuntime(staging);
+  const scripts = path.join(staging, "scripts");
+  const count = (await fs.readdir(scripts, { recursive: true, withFileTypes: true })).filter(e => e.isFile()).length;
+  const imports = [];
+  for (let i = count + 1; i <= 1_000; i++) {
+    const name = "fixture-" + i + ".mjs";
+    await fs.writeFile(path.join(scripts, name), "export const id = " + i + ";\n", { flag: "wx" });
+    imports.push('import { id as id' + i + ' } from "./' + name + '";');
+  }
+  // Use an existing internal bundle so the test does not replace the native
+  // entry, install a different loader or run a second distribution format.
+  const ids = Array.from({ length: imports.length }, (_, i) => "id" + (count + 1 + i));
+  await fs.appendFile(path.join(scripts, "trelio-local-context.mjs"), [
+    "", ...imports,
+    "if ([" + ids.join(",") + "].some((n, i) => n !== " + (count + 1) + " + i)) throw Error('incomplete runtime');",
+    "export const fixtureModules = " + ids.length + ";", "",
+  ].join("\n"));
+  // Ordinary skills, even with the reserved host ID, still have to satisfy
+  // the existing v1 transport contract. Only the host build groups modules.
+  await assert.rejects(buildAgentSkillPackage({
+    skillId: "trelio-host-runtime", runtimeVersion: "9.9.9", sourceDirectory: staging,
+    entrypointPath: "scripts/trelio-host-runtime-entry.mjs", interpreter: "node",
+  }), /больше 100 файлов/u);
+  const overflow = path.join(scripts, "fixture-overflow.mjs");
+  await fs.writeFile(overflow, "export const extra = 1;", { flag: "wx" });
+  await assert.rejects(packHostRuntime(staging, "9.9.9"), /exceeds 1000 files/u);
+  await fs.unlink(overflow);
+  const { packageBytes, runtimeFileCount } = await packHostRuntime(staging, "9.9.9");
+  assert.equal(runtimeFileCount, 1_000);
+  assert.ok(JSON.parse(packageBytes).files.length <= 100);
+
+  // The old runtime answers initialize itself. Merely finding its pointer
+  // after a broken download would not prove that the loader can still run it.
+  const previousEntry = Buffer.from(`
+    let input = "";
+    for await (const chunk of process.stdin) input += chunk;
+    const { id, params } = JSON.parse(input);
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result: {
+      protocolVersion: params.protocolVersion, capabilities: {},
+      serverInfo: { name: "previous", version: process.env.TRELIO_HOST_RUNTIME_VERSION },
+    } }));
+  `);
+  const entryPath = "scripts/trelio-host-runtime-entry.mjs";
+  const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+  const key = crypto.generateKeyPairSync("ed25519");
+  const signed = (runtimeVersion, bytes) => ({
+    bytes,
+    runtime: {
+      runtimeVersion, minimumRuntimeVersion: "9.9.8", minimumPluginVersion: "3.0.0",
+      packageUrl: `/${runtimeVersion}.skillpkg`, packageSha256: digest(bytes), packageSizeBytes: bytes.length,
+      packageSignature: crypto.sign(null, bytes, key.privateKey).toString("base64"),
+      signingPublicKeySpki: key.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+    },
+  });
+  const previous = signed("9.9.8", Buffer.from(JSON.stringify({
+    format: "trelio-agent-skill-package/v1", skill: { id: "trelio-host-runtime", runtimeVersion: "9.9.8" },
+    entrypoint: { path: entryPath, interpreter: "node" }, capabilities: ["local-session", "network"],
+    files: [{ path: entryPath, mode: 0o644, sha256: digest(previousEntry), contentBase64: previousEntry.toString("base64") }],
+  })));
+  const upgrade = signed("9.9.9", packageBytes);
+  let published = previous;
+  let interrupt = false;
+  let interruptedDownloads = 0;
+  let completeDownloads = 0;
+  const server = createServer((request, response) => {
+    if (request.url.startsWith("/api/agent-workspaces/host-runtime/current?")) {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ schemaVersion: 1, runtime: published.runtime }));
+    } else if (request.url === published.runtime.packageUrl) {
+      response.setHeader("content-length", published.bytes.length);
+      if (interrupt) {
+        // Interrupt every transport retry after the headers and a prefix.
+        // A stalled socket would exercise the much slower idle deadline.
+        interruptedDownloads += 1;
+        response.write(published.bytes.subarray(0, 1024), () => response.destroy());
+      } else {
+        completeDownloads++;
+        response.end(published.bytes);
+      }
+    } else response.writeHead(404).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  });
+  environment.TRELIO_ORIGIN = environment.TRELIO_WORKSPACE_ORIGIN = `http://127.0.0.1:${server.address().port}`;
+  const cache = path.join(resolveWorkspaceBridgeConfigDirectory({ environment, homeDirectory: home }), "host-runtimes");
+  const launch = async (expected, name) => {
+    const result = await runProcess(process.execPath, [
+      path.join(pluginDirectory, "scripts/trelio-host-runtime-loader.mjs"), "mcp", "--generic", "local",
+    ], environment, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "fixture", version: "1" } } }) + "\n");
+    assert.equal(result.code, 0, result.stderr);
+    const { runtimeVersion, packageSha256 } = expected.runtime;
+    const info = JSON.parse(result.stdout).result.serverInfo;
+    assert.equal(info.name, name);
+    assert.equal(info.version, runtimeVersion);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(cache, "current.json"), "utf8")), { runtimeVersion, packageSha256 });
+  };
+
+  await launch(previous, "previous");
+  published = upgrade;
+  interrupt = true;
+  await launch(previous, "previous");
+  assert.ok(interruptedDownloads > 0, "the second startup must actually try downloading the upgrade");
+  // Foreground MCP startup checks the channel independently of the detached
+  // updater's five-minute retry window. Never edit its clock or call __update.
+  interrupt = false;
+  // All bytes and the advertised digest are now correct, but a signature
+  // belonging to the previous release must never advance the pointer.
+  const beforeRetry = completeDownloads;
+  published = { ...upgrade, runtime: { ...upgrade.runtime, packageSignature: previous.runtime.packageSignature } };
+  await launch(previous, "previous");
+  assert.ok(completeDownloads > beforeRetry);
+  published = upgrade;
+  await launch(upgrade, "Fippo");
+  const installed = path.join(cache, "9.9.9", upgrade.runtime.packageSha256, "scripts/trelio-local-context.mjs");
+  const loaded = await runProcess(process.execPath, ["--input-type=module", "-e", `
+    import { pathToFileURL } from "node:url";
+    const local = await import(pathToFileURL(process.argv[1]));
+    process.stdout.write(String(local.fixtureModules));
+  `, installed], environment);
+  assert.equal(loaded.code, 0, loaded.stderr);
+  assert.equal(loaded.stdout, String(imports.length));
+  assert.deepEqual(await fs.readFile(path.join(cache, "9.9.8", previous.runtime.packageSha256, entryPath)), previousEntry);
+});
+
+test("packaged entry points share state and keep dynamic dependencies reachable", async (t) => {
+  const staging = await fs.mkdtemp(path.join(os.tmpdir(), "trelio-pack-shared-"));
+  t.after(() => fs.rm(staging, { recursive: true, force: true }));
+  const scripts = path.join(staging, "scripts");
+  await fs.mkdir(scripts);
+  const write = (name, source) => fs.writeFile(path.join(scripts, name), source);
+  // These are the two independent startup routes used by the stable shell
+  // and by already installed DeepSeek integrations. A duplicated singleton
+  // could pass both startups individually but break a shared session.
+  await write("trelio-host-runtime-entry.mjs", 'export { session } from "./private-state.mjs";');
+  await write("trelio-remote-mcp.mjs", 'export const read = async () => (await import("./private-state.mjs")).session;');
+  await write("private-state.mjs", "export const session = {};");
+  await write("unreferenced.mjs", "export const lost = true;");
+  await assert.rejects(packHostRuntime(staging, "9.9.9"), /unreferenced\.mjs.*reachable import/u);
+  await fs.unlink(path.join(scripts, "unreferenced.mjs"));
+  const { packageBytes } = await packHostRuntime(staging, "9.9.9");
+  const manifest = JSON.parse(packageBytes);
+  assert.ok(!manifest.files.some(file => file.path === "scripts/private-state.mjs"));
+  const load = name => import(pathToFileURL(path.join(scripts, name)));
+  const entry = await load("trelio-host-runtime-entry.mjs");
+  const direct = await load("trelio-remote-mcp.mjs");
+  assert.equal(typeof entry.session, "object");
+  assert.equal(await direct.read(), entry.session);
 });
