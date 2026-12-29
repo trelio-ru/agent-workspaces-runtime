@@ -1,5 +1,9 @@
 # AGENTS.md
 
+[Office chats](docs/agent-workspace-runtime.md#office-chat) use the current
+account and exact registered folder on every read and queue request. Keep
+Desktop as the sole writer. Do not resume, start turns or approve actions.
+
 Messenger files use the [local binary action](docs/agent-workspace-runtime.md#messenger-files).
 Keep the local path and bytes out of native arguments. Preserve the selected
 company, user, chat and retry identity through reservation, PUT and recovery.
