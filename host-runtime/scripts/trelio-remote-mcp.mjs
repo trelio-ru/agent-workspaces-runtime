@@ -6,7 +6,6 @@ import { SKILL_FIRST_ROUTING } from "./trelio-agent-guidance-search.mjs";
 import { buildLocalTaskReadToolResult, fitsMcpTaskReadResult } from "./trelio-task-read-budget.mjs";
 import { withNativeCodexBridge, connectionResource, withMcpConnection,
   oauthWatch, subscriptionWire, validWatchTarget, watchSkillCall } from "./trelio-runtime-chat-binding.mjs";
-import { acquireOfficeChat, releaseOfficeChat } from "./trelio-office-chat.mjs";
 import { localSearchSelections, selectedSearchLocator } from "./trelio-search-selection.mjs";
 import { createMcpStartupTrace } from "./trelio-mcp-startup-trace.mjs";
 import { withBrowserAccountState, skillResourcePolicy } from "./trelio-browser-session.mjs";
@@ -204,9 +203,6 @@ import {
 // One stdio server belongs to one client session. Remote declarations stay in
 // memory only and disappear when that client restarts; PAT bytes are excluded.
 const remoteAdmissionSessionId = connectionResource(() => crypto.randomUUID());
-// Только после успешного initialize штатного Codex и явного ответа
-// backend. Не запускать новый процесс и не читать файлы для остальных.
-const reconcileOfficeChat = target => target ? acquireOfficeChat(target) : releaseOfficeChat();
 const remoteAdmissions = connectionResource(() => new Map());
 const oauthRefreshes = connectionResource(() => new Map());
 const remoteOAuthContinuations = connectionResource(() => new Map());
@@ -430,16 +426,13 @@ const COMPANY_SKILL_MANAGEMENT_TOOL_NAMES = new Set([
  * No permission cache: role changes apply on the next list in the same process.
  */
 export const loadLocalMcpCatalogPermissions = async (origin, {
-  signal, readToken = loadToken, requestCatalog = request, updateOfficeChat,
+  signal, readToken = loadToken, requestCatalog = request,
 } = {}) => runWithAbortDeadline({
   signal, timeoutMs: TRELIO_RESOLVE_TIMEOUT_MS,
   timeoutError: () => new RemoteMcpHostError("LOCAL_MCP_CATALOG_UNAVAILABLE", "Проверка прав MCP-каталога не завершилась вовремя."),
   operation: async operationSignal => {
     const token = await readToken(origin, { signal: operationSignal });
-    if (!token || !String(token).startsWith("twb_")) {
-      updateOfficeChat?.(null);
-      return { companySkillManagement: false };
-    }
+    if (!token || !String(token).startsWith("twb_")) return { companySkillManagement: false };
     let response;
     try {
       response = await requestCatalog(origin, token, "/api/agent-workspaces/mcp-tool-catalog", {
@@ -450,7 +443,6 @@ export const loadLocalMcpCatalogPermissions = async (origin, {
       // rejected credentials grant no catalogue permission. Do not reset login,
       // try a different transport or repeat any business operation.
       if (error instanceof TrelioApiError && [401, 403, 404].includes(error.statusCode)) {
-        updateOfficeChat?.(null);
         return { companySkillManagement: false };
       }
       throw new RemoteMcpHostError("LOCAL_MCP_CATALOG_UNAVAILABLE",
@@ -460,9 +452,6 @@ export const loadLocalMcpCatalogPermissions = async (origin, {
     if (payload?.schemaVersion !== 1 || typeof payload.companySkillManagement !== "boolean") {
       throw new RemoteMcpHostError("LOCAL_MCP_CATALOG_UNAVAILABLE", "Fippo вернул несовместимый MCP-каталог.");
     }
-    // Не расширять model-visible контракт. Это частный сигнал текущему
-    // нативному соединению, не ещё один инструмент MCP или маршрут модели.
-    updateOfficeChat?.(payload.officeChat === true ? { origin, token } : null);
     return { companySkillManagement: payload.companySkillManagement,
       ...(PROPOSAL_LANGUAGES.has(payload.accountLanguage) ? { accountLanguage: payload.accountLanguage } : {}),
       ...(typeof payload.companySkillAuthoring === "boolean" ? { companySkillAuthoring: payload.companySkillAuthoring } : {}) };
@@ -8615,11 +8604,7 @@ export const handleLocalMcpMessage = async (
       return tool;
     });
     try {
-      const permissions = await loadCatalogPermissions(origin, {
-        signal,
-        ...(codexMcpUnified && platform === "darwin" && clientInfo?.name === "codex-mcp-client"
-          ? { updateOfficeChat: reconcileOfficeChat } : {}),
-      });
+      const permissions = await loadCatalogPermissions(origin, { signal });
       const tools = toolsForLanguage(permissions.accountLanguage);
       return {
         jsonrpc: "2.0", id: message.id,
