@@ -4659,6 +4659,8 @@
     "publish_my_agent_profile",
     "publish_public_product_feedback",
     "publish_task_comment_proposal",
+    "purge_deleted_attachment",
+    "purge_workspace_file",
     "read_messenger",
     "read_public_product_feedback_image",
     "read_workspace_revision_file",

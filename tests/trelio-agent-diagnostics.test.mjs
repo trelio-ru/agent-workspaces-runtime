@@ -282,6 +282,19 @@ import os from "node:os";
 import path from "node:path";
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+test("permanent removal distinguishes the two native methods without exposing file arguments", () => {
+  // Diagnostic observations can survive in the retry journal. Keep only
+  // the reviewed method name even if the operation is refused before HTTP.
+  const input = { filePath: "private-fixture.zip", expectedHead: "ab".repeat(20), attachmentId: "fixture-item" };
+  for (const tool of ["purge_workspace_file", "purge_deleted_attachment"]) {
+    const sample = buildDiagnosticObservation(tool, input, "MCP_ARGUMENT_SCHEMA_INVALID");
+    assert.equal(sample.tool, tool);
+    assert.equal(isDiagnosticObservation(sample), true);
+    for (const value of Object.values(input)) assert.equal(JSON.stringify(sample).includes(value), false);
+  }
+  assert.equal(buildDiagnosticObservation("purge_unknown_file", input).tool, "unknown");
+});
+
 test("late credential read is single-flight and cannot fetch after timeout or shutdown", async () => {
   let reads = 0, requests = 0, release;
   const transport = createObservationTransport({ readToken: async () => { reads++; return new Promise(resolve => { release = resolve; }); },
