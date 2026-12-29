@@ -9961,6 +9961,7 @@ test("bridge adds its release version and bearer credential to every API request
   assert.equal(headers.get("x-trelio-agent-skill-device-consent"), "v1");
   assert.equal(headers.get("x-trelio-company-skill-e2ee"), "v1");
   assert.equal(headers.get("x-trelio-agent-secret-company-e2ee"), "v1");
+  assert.equal(headers.get("x-trelio-agent-secret-controls"), "v1");
   assert.equal(headers.get("x-trelio-e2ee"), "trelio-e2ee-v1");
   assert.equal(headers.get("authorization"), "Bearer oauth-token");
   assert.equal(headers.get("accept"), "application/json");

@@ -1798,3 +1798,206 @@ for (const platform of ["darwin", "win32"]) {
     }
   });
 }
+
+// Developer smoke against the installed signed Chrome and real AX helper.
+// No existing profile or browser setting is modified. The private test leaf
+// is accepted only by this process and never installed into the trust store.
+test("signed Chrome fills an anonymous split PIN by row and by observed centers", {
+  skip: process.platform !== "darwin" || process.env.TRELIO_SECRET_CHROME_TEST !== "1", timeout: 180_000,
+}, async t => {
+  const { codeForm } = await import("./fixtures/secret-code-form.mjs");
+  const { createServer } = await import("node:https");
+  const { spawn } = await import("node:child_process");
+  const { X509Certificate } = await import("node:crypto");
+  const { once } = await import("node:events");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "private-chrome-pin-"));
+  let server, chrome, session;
+  const stop = async () => {
+    if (chrome && chrome.exitCode === null && !chrome.signalCode) {
+      const closed = once(chrome, "close");
+      chrome.kill();
+      await closed;
+    }
+  };
+  try {
+    const key = path.join(directory, "key"), cert = path.join(directory, "cert");
+    await promisify(execFile)("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+      "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", cert]);
+    const leaf = await fs.readFile(cert);
+    const spki = new X509Certificate(leaf).publicKey.export({ type: "spki", format: "der" });
+    let geometry, submitted, attempts = 0;
+    server = createServer({ key: await fs.readFile(key), cert: leaf }, async (req, res) => {
+      if (req.url === "/geometry") {
+        let locator = "";
+        for await (const chunk of req) locator += chunk;
+        geometry.resolve(locator);
+      } else if (["/accepted", "/rejected"].includes(req.url)) {
+        attempts++;
+        submitted.resolve(req.url === "/accepted");
+      } else if (req.url.startsWith("/pin")) {
+        res.setHeader("content-type","text/html");
+        res.end(codeForm(req.url === "/pin2" ? "<input type=text>" : ""));
+        return;
+      }
+      res.end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const targetOrigin = "https://127.0.0.1:" + server.address().port;
+    for (const index of [1, 2]) {
+      geometry = Promise.withResolvers();
+      submitted = Promise.withResolvers();
+      const targetUrl = targetOrigin + "/pin" + index;
+      const targetUrlSha256 = createHash("sha256").update(targetUrl).digest("hex");
+      chrome = spawn("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+        "--user-data-dir=" + path.join(directory, "profile" + index), "--no-first-run", "--no-default-browser-check",
+        "--disable-features=ChromeWhatsNewUI", targetUrl,
+        "--disable-background-networking", "--ignore-certificate-errors-spki-list=" + createHash("sha256").update(spki).digest("base64"),
+      ], { stdio: "ignore" });
+      const centers = await Promise.race([geometry.promise, delay(15000, null, { ref: false })]);
+      assert.ok(centers, "the empty local form must load");
+      t.diagnostic("Checking layout " + index);
+      const prepare = selector => prepareSecretBrowserSession({ directory, ensurePrivateDirectory, targetUrl, mode: "embedded",
+        context: { ...context, fieldKeys: ["password"], targetOrigin, targetUrlSha256, browserSteps: [
+          { targetOrigin, targetUrlSha256, fields: [{ fieldKey: "password", selector }] },
+        ] } });
+      // The extra anonymous edit makes a row-only plan ambiguous. No
+      // credential crosses that preflight. Use the four observed centers.
+      if (index === 2) {
+        await assert.rejects(prepare("cells:4"), error =>
+          error.preflight && error.reasonCode === "field_ambiguous" && /centers:/u.test(error.message));
+        assert.equal(attempts, 1);
+      }
+      session = await prepare(index === 1 ? "cells:4" : centers);
+      assert.equal(session.surface, "embedded");
+      assert.deepEqual(await session.fill({ secretValues: { password: "0731" } }), { outcome: "succeeded" });
+      assert.equal(await Promise.race([submitted.promise, delay(5000, false, { ref: false })]), true);
+      assert.equal(attempts, index);
+      await session.close(); session = null;
+      await stop();
+    }
+  } finally {
+    await session?.close();
+    await stop();
+    server?.closeAllConnections();
+    server?.close();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+// Execute the exact serialized renderer, including its local helpers, without
+// requiring browser downloads in routine CI. Only the synthetic page records
+// input; the API result is an outcome with no value or partial digits.
+function controlFixture(selector, count = 4) {
+  const writes = [];
+  class Edit {
+    constructor(index) {
+      this.index = index;
+      this.isConnected = true;
+      this.type = "text";
+      this.form = null;
+      this.maxLength = 1;
+      this.stored = "";
+    }
+    get value() { return this.stored; }
+    set value(value) { this.stored = value; writes.push([this.index, value]); }
+    matches() { return false; }
+    closest() { return null; }
+    getAttribute() { return null; }
+    getClientRects() { return [this.getBoundingClientRect()]; }
+    getBoundingClientRect() {
+      const left = this.index * 50;
+      return { left, top: 0, width: 40, height: 40, right: left + 40, bottom: 40 };
+    }
+    dispatchEvent() { this.afterWrite?.(); }
+  }
+  const inputs = Array.from({ length: count }, (_, i) => new Edit(i));
+  const document = {
+    querySelectorAll: selector => selector.startsWith('input[type="password"]') ? [] : inputs,
+    elementFromPoint: x => inputs[Math.floor(x / 50)],
+  };
+  const realm = vm.createContext({ location: { origin: context.targetOrigin, href: targetUrl },
+    HTMLInputElement: Edit, HTMLTextAreaElement: class {}, InputEvent: class {}, Event: class {},
+    getComputedStyle: () => ({ visibility: "visible", opacity: "1" }), document, innerWidth: 800, innerHeight: 600 });
+  vm.runInContext(createSecretBrowserControllerExpression(context.targetOrigin,
+    [{ fieldKey: "password", selector }], undefined, targetUrl), realm);
+  return { inputs, document, writes, Edit, prepare: () => realm.__trelioSecretBrowserController(),
+    fill: password => realm.__trelioSecretBrowserApply({ password }) };
+}
+
+test("one logical key is delivered to an ordered group, or a single observed control", () => {
+  const six = controlFixture("cells:6", 6);
+  assert.equal(six.prepare().status, "ready");
+  assert.equal(six.fill("032719").outcome, "succeeded");
+  assert.equal(six.writes.map(pair => pair[1]).join(""), "032719");
+  const single = controlFixture("centers:800x600:70,20");
+  single.inputs[1].maxLength = -1;
+  assert.equal(single.prepare().status, "ready");
+  assert.equal(single.fill("synthetic-password").outcome, "succeeded");
+  assert.deepEqual(single.writes, [[1, "synthetic-password"]]);
+  const ordered = controlFixture("centers:800x600:170,20;120,20;70,20;20,20");
+  assert.equal(ordered.prepare().status, "ready");
+  assert.equal(ordered.fill("0731").outcome, "succeeded");
+  assert.deepEqual(ordered.writes, [[3, "0"], [2, "7"], [1, "3"], [0, "1"]]);
+});
+
+test("a PIN never writes a prefix on mismatch or continues on a replacement node", () => {
+  for (const value of ["123", "12345", "12a3", " 123"]) {
+    const f = controlFixture("cells:4");
+    assert.equal(f.prepare().status, "ready");
+    assert.equal(f.fill(value).outcome, "failed");
+    assert.deepEqual(f.writes, []);
+  }
+  const f = controlFixture("cells:4");
+  assert.equal(f.prepare().status, "ready");
+  f.inputs[0].afterWrite = () => { f.inputs[1] = new f.Edit(1); };
+  assert.equal(f.fill("0731").outcome, "failed");
+  assert.equal(f.fill("0731").outcome, "failed");
+  assert.deepEqual(f.writes, [[0, "0"]]);
+  const last = controlFixture("cells:4");
+  assert.equal(last.prepare().status, "ready");
+  last.inputs[3].afterWrite = () => { last.inputs[3].isConnected = false; };
+  assert.equal(last.fill("0731").outcome, "failed");
+  const stale = controlFixture("centers:800x600:20,20");
+  assert.equal(stale.prepare().status, "ready");
+  stale.inputs[0] = new stale.Edit(0);
+  assert.equal(stale.fill("secret").outcome, "failed");
+  assert.deepEqual(stale.writes, []);
+});
+
+test("hidden, extra, covered, moved and disabled cells cannot silently select another field", () => {
+  for (const mutate of [
+    f => { f.inputs[1].readOnly = true; }, f => { f.inputs[2].isConnected = false; },
+    f => { f.inputs[1].form = {}; }, f => { f.inputs[2].stored = "x"; },
+    f => { f.inputs.push(new f.Edit(4)); }, f => { f.document.elementFromPoint = () => null; },
+  ]) {
+    const f = controlFixture("cells:4");
+    mutate(f);
+    assert.equal(f.prepare().status, "failed");
+    assert.deepEqual(f.writes, []);
+  }
+  for (const selector of ["centers:900x600:20,20", "centers:800x600:31,20", "centers:800x600:20,20;21,20"]) {
+    assert.equal(controlFixture(selector).prepare().status, "failed");
+  }
+});
+
+test("native control bindings preserve the original surface, exact count and centers through consume", async () => {
+  for (const selector of ["cells:4", "centers:800x600:20,20;70,20"]) {
+    const f = fixture();
+    const grant = f.args.context;
+    grant.fieldKeys = ["password"];
+    grant.browserSteps = [{ targetOrigin: grant.targetOrigin, targetUrlSha256: grant.targetUrlSha256,
+      fields: [{ fieldKey: "password", selector }] }];
+    const session = await prepareSecretBrowserSession({ ...f.args, mode: "embedded" });
+    assert.equal(f.requests[0].steps[0].fields[0].controls.count, selector === "cells:4" ? 4 : 2);
+    assert.equal(f.chromePreflights, 0);
+    await session.close();
+    const changed = structuredClone(grant);
+    changed.browserSteps[0].fields[0].selector = selector === "cells:4" ? "cells:6" : "centers:800x600:70,20;20,20";
+    assert.throws(() => assertBrowserFillBindingUnchanged(grant, changed));
+    for (const invalid of ["cells:1", "centers:800x600:800,0", "centers:800x600:1,2;01,02"]) {
+      changed.browserSteps[0].fields[0].selector = invalid;
+      assert.throws(() => browserFillBinding(changed));
+    }
+  }
+});

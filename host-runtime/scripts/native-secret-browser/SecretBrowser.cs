@@ -42,7 +42,16 @@ internal sealed class NativeLease : IDisposable {
     }
     public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
 }
+// Only the private bridge creates these plans from the granted locator.
+// Coordinates select provider objects, never a desktop click or keystroke.
+public sealed class ControlPlan {
+    public int count { get; set; }
+    public int width { get; set; }
+    public int height { get; set; }
+    public int[][] points { get; set; }
+}
 public sealed class Field {
+    public ControlPlan controls { get; set; }
     public string fieldKey { get; set; }
     public string id { get; set; }
     public bool passwordInput { get; set; }
@@ -224,7 +233,9 @@ internal sealed class Session {
         var candidates = nodes.Where(element => MatchesField(element, field) && Belongs(element, doc)).ToArray();
         if (candidates.Length == 0) throw new Stop("field_not_found");
         if (candidates.Length != 1) throw Stop.Ambiguous(isButton ? "button" : "field");
-        var target = candidates[0];
+        return CheckedControl(candidates[0], doc, isButton);
+    }
+    private static AutomationElement CheckedControl(AutomationElement target, AutomationElement doc, bool isButton) {
         var state = target.Current;
         if (!state.IsEnabled || state.IsOffscreen || state.BoundingRectangle.IsEmpty
             || !state.BoundingRectangle.IntersectsWith(doc.Current.BoundingRectangle)) throw new Stop("field_not_found");
@@ -278,9 +289,36 @@ internal sealed class Session {
         }
         throw new Stop("field_not_found");
     }
+    private static AutomationElement[] ObservedControls(List<AutomationElement> nodes, AutomationElement doc, ControlPlan plan) {
+        var page = doc.Current.BoundingRectangle;
+        var candidates = nodes.Where(e => e.Current.ControlType == ControlType.Edit && !e.Current.IsOffscreen && Belongs(e, doc))
+            .Select(e => new { Edit = e, Box = e.Current.BoundingRectangle })
+            .Where(c => !c.Box.IsEmpty && page.Contains(c.Box.X + c.Box.Width / 2, c.Box.Y + c.Box.Height / 2)).ToArray();
+        if (plan.points != null) {
+            double sx = page.Width / plan.width, sy = page.Height / plan.height;
+            if (Math.Abs(sx - sy) * Math.Min(plan.width, plan.height) > 2) throw new Stop("field_selector_invalid");
+            return plan.points.Select(point => {
+                double x = page.X + sx * point[0], y = page.Y + sy * point[1];
+                var hits = candidates.Where(c => c.Box.Contains(x, y)).ToArray();
+                if (hits.Length > 1) throw Stop.Ambiguous("field");
+                if (hits.Length != 1 || Math.Abs(hits[0].Box.X + hits[0].Box.Width / 2 - x) > Math.Max(2, sx)
+                    || Math.Abs(hits[0].Box.Y + hits[0].Box.Height / 2 - y) > Math.Max(2, sy)) throw new Stop("field_selector_invalid");
+                return CheckedControl(hits[0].Edit, doc, false);
+            }).ToArray();
+        }
+        if (candidates.Length > plan.count) throw Stop.Ambiguous("field");
+        var row = candidates.OrderBy(c => c.Box.Left).ToArray();
+        if (row.Length != plan.count || row.Where((c, i) => c.Edit.Current.IsPassword != row[0].Edit.Current.IsPassword
+            || Math.Abs(c.Box.Width - row[0].Box.Width) > 2 || Math.Abs(c.Box.Height - row[0].Box.Height) > 2
+            || Math.Abs(c.Box.Top - row[0].Box.Top) > 2 || i > 0 && row[i - 1].Box.Right > c.Box.Left).Any())
+            throw new Stop("field_selector_invalid");
+        return row.Select(c => CheckedControl(c.Edit, doc, false)).ToArray();
+    }
     private static AutomationElement[] Controls(AutomationElement doc, Step step, out AutomationElement button) {
         var nodes = Walk(doc, true);
-        var result = step.fields.Select(field => Find(nodes, doc, field.id, false, field.passwordInput, field.accessibleName)).ToArray();
+        var result = step.fields.SelectMany(field => field.controls == null
+            ? new[] { Find(nodes, doc, field.id, false, field.passwordInput, field.accessibleName) }
+            : ObservedControls(nodes, doc, field.controls)).ToArray();
         if (result.Where((target, index) => result.Take(index).Any(previous => Equal(target, previous))).Any())
             throw Stop.Ambiguous("field");
         button = step.submitId == null ? null : Find(nodes, doc, step.submitId, true);
@@ -420,18 +458,29 @@ internal sealed class Session {
             var current = Controls(document, step, out currentButton);
             if (current.Length != targets.Length || !current.Zip(targets, Equal).All(equal => equal)
                 || !(button == null && currentButton == null || Equal(button, currentButton))) throw new Stop("field_write_failed");
+            // Materialize the complete write list before touching any edit.
+            // Re-resolution below compares every UIA object before each setter.
+            var parts = step.fields.SelectMany(item => {
+                string value = values[item.fieldKey];
+                if (item.controls == null || item.controls.count == 1) return new[] { new { Binding = item, Value = value } };
+                if (value.Length != item.controls.count || value.Any(c => c < '0' || c > '9')) throw new Stop("field_write_failed");
+                return value.Select(c => new { Binding = item, Value = c.ToString() }).ToArray();
+            }).ToArray();
+            if (parts.Length != targets.Length) throw new Stop("field_write_failed");
             for (int field = 0; field < targets.Length; field++) {
                 CheckDocument(step);
                 AutomationElement freshButton;
                 var fresh = Controls(document, step, out freshButton);
                 if (fresh.Length != targets.Length || !fresh.Zip(targets, Equal).All(equal => equal)) throw new Stop("field_write_failed");
                 var target = targets[field];
-                if (!Belongs(target, document) || !MatchesField(target, step.fields[field])) throw new Stop("field_write_failed");
+                var part = parts[field];
+                if (!Belongs(target, document) || part.Binding.controls == null && !MatchesField(target, part.Binding))
+                    throw new Stop("field_write_failed");
                 var pattern = (ValuePattern)target.GetCurrentPattern(ValuePattern.Pattern);
                 if (pattern.Current.IsReadOnly) throw new Stop("field_write_failed");
                 // Direct element setter: changing keyboard focus cannot redirect
                 // the value into an unrelated window or the assistant prompt.
-                pattern.SetValue(values[step.fields[field].fieldKey]);
+                pattern.SetValue(part.Value);
             }
             if (button != null) {
                 CheckDocument(step);

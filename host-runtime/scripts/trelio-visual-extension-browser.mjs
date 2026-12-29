@@ -1,4 +1,4 @@
-import { committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
+import { parseSecretControls, locateSecretControls, committedBrowserFrameUrl, createBrowserRequestPacing, createBrowserTabBudget, PROTECTED_PASSWORD_FIELD, selectProtectedPasswordContinuation } from './trelio-browser-policy.mjs';
 import { buildTextObserverScript, buildReadablePageUrlScript, visualOptionLabel, validateTextResult, projectVisualDocumentReference, TEXT_KIND, normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, readableLinkUrl } from './trelio-browser-text.mjs';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -1116,7 +1116,7 @@ export class ExtensionVisualBrowser {
     await fs.writeFile(path.join(extension, 'link-router.js'), `(${visualLinkRouter.toString()})();`, { mode: 0o600 });
     // Only the value-free signed recipe is materialized; credentials never
     // enter extension resources, process environment or command-line arguments.
-    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()},${visualOptionLabel.toString()});`, { mode: 0o600 });
+    await fs.writeFile(path.join(extension, 'authentication.js'), `(${installVisualAuthentication.toString()})(${JSON.stringify(this.authentication)},${JSON.stringify(this.manualCompletion)},${selectProtectedPasswordContinuation.toString()},${visualOptionLabel.toString()},${parseSecretControls.toString()},${locateSecretControls.toString()});`, { mode: 0o600 });
     if (this.audioDownloads) {
       await fs.writeFile(path.join(extension, 'audio-receiver.js'), `(${visualAudioReceiver.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });
       await fs.writeFile(path.join(extension, 'audio-router.js'), `(${visualAudioRouter.toString()})(${this.policy.fixtureOnly === true});`, { mode: 0o600 });

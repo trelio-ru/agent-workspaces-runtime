@@ -9,7 +9,7 @@ import vm from 'node:vm';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { normalizeVisualAuthentication, normalizeVisualManualCompletion, installVisualAuthentication, visualAuthenticationFingerprint, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials, VISUAL_AUTHENTICATION_TRANSITIONS_API, VISUAL_AUTHENTICATION_COMPATIBILITY_API } from '../host-runtime/scripts/trelio-visual-session.mjs';
+import { VISUAL_AUTHENTICATION_CONTROLS_API, normalizeVisualAuthentication, normalizeVisualManualCompletion, installVisualAuthentication, visualAuthenticationFingerprint, configureVisualAuthentication, authenticateVisualBrowser, hasVisualAuthenticationCredentials, VISUAL_AUTHENTICATION_TRANSITIONS_API, VISUAL_AUTHENTICATION_COMPATIBILITY_API } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { ProtectedVisualStore, visualStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { deriveAgentSecretTotp } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { ExtensionVisualBrowser } from '../host-runtime/scripts/trelio-visual-extension-browser.mjs';
@@ -1162,4 +1162,65 @@ test('public search manual recovery requires the exact query and only reports a 
   assert.deepEqual(probe(null), { state: 'unknown' });
   captcha.hidden = true; assert.deepEqual(probe(), { state: 'unknown' }); captcha.hidden = false;
   setUrl('https://foreign.test/challenge'); assert.deepEqual(probe(), { state: 'unknown' });
+});
+
+test('signed PIN locators belong to the fingerprint and cannot redefine protected password POST', () => {
+  assert.equal(VISUAL_AUTHENTICATION_CONTROLS_API, 'trelio.protected-browser-auth-controls/v1');
+  const origin = 'https://fixture.example.test';
+  const pin = (password, extra = {}) => normalizeVisualAuthentication({
+    steps: [{ id: 'pin', origin, challenge: '#challenge', fields: { password }, submit: null, ...extra }],
+    success: [{ origin, selector: '#account' }] }, { origins: [origin] });
+  const ordered = ['#one', '#two', '#three', '#four'];
+  assert.notEqual(visualAuthenticationFingerprint(pin(ordered)), visualAuthenticationFingerprint(pin(ordered.toReversed())));
+  assert.notEqual(visualAuthenticationFingerprint(pin('cells:4')), visualAuthenticationFingerprint(pin('cells:6')));
+  assert.deepEqual(pin('centers:800x600:20,20;70,20').steps[0].fields.password, ['centers:800x600:20,20;70,20']);
+  for (const invalid of [['cells:4', '#other'], 'centers:800x600:0,600', 'cells:0', ['#one', '#one']])
+    assert.throws(() => pin(invalid), { code: 'invalid_input' });
+  assert.throws(() => pin(null, { fields: { password: 'cells:4', login: '#user' },
+    protectedPasswordPost: true, documentPath: '/pin', submit: '#sign' }), { code: 'invalid_input' });
+});
+
+test('signed browser authentication uses one stored password for anonymous PIN cells', {
+  skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000,
+}, async t => {
+  const { codeForm } = await import('./fixtures/secret-code-form.mjs');
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'skill-pin-')));
+  const dependencies = await loadVisualDependencies({
+    root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+  let browser, accepted = 0, rejected = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/accepted') accepted++;
+    if (req.url === '/rejected') rejected++;
+    res.setHeader('Content-Type', 'text/html');
+    res.end(req.url === '/pin' ? codeForm() : '');
+  });
+  const listener = ownFixtureHttpServer(server, t.signal);
+  t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
+  try {
+    await listener.listen();
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    for (const password of ['cells:4', [1, 2, 3, 4].map(i => 'label:nth-child(' + i + ') input')]) {
+      const authentication = normalizeVisualAuthentication({ steps: [
+        { id: 'pin', origin, challenge: '#challenge', fields: { password }, submit: null },
+      ], success: [{ origin, selector: '#account' }] }, { origins: [origin], fixtureOnly: true });
+      const store = memoryStore(authentication);
+      store.directory = directory;
+      await store.writeCredentials({ ...credential(authentication), password: '0731' });
+      browser = new ExtensionVisualBrowser({ dependencies, store, authentication, origins: [origin],
+        policy: createVisualOriginPolicy({ origins: [origin], allowLoopback: true }), testHeadless: true,
+        lease: { deadlineAt: Date.now() + 60_000 } });
+      const opened = await browser.call('navigate', { url: origin + '/pin' });
+      assert.ok(nativeAuthenticationNavigationAllowed(opened), opened.reason);
+      const result = await browser.call('authenticate');
+      assert.equal(result.state, 'saved_unverified', result.reason);
+      assert.doesNotMatch(JSON.stringify(result), /0731/u);
+      await browser.close();
+      browser = null;
+    }
+    assert.deepEqual([accepted, rejected], [2, 0]);
+  } finally {
+    await browser?.close().catch(() => browser.abort());
+    await listener.stop();
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

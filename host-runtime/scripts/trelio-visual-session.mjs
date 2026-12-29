@@ -1,3 +1,4 @@
+import { parseSecretControls } from "./trelio-browser-policy.mjs";
 import { DESKTOP_PROFILE_ORIGIN } from "./trelio-public-service-diagnostic.mjs";
 import { request as requestLoopback } from "node:http";
 import { normalizeBusinessFieldPolicy, normalizeLinkedItemPolicy, normalizeVisualReferenceRoutes, validBusinessFieldChecks, validExpectedDocumentUrl } from './trelio-browser-text.mjs';
@@ -1239,6 +1240,9 @@ export const VISUAL_EMBEDDED_PICKER_API = 'trelio.visual-embedded-picker/v1';
 export const VISUAL_AUTHENTICATION_TRANSITIONS_API = 'trelio.protected-browser-auth-transitions/v1';
 export const VISUAL_AUTHENTICATION_SETUP_API = 'trelio.protected-browser-auth-setup/v1';
 export const VISUAL_AUTHENTICATION_COMPATIBILITY_API = 'trelio.protected-browser-auth-compatibility/v1';
+// Signed recipes test this export before declaring a segmented password
+// or a center locator. Older hosts keep their original credential policy.
+export const VISUAL_AUTHENTICATION_CONTROLS_API = 'trelio.protected-browser-auth-controls/v1';
 export const VISUAL_AUTHENTICATION_DOCUMENT_API = 'trelio.protected-browser-auth-document/v1';
 const exact = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => keys.includes(key));
 const selector = value => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\x00-\x1f\x7f]/u.test(value);
@@ -1286,7 +1290,17 @@ export function normalizeVisualAuthentication(value, policy) {
     const fields = {};
     for (const key of ['login', 'password', 'totp', 'emailOtp']) if (Object.hasOwn(step.fields, key)) {
       const list = Array.isArray(step.fields[key]) ? step.fields[key] : [step.fields[key]];
-      if (!list.length || list.length > (['totp', 'emailOtp'].includes(key) ? 8 : 1) || !list.every(selector) || new Set(list).size !== list.length) fail('invalid_input');
+      // A signed PIN recipe may name individual controls or one observed
+      // group. A login stays a single value. The recipe fingerprint still
+      // includes the entire ordered locator list, origin and challenge.
+      const maxParts = key === 'password' ? 50 : key === 'login' ? 1 : 8;
+      if (!list.length || list.length > maxParts || !list.every(selector) || new Set(list).size !== list.length) fail('invalid_input');
+      for (const item of list) {
+        let plan;
+        try { plan = parseSecretControls(item); } catch { fail('invalid_input'); }
+        if (plan && (list.length !== 1 || plan.count > maxParts || step.protectedPasswordPost)) fail('invalid_input');
+      }
+      if (step.protectedPasswordPost && list.length !== 1) fail('invalid_input');
       fields[key] = list.slice();
     }
     // A saved TOTP cannot satisfy an SMS/push challenge. Its recipe must name
@@ -1611,7 +1625,7 @@ export async function authenticateVisualBrowser({ store, definition, send, activ
  * Top-frame origin, document token, uniqueness, form destination and the whole
  * challenge are checked again immediately before each field and submission.
  */
-export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation, optionLabel) {
+export function installVisualAuthentication(definition, manualCompletion, selectPasswordContinuation, optionLabel, parseControls, locateControls) {
   if (window.top !== window) return;
   const documentId = crypto.randomUUID(), spent = new Set();
   const visible = element => {
@@ -1652,10 +1666,17 @@ export function installVisualAuthentication(definition, manualCompletion, select
     if (step.submit !== null && (!(submit instanceof HTMLButtonElement || submit instanceof HTMLInputElement)
       || ((!step.protectedPasswordPost || beforeSubmit) && submit.matches(':disabled')))) return null;
     const fields = [];
-    for (const [key, selectors] of Object.entries(step.fields)) for (const selector of selectors) {
-      const input = unique(selector);
-      if (!(input instanceof HTMLInputElement) || input.matches(':disabled') || input.readOnly || !['text', 'email', 'tel', 'password', 'number'].includes(input.type) || (key === 'password' && input.type !== 'password')) return null;
-      fields.push({ key, input });
+    for (const [key, selectors] of Object.entries(step.fields)) {
+      const plan = parseControls?.(selectors[0]);
+      const inputs = plan ? locateControls(plan, container) : selectors.map(unique);
+      if (!inputs) return null;
+      for (const input of inputs) {
+        if (!(input instanceof HTMLInputElement) || input.matches(':disabled') || input.readOnly
+          || !['text', 'email', 'tel', 'password', 'number'].includes(input.type)
+          || key === 'password' && !plan && inputs.length === 1 && input.type !== 'password'
+          || inputs.length > 1 && (!container.contains(input) || input.type === 'email')) return null;
+        fields.push({ key, input, parts: inputs.length });
+      }
     }
     if (new Set(fields.map(item => item.input)).size !== fields.length) return null;
     // A same-origin form action is necessary but does not sandbox the site's
@@ -1884,20 +1905,33 @@ export function installVisualAuthentication(definition, manualCompletion, select
         // until navigation, including if its handler submits asynchronously.
         controls.form.method = 'post';
       }
+      // A saved PIN is still a password, never an OTP seed or approval.
+      // Check count and alphabet for all segments before any setter.
+      for (const { key, parts } of controls.fields) {
+        if (parts > 1 && (message.values[key].length !== parts || /[^0-9]/u.test(message.values[key]))) throw Error();
+      }
       const indexes = {};
-      for (const { key, input } of controls.fields) {
+      for (const [position, { key, input, parts }] of controls.fields.entries()) {
         const fresh = challenge(step, { requirePost: step.protectedPasswordPost === true });
-        if (!input.isConnected || fresh?.form !== controls.form || !fresh.fields.some(item => item.input === input)
+        if (!input.isConnected || fresh?.form !== controls.form || fresh.fields.length !== controls.fields.length
+          || fresh.fields.some((item, i) => item.input !== controls.fields[i].input)
           || step.protectedPasswordPost && (fresh.submit !== controls.submit || fresh.actionUrl !== controls.actionUrl)) throw Error();
-        const value = message.values[key], parts = step.fields[key].length;
-        if (parts > 1 && value.length !== parts) throw Error();
+        const value = message.values[key];
         const index = indexes[key] || 0; indexes[key] = index + 1;
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, parts > 1 ? value[index] : value);
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
+        // The last digit can dismiss an SPA challenge synchronously.
+        // The signed success probe is still required to establish login.
+        if (parts > 1 && step.submit === null && position === controls.fields.length - 1
+          && controls.fields.every(item => item.key !== key || !item.input.isConnected)) {
+          respond({ state: 'submitted' }); return;
+        }
       }
       const final = challenge(step, { requirePost: step.protectedPasswordPost === true, beforeSubmit: true });
       if (!final || final.form !== controls.form || final.submit !== controls.submit
+        || final.fields.length !== controls.fields.length
+        || final.fields.some((item, i) => item.parts > 1 && item.input !== controls.fields[i].input)
         || step.protectedPasswordPost && final.actionUrl !== controls.actionUrl) throw Error();
       // A TOTP last-character handler may already submit. No click is made if
       // it replaced/detached the form. Such an uncertain result stays fenced.

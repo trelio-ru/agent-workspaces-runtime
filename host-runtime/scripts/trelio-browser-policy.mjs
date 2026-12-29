@@ -21,6 +21,73 @@ export function committedBrowserFrameUrl(frame) {
   }
 }
 
+// This closed locator grammar is also serialized into isolated renderers.
+// A malformed reserved selector must never be interpreted as CSS. Pixel
+// coordinates are relative to the empty document viewport, not the desktop.
+export function parseSecretControls(selector) {
+  if (typeof selector !== 'string' || !/^(cells|centers):/u.test(selector)) return null;
+  const cells = /^cells:([2-9]|[1-4]\d|50)$/u.exec(selector);
+  if (cells) return { count: Number(cells[1]) };
+  const match = /^centers:([1-9]\d{0,4})x([1-9]\d{0,4}):(\d{1,5},\d{1,5}(?:;\d{1,5},\d{1,5}){0,49})$/u.exec(selector);
+  if (!match || selector.length > 512) throw Error('field_selector_invalid');
+  const width = Number(match[1]), height = Number(match[2]);
+  const points = match[3].split(';').map(pair => pair.split(',').map(Number));
+  if (new Set(points.map(pair => pair.join(','))).size !== points.length
+    || points.some(([x, y]) => x >= width || y >= height)) throw Error('field_selector_invalid');
+  return { count: points.length, width, height, points };
+}
+
+// The same resolver runs during discovery and immediately before each
+// setter. It never reads values. Site scripts can move focus, replace a
+// field or cover it after a digit. A caller must compare the node identities
+// with its original set, never start over on the new form.
+export function locateSecretControls(plan, root = document) {
+  const { count, points, width, height } = plan;
+  const visible = element => {
+    if (element.closest('[hidden],[inert],[aria-hidden="true"]') || !element.isConnected) return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2 || rect.right <= 0 || rect.bottom <= 0
+      || rect.left >= innerWidth || rect.top >= innerHeight) return false;
+    for (let node = element; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+    }
+    return true;
+  };
+  // Only consider actual text edits. An overlay, label or drawn imitation
+  // cannot receive the secret. An explicit center must agree with both
+  // current geometry and hit testing. Allow rounding to a CSS pixel.
+  const edits = [...root.querySelectorAll('input,textarea')].filter(node =>
+    ['text', 'tel', 'number', 'password', 'email', 'url', 'search', 'textarea'].includes(node.type) && visible(node));
+  const selected = [];
+  if (points && (innerWidth !== width || innerHeight !== height)) return null;
+  if (!points && edits.length !== count) return null;
+  for (let i = 0; i < count; i++) {
+    const node = points ? document.elementFromPoint(...points[i]) : edits[i];
+    if (!edits.includes(node) || node.matches(':disabled,[aria-disabled="true"]') || node.readOnly
+      || node.autocomplete === 'new-password' || selected.includes(node)
+      || i && node.form !== selected[0].form) return null;
+    const box = node.getBoundingClientRect(), x = box.left + box.width / 2, y = box.top + box.height / 2;
+    if (document.elementFromPoint(x, y) !== node
+      || points && (Math.abs(points[i][0] - x) > 1 || Math.abs(points[i][1] - y) > 1)) return null;
+    if (count > 1 && !['text', 'tel', 'password', 'number'].includes(node.type)) return null;
+    selected.push(node);
+  }
+  if (!points) {
+    // Require a single unambiguous row. Uneven/wrapped/RTL widgets can be
+    // selected explicitly in the order in which the site expects digits.
+    selected.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+    const first = selected[0].getBoundingClientRect();
+    if (selected.some((node, i) => {
+      const box = node.getBoundingClientRect();
+      return node.type !== selected[0].type || Math.abs(box.width - first.width) > 2
+        || Math.abs(box.height - first.height) > 2 || Math.abs(box.top - first.top) > 2
+        || i && selected[i - 1].getBoundingClientRect().right > box.left;
+    })) return null;
+  }
+  return selected;
+}
+
 // The protected observation has already proved one empty password field.
 // The public plan hint and the private grant check share its fixed mapping.
 export const PROTECTED_PASSWORD_FIELD = Object.freeze({ fieldKey: 'password', selector: 'input[type="password"]' });
@@ -31,7 +98,7 @@ export const PROTECTED_PASSWORD_FIELD = Object.freeze({ fieldKey: 'password', se
  * optional autofill hint cannot stand in for the identity of the input.
  * A field does not identify a factor. Only the caller knows which method
  * the user authorized and which method the site is currently requesting. */
-export function selectProtectedVerificationField() {
+export function selectProtectedVerificationField(locateControls) {
   const visible = field => {
     for (let node = field; node; node = node.parentElement) {
       if (node.hidden || node.inert || node.getAttribute('aria-hidden') === 'true') return false;
@@ -43,6 +110,24 @@ export function selectProtectedVerificationField() {
   // An explicit code takes priority over unrelated inputs. A password or
   // split code cannot fall through to an arbitrary ordinary text field.
   const marked = [...document.querySelectorAll('input[type="password"],input[autocomplete~="one-time-code" i]')].filter(visible);
+  // A segmented challenge is one observation. Do not let a single
+  // autocomplete hint on its first digit turn it into a one-field target.
+  if (locateControls && !marked.some(node => node.type === 'password')) {
+    const digits = [...document.querySelectorAll('input')].filter(node =>
+      ['text', 'tel', 'number'].includes(node.type) && (node.maxLength === 1 || marked.includes(node)) && visible(node));
+    if (digits.length > 1) {
+      if (digits.length > 50) return null;
+      // Bind each eligible cell in DOM order, independently of presentation.
+      // A side input may make cells:N ambiguous. The grant can still name
+      // these exact edits by their centers, including in reverse order.
+      const points = digits.map(node => {
+        const box = node.getBoundingClientRect();
+        return [Math.round(box.left + box.width / 2), Math.round(box.top + box.height / 2)];
+      });
+      const group = locateControls({ count: digits.length, width: innerWidth, height: innerHeight, points });
+      return group?.every((node, i) => node === digits[i]) ? group : null;
+    }
+  }
   let field;
   if (marked.length) {
     if (marked.length !== 1) return null;

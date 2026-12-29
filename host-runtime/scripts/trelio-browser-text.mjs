@@ -1,4 +1,4 @@
-import { selectProtectedVerificationField } from "./trelio-browser-policy.mjs";
+import { selectProtectedVerificationField, locateSecretControls } from "./trelio-browser-policy.mjs";
 import { createUtf16TextPolicy } from "./trelio-context-search-matching.mjs";
 
 export const validEmbeddedTextPath = value => typeof value === 'string' && /^(?:\/[A-Za-z0-9_-]{1,28}){1,4}$/u.test(value);
@@ -360,7 +360,7 @@ function readStandaloneDom(selector, offset, hidden, privateText, visibleControl
 export function installTextObserver(linkUrl, includeLinkTargets = false, textPolicy = createUtf16TextPolicy(), semanticControls = false,
   fieldPolicy = null, checksValid = validBusinessFieldChecks, redactCredentialForms = false,
   standaloneBrowser = false, optionLabel = visualOptionLabel, linkedItemPolicy = null, controlMatchValid = validVisualControlMatch,
-  errorOnly = false, readDom = null, selectVerificationField = selectProtectedVerificationField) {
+  errorOnly = false, readDom = null, selectVerificationField = selectProtectedVerificationField, locateControls = locateSecretControls) {
   const { sliceUtf16CodePoints, readUtf16TextChunk } = textPolicy;
   // Keep the live iframe document and controls in the isolated renderer.
   // A replaced node can have the same label and coordinates but must not
@@ -701,7 +701,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     if (standaloneBrowser && message?.kind === 'check-code-field') {
-      const field = selectVerificationField();
+      const field = selectVerificationField(locateControls);
+      if (Array.isArray(field)) return respond(Array.isArray(message.id) && field.length === message.id.length
+        && field.every((node, i) => !node.value && panelHandle(node) === message.id[i]));
       return respond(!!field && !field.value && panelHandle(field) === message.id);
     }
     if (standaloneBrowser && message?.kind === 'remember-password-submit') {
@@ -795,17 +797,31 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // Links and selects require the password/OTP UI to be gone. Empty code
     // boxes still allow just the existing choice of verification method.
     const accountControls = afterPassword && !visibleCredentials.length;
-    const challenge = afterPassword && !message.afterCode && selectVerificationField();
+    const challenge = afterPassword && !message.afterCode && selectVerificationField(locateControls);
     // The site's echo of a pre-filled, unmarked field is private too. Never
     // treat a populated challenge as a fresh destination or click permission.
-    if (challenge && !visibleCredentials.length) {
-      visibleCredentials.push(challenge);
-      const value = compact(normalize(challenge.value));
+    const group = Array.isArray(challenge) ? challenge : null;
+    for (const node of group || (challenge ? [challenge] : [])) {
+      if (!visibleCredentials.includes(node)) visibleCredentials.push(node);
+      const value = compact(normalize(node.value));
       if (value) privateValues.add(value);
     }
     const choices = afterPassword && visibleCredentials.every(field => field.type !== 'password' && !field.value) ? [] : null;
-    const code = challenge && !challenge.value ? challenge : null;
-    let privateCode;
+    const code = !group && challenge && !challenge.value ? challenge : null;
+    // Retain every renderer identity privately for the next two checks.
+    // The caller receives only the existing value-free textbox geometry.
+    let privateCode = group?.every(node => !node.value) ? { id: group.map(node => panelHandle(node)) } : undefined;
+    // An interrupted input handler can mirror just the entered digits in
+    // labels or adjacent spans. The full-string mask alone cannot find a
+    // prefix. Keep live single-character edits private in this document,
+    // without adding individual digits to the tab's long-lived mask.
+    if (message.privateDocument && [...privateValues].some(value => /^[0-9]{2,50}$/u.test(value))) {
+      for (const node of document.querySelectorAll('input[maxlength="1"]')) {
+        if (hidden(node) || !['text', 'tel', 'number'].includes(node.type)) continue;
+        const digit = node.value;
+        if (/^[0-9]$/u.test(digit)) privateValues.add(digit);
+      }
+    }
     const omittedValues = [...privateValues];
     if (message.domSelector !== undefined) {
       if (!readDom) return respond({ error: 'invalid_input' });
@@ -1209,7 +1225,10 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       if (controlMatch && (role !== controlMatch.role
         || exactLabels && !exactLabels.includes(normalize(observedLabel).toLowerCase()))) continue;
       const focused = !observedLabel && element === unnamedFocus && role === 'textbox';
-      const unlabelledTextbox = !observedLabel && role === 'textbox' && unlabelledEditableTextbox(element);
+      const anonymousEdit = standaloneBrowser && !sourceFrame && !element.readOnly
+        && (element.tagName === 'INPUT' && ['text','tel','number','password','email','url','search'].includes(element.type)
+          || element.tagName === 'TEXTAREA');
+      const unlabelledTextbox = !observedLabel && role === 'textbox' && (anonymousEdit || unlabelledEditableTextbox(element));
       if (!label && !focused && !unlabelledTextbox && (!controlMatch || observedLabel)) { if (toggle) controlStats.unlabelled++; continue; }
       if (['textbox', 'select', 'combobox'].includes(role) && !seenElements.has(nativeControl)) for (const check of message.checks || []) {
         if (label !== check.label) continue;
@@ -1627,4 +1646,4 @@ export function validateTextResult(v, referenceRoutes, allowDom = false) {
  */
 export const buildTextObserverScript = (includeLinkTargets = false, semanticControls = false, fieldPolicy = null,
   redactCredentialForms = false, standaloneBrowser = false, linkedItemPolicy = null, errorOnly = false, domAccess = false) =>
-  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true},${standaloneBrowser && domAccess && !errorOnly ? readStandaloneDom.toString() : "null"},${standaloneBrowser ? selectProtectedVerificationField.toString() : "null"});`;
+  `(${installTextObserver.toString()})(${readableLinkUrl.toString()},${includeLinkTargets === true},(${createUtf16TextPolicy.toString()})(),${semanticControls === true},${JSON.stringify(fieldPolicy)},${validBusinessFieldChecks.toString()},${redactCredentialForms === true},${standaloneBrowser === true},${visualOptionLabel.toString()},${JSON.stringify(linkedItemPolicy)},${validVisualControlMatch.toString()},${errorOnly === true},${standaloneBrowser && domAccess && !errorOnly ? readStandaloneDom.toString() : "null"},${standaloneBrowser ? selectProtectedVerificationField.toString() : "null"},${standaloneBrowser ? locateSecretControls.toString() : "null"});`;

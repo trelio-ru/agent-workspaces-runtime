@@ -312,6 +312,25 @@ internal static class Harness {
             }));
             try { Fill(changedFrame); throw new Exception("replacement iframe accepted"); }
             catch (Exception error) { Check(Reason(error) == "target_url_changed", "frame object must remain pinned"); }
+            // Put the anonymous row in the same verified UIA document.
+            // Confirm ordered native writes and a leading zero even though
+            // the model has only a single password field in its grant.
+            TextBox[] cells = null;
+            window.Dispatcher.Invoke(new Action(() => {
+                panel.Children.Clear();
+                var row = new StackPanel { Orientation = Orientation.Horizontal };
+                cells = Enumerable.Range(0, 4).Select(i => Input("")).ToArray();
+                foreach (var edit in cells) { edit.Width = 40; row.Children.Add(edit); }
+                panel.Children.Add(row); window.UpdateLayout();
+            }));
+            step = new Step { targetOrigin = "https://login.example.test", targetUrlSha256 = hash,
+                fields = new[] { new Field { fieldKey = "password", controls = new ControlPlan { count = 4 } } } };
+            var pin = Prepared();
+            sessionType.GetMethod("Fill", Hidden).Invoke(pin, new object[] {
+                new System.Collections.Generic.Dictionary<string, string> { { "password", "0731" } },
+            });
+            window.Dispatcher.Invoke(new Action(() =>
+                Check(String.Concat(cells.Select(edit => edit.Text)) == "0731", "ordered PIN fill failed")));
             using (Lease()) Check(ProbeLease().Contains("browser_unavailable"), "parallel helper acquired an owned lease");
             using (var holder = Process.Start(new ProcessStartInfo {
                 FileName = Assembly.GetExecutingAssembly().Location, Arguments = "--hold-native-lease",

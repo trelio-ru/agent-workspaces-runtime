@@ -28,6 +28,7 @@ final class FixtureElement: NSObject {
     var windows: [FixtureElement] = []
     var mainWindow: FixtureElement?
     var focusedWindow: FixtureElement?
+    var bounds = CGRect(x: 0, y: 0, width: 200, height: 100)
     var shown = true
     var enabled = true
     var writable = true
@@ -76,7 +77,7 @@ func elementAttribute(_ element: AXUIElement, _ name: String) -> AXUIElement? {
     default: preconditionFailure("Unexpected AX element attribute read")
     }
 }
-func rectangle(_ element: AXUIElement) -> CGRect? { return CGRect(x: 0, y: 0, width: 200, height: 100) }
+func rectangle(_ element: AXUIElement) -> CGRect? { return element.bounds }
 
 func children(_ element: AXUIElement) -> [AXUIElement] {
     precondition(!element.forbidChildren, "Nested document traversal is forbidden")
@@ -246,6 +247,33 @@ func expectAmbiguity(_ target: AmbiguousTarget, _ operation: () throws -> Void) 
     catch Stop.ambiguous(let actual) { precondition(actual == target, "Wrong ambiguous target") }
     catch { preconditionFailure("Unexpected error") }
 }
+
+// AX enumeration need not be in visual order. Only a complete row, or
+// the exact supplied center order, may determine the setter sequence.
+let pinPage = FixtureElement("AXWebArea")
+let pinInputs = (0..<4).map { i -> FixtureElement in
+    let edit = FixtureElement("AXTextField")
+    edit.bounds = CGRect(x: i * 50, y: 0, width: 40, height: 40)
+    return edit
+}
+for edit in pinInputs.reversed() { pinPage.append(edit) }
+func pinTargets(_ points: [[Int]]? = nil) throws -> [AXUIElement] {
+    let plan = ControlPlan(count: points?.count ?? 4, width: 200, height: 100, points: points)
+    let field = Field(fieldKey: "password", id: nil, passwordInput: nil, controls: plan)
+    return try Session.controls(pinPage, Step(targetOrigin: step.targetOrigin, targetUrlSha256: step.targetUrlSha256,
+        fields: [field], activationId: nil, submitId: nil)).0
+}
+let ordered = try pinTargets()
+precondition(ordered == pinInputs)
+let reversedTargets = try pinTargets([[170, 20], [120, 20], [70, 20], [20, 20]])
+precondition(reversedTargets == Array(pinInputs.reversed()))
+expectAmbiguity(.field) { _ = try pinTargets([[20, 20], [21, 20]]) }
+pinInputs[1].writable = false
+expect("field_value_unsettable") { _ = try pinTargets() }
+pinInputs[1].writable = true
+pinInputs[2].bounds.origin.y += 15
+expect("field_selector_invalid") { _ = try pinTargets() }
+expect("field_selector_invalid") { _ = try pinTargets([[120, 20]]) }
 
 // Signed Chrome on macOS can start in a mode that exposes native windows
 // without any web document. No locator can bind until the web tree appears.

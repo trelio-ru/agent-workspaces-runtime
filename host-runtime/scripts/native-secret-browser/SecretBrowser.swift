@@ -42,7 +42,16 @@ enum AmbiguousTarget: String { case tab, frame, field, button }
 enum WalkStage: String { case documentDiscovery = "document_discovery", frameDiscovery = "frame_discovery", fieldResolution = "field_resolution", activationResolution = "activation_resolution" }
 enum WalkLimit: String { case nodeCount = "node_count", deadline }
 struct WalkDiagnostic { let stage: WalkStage; let limit: WalkLimit }
-struct Field: Decodable { let fieldKey: String; let id: String?; let passwordInput: Bool?; var accessibleName: String? = nil }
+// CSS centers identify native edits relative to this WebArea. They are
+// never mouse coordinates. AX bounds are in display points and can differ
+// from CSS pixels under zoom, so check both axes against the viewport.
+struct ControlPlan: Decodable {
+    let count: Int
+    let width: Int?
+    let height: Int?
+    let points: [[Int]]?
+}
+struct Field: Decodable { let fieldKey: String; let id: String?; let passwordInput: Bool?; var accessibleName: String? = nil; var controls: ControlPlan? = nil }
 struct FrameTarget: Decodable { let targetOrigin: String; let targetUrlSha256: String }
 struct Step: Decodable {
     let targetOrigin: String
@@ -377,6 +386,43 @@ final class Session {
         }
         throw Stop.failed("field_not_found")
     }
+    static func observedControls(_ document: AXUIElement, _ nodes: [AXUIElement], _ plan: ControlPlan) throws -> [AXUIElement] {
+        guard let page = rectangle(document), !page.isEmpty else { throw Stop.failed("field_not_found") }
+        let candidates: [(AXUIElement, CGRect)] = nodes.compactMap { node in
+            guard ["AXTextField", "AXTextArea"].contains(text(node, kAXRoleAttribute) ?? ""),
+                  belongs(node, to: document), visible(node, in: document),
+                  let box = rectangle(node), !box.isEmpty, page.contains(CGPoint(x: box.midX, y: box.midY)) else { return nil }
+            return (node, box)
+        }
+        if let points = plan.points, let width = plan.width, let height = plan.height {
+            let sx = page.width / CGFloat(width), sy = page.height / CGFloat(height)
+            // A changed viewport must not turn the same point into another
+            // destination. A small rounding difference is normal on HiDPI.
+            guard abs(sx - sy) * CGFloat(min(width, height)) <= 2 else { throw Stop.failed("field_selector_invalid") }
+            return try points.map { point in
+                let x = page.minX + sx * CGFloat(point[0]), y = page.minY + sy * CGFloat(point[1])
+                let hits = candidates.filter { $0.1.contains(CGPoint(x: x, y: y)) }
+                guard hits.count <= 1 else { throw Stop.ambiguous(.field) }
+                guard let (edit, box) = hits.first, abs(box.midX - x) <= max(2, sx),
+                      abs(box.midY - y) <= max(2, sy) else { throw Stop.failed("field_selector_invalid") }
+                return edit
+            }
+        }
+        // The fallback is explicit selection on the empty form. Never take
+        // the first N fields when several groups or another edit are visible.
+        guard candidates.count <= plan.count else { throw Stop.ambiguous(.field) }
+        let row = candidates.sorted { $0.1.minX < $1.1.minX }
+        guard row.count == plan.count, let first = row.first else { throw Stop.failed("field_selector_invalid") }
+        for (i, entry) in row.enumerated() {
+            let (edit, box) = entry
+            guard text(edit, kAXRoleAttribute) == "AXTextField",
+                  text(edit, kAXSubroleAttribute) == text(first.0, kAXSubroleAttribute),
+                  abs(box.width - first.1.width) <= 2, abs(box.height - first.1.height) <= 2,
+                  abs(box.minY - first.1.minY) <= 2, i == 0 || row[i - 1].1.maxX <= box.minX
+            else { throw Stop.failed("field_selector_invalid") }
+        }
+        return row.map { $0.0 }
+    }
     static func controls(_ document: AXUIElement, _ step: Step) throws -> ([AXUIElement], AXUIElement?) {
         let nodes = try walk(document, stopAtWebArea: true)
         // The traversal includes each iframe's WebArea boundary, but never its
@@ -390,7 +436,9 @@ final class Session {
             // repeated pre-setter checks perform no extra native AX requests.
             guard !found.isEmpty else { throw Stop.failed(missingControlReason(document, nodes)) }
             guard found.count == 1 else { throw Stop.ambiguous(button ? .button : .field) }
-            let target = found[0]
+            return try checked(found[0], button: button)
+        }
+        func checked(_ target: AXUIElement, button: Bool) throws -> AXUIElement {
             guard (attribute(target, kAXEnabledAttribute) as? Bool) == true, visible(target, in: document) else {
                 throw Stop.failed("field_not_found")
             }
@@ -409,7 +457,10 @@ final class Session {
             }
             return target
         }
-        let fields = try step.fields.map { try find($0, button: false) }
+        let fields = try step.fields.flatMap { field -> [AXUIElement] in
+            guard let plan = field.controls else { return [try find(field, button: false)] }
+            return try observedControls(document, nodes, plan).map { try checked($0, button: false) }
+        }
         for index in fields.indices {
             guard !fields[..<index].contains(where: { CFEqual($0, fields[index]) }) else { throw Stop.ambiguous(.field) }
         }
@@ -592,14 +643,26 @@ final class Session {
                   targets.count == current.count,
                   (button == nil && currentButton == nil) || (button != nil && currentButton != nil && CFEqual(button!, currentButton!))
             else { throw Stop.failed("field_write_failed") }
-            for (field, target) in zip(step.fields, targets) {
+            // Expand the single granted string only here. Check the whole
+            // plan before the first setter to avoid partial entry on mismatch.
+            let parts = try step.fields.flatMap { field -> [(Field, String)] in
+                guard let value = values[field.fieldKey] else { throw Stop.failed("field_write_failed") }
+                guard let count = field.controls?.count, count > 1 else { return [(field, value)] }
+                guard value.utf8.count == count, value.utf8.allSatisfy({ (48...57).contains($0) })
+                    else { throw Stop.failed("field_write_failed") }
+                return value.map { (field, String($0)) }
+            }
+            guard parts.count == targets.count else { throw Stop.failed("field_write_failed") }
+            for ((field, value), target) in zip(parts, targets) {
                 try checkDocument(step)
                 let (fresh, _) = try Session.controls(document, step)
                 guard zip(fresh, targets).allSatisfy({ CFEqual($0.0, $0.1) }), fresh.count == targets.count else {
                     throw Stop.failed("field_write_failed")
                 }
-                guard belongs(target, to: document), matchesField(target, field),
-                      let value = values[field.fieldKey] else { throw Stop.failed("field_write_failed") }
+                // controls() just re-resolved the complete ordered row and
+                // verified native object identity, independently of focus.
+                guard belongs(target, to: document), field.controls != nil || matchesField(target, field)
+                    else { throw Stop.failed("field_write_failed") }
                 // Chromium's AX kSetValue dispatches input/change events. It
                 // writes the bound element directly even if focus moves.
                 guard AXUIElementSetAttributeValue(target, kAXValueAttribute as CFString, value as CFString) == .success else {

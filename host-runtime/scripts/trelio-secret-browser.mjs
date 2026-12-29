@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { trelioCallSignal, waitWithinTrelioCall } from "./trelio-hook-private-session.mjs";
-import { committedBrowserFrameUrl, selectProtectedPasswordContinuation, selectProtectedVerificationField } from "./trelio-browser-policy.mjs";
+import { parseSecretControls, locateSecretControls, committedBrowserFrameUrl, selectProtectedPasswordContinuation, selectProtectedVerificationField } from "./trelio-browser-policy.mjs";
 import { systemChromiumHeadlessUserAgentSwitch, withBrowserAccountState } from "./trelio-browser-session.mjs";
 
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
@@ -445,6 +445,7 @@ const installSecretBrowserController = (
   observedPassword = false,
   selectPasswordContinuation,
   selectVerificationField,
+  parseControls, locateControls,
 ) => {
   // A later step can reuse the same URL/document/isolated world (SPA login).
   // Replace the completed controller rather than retaining its old targets.
@@ -460,10 +461,10 @@ const installSecretBrowserController = (
     submitTarget: null,
   };
 
-  const isSupportedField = (element) => {
+  const isSupportedField = (element, plan) => {
     if (element instanceof HTMLTextAreaElement) return !element.disabled && !element.readOnly;
     if (!(element instanceof HTMLInputElement) || element.disabled || element.readOnly) return false;
-    return ["email", "password", "search", "tel", "text", "url"].includes(element.type);
+    return (plan && element.type === "number") || ["email", "password", "search", "tel", "text", "url"].includes(element.type);
   };
 
   // Legacy SMTP forms use input[type=submit] rather than button. Both have
@@ -487,7 +488,27 @@ const installSecretBrowserController = (
   // A fresh grant must resolve to the code field itself, even if a different
   // visible input also has a valid locator. Repeat the test in the setter's
   // renderer turn, after any delay between private preflight and delivery.
-  const isEmptyCode = target => target === selectVerificationField() && !target.value;
+  const isEmptyCode = target => target === selectVerificationField(locateControls) && !target.value;
+  const sameNodes = (a, b) => a?.length === b.length && b.every((node, i) => a[i] === node);
+  const codeMatches = nodes => {
+    const selected = selectVerificationField(locateControls);
+    // The receipt names the complete set. Only the granted locator
+    // determines order. Subsequent writes pin that order with sameNodes.
+    return Array.isArray(selected)
+      ? selected.length === nodes.length && nodes.every(node => selected.includes(node))
+      : nodes.length === 1 && selected === nodes[0];
+  };
+  const partValue = (mapping, values) => {
+    const value = values[mapping.fieldKey];
+    // Validate every logical value before writing even the first field.
+    // Keep leading zeroes, never coerce, truncate or pad a PIN.
+    if (mapping.plan?.count > 1) {
+      if (typeof value !== "string" || value.length !== mapping.plan.count || /[^0-9]/u.test(value))
+        throw Error("code_mismatch");
+      return value[mapping.part];
+    }
+    return value;
+  };
 
   const fieldSelectorMatches = (selector) => {
     const matches = document.querySelectorAll(selector);
@@ -587,6 +608,20 @@ const installSecretBrowserController = (
 
     const targets = [];
     for (const mapping of fieldMappings) {
+      const plan = parseControls(mapping.selector);
+      if (plan) {
+        const group = locateControls(plan);
+        if (!group || mapping.observedCode && !codeMatches(group)
+          || group.some(target => target.value || targets.some(prior => prior.target === target))) {
+          state.status = "failed";
+          state.reasonCode = group ? "field_selector_invalid" : "field_not_found";
+          return;
+        }
+        // Only the original key and locator cross the grant boundary.
+        // Pin all the actual nodes privately in the isolated world.
+        group.forEach((target, part) => targets.push({ ...mapping, target, plan, group, part, form: target.form }));
+        continue;
+      }
       const target = mapping.nativeTarget ?? resolveUnique(mapping.selector);
       if (target === undefined || target === null) return;
       if (mapping.observedCode && !isEmptyCode(target)) {
@@ -595,7 +630,7 @@ const installSecretBrowserController = (
         return;
       }
       if (mapping.nativeTarget && target.ownerDocument !== document
-        || !isSupportedField(target) || !isVisible(target)
+        || !isSupportedField(target, mapping.plan) || !isVisible(target)
         || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')) return;
       if (targets.some((mapping) => mapping.target === target)) {
         state.status = "failed";
@@ -623,7 +658,9 @@ const installSecretBrowserController = (
     };
   };
 
-  const matchBoundField = ({ selector, nativeTarget }) => nativeTarget
+  const matchBoundField = ({ selector, nativeTarget, plan, group, part, form }) => plan
+    ? sameNodes(locateControls(plan), group) && group[part].form === form ? [group[part]] : []
+    : nativeTarget
     // A browser-selected accessibility node has no model-authored CSS
     // fallback. Once bound, replacement cannot inherit the checkout.
     ? nativeTarget.ownerDocument === document && nativeTarget.isConnected ? [nativeTarget] : []
@@ -643,7 +680,7 @@ const installSecretBrowserController = (
       // начинаем native-setter записи, чтобы отсутствие второго поля не
       // оставило форму частично заполненной.
       for (const mapping of state.targets) {
-        const { fieldKey, target } = mapping;
+        const { target } = mapping;
         let matches;
         try {
           matches = matchBoundField(mapping);
@@ -651,13 +688,14 @@ const installSecretBrowserController = (
           throw new Error("selector_changed");
         }
         if (
-          typeof values[fieldKey] !== "string"
+          typeof partValue(mapping, values) !== "string"
           || !target?.isConnected
           || matches.length !== 1
           || matches[0] !== target
-          || !isSupportedField(target)
+          || !isSupportedField(target, mapping.plan)
           || !isVisible(target)
-          || mapping.observedCode && !isEmptyCode(target)
+          || mapping.plan && target.value
+          || mapping.observedCode && !(mapping.plan ? codeMatches(mapping.group) : isEmptyCode(target))
           || observedPassword && (target.value !== '' || target.autocomplete === 'new-password')
         ) {
           throw new Error("field_changed");
@@ -667,13 +705,13 @@ const installSecretBrowserController = (
       let passwordFilled = false;
       for (let index = 0; index < state.targets.length; index += 1) {
         const mapping = state.targets[index];
-        const { fieldKey } = mapping;
         // A synchronous input/change listener may navigate or replace another
         // control after the previous setter. DOM selector plans may reacquire
         // a unique replacement. An accessibility object remains strictly pinned.
         const current = matchBoundField(mapping);
         if (location.origin !== expectedOrigin || (expectedUrl && location.href !== expectedUrl)
-          || current.length !== 1 || !isSupportedField(current[0]) || !isVisible(current[0])) {
+          || current.length !== 1 || !isSupportedField(current[0], mapping.plan) || !isVisible(current[0])
+          || mapping.plan && current[0].value) {
           throw new Error("target_changed");
         }
         const target = current[0];
@@ -683,7 +721,7 @@ const installSecretBrowserController = (
           : HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
         if (typeof setter !== "function") throw new Error("setter_missing");
-        const value = values[fieldKey];
+        const value = partValue(mapping, values);
         // Record the actual target before the site's input handlers can
         // replace it or change its type. Only a successful field-only
         // delivery can return this fact to the private browser worker.
@@ -696,18 +734,26 @@ const installSecretBrowserController = (
           data: null,
         }));
         target.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        // A final digit may synchronously replace the whole form. There
+        // is no remaining input/click to authorize. Acknowledge delivery
+        // only, and leave sign-in verification to the caller.
+        if (mapping.plan?.count > 1 && index === state.targets.length - 1 && !submitSelector
+          && mapping.group.every(node => !node.isConnected)) {
+          state.targets = null;
+          state.status = "succeeded";
+          return { outcome: "succeeded" };
+        }
         const retained = matchBoundField(mapping);
-        if (retained.length !== 1 || !isSupportedField(retained[0]) || !isVisible(retained[0])
+        if (retained.length !== 1 || !isSupportedField(retained[0], mapping.plan) || !isVisible(retained[0])
           || !valuesEquivalent(retained[0], value)) throw new Error("value_not_retained");
         state.targets[index] = { ...mapping, target: retained[0] };
       }
       // A later field listener may re-render an earlier field. Validate the
       // complete exact mapping once more before the optional submit click.
       for (const mapping of state.targets) {
-        const { fieldKey } = mapping;
         const retained = matchBoundField(mapping);
-        if (retained.length !== 1 || !isSupportedField(retained[0]) || !isVisible(retained[0])
-          || !valuesEquivalent(retained[0], values[fieldKey])) throw new Error("value_lost");
+        if (retained.length !== 1 || !isSupportedField(retained[0], mapping.plan) || !isVisible(retained[0])
+          || !valuesEquivalent(retained[0], partValue(mapping, values))) throw new Error("value_lost");
       }
       if (submitSelector) {
         const buttons = document.querySelectorAll(submitSelector);
@@ -859,7 +905,7 @@ export const createSecretBrowserControllerExpression = (
   allowFollowingClick = false,
   observedPassword = false,
 ) => (
-  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword},${selectProtectedPasswordContinuation.toString()},${selectProtectedVerificationField.toString()})`
+  `(${installSecretBrowserController.toString()})(${JSON.stringify(targetOrigin)},${JSON.stringify(fieldMappings)},${JSON.stringify(activationSelector)},${JSON.stringify(submitSelector)},${JSON.stringify(targetUrl)},${allowFollowingClick},${observedPassword},${selectProtectedPasswordContinuation.toString()},${selectProtectedVerificationField.toString()},${parseSecretControls.toString()},${locateSecretControls.toString()})`
 );
 
 const targetOriginFromUrl = (rawUrl) => {
@@ -1003,7 +1049,7 @@ const createControllerWorld = async ({
         let index = 0;
         const mappings = fields.map(field => field.accessibleName === undefined
           ? field : {fieldKey: field.fieldKey, nativeTarget: nodes[index++], observedCode: field.observedCode});
-        (${installSecretBrowserController.toString()})(origin, mappings, activation, submit, url, followClick, false, null, ${selectProtectedVerificationField.toString()});
+        (${installSecretBrowserController.toString()})(origin, mappings, activation, submit, url, followClick, false, null, ${selectProtectedVerificationField.toString()},${parseSecretControls.toString()},${locateSecretControls.toString()});
       }`,
       arguments: argumentsList,
       returnByValue: true,

@@ -1695,6 +1695,8 @@ export const buildBridgeRequestHeaders = (token, initialHeaders = {}) => {
   headers.set(AGENT_SECRET_COMPANY_E2EE_HEADER, "v1");
   // Old runtimes must not silently drop frame/name bindings before consume.
   headers.set("x-trelio-agent-secret-bound-browser-fill", "v1");
+  // The server refuses observed controls on old bridges before disclosure.
+  headers.set("x-trelio-agent-secret-controls", "v1");
   // The bridge is a crypto-aware client for the entire encrypted data plane.
   // This shared protocol header keeps Agent Secret mutations inside the same
   // fail-closed plaintext guard used by the browser.

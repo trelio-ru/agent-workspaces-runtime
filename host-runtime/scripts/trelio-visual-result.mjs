@@ -726,7 +726,7 @@ export function visualMcpResult(value, { standaloneOperation, standaloneMode } =
   if (standaloneOperation && (metadata.credentialContentOmitted || metadata.reason === 'protected_password_ready')) {
     metadata.instruction = 'For authorized Agent Secret entry use secret-target in the same profile with args.sessionId and args.frameId from this result and args.url set to the intended HTTPS origin only. '
       + (metadata.passwordFields ? 'Use passwordFields unchanged as fields. '
-        : 'Protected field values are omitted. Use visible sign-in choices. Check which code the site requests. For device approval keep this page and read-text after confirmation. If blocked, offer manual sign-in. Authorized setup may restart this step. ')
+        : 'Protected field values are omitted. Use visible sign-in choices. Check which code the site requests. For one split row use selector cells:N or exact centers:WxH:x,y;x,y from read-text. Check auto-submit first. For device approval keep this page and read-text after confirmation. If blocked, offer manual sign-in. Authorized setup may restart this step. ')
       + 'Never send a secret through type-text.';
   }
   const result = { ...(metadata.state === 'error' ? { isError: true } : {}), content: [

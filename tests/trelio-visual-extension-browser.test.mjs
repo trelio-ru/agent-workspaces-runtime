@@ -484,7 +484,7 @@ test('a blocked redirect leaves the browser open for a permitted read', {
   }
 });
 
-for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'unmarked-code', 'device-approval', 'account-links']) test(
+for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'unmarked-code', 'split-code', 'split-centers', 'device-approval', 'account-links']) test(
   'native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks: ' + afterPassword,
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-secret-')));
@@ -494,7 +494,9 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
     const value = 'fixture-value-' + randomUUID(), passwordValue = 'fixture-password-' + randomUUID(), received = [];
     const device = afterPassword === 'device-approval';
     const unmarked = afterPassword === 'unmarked-code';
-    const factorChoice = afterPassword === 'factor-choice' || unmarked;
+    const withNeighbor = afterPassword === 'split-centers';
+    const split = withNeighbor || afterPassword === 'split-code';
+    const factorChoice = afterPassword === 'factor-choice' || unmarked || split;
     const accountLinks = afterPassword === 'account-links';
     const sameDocument = factorChoice || device || accountLinks;
     let reportRequests = 0;
@@ -707,6 +709,19 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
                         '<form dir="rtl" method="post" action="/verify">' +
                         '<input name="code" ${unmarked ? 'type="tel" autocomplete="off"' : 'autocomplete="one-time-code"'} aria-label="${codeLabel}">' +
                         '<button disabled>تأكيد</button></form>';
+                      if (${split}) {
+                        document.querySelector('#unrelated').hidden = ${!withNeighbor};
+                        const form = document.querySelector('form');
+                        form.dir = 'ltr';
+                        form.querySelector('input').outerHTML = '<input maxlength="1" style="width:35px;margin:3px">'.repeat(6)
+                          + '<input type="hidden" name="code">';
+                        form.oninput = () => {
+                          const value = [...form.querySelectorAll('[maxlength]')].map(el => el.value).join('');
+                          form.elements.code.value = value;
+                          form.querySelector('button').disabled = value.length !== 6;
+                        };
+                        return;
+                      }
                       if (${unmarked}) fetch('/approval').then(() => {
                         // Translation and layout shift preserve this input.
                         // An old label or click point is no longer reliable.
@@ -994,7 +1009,8 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         assert.equal((await request({ ...locator, frameId: firstCode.frameId }).then(r => r.json())).reasonCode, 'target_url_changed');
         assert.equal(code.state, 'ready', code.reason);
         assert.equal(code.credentialContentOmitted, true);
-        assert.ok(code.controls.some(control => control.label === codeLabel));
+        if (split) assert.equal(code.controls.filter(control => control.role === 'textbox').length, withNeighbor ? 7 : 6);
+        else assert.ok(code.controls.some(control => control.label === codeLabel));
         assert.doesNotMatch(JSON.stringify(code), /privateCode|passwordStep|fixture-password|fixture-value/u);
         // This is a new grant against the new frame. A different target
         // must fail before any code is supplied, even in the same document.
@@ -1020,7 +1036,16 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           assert.equal(bySelector.state, 'ready', bySelector.reasonCode);
           await request({ operation: 'release', handle: bySelector.handle });
         }
-        const preparedCode = await prepareCode({ accessibleName: unmarked ? 'Codice di verifica' : codeLabel });
+        let splitLocator = 'cells:6';
+        if (withNeighbor) {
+          assert.equal((await prepareCode({ selector: splitLocator })).state, 'refused');
+          const edits = code.controls.filter(item => item.role === 'textbox');
+          const row = edits.filter(item => item.y === edits.at(-1).y).sort((a, b) => a.x - b.x);
+          assert.equal(row.length, 6);
+          splitLocator = 'centers:' + code.width + 'x' + code.height + ':' + row.map(e => [e.x,e.y].join(',')).join(';');
+        }
+        const preparedCode = await prepareCode(split ? { selector: splitLocator }
+          : { accessibleName: unmarked ? 'Codice di verifica' : codeLabel });
         assert.equal(preparedCode.state, 'ready', preparedCode.reasonCode);
         const codeHandle = preparedCode.handle;
         assert.deepEqual(await request({ operation: 'fill', handle: codeHandle,
@@ -3852,3 +3877,77 @@ test('standalone Chromium runs a media worker and streams original attachments w
     await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
+
+for (const mode of ['normal', 'protected']) test('anonymous PIN in the original Fippo browser: ' + mode,
+  { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 120_000 }, async t => {
+    const { codeForm } = await import('./fixtures/secret-code-form.mjs');
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'managed-code-')));
+    let browser, listener, accepted = 0, rejected = 0;
+    const submitted = Promise.withResolvers();
+    t.signal.addEventListener('abort', () => browser?.abort(), { once: true });
+    try {
+      const keyFile = path.join(directory, 'key'), certFile = path.join(directory, 'cert');
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-subj', '/CN=127.0.0.1', '-keyout', keyFile, '-out', certFile], { stdio: 'ignore', timeout: 30_000 });
+      const [key, cert] = await Promise.all([fs.readFile(keyFile), fs.readFile(certFile)]);
+      const spki = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
+      const explicit = mode === 'protected';
+      const server = https.createServer({ key, cert }, (req, res) => {
+        if (req.url === '/accepted') { accepted++; submitted.resolve(); }
+        if (req.url === '/rejected') { rejected++; submitted.resolve(); }
+        res.setHeader('Content-Type', 'text/html');
+        res.end(req.url === '/pin' ? codeForm(explicit ? '<input type="text">' : '') : '');
+      });
+      listener = ownFixtureHttpServer(server, t.signal); await listener.listen();
+      const origin = 'https://127.0.0.1:' + server.address().port;
+      const dependencies = await loadVisualDependencies({
+        root: fileURLToPath(new URL('../host-runtime/scripts/visual-browser-dependencies/', import.meta.url)), install: false });
+      browser = new ExtensionVisualBrowser({ dependencies, origins: [origin], observationMode: 'text',
+        store: { directory, async read() {}, async prepare() {}, async write() {}, close() {} },
+        presentation: 'hidden', standaloneBrowser: true, standaloneMode: mode, semanticControls: true, externalNavigation: true,
+        policy: createVisualOriginPolicy({ origins: [origin], externalNavigation: true, allowLoopback: true }),
+        testTlsSpki: createHash('sha256').update(spki).digest('base64'), lease: { deadlineAt: Date.now() + 100_000 } });
+      browser.enableBrowserSecrets();
+      const opened = await browser.call('navigate', { url: origin + '/pin' });
+      assert.equal(opened.state, 'ready', opened.reason);
+      // Protected navigation may return an image. Read the empty surface
+      // through the same semantic command the caller uses for selection.
+      const view = await browser.call('read-text');
+      assert.equal(view.state, 'ready', view.reason);
+      const { sessionId, frameId } = view;
+      const observation = { sessionId, frameId };
+      const receipt = await browser.secretBrowserCall({ operation: 'observe', ...observation, expectedOrigin: origin });
+      assert.equal(receipt.state, 'observed', receipt.reasonCode);
+      const { targetOrigin, targetUrlSha256, observedFrameSha256 } = receipt;
+      const prepare = selector => browser.secretBrowserCall({ operation: 'prepare', observation, context: {
+        deliveryMode: 'browser', executable: 'trelio-workspace', fieldKeys: ['password'], targetOrigin, targetUrlSha256,
+        browserSteps: [{ targetOrigin, targetUrlSha256, observedFrameSha256, fields: [{ fieldKey: 'password', selector }] }],
+      } });
+      let selector = 'cells:4';
+      if (explicit) {
+        // The fifth edit makes auto detection ambiguous. Use the observed
+        // first row only, including its real viewport size from the reader.
+        assert.equal((await prepare(selector)).state, 'refused');
+        const edits = view.controls.filter(c => c.role === 'textbox');
+        assert.equal(edits.length, 5);
+        const row = edits.filter(e => e.y === edits[0].y);
+        assert.equal(row.length, 4);
+        selector = 'centers:' + view.width + 'x' + view.height + ':' + row.map(e => [e.x,e.y].join(',')).join(';');
+      }
+      const ready = await prepare(selector);
+      assert.equal(ready.state, 'ready', ready.reasonCode);
+      const fill = () => browser.secretBrowserCall({ operation: 'fill', handle: ready.handle, secretValues: { password: '0731' } });
+      assert.deepEqual(await fill(), { outcome: 'succeeded' });
+      assert.equal((await fill()).outcome, 'failed');
+      await browser.secretBrowserCall({ operation: 'release', handle: ready.handle });
+      await submitted.promise;
+      const result = await browser.call('read-text');
+      assert.match(result.text, /Signed in/u);
+      assert.doesNotMatch(JSON.stringify([view, ready, result]), /0731/u);
+      assert.deepEqual([accepted, rejected], [1, 0]);
+    } finally {
+      await browser?.close().catch(() => browser.abort());
+      await listener?.stop();
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 5 });
+    }
+  });

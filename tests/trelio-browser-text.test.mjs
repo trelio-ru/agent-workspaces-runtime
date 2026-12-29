@@ -1689,7 +1689,7 @@ test('the isolated text observer keeps unlabelled coordinates and button labels 
   assert.deepEqual(read(options), { error: 'invalid_input' });
 });
 
-test('only a reviewed password continuation can bind one named, unmarked challenge field', () => {
+test('a reviewed password continuation binds the exact challenge even without a name', () => {
   let handler;
   const input = (overrides = {}) => ({ tagName: 'INPUT', type: 'text', value: '', autocomplete: '',
     parentElement: null, closest: () => null, contains: () => false,
@@ -1725,8 +1725,17 @@ test('only a reviewed password continuation can bind one named, unmarked challen
   assert.equal(current(), false);
   box = input();
   assert.equal(current(), false);
+  // A center locator can now name an anonymous control. Its private
+  // receipt is still tied to the same renderer object.
+  box = input({ getAttribute: () => null });
+  const anonymous = challenge();
+  assert.equal(anonymous.controls[0].label, '');
+  assert.ok(anonymous.privateCode.id);
+  assert.equal(send({ kind: 'check-code-field', ...anonymous.privateCode }), true);
+  box = input({ getAttribute: () => null });
+  assert.equal(send({ kind: 'check-code-field', ...anonymous.privateCode }), false);
   for (const change of [{ disabled: true }, { readOnly: true }, { autocomplete: 'username' },
-    { type: 'password' }, { getAttribute: () => null }, { value: 'already-filled' }]) {
+    { type: 'password' }, { value: 'already-filled' }]) {
     box = input(change);
     assert.equal(challenge().privateCode, undefined);
   }
@@ -1739,6 +1748,32 @@ test('only a reviewed password continuation can bind one named, unmarked challen
   }
   other = input({ hidden: true });
   assert.ok(challenge().privateCode.id);
+
+  // A challenge observed after the password binds all four cells,
+  // including anonymous ones, as one receipt with no model-visible IDs.
+  const cells = Array.from({ length: 4 }, (_, i) => input({
+    isConnected: true, maxLength: 1, matches: () => false, getAttribute: () => null,
+    getBoundingClientRect: () => ({ left: i * 50, top: 0, right: i * 50 + 40, bottom: 40, width: 40, height: 40 }),
+  }));
+  page.querySelectorAll = selector => selector.includes('input[type="password"]') ? [] : cells;
+  page.elementFromPoint = x => cells[Math.floor(x / 50)];
+  const split = challenge().privateCode;
+  assert.equal(split.id.length, 4);
+  assert.equal(send({ kind: 'check-code-field', ...split }), true);
+  cells[3] = { ...cells[3] };
+  assert.equal(send({ kind: 'check-code-field', ...split }), false);
+  cells[1].value = '1';
+  assert.equal(challenge().privateCode, undefined);
+  // A partial echo cannot match the whole secret yet. It must already be
+  // hidden when the site interrupted delivery after the second setter.
+  cells[0].value = '0';
+  page.createTreeWalker = () => {
+    const nodes = ['Prefix 01', 'Try another method'].map(textContent => ({
+      parentElement: { closest: () => null, getAttribute: () => null, getClientRects: () => [{}] }, textContent,
+    }));
+    return { nextNode: () => nodes.shift() };
+  };
+  assert.equal(send({ ...read, privateValues: ['0123'] }).text, 'Try another method');
 });
 
 test('isolated observer pages and metadata keep emoji whole using the packaged common policy', () => {

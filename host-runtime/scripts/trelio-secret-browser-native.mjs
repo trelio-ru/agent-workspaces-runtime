@@ -4,6 +4,7 @@
  * stdin pipe exactly once. Neither native diagnostics nor arbitrary exceptions
  * are copied into tool output. This is not a vault against other same-user code.
  */
+import { parseSecretControls } from "./trelio-browser-policy.mjs";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
@@ -189,11 +190,13 @@ export const nativeIdFromSecretSelector = (selector) => {
 export const isNamedSecretBrowserSelector = (selector) => (
   /^(?:(?:input|textarea|button))?\[name=(["'])[A-Za-z_][A-Za-z0-9_.:-]{0,127}\1\]$/u.test(normalizeSecretBrowserFieldSelector(selector))
 );
-export const nativeFieldFromSecretSelector = (selector) => (
-  /^input\[type=(?:"password"|'password'|password)\]$/u.test(normalizeSecretBrowserFieldSelector(selector))
+export const nativeFieldFromSecretSelector = (selector) => {
+  const controls = parseSecretControls(selector);
+  if (controls) return { controls };
+  return /^input\[type=(?:"password"|'password'|password)\]$/u.test(normalizeSecretBrowserFieldSelector(selector))
     ? { passwordInput: true }
-    : { id: nativeIdFromSecretSelector(selector) }
-);
+    : { id: nativeIdFromSecretSelector(selector) };
+};
 
 export const browserFillBinding = (context) => {
   if (!context || context.deliveryMode !== "browser" || context.executable !== "trelio-workspace"
@@ -241,7 +244,14 @@ export const browserFillBinding = (context) => {
           throw new SecretBrowserFillError("Invalid native accessible name.", "field_selector_invalid");
         return { fieldKey, accessibleName };
       }
-      return { fieldKey, selector: normalizeSecretBrowserFieldSelector(selector) };
+      const locator = normalizeSecretBrowserFieldSelector(selector);
+      try {
+        if (parseSecretControls(locator) && (steps.length !== 1 || step.activationSelector || step.submitSelector))
+          throw Error("unexpected_transition");
+      } catch {
+        throw new SecretBrowserFillError("Invalid observed control plan.", "field_selector_invalid");
+      }
+      return { fieldKey, selector: locator };
     });
     if (new Set(fields.map((field) => field.selector !== undefined ? "selector:" + field.selector : "name:" + field.accessibleName)).size !== fields.length) {
       throw new SecretBrowserFillError("Несколько secret fields назначены одному browser field.", "field_ambiguous");
@@ -526,7 +536,7 @@ const prepareSecretBrowserSessionInternal = async ({
   let channel = null;
   // New grants never change surface. In particular, missing native metadata is
   // not permission to put a frame-bound credential in a fresh Chrome profile.
-  const boundPlan = context?.browserSteps?.some(step => step.frames?.length || step.fields?.some(field => field.accessibleName !== undefined));
+  const boundPlan = context?.browserSteps?.some(step => step.frames?.length || step.fields?.some(field => field.accessibleName !== undefined || parseSecretControls(field.selector)));
   const chrome = async (fallbackReason) => {
     if (boundPlan) throw new SecretBrowserFillError("Bound frames and accessible names require the original native tab.", "browser_unavailable");
     // Current servers provide a complete value-free binding. Resolve the
@@ -592,7 +602,7 @@ const prepareSecretBrowserSessionInternal = async ({
       }
       const fields = step.fields.map(({ fieldKey, selector, accessibleName }) => ({ fieldKey,
         ...(accessibleName !== undefined ? { accessibleName } : nativeFieldFromSecretSelector(selector)) }));
-      if (new Set(fields.map(({ id, passwordInput, accessibleName }) => accessibleName !== undefined ? "name:" + accessibleName : passwordInput ? "password-input" : "id:" + id)).size !== fields.length) {
+      if (new Set(fields.map(({ id, passwordInput, accessibleName, controls }) => controls ? JSON.stringify(controls) : accessibleName !== undefined ? "name:" + accessibleName : passwordInput ? "password-input" : "id:" + id)).size !== fields.length) {
         throw new SecretBrowserFillError("Browser selectors разрешаются в одно поле.", "field_ambiguous");
       }
       return {
@@ -691,6 +701,10 @@ const prepareSecretBrowserSessionInternal = async ({
       } else if (ready.status === "failed" && ready.reasonCode === "field_not_found") {
         message = "В исходном документе не найдено доступное поле или кнопка по заданному селектору. "
           + "Если поле доступно по имени в дереве Accessibility, проверьте пустую форму и подготовьте новый план с точным accessibleName этого поля. Секрет не запрошен.";
+      }
+      if (steps.some(step => step.fields.some(field => field.controls))
+        && (reasonCode === "field_selector_invalid" || traversalDiagnostic?.stage === "field")) {
+        message += " Проверьте пустую форму. Для точного выбора подготовьте новый план centers:WIDTHxHEIGHT:x,y;x,y с центрами полей в CSS-пикселях. Секрет не запрошен.";
       }
       throw new SecretBrowserFillError(message, reasonCode);
     }
