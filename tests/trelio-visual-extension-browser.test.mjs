@@ -14,7 +14,7 @@ import { loadVisualDependencies } from '../host-runtime/scripts/trelio-visual-bo
 import { createVisualOriginPolicy } from '../host-runtime/scripts/trelio-visual-browser.mjs';
 import { createVisualControlServer, prepareStandaloneVisualSecret } from '../host-runtime/scripts/trelio-visual-session.mjs';
 import { handleLocalMcpMessage } from '../host-runtime/scripts/trelio-remote-mcp.mjs';
-import { visualNamedProfileStorageScope, visualStandaloneStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
+import { standaloneProfileCatalogue, visualNamedProfileStorageScope, visualStandaloneStorageScope } from '../host-runtime/scripts/trelio-visual-store.mjs';
 import { writePrivateJsonFile } from '../host-runtime/scripts/trelio-workspace.mjs';
 import { visualMcpResult } from '../host-runtime/scripts/trelio-visual-result.mjs';
 import { ownFixtureHttpServer } from './fixtures/visual-owned-http.mjs';
@@ -484,7 +484,7 @@ test('a blocked redirect leaves the browser open for a permitted read', {
   }
 });
 
-for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'unmarked-code', 'device-approval']) test(
+for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 'unmarked-code', 'device-approval', 'account-links']) test(
   'native managed Secret binds redirected HTTPS login and password forms to separate one-use clicks: ' + afterPassword,
   { skip: process.env.TRELIO_VISUAL_EXTENSION_TEST !== '1', timeout: 180_000 }, async t => {
     const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'visual-native-secret-')));
@@ -495,7 +495,9 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
     const device = afterPassword === 'device-approval';
     const unmarked = afterPassword === 'unmarked-code';
     const factorChoice = afterPassword === 'factor-choice' || unmarked;
-    const sameDocument = factorChoice || device;
+    const accountLinks = afterPassword === 'account-links';
+    const sameDocument = factorChoice || device || accountLinks;
+    let reportRequests = 0;
     const codeLabel = unmarked ? 'Введите код' : 'رمز التحقق';
     const approval = Promise.withResolvers(), arrived = Promise.withResolvers();
     // Both account selection paths reach the same form. Keep a hidden copy
@@ -521,6 +523,10 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         if (request.url === '/account') return response.end(
           '<!doctype html><main>Verified on device</main><script>fetch("/arrived")</script>');
         if (request.url === '/arrived') { arrived.resolve(); return response.end(); }
+        if (request.url === '/report') {
+          reportRequests++;
+          return response.end('<!doctype html><main>Report received</main>');
+        }
         if (['/one-password', '/one-password?delayed'].includes(request.url)) {
           // No id, name or aria-label on either button. Only the painted
           // captions distinguish them. An input handler can enable the real
@@ -532,6 +538,18 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           </form><script>
             const submit = document.querySelector('input[type=submit]');
             submit.disabled = location.search === '?delayed';
+            if (!submit.disabled) document.querySelector('form').onsubmit = async event => {
+              // Combined login through the standalone MCP. Keep the same
+              // URL, remove the form and leave just one link on screen.
+              event.preventDefault();
+              const form = event.currentTarget;
+              const result = await fetch(form.action, { method: 'POST', body: new URLSearchParams(new FormData(form)) });
+              document.body.innerHTML = await result.text() + '<a href="#summary">Summary</a>';
+              document.querySelector('a').onclick = event => {
+                event.preventDefault();
+                document.body.textContent = 'Account summary';
+              };
+            };
             document.querySelector('input[type=password]').oninput = event => {
               submit.disabled = false;
               document.querySelector('input[value=Mirror]').value = event.target.value;
@@ -624,6 +642,45 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
                   const form = event.currentTarget;
                   const data = new FormData(form, event.submitter);
                   await fetch(form.action, { method: 'POST', body: new URLSearchParams(data) });
+                  if (${accountLinks}) {
+                    // Keep the actual login document and a copy of the password.
+                    // A tab needs its JS handler, the final link must instead
+                    // follow the destination without firing that handler.
+                    const previous = form.querySelector('[type=submit]');
+                    previous.type = 'button';
+                    // Drop the login layout so this deliberately reused node
+                    // stays visible without covering the new report selector.
+                    previous.removeAttribute('style');
+                    previous.textContent = 'Reused button';
+                    document.body.innerHTML = '<p></p><button type="button">OK</button>' +
+                      '<a href="#details"><span>Details</span></a>' +
+                      '<a href="/report" download>Download</a>' +
+                      '<a href="javascript:void(0)">Script</a>' +
+                      '<form method="post" action="/wrong-continuation"><button>Submit again</button></form>' +
+                      '<main></main>';
+                    document.body.append(previous);
+                    previous.onclick = () => fetch('/wrong-continuation', { method: 'POST' });
+                    document.querySelector('p').textContent = data.get('password');
+                    document.querySelector('button').onclick = event => event.target.remove();
+                    document.querySelector('a').onclick = event => {
+                      event.preventDefault();
+                      history.pushState(null, '', '#details');
+                      const main = document.querySelector('main');
+                      main.innerHTML = '<select aria-label="Period"><option>May</option>' +
+                        '<option value="private-june">June</option><option></option></select>' +
+                        '<input type="button" value="Show"><output></output>';
+                      const select = main.querySelector('select');
+                      select.options[2].text = data.get('password');
+                      let changes = 0;
+                      select.onchange = () => changes++;
+                      main.querySelector('input').onclick = () => {
+                        if (changes !== 1 || select.value !== 'private-june') return;
+                        main.querySelector('output').innerHTML = '<a href="/report">Open report</a>';
+                        main.querySelector('a').onclick = event => event.preventDefault();
+                      };
+                    };
+                    return;
+                  }
                   history.pushState(null, '', '#challenge');
                   if (${device}) {
                     document.body.innerHTML = '<p>Check your phone</p><button type="button">Andere Option</button>';
@@ -633,6 +690,7 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
                   }
                   document.body.innerHTML = '<p></p><input autocomplete="one-time-code" aria-label="SMS">' +
                     '<button type="button">Другой способ</button>' +
+                    '<a href="/report">Pending link</a>' +
                     '<form method="post" action="/wrong-continuation"><button><span role="button">Submit again</span></button></form>';
                   document.querySelector('p').textContent = data.get('password');
                   document.querySelector('button').onclick = () => {
@@ -660,6 +718,15 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
                       });
                       document.querySelector('form').oninput = event => {
                         document.querySelector('button').disabled = event.target.value.length !== 6;
+                      };
+                      if (${unmarked}) document.querySelector('form').onsubmit = async event => {
+                        // The code has its own grant. Finishing verification
+                        // can still leave the original login document alive.
+                        event.preventDefault();
+                        const data = new FormData(event.currentTarget);
+                        await fetch('/verify', { method: 'POST', body: new URLSearchParams(data) });
+                        document.body.innerHTML = '<p></p><a href="/report">Account</a>';
+                        document.querySelector('p').textContent = data.get('code');
                       };
                     };
                   };
@@ -690,7 +757,7 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         policy: createVisualOriginPolicy({ origins: [siteOrigin], externalNavigation: true, allowLoopback: true }),
         testTlsSpki: createHash('sha256').update(spki).digest('base64') };
       browser = new ExtensionVisualBrowser({ ...browserOptions, observationMode: 'text',
-        ...(sameDocument && { standaloneBrowser: true, standaloneMode: device ? 'normal' : 'protected', semanticControls: true }),
+        ...(sameDocument && { standaloneBrowser: true, standaloneMode: device || accountLinks ? 'normal' : 'protected', semanticControls: true }),
         // The extra choices and verification each include the full native
         // dispatch interval, up to 15 seconds per action on this one lease.
         lease: { deadlineAt: Date.now() + (sameDocument ? 150_000 : 100_000) } });
@@ -846,6 +913,40 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
       }
       assert.equal((await browser.call('click', passwordClick)).reason, 'stale_frame');
       assert.deepEqual(received, [true, true]);
+      if (accountLinks) {
+        const point = (view, label) => {
+          assert.equal(view.state, 'ready', view.reason);
+          assert.equal(view.credentialContentOmitted, true);
+          assert.doesNotMatch(JSON.stringify(visualMcpResult(view)), /fixture-password|fixture-value|private-june|privateChoices|#details|\/report/u);
+          const item = view.controls.find(entry => entry.label === label);
+          assert.ok(item, label);
+          return { frameId: view.frameId, x: item.x, y: item.y };
+        };
+        const read = () => browser.call('read-text');
+        const dismiss = await browser.call('click', point(await read(), 'OK'));
+        for (const label of ['Download', 'Script', 'Submit again', 'Reused button']) {
+          assert.equal((await browser.call('click', point(dismiss, label))).state, 'error');
+        }
+        const open = point(dismiss, 'Details');
+        const details = await browser.call('click', open);
+        assert.equal((await browser.call('click', open)).reason, 'stale_frame');
+        const dropdown = point(details, 'Period');
+        const options = details.controls.find(item => item.role === 'select').options;
+        assert.deepEqual(options.map(item => item.label), ['May', 'June']);
+        assert.equal((await browser.call('select-option', { ...dropdown, optionIndex: 1, optionLabel: 'May' })).reason,
+          'select_option_unavailable');
+        const selection = { ...dropdown, optionIndex: options[1].index, optionLabel: options[1].label };
+        const selected = await browser.call('select-option', selection);
+        assert.equal((await browser.call('select-option', selection)).reason, 'stale_frame');
+        const result = await browser.call('click', point(selected, 'Show'));
+        const link = point(result, 'Open report');
+        assert.equal(reportRequests, 0);
+        assert.equal((await browser.call('follow-link', link)).state, 'ready');
+        assert.match((await read()).text, /Report received/u);
+        assert.equal((await browser.call('follow-link', link)).reason, 'stale_frame');
+        assert.equal(reportRequests, 1);
+        assert.deepEqual(received, [true, true]);
+      }
       if (device) {
         // A phone approval is external. Keep the pending browser document
         // alive until the provider advances it, then read the result in
@@ -874,6 +975,8 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         assert.ok(challenge.controls.some(control => control.label === 'SMS'));
         assert.doesNotMatch(JSON.stringify(challenge), /privateChoices|passwordStep|fixture-password|fixture-value/u);
         assert.equal((await browser.call('click', clickOn(challenge, 'Submit again'))).reason, 'credential_form_visible');
+        assert.equal((await browser.call('follow-link', clickOn(challenge, 'Pending link'))).reason, 'credential_form_visible');
+        assert.equal(reportRequests, 0);
         assert.equal((await browser.call('key', { frameId: challenge.frameId, key: 'Enter' })).state, 'error');
         const choose = clickOn(challenge, 'Другой способ');
         const choices = await browser.call('click', choose);
@@ -932,6 +1035,16 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
         assert.equal((await browser.call('click', verify)).state, 'ready');
         assert.equal((await browser.call('click', verify)).reason, 'stale_frame');
         assert.deepEqual(received, [true, true, true]);
+        if (unmarked) {
+          const account = await browser.call('read-text');
+          assert.equal(account.credentialContentOmitted, true);
+          assert.doesNotMatch(JSON.stringify(visualMcpResult(account)), /654321|fixture-password|\/report/u);
+          const open = clickOn(account, 'Account');
+          assert.equal((await browser.call('click', open)).state, 'ready');
+          assert.match((await browser.call('read-text')).text, /Report received/u);
+          assert.equal(reportRequests, 1);
+          assert.deepEqual(received, [true, true, true]);
+        }
       }
       if (afterPassword === 'signed-in') {
         // Exercise the standalone browser's image observation on a directly
@@ -984,7 +1097,10 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
             standaloneMode: mode, semanticControls: true, lease: { deadlineAt: Date.now() + 45_000 } });
           browser.enableBrowserSecrets();
           const owner = { kind: mode === 'normal' ? 'stdio' : 'codex', id: randomUUID() };
-          const profileId = mode === 'normal' ? randomUUID() : undefined;
+          // Unlike secret-target, an ordinary MCP click resolves the named
+          // profile in the catalogue before dispatch to the active browser.
+          const profileId = mode === 'normal'
+            ? (await standaloneProfileCatalogue({ directory, origin, mode, name: 'Fixture' })).id : undefined;
           const ownerScope = visualStandaloneStorageScope({ origin, ...owner });
           const scope = profileId ? visualNamedProfileStorageScope({ origin, profileId }) : ownerScope;
           const bindingHash = createHash('sha256').update(JSON.stringify(profileId
@@ -1003,15 +1119,17 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           // Use the public MCP envelope and the actual client identity source.
           // The worker must still check the current HTTPS document after a
           // local syntax error. Neither check grants access to a credential.
-          const lookup = async args => {
+          const callBrowser = async (operation, args) => {
             const codex = owner.kind === 'codex';
             const { result } = await handleLocalMcpMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call',
               params: { name: 'use_trelio_browser', ...(codex && { _meta: { threadId: owner.id } }),
-                arguments: { operation: 'secret-target', profileId, args } },
+                arguments: { operation, profileId, args } },
             }, { origin, browserProfileDirectory: directory, browserConnectionId: codex ? randomUUID() : owner.id,
+              runBrowser: ({ operation, args }) => browser.call(operation, args),
               codexMcpRuntime: codex, clientInfo: { name: codex ? 'codex-mcp-client' : 'claude-code' } });
             return JSON.parse(result.content[0].text);
           };
+          const lookup = args => callBrowser('secret-target', args);
           const malformed = await lookup({ ...args, url: origin + '/one-password' });
           assert.equal(malformed.reason, 'invalid_input');
           assert.match(malformed.instruction, /HTTPS origin only/u);
@@ -1046,6 +1164,18 @@ for (const afterPassword of ['signed-in', 'verification-code', 'factor-choice', 
           assert.equal(submitted.state, 'ready', submitted.reason);
           assert.match((await browser.call('read-text')).text, /Combined form received/u);
           assert.equal((await browser.call(...action)).reason, 'stale_frame');
+          if (!delayed) {
+            const view = await callBrowser('read-text', { controlQuery: 'Summary' });
+            assert.equal(view.credentialContentOmitted, true, view.reason);
+            const [summary] = view.controls;
+            assert.equal(summary.role, 'link');
+            const point = { frameId: view.frameId, x: summary.x, y: summary.y };
+            const result = await callBrowser('click', point);
+            assert.equal(result.state, 'ready', result.reason);
+            assert.match(result.text, /Account summary/u);
+            assert.equal(result.credentialContentOmitted, true);
+            assert.equal((await callBrowser('click', point)).reason, 'stale_frame');
+          }
           assert.deepEqual(received.slice(before), [true]);
         }
       }

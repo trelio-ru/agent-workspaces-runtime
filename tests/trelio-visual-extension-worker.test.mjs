@@ -1146,6 +1146,56 @@ test('a later password challenge spends only a fresh reviewed button, even after
   assert.doesNotMatch(JSON.stringify(worker.sent), /privateCode|privateChoices|passwordStep|fixture-value/u);
 });
 
+test('masked navigation checks the observed anchor and destination again after pacing', async () => {
+  const submit = randomUUID(), link = { role: 'link', label: 'History', x: 60, y: 75 };
+  const choice = { ...link, id: randomUUID(), href: 'https://example.test/private-route', target: '' };
+  let duringWait;
+  const worker = await dialogWorker({
+    browserSecrets: true, standaloneBrowser: true, plainInput: true,
+    protectedFormProbe: kind => kind === 'remember-password-submit' ? submit : kind === 'password-filled',
+    textObservation: message => message.passwordStep === submit ? {
+      credentialContentOmitted: true, controls: [link], privateChoices: [{ ...choice }],
+    } : undefined,
+    onPacingWait: () => { duringWait?.(); duringWait = undefined; },
+  });
+  const form = await worker.dispatch('read-text');
+  const handle = randomUUID();
+  await worker.dispatch('secret-browser-bind', { handle, targetUrl: 'https://example.test/', expiry: Date.now() + 8000 });
+  await worker.dispatch('secret-browser-native', { handle, method: 'Runtime.evaluate', params: {
+    contextId: 9, returnByValue: true, expression: 'globalThis.__trelioSecretBrowserApply({"password":"fixture-value"})',
+  } });
+  await worker.dispatch('secret-browser-release', { handle, allowFollowingClick: true });
+  const account = await worker.dispatch('click', { frameId: form.frameId, x: 20, y: 25 });
+  const point = view => ({ frameId: view.frameId, x: link.x, y: link.y });
+  const before = worker.navigation.length;
+  // Reusing the same node, caption and point does not preserve a changed
+  // destination. The stale frame cannot be spent even if the URL reverts.
+  const first = choice.href;
+  duringWait = () => { choice.href += '-changed'; };
+  assert.equal((await worker.dispatch('follow-link', point(account))).reason, 'stale_frame');
+  choice.href = first;
+  assert.equal((await worker.dispatch('click', point(account))).reason, 'stale_frame');
+  assert.equal(worker.navigation.length, before);
+  const next = await worker.dispatch('read-text');
+  choice.id = randomUUID();
+  assert.equal((await worker.dispatch('click', point(next))).reason, 'stale_frame');
+  assert.equal(worker.counts().clicks, 1);
+  const fresh = await worker.dispatch('read-text');
+  assert.equal((await worker.dispatch('follow-link', point(fresh))).state, 'ready');
+  assert.equal((await worker.dispatch('follow-link', point(fresh))).reason, 'stale_frame');
+  assert.deepEqual(worker.navigation.slice(before), [choice.href]);
+  assert.equal(worker.counts().clicks, 1);
+  // A new-window link stays in the original tab. An ordinary click must
+  // not create a sibling window with a separate credential mask.
+  choice.target = '_blank';
+  choice.href += '-other';
+  const blank = await worker.dispatch('read-text');
+  assert.equal((await worker.dispatch('click', point(blank))).state, 'ready');
+  assert.deepEqual(worker.navigation.slice(before), [first, choice.href]);
+  assert.equal(worker.counts().clicks, 1);
+  assert.doesNotMatch(JSON.stringify(worker.sent), /private-route|fixture-value|privateChoices|passwordStep/u);
+});
+
 for (const [elapsedAfterRelease, admitted] of [[10_000, true], [60_001, false]]) {
   test('a managed submit uses the confirmed field-only release clock: ' + elapsedAfterRelease, async () => {
     let now = Date.now();

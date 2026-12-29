@@ -2173,12 +2173,18 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
   }
   async function credentialGuard(tabId, formActions = false) {
     await assertSecretDocumentUnmasked(tabId);
+    const documentId = await checkCredentialForm(tabId, formActions);
+    if (!formActions) dialogGuards.set(tabId, navigationGeneration(tabId));
+    return documentId;
+  }
+  // The select adapter needs its own renderer document ID. Checking that
+  // document alone grants neither general input nor native dialog access.
+  async function checkCredentialForm(tabId, formActions = false) {
     const value = await chrome.tabs.sendMessage(tabId, { kind: 'authentication-guard', formActions }, { frameId: 0 });
     if (value?.blocked !== false) {
       dialogGuards.delete(tabId);
       throw value?.blocked === true ? credentialFormRefusal() : Error('manual_control_active');
     }
-    if (!formActions) dialogGuards.set(tabId, navigationGeneration(tabId));
     return value.documentId;
   }
   function assertInputCurrent(observation) {
@@ -2987,9 +2993,9 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     // the masked document. The sequence reader must not disclose that ID.
     if (orderedTarget && privateValues.some(value => orderedTarget.documentId.includes(value)
       || orderedTarget.selectedId.includes(value))) throw credentialFormRefusal();
-    // The password click is spent. A later choice has its own fresh frame
-    // and does not reuse or extend the submit/diagnostic deadline. Only the
-    // original renderer can recognize this private receipt after an SPA step.
+    // The password or code click is spent. Each later action requires its
+    // own observation of the original, still masked document. It cannot
+    // reuse or extend the submit/diagnostic deadline.
     const passwordStep = privateDocument && submittedPassword?.tabId === tab.id
       && submittedPassword.loaderId === tree.frameTree.frame.loaderId && !secretDocumentMasks.get(tab.id).closed
       ? submittedPassword.step : undefined;
@@ -2999,7 +3005,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // Keep stripping known copies after navigation as sites may echo them.
       ...(orderedTarget ? { orderedItemsPolicy: orderedTarget.route.orderedItems } : {}),
       ...(embeddedItemPolicy ? { embeddedItemPolicy } : {}),
-      privateDocument, privateValues, panelInput, ...(passwordStep && { passwordStep }), ...(listFieldPolicy && { listFieldPolicy }),
+      privateDocument, privateValues, panelInput, ...(passwordStep && { passwordStep, afterCode: submittedPassword.afterCode }),
+      ...(listFieldPolicy && { listFieldPolicy }),
       ...(listSelection && { listSelection: { key: listSelection.key, offset: listSelection.offset } }) }, { frameId: 0 });
     // The fixed text reader reports a rendered password or OTP field in the
     // same inspection that refuses the observation. No second probe is needed.
@@ -3051,7 +3058,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // A name cannot probe hidden controls, input values or a different page.
       ...(config.standaloneBrowser && { buttonNames: observation.controls
         .filter(control => control.role === 'button').map(control => control.label) }),
-      ...(passwordStep && privateChoices && { choices: privateChoices, choiceRead: readerArgs }),
+      ...(passwordStep && privateChoices && { choices: privateChoices, choiceRead: readerArgs,
+        choiceSelects: observation.controls.filter(control => control.options) }),
       ...(passwordStep && { passwordStep, codeField: privateCode }),
       ...(controlMatch ? { markedControl: { match: controlMatch, handle: privateControlMatch,
         point: privateControlMatch ? observation.controls[0] : null, listSelection } } : {}) };
@@ -3098,23 +3106,53 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       return live.markedControl.point;
     } finally { frame = undefined; }
   }
-  async function clickPasswordChoice(original, args, navigationStage, signal) {
+  async function selectOption(f, args, x, y, url, documentId, navigationStage) {
+    // A change handler may issue a request. Spend exactly one dispatch and
+    // use the same native select adapter for ordinary and masked documents.
+    requestPacing.recordDispatch();
+    const selectedOption = await chrome.tabs.sendMessage(f.tabId, {
+      kind: 'browser-select-option', x, y, optionIndex: args.optionIndex, optionLabel: args.optionLabel, url, documentId,
+    }, { frameId: 0 });
+    if (selectedOption !== true) throw Error('select_option_unavailable');
+    return captureText({}, navigationStage);
+  }
+  async function activatePasswordChoice(original, op, args, navigationStage, signal) {
     // A redacted read never enables general input. Reuse its exact reader
     // (including pagination) after pacing, then consume both frames before
     // dispatch. A replacement with the same label and position gets a new
     // renderer handle. Neither frame can be reused after a lost response.
     const choice = original.choices.find(item => item.x === args.x && item.y === args.y);
-    if (!choice) throw credentialFormRefusal();
+    if (!choice || (op === 'select-option') !== Boolean(choice.select)
+      || op === 'follow-link' && !choice.href) throw credentialFormRefusal();
+    const hasOption = view => view.choiceSelects.some(control => control.x === args.x && control.y === args.y
+      && control.options.some(option => !option.disabled && option.index === args.optionIndex && option.label === args.optionLabel));
+    if (choice.select && !hasOption(original)) throw Error('select_option_unavailable');
     await waitForAgentDispatch(signal, original);
     if (frame !== original) throw Error('stale_frame');
+    const documentId = choice.select && await checkCredentialForm(original.tabId);
     try {
       await captureTextValue(original.choiceRead, navigationStage, original);
       if (frame?.documentUrl !== original.documentUrl || !frame?.choices?.some(item =>
-        item.id === choice.id && item.label === choice.label && item.x === choice.x && item.y === choice.y))
+        item.id === choice.id && item.label === choice.label && item.x === choice.x && item.y === choice.y
+        && item.href === choice.href && item.target === choice.target && item.select === choice.select)
+        || choice.select && !hasOption(frame))
         throw Error('stale_frame');
     } finally { frame = undefined; observedFrameId = undefined; }
     signal?.throwIfAborted();
     assertInputCurrent(original);
+    if (choice.select) return selectOption(original, args, choice.x, choice.y, original.documentUrl, documentId, navigationStage);
+    if (choice.href) {
+      // Use the destination from the two matching private reads. Resolving
+      // the point a third time could pick up a replacement link. Follow never
+      // fires site handlers. Keep new-window targets in the original tab.
+      const url = allowedNavigation(choice.href);
+      if (op === 'follow-link' || choice.target.toLowerCase() === '_blank') {
+        requestPacing.recordDispatch();
+        await chrome.tabs.update(original.tabId, { url });
+        await pause(1000);
+        return captureDefault(navigationStage);
+      }
+    }
     const point = { x: choice.x, y: choice.y, button: 'left', clickCount: 1 };
     requestPacing.recordDispatch();
     await command(original.tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...point, buttons: 1 });
@@ -3610,10 +3648,11 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       // A point is not a dispatch. Spend the shared permission before the
       // final native hit check, just as for an explicit coordinate click.
       followingSecretClick = undefined;
-      // Record the old button before the final native hit check. This
-      // observation alone authorizes nothing, including on a failed click.
-      // Losing this optional receipt must not break the original submit.
-      const step = config.standaloneBrowser && binding.passwordFilled && await chrome.tabs.sendMessage(tab.id,
+      // Record the old button before the final hit check. This optional
+      // receipt authorizes nothing until mouse-up. A code can also finish
+      // authentication in place, without granting a second code field.
+      const afterCode = Boolean(original.codeField);
+      const step = config.standaloneBrowser && (binding.passwordFilled || afterCode) && await chrome.tabs.sendMessage(tab.id,
         { kind: 'remember-password-submit', x, y }, { frameId: 0 }).catch(() => null);
       const hit = await command(tab.id, 'Runtime.evaluate', {
         contextId: binding.contextId, returnByValue: true,
@@ -3629,7 +3668,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
       await command(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 });
       const submitted = { tabId: tab.id, origin: new URL(binding.url).origin,
         expiresAt: Math.min(config.deadlineAt, Date.now() + 60_000) };
-      if (original.passwordPoint || step) submittedPassword = { ...submitted, loaderId: binding.loaderId, step };
+      if (original.passwordPoint || step) submittedPassword = { ...submitted, loaderId: binding.loaderId, step, afterCode };
       else if (!original.codeField) submittedLogin = submitted;
       await pause(500);
       try {
@@ -3691,7 +3730,8 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     }
     if (op === 'click-embedded-button') return clickEmbeddedButton(f, args.buttonId, navigationStage, signal);
     if (f.panel) return dispatchPanelInput(f, op, args, navigationStage, signal);
-    if (op === 'click' && f.choices) return clickPasswordChoice(f, args, navigationStage, signal);
+    if (f.choices && ['click', 'follow-link', 'select-option'].includes(op))
+      return activatePasswordChoice(f, op, args, navigationStage, signal);
     // Ordinary clicks and Enter can invoke native forms or site handlers.
     // Apply the shared slot before further input checks, even outside submit.
     if (op === 'click' || op === 'select-option' || op === 'paste-table' || op === 'capture-copy-link' || (op === 'key' && args.key === 'Enter')) await waitForAgentDispatch(signal, f);
@@ -3735,15 +3775,7 @@ export function visualExtensionWorker(config, cookieState, createPacing, createT
     const x = point.x * f.cssWidth / f.width, y = point.y * f.cssHeight / f.height;
     if (op === 'select-option') {
       if (!config.standaloneBrowser) throw Error('invalid_input');
-      // The form's change handlers may navigate or send a request. Count this
-      // in the same dispatch slot as a click and let the next capture verify it.
-      requestPacing.recordDispatch();
-      const selectedOption = await chrome.tabs.sendMessage(f.tabId, {
-        kind: 'browser-select-option', x, y, optionIndex: args.optionIndex, optionLabel: args.optionLabel,
-        url: tab.url, documentId: guardedDocumentId,
-      }, { frameId: 0 });
-      if (selectedOption !== true) throw Error('select_option_unavailable');
-      return captureText({}, navigationStage);
+      return selectOption(f, args, x, y, tab.url, guardedDocumentId, navigationStage);
     }
     if (op === 'follow-link') {
       // Resolve the anchor on the observed document without dispatching

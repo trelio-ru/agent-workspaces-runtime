@@ -684,19 +684,20 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     return selectedId === undefined || checked.size !== ids.length || offset >= ids.length
       ? null : pageOrderedIds(ids, selectedId, offset);
   };
-  // A login flow can replace the password form without replacing its
-  // document. Remember the submitted control in the isolated renderer so
-  // removing the input or relabelling that button cannot earn a second
-  // submit. The worker activates this receipt only after native mouse-up.
-  // Use the reader's WeakMap identity, so a detached form and its values
-  // can be collected even while the next screen is still being reviewed.
-  const isChoice = (button, hit, submitted) =>
+  // The worker activates each receipt only after native mouse-up. An SPA
+  // may keep both the password and OTP buttons and change their type or
+  // caption. Remember both nodes without retaining a detached login form.
+  const submittedButtons = new WeakSet();
+  const isChoice = (button, hit, accountControls) => {
+    if (submittedButtons.has(button) || button.matches(':disabled')) return false;
+    if (button.tagName === 'INPUT') return accountControls && button.type === 'button'
+      && !button.closest('a,label,button');
     // A nested ARIA label still activates its enclosing native submit.
-    (hit.closest('button') || hit.closest('[role="button"],[role="link"],[role="menuitem"]')) === button
+    return (hit.closest('button') || hit.closest('[role="button"],[role="link"],[role="menuitem"],[role="tab"]')) === button
       && !hit.closest('a,label,input,textarea,select') && !privateText(hit)
-      && (!button.form || button.type === 'button') && !button.matches(':disabled')
-      && panelHandle(button) !== submitted;
-  const credentialFields = 'input[type="password"],input[autocomplete="one-time-code" i]';
+      && (!button.form || button.type === 'button');
+  };
+  const credentialFields = 'input[type="password"],input[autocomplete~="one-time-code" i]';
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     if (standaloneBrowser && message?.kind === 'check-code-field') {
@@ -705,6 +706,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     }
     if (standaloneBrowser && message?.kind === 'remember-password-submit') {
       const button = document.elementFromPoint(message.x, message.y)?.closest('button,input');
+      if (button) submittedButtons.add(button);
       return respond(button ? panelHandle(button) : null);
     }
     const errorPage = message?.kind === 'read_rendered_http_error';
@@ -789,7 +791,11 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const value = compact(normalize(field.value));
       if (value) privateValues.add(value);
     }
-    const challenge = afterPassword && selectVerificationField();
+    // An application can render the account inside the login document.
+    // Links and selects require the password/OTP UI to be gone. Empty code
+    // boxes still allow just the existing choice of verification method.
+    const accountControls = afterPassword && !visibleCredentials.length;
+    const challenge = afterPassword && !message.afterCode && selectVerificationField();
     // The site's echo of a pre-filled, unmarked field is private too. Never
     // treat a populated challenge as a fresh destination or click permission.
     if (challenge && !visibleCredentials.length) {
@@ -1003,6 +1009,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
     // precede toolbar buttons within the SAME scan/output bounds: a viewer's
     // long toolbar must not hide an already-open Download menu past item 40.
     const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="menuitem"]'
+      + (accountControls ? ',[role="tab"]' : '')
       + (semanticControls ? ',[role="combobox"],[role="option"],[role="checkbox"],[role="radio"],label' : '');
     // Narrow the candidates before the scan limit. Keep the same native
     // role, disabled state, privacy and hit-test checks as ordinary controls.
@@ -1188,6 +1195,7 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       const inputButton = element.tagName === 'INPUT' && ['submit', 'button'].includes(element.type);
       const observedLabel = rowLabel || nearbyLabels.get(element) || element.getAttribute('aria-label')
         || (inputButton && element.value) || fieldLabel(nativeControl) || element.getAttribute('placeholder')
+        || (accountControls && element.tagName === 'SELECT' && element.selectedOptions[0]?.label)
         || (!field && !labelControl && (semanticControls && !protectedContent ? visibleControlText(element) : element.innerText))
         || element.getAttribute('title') || '';
       // Check before truncation, so a long mirrored value cannot reappear
@@ -1233,8 +1241,24 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
       // Pin the reviewed DOM node only. The exact locator in the grant is
       // resolved separately and must reach that same input in the writer.
       if (code === element && role === 'textbox') privateCode = { id: panelHandle(element) };
-      if (choices && (role === 'button' || role === 'menuitem') && label && isChoice(element, hit, message.passwordStep))
-        choices.push({ id: panelHandle(element), label, x, y });
+      if (choices && label) {
+        // Retain the hit-tested node and destination only in the extension.
+        // An anchor containing a submit (or nested inside one) must not let
+        // that form collect another activation. A tab with a fragment URL
+        // needs a real click so its own listener can switch the panel.
+        const choice = { id: panelHandle(element), label, x, y };
+        if (accountControls && element.tagName === 'A' && hit.closest('a[href]') === element
+          && !hit.closest('button,input,label,textarea,select') && !privateText(hit)
+          && !element.hasAttribute('download') && ['https:', 'http:'].includes(element.protocol)
+          && !element.username && !element.password && !containsPrivateValue(element.href)) {
+          choices.push({ ...choice, href: element.href, target: element.target });
+        } else if (accountControls && role === 'select' && !element.matches(':disabled')) {
+          choices.push({ ...choice, select: true });
+          selects.push([control, element]);
+        } else if ((role === 'button' || role === 'menuitem') && isChoice(element, hit, accountControls)) {
+          choices.push(choice);
+        }
+      }
       if (controlMatch) matchedControlHandle = panelHandle(element);
       if (focused) control.focused = true;
       if (toggle) controlStats.projected++;
@@ -1339,6 +1363,9 @@ export function installTextObserver(linkUrl, includeLinkTargets = false, textPol
         remaining -= ',"options":[]'.length;
         for (const option of select.options) {
           if (option.closest('[hidden]') || getComputedStyle(option).display === 'none') continue;
+          // Match before truncation. A site can mirror the submitted value
+          // into a menu just as it can into a button caption or text node.
+          if (containsPrivateValue(option.label)) continue;
           const choice = { index: option.index, label: optionLabel(option), selected: option.selected, disabled: option.matches(':disabled') };
           remaining -= 1 + encoder.encode(JSON.stringify(choice)).length;
           if (remaining < 0) { observation.scanLimited = true; break; }
@@ -1545,7 +1572,7 @@ export function validateTextResult(v, referenceRoutes, allowDom = false) {
     || v.embeddedTextPath || v.embeddedControlPath || v.verifiedDocumentUrl || v.pageUrl || v.pageVerified || v.fieldChecks || v.linkedItems)) fail();
   if (Object.hasOwn(v, 'credentialContentOmitted') && (v.credentialContentOmitted !== true
     || !v.scanLimited || v.title !== '' || v.documentReference || v.fieldChecks
-    || v.controls.some(control => Object.hasOwn(control ?? {}, 'url') || Object.hasOwn(control ?? {}, 'options') || control?.role === 'row'))) fail();
+    || v.controls.some(control => Object.hasOwn(control ?? {}, 'url') || control?.role === 'row'))) fail();
   let linkTargetBytes = 0;
   for (const c of v.controls) {
     const hasUrl = Object.hasOwn(c || {}, 'url');

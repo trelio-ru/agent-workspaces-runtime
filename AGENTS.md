@@ -126,9 +126,12 @@ publication tooling также остаются вне этого публичн
   Pin the form and its buttons before filling, check enablement on activation
   and preserve the attempt on lost replies. Enter never goes to arbitrary focus.
   For [same-document verification](docs/visual-browser.md#password-challenge)
-  keep the mask after the acknowledged password click. Recheck a fresh
-  non-submit button by renderer identity. A code needs a separate observed
-  grant. When an OTP hint is absent, bind the single empty textbox by
+  keep the mask after password and code submission. Recheck each observed
+  button, link or select by renderer identity after pacing. Pin the link
+  destination privately and filter option captions before truncation.
+  Exercise a dynamic tab, native select and direct link in real Chromium.
+  A code needs a separate observed grant. When an OTP hint is absent,
+  bind the single empty textbox by
   the granted locator and live DOM identity across layout changes.
   Never infer the factor from a label or report a missing target as a
   changed URL on a current frame.
