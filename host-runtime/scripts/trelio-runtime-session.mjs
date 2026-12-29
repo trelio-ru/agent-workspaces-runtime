@@ -147,27 +147,28 @@ const readClaudeDesktopRecord = async ({ clientSessionId, claudeDesktopSessionId
   const windows = platform === "win32";
   const paths = windows ? path.win32 : path;
   const roots = [];
-  if (platform === "darwin" && paths.isAbsolute(home)) roots.push(paths.join(home, "Library", "Application Support"));
+  if (platform === "darwin" && paths.isAbsolute(home)) roots.push(paths.join(home, "Library", "Application Support", "Claude"));
   if (windows) {
-    // A pre-existing installation keeps its roaming index. A clean MSIX
-    // install can redirect that same file into the per-user package cache.
-    // Never enumerate other package families, accounts or organizations.
-    if (paths.isAbsolute(environment.APPDATA || "")) roots.push(environment.APPDATA);
+    // Preserve the existing roaming and redirected MSIX lookup order. In
+    // the separate Claude-Data layout the package directory itself holds
+    // the index, without another Claude component. Never enumerate profiles.
+    if (paths.isAbsolute(environment.APPDATA || "")) roots.push(paths.join(environment.APPDATA, "Claude"));
     if (paths.isAbsolute(environment.LOCALAPPDATA || "")) {
-      roots.push(paths.join(environment.LOCALAPPDATA, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming"));
+      roots.push(paths.join(environment.LOCALAPPDATA, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude"));
+      roots.push(paths.join(environment.LOCALAPPDATA, "Claude-Data", "claude_pzs8sxrjxfjjc"));
     }
   }
   if (!roots.length) return null;
   const readRecord = read ?? (windows ? readWindowsClaudeRecord : (await loadWorkspaceBridgeModule()).readPrivateJsonFile);
   for (const root of roots) {
-    const file = paths.join(root, "Claude", "claude-code-sessions", account, organization, locator + ".json");
+    const file = paths.join(root, "claude-code-sessions", account, organization, locator + ".json");
     try {
       const record = await readRecord(file, { maximumBytes: 1024 * 1024 });
       return record?.sessionId === locator && record.cliSessionId === clientSessionId
         && !record.isArchived && !record.remoteTarget && !record.backend?.remoteTarget
         && typeof record.cwd === "string" && paths.isAbsolute(record.cwd) ? record : null;
     } catch (error) {
-      // Only a missing file can select the other storage location. In
+      // Only a missing file can select the next storage location. In
       // particular, do not route around an ACL failure or malformed JSON.
       if (error?.code !== "ENOENT") return null;
     }

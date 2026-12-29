@@ -6001,10 +6001,16 @@ runtime registration/refresh. Существующий engine UUID по-преж
 lifecycle и ключ. Старый backend не обязан возвращать native locator:
 без exact server acknowledgment runtime не регистрирует папку Claude.
 
-На Windows при регистрации и обновлении заголовка сначала читается точный
-файл в `%APPDATA%\Claude\claude-code-sessions`. Если файла нет, проверяется
-тот же относительный путь для текущих аккаунта, организации и вкладки под
-`%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming`.
+На Windows регистрация и обновление заголовка ищут файл одной и той же
+вкладки текущих аккаунта и организации. Каталоги проверяются по порядку.
+
+1. `%APPDATA%\Claude\claude-code-sessions`
+2. `%LOCALAPPDATA%\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code-sessions`
+3. `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude-code-sessions`
+
+В третьем варианте индекс лежит прямо в каталоге пакета. Нативный компонент
+проверяет этот путь и прежний формат с родительским каталогом `Claude`.
+Переход к следующему пути допустим только при отсутствии файла.
 Перенаправление зависит от истории установки
 ([описание MSIX](https://learn.microsoft.com/en-us/windows/msix/msix-troubleshooting-guide),
 [пример для Claude Desktop](https://github.com/anthropics/claude-code/issues/85209)).

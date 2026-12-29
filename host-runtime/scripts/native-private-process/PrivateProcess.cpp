@@ -179,12 +179,19 @@ void privatePathRequest(std::string_view id, std::string_view kind, std::string_
   require(path.find(L'\0') == std::wstring::npos);
   const bool claude = kind == "claude-record";
   if (claude) {
-    // The trusted resolver selects the account, organization and tab.
-    // Keep the new pipe operation restricted to that index layout.
-    constexpr std::wstring_view prefix = L"\\Claude\\claude-code-sessions\\";
-    const size_t start = path.rfind(prefix);
+    // Roaming and its MSIX redirect share the Claude directory. The separate
+    // Claude-Data store puts the index directly under the package family.
+    // Match the exact parent of the last index, never a generic sessions
+    // folder or a different package. Both layouts share the same ID checks.
+    constexpr std::wstring_view index = L"\\claude-code-sessions\\";
+    const size_t start = path.rfind(index);
     require(start != std::wstring::npos);
-    auto tail = std::wstring_view(path).substr(start + prefix.size());
+    const auto parent = std::wstring_view(path).substr(0, start);
+    const auto endsWith = [parent](std::wstring_view suffix) {
+      return parent.size() >= suffix.size() && parent.substr(parent.size() - suffix.size()) == suffix;
+    };
+    require(endsWith(L"\\Claude") || endsWith(L"\\Claude-Data\\claude_pzs8sxrjxfjjc"));
+    auto tail = std::wstring_view(path).substr(start + index.size());
     const auto consumeId = [&tail](std::wstring_view delimiter) {
       constexpr size_t width = 36;
       require(tail.size() >= width && tail.substr(width, delimiter.size()) == delimiter);

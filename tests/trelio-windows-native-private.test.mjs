@@ -365,7 +365,9 @@ $item.SetAccessControl($acl)`;
   assert.equal(result.stdout,'');
 };
 
-test('Claude MSIX tab is read without changing its ACL or accepting a shared record', windows, async t => {
+// Exercise the real worker for both MSIX layouts. Use a separate profile
+// per case so a record in the earlier location cannot mask a failed read.
+const checkClaudeMsixTab = async (t, relativeRoot) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'fippo-claude-msix-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const account = crypto.randomUUID(), organization = crypto.randomUUID();
@@ -376,8 +378,7 @@ test('Claude MSIX tab is read without changing its ACL or accepting a shared rec
     CLAUDE_CODE_HOST_SESSION_ID: claudeDesktopSessionId, CLAUDE_CODE_ACCOUNT_UUID: account,
     CLAUDE_CODE_ORGANIZATION_UUID: organization, CLAUDE_CODE_SESSION_ID: clientSessionId,
   };
-  const directory = path.join(environment.LOCALAPPDATA, 'Packages', 'Claude_pzs8sxrjxfjjc',
-    'LocalCache', 'Roaming', 'Claude', 'claude-code-sessions', account, organization);
+  const directory = path.join(environment.LOCALAPPDATA, ...relativeRoot, 'claude-code-sessions', account, organization);
   await mkdir(directory, { recursive: true });
   // The three IDs and package name can exceed MAX_PATH under a CI profile.
   // The independent .NET ACL checks need the extended path too.
@@ -408,6 +409,28 @@ if($rules.Count -ne 1 -or ($rules[0].FileSystemRights -band [Security.AccessCont
     // Restore the disposable fixture's permissions only, to allow cleanup.
     await hardenWindowsPrivatePath(file, 'file');
   }
+};
+
+test('Claude MSIX tab is read without changing its ACL or accepting a shared record', windows, t =>
+  checkClaudeMsixTab(t, ['Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache', 'Roaming', 'Claude']));
+
+test('Claude-Data tab uses the same read-only ACL checks as redirected roaming', windows, t =>
+  checkClaudeMsixTab(t, ['Claude-Data', 'claude_pzs8sxrjxfjjc']));
+
+test('Claude-Data worker rejects another package even with a private file and valid IDs', windows, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'fippo-claude-other-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = path.join(root, 'Claude-Data', 'other_pzs8sxrjxfjjc', 'claude-code-sessions',
+    crypto.randomUUID(), crypto.randomUUID());
+  await mkdir(directory, { recursive: true });
+  const file = path.toNamespacedPath(path.join(directory, 'local_' + crypto.randomUUID() + '.json'));
+  await writeFile(file, '{}');
+  await hardenWindowsPrivatePath(file, 'file');
+  // The worker returns raw bytes. A refusal here tests its own path check,
+  // independently of JavaScript record validation and directory selection.
+  const worker = createPrivateAclWorker(windowsPrivateWorkerOptions());
+  try { await assert.rejects(worker.readClaudeRecord(file)); }
+  finally { await worker.close(); }
 });
 
 // x64 also exercises the shipped ia32 worker. ARM64 runs this exact fixture in

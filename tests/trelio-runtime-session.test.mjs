@@ -231,7 +231,7 @@ test("only an exact private Claude Desktop Code Local record supplies a continua
   }), null);
 });
 
-test("Claude Desktop Local on Windows resolves the same tab in roaming or MSIX storage without scanning profiles", async () => {
+test("Claude Desktop Local on Windows checks only the exact roaming, MSIX cache and Claude-Data records", async () => {
   const clientSessionId = crypto.randomUUID();
   const claudeDesktopSessionId = "local_" + crypto.randomUUID();
   const account = crypto.randomUUID(), organization = crypto.randomUUID();
@@ -242,9 +242,10 @@ test("Claude Desktop Local on Windows resolves the same tab in roaming or MSIX s
     CLAUDE_CODE_HOST_SESSION_ID: claudeDesktopSessionId, CLAUDE_CODE_ACCOUNT_UUID: account,
     CLAUDE_CODE_ORGANIZATION_UUID: organization, CLAUDE_CODE_SESSION_ID: clientSessionId,
   };
-  const tail = ["Claude", "claude-code-sessions", account, organization, claudeDesktopSessionId + ".json"];
-  const roaming = path.win32.join(environment.APPDATA, ...tail);
-  const msix = path.win32.join(environment.LOCALAPPDATA, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", ...tail);
+  const tail = ["claude-code-sessions", account, organization, claudeDesktopSessionId + ".json"];
+  const roaming = path.win32.join(environment.APPDATA, "Claude", ...tail);
+  const msix = path.win32.join(environment.LOCALAPPDATA, "Packages", "Claude_pzs8sxrjxfjjc", "LocalCache", "Roaming", "Claude", ...tail);
+  const data = path.win32.join(environment.LOCALAPPDATA, "Claude-Data", "claude_pzs8sxrjxfjjc", ...tail);
   const record = { sessionId: claudeDesktopSessionId, cliSessionId: clientSessionId, cwd: "D:\\Проект", title: "Local" };
   const calls = [];
   const options = { platform: "win32", environment, read: async (file, limits) => {
@@ -255,6 +256,35 @@ test("Claude Desktop Local on Windows resolves the same tab in roaming or MSIX s
   assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, options), claudeDesktopSessionId);
   assert.deepEqual(calls, [[roaming, 1048576], [msix, 1048576]]);
   assert.equal(await readClaudeDesktopTitle(binding, options), "Local");
+  // Windows MSIX can keep the entire index outside both roaming locations.
+  // Registration and a later title refresh must use the same account and tab.
+  const dataOnly = { ...options, read: async (file, limits) => {
+    calls.push([file, limits.maximumBytes]);
+    if (file !== data) throw Object.assign(new Error(), { code: "ENOENT" });
+    return record;
+  } };
+  calls.length = 0;
+  assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, dataOnly), claudeDesktopSessionId);
+  assert.equal(await readClaudeDesktopTitle(binding, dataOnly), "Local");
+  const lookup = [[roaming, 1048576], [msix, 1048576], [data, 1048576]];
+  assert.deepEqual(calls, [...lookup, ...lookup]);
+  // With LOCALAPPDATA alone the package paths still work. An existing
+  // but conflicting or unreadable cache entry must stop the lookup.
+  const localOnly = { ...dataOnly, environment: { ...environment, APPDATA: undefined } };
+  calls.length = 0;
+  assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, localOnly), claudeDesktopSessionId);
+  assert.deepEqual(calls, lookup.slice(1));
+  for (const cached of [{ ...record, cliSessionId: crypto.randomUUID() }, new SyntaxError(), new Error("denied")]) {
+    const attempted = [];
+    const read = async file => {
+      attempted.push(file);
+      if (file !== msix) return record;
+      if (cached instanceof Error) throw cached;
+      return cached;
+    };
+    assert.equal(await observeClaudeDesktopLocalSession(clientSessionId, { ...localOnly, read }), null);
+    assert.deepEqual(attempted, [msix]);
+  }
   // A UUIDv7 accepted at MCP admission must still match the engine in the tab.
   const v7 = "019b2fac-bc71-7c19-b61d-fb5d54218338";
   assert.equal(await observeClaudeDesktopLocalSession(v7, {
